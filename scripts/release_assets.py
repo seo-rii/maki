@@ -8,7 +8,9 @@ assemble       verify both bundles, give the assets their release names,
 state          report whether a release (draft, pre-release, release) and a tag exist
 uploaded       compare the draft's uploaded assets with the local ones
 
-Only the standard library; runs on Python 3.9 (RHEL 9) and later.
+Requires Python 3.11 for check-tag and assemble, which read Cargo.toml.
+The remaining commands, including rpm-manifest on RHEL 9, run on Python 3.9.
+All commands use only the standard library.
 """
 
 import argparse
@@ -44,7 +46,10 @@ def sha256(path):
 
 
 def workspace_version(cargo_toml):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        fail("check-tag and assemble require Python 3.11 or later to read Cargo.toml")
 
     try:
         version = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
