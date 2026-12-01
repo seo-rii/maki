@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::plan::{AttachRequest, LvmIdentityPins, AUTO_NBD_DEVICE, BOUND_DEVICE_RECORD_DIR};
 
-const MAX_LVM_PVS: usize = 64;
+pub(crate) const MAX_LVM_PVS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

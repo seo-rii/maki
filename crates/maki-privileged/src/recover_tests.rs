@@ -1031,8 +1031,8 @@ fn the_workload_gate_refuses_records_with_other_empty_fields() {
     }
 }
 
-/// Preflight admits a volume group on up to 64 candidate devices (the NBD
-/// device and 63 partitions) holding up to 64 logical volumes. The proof
+/// Preflight admits a volume group on up to 65 candidate devices (the NBD
+/// device and 64 partitions) holding up to 64 logical volumes. The proof
 /// taken after activation has to hold every one of them, the trusted record
 /// has to store it, and the later observers have to accept the same
 /// topology. Here every LV spans every partition PV and carries a name as
@@ -1055,7 +1055,7 @@ fn the_largest_inventory_preflight_admits_is_proven_and_recorded() {
         name
     };
     block("nbd3", "43:48\n".into());
-    let partitions: Vec<_> = (1..=63).map(partition).collect();
+    let partitions: Vec<_> = (1..=64).map(partition).collect();
     for index in 0..64 {
         let lv = if index == 0 {
             "data".to_string()
@@ -1091,12 +1091,12 @@ fn the_largest_inventory_preflight_admits_is_proven_and_recorded() {
     };
 
     let proof = recover::capture(&record, b"", &sysfs)
-        .expect("the proof holds what preflight admits: 64 devices and 64 logical volumes");
+        .expect("the proof holds what preflight admits: 65 devices and 64 logical volumes");
     record.recovery = Some(proof);
     let encoded = serde_json::to_value(&record).unwrap();
     assert_eq!(
         encoded["recovery"]["nodes"].as_array().map(Vec::len),
-        Some(128)
+        Some(129)
     );
     state.write(&record).unwrap();
     assert_eq!(state.read("pg").unwrap(), Some(record.clone()));
@@ -1105,9 +1105,9 @@ fn the_largest_inventory_preflight_admits_is_proven_and_recorded() {
         "recovery accepts the recorded topology"
     );
 
-    // A 65th candidate device is more than preflight admits, and more than
+    // A 66th candidate device is more than preflight admits, and more than
     // the proof is sized for.
-    partition(64);
+    partition(65);
     assert!(recover::capture(&record, b"", &sysfs).is_err());
 }
 

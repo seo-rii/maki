@@ -119,8 +119,8 @@ conditional checks; it does not discover or certify live identities.
 
 This path requires LVM2 support for `fullreport`, `--devices`, UUID selection,
 and complete activation mode. Unsupported options or report fields fail
-closed. The candidate inventory is limited to 64 devices (the NBD device and
-its partitions), the volume group to 64 logical volumes, hidden ones included,
+closed. The candidate inventory is limited to the NBD device and up to
+64 partitions, the volume group to 64 logical volumes, hidden ones included,
 and subprocess reports to 64 KiB. A larger inventory is refused before
 anything is activated; the recorded mapping proof holds every device and
 mapping within these limits.

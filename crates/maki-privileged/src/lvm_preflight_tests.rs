@@ -605,3 +605,38 @@ fn whole_device_pv_overlapping_a_partition_pv_is_rejected() {
     )
     .is_err());
 }
+
+#[test]
+fn discovery_counts_the_nbd_parent_separately_from_pv_partitions() {
+    let tree = Tree::new();
+    let class = tree.0.join("class");
+    let nbd = tree.0.join("block/nbd3");
+    std::fs::create_dir_all(nbd.join("holders")).unwrap();
+    std::fs::write(nbd.join("dev"), "43:0").unwrap();
+    std::fs::write(nbd.join("size"), "1024").unwrap();
+    std::fs::create_dir(&class).unwrap();
+    std::os::unix::fs::symlink(&nbd, class.join("nbd3")).unwrap();
+
+    for index in 1..=65 {
+        let name = format!("nbd3p{index}");
+        let part = nbd.join(&name);
+        std::fs::create_dir_all(part.join("holders")).unwrap();
+        std::fs::write(part.join("dev"), format!("43:{index}")).unwrap();
+        std::fs::write(part.join("partition"), index.to_string()).unwrap();
+        std::fs::write(part.join("start"), index.to_string()).unwrap();
+        std::fs::write(part.join("size"), "1").unwrap();
+        std::os::unix::fs::symlink(part, class.join(name)).unwrap();
+        if index >= 64 {
+            let found = discover_at(&class, "/dev/nbd3", |path| {
+                let name = path.file_name().unwrap();
+                let number = std::fs::read_to_string(class.join(name).join("dev"))?;
+                crate::detach::device_number(&number)
+            });
+            if index == 64 {
+                assert_eq!(found.unwrap().len(), 65);
+            } else {
+                assert!(found.is_err());
+            }
+        }
+    }
+}
