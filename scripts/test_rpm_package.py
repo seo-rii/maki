@@ -641,6 +641,12 @@ class RpmPackageTests(unittest.TestCase):
         self.assertEqual(previous.read_bytes(), b"previous package")
         self.assertEqual(query(output, "%{NAME}"), "maki")
 
+    def test_builds_with_a_space_in_the_temporary_directory(self):
+        directory = self.work / "RPM staging"
+        directory.mkdir()
+        self.environment["TMPDIR"] = str(directory)
+        self.assertEqual(query(self.build(), "%{NAME}"), "maki")
+
     def test_build_succeeds_with_restrictive_caller_umask(self):
         package = self.build(umask=0o077)
         for line in query(package, "[%{FILEMODES:octal} %{FILENAMES}\n]").splitlines():
