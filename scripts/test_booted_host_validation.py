@@ -1040,6 +1040,18 @@ class GuestPhases(unittest.TestCase):
         self.guest.pack(archive, [(logs, "logs", ())])
         self.assertTrue(archive.exists())
 
+    def test_a_failed_journal_is_packed_and_fails_collection(self):
+        archive = self.root / "diagnostics.tar.gz"
+        with quiet(), mock.patch.object(self.guest, "ARCHIVE", archive), \
+                mock.patch.object(self.guest, "collect_members", return_value=[(self.guest.RESULTS, "results", ())]), \
+                mock.patch.object(self.guest.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], code) for code in (0, 1, 0)]) as commands:
+            self.assertEqual(self.guest.collect("debian12"), 1)
+        self.assertEqual(commands.call_count, 3)
+        with tarfile.open(archive) as members:
+            self.assertIn("results/journal/kernel.log", members.getnames())
+
+
     def test_the_package_the_snapshot_and_the_builds_are_left_out(self):
         run = self.root / "run"
         run.mkdir()
