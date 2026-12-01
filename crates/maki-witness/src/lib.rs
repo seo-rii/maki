@@ -1002,6 +1002,19 @@ fn serialize_frame(value: &impl Serialize) -> io::Result<SecretBuffer> {
             if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
                 return Err(invalid("witness serialization exceeds frame limit"));
             }
+            let required = self.0.len() + bytes.len();
+            if required > self.0.capacity() {
+                // Keep both allocations guarded while copying. Capacity doubles for
+                // fragmented JSON, or jumps directly to fit a large serializer write.
+                let capacity = required
+                    .max(self.0.capacity().saturating_mul(2))
+                    .min(MAX_FRAME_BYTES);
+                let mut grown = allocate(capacity)?;
+                grown
+                    .try_extend_from_slice(self.0.expose())
+                    .map_err(|_| invalid("witness frame exceeds reserved capacity"))?;
+                self.0 = grown;
+            }
             self.0
                 .try_extend_from_slice(bytes)
                 .map_err(|_| invalid("witness serialization exceeds frame limit"))?;
@@ -1011,10 +1024,11 @@ fn serialize_frame(value: &impl Serialize) -> io::Result<SecretBuffer> {
             Ok(())
         }
     }
-    let mut output = Bounded(
-        SecretBuffer::with_capacity(MAX_FRAME_BYTES)
-            .map_err(|_| io::Error::other("witness frame allocation failed"))?,
-    );
+    fn allocate(capacity: usize) -> io::Result<SecretBuffer> {
+        SecretBuffer::with_capacity(capacity)
+            .map_err(|_| io::Error::other("witness frame allocation failed"))
+    }
+    let mut output = Bounded(allocate(128)?);
     serde_json::to_writer(&mut output, value)
         .map_err(|_| invalid("witness serialization failed or exceeded frame limit"))?;
     Ok(output.0)
@@ -1068,6 +1082,28 @@ mod tests {
         ] {
             assert_eq!(socket_error(io::Error::from(kind)).kind(), kind);
         }
+    }
+
+    #[test]
+    fn witness_frame_allocation_tracks_the_encoded_size() {
+        let request = WireRequest {
+            version: WIRE_VERSION,
+            id: Uuid::nil(),
+            request: "inspect",
+        };
+        let encoded = serialize_frame(&request).unwrap();
+        assert_eq!(encoded.expose(), serde_json::to_vec(&request).unwrap());
+        assert!(
+            encoded.capacity() <= 256,
+            "reserved {} bytes for {} JSON bytes",
+            encoded.capacity(),
+            encoded.len()
+        );
+        let at_limit = serialize_frame(&"x".repeat(MAX_FRAME_BYTES - 2)).unwrap();
+        assert_eq!(at_limit.len(), MAX_FRAME_BYTES);
+        assert_eq!(at_limit.expose()[0], b'"');
+        assert_eq!(at_limit.expose()[MAX_FRAME_BYTES - 1], b'"');
+        assert!(serialize_frame(&"x".repeat(MAX_FRAME_BYTES - 1)).is_err());
     }
 
     #[test]

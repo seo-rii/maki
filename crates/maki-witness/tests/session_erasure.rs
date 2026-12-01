@@ -9,6 +9,7 @@ use maki_witness::{Client, ClientOptions, Principal, Server, ServerOptions, TlsF
 struct Observer;
 static OBSERVE: AtomicBool = AtomicBool::new(false);
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
+static REQUEST_BYTE: AtomicUsize = AtomicUsize::new(0);
 static GUARDED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 const KEY_BYTES: &[u8] = &[171; 32];
 const KEY_JSON: &[u8] = b"[171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171,171]";
@@ -28,8 +29,14 @@ unsafe impl GlobalAlloc for Observer {
             {
                 RETAINED.fetch_add(1, Ordering::SeqCst);
             }
-            if layout.size() == 64 * 1024 && bytes.iter().all(|value| *value == 0) {
-                GUARDED_FRAMES.fetch_add(1, Ordering::SeqCst);
+            // The handler borrows its JSON directly from the incoming frame.
+            // Identify that allocation by address, regardless of its capacity.
+            let start = pointer.addr();
+            if (start..start + layout.size()).contains(&REQUEST_BYTE.load(Ordering::SeqCst)) {
+                REQUEST_BYTE.store(0, Ordering::SeqCst);
+                if bytes.iter().all(|value| *value == 0) {
+                    GUARDED_FRAMES.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
         unsafe { System.dealloc(pointer, layout) }
@@ -82,10 +89,14 @@ fn session_capability_and_tls_frames_are_erased_on_success_and_rejected_requests
         tls: writer_files,
     })
     .unwrap();
+    let observe_request = move |role, json: &[u8]| {
+        REQUEST_BYTE.store(json.as_ptr().addr(), Ordering::SeqCst);
+        handler(role, json)
+    };
     let worker = std::thread::spawn(move || {
         for _ in 0..3 {
             let (socket, _) = listener.accept().unwrap();
-            server.handle_connection(socket, handler.as_ref()).unwrap();
+            server.handle_connection(socket, &observe_request).unwrap();
         }
     });
     OBSERVE.store(true, Ordering::SeqCst);
@@ -121,8 +132,9 @@ fn session_capability_and_tls_frames_are_erased_on_success_and_rejected_requests
     worker.join().unwrap();
     drop(client);
     OBSERVE.store(false, Ordering::SeqCst);
-    assert!(
-        GUARDED_FRAMES.load(Ordering::SeqCst) >= 3,
+    assert_eq!(
+        GUARDED_FRAMES.load(Ordering::SeqCst),
+        3,
         "actual protected framing allocations were observed"
     );
     assert_eq!(
