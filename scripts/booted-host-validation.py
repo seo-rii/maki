@@ -45,6 +45,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -307,7 +308,8 @@ def ssh_command(work, remote, connect_timeout=10):
 
 def qemu_pid(work):
     try:
-        return int((work / "qemu.pid").read_text(encoding="ascii").strip())
+        pid = int((work / "qemu.pid").read_text(encoding="ascii").strip())
+        return pid if pid > 0 else None
     except (OSError, ValueError):
         return None
 
@@ -468,6 +470,33 @@ def copy_out(work, remote, local, timeout=180):
     return status
 
 
+def signal_qemu(work, pid, sig):
+    """Use a stable process handle after checking this guest's command line."""
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    except (AttributeError, OSError) as error:
+        say(f"cannot open a process handle for QEMU PID {pid}: {error}")
+        return False
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if (os.path.basename(args[0]) != b"qemu-system-x86_64"
+                or b"-pidfile" not in args or args.index(b"-pidfile") + 1 >= len(args)
+                or Path(os.fsdecode(args[args.index(b"-pidfile") + 1])).resolve() != (work / "qemu.pid").resolve()):
+            say(f"PID {pid} no longer identifies the QEMU guest in {work}")
+            return False
+        signal.pidfd_send_signal(descriptor, sig)
+        return True
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (AttributeError, OSError) as error:
+        say(f"could not signal QEMU PID {pid}: {error}")
+        return False
+    finally:
+        os.close(descriptor)
+
+
 def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
     """Power the guest off; kill QEMU if it does not stop within `timeout`."""
     pid = qemu_pid(work)
@@ -483,12 +512,13 @@ def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
         say("the guest powered off")
         return True
     say(f"the guest did not power off within {timeout} s: killing QEMU (PID {pid})")
-    os.kill(pid, 15)
+    if not signal_qemu(work, pid, signal.SIGTERM):
+        return False
     for _ in range(20):
         if not alive(pid):
             return False
         time.sleep(0.5)
-    os.kill(pid, 9)
+    signal_qemu(work, pid, signal.SIGKILL)
     return False
 
 
