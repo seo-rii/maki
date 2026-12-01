@@ -2044,7 +2044,9 @@ fn execute_with_options(
 
     let mut activation_identity = None;
     let mut activation_attempted = false;
-    let mut next = 0;
+    // Allocation already loaded the module before looking for a free device.
+    let mut next =
+        usize::from(allocated && matches!(plan.steps.first(), Some(PlannedStep::ModprobeNbd)));
     while next < plan.steps.len() {
         // A copy: the connect step can move the plan to another device.
         let step = &plan.steps[next].clone();

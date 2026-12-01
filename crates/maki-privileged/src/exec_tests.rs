@@ -1320,6 +1320,15 @@ fn new_auto_and_fixed_attachments_record_and_verify_the_kernel_identifier() {
         let mut request = request();
         request.nbd_device = device.into();
         execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+        assert_eq!(
+            system
+                .steps
+                .iter()
+                .filter(|step| **step == "modprobe-nbd")
+                .count(),
+            1,
+            "{device}"
+        );
         let record = state.read("pg").unwrap().unwrap();
         assert_eq!(record.device, "/dev/nbd3");
         assert_eq!(record.attachment.volume_uuid, request.volume_uuid);
