@@ -1603,7 +1603,7 @@ impl Backing for RollbackBacking {
         Ok(())
     }
     fn create_dir_all(&self, name: &str) -> io::Result<()> {
-        validate_name(name, true)?;
+        validate_name(name, false)?;
         let mut state = self.state.lock();
         state.check()?;
         let mut prefix = String::new();
