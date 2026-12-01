@@ -584,6 +584,17 @@ class RunAndFinish(unittest.TestCase):
             status = self.driver.run(self.work, ["sleep", "100"], timeout=1)
         self.assertEqual(status, 124)
 
+    def test_local_archive_error_keeps_console_and_stops_guest(self):
+        (self.work / "qemu.pid").write_text(str(os.getpid()))
+        output = self.stubs.root / "logs"
+        with quiet(), mock.patch.object(self.driver, "run", return_value=0), \
+                mock.patch.object(self.driver, "copy_out", side_effect=OSError("no space")), \
+                mock.patch.object(self.driver, "stop", return_value=True) as stop:
+            self.assertEqual(self.driver.finish(self.work, output), 1)
+        stop.assert_called_once_with(self.work, timeout=120)
+        self.assertTrue((output / "console.log").is_file())
+
+
     def test_finish_keeps_the_guests_logs_and_console_and_never_a_key_or_the_seed(self):
         qemu = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(qemu.kill)
