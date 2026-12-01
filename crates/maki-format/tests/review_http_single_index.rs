@@ -11,6 +11,9 @@ fn config(index_path: Option<&str>) -> VolumeConfig {
             r#"
 [crypto.http.{operation}]
 path = "/{operation}"
+[crypto.http.{operation}.body.fields]
+"/data" = {{ source = "payload", encoding = "base64" }}
+"/unit" = {{ source = "unit_index" }}
 [crypto.http.{operation}.response]
 data_path = "/data"
 {index}
@@ -111,4 +114,34 @@ fn review_raw_response_budget_ignores_json_mappings() {
         op.response.as_mut().unwrap().response_type = "raw".into();
     }
     cfg.validate().unwrap();
+}
+
+#[test]
+fn single_response_echo_requires_a_unit_index_in_the_request() {
+    for encrypt in [true, false] {
+        for mode in ["omitted", "raw", "payload-only"] {
+            let mut cfg = config(Some("/unit"));
+            let http = cfg.crypto.http.as_mut().unwrap();
+            let op = if encrypt {
+                http.encrypt.as_mut()
+            } else {
+                http.decrypt.as_mut()
+            }
+            .unwrap();
+            match mode {
+                "omitted" => op.body = None,
+                "raw" => op.body.as_mut().unwrap().body_type = "raw".into(),
+                _ => {
+                    op.body.as_mut().unwrap().fields.remove("/unit");
+                }
+            }
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unit_index"),
+                "{mode}"
+            );
+        }
+    }
 }
