@@ -198,6 +198,9 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     for actual, expected, what in checks:
         if actual != expected:
             fail(f"{what} is {actual!r}, expected {expected!r}")
+    expected_version = rf"{re.escape(version)}~rc\+rev[1-9][0-9]*\.git{commit[:12]}"
+    if not isinstance(package_version, str) or not re.fullmatch(expected_version, package_version):
+        fail(f"package version {package_version!r} does not identify {version} at {commit}")
     if not rpm_label:
         fail("the RPM bundle does not record its distribution tag (%{dist})")
     label = tag[1:]

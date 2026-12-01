@@ -651,6 +651,19 @@ class Assembly(unittest.TestCase):
                 self.assertTrue(result.stderr.startswith("release-assets: "), result.stderr)
                 self.assertFalse(notes.exists())
 
+    def test_matching_bundle_versions_must_identify_the_requested_source(self):
+        for index, version in enumerate(("0.8.0~rc+rev7.git0123456789ab",
+                                         "0.1.0~rc+rev7.gitffffffffffff",
+                                         "0.1.0~rc+rev0.git0123456789ab")):
+            with self.subTest(version=version):
+                self.deb_manifest["package"]["version"] = version
+                self.rpm_manifest["package"]["version"] = version
+                result, output, notes, *_ = self.assemble(name=f"version-{index}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("does not identify", result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse(notes.exists())
+
     def test_the_dispatched_commit_and_tag_must_match_the_bundles(self):
         result, *_ = self.assemble(commit=OTHER, name="commit")
         self.assertNotEqual(result.returncode, 0)
