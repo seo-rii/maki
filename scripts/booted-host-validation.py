@@ -385,11 +385,15 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
         if remaining <= 0:
             raise SystemExit(f"SSH did not answer within {timeout} s; the console's last lines:\n"
                              + console_tail(work))
-        probe = subprocess.run(ssh_command(work, "true"), capture_output=True, text=True,
-                               timeout=max(30, min(remaining, 60)))
-        if probe.returncode == 0:
-            break
-        sleep(interval)
+        try:
+            probe = subprocess.run(ssh_command(work, "true"), capture_output=True, text=True,
+                                   timeout=min(remaining, 60))
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            if probe.returncode == 0:
+                break
+        sleep(max(0, min(interval, deadline - clock())))
     say(f"SSH answered after {clock() - began:.0f} s")
     # cloud-init restarts sshd after it has applied ssh_pwauth, so a
     # connection can drop (255) before it is done: ask again until the
