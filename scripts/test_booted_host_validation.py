@@ -612,6 +612,23 @@ class RunAndFinish(unittest.TestCase):
         self.assertIn("console.log", [entry.name for entry in output.iterdir()])
         self.assertEqual(self.stubs.calls("ssh"), [])
 
+    def test_poweroff_request_uses_the_shutdown_budget(self):
+        clock = FakeClock()
+        killed = []
+        def poweroff(*args, **options):
+            self.assertEqual(options["host_timeout"], 2)
+            clock.sleep(2)
+            return 255
+
+        with quiet(), mock.patch.object(self.driver, "qemu_pid", return_value=345), \
+                mock.patch.object(self.driver, "alive", side_effect=lambda pid: not killed), \
+                mock.patch.object(self.driver, "run", side_effect=poweroff), \
+                mock.patch.object(self.driver.os, "kill", side_effect=lambda *args: killed.append(args)):
+            self.assertFalse(self.driver.stop(self.work, 2, clock, clock.sleep))
+        self.assertEqual(clock(), 2)
+        self.assertEqual(killed, [(345, 15)])
+
+
     def test_a_guest_that_does_not_power_off_is_killed(self):
         qemu = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(qemu.kill)
