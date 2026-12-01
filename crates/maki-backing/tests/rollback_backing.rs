@@ -285,6 +285,10 @@ fn namespace_lookups_distinguish_files_from_missing_ancestors() {
         return;
     };
     let backing = RollbackBacking::create(root.path(), witness.path(), 4096).unwrap();
+    assert_eq!(
+        backing.create_dir_all("").unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
     backing.create_dir_all("dir").unwrap();
     backing.open("dir/file", true).unwrap();
     assert_eq!(
