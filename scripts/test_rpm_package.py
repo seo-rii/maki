@@ -405,8 +405,8 @@ class RpmPackageTests(unittest.TestCase):
     def test_scriptlets_create_users_and_directories_and_never_touch_a_service(self):
         package = self.build()
         post = scriptlet(package, "POSTIN")
-        self.assertIn("systemd-sysusers /usr/lib/sysusers.d/maki.conf", post)
-        self.assertIn("systemd-tmpfiles --create /usr/lib/tmpfiles.d/maki.conf", post)
+        self.assertIn("systemd-sysusers maki.conf", post)
+        self.assertIn("systemd-tmpfiles --create maki.conf", post)
         self.assertIn("daemon-reload", post)
         self.assertIn("daemon-reload", scriptlet(package, "POSTUN"))
         self.assertRegex(scriptlet(package, "POSTUN"), r'"\$1" -eq 0', "reload only on erase")
