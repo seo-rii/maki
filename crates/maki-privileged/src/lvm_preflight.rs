@@ -21,7 +21,7 @@ use crate::state::BoundDeviceRecord;
 
 /// Candidate block devices of one attachment: the NBD device and its
 /// partitions.
-pub(super) const MAX_DEVICES: usize = 64;
+pub(super) const MAX_DEVICES: usize = 1 + crate::config::MAX_LVM_PVS;
 /// Logical volumes of the volume group, hidden ones included. Activation
 /// leaves at most one verified mapping per LV: `verify_mappings` accepts a
 /// mapping only under the exact device-mapper name of a reported LV, and
