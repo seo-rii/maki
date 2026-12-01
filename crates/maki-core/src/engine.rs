@@ -2292,9 +2292,16 @@ fn spawn_checkpoint_worker(
             // Keep the original retry deadline when parking after that wake.
             let remaining = weak
                 .upgrade()
-                .and_then(|inner| *inner.checkpoint_retry_at.lock())
-                .map(|deadline| deadline.saturating_sub(clock.now()))
-                .filter(|delay| !delay.is_zero())
+                .and_then(|inner| {
+                    let mut retry = inner.checkpoint_retry_at.lock();
+                    let delay = (*retry)?.saturating_sub(clock.now());
+                    if delay.is_zero() {
+                        // Consume a due timer even if an independent checkpoint
+                        // already cleared the work. Otherwise an idle worker spins.
+                        *retry = None;
+                    }
+                    Some(delay)
+                })
                 .unwrap_or(interval);
             let sleep = clock.sleep(remaining.min(interval));
             tokio::select! {
