@@ -270,22 +270,35 @@ fn wait_nbd_ready(step: &str, device: &str) -> Result<(), ExecError> {
         });
     };
     let size_path = format!("/sys/block/nbd{n}/size");
-    let started = Instant::now();
-    loop {
+    let ready = poll_nbd_ready(&mut RealClock, || {
         let size: u64 = std::fs::read_to_string(&size_path)
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        if size > 0 && nbd_connected(device) {
-            return Ok(());
+        size > 0 && nbd_connected(device)
+    });
+    if ready {
+        Ok(())
+    } else {
+        Err(ExecError::Step {
+            step: step.to_string(),
+            message: format!("{device} did not become ready within {NBD_READY_TIMEOUT:?}"),
+        })
+    }
+}
+
+fn poll_nbd_ready(clock: &mut impl Clock, mut ready: impl FnMut() -> bool) -> bool {
+    let started = clock.now();
+    loop {
+        let observed = ready();
+        let elapsed = clock.now().duration_since(started);
+        if observed {
+            return elapsed <= NBD_READY_TIMEOUT;
         }
-        if started.elapsed() > NBD_READY_TIMEOUT {
-            return Err(ExecError::Step {
-                step: step.to_string(),
-                message: format!("{device} did not become ready within {NBD_READY_TIMEOUT:?}"),
-            });
+        if elapsed >= NBD_READY_TIMEOUT {
+            return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        clock.sleep(Duration::from_millis(100).min(NBD_READY_TIMEOUT - elapsed));
     }
 }
 
