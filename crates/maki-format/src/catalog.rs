@@ -57,7 +57,7 @@ impl ShardCatalog {
 
     /// Largest encoded size of a catalog listing at most `shards` shards.
     pub fn max_encoded_len(shards: u64) -> u64 {
-        ENCODED_FIXED_BYTES + shards.saturating_mul(8)
+        ENCODED_FIXED_BYTES + shards.min(MAX_SHARDS) * 8
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
