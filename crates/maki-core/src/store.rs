@@ -613,7 +613,7 @@ impl SlotStore {
                     "shard {idx}: allocation map size mismatch"
                 )));
             }
-            if (0..addressable_units(&geometry, idx)).any(|in_shard| alloc.get(in_shard)) {
+            if alloc.any_set(addressable_units(&geometry, idx)) {
                 return Err(CoreError::Corrupt(format!(
                     "shard {idx}: data file missing: the loaded catalog copy does not name the \
                      shard, but its allocation map lists written slots"
@@ -717,7 +717,7 @@ impl SlotStore {
                 u64::from(SLOT_HEADER_SIZE)
             };
             let never_written = adopted.contains(&shard_idx)
-                && !(0..in_device).any(|in_shard| alloc.get(in_shard))
+                && !alloc.any_set(in_device)
                 && !holds_written_slot(
                     &geometry,
                     data.as_ref(),
