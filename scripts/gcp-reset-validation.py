@@ -439,6 +439,7 @@ class RemoteProcess:
     def __init__(self, command, directory, token, cycle):
         directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.token, self.cycle = token, cycle
+        self.ready_boot_id = None
         self.buffer, self.total = bytearray(), 0
         self.stdout_log = open(directory / "stdout.log", "xb")
         self.stderr_log = open(directory / "stderr.log", "xb")
@@ -502,10 +503,14 @@ class RemoteProcess:
 
     def expect(self, event, timeout):
         frame = self.event(timeout)
+        if self.ready_boot_id is not None and frame["boot_id"] != self.ready_boot_id:
+            raise ValueError("guest SSH boot identity changed after READY")
         if frame["event"] == "error":
             raise RuntimeError("guest failed: " + str(frame.get("message", "unknown"))[:2048])
         if frame["event"] != event:
             raise ValueError(f"expected {event}, received {frame['event']}")
+        if event == "ready":
+            self.ready_boot_id = frame["boot_id"]
         return frame
 
     def wait_after_reset(self, timeout):
@@ -676,8 +681,6 @@ def campaign(args):
                     process.wait_clean(args.timeout)
                 else:
                     ack = process.expect("ack", args.timeout)
-                    if ack["boot_id"] != current_boot:
-                        raise ValueError("ACK boot identity changed")
                     record_ack(ledger, ack, cycle, args.profile, token=token)
                     entry["acked_units"] = 16
                     entry["mode"] = mode_for_cycle(cycle)
