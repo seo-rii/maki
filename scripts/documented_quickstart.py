@@ -158,16 +158,13 @@ def without_heredoc_bodies(block):
 # The `&&` and `||` lists the guides hold below a block's own level, as
 # `declare -f` prints them (stripped), by the label of their block. Each was
 # read, and handles its own failure where it is: `wait_stopped`'s returns
-# give the function's status to its caller, and the unmount check's
-# alternative is what that step reports. Any other list below a block's
+# give the function's status to its caller. Any other list below a block's
 # level is refused: read a new one and add it here, or reword the block.
 DEEPER_LISTS = {
     ("quickstart.md, 7. Planned stop with a durability acknowledgement, block 1",
      'state=$(systemctl show -P ActiveState "$unit") || return 1;'),
     ("quickstart.md, 7. Planned stop with a durability acknowledgement, block 1",
      '[ -n "$pending" ] || return 0;'),
-    ("quickstart.md, 7. Planned stop with a durability acknowledgement, block 1",
-     'findmnt /srv/demo || echo "unmounted"'),
 }
 
 

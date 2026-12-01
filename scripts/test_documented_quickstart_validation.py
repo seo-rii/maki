@@ -326,8 +326,7 @@ class UnguardedLists(unittest.TestCase):
     def test_the_allow_list_is_the_guides_lists_below_the_block_level(self):
         # Below a block's level (here-document bodies, which run in a shell
         # of their own under `set -euo pipefail`, left out) the guides hold
-        # only wait_stopped's returns and the unmount check's alternative,
-        # each its own handling, and the allow-list names exactly those: a
+        # only wait_stopped's early returns. The allow-list names those: a
         # new one must be read and added, or the block reworded, and one the
         # guides no longer hold must go.
         bash = shutil.which("bash")
@@ -344,7 +343,6 @@ class UnguardedLists(unittest.TestCase):
         self.assertEqual(deeper, [
             (step7, 'state=$(systemctl show -P ActiveState "$unit") || return 1;'),
             (step7, '[ -n "$pending" ] || return 0;'),
-            (step7, 'findmnt /srv/demo || echo "unmounted"'),
         ])
         self.assertEqual(self.driver.DEEPER_LISTS, set(deeper))
 

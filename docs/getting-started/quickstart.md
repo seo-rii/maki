@@ -217,12 +217,20 @@ wait_stopped() {
         sleep 1
     done
 }
+# util-linux mountpoint returns 32 only for a path that is not a mountpoint.
+is_unmounted() {
+    if mountpoint -- "$1"; then
+        return 1
+    else
+        [ "$?" -eq 32 ]
+    fi
+}
 maki-attach verify --volume demo &&
     umount -- /srv/demo &&
     maki drain /etc/maki/volumes/demo.toml &&
     systemctl stop maki-workload@demo.target &&
 wait_stopped maki-attach@demo.service maki@demo.service &&
-    { findmnt /srv/demo || echo "unmounted"; } &&
+    is_unmounted /srv/demo &&
     maki check /etc/maki/volumes/demo.toml --deep
 ```
 

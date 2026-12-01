@@ -50,6 +50,26 @@ systemctl() {
                 self.assertEqual(subprocess.run(["bash", "-c", script], capture_output=True,
                                                 timeout=5).returncode, 1)
 
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_quickstart_only_checks_an_explicitly_unmounted_volume(self):
+        block, = (block for block in bash_blocks(STOP_GUIDES[1].read_text())
+                  if "wait_stopped()" in block)
+        stubs = """
+maki-attach() { return 0; }
+umount() { return 0; }
+systemctl() { if [ "$1" = show ]; then echo inactive; fi; }
+findmnt() { return "$PROBE_STATUS"; }
+mountpoint() { return "$PROBE_STATUS"; }
+maki() { if [ "$1" = check ]; then echo CHECKED; fi; }
+"""
+        for status in (0, 32, 1, 127):
+            with self.subTest(status=status):
+                result = subprocess.run(["bash", "-c", stubs + block],
+                                        env={**os.environ, "PROBE_STATUS": str(status)},
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual("CHECKED" in result.stdout.splitlines(), status == 32)
+                self.assertEqual(result.returncode == 0, status == 32)
+
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "nbdkit", "nbdcopy", "nbdinfo")),
                          "requires local NBD userspace tools")
     def test_rootless_smoke_checks_only_tested_extent_and_propagates_failure(self):
