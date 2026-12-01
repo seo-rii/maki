@@ -10,7 +10,7 @@
 
 use serde::Deserialize;
 
-use crate::plan::{AttachRequest, LvmIdentityPins, AUTO_NBD_DEVICE};
+use crate::plan::{AttachRequest, LvmIdentityPins, AUTO_NBD_DEVICE, BOUND_DEVICE_RECORD_DIR};
 
 const MAX_LVM_PVS: usize = 64;
 
@@ -124,6 +124,11 @@ impl AttachConfig {
             return Err(ConfigError::Invalid(
                 "mountpoint cannot be the nbd_socket path or a directory beneath it".into(),
             ));
+        }
+        if path_at_or_below(BOUND_DEVICE_RECORD_DIR, &request.mountpoint) {
+            return Err(ConfigError::Invalid(format!(
+                "mountpoint would hide the attachment record directory {BOUND_DEVICE_RECORD_DIR}"
+            )));
         }
         #[cfg(target_os = "linux")]
         check_mountpoint_path(&request.mountpoint)?;
