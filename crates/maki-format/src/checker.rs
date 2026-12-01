@@ -260,8 +260,11 @@ fn check_allocation_map(
 ) -> Result<bool, FormatError> {
     let store = AbStore::new(layout::shard_alloc_a(shard), layout::shard_alloc_b(shard))
         .with_max_len(AllocationMap::encoded_len(units));
-    let (map_units, copies) = store
-        .load_with_copy_count_by::<AllocationMap, _>(backing, AllocationMap::decode_geometry)?;
+    let (map_units, copies) = store.load_with_copy_count_by::<AllocationMap, _>(
+        backing,
+        AllocationMap::decode_geometry,
+        |&found| found == units,
+    )?;
     match map_units {
         Some(found) if found != units => report.errors.push(format!(
             "shard {shard}: allocation map covers {found} units, geometry says {units}"
@@ -315,8 +318,11 @@ fn check_discard_map(
         layout::shard_discard_b(shard),
     )
     .with_max_len(AllocationMap::encoded_len(units));
-    let (map_units, copies) = discard_ab
-        .load_with_copy_count_by::<AllocationMap, _>(backing, AllocationMap::decode_geometry)?;
+    let (map_units, copies) = discard_ab.load_with_copy_count_by::<AllocationMap, _>(
+        backing,
+        AllocationMap::decode_geometry,
+        |&found| found == units,
+    )?;
     let Some(found) = map_units else {
         report
             .errors

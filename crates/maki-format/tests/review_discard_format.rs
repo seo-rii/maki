@@ -191,3 +191,39 @@ fn checker_warns_about_a_missing_catalog_mirror_after_the_initial_generation() {
     backing.remove(layout::SHARD_CATALOG_A).unwrap();
     assert!(warning());
 }
+
+#[test]
+fn checker_counts_only_geometry_compatible_map_copies() {
+    let backing = MemBacking::new();
+    init::create_volume_with_discard(&backing, sb()).unwrap();
+    let units = sb().geometry.units_per_shard();
+    catalog_shard(&backing, units, true);
+    for (label, store) in [
+        (
+            "allocation",
+            AbStore::new(layout::shard_alloc_a(0), layout::shard_alloc_b(0)),
+        ),
+        (
+            "discard",
+            AbStore::new(layout::shard_discard_a(0), layout::shard_discard_b(0)),
+        ),
+    ] {
+        store
+            .store(&backing, &mut AllocationMap::new(units - 1))
+            .unwrap();
+        let report = check_volume(&backing).unwrap();
+        assert!(report
+            .errors
+            .iter()
+            .any(|msg| msg.contains(&format!("{label} map covers"))));
+        store
+            .store(&backing, &mut AllocationMap::new(units))
+            .unwrap();
+        let report = check_volume(&backing).unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|msg| msg.contains(&format!("{label} map has one valid copy"))));
+    }
+}
