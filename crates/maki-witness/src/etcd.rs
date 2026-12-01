@@ -263,7 +263,10 @@ impl EtcdStore {
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
         let response = store.post(endpoint, "/v3/kv/txn", &body, remaining(deadline)?)?;
-        if !created(&response) {
+        if let Transaction::Compared(range) = transaction(&response)? {
+            store
+                .snapshot(range)?
+                .ok_or_else(|| corrupt("etcd enrollment comparison returned no existing state"))?;
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "etcd witness initialization comparison failed",
@@ -435,11 +438,6 @@ fn answer(bytes: &[u8], cluster_id: u64) -> io::Result<Value> {
         ));
     }
     Ok(value)
-}
-
-/// Whether the answer to the creating transaction says it put the state.
-fn created(response: &Value) -> bool {
-    response.get("succeeded").and_then(Value::as_bool) == Some(true)
 }
 
 /// What etcd's answer to a compare-and-put transaction says.
@@ -620,7 +618,7 @@ pub(crate) mod fuzzing {
                 }
                 Err(_) => false,
             },
-            _ => created(&response),
+            _ => matches!(transaction(&response), Ok(Transaction::Committed)),
         }
     }
 
