@@ -188,12 +188,22 @@ unsafe extern "C" fn config(key: *const c_char, value: *const c_char) -> c_int {
                 diagnostic!("maki-nbdkit: config=<path> must be valid UTF-8");
                 return -1;
             };
-            // nbdkit can change directory between config and after_fork.
-            let path = match std::path::absolute(path) {
-                Ok(path) => path,
-                Err(error) => {
-                    diagnostic!("maki-nbdkit: resolving config path: {error}");
-                    return -1;
+            if path.is_empty() {
+                diagnostic!("maki-nbdkit: config path is empty");
+                return -1;
+            }
+            // nbdkit can change directory between config and after_fork. Join
+            // the original spelling: a terminal /. still requires a directory.
+            let path = std::path::Path::new(path);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                match std::env::current_dir() {
+                    Ok(directory) => directory.join(path),
+                    Err(error) => {
+                        diagnostic!("maki-nbdkit: resolving config path: {error}");
+                        return -1;
+                    }
                 }
             };
             *CONFIG_PATH.lock() = Some(path);
@@ -712,14 +722,18 @@ mod tests {
     #[test]
     fn config_keeps_the_original_path_across_daemonization() {
         let before = CONFIG_PATH.lock().take();
-        let status = unsafe { config(c"config".as_ptr(), c"relative-volume.toml".as_ptr()) };
+        // A trailing /. requires a directory. Anchoring must not turn it into a
+        // valid regular-file path. Path equality normalizes this case, so
+        // compare the OS strings as they will be passed to open.
+        let status = unsafe { config(c"config".as_ptr(), c"relative-volume.toml/.".as_ptr()) };
         let stored = CONFIG_PATH.lock().clone().unwrap();
         assert_eq!(status, 0);
         assert_eq!(
-            std::path::Path::new(&stored),
+            stored.as_os_str(),
             std::env::current_dir()
                 .unwrap()
-                .join("relative-volume.toml")
+                .join("relative-volume.toml/.")
+                .as_os_str()
         );
         let status = unsafe { config(c"config".as_ptr(), c"/tmp/\xff.toml".as_ptr()) };
         assert_eq!(status, -1);
