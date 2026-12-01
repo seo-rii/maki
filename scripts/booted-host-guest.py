@@ -526,6 +526,17 @@ def excluded(name, *prefixes):
 PRIVATE_KEY = b"PRIVATE KEY-----"
 
 
+def contains_private_key(path):
+    overlap = b""
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(64 * 1024), b""):
+            data = overlap + chunk
+            if PRIVATE_KEY in data:
+                return True
+            overlap = data[-(len(PRIVATE_KEY) - 1):]
+    return False
+
+
 def pack(archive, members):
     """Write `archive` from (path, name in archive, excluded names) triples.
     A file that holds a private key (a PEM or OpenSSH armour line) stops the
@@ -541,7 +552,7 @@ def pack(archive, members):
                     if relative and excluded(relative, *leave_out):
                         return None
                     source = path / relative if relative else path
-                    if info.isfile() and PRIVATE_KEY in source.read_bytes():
+                    if info.isfile() and contains_private_key(source):
                         raise SystemExit(f"{source} holds a private key: refusing to collect it")
                     return info
 
