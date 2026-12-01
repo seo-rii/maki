@@ -65,16 +65,19 @@ impl EngineControlBackend {
     fn crypto_json(&self) -> Value {
         match &self.crypto_stats {
             None => json!({ "batched": false, "endpoints": self.endpoints_json() }),
-            Some(s) => json!({
-                "batched": true,
-                "pending_items": s.pending_items(),
-                "pending_bytes": s.pending_bytes(),
-                "inflight_batches": s.inflight_batches(),
-                "batches_total": s.batches_total(),
-                "batched_items_total": s.batched_items_total(),
-                "coalesced_batches_total": s.coalesced_batches_total(),
-                "endpoints": self.endpoints_json(),
-            }),
+            Some(s) => {
+                let (pending_items, pending_bytes) = s.pending();
+                json!({
+                    "batched": true,
+                    "pending_items": pending_items,
+                    "pending_bytes": pending_bytes,
+                    "inflight_batches": s.inflight_batches(),
+                    "batches_total": s.batches_total(),
+                    "batched_items_total": s.batched_items_total(),
+                    "coalesced_batches_total": s.coalesced_batches_total(),
+                    "endpoints": self.endpoints_json(),
+                })
+            }
         }
     }
 
@@ -182,7 +185,7 @@ impl ControlBackend for EngineControlBackend {
         let (pending_items, pending_bytes) = self
             .crypto_stats
             .as_ref()
-            .map(|s| (s.pending_items(), s.pending_bytes()))
+            .map(|s| s.pending())
             .unwrap_or_default();
         let (inflight_rpcs, inflight_bytes) = self
             .endpoints
