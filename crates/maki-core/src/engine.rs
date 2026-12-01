@@ -647,6 +647,11 @@ impl Engine {
         let supports_discard = volume.supports_discard();
         let superblock = volume.superblock().clone();
         let geometry = superblock.geometry.clone();
+        if options.limits.max_active_callbacks == 0 {
+            return Err(AttachError::Config(
+                "max_active_callbacks must allow at least one callback".into(),
+            ));
+        }
         let required_pending = maki_format::journal::max_record_len(geometry.max_ciphertext_size);
         if options.checkpoint.max_pending_bytes < required_pending {
             return Err(AttachError::Config(format!(

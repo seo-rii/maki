@@ -402,3 +402,21 @@ async fn followup_first_attach_verifies_new_canary_before_publication() {
         "do not persist an unverified canary"
     );
 }
+
+#[tokio::test]
+async fn attach_rejects_an_empty_callback_budget_before_binding_the_canary() {
+    let backing = fresh();
+    let mut opts = options(None);
+    opts.limits.max_active_callbacks = 0;
+    let result = Engine::attach(backing.process(), key(KEY_A), opts).await;
+    assert!(
+        matches!(result, Err(AttachError::Config(reason)) if reason.contains("max_active_callbacks"))
+    );
+    assert!(!canary_present(&backing));
+    let mut opts = options(None);
+    opts.limits.max_active_callbacks = 1;
+    let engine = Engine::attach(backing.process(), key(KEY_A), opts)
+        .await
+        .unwrap();
+    engine.write(0, &data(1), true).await.unwrap();
+}
