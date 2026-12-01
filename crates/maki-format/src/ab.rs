@@ -116,26 +116,38 @@ impl AbStore {
         &self,
         backing: &dyn Backing,
     ) -> Result<(Option<T>, usize), FormatError> {
-        self.load_with_copy_count_by::<T, _>(backing, |bytes| {
-            let record = T::decode(bytes)?;
-            Ok((record.generation(), record))
-        })
+        self.load_with_copy_count_by::<T, _>(
+            backing,
+            |bytes| {
+                let record = T::decode(bytes)?;
+                Ok((record.generation(), record))
+            },
+            |_| true,
+        )
     }
 
     /// Validate each frame, retaining only the fields the caller needs.
     /// The decoder supplies the generation used for the usual A/B selection.
+    /// Count only copies usable for this volume, without changing which side wins.
     pub(crate) fn load_with_copy_count_by<T: AbRecord, V>(
         &self,
         backing: &dyn Backing,
         decode: impl Fn(&[u8]) -> Result<(u64, V), FormatError>,
+        usable: impl Fn(&V) -> bool,
     ) -> Result<(Option<V>, usize), FormatError> {
         let a = self.read_side::<T, _>(backing, &self.a, &decode)?;
         let b = self.read_side::<T, _>(backing, &self.b, decode)?;
-        Ok(match (a, b) {
-            (Some((ga, a)), Some((gb, b))) => (Some(if ga >= gb { a } else { b }), 2),
-            (Some((_, record)), None) | (None, Some((_, record))) => (Some(record), 1),
-            (None, None) => (None, 0),
-        })
+        let copies = a
+            .iter()
+            .chain(&b)
+            .filter(|(_, value)| usable(value))
+            .count();
+        let selected = match (a, b) {
+            (Some((ga, a)), Some((gb, b))) => Some(if ga >= gb { a } else { b }),
+            (Some((_, record)), None) | (None, Some((_, record))) => Some(record),
+            (None, None) => None,
+        };
+        Ok((selected, copies))
     }
 
     fn target_for(&self, ga: Option<u64>, gb: Option<u64>) -> &str {
