@@ -25,3 +25,21 @@ fn the_host_root_is_never_a_mountpoint() {
         .into_request("pg", overrides, true)
         .is_err());
 }
+
+#[test]
+fn mounts_must_leave_the_attach_record_directory_visible() {
+    let text = format!("volume_uuid = \"{UUID}\"\nvg_name = \"vg_maki_pg\"\n");
+    for mountpoint in ["/run", "/run/maki-attach", "/run/maki-attach-sibling"] {
+        let overrides = AttachOverrides {
+            mountpoint: Some(mountpoint.into()),
+            nbd_socket: Some("/tmp/test-maki.sock".into()),
+            ..AttachOverrides::default()
+        };
+        let result = parse(&text).unwrap().into_request("pg", overrides, true);
+        if mountpoint.ends_with("-sibling") {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("record directory"));
+        }
+    }
+}
