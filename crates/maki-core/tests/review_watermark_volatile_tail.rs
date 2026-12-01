@@ -635,3 +635,63 @@ async fn refusal_pass_reclaims_durable_segments_while_journal_sync_fails() {
     assert_units(&engine, 0..8).await;
     engine.stop_checkpoint_worker().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interval_publishes_an_adopted_catalog_without_journal_work() {
+    use maki_backing::Backing;
+    use maki_format::{ab::AbStore, catalog::ShardCatalog};
+
+    let backing = Arc::new(CrashableBacking::new());
+    let first_clock = clock();
+    let initial = engine(
+        &backing,
+        &first_clock,
+        CheckpointPolicy::default(),
+        SMALL_SEGMENT,
+    )
+    .await;
+    initial.stop_checkpoint_worker().await;
+    drop(initial);
+    backing
+        .open(&layout::shard_data(0), true)
+        .unwrap()
+        .sync_data()
+        .unwrap();
+    backing.sync_dir(layout::DATA_DIR).unwrap();
+    let catalog_ab = AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B);
+    let cataloged = || {
+        catalog_ab
+            .load::<ShardCatalog>(backing.as_ref())
+            .unwrap()
+            .unwrap()
+            .contains(0)
+    };
+    let clock = clock();
+    let interval = Duration::from_secs(30);
+    let engine = Engine::attach(
+        backing.clone(),
+        Arc::new(FakeCryptoProvider::new(UNIT as u32)),
+        EngineOptions {
+            volume: VolumeOptions {
+                journal_segment_size: SMALL_SEGMENT,
+            },
+            checkpoint: CheckpointPolicy {
+                interval,
+                ..Default::default()
+            },
+            clock: Some(clock.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    clock.parked(1).await;
+    assert!(!cataloged());
+    clock.inner.advance(interval);
+    clock.parked(2).await;
+    assert!(
+        cataloged(),
+        "a periodic checkpoint must persist recovery's adopted shard"
+    );
+    engine.stop_checkpoint_worker().await;
+}

@@ -2105,6 +2105,7 @@ impl EngineInner {
             checkpointed,
             durable,
             covered,
+            repairs,
             cleanup,
             reclaim,
             deferred,
@@ -2117,6 +2118,7 @@ impl EngineInner {
                 v.checkpoint_sequence(),
                 v.journal_durable_sequence(),
                 v.journal_covered_segment_count(),
+                v.has_pending_metadata_repairs(),
                 v.has_pending_checkpoint_cleanup(),
                 v.has_pending_reclamation(),
                 v.has_deferred_reclamation(),
@@ -2133,6 +2135,7 @@ impl EngineInner {
         // interval while the remaining healthy ranges progress immediately.
         if appended <= checkpointed
             && covered == 0
+            && !repairs
             && !cleanup
             && !reclaim
             && !retry_reclaim
@@ -2206,6 +2209,7 @@ impl EngineInner {
                     let durable_work = volume.journal_durable_sequence()
                         > volume.checkpoint_sequence()
                         || volume.journal_covered_segment_count() > 0
+                        || volume.has_pending_metadata_repairs()
                         || volume.has_pending_checkpoint_cleanup()
                         || volume.has_pending_reclamation();
                     (error.to_string(), durable_work)
