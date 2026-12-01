@@ -211,8 +211,9 @@ Execution requires both `volume_uuid` and `fs_uuid` in the configuration.
 Pin `fs_uuid` from independently verified filesystem identity; the gate never
 learns or updates that pin. It accepts only `--volume`, `--config` and `--plan`;
 identity overrides such as `--uuid`, `--fs-uuid`, `--mountpoint`, and
-`--nbd-device` are rejected. Existing attach, detach, grow and recover command
-interfaces retain their prior configuration and override behavior.
+`--nbd-device` are rejected. The `--fs-uuid` override is accepted by
+`attach` and `grow`, which verify the filesystem identity. `detach`,
+`cleanup`, and `recover` reject this override.
 
 The gate opens the existing root-controlled state directory and attach lock
 without creating them. Under that lock it opens the configuration through
