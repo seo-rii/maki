@@ -1859,6 +1859,13 @@ fn validate_endpoints(
             )),
             other => other,
         })?;
+        // The WebSocket handshake parses the original spelling as an HTTP URI.
+        if transport == "websocket" && endpoint.url.parse::<http::Uri>().is_err() {
+            return Err(invalid(format!(
+                "[crypto.websocket] invalid handshake URI for endpoint {:?}",
+                endpoint.name
+            )));
+        }
         if scheme == plaintext_scheme {
             if has_tls_options {
                 return Err(invalid(format!(

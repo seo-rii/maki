@@ -1148,3 +1148,22 @@ fn rollback_file_keys_use_the_physical_backing_and_witness_layouts() {
         config.validate().unwrap();
     }
 }
+
+#[test]
+fn websocket_endpoint_requires_an_encodable_handshake_path() {
+    let base = remote_batch("remote-websocket", "[crypto.websocket]");
+    for scheme in ["ws", "wss"] {
+        let make = |path: &str| {
+            base.replace(
+                "ws://127.0.0.1:7000",
+                &format!("{scheme}://127.0.0.1:7000/{path}"),
+            )
+        };
+        let message = err(&make("team a"));
+        assert!(
+            message.contains("URI") && !message.contains("team a"),
+            "{message}"
+        );
+        ok(&make("team%20a"));
+    }
+}
