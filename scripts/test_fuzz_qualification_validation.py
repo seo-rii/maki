@@ -1484,6 +1484,18 @@ class Summary(unittest.TestCase):
             "the merge's corpus of shard 1 held no count, its record has no count"])
         self.assertFalse(self.summarize()["qualified"])
 
+    def test_duplicate_shard_or_merge_records_fail_the_campaign(self):
+        for folder, entry, filename in (("stats", "fuzz-stats-witness_etcd-1", "shard.json"),
+                                        ("coverage", "fuzz-coverage-witness_etcd", "coverage.json")):
+            duplicate = self.root / folder / "another-artifact"
+            duplicate.mkdir()
+            (duplicate / filename).write_bytes((self.root / folder / entry / filename).read_bytes())
+            summary = self.summarize()
+            self.assertFalse(summary["qualified"])
+            self.assertIn("duplicate", summary["unreadable"][0])
+            (duplicate / filename).unlink()
+            duplicate.rmdir()
+
     def test_a_binary_the_build_did_not_make_does_not_qualify(self):
         self.shard("witness_etcd", 1, binary_sha256="cd" * 32)
         self.assertIn("the shards and the merge fuzzed different binaries",

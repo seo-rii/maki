@@ -873,13 +873,21 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if "unreadable" in record:
             unreadable.append(record["unreadable"])
         else:
-            shards[(record.get("target"), record.get("shard"))] = record
+            key = (record.get("target"), record.get("shard"))
+            if key in shards:
+                unreadable.append(f"duplicate shard record for {key[0]} shard {key[1]}")
+            else:
+                shards[key] = record
     merged = {}
     for record in load(coverage, "coverage.json"):
         if "unreadable" in record:
             unreadable.append(record["unreadable"])
         else:
-            merged[record.get("target")] = record
+            target = record.get("target")
+            if target in merged:
+                unreadable.append(f"duplicate merge record for {target}")
+            else:
+                merged[target] = record
     requested = plan_record["cpu_hours"] * 3600
     rows = []
     for target in plan_record["targets"]:
