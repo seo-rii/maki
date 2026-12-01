@@ -523,7 +523,7 @@ class RemoteProcess:
 
     def wait_clean(self, timeout):
         try:
-            status = self._wait_owned(timeout, drain_stdout=True)
+            status = self._wait_owned(timeout)
         except subprocess.TimeoutExpired as error:
             self._kill_owned()
             raise TimeoutError("verification SSH did not exit") from error
@@ -540,7 +540,8 @@ class RemoteProcess:
             return None
         return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
 
-    def _wait_owned(self, timeout, *, drain_stdout=False):
+    def _wait_owned(self, timeout):
+        stdout_open = True
         until = time.monotonic() + timeout
         while True:
             check_termination()
@@ -551,12 +552,12 @@ class RemoteProcess:
             if status is not None:
                 # Stop inherited writers before draining the final pipe contents.
                 self._kill_owned()
-            if drain_stdout:
+            if stdout_open:
                 wait = 0 if status is not None else min(.05, remaining)
                 if self.selector.select(wait):
                     if self._read_stdout():
                         continue
-                    drain_stdout = False
+                    stdout_open = False
             elif status is None:
                 time.sleep(min(.05, remaining))
             if status is not None:
