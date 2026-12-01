@@ -115,6 +115,7 @@ fn validate_arguments(args: &[OsString]) -> Result<(), String> {
             "--config" if verb != "recover-failed-start" => true,
             "--plan" => false,
             "--init-sentinel" if verb == "attach" => false,
+            "--fs-uuid" if matches!(verb, "attach" | "grow") => true,
             "--size-bytes" if verb == "grow" => true,
             // The former relative option is refused with its reason: a retry
             // after a partial failure could not tell whether its increase
@@ -125,7 +126,6 @@ fn validate_arguments(args: &[OsString]) -> Result<(), String> {
                     .into());
             }
             "--nbd-device" | "--vg" | "--lv" | "--mountpoint" | "--socket" | "--uuid"
-            | "--fs-uuid"
                 if !matches!(verb, "verify" | "recover-failed-start") =>
             {
                 true

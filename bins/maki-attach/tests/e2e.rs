@@ -549,3 +549,26 @@ fn plans_preserve_command_arguments_with_spaces_and_apostrophes() {
         }
     }
 }
+
+#[test]
+fn filesystem_uuid_overrides_require_a_command_that_verifies_them() {
+    let uuid = "0f7c2b1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c";
+    for verb in ["detach", "cleanup", "recover"] {
+        let out = run(&[verb, "--volume", "v1", "--plan", "--fs-uuid", uuid]);
+        assert_eq!(out.status.code(), Some(2), "{verb}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--fs-uuid"));
+    }
+    for verb in ["attach", "grow"] {
+        let mut args = vec![verb, "--volume", "v1", "--plan", "--fs-uuid", uuid];
+        if verb == "grow" {
+            args.extend(["--size-bytes", "1048576"]);
+        }
+        let out = run(&args);
+        assert!(
+            out.status.success(),
+            "{verb}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
