@@ -859,6 +859,37 @@ fn remote_transport_limits_carry_a_full_ciphertext_batch() {
     ok(&ws("740KiB"));
 }
 
+#[test]
+fn random_prefix_limits_use_the_profile_sent_to_the_remote() {
+    // Admission uses two 4128-byte provider units and a 4384-byte ciphertext cap.
+    // Only the on-disk compatibility ID carries the random-prefix marker.
+    for (provider, section, field, size) in [
+        ("remote-grpc", "grpc", "max_message_bytes", 8850),
+        ("remote-websocket", "websocket", "max_frame_bytes", 11911),
+    ] {
+        let config = |limit| {
+            remote_batch(
+                provider,
+                &format!("[crypto.{section}]\n{field} = \"{limit}B\""),
+            )
+            .replace(
+                "crypto_compatibility_id =",
+                "random_prefix_bytes = 32\ncrypto_compatibility_id =",
+            )
+            .replace(
+                "supported_plaintext_sizes = [4096]",
+                "supported_plaintext_sizes = [4128]",
+            )
+            .replace(
+                "max_bytes = \"512KiB\"",
+                "max_items = 2\ntarget_items = 2\nmax_bytes = \"1MiB\"",
+            )
+        };
+        ok(&config(size));
+        assert!(err(&config(size - 1)).contains(field));
+    }
+}
+
 /// A batched HTTP mapping receives the whole batch in one response body:
 /// the limit must hold both encoded ciphertext and the declared JSON shape.
 #[test]

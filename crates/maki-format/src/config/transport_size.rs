@@ -88,7 +88,7 @@ impl VolumeConfig {
         let item = 11u64.saturating_add(delimited_len(payload));
         let context = delimited_len(36)
             .saturating_add(delimited_len(
-                self.crypto.effective_compatibility_id().len() as u64,
+                self.crypto.crypto_compatibility_id.len() as u64
             ))
             .saturating_add(6);
         // max_bytes is an admission ceiling, not a payload size. The item
@@ -100,7 +100,7 @@ impl VolumeConfig {
         let probe = if self.crypto.capabilities.context_binding != "none" {
             delimited_len(36)
                 .saturating_add(delimited_len(
-                    (self.crypto.effective_compatibility_id().len() as u64)
+                    (self.crypto.crypto_compatibility_id.len() as u64)
                         .saturating_add(".selftest-probe".len() as u64),
                 ))
                 .saturating_add(6)
@@ -122,7 +122,7 @@ impl VolumeConfig {
         let item = (r#"{"data":"","unit":18446744073709551615}"#.len() as u64)
             .saturating_add(base64_len(payload));
         Ok(envelope
-            .saturating_add(json_string_len(&self.crypto.effective_compatibility_id()))
+            .saturating_add(json_string_len(&self.crypto.crypto_compatibility_id))
             .saturating_add(count.saturating_mul(item))
             .saturating_add(count.saturating_sub(1)))
     }
