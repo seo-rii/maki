@@ -129,3 +129,18 @@ fn every_credential_reference_is_validated() {
     assert!(!valid(&http_config("X-Tenant", bad)));
     assert!(!valid(&grpc_config("x-tenant", bad)));
 }
+
+#[test]
+fn literal_header_values_must_be_sendable() {
+    for config in [http_config, grpc_config] {
+        for value in [r#""region\nwest""#, r#""region\u0000west""#] {
+            let result = parse_config(&config("x-region", value)).unwrap().validate();
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("value") && !error.contains("west"),
+                "{error}"
+            );
+        }
+        assert!(valid(&config("x-region", r#""region west""#)));
+    }
+}

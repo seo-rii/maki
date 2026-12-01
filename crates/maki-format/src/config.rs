@@ -1345,7 +1345,7 @@ impl VolumeConfig {
                                      not a literal secret (SPEC §9)"
                                 )));
                             }
-                            HeaderValue::Literal(_) => {}
+                            HeaderValue::Literal(value) => validate_header_value(value)?,
                             HeaderValue::Credential(c) => validate_credential(c)?,
                         }
                     }
@@ -1361,7 +1361,7 @@ impl VolumeConfig {
                              not a literal secret (SPEC §9)"
                         )));
                     }
-                    HeaderValue::Literal(_) => {}
+                    HeaderValue::Literal(value) => validate_header_value(value)?,
                     HeaderValue::Credential(c) => validate_credential(c)?,
                 }
             }
@@ -1371,6 +1371,12 @@ impl VolumeConfig {
         }
         Ok(())
     }
+}
+
+fn validate_header_value(value: &str) -> Result<(), ConfigError> {
+    http::HeaderValue::from_str(value)
+        .map(|_| ())
+        .map_err(|_| invalid("invalid HTTP header or gRPC metadata value"))
 }
 
 fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
