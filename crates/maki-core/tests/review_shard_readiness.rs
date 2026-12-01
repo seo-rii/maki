@@ -489,3 +489,30 @@ fn adopted_shard_whose_size_proof_failed_is_sized_before_another_shard_catalogs_
         );
     }
 }
+
+#[test]
+fn creating_a_new_shard_completes_the_adopted_catalog_commit() {
+    let _serial = failpoints::test_lock();
+    for discard in [false, true] {
+        let backing = fixture(discard);
+        interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
+        let mut volume = recover(&backing);
+        let per_shard = geometry().units_per_shard();
+        volume.write_ct(per_shard, &[1; 520], true).unwrap();
+        assert_ready(&backing, 0);
+        assert_ready(&backing, 1);
+        let catalog_ab = AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B);
+        let generations = || {
+            catalog_ab
+                .side_generations::<ShardCatalog>(backing.as_ref())
+                .unwrap()
+        };
+        let before = generations();
+        volume.write_ct(0, &[2; 520], true).unwrap();
+        assert_eq!(
+            generations(),
+            before,
+            "an existing shard republished the catalog"
+        );
+    }
+}
