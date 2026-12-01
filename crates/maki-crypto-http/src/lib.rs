@@ -964,6 +964,16 @@ impl HttpCryptoProvider {
         adjust: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, CryptoError> {
         for op in [&spec.encrypt, &spec.decrypt] {
+            if matches!(
+                &op.body,
+                BodySpec::Json {
+                    items_path: Some(_),
+                    ..
+                }
+            ) && op.response.item_index_path.is_none()
+            {
+                return Err(fatal("batched HTTP response requires item_index_path"));
+            }
             maki_format::config::check_http_header_names(
                 op.headers.iter().map(|(k, _)| k.as_str()),
             )

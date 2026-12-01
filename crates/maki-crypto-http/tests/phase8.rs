@@ -259,6 +259,21 @@ fn batch_op() -> OpSpec {
     }
 }
 
+#[test]
+fn batch_constructor_requires_response_unit_echo_for_both_operations() {
+    for encrypt in [true, false] {
+        let mut config = spec("http://127.0.0.1:1", batch_op(), batch_op());
+        let operation = if encrypt {
+            &mut config.encrypt
+        } else {
+            &mut config.decrypt
+        };
+        operation.response.item_index_path = None;
+        let result = HttpCryptoProvider::new(config);
+        assert!(matches!(result, Err(CryptoError::ProviderFatal(_))));
+    }
+}
+
 fn batch_handler(reorder: bool, drop_last: bool) -> Handler {
     Arc::new(move |req: &RecordedRequest| {
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
