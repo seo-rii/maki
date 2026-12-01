@@ -253,7 +253,6 @@ async fn invalid_superblock_generation_is_reported_before_reading_later_pairs() 
     })));
     let error = attach(&backing)
         .await
-        .err()
-        .expect("the superblock requires refusal");
+        .expect_err("the superblock requires refusal");
     assert!(error.contains("superblock: A/B generation"), "{error}");
 }
