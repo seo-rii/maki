@@ -837,7 +837,10 @@ def load(directory, name):
     if directory and Path(directory).is_dir():
         for path in sorted(Path(directory).rglob(name)):
             try:
-                found.append(json.loads(path.read_text()))
+                record = json.loads(path.read_text())
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+                found.append(record)
             except (OSError, ValueError) as error:
                 found.append({"unreadable": f"{path}: {error}"})
     return found
