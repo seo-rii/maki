@@ -1172,6 +1172,7 @@ impl SlotStore {
         self.catalog_ab.store(self.backing.as_ref(), &mut catalog)?;
         self.backing.sync_dir("")?;
         self.catalog = catalog;
+        self.catalog_dirty = false;
 
         self.shards.insert(
             shard_idx,
