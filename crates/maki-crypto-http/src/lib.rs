@@ -1222,17 +1222,18 @@ impl HttpCryptoProvider {
         op: &OpSpec,
         direction: Direction,
         context: &CryptoContext,
-        items: &[(u64, SecretBuffer)],
+        items: Vec<(u64, SecretBuffer)>,
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let mut out = Vec::with_capacity(items.len());
-        for (batch_index, (unit_index, payload)) in items.iter().enumerate() {
+        for (batch_index, (unit_index, payload)) in items.into_iter().enumerate() {
+            let payload_len = payload.len();
             let (body, json): (reqwest::Body, bool) = match &op.body {
-                BodySpec::Raw => (body_from(payload.duplicate()), false),
+                BodySpec::Raw => (body_from(payload), false),
                 BodySpec::Json { fields, .. } => {
                     let encoded = request::encode_single(
                         fields,
                         context,
-                        *unit_index,
+                        unit_index,
                         batch_index,
                         payload.expose(),
                     )?;
@@ -1252,8 +1253,8 @@ impl HttpCryptoProvider {
                 op,
                 direction,
                 response,
-                *unit_index,
-                payload.len(),
+                unit_index,
+                payload_len,
             )?);
         }
         Ok(out)
@@ -1339,7 +1340,7 @@ impl HttpCryptoProvider {
         &self,
         direction: Direction,
         context: &CryptoContext,
-        items: &[(u64, SecretBuffer)],
+        items: Vec<(u64, SecretBuffer)>,
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let op = match direction {
             Direction::Encrypt => &self.spec.encrypt,
@@ -1351,7 +1352,7 @@ impl HttpCryptoProvider {
                 items_path: Some(items_path),
                 item_fields,
             } => {
-                self.run_batched(op, context, items, items_path, fields, item_fields)
+                self.run_batched(op, context, &items, items_path, fields, item_fields)
                     .await
             }
             _ => self.run_per_item(op, direction, context, items).await,
@@ -1613,7 +1614,7 @@ impl CryptoProvider for HttpCryptoProvider {
             .iter()
             .map(|i| (i.unit_index, i.data.duplicate()))
             .collect();
-        let results = self.run_op(Direction::Encrypt, context, &payloads).await?;
+        let results = self.run_op(Direction::Encrypt, context, payloads).await?;
         Ok(results
             .into_iter()
             .zip(items.iter())
@@ -1633,7 +1634,7 @@ impl CryptoProvider for HttpCryptoProvider {
             .iter()
             .map(|i| (i.unit_index, SecretBuffer::from_slice(&i.data)))
             .collect();
-        let results = self.run_op(Direction::Decrypt, context, &payloads).await?;
+        let results = self.run_op(Direction::Decrypt, context, payloads).await?;
         Ok(results
             .into_iter()
             .zip(items.iter())
