@@ -494,28 +494,6 @@ fn private_wire_debug_does_not_print_plaintext_bytes() {
     assert!(debug.contains("redacted"));
 }
 
-#[test]
-fn provider_request_size_rejection_erases_owned_item() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let provider = test_provider("http://127.0.0.1:1", 1);
-        let context = test_context();
-        let result = provider
-            .call(
-                provider.encrypt_path.clone(),
-                &context,
-                vec![watched_item()],
-            )
-            .await;
-        assert!(matches!(result, Err(CryptoError::NonRetryableRequest(_))));
-        assert_zeroized();
-    });
-}
-
 fn test_provider(url: &str, max_message_bytes: usize) -> GrpcCryptoProvider {
     GrpcCryptoProvider::new(GrpcProviderSpec {
         url: url.into(),
@@ -657,7 +635,13 @@ fn review_f07_tls_rpc_timeout_erases_owned_payload_before_return() {
             let item = watched_item();
             async move {
                 provider
-                    .call(provider.encrypt_path.clone(), &test_context(), vec![item])
+                    .send(
+                        provider.encrypt_path.clone(),
+                        WireRequest {
+                            items: vec![item],
+                            ..WireRequest::with_context(&test_context())
+                        },
+                    )
                     .await
             }
         });
@@ -722,7 +706,13 @@ fn review_f07_cancelled_tls_waiter_does_not_cancel_its_live_sibling() {
             let item = watched_item();
             async move {
                 provider
-                    .call(provider.encrypt_path.clone(), &test_context(), vec![item])
+                    .send(
+                        provider.encrypt_path.clone(),
+                        WireRequest {
+                            items: vec![item],
+                            ..WireRequest::with_context(&test_context())
+                        },
+                    )
                     .await
             }
         });
@@ -734,13 +724,15 @@ fn review_f07_cancelled_tls_waiter_does_not_cancel_its_live_sibling() {
             async move {
                 pending.notify_one();
                 provider
-                    .call(
+                    .send(
                         provider.encrypt_path.clone(),
-                        &test_context(),
-                        vec![WireItem {
-                            unit_index: 7,
-                            data: SecretBuffer::from_slice(&[0x11; 64]),
-                        }],
+                        WireRequest {
+                            items: vec![WireItem {
+                                unit_index: 7,
+                                data: SecretBuffer::from_slice(&[0x11; 64]),
+                            }],
+                            ..WireRequest::with_context(&test_context())
+                        },
                     )
                     .await
             }
@@ -885,6 +877,40 @@ fn provider_response_rejection_and_success_preserve_secret_ownership() {
             assert_zeroized();
             server.abort();
             let _ = server.await;
+        }
+    });
+}
+
+#[test]
+fn oversized_public_requests_are_refused_before_copying_item_data() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        const SIZE: usize = 65_539;
+        let provider = test_provider("http://127.0.0.1:1", 65_536);
+        let context = test_context();
+        let plain = [maki_crypto::PlaintextUnit {
+            unit_index: 7,
+            data: SecretBuffer::zeroed(SIZE),
+        }];
+        let cipher = [CiphertextUnit {
+            unit_index: 7,
+            data: vec![0; SIZE],
+        }];
+        for encrypt in [true, false] {
+            reset_observer();
+            WATCH_THREAD_SIZE.with(|size| size.set(SIZE));
+            let result = if encrypt {
+                provider.encrypt_batch(&context, &plain).await.map(drop)
+            } else {
+                provider.decrypt_batch(&context, &cipher).await.map(drop)
+            };
+            let untouched = WATCH_THREAD_SIZE.with(|size| size.replace(0) == SIZE);
+            assert!(matches!(result, Err(CryptoError::NonRetryableRequest(_))));
+            assert!(untouched, "copied an oversized payload: encrypt={encrypt}");
         }
     });
 }

@@ -33,7 +33,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use prost::Message as _;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Identity};
@@ -978,29 +977,25 @@ impl GrpcCryptoProvider {
         })
     }
 
-    async fn call(
+    fn prepare_request<'a>(
         &self,
-        path: PathAndQuery,
         context: &CryptoContext,
-        items: Vec<WireItem>,
-    ) -> Result<Vec<WireItem>, CryptoError> {
-        let expected: Vec<u64> = items.iter().map(|i| i.unit_index).collect();
-        let message = WireRequest {
-            volume_id: context.volume_uuid.to_string(),
-            compatibility_id: context.crypto_compatibility_id.clone(),
-            items,
-            format_version: context.format_version,
-        };
-        // Include context strings, nested lengths and varints in the local
-        // bound. A rough payload estimate could reject a fitting request or
-        // let the encoder report a local overflow as a retryable peer error.
-        if message.encoded_len() > self.spec.max_message_bytes {
-            return Err(CryptoError::NonRetryableRequest(format!(
+        items: impl Iterator<Item = (u64, &'a [u8])> + Clone,
+    ) -> Result<WireRequest, CryptoError> {
+        WireRequest::prepare(context, items, self.spec.max_message_bytes).ok_or_else(|| {
+            CryptoError::NonRetryableRequest(format!(
                 "request exceeds message-size limit {}",
                 self.spec.max_message_bytes
-            )));
-        }
+            ))
+        })
+    }
 
+    async fn send(
+        &self,
+        path: PathAndQuery,
+        message: WireRequest,
+    ) -> Result<Vec<WireItem>, CryptoError> {
+        let expected: Vec<u64> = message.items.iter().map(|i| i.unit_index).collect();
         let mut connection = self.connections.exchange();
         let mut request = tonic::Request::new(message);
         for (key, value) in &self.spec.metadata {
@@ -1124,14 +1119,11 @@ impl CryptoProvider for GrpcCryptoProvider {
         context: &CryptoContext,
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
-        let wire: Vec<WireItem> = items
-            .iter()
-            .map(|i| WireItem {
-                unit_index: i.unit_index,
-                data: i.data.duplicate(),
-            })
-            .collect();
-        let out = self.call(self.encrypt_path.clone(), context, wire).await?;
+        let request = self.prepare_request(
+            context,
+            items.iter().map(|i| (i.unit_index, i.data.expose())),
+        )?;
+        let out = self.send(self.encrypt_path.clone(), request).await?;
         Ok(out
             .into_iter()
             .map(|i| CiphertextUnit {
@@ -1146,14 +1138,11 @@ impl CryptoProvider for GrpcCryptoProvider {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        let wire: Vec<WireItem> = items
-            .iter()
-            .map(|i| WireItem {
-                unit_index: i.unit_index,
-                data: SecretBuffer::from_slice(&i.data),
-            })
-            .collect();
-        let out = self.call(self.decrypt_path.clone(), context, wire).await?;
+        let request = self.prepare_request(
+            context,
+            items.iter().map(|i| (i.unit_index, i.data.as_slice())),
+        )?;
+        let out = self.send(self.decrypt_path.clone(), request).await?;
         Ok(out
             .into_iter()
             .map(|i| PlaintextUnit {

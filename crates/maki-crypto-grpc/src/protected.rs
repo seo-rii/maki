@@ -5,7 +5,7 @@
 //! before adding it to a request/response. A parent-only Drop misses that child.
 //! Tonic's encoding, decoding and HTTP/TLS buffers remain separate allocations.
 
-use maki_crypto::SecretBuffer;
+use maki_crypto::{CryptoContext, SecretBuffer};
 use prost::bytes::{Buf, BufMut};
 use prost::encoding::{self, DecodeContext, WireType};
 use prost::{DecodeError, Message};
@@ -14,6 +14,22 @@ use prost::{DecodeError, Message};
 pub(super) struct WireItem {
     pub(super) unit_index: u64,
     pub(super) data: SecretBuffer,
+}
+
+impl WireItem {
+    fn payload_encoded_len(unit_index: u64, data_len: usize) -> usize {
+        let unit_len = if unit_index == 0 {
+            0
+        } else {
+            encoding::uint64::encoded_len(1, &unit_index)
+        };
+        unit_len
+            + if data_len == 0 {
+                0
+            } else {
+                encoding::key_len(2) + encoding::encoded_len_varint(data_len as u64) + data_len
+            }
+    }
 }
 
 impl Default for WireItem {
@@ -78,19 +94,7 @@ impl Message for WireItem {
     }
 
     fn encoded_len(&self) -> usize {
-        let unit_len = if self.unit_index == 0 {
-            0
-        } else {
-            encoding::uint64::encoded_len(1, &self.unit_index)
-        };
-        unit_len
-            + if self.data.is_empty() {
-                0
-            } else {
-                encoding::key_len(2)
-                    + encoding::encoded_len_varint(self.data.len() as u64)
-                    + self.data.len()
-            }
+        Self::payload_encoded_len(self.unit_index, self.data.len())
     }
 
     fn clear(&mut self) {
@@ -109,6 +113,45 @@ pub(super) struct WireRequest {
     pub(super) items: Vec<WireItem>,
     #[prost(uint32, tag = "4")]
     pub(super) format_version: u32,
+}
+
+impl WireRequest {
+    pub(super) fn with_context(context: &CryptoContext) -> Self {
+        Self {
+            volume_id: context.volume_uuid.to_string(),
+            compatibility_id: context.crypto_compatibility_id.clone(),
+            format_version: context.format_version,
+            items: Vec::new(),
+        }
+    }
+
+    pub(super) fn prepare<'a>(
+        context: &CryptoContext,
+        items: impl Iterator<Item = (u64, &'a [u8])> + Clone,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut request = Self::with_context(context);
+        let mut size = request.encoded_len();
+        if size > limit {
+            return None;
+        }
+        for (unit, data) in items.clone() {
+            let len = WireItem::payload_encoded_len(unit, data.len());
+            size = size
+                .checked_add(encoding::key_len(3) + encoding::encoded_len_varint(len as u64))?
+                .checked_add(len)?;
+            if size > limit {
+                return None;
+            }
+        }
+        request.items = items
+            .map(|(unit_index, data)| WireItem {
+                unit_index,
+                data: SecretBuffer::from_slice(data),
+            })
+            .collect();
+        Some(request)
+    }
 }
 
 #[derive(PartialEq, Message)]
