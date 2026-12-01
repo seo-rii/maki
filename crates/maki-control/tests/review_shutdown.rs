@@ -88,3 +88,21 @@ async fn shutdown_drains_when_all_session_slots_are_busy() {
         .unwrap_or(0);
     assert_eq!(n, 0, "the live session was not terminated by the drain");
 }
+
+#[tokio::test]
+async fn unsupported_session_limits_are_invalid_input() {
+    let dir = short_dir::tempdir().unwrap();
+    for max_sessions in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+        let listener = bind_control_socket(&dir.path().join("control.sock"), None).unwrap();
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        shutdown.send(true).unwrap();
+        let limits = ControlLimits {
+            max_sessions,
+            ..ControlLimits::default()
+        };
+        let err = serve_with_shutdown(listener, Arc::new(Fake), limits, rx)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

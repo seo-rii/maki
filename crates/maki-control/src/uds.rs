@@ -309,7 +309,16 @@ pub async fn serve_with_shutdown(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
     let backend: Arc<dyn ControlBackend> = Arc::new(SerializedBackend::new(backend));
-    let sessions = Arc::new(Semaphore::new(limits.max_sessions.max(1)));
+    if !(1..=Semaphore::MAX_PERMITS).contains(&limits.max_sessions) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "max_sessions must be between 1 and {}",
+                Semaphore::MAX_PERMITS
+            ),
+        ));
+    }
+    let sessions = Arc::new(Semaphore::new(limits.max_sessions));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         // Race the shutdown signal against the slot wait: when every session

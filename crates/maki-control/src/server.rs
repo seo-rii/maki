@@ -24,6 +24,7 @@ use crate::protocol::{read_buffered_line, serialize_line, ProtocolError, Request
 pub struct ControlLimits {
     /// Sessions served concurrently; further connections wait in the
     /// listen backlog until one ends.
+    /// Must be in `1..=tokio::sync::Semaphore::MAX_PERMITS`.
     pub max_sessions: usize,
     /// A session that sends no request for this long is closed.
     pub idle_timeout: Duration,
