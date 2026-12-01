@@ -303,8 +303,11 @@ def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
     record_path = root / "run" / "maki-attach" / f"{VOLUME}.nbd"
     if record_path.exists() or record_path.is_symlink():
         left.append(f"the attach record {record_path}")
-    if subprocess.run([findmnt, f"/srv/{VOLUME}"], capture_output=True).returncode == 0:
+    mount = subprocess.run([findmnt, f"/srv/{VOLUME}"], capture_output=True)
+    if mount.returncode == 0:
         left.append(f"a mount at /srv/{VOLUME}")
+    elif mount.returncode != 1 or mount.stderr:
+        left.append(f"could not check /srv/{VOLUME} with findmnt (exit {mount.returncode})")
     for unit in UNITS:
         state = subprocess.run([systemctl, "show", "-P", "ActiveState", unit], capture_output=True,
                                text=True).stdout.strip()
@@ -313,7 +316,8 @@ def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
     for attribute in sorted(glob.glob(str(root / "sys" / "block" / "nbd*" / "backend"))):
         try:
             backend = Path(attribute).read_text(encoding="utf-8").strip()
-        except OSError:
+        except OSError as error:
+            left.append(f"could not read {attribute}: {error}")
             continue
         if backend:
             left.append(f"{attribute} shows a connection: {backend}")
