@@ -127,8 +127,13 @@ def decode_frame(line, token, cycle):
     return value
 
 
+def same_manifest(actual, expected):
+    # Python equality treats False, 0 and 0.0 as equal; the wire types matter.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def validate_records(records, expected):
-    if not isinstance(records, list) or json.dumps(records, sort_keys=True) != json.dumps(expected, sort_keys=True):
+    if not same_manifest(records, expected):
         raise ValueError("record manifest mismatch, missing, reordered, or duplicated")
 
 
@@ -145,7 +150,8 @@ def validate_ack(event, cycle, profile="v2", token=None, *, pattern=CURRENT_BLOC
             or event.get("mode") != mode_for_cycle(cycle)):
         raise ValueError("false, incomplete, or unexpected durable ACK")
     if profile == "v3-discard":
-        if event.get("profile") != profile or event.get("manifest") != expected_discard_manifest(cycle, token, pattern):
+        expected = expected_discard_manifest(cycle, token, pattern)
+        if event.get("profile") != profile or not same_manifest(event.get("manifest"), expected):
             raise ValueError("discard manifest mismatch, missing, reordered, or duplicated")
     else:
         validate_records(event.get("records"), expected_records(cycle, token, pattern))
