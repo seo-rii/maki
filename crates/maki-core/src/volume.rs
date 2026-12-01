@@ -519,6 +519,12 @@ impl Volume {
         self.store.slot_sequence(unit)
     }
 
+    /// Under one volume read guard, an absent shard with no overlay record is
+    /// a known hole. Materialized shards still need their normal slot checks.
+    pub(crate) fn is_unmaterialized(&self, unit: u64) -> bool {
+        !self.store.has_shard_for_unit(unit) && self.overlay.get(unit).is_none()
+    }
+
     /// Read one unit's ciphertext: overlay first, then slots.
     /// `None` = unwritten zeros.
     pub fn read_ct(&self, unit: u64) -> Result<Option<(u64, Vec<u8>)>, CoreError> {

@@ -1075,7 +1075,12 @@ impl Engine {
                 .as_ref()
                 .filter(|cache| cache.can_hold(unit_size));
             let mut shard_len = None;
+            let mut read_holes = false;
             for unit in first..=last {
+                if volume.is_unmaterialized(unit) {
+                    read_holes = true;
+                    continue;
+                }
                 if let Some((seq, data)) =
                     inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
                 {
@@ -1088,6 +1093,10 @@ impl Engine {
                         data,
                     });
                 }
+            }
+            // Confirm the snapshot of known zeros before releasing its guard.
+            if read_holes {
+                volume.check_freshness()?;
             }
             Ok::<_, CoreError>((cached, cts, seqs))
         })
