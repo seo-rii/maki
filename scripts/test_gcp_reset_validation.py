@@ -76,6 +76,23 @@ class HostContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reused"):
             self.host.require_unique_boot(seen, self.boot_id)
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux command supervision")
+    def test_each_ssh_result_must_belong_to_the_ready_boot(self):
+        previous_boot = "87654321-4321-4321-abcd-cba987654321"
+        ready = self.frame(event="ready")
+        for event in ("readback", "verified", "ack"):
+            with self.subTest(event=event):
+                matching = self.frame(event=event)
+                stale = self.frame(event=event, boot_id=previous_boot)
+                frames = b"\n".join((ready, matching, stale)) + b"\n"
+                program = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+                command = [sys.executable, "-c", program, frames.hex()]
+                with self.host.RemoteProcess(command, self.path / event, self.token, 1) as process:
+                    process.expect("ready", 5)
+                    self.assertEqual(process.expect(event, 5)["boot_id"], self.boot_id)
+                    with self.assertRaisesRegex(ValueError, "boot identity"):
+                        process.expect(event, 5)
+
     def test_payloads_cover_eight_ranges_and_modes_alternate(self):
         first = self.host.expected_records(0)
         second = self.host.expected_records(1)
