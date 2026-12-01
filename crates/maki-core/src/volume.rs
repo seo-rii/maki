@@ -293,6 +293,10 @@ impl Volume {
         self.store.has_deferred_reclamation()
     }
 
+    pub(crate) fn has_pending_metadata_repairs(&self) -> bool {
+        self.store.has_pending_repairs()
+    }
+
     pub(crate) fn has_pending_checkpoint_cleanup(&self) -> bool {
         self.checkpoint_cleanup_pending
     }
