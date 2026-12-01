@@ -65,7 +65,7 @@ pub const NBDKIT_FLAG_FAST_ZERO: u32 = 1 << 3;
 const THREAD_MODEL_PARALLEL: c_int = NBDKIT_THREAD_MODEL_PARALLEL;
 const API_VERSION: c_int = NBDKIT_API_VERSION;
 
-static CONFIG_PATH: Mutex<Option<String>> = Mutex::new(None);
+static CONFIG_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 static ADAPTER: OnceLock<NbdAdapter> = OnceLock::new();
 // nbd.connections is validated as exactly one. A successful open owns this
 // slot until nbdkit closes its handle; failed negotiations release it via
@@ -188,7 +188,15 @@ unsafe extern "C" fn config(key: *const c_char, value: *const c_char) -> c_int {
                 diagnostic!("maki-nbdkit: config=<path> must be valid UTF-8");
                 return -1;
             };
-            *CONFIG_PATH.lock() = Some(path.to_owned());
+            // nbdkit can change directory between config and after_fork.
+            let path = match std::path::absolute(path) {
+                Ok(path) => path,
+                Err(error) => {
+                    diagnostic!("maki-nbdkit: resolving config path: {error}");
+                    return -1;
+                }
+            };
+            *CONFIG_PATH.lock() = Some(path);
             0
         } else {
             diagnostic!("maki-nbdkit: unknown parameter {key}");
@@ -702,11 +710,25 @@ mod tests {
     /// then failed with a misleading "not found", or opened a file whose
     /// name literally contains U+FFFD. Such a value is refused instead.
     #[test]
-    fn a_non_utf8_config_path_is_refused_not_rewritten() {
-        let before = CONFIG_PATH.lock().clone();
+    fn config_keeps_the_original_path_across_daemonization() {
+        let before = CONFIG_PATH.lock().take();
+        let status = unsafe { config(c"config".as_ptr(), c"relative-volume.toml".as_ptr()) };
+        let stored = CONFIG_PATH.lock().clone().unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(
+            std::path::Path::new(&stored),
+            std::env::current_dir()
+                .unwrap()
+                .join("relative-volume.toml")
+        );
         let status = unsafe { config(c"config".as_ptr(), c"/tmp/\xff.toml".as_ptr()) };
         assert_eq!(status, -1);
-        assert_eq!(*CONFIG_PATH.lock(), before, "a rewritten path was stored");
+        assert_eq!(
+            *CONFIG_PATH.lock(),
+            Some(stored),
+            "a rewritten path was stored"
+        );
+        *CONFIG_PATH.lock() = before;
     }
 
     #[test]

@@ -123,12 +123,12 @@ impl NbdAdapter {
     /// run recovery + self-test, start the control socket, return a serving
     /// adapter.
     pub fn open_config(path: &str) -> Result<Self, AdapterError> {
-        Self::open_config_inner(path, false, None, None)
+        Self::open_config_inner(std::path::Path::new(path), false, None, None)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn open_native_config(
-        path: &str,
+        path: &std::path::Path,
         recovery: Arc<maki_core::recovery::RecoveryProgress<'static>>,
         probing: Arc<daemon::ProbeProgress>,
     ) -> Result<Self, AdapterError> {
@@ -136,15 +136,15 @@ impl NbdAdapter {
     }
 
     fn open_config_inner(
-        path: &str,
+        path: &std::path::Path,
         native: bool,
         recovery: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
         probing: Option<Arc<daemon::ProbeProgress>>,
     ) -> Result<Self, AdapterError> {
         // The configuration decides where plaintext goes: only a file no
         // other user can write or substitute is loaded (SPEC §8).
-        let raw = crate::config_file::read_volume_config(std::path::Path::new(path))
-            .map_err(|e| AdapterError::new(EINVAL, format!("config {path}: {e}")))?;
+        let raw = crate::config_file::read_volume_config(path)
+            .map_err(|e| AdapterError::new(EINVAL, format!("config {}: {e}", path.display())))?;
         let config = daemon::parse_and_validate(&raw)
             .map_err(|e| AdapterError::new(EINVAL, e.to_string()))?;
         // Validate the same parsed configuration used for recovery. A helper
