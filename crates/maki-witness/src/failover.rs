@@ -67,7 +67,7 @@ impl Rpc for FailoverClient {
             let remaining = crate::remaining(deadline)?;
             // Reserve time for every untried endpoint, including a stalled TLS handshake.
             let slice = remaining / (self.endpoints.len() - attempt) as u32;
-            let attempt_deadline = Instant::now() + slice;
+            let attempt_deadline = Instant::now() + slice.min(endpoint.timeout);
             match endpoint.call_until::<_, Record>(request, attempt_deadline.min(deadline)) {
                 Ok(record) => {
                     record.validate()?;

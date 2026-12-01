@@ -399,3 +399,18 @@ fn endpoint_sets_require_nonzero_identity_and_unique_bounded_addresses() {
     assert!(FailoverClient::new(vec![option.clone(); 9], [1; 16], 1000).is_err());
     assert!(FailoverClient::new(vec![option], [1; 16], 0).is_err());
 }
+
+#[test]
+fn a_stalled_single_endpoint_obeys_its_own_timeout() {
+    let f = Fixture::new();
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut endpoint = f.options(stalled.local_addr().unwrap());
+    endpoint.timeout_ms = 30;
+    let client = FailoverClient::new(vec![endpoint], [1; 16], 2000).unwrap();
+    let before = Instant::now();
+    assert_eq!(
+        client.call(&inspect()).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(before.elapsed() < Duration::from_secs(1));
+}
