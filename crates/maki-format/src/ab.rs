@@ -73,6 +73,11 @@ impl AbStore {
         backing: &dyn Backing,
         path: &str,
     ) -> Result<Option<Vec<u8>>, FormatError> {
+        if self.a == self.b {
+            return Err(FormatError::Invalid(
+                "A/B metadata requires two distinct paths".into(),
+            ));
+        }
         let file = match backing.open(path, false) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
