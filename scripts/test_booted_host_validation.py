@@ -279,6 +279,9 @@ class Payload(unittest.TestCase):
         self.checkout = self.root / "checkout"
         (self.checkout / "scripts").mkdir(parents=True)
         (self.checkout / "scripts" / "tracked.txt").write_text("tracked\n")
+        shutil.copy2(GUEST_SCRIPT, self.checkout / "scripts")
+        shutil.copy2(ROOT / "scripts/documented_quickstart.py", self.checkout / "scripts")
+        shutil.copytree(ROOT / "docs/getting-started", self.checkout / "docs/getting-started")
 
         def git(*arguments):
             return subprocess.run(["git", "-C", str(self.checkout), *arguments], check=True,
@@ -322,6 +325,17 @@ class Payload(unittest.TestCase):
                 self.assertEqual((output / "source-revision").read_text(), self.head + "\n")
                 self.assertFalse((output / "source").exists())
 
+    def test_payload_uses_committed_helpers_even_with_a_dirty_working_tree(self):
+        guest = self.driver.GUESTS["debian12"]
+        for path in ("scripts/booted-host-guest.py", "scripts/documented_quickstart.py",
+                     "docs/getting-started/quickstart.md"):
+            (self.checkout / path).write_text("uncommitted edit")
+        with quiet():
+            output = self.driver.payload(guest, "guides", self.package(guest), self.root / "payload", self.checkout)
+        self.assertEqual((output / "booted-host-guest.py").read_bytes(), GUEST_SCRIPT.read_bytes())
+        self.assertTrue((output / "quickstart/quickstart.sh").is_file())
+
+
     def test_the_runner_suite_gets_a_clone_of_head_and_the_package(self):
         guest = self.driver.GUESTS["debian12"]
         output = self.root / "payload"
@@ -343,6 +357,8 @@ class Payload(unittest.TestCase):
 
         def clone_elsewhere(argv, **options):
             result = clone(argv, **options)
+            if "clone" not in argv:
+                return result
             subprocess.run(["git", "-C", str(argv[-1]), "-c", "user.name=Fixture",
                             "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
                             "commit", "-q", "--allow-empty", "-m", "not the checkout's"],
