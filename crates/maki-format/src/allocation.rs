@@ -63,6 +63,11 @@ impl AllocationMap {
             .take_while(move |&unit| unit < limit)
     }
 
+    /// Whether any unit below the exclusive limit is allocated.
+    pub fn any_set(&self, limit: u64) -> bool {
+        self.set_units(limit).next().is_some()
+    }
+
     /// Number of allocated units (padding bits are always clear).
     pub fn set_count(&self) -> u64 {
         self.bits.iter().map(|b| b.count_ones() as u64).sum()
@@ -161,6 +166,19 @@ impl AbRecord for AllocationMap {
 #[cfg(test)]
 mod tests {
     use super::AllocationMap;
+
+    #[test]
+    fn allocation_presence_respects_the_addressable_prefix() {
+        let mut map = AllocationMap::new(13);
+        assert!(!map.any_set(13));
+        map.set(9, true);
+        for limit in [0, 8, 9] {
+            assert!(!map.any_set(limit));
+        }
+        for limit in [10, 13, u64::MAX] {
+            assert!(map.any_set(limit));
+        }
+    }
 
     #[test]
     fn set_units_stops_at_the_addressable_limit() {

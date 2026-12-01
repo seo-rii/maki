@@ -238,7 +238,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
                 "shard {idx}: allocation map covers {} units, geometry says {units}",
                 map.units()
             ));
-        } else if (0..in_device).any(|in_shard| map.get(in_shard)) {
+        } else if map.any_set(in_device) {
             report.errors.push(format!(
                 "shard {idx}: data file is missing: the loaded catalog copy does not name the \
                  shard, but its allocation map lists written slots; recovery refuses the volume"
