@@ -806,6 +806,13 @@ impl Engine {
         Ok(Self { inner })
     }
 
+    /// Confirm release of a remote writer after admission and background work are drained.
+    pub async fn release_writer(&self) -> Result<(), CoreError> {
+        let backing = self.inner.backing.clone();
+        storage_task(move || backing.release_writer()).await??;
+        Ok(())
+    }
+
     /// Stop the background checkpoint worker and wait for any storage work it
     /// already dispatched. Repeated and concurrent callers return only after
     /// the same worker has exited.

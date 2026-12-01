@@ -68,6 +68,12 @@ fn action_name(action: &Action) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseFault {
+    BeforeCommit,
+    AfterCommit,
+}
+
 /// A TLS witness server over a local state store, recording the action of
 /// every request it is sent, and a volume configuration that uses it.
 struct Authority {
@@ -76,6 +82,7 @@ struct Authority {
     worker: Option<std::thread::JoinHandle<()>>,
     state: Arc<Mutex<StateStore>>,
     actions: Arc<Mutex<Vec<&'static str>>>,
+    release_fault: Arc<Mutex<Option<ReleaseFault>>>,
     _witness: tempfile::TempDir,
     tls: tempfile::TempDir,
     root: tempfile::TempDir,
@@ -117,14 +124,27 @@ impl Authority {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let release_fault = Arc::new(Mutex::new(None));
         let worker = std::thread::spawn({
+            let release_fault = release_fault.clone();
             let (state, actions, stop) = (state.clone(), actions.clone(), stop.clone());
             move || {
                 let handler = move |role, value: &[u8]| {
                     let request: Request =
                         serde_json::from_slice(value).map_err(std::io::Error::other)?;
                     actions.lock().unwrap().push(action_name(&request.action));
+                    let fault = if request.action == Action::Release {
+                        *release_fault.lock().unwrap()
+                    } else {
+                        None
+                    };
+                    if fault == Some(ReleaseFault::BeforeCommit) {
+                        return Err(std::io::Error::other("witness unavailable before release"));
+                    }
                     let record = state.lock().unwrap().handle(role, &request)?;
+                    if fault == Some(ReleaseFault::AfterCommit) {
+                        return Err(std::io::Error::other("release reply unavailable"));
+                    }
                     serde_json::to_value(record).map_err(std::io::Error::other)
                 };
                 for socket in listener.incoming() {
@@ -141,6 +161,7 @@ impl Authority {
             worker: Some(worker),
             state,
             actions,
+            release_fault,
             _witness: witness,
             tls,
             root,
@@ -464,4 +485,38 @@ async fn a_superblock_page_that_does_not_authenticate_is_refused_before_the_clai
     assert_eq!(authority.take_actions(), ["inspect"]);
     assert_eq!(authority.record(), record);
     assert_eq!(authority.tree(), tree, "the root changed");
+}
+
+#[test]
+fn shutdown_retries_remote_release_before_acknowledging_detach() {
+    use maki_nbdkit::adapter::NbdAdapter;
+    for (fault, phase) in [
+        (ReleaseFault::BeforeCommit, Phase::Active),
+        (ReleaseFault::AfterCommit, Phase::Released),
+    ] {
+        let authority = Authority::new();
+        let config = authority.config(("", ""));
+        create_volume_from_config_str(&config).unwrap();
+        let config = parse_and_validate(&config).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let engine = runtime.block_on(attach_from_config(&config)).unwrap();
+        let adapter = NbdAdapter::from_engine(engine, runtime);
+        *authority.release_fault.lock().unwrap() = Some(fault);
+        let error = adapter.shutdown().expect_err("unconfirmed release");
+        assert!(error.message.contains("release"), "{error}");
+        assert_eq!(authority.record().phase, phase);
+        assert!(
+            adapter.flush().is_err(),
+            "admission reopened after a failed detach"
+        );
+        *authority.release_fault.lock().unwrap() = None;
+        adapter.shutdown().unwrap();
+        assert_eq!(authority.record().phase, Phase::Released);
+        authority.take_actions();
+        adapter.shutdown().unwrap();
+        assert!(
+            authority.take_actions().is_empty(),
+            "completed shutdown sent another release"
+        );
+    }
 }
