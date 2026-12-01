@@ -3261,3 +3261,25 @@ fn pinned_grow_probes_the_xfs_identity_before_either_mutation() {
     assert!(execute_with(&plan, Some(&state), &mut system).is_err());
     assert_eq!(system.steps, ["verify-filesystem-identity"]);
 }
+
+#[test]
+fn nbd_readiness_must_be_observed_by_the_deadline() {
+    struct ProbeClock<'a>(&'a std::cell::Cell<Duration>);
+    impl Clock for ProbeClock<'_> {
+        fn now(&self) -> Instant {
+            manual_epoch() + self.0.get()
+        }
+    }
+    for (elapsed, expected) in [
+        (Duration::ZERO, true),
+        (NBD_READY_TIMEOUT, true),
+        (NBD_READY_TIMEOUT + Duration::from_nanos(1), false),
+    ] {
+        let time = std::cell::Cell::new(Duration::ZERO);
+        let ready = poll_nbd_ready(&mut ProbeClock(&time), || {
+            time.set(elapsed);
+            true
+        });
+        assert_eq!(ready, expected, "probe completed at {elapsed:?}");
+    }
+}
