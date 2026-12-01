@@ -36,6 +36,10 @@ pub trait AbRecord: Sized {
     fn set_generation(&mut self, generation: u64);
     fn encode(&self) -> Vec<u8>;
     fn decode(data: &[u8]) -> Result<Self, FormatError>;
+    /// Validate the complete record when only its generation is needed.
+    fn decode_generation(data: &[u8]) -> Result<u64, FormatError> {
+        Self::decode(data).map(|record| record.generation())
+    }
 }
 
 pub struct AbStore {
@@ -250,7 +254,7 @@ impl AbStore {
             .map(|raw| raw.generation)
             .max()
             .unwrap_or(0);
-        let typed_generation = |bytes: &[u8]| T::decode(bytes).ok().map(|r| r.generation());
+        let typed_generation = |bytes: &[u8]| T::decode_generation(bytes).ok();
         let ta = a.and_then(typed_generation);
         let tb = b.and_then(typed_generation);
         let target = self.target_for(ta, tb);
