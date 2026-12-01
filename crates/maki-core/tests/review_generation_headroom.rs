@@ -233,3 +233,26 @@ async fn deep_check_counts_the_raw_generation_of_an_invalid_superblock_partner()
         report.errors
     );
 }
+
+#[tokio::test]
+async fn invalid_superblock_generation_is_reported_before_reading_later_pairs() {
+    let backing = volume().await;
+    set_generation(
+        &backing,
+        &(layout::SUPERBLOCK_A.into(), layout::SUPERBLOCK_B.into()),
+        LIMIT + 1,
+    );
+    backing.set_fault_hook(Some(Arc::new(|op| match op {
+        FaultOp::Open {
+            path: layout::KEY_CANARY_A,
+            create: false,
+        } => Some(std::io::Error::other(
+            "unexpected read after invalid superblock",
+        )),
+        _ => None,
+    })));
+    let error = attach(&backing)
+        .await
+        .expect_err("the superblock requires refusal");
+    assert!(error.contains("superblock: A/B generation"), "{error}");
+}
