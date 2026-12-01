@@ -2288,7 +2288,15 @@ fn spawn_checkpoint_worker(
             {
                 return;
             }
-            let sleep = clock.sleep(interval);
+            // A write above a watermark can wake us during checkpoint backoff.
+            // Keep the original retry deadline when parking after that wake.
+            let remaining = weak
+                .upgrade()
+                .and_then(|inner| *inner.checkpoint_retry_at.lock())
+                .map(|deadline| deadline.saturating_sub(clock.now()))
+                .filter(|delay| !delay.is_zero())
+                .unwrap_or(interval);
+            let sleep = clock.sleep(remaining.min(interval));
             tokio::select! {
                 _ = sleep => {}
                 _ = notify.notified() => {}
