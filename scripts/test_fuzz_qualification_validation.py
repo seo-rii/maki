@@ -1356,6 +1356,14 @@ class Summary(unittest.TestCase):
         self.assertIn("run https://github.com/owner/repository/actions/runs/42.", text)
         self.assertTrue(text.rstrip().endswith("Qualified: every target"))
 
+    def test_one_worker_cannot_account_for_four_planned_workers(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        shard = json.loads(path.read_text())
+        shard["workers"] = [shard["workers"][0]] * 4
+        path.write_text(json.dumps(shard))
+        self.assertFalse(self.summarize()["qualified"])
+        self.assertIn("shard 1: worker IDs do not match the plan", self.verdicts()["witness_etcd"])
+
     def test_measured_cpu_time_short_of_the_request_does_not_qualify(self):
         # The processes ran (wall time) but were charged less CPU time.
         self.shard("witness_etcd", 1, cpu=self.plan["cpu_seconds"] * 0.8)
