@@ -502,9 +502,13 @@ impl NbdAdapter {
         let state = self.state()?;
         self.runtime
             .block_on(async {
-                let sequence = self.admission.drain(&state.engine).await?;
+                self.admission.drain(&state.engine).await?;
                 state.engine.stop_checkpoint_worker().await;
-                Ok::<_, String>(sequence)
+                state
+                    .engine
+                    .release_writer()
+                    .await
+                    .map_err(|error| format!("writer release failed: {error}"))
             })
             .map_err(|e| AdapterError::new(EIO, e))?;
         drop(state);

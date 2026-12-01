@@ -28,6 +28,12 @@ impl Witness {
         match self {
             Self::Local(witness) => witness.verify_current(),
             Self::Remote(witness) => {
+                if witness.release_operation.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "remote writer release started",
+                    ));
+                }
                 if inspect(witness.rpc.as_ref())? != witness.record {
                     return Err(invalid("remote writer revoked or witness changed"));
                 }
@@ -51,6 +57,13 @@ impl Witness {
             Self::Remote(_) => stops_remote_session(error),
         }
     }
+    pub(super) fn release_writer(&mut self) -> io::Result<()> {
+        match self {
+            Self::Local(_) => Ok(()),
+            Self::Remote(witness) => witness.release(),
+        }
+    }
+
     pub(super) fn advance(&mut self, root: [u8; 32]) -> io::Result<()> {
         match self {
             Self::Local(witness) => witness.advance(root),
@@ -109,18 +122,41 @@ pub(super) struct RemoteSession {
     record: Record,
     descriptor: Descriptor,
     authorization: SessionAuthorization,
+    // Retain the request identity until a potentially committed release is acknowledged.
+    release_operation: Option<[u8; 16]>,
 }
 
-impl Drop for RemoteSession {
-    fn drop(&mut self) {
-        // A failed or ambiguous release leaves the authority occupied. The
-        // operator must explicitly take over; Drop never lowers its fence.
-        let _ = transact(
+impl RemoteSession {
+    fn release(&mut self) -> io::Result<()> {
+        if self.record.phase == Phase::Released {
+            return Ok(());
+        }
+        let operation = *self
+            .release_operation
+            .get_or_insert_with(|| *uuid::Uuid::new_v4().as_bytes());
+        let record = transact_with_id(
             self.rpc.as_ref(),
             &self.record,
             &self.authorization,
             Action::Release,
-        );
+            operation,
+        )?;
+        if record.phase != Phase::Released
+            || record.fence != self.record.fence
+            || record.session != self.record.session
+            || record.current != self.record.current
+        {
+            return Err(invalid("remote release response does not match the writer"));
+        }
+        self.record = record;
+        Ok(())
+    }
+}
+
+impl Drop for RemoteSession {
+    fn drop(&mut self) {
+        // Best effort when the owner exits without an acknowledged shutdown.
+        let _ = self.release();
     }
 }
 
@@ -141,8 +177,24 @@ fn transact(
     authorization: &SessionAuthorization,
     action: Action,
 ) -> io::Result<Record> {
+    transact_with_id(
+        rpc,
+        expected,
+        authorization,
+        action,
+        *uuid::Uuid::new_v4().as_bytes(),
+    )
+}
+
+fn transact_with_id(
+    rpc: &dyn Rpc,
+    expected: &Record,
+    authorization: &SessionAuthorization,
+    action: Action,
+    operation_id: [u8; 16],
+) -> io::Result<Record> {
     let request = Request {
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
+        operation_id,
         expected: Some(expected.clone()),
         action,
         authorization: Some(authorization.clone()),
@@ -1007,6 +1059,7 @@ impl RollbackBacking {
                 record,
                 descriptor,
                 authorization,
+                release_operation: None,
             })),
             disk_lock,
             manifest,

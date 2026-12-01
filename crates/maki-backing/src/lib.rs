@@ -216,6 +216,12 @@ pub trait Backing: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Finish a drained writer session. Backings with a remote writer must
+    /// confirm its release. A caller can retry after an ambiguous failure.
+    fn release_writer(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Why this backing's session stopped for good, if it has. A backing
     /// with a freshness authority stops when the authority no longer names
     /// its state, when the outcome of a commit or of a page write is

@@ -1544,6 +1544,10 @@ impl Drop for CowLock {
 }
 
 impl Backing for RollbackBacking {
+    fn release_writer(&self) -> io::Result<()> {
+        self.state.lock().witness.release_writer()
+    }
+
     fn check_freshness(&self) -> io::Result<()> {
         self.state.lock().check()
     }
