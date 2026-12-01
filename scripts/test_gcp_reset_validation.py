@@ -287,6 +287,23 @@ class HostContracts(unittest.TestCase):
         self.host.record_ack(self.ledger, event, 0, "v3-discard", token=self.token)
         self.assertEqual(self.host.load_ledger(self.ledger, "v3-discard"), event)
 
+    def test_discard_ledger_rejects_json_numbers_of_the_wrong_type(self):
+        for field, value in (("offset", False), ("length", 4096.0)):
+            with self.subTest(field=field):
+                manifest = self.host.expected_discard_manifest(0, self.token)
+                manifest["trim"][0][field] = value
+                event = {"event": "ack", "token": self.token, "command": "discard-0", "cycle": 0,
+                         "mode": "flush", "profile": "v3-discard", "boot_id": self.boot_id,
+                         "manifest": manifest}
+                ledger = self.path / field
+                with self.assertRaisesRegex(ValueError, "discard manifest"):
+                    self.host.record_ack(ledger, event, 0, "v3-discard", token=self.token)
+                self.assertFalse(ledger.exists())
+                event["block_pattern"] = self.host.CURRENT_BLOCK_PATTERN
+                ledger.write_text(json.dumps(event) + "\n")
+                with self.assertRaisesRegex(ValueError, "discard manifest"):
+                    self.host.load_ledger(ledger, "v3-discard", token=self.token)
+
     def test_discard_profile_is_explicitly_forwarded_to_guest(self):
         args = types.SimpleNamespace(
             gcloud="gcloud", project="test-project", zone="asia-northeast3-a",
