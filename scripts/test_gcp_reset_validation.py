@@ -343,6 +343,20 @@ class HostContracts(unittest.TestCase):
         reset.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "Linux command supervision")
+    def test_post_reset_wait_drains_stdout_and_returns_the_ssh_status(self):
+        frame = self.frame(event="ack") + b"\n"
+        tail_size = 256 * 1024
+        program = ("import sys; "
+                   "sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]) + b'x' * int(sys.argv[2])); "
+                   "sys.exit(255)")
+        command = [sys.executable, "-c", program, frame.hex(), str(tail_size)]
+        folder = self.path / "ssh-reset"
+        with self.host.RemoteProcess(command, folder, self.token, 1) as process:
+            process.expect("ack", 5)
+            self.assertEqual(process.wait_after_reset(3), 255)
+        self.assertEqual((folder / "stdout.log").read_bytes(), frame + b"x" * tail_size)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux command supervision")
     def test_verification_drains_stdout_to_the_shared_output_limit(self):
         frame = self.frame(event="verified") + b"\n"
         tail_size = 256 * 1024
