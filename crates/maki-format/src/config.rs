@@ -1971,25 +1971,34 @@ fn validate_http_op(name: &str, op: &HttpOpConfig) -> Result<(), ConfigError> {
         }
     }
     let body_is_batch = op.body.as_ref().is_some_and(BodyConfig::is_batch);
-    if let Some(body) = &op.body {
-        if !["json", "raw"].contains(&body.body_type.as_str()) {
+    let mapping = match &op.body {
+        Some(body) if body.body_type == "json" => Some(body.request_mapping(name)?),
+        Some(body) if body.body_type != "raw" => {
             return Err(invalid(format!(
                 "[crypto.http.{name}.body] type {:?} must be json or raw",
                 body.body_type
             )));
         }
-        // The provider builds a JSON body with this same parser: whatever
-        // validates here is constructed and sent as written.
-        if body.body_type == "json" {
-            body.request_mapping(name)?;
-        }
-    }
+        _ => None,
+    };
     if let Some(response) = &op.response {
         if !["json", "raw"].contains(&response.response_type.as_str()) {
             return Err(invalid(format!(
                 "[crypto.http.{name}.response] type {:?} must be json or raw",
                 response.response_type
             )));
+        }
+        if !body_is_batch
+            && response.response_type == "json"
+            && response.item_index_path.is_some()
+            && !mapping.as_ref().is_some_and(|mapping| {
+                mapping
+                    .per_item_fields()
+                    .iter()
+                    .any(|(_, source)| *source == HttpFieldSource::UnitIndex)
+            })
+        {
+            return Err(invalid(format!("[crypto.http.{name}] item_index_path requires a request field with source = unit_index")));
         }
         if body_is_batch {
             if response.items_path.is_none() {
