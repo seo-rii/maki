@@ -323,6 +323,7 @@ To remove Maki, stop the workloads, stop each
 Then:
 
 ```bash
+set -e
 rpm -e maki
 dnf autoremove
 ```
