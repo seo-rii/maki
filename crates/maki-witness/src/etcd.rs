@@ -491,11 +491,20 @@ fn compared(observed: Option<Snapshot>, role: Role, request: &Request) -> io::Re
 /// The witness state a range answer for the exact key `key` (its base64
 /// encoding) holds, if any, pinned to the storage identity `identity`.
 fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Option<Snapshot>> {
-    if response.get("more").and_then(Value::as_bool) == Some(true) {
+    if response
+        .get("more")
+        .is_some_and(|more| more.as_bool() != Some(false))
+    {
         return Err(corrupt("etcd exact key read was truncated"));
     }
     let count = response.get("count").map(decimal).transpose()?.unwrap_or(0);
-    let entries = response.get("kvs").and_then(Value::as_array);
+    let entries = response
+        .get("kvs")
+        .map(|kvs| {
+            kvs.as_array()
+                .ok_or_else(|| corrupt("invalid etcd range entries"))
+        })
+        .transpose()?;
     if count == 0 && entries.is_none_or(Vec::is_empty) {
         return Ok(None);
     }
@@ -848,5 +857,27 @@ pub(crate) mod fuzzing {
             input(CREATE, &compared_with(one(&initial))),
         );
         seeds
+    }
+}
+
+#[cfg(test)]
+mod range_shape_tests {
+    use super::*;
+
+    #[test]
+    fn absent_keys_require_a_well_formed_range() {
+        for answer in [json!({}), json!({"more": false, "count": "0", "kvs": []})] {
+            assert!(snapshot(&answer, "key", &[0; 16]).unwrap().is_none());
+        }
+        for answer in [
+            json!({"kvs": "bad"}),
+            json!({"count": "0", "kvs": {}}),
+            json!({"kvs": null}),
+            json!({"more": "true"}),
+            json!({"more": null}),
+        ] {
+            assert!(matches!(snapshot(&answer, "key", &[0; 16]),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        }
     }
 }
