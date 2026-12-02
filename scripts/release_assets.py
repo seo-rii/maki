@@ -24,6 +24,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -165,6 +166,29 @@ def rpm_manifest(package, version, commit):
                                        encoding="utf-8")
 
 
+def revision_count(checkout, commit):
+    """Count the candidate's ancestors without modifying a shallow publish checkout."""
+    def git(directory, *arguments):
+        return subprocess.run(["git", "--no-replace-objects", "-C", directory, *arguments],
+                              check=True, capture_output=True, text=True,
+                              env={**os.environ, "GIT_GRAFT_FILE": os.devnull}).stdout.strip()
+
+    if git(checkout, "rev-parse", "--is-shallow-repository") == "false":
+        return git(checkout, "rev-list", "--count", commit)
+
+    # The release publisher checks out only the tip. Fetch the commit graph
+    # into a disposable repository, leaving the caller's clone untouched.
+    origin = git(checkout, "remote", "get-url", "origin")
+    if not pathlib.Path(origin).is_absolute() and (origin.startswith(".") or (checkout / origin).exists()):
+        origin = str((checkout / origin).resolve())
+    with tempfile.TemporaryDirectory(prefix="maki-release-history-") as directory:
+        git(directory, "init", "--bare", "--quiet")
+        git(directory, "fetch", "--no-tags", "--filter=tree:0", origin, commit)
+        if git(directory, "rev-parse", "--is-shallow-repository") != "false":
+            fail("candidate versions require complete Git history")
+        return git(directory, "rev-list", "--count", commit)
+
+
 def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, notes, cargo_toml):
     if not COMMIT.fullmatch(commit):
         fail(f"{commit!r} is not a full commit id")
@@ -211,6 +235,9 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     expected_version = rf"{re.escape(version)}~rc\+rev[1-9][0-9]*\.git{commit[:12]}"
     if not isinstance(package_version, str) or not re.fullmatch(expected_version, package_version):
         fail(f"package version {package_version!r} does not identify {version} at {commit}")
+    expected_revision = revision_count(cargo_toml.resolve().parent, commit)
+    if package_version != f"{version}~rc+rev{expected_revision}.git{commit[:12]}":
+        fail(f"package version {package_version!r} does not identify revision {expected_revision} of {commit}")
     if not rpm_label:
         fail("the RPM bundle does not record its distribution tag (%{dist})")
     if rpm_label != "el9" or str(rpm_distribution.get("version_id", "")).split(".")[0] != "9":
