@@ -767,6 +767,11 @@ class Opener(unittest.TestCase):
                 self.assertEqual(status, 8, output)
                 self.assertIn("stopped showing the connection while it was held open", output)
 
+    def test_no_readiness_signal_before_the_first_served_read(self):
+        status, output, _, _ = self.hold([errno.EIO])
+        self.assertEqual(status, 6)
+        self.assertNotIn("holding the device open", output)
+
     def test_attributes_that_outlive_the_close_are_refused(self):
         status, output, _, clock = self.hold([True, errno.EIO], gone_after_close=False)
         self.assertEqual(status, 5, output)

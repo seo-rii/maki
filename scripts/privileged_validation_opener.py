@@ -70,7 +70,6 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
         say(f"{clock() - started:7.3f}s {message}")
 
     connection = shown()
-    note(f"holding the device open; it shows backend {connection!r}")
     served = 0
     while True:
         if stop_requested():
@@ -88,6 +87,8 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
             device.close()
             return 9
         served += 1
+        if served == 1 and connection is not None:
+            note(f"holding the device open; it shows backend {connection!r}")
         if clock() - started > deadline:
             note(f"no read failed within {deadline:.0f} s: no disconnect was seen")
             device.close()
