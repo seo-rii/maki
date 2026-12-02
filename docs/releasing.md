@@ -252,10 +252,9 @@ restored from a cache.
   their sums and manifests (one commit, one version), copies the assets under
   release names, writes one `SHA256SUMS` over them and renders the notes from
   [`.github/release-notes.md`](../.github/release-notes.md). It then creates a
-  draft pre-release with the runner's `gh` (`gh release create <tag> --draft
-  --prerelease --latest=false --target <commit>`), checks that every asset
-  arrived under its name and size, and publishes the draft. GitHub creates the
-  tag, at the dispatched commit, only when the draft is published.
+  draft pre-release and records the release ID returned by GitHub. It uploads
+  the assets to that release, checks their names and sizes, and publishes it.
+  GitHub creates the tag at the dispatched commit when the draft is published.
 
 For `v0.1.0-rc.1` the release holds:
 
@@ -281,8 +280,9 @@ nothing: a published candidate has passed the build jobs only, and the
 applies. It does not edit the changelog, the status page or the support
 matrix, and it never marks a release as "latest".
 
-If a run fails before the draft is published, its last step deletes the
-incomplete draft and no tag exists. If it fails after publication (the tag
+When a run fails before publication, its last step deletes the draft by the
+release ID confirmed by the create response. If that response was lost, the
+step leaves the draft for a maintainer to inspect. If it fails after publication (the tag
 did not land on the dispatched commit), nothing is deleted automatically and
 the run's summary names what is left. To remove a bad release and its tag,
 or what a failed run left:
