@@ -227,6 +227,8 @@ def plan(selection, cpu_hours, shard_hours, max_parallel, workers=WORKERS, avail
     workers = positive(workers, "workers", 64, integer=True)
     targets = select(selection, available)
     wall_seconds = math.floor(shard_hours * 3600)
+    if wall_seconds < 1:
+        fail("shard_hours must cover at least one whole second")
     per_worker = cpu_hours * 3600 / workers
     shards = math.ceil(per_worker * HEADROOM / wall_seconds)
     cpu_seconds = max(1, math.ceil(per_worker / shards))
