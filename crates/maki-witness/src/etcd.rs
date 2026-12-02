@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use maki_backing::remote_witness::{CanonicalState, Record, Request, Role};
+use maki_backing::remote_witness::{Action, CanonicalState, Record, Request, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -217,7 +217,7 @@ impl EtcdStore {
                 .http1_only()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
+                .pool_max_idle_per_host(1)
                 .resolve(
                     base.host_str().expect("validated endpoint host"),
                     endpoint.address,
@@ -263,7 +263,10 @@ impl EtcdStore {
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
         let response = store.post(endpoint, "/v3/kv/txn", &body, remaining(deadline)?)?;
-        if !created(&response) {
+        if let Transaction::Compared(range) = transaction(&response)? {
+            store
+                .snapshot(range)?
+                .ok_or_else(|| corrupt("etcd enrollment comparison returned no existing state"))?;
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "etcd witness initialization comparison failed",
@@ -296,6 +299,11 @@ impl EtcdStore {
             let current = current.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key disappeared")
             })?;
+            if request.action == Action::Inspect {
+                let record = current.state.inspect(request)?;
+                remaining(deadline)?;
+                return Ok(record.clone());
+            }
             let candidate = current.state.apply(role, request)?;
             let bytes = candidate.encode()?;
             if bytes == current.bytes {
@@ -363,7 +371,6 @@ impl EtcdStore {
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::CONNECTION, "close")
             .body(bytes)
             .timeout(budget)
             .send()
@@ -437,11 +444,6 @@ fn answer(bytes: &[u8], cluster_id: u64) -> io::Result<Value> {
     Ok(value)
 }
 
-/// Whether the answer to the creating transaction says it put the state.
-fn created(response: &Value) -> bool {
-    response.get("succeeded").and_then(Value::as_bool) == Some(true)
-}
-
 /// What etcd's answer to a compare-and-put transaction says.
 enum Transaction<'a> {
     /// The comparison held and the state was put.
@@ -488,11 +490,20 @@ fn compared(observed: Option<Snapshot>, role: Role, request: &Request) -> io::Re
 /// The witness state a range answer for the exact key `key` (its base64
 /// encoding) holds, if any, pinned to the storage identity `identity`.
 fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Option<Snapshot>> {
-    if response.get("more").and_then(Value::as_bool) == Some(true) {
+    if response
+        .get("more")
+        .is_some_and(|more| more.as_bool() != Some(false))
+    {
         return Err(corrupt("etcd exact key read was truncated"));
     }
     let count = response.get("count").map(decimal).transpose()?.unwrap_or(0);
-    let entries = response.get("kvs").and_then(Value::as_array);
+    let entries = response
+        .get("kvs")
+        .map(|kvs| {
+            kvs.as_array()
+                .ok_or_else(|| corrupt("invalid etcd range entries"))
+        })
+        .transpose()?;
     if count == 0 && entries.is_none_or(Vec::is_empty) {
         return Ok(None);
     }
@@ -520,7 +531,8 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(value)
         .map_err(|_| corrupt("invalid etcd witness base64"))?;
-    if bytes.len() > MAX_STATE_BYTES || encoded(&bytes) != value {
+    // STANDARD rejects noncanonical padding and nonzero trailing bits.
+    if bytes.len() > MAX_STATE_BYTES {
         return Err(corrupt("invalid or oversized etcd witness encoding"));
     }
     let revision = decimal(&entry["mod_revision"])?;
@@ -620,7 +632,7 @@ pub(crate) mod fuzzing {
                 }
                 Err(_) => false,
             },
-            _ => created(&response),
+            _ => matches!(transaction(&response), Ok(Transaction::Committed)),
         }
     }
 
@@ -845,5 +857,27 @@ pub(crate) mod fuzzing {
             input(CREATE, &compared_with(one(&initial))),
         );
         seeds
+    }
+}
+
+#[cfg(test)]
+mod range_shape_tests {
+    use super::*;
+
+    #[test]
+    fn absent_keys_require_a_well_formed_range() {
+        for answer in [json!({}), json!({"more": false, "count": "0", "kvs": []})] {
+            assert!(snapshot(&answer, "key", &[0; 16]).unwrap().is_none());
+        }
+        for answer in [
+            json!({"kvs": "bad"}),
+            json!({"count": "0", "kvs": {}}),
+            json!({"kvs": null}),
+            json!({"more": "true"}),
+            json!({"more": null}),
+        ] {
+            assert!(matches!(snapshot(&answer, "key", &[0; 16]),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        }
     }
 }

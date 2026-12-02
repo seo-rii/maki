@@ -78,6 +78,21 @@ pub struct MemFile {
     locked: AtomicBool,
 }
 
+/// A Vec cannot represent more than isize::MAX bytes, even if its length fits usize.
+fn grow(data: &mut Vec<u8>, len: usize) -> io::Result<()> {
+    if len > data.len() {
+        if len > isize::MAX as usize {
+            return Err(bad_offset(
+                "file length exceeds the in-memory backing limit",
+            ));
+        }
+        data.try_reserve(len - data.len())
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+        data.resize(len, 0);
+    }
+    Ok(())
+}
+
 impl BackingFile for MemFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
@@ -107,9 +122,7 @@ impl BackingFile for MemFile {
         let end = start
             .checked_add(src.len())
             .ok_or_else(|| bad_offset("overflow"))?;
-        if data.len() < end {
-            data.resize(end, 0);
-        }
+        grow(&mut data, end)?;
         data[start..end].copy_from_slice(src);
         Ok(())
     }
@@ -118,7 +131,11 @@ impl BackingFile for MemFile {
         let mut data = self.data.lock();
         let len = usize::try_from(len).map_err(bad_offset)?;
         let truncated = len < data.len();
-        data.resize(len, 0);
+        if truncated {
+            data.truncate(len);
+        } else {
+            grow(&mut data, len)?;
+        }
         // Leave room for Vec's growth so alternating a tail write and a small
         // truncation doesn't repeatedly free and reallocate the same buffer.
         if truncated && len <= data.capacity() / 4 {
@@ -136,9 +153,7 @@ impl BackingFile for MemFile {
             .ok_or_else(|| bad_offset("allocation overflow"))?;
         let end = usize::try_from(end).map_err(bad_offset)?;
         let mut data = self.data.lock();
-        if data.len() < end {
-            data.resize(end, 0);
-        }
+        grow(&mut data, end)?;
         Ok(())
     }
 

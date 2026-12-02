@@ -49,6 +49,36 @@ fn run(config: &std::path::Path, flags: &[&str]) -> Output {
         .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn peak_rss_survives_non_utf8_process_name() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (directory, config) = fixture();
+    let binary = directory.path().join(OsStr::from_bytes(b"rss-\xff"));
+    std::fs::copy(env!("CARGO_BIN_EXE_maki-benchmark"), &binary).unwrap();
+    let output = Command::new(binary)
+        .arg("--json")
+        .arg(config)
+        .args(["1", "4096"])
+        .env("MAKI_CREDENTIAL_CONCURRENT_BENCHMARK_KEY", "25".repeat(32))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["resources"]["process_peak_rss_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
 #[test]
 fn real_concurrency_random_mixed_fua_and_periodic_flush_are_verified_and_reported() {
     for concurrency in [1, 2, 8, 32] {

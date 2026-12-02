@@ -652,6 +652,11 @@ impl Engine {
                 "max_active_callbacks must allow at least one callback".into(),
             ));
         }
+        if options.checkpoint.interval.is_zero() {
+            return Err(AttachError::Config(
+                "checkpoint interval must be positive".into(),
+            ));
+        }
         let required_pending = maki_format::journal::max_record_len(geometry.max_ciphertext_size);
         if options.checkpoint.max_pending_bytes < required_pending {
             return Err(AttachError::Config(format!(
@@ -683,6 +688,11 @@ impl Engine {
         // The NBD adapter advertises and enforces this size, so a bound that is
         // not a block multiple would make every large request fail as
         // misaligned instead of being served.
+        if options.limits.max_plaintext_bytes < u64::from(geometry.crypto_unit_size) {
+            return Err(AttachError::Config(
+                "max_plaintext_bytes must hold at least one crypto unit".into(),
+            ));
+        }
         let block = geometry.device_block_size as u64;
         if options.limits.max_request_bytes == 0
             || !options.limits.max_request_bytes.is_multiple_of(block)
@@ -963,10 +973,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Largest read or write [`Engine::read_secret`] / [`Engine::write`]
-    /// accept, in bytes.
+    /// Maximum request size admissible at any device-block-aligned offset
+    /// where it fits. A caller with stronger alignment can submit a larger
+    /// request within the configured limit if its actual charge fits.
     pub fn max_request_bytes(&self) -> u64 {
-        self.inner.max_request_bytes
+        let unit = self.unit_size();
+        let units = self.inner.admission.max_bytes() / unit;
+        if units >= self.inner.geometry.num_units() {
+            return self.inner.max_request_bytes;
+        }
+        // The worst starting position leaves one block in the first unit.
+        let block = u64::from(self.inner.geometry.device_block_size);
+        self.inner.max_request_bytes.min((units - 1) * unit + block)
     }
 
     /// Plaintext bytes a request charges against the admission budget:
@@ -979,9 +997,10 @@ impl Engine {
             return 0;
         }
         let unit = self.unit_size();
-        let first = offset / unit;
-        let last = (offset + len as u64 - 1) / unit;
-        (last - first + 1) * unit
+        // Only the offset within the first unit matters. If the span or its
+        // rounded charge exceeds u64, the largest representable charge suffices.
+        let span = (offset % unit).saturating_add(len as u64);
+        span.div_ceil(unit).saturating_mul(unit)
     }
 
     fn unit_size(&self) -> u64 {
@@ -1075,7 +1094,12 @@ impl Engine {
                 .as_ref()
                 .filter(|cache| cache.can_hold(unit_size));
             let mut shard_len = None;
+            let mut read_holes = false;
             for unit in first..=last {
+                if volume.is_unmaterialized(unit) {
+                    read_holes = true;
+                    continue;
+                }
                 if let Some((seq, data)) =
                     inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
                 {
@@ -1088,6 +1112,10 @@ impl Engine {
                         data,
                     });
                 }
+            }
+            // Confirm the snapshot of known zeros before releasing its guard.
+            if read_holes {
+                volume.check_freshness()?;
             }
             Ok::<_, CoreError>((cached, cts, seqs))
         })
@@ -1413,7 +1441,7 @@ impl Engine {
                     Admission::Reclaim => {
                         // Never wait for the checkpoint gate while holding
                         // volume.
-                        engine.inner.checkpoint().await?;
+                        engine.inner.checkpoint(false).await?;
                         reclaims += 1;
                     }
                 }
@@ -1721,7 +1749,7 @@ impl Engine {
     }
 
     pub async fn checkpoint(&self) -> Result<u64, CoreError> {
-        self.inner.checkpoint().await
+        self.inner.checkpoint(true).await
     }
 
     /// Journal/checkpoint/cache observability (metrics inputs, SPEC §40).
@@ -1744,6 +1772,29 @@ impl Engine {
         let volume = self.inner.volume.read().await;
         let snapshot = VolumeSnapshot::new(&volume, self.state(), self.inner.clock.now());
         self.stats_from_snapshot(&snapshot, cache, backing_free_bytes)
+    }
+
+    /// Sample admission and storage occupancy without collecting latency histograms.
+    /// A busy volume supplies its most recent completed storage observation.
+    pub fn resource_usage(&self) -> ResourceUsage {
+        let (overlay_bytes, journal_pending_bytes) = match self.inner.volume.try_read() {
+            Ok(volume) => (volume.overlay_bytes(), volume.journal_pending_bytes()),
+            Err(_) => {
+                let volume = self.inner.observed_volume.lock();
+                (volume.overlay_bytes, volume.journal_pending_bytes)
+            }
+        };
+        self.resource_usage_from(overlay_bytes, journal_pending_bytes)
+    }
+
+    fn resource_usage_from(&self, overlay_bytes: u64, journal_pending_bytes: u64) -> ResourceUsage {
+        let admission = &self.inner.admission;
+        ResourceUsage {
+            active_callbacks: (admission.max_items() - admission.available_items()) as u64,
+            plaintext_bytes_in_flight: admission.max_bytes() - admission.available_bytes(),
+            overlay_bytes,
+            journal_pending_bytes,
+        }
     }
 
     /// Monitoring never acquires the storage lock or refreshes free space.
@@ -1782,16 +1833,16 @@ impl Engine {
         cache: maki_cache::CacheStats,
         backing_free_bytes: Option<u64>,
     ) -> EngineStats {
-        let admission = &self.inner.admission;
-        let admission_slots = (admission.max_items() - admission.available_items()) as u64;
+        let resources =
+            self.resource_usage_from(volume.overlay_bytes, volume.journal_pending_bytes);
         EngineStats {
-            active_callbacks: admission_slots,
-            admission_slots,
+            active_callbacks: resources.active_callbacks,
+            admission_slots: resources.active_callbacks,
             active_requests: self.inner.active_requests.load(Ordering::Relaxed),
             requests_success_total: self.inner.requests_success_total.load(Ordering::Relaxed),
             requests_error_total: self.inner.requests_error_total.load(Ordering::Relaxed),
             requests_cancelled_total: self.inner.requests_cancelled_total.load(Ordering::Relaxed),
-            plaintext_bytes_in_flight: admission.max_bytes() - admission.available_bytes(),
+            plaintext_bytes_in_flight: resources.plaintext_bytes_in_flight,
             flush_latency: self.inner.flush_latency.snapshot(),
             fua_latency: self.inner.fua_latency.snapshot(),
             request_latency: self.inner.request_latency.snapshot(),
@@ -1806,12 +1857,12 @@ impl Engine {
             checkpoint_sequence: volume.checkpoint_sequence,
             checkpoint_lag_bytes: volume.checkpoint_lag_bytes,
             journal_segments: volume.journal_segments,
-            journal_pending_bytes: volume.journal_pending_bytes,
+            journal_pending_bytes: resources.journal_pending_bytes,
             journal_total_bytes: volume.journal_total_bytes,
             journal_sync_failures_total: volume.journal_sync_failures_total,
             journal_writeback_uncertain: volume.journal_writeback_uncertain,
             overlay_units: volume.overlay_units,
-            overlay_bytes: volume.overlay_bytes,
+            overlay_bytes: resources.overlay_bytes,
             cache_hits: cache.hits,
             cache_misses: cache.misses,
             cache_bytes: cache.bytes,
@@ -1988,7 +2039,7 @@ impl EngineInner {
     /// A caller may stop waiting, but the owner keeps the gate until data I/O
     /// and metadata publication finish. New writes keep their live overlay
     /// versions while the immutable checkpoint snapshot is applied.
-    async fn checkpoint(self: &Arc<Self>) -> Result<u64, CoreError> {
+    async fn checkpoint(self: &Arc<Self>, force_reclamation: bool) -> Result<u64, CoreError> {
         // Waiting callers own only their cancellable future. Create a durable
         // owner only after admission, so aborting queued calls cannot leave
         // an unbounded set of detached checkpoint owners behind the gate.
@@ -2006,11 +2057,28 @@ impl EngineInner {
             let publishing = inner.clone();
             storage_task(move || {
                 let checkpoint_before = volume.checkpoint_sequence();
-                let outcome = completed.and_then(|plan| volume.finish_checkpoint(plan));
+                let retry_deferred = force_reclamation
+                    || publishing
+                        .reclamation_retry_at
+                        .lock()
+                        .is_none_or(|deadline| publishing.clock.now() >= deadline);
+                let outcome =
+                    completed.and_then(|plan| volume.finish_checkpoint(plan, retry_deferred));
                 // Publish the counters and state under the same lock as the
                 // new horizon, so a coherent stats snapshot includes both.
                 match &outcome {
                     Ok(sequence) => {
+                        {
+                            // Foreground admission and the worker can both trigger a checkpoint.
+                            // Publish the retry deadline while this checkpoint still owns the gate.
+                            let mut retry_at = publishing.reclamation_retry_at.lock();
+                            if !volume.has_deferred_reclamation() {
+                                *retry_at = None;
+                            } else if retry_deferred {
+                                *retry_at =
+                                    Some(publishing.clock.now() + publishing.policy.interval);
+                            }
+                        }
                         publishing.checkpoints_total.fetch_add(1, Ordering::Relaxed);
                         // A no-op administrative checkpoint must not postpone
                         // the worker's deadline for syncing volatile records.
@@ -2237,7 +2305,7 @@ impl EngineInner {
             }
         }
         if !self.checkpoint_stop.load(Ordering::SeqCst) {
-            match self.checkpoint().await {
+            match self.checkpoint(false).await {
                 Err(e) => {
                     tracing::warn!("checkpoint worker: checkpoint failed: {e}");
                     self.defer_checkpoint_retry();
@@ -2249,9 +2317,6 @@ impl EngineInner {
                         *self.checkpoint_retry_at.lock() = None;
                     }
                     let volume = self.volume.read().await;
-                    *self.reclamation_retry_at.lock() = volume
-                        .has_deferred_reclamation()
-                        .then(|| self.clock.now() + self.policy.interval);
                     if !sync_failed && volume.has_pending_reclamation() {
                         // Continue this bounded sweep past failed ranges;
                         // retry those only after finishing the sweep and
@@ -2288,7 +2353,29 @@ fn spawn_checkpoint_worker(
             {
                 return;
             }
-            let sleep = clock.sleep(interval);
+            // A write above a watermark can wake us during checkpoint backoff.
+            // Keep the original retry deadline when parking after that wake.
+            let remaining = weak
+                .upgrade()
+                .and_then(|inner| {
+                    // A failed checkpoint blocks all worker passes. Otherwise,
+                    // keep a deferred sweep's original deadline across write wakeups.
+                    for timer in [&inner.checkpoint_retry_at, &inner.reclamation_retry_at] {
+                        let mut retry = timer.lock();
+                        if let Some(deadline) = *retry {
+                            let delay = deadline.saturating_sub(clock.now());
+                            if delay.is_zero() {
+                                // An independent checkpoint may already have cleared
+                                // the work; consume the stale timer instead of spinning.
+                                *retry = None;
+                            }
+                            return Some(delay);
+                        }
+                    }
+                    None
+                })
+                .unwrap_or(interval);
+            let sleep = clock.sleep(remaining.min(interval));
             tokio::select! {
                 _ = sleep => {}
                 _ = notify.notified() => {}
@@ -2514,6 +2601,15 @@ impl VolumeSnapshot {
             overlay_bytes: volume.overlay_bytes(),
         }
     }
+}
+
+/// Instantaneous occupancy used by the benchmark's resource sampler.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceUsage {
+    pub active_callbacks: u64,
+    pub plaintext_bytes_in_flight: u64,
+    pub overlay_bytes: u64,
+    pub journal_pending_bytes: u64,
 }
 
 /// An observation for status/metrics, which must remain usable during stalls.

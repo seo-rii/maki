@@ -45,3 +45,25 @@ fn doubling_a_huge_duration_after_a_failed_probe_saturates() {
     assert_eq!(breaker.state(), CircuitState::Open);
     assert!(!breaker.would_allow());
 }
+
+#[test]
+fn zero_direct_probe_capacity_still_allows_serial_recovery() {
+    let clock = Arc::new(ManualClock::new());
+    let breaker = CircuitBreaker::new(
+        BreakerConfig {
+            failure_threshold: 1,
+            half_open_max_requests: 0,
+            success_threshold: 2,
+            ..BreakerConfig::default()
+        },
+        clock.clone(),
+    );
+    breaker.acquire().unwrap().on_failure();
+    clock.advance(Duration::from_secs(1));
+    let first = breaker.acquire().unwrap();
+    assert!(breaker.acquire().is_none());
+    first.on_success();
+    assert!(breaker.would_allow());
+    breaker.acquire().unwrap().on_success();
+    assert_eq!(breaker.state(), CircuitState::Closed);
+}

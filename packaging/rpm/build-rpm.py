@@ -180,6 +180,10 @@ def validate(args):
     if epoch < OLDEST_CHANGELOG:
         fail(f"SOURCE_DATE_EPOCH must not be before 1990-01-01 ({OLDEST_CHANGELOG}): rpm "
              "cannot date a changelog entry earlier")
+    # RPM stores build time and file modification times as unsigned 32-bit seconds.
+    # A changelog date is stored at noon UTC on the given day.
+    if epoch > 0xFFFFFFFF or epoch // 86400 * 86400 + 43200 > 0xFFFFFFFF:
+        fail("SOURCE_DATE_EPOCH or its changelog date exceeds RPM’s 32-bit timestamp range")
     owners = loader_dependencies(interpreters) if args.autoreq else set()
     return epoch, owners
 
@@ -259,6 +263,8 @@ def main():
         stage = work / "root"
         stage.mkdir(mode=0o755)
         create_tree(stage, args)
+        if args.autoreq:
+            from_debian_builder(DEB.validate_plugin_export, stage / DEB.RELEASE_FILES["libmaki_nbdkit.so"])
         DEB.normalize_directory_permissions(stage)
         DEB.normalize_timestamps(stage, epoch)
         built = build(stage, work / "rpmbuild", args, epoch, owners)
@@ -267,7 +273,12 @@ def main():
             shutil.copyfile(built, temporary_output)
             temporary_output.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
             temporary_output.replace(args.output)
-    print(args.output)
+    try:
+        print(args.output, flush=True)
+    except BrokenPipeError:
+        # The package was published. Avoid retrying buffered output on exit.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
 if __name__ == "__main__":

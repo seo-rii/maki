@@ -45,9 +45,11 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -99,8 +101,8 @@ SUITES = ("guides", "runner")
 USER = "ci"
 GUEST_DIRECTORY = "/var/tmp/maki-ci"
 GUEST_ARCHIVE = "/var/tmp/maki-ci-logs.tar.gz"
-GUEST_SCRIPT = Path(__file__).with_name("booted-host-guest.py")
-QUICKSTART_WRITER = Path(__file__).with_name("documented_quickstart.py")
+GUEST_SCRIPT = "scripts/booted-host-guest.py"
+QUICKSTART_WRITER = "scripts/documented_quickstart.py"
 STATE = "guest.json"
 # How much longer than a command's own limit in the guest the connection may
 # take before the host gives up on it.
@@ -143,7 +145,6 @@ def fetch(guest, directory):
     the pinned digest, and replaced otherwise."""
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / guest.image
-    partial = directory / (guest.image + ".partial")
     if target.exists():
         actual = file_digest(target, guest.algorithm)
         if actual == guest.digest:
@@ -152,25 +153,23 @@ def fetch(guest, directory):
             say(f"{guest.algorithm}: {actual} (the pinned digest)")
             return target
         say(f"{target} has {guest.algorithm} {actual}, not the pinned {guest.digest}: downloading it again")
-        target.unlink()
     failures = []
     for url in guest.urls:
-        if partial.exists():
-            partial.unlink()
-        argv = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
-                "--connect-timeout", "30", "--speed-limit", "100000", "--speed-time", "60",
-                "--output", partial, url]
-        command_line(argv)
-        status = subprocess.run([str(word) for word in argv]).returncode
-        if status != 0:
-            failures.append(f"{url}: curl exited with status {status}")
-            continue
-        actual = file_digest(partial, guest.algorithm)
-        if actual != guest.digest:
-            partial.unlink()
-            raise SystemExit(f"{url} has {guest.algorithm} {actual}, not the pinned "
-                             f"{guest.digest}: refusing it")
-        partial.rename(target)
+        with tempfile.TemporaryDirectory(prefix=".maki-download-", dir=directory) as stage:
+            partial = Path(stage) / guest.image
+            argv = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+                    "--connect-timeout", "30", "--speed-limit", "100000", "--speed-time", "60",
+                    "--output", partial, url]
+            command_line(argv)
+            status = subprocess.run([str(word) for word in argv]).returncode
+            if status != 0:
+                failures.append(f"{url}: curl exited with status {status}")
+                continue
+            actual = file_digest(partial, guest.algorithm)
+            if actual != guest.digest:
+                raise SystemExit(f"{url} has {guest.algorithm} {actual}, not the pinned "
+                                 f"{guest.digest}: refusing it")
+            partial.replace(target)
         say(f"image: {guest.title}")
         say(f"file: {guest.image} ({target.stat().st_size} bytes)")
         say(f"url: {url}")
@@ -181,8 +180,8 @@ def fetch(guest, directory):
                      "(name and digest) in GUESTS in scripts/booted-host-validation.py.")
 
 
-def load_quickstart_writer():
-    spec = importlib.util.spec_from_file_location("documented_quickstart", QUICKSTART_WRITER)
+def load_quickstart_writer(path):
+    spec = importlib.util.spec_from_file_location("documented_quickstart", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -217,30 +216,45 @@ def check_package(guest, package_directory, checkout):
     if built != head:
         raise SystemExit(f"the package was built from {built}, not from this checkout's {head}")
     say(f"built from {built}, this checkout's HEAD")
-    return package_directory / guest.package
+    return package_directory / guest.package, built, listed[guest.package]
 
 
 def payload(guest, suite, package_directory, output, checkout):
     """Assemble what the guest receives in /var/tmp/maki-ci."""
-    package = check_package(guest, package_directory, checkout)
+    package, revision, package_digest = check_package(guest, package_directory, checkout)
     output.mkdir(parents=True, exist_ok=False)
-    shutil.copy2(GUEST_SCRIPT, output / GUEST_SCRIPT.name)
-    if suite == "guides":
-        quickstart = output / "quickstart"
-        writer = load_quickstart_writer()
-        say(f"writing the {guest.installation} guide's program to {quickstart}")
-        if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
-            raise SystemExit("documented_quickstart.py failed")
-        # The guide installs the package from the directory the program runs in.
-        shutil.copy2(package, quickstart / guest.package)
-    else:
-        source = output / "source"
-        checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
-                 "--depth", "1", f"file://{checkout.resolve()}", source])
-        if head_revision(source) != head_revision(checkout):
-            raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
-        shutil.copy2(package, output / guest.package)
-    (output / "source-revision").write_text(head_revision(checkout) + "\n", encoding="utf-8")
+    try:
+        with (output / Path(GUEST_SCRIPT).name).open("wb") as helper:
+            checked(["git", "-C", checkout, "show", f"{revision}:{GUEST_SCRIPT}"], stdout=helper)
+        if suite == "guides":
+            quickstart = output / "quickstart"
+            with tempfile.TemporaryDirectory() as directory:
+                snapshot = Path(directory)
+                archive = snapshot / "guides.tar"
+                checked(["git", "-C", checkout, "archive", "--output", archive, revision,
+                         QUICKSTART_WRITER, "docs/getting-started"])
+                checked(["tar", "-xf", archive, "-C", snapshot])
+                writer = load_quickstart_writer(snapshot / QUICKSTART_WRITER)
+                say(f"writing the {guest.installation} guide's program to {quickstart}")
+                if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
+                    raise SystemExit("documented_quickstart.py failed")
+            # The guide installs the package from the directory the program runs in.
+            destination = quickstart / guest.package
+        else:
+            source = output / "source"
+            checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
+                     "--depth", "1", checkout.resolve().as_uri(), source])
+            if head_revision(source) != revision:
+                raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
+            destination = output / guest.package
+        shutil.copy2(package, destination)
+        if file_digest(destination, "sha256") != package_digest:
+            destination.unlink()
+            raise SystemExit(f"{package} changed after its checksums were verified")
+        (output / "source-revision").write_text(revision + "\n", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(output)
+        raise
     return output
 
 
@@ -275,9 +289,9 @@ def meta_data(guest):
 
 
 def qemu_command(work, port, accel, cpus, memory):
-    for path in (work,):
-        if "," in str(path):
-            raise SystemExit(f"QEMU cannot take a path with a comma: {path}")
+    work = work.resolve()
+    if "," in str(work):
+        raise SystemExit(f"QEMU cannot take a path with a comma: {work}")
     return ["qemu-system-x86_64", "-name", "maki-ci-guest",
             "-machine", f"q35,accel={accel}", "-cpu", "host" if accel == "kvm" else "max",
             "-smp", str(cpus), "-m", str(memory),
@@ -291,7 +305,10 @@ def qemu_command(work, port, accel, cpus, memory):
 
 
 def read_state(work):
-    return json.loads((work / STATE).read_text(encoding="utf-8"))
+    state = json.loads((work / STATE).read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("guest state must be a JSON object")
+    return state
 
 
 def ssh_command(work, remote, connect_timeout=10):
@@ -307,7 +324,8 @@ def ssh_command(work, remote, connect_timeout=10):
 
 def qemu_pid(work):
     try:
-        return int((work / "qemu.pid").read_text(encoding="ascii").strip())
+        pid = int((work / "qemu.pid").read_text(encoding="ascii").strip())
+        return pid if pid > 0 else None
     except (OSError, ValueError):
         return None
 
@@ -330,11 +348,28 @@ def alive(pid):
 
 
 def console_tail(work, lines=80):
+    if lines <= 0:
+        return ""
+    blocks = []
+    breaks = 0
+    newer_starts_with_lf = False
     try:
-        text = (work / "console.log").read_text(encoding="utf-8", errors="replace")
+        with (work / "console.log").open("rb") as stream:
+            position = stream.seek(0, os.SEEK_END)
+            while position and breaks <= lines:
+                size = min(position, 64 * 1024)
+                position -= size
+                stream.seek(position)
+                block = stream.read(size)
+                breaks += block.count(b"\n") + block.count(b"\r") - block.count(b"\r\n")
+                if newer_starts_with_lf and block.endswith(b"\r"):
+                    breaks -= 1
+                newer_starts_with_lf = block.startswith(b"\n")
+                blocks.append(block)
     except OSError:
         return "(no console log)"
-    return "\n".join(text.splitlines()[-lines:])
+    tail = b"".join(reversed(blocks)).decode("utf-8", errors="replace")
+    return "\n".join(tail.splitlines()[-lines:])
 
 
 def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30G",
@@ -385,11 +420,15 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
         if remaining <= 0:
             raise SystemExit(f"SSH did not answer within {timeout} s; the console's last lines:\n"
                              + console_tail(work))
-        probe = subprocess.run(ssh_command(work, "true"), capture_output=True, text=True,
-                               timeout=max(30, min(remaining, 60)))
-        if probe.returncode == 0:
-            break
-        sleep(interval)
+        try:
+            probe = subprocess.run(ssh_command(work, "true"), capture_output=True, text=True,
+                                   timeout=min(remaining, 60))
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            if probe.returncode == 0:
+                break
+        sleep(max(0, min(interval, deadline - clock())))
     say(f"SSH answered after {clock() - began:.0f} s")
     # cloud-init restarts sshd after it has applied ssh_pwauth, so a
     # connection can drop (255) before it is done: ask again until the
@@ -400,7 +439,11 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
         if remaining <= 0:
             raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
                              "last lines:\n" + console_tail(work))
-        waited = run(work, ["cloud-init", "status", "--wait", "--long"], timeout=remaining)
+        waited = run(work, ["cloud-init", "status", "--wait", "--long"],
+                     timeout=remaining, host_timeout=remaining)
+        if clock() >= deadline:
+            raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
+                             "last lines:\n" + console_tail(work))
         if waited != 255:
             break
         if not alive(qemu_pid(work)):
@@ -413,7 +456,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     return state
 
 
-def run(work, command, timeout=600, root=False):
+def run(work, command, timeout=600, root=False, *, host_timeout=None):
     """Run `command` in the guest as the CI user, or as root through sudo with
     `root`; return its status. With `root` the time limit runs inside sudo:
     there `timeout` signals the command's whole process group, root children
@@ -423,10 +466,12 @@ def run(work, command, timeout=600, root=False):
     remote = shlex.join(["sudo", *limit, *command] if root else [*limit, *command])
     argv = ssh_command(work, remote)
     say("guest$ " + shlex.join(command))
+    if host_timeout is None:
+        host_timeout = timeout + CONNECTION_MARGIN
     try:
-        status = subprocess.run(argv, timeout=timeout + CONNECTION_MARGIN).returncode
+        status = subprocess.run(argv, timeout=host_timeout).returncode
     except subprocess.TimeoutExpired:
-        say(f"the guest did not answer within {timeout + CONNECTION_MARGIN} s; "
+        say(f"the guest did not answer within {host_timeout} s; "
             "gave up on the connection")
         return 124
     if status == 124:
@@ -442,30 +487,78 @@ def copy_in(work, source, timeout=300):
     remote = (f"mkdir -p {GUEST_DIRECTORY} && chmod 0755 {GUEST_DIRECTORY} && "
               f"tar -C {GUEST_DIRECTORY} -xf -")
     say(f"copying {source} into the guest's {GUEST_DIRECTORY}")
+    deadline = time.monotonic() + timeout
     pack = subprocess.Popen(["tar", "-C", str(source), "-cf", "-", "."], stdout=subprocess.PIPE)
     try:
-        status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout, timeout=timeout).returncode
+        with pack.stdout:
+            status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout,
+                                    timeout=max(0, deadline - time.monotonic())).returncode
+        packed = pack.wait(timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        pack.kill()
         raise SystemExit(f"copying {source} into the guest did not finish within {timeout} s")
     finally:
-        pack.stdout.close()
-        packed = pack.wait()
+        if pack.poll() is None:
+            pack.kill()
+        pack.wait()
     if packed != 0 or status != 0:
         raise SystemExit(f"copying {source} into the guest failed (tar {packed}, ssh {status})")
 
 
 def copy_out(work, remote, local, timeout=180):
     say(f"copying the guest's {remote} to {local}")
-    try:
-        with open(local, "wb") as output:
+    local = Path(local)
+    with tempfile.NamedTemporaryFile(dir=local.parent, prefix=local.name + ".", delete=False) as output:
+        temporary = Path(output.name)
+        try:
             status = subprocess.run(ssh_command(work, shlex.join(["cat", "--", remote])),
                                     stdout=output, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        status = 124
-    if status != 0:
-        Path(local).unlink()
-    return status
+            output.close()
+            if status == 0:
+                temporary.replace(local)
+            return status
+        except subprocess.TimeoutExpired:
+            return 124
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def signal_qemu(work, pid, sig):
+    """Use a stable process handle after checking this guest's command line."""
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    except (AttributeError, OSError) as error:
+        say(f"cannot open a process handle for QEMU PID {pid}: {error}")
+        return False
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        pidfile = None
+        if b"-pidfile" in args[:-1]:
+            value = args[args.index(b"-pidfile") + 1]
+            if value:
+                pidfile = Path(os.fsdecode(value))
+        matches = False
+        if os.path.basename(args[0]) == b"qemu-system-x86_64" and pidfile is not None:
+            if pidfile.is_absolute():
+                matches = pidfile.resolve() == (work / "qemu.pid").resolve()
+            elif pidfile.name == "qemu.pid":
+                # Older launches used a relative path. The daemon may have
+                # changed directory, but it still holds this guest's console.
+                console = (work / "console.log").resolve()
+                matches = any(fd.resolve() == console for fd in Path(f"/proc/{pid}/fd").iterdir())
+        if not matches:
+            say(f"PID {pid} no longer identifies the QEMU guest in {work}")
+            return False
+        signal.pidfd_send_signal(descriptor, sig)
+        return True
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (AttributeError, OSError) as error:
+        say(f"could not signal QEMU PID {pid}: {error}")
+        return False
+    finally:
+        os.close(descriptor)
 
 
 def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
@@ -475,46 +568,72 @@ def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
         say("QEMU is not running")
         return True
     # The connection drops as the guest goes down: its status says nothing.
-    run(work, ["systemctl", "poweroff"], timeout=30, root=True)
     deadline = clock() + timeout
-    while alive(pid) and clock() < deadline:
-        sleep(1)
+    if timeout > 0:
+        try:
+            run(work, ["systemctl", "poweroff"], timeout=min(30, timeout), root=True, host_timeout=timeout)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            say(f"could not request guest power-off: {error}")
+            deadline = clock()
+    while alive(pid):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(1, remaining))
     if not alive(pid):
         say("the guest powered off")
         return True
-    say(f"the guest did not power off within {timeout} s: killing QEMU (PID {pid})")
-    os.kill(pid, 15)
+    say(f"the guest did not power off: stopping QEMU (PID {pid})")
+    if not signal_qemu(work, pid, signal.SIGTERM):
+        return False
     for _ in range(20):
         if not alive(pid):
             return False
         time.sleep(0.5)
-    os.kill(pid, 9)
+    signal_qemu(work, pid, signal.SIGKILL)
     return False
 
 
 def finish(work, output):
     """Collect the guest's logs and the console, and stop the guest. Every
     part is tried; the status is nonzero when one of them failed."""
-    output.mkdir(parents=True, exist_ok=True)
     failed = []
-    if (work / STATE).exists() and alive(qemu_pid(work)):
-        if run(work, ["python3", "-B", f"{GUEST_DIRECTORY}/booted-host-guest.py",
-                      "collect", "--guest", read_state(work)["guest"]], timeout=240, root=True) != 0:
-            failed.append("the guest's collect phase")
-        if copy_out(work, GUEST_ARCHIVE, output / "guest.tar.gz") != 0:
-            failed.append("copying the guest's logs out")
-        if not stop(work, timeout=120):
-            failed.append("a clean power-off")
+
+    def attempt(label, operation):
+        try:
+            if not operation():
+                failed.append(label)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            failed.append(f"{label}: {error}")
+
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        failed.append(f"creating the log directory: {error}")
+    if alive(qemu_pid(work)):
+        def collect():
+            guest = read_state(work)["guest"]
+            if not isinstance(guest, str):
+                raise ValueError("guest name must be a string")
+            return run(work, ["python3", "-B", f"{GUEST_DIRECTORY}/booted-host-guest.py",
+                              "collect", "--guest", guest], timeout=240, root=True) == 0
+
+        attempt("the guest's collect phase", collect)
+        attempt("copying the guest's logs out", lambda: copy_out(work, GUEST_ARCHIVE, output / "guest.tar.gz") == 0)
+        attempt("a clean power-off", lambda: stop(work, timeout=120))
     else:
         failed.append("the guest's logs (the guest is not running)")
     for name in HOST_LOGS:
         if (work / name).exists():
-            shutil.copy2(work / name, output / name)
+            attempt(f"copying {name}", lambda: shutil.copy2(work / name, output / name))
     say("::group::guest console (last 200 lines)")
     say(console_tail(work, 200))
     say("::endgroup::")
-    for name in sorted(path.name for path in output.iterdir()):
-        say(f"kept {name}")
+    try:
+        for path in sorted(output.iterdir()):
+            say(f"kept {path.name}")
+    except OSError as error:
+        failed.append(f"listing collected logs: {error}")
     if failed:
         say("not kept or not done: " + ", ".join(failed))
         return 1

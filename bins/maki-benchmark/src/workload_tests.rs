@@ -65,7 +65,13 @@ async fn fixture() -> (Engine, Arc<ReplayProvider>) {
 }
 
 async fn attach_provider(provider: Arc<dyn CryptoProvider>) -> Engine {
-    let backing = Arc::new(CrashableBacking::new());
+    attach_with_backing(provider, Arc::new(CrashableBacking::new())).await
+}
+
+async fn attach_with_backing(
+    provider: Arc<dyn CryptoProvider>,
+    backing: Arc<CrashableBacking>,
+) -> Engine {
     init::create_volume(
         backing.as_ref(),
         Superblock {
@@ -214,6 +220,21 @@ fn options() -> Options {
         flush_every: None,
         seed: 1,
     }
+}
+
+#[tokio::test]
+async fn sampled_resource_usage_matches_the_full_snapshot() {
+    let (engine, _) = fixture().await;
+    engine.write(0, &[0x21; 4096], false).await.unwrap();
+    let usage = engine.resource_usage();
+    let full = engine.monitoring_snapshot().stats;
+    assert_eq!(usage.active_callbacks, full.active_callbacks);
+    assert_eq!(
+        usage.plaintext_bytes_in_flight,
+        full.plaintext_bytes_in_flight
+    );
+    assert_eq!(usage.overlay_bytes, full.overlay_bytes);
+    assert_eq!(usage.journal_pending_bytes, full.journal_pending_bytes);
 }
 
 fn samples() -> Samples {
@@ -426,6 +447,24 @@ fn oracle_capacity_has_an_explicit_byte_bound() {
     )
     .unwrap();
     assert_eq!(oracle.generations.len(), 512);
+}
+
+#[tokio::test]
+async fn benchmark_reports_writer_release_failure() {
+    use maki_test_support::crash_backing::FaultOp;
+
+    let backing = Arc::new(CrashableBacking::new());
+    let engine =
+        attach_with_backing(Arc::new(FakeCryptoProvider::new(4096)), backing.clone()).await;
+    backing.set_fault_hook(Some(Arc::new(|op| {
+        matches!(op, FaultOp::ReleaseWriter).then(|| std::io::Error::other("witness unavailable"))
+    })));
+    let error = run(engine, &options(), 4096)
+        .await
+        .err()
+        .expect("benchmark reported success after failed release");
+    assert!(error.contains("writer release failed"), "{error}");
+    assert!(error.contains("witness unavailable"), "{error}");
 }
 
 #[tokio::test]

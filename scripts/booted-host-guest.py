@@ -303,8 +303,11 @@ def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
     record_path = root / "run" / "maki-attach" / f"{VOLUME}.nbd"
     if record_path.exists() or record_path.is_symlink():
         left.append(f"the attach record {record_path}")
-    if subprocess.run([findmnt, f"/srv/{VOLUME}"], capture_output=True).returncode == 0:
+    mount = subprocess.run([findmnt, f"/srv/{VOLUME}"], capture_output=True)
+    if mount.returncode == 0:
         left.append(f"a mount at /srv/{VOLUME}")
+    elif mount.returncode != 1 or mount.stderr:
+        left.append(f"could not check /srv/{VOLUME} with findmnt (exit {mount.returncode})")
     for unit in UNITS:
         state = subprocess.run([systemctl, "show", "-P", "ActiveState", unit], capture_output=True,
                                text=True).stdout.strip()
@@ -313,7 +316,8 @@ def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
     for attribute in sorted(glob.glob(str(root / "sys" / "block" / "nbd*" / "backend"))):
         try:
             backend = Path(attribute).read_text(encoding="utf-8").strip()
-        except OSError:
+        except OSError as error:
+            left.append(f"could not read {attribute}: {error}")
             continue
         if backend:
             left.append(f"{attribute} shows a connection: {backend}")
@@ -526,6 +530,17 @@ def excluded(name, *prefixes):
 PRIVATE_KEY = b"PRIVATE KEY-----"
 
 
+def contains_private_key(path):
+    overlap = b""
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(64 * 1024), b""):
+            data = overlap + chunk
+            if PRIVATE_KEY in data:
+                return True
+            overlap = data[-(len(PRIVATE_KEY) - 1):]
+    return False
+
+
 def pack(archive, members):
     """Write `archive` from (path, name in archive, excluded names) triples.
     A file that holds a private key (a PEM or OpenSSH armour line) stops the
@@ -541,7 +556,7 @@ def pack(archive, members):
                     if relative and excluded(relative, *leave_out):
                         return None
                     source = path / relative if relative else path
-                    if info.isfile() and PRIVATE_KEY in source.read_bytes():
+                    if info.isfile() and contains_private_key(source):
                         raise SystemExit(f"{source} holds a private key: refusing to collect it")
                     return info
 
@@ -573,14 +588,21 @@ def collect(guest):
     RESULTS.mkdir(parents=True, exist_ok=True)
     journal = RESULTS / "journal"
     journal.mkdir(exist_ok=True)
+    failed = []
     for name, argv in (("journal.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic"]),
                        ("kernel.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic", "-k"]),
                        ("maki-units.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic",
-                                           "-u", "maki*"])):
+                                           # A literal unit keeps an empty glob a valid empty journal.
+                                           "-u", f"maki@{VOLUME}.service", "-u", "maki*"])):
         with open(journal / name, "w", encoding="utf-8") as output:
-            subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT)
+            status = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT).returncode
+            if status:
+                failed.append(f"{name} (exit {status})")
     pack(ARCHIVE, collect_members())
     say(f"packed {ARCHIVE} ({ARCHIVE.stat().st_size} bytes)")
+    if failed:
+        say("journal collection failed: " + ", ".join(failed))
+        return 1
     return 0
 
 

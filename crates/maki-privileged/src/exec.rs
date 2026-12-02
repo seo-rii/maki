@@ -977,10 +977,17 @@ fn await_release<C: Clock>(
 ) -> io::Result<Option<String>> {
     let acknowledged = clock.now();
     loop {
-        let shown = backend(clock)?;
+        let observation = backend(clock);
         let waited = clock.now().saturating_duration_since(acknowledged);
-        if shown.as_deref() != Some(identifier) || waited >= patience {
-            return Ok(shown);
+        match observation {
+            Ok(shown) if shown.as_deref() != Some(identifier) || waited >= patience => {
+                return Ok(shown);
+            }
+            Ok(_) => {}
+            // During NBD teardown an attribute can disappear while it is read.
+            // Confirm absence or a replacement with a fresh observation.
+            Err(error) if error.raw_os_error() == Some(libc::ENODEV) && waited < patience => {}
+            Err(error) => return Err(error),
         }
         waiting();
         clock.sleep(NBD_RELEASE_INTERVAL.min(patience - waited));

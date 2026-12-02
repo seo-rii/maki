@@ -113,7 +113,20 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
     let cat_ab = AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B).with_max_len(
         ShardCatalog::max_encoded_len(superblock.geometry.num_shards()),
     );
-    let (catalog, copies) = cat_ab.load_with_copy_count::<ShardCatalog>(backing)?;
+    let shard_limit = superblock.geometry.num_shards();
+    let (catalog, copies) = cat_ab.load_with_copy_count_by::<ShardCatalog, _>(
+        backing,
+        |bytes| {
+            let catalog = ShardCatalog::decode(bytes)?;
+            Ok((catalog.generation(), catalog))
+        },
+        |catalog| {
+            catalog
+                .shard_indices()
+                .next_back()
+                .is_none_or(|last| last < shard_limit)
+        },
+    )?;
     let catalog = match catalog {
         Some(c) => c,
         None => {
@@ -158,7 +171,12 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         // allocation map says. Report it as an error, matching recovery,
         // rather than a benign warning that lets `maki check` pass on a
         // volume `maki attach` would reject.
-        check_data_file(backing, shard, &mut report)?;
+        check_data_file(
+            backing,
+            shard,
+            Some(geometry.units_per_shard() * geometry.slot_size),
+            &mut report,
+        )?;
     }
 
     // A shard data file the loaded catalog copy does not list results from a
@@ -194,7 +212,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             continue;
         }
         let warning = if idx < geometry.num_shards() {
-            if !check_data_file(backing, idx, &mut report)? {
+            if !check_data_file(backing, idx, None, &mut report)? {
                 continue;
             }
             let allocation_ok =
@@ -287,10 +305,24 @@ fn check_allocation_map(
 fn check_data_file(
     backing: &dyn Backing,
     shard: u64,
+    cataloged_size: Option<u64>,
     report: &mut CheckReport,
 ) -> Result<bool, FormatError> {
     match backing.open(&layout::shard_data(shard), false) {
-        Ok(_) => Ok(true),
+        Ok(file) => {
+            // An interrupted, uncataloged creation can still have a short file.
+            // Publishing a catalog entry requires its full size to be durable.
+            if let Some(expected) = cataloged_size {
+                let len = file.len()?;
+                if len < expected {
+                    report.errors.push(format!(
+                        "shard {shard}: data file is truncated ({len} bytes, expected {expected})"
+                    ));
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         Err(error) => {
             let reason = match error.kind() {
                 ErrorKind::NotFound => "data file is missing",
@@ -317,12 +349,22 @@ fn check_discard_map(
         layout::shard_discard_a(shard),
         layout::shard_discard_b(shard),
     )
-    .with_max_len(AllocationMap::encoded_len(units));
-    let (map_units, copies) = discard_ab.load_with_copy_count_by::<AllocationMap, _>(
+    .with_max_len(AllocationMap::encoded_len(units))
+    .require_matching_ties();
+    let (map_units, copies) = match discard_ab.load_with_copy_count_by::<AllocationMap, _>(
         backing,
         AllocationMap::decode_geometry,
         |&found| found == units,
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(FormatError::Invalid(reason)) => {
+            report
+                .errors
+                .push(format!("shard {shard}: conflicting discard maps: {reason}"));
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
     let Some(found) = map_units else {
         report
             .errors

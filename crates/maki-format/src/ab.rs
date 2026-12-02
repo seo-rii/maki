@@ -36,6 +36,10 @@ pub trait AbRecord: Sized {
     fn set_generation(&mut self, generation: u64);
     fn encode(&self) -> Vec<u8>;
     fn decode(data: &[u8]) -> Result<Self, FormatError>;
+    /// Validate the complete record when only its generation is needed.
+    fn decode_generation(data: &[u8]) -> Result<u64, FormatError> {
+        Self::decode(data).map(|record| record.generation())
+    }
 }
 
 pub struct AbStore {
@@ -45,6 +49,7 @@ pub struct AbStore {
     /// valid size follows from context (a shard's geometry), applied to every
     /// read and write through this store (R5-025).
     max_len: Option<u64>,
+    require_matching_ties: bool,
 }
 
 impl AbStore {
@@ -53,6 +58,7 @@ impl AbStore {
             a: a.into(),
             b: b.into(),
             max_len: None,
+            require_matching_ties: false,
         }
     }
 
@@ -62,9 +68,40 @@ impl AbStore {
         self
     }
 
+    /// When loading, refuse two valid frames with the same generation and differing contents.
+    /// A v3 discard map determines whether stored data is visible, so a tie
+    /// cannot be resolved by choosing a side arbitrarily.
+    pub fn require_matching_ties(mut self) -> Self {
+        self.require_matching_ties = true;
+        self
+    }
+
     fn bound<T: AbRecord>(&self) -> u64 {
         self.max_len
             .map_or(T::MAX_ENCODED_LEN, |max| max.min(T::MAX_ENCODED_LEN))
+    }
+
+    fn require_distinct_target(&self) -> Result<(), FormatError> {
+        if self.a == self.b {
+            return Err(FormatError::Invalid(
+                "A/B metadata writes require two distinct paths".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A repeated path lets a reader inspect one specific copy.
+    fn read_pair<V>(
+        &self,
+        read: impl Fn(&str) -> Result<Option<V>, FormatError>,
+    ) -> Result<(Option<V>, Option<V>), FormatError> {
+        let a = read(&self.a)?;
+        let b = if self.a == self.b {
+            None
+        } else {
+            read(&self.b)?
+        };
+        Ok((a, b))
     }
 
     /// Missing, torn or over-long copies are invalid. Other I/O errors are inconclusive.
@@ -106,7 +143,8 @@ impl AbStore {
             .and_then(|bytes| decode(&bytes).ok()))
     }
 
-    /// Best valid copy, if any. `Err` only for hard I/O failures.
+    /// Best valid copy, if any. Reports hard I/O errors and, when requested,
+    /// conflicting copies of the same generation.
     pub fn load<T: AbRecord>(&self, backing: &dyn Backing) -> Result<Option<T>, FormatError> {
         Ok(self.load_with_copy_count::<T>(backing)?.0)
     }
@@ -135,16 +173,32 @@ impl AbStore {
         decode: impl Fn(&[u8]) -> Result<(u64, V), FormatError>,
         usable: impl Fn(&V) -> bool,
     ) -> Result<(Option<V>, usize), FormatError> {
-        let a = self.read_side::<T, _>(backing, &self.a, &decode)?;
-        let b = self.read_side::<T, _>(backing, &self.b, decode)?;
+        let (a, b) = self.read_pair(|path| {
+            Ok(self.read_bytes::<T>(backing, path)?.and_then(|bytes| {
+                let (generation, value) = decode(&bytes).ok()?;
+                Some((
+                    generation,
+                    value,
+                    self.require_matching_ties.then_some(bytes),
+                ))
+            }))
+        })?;
         let copies = a
             .iter()
             .chain(&b)
-            .filter(|(_, value)| usable(value))
+            .filter(|(_, value, _)| usable(value))
             .count();
         let selected = match (a, b) {
-            (Some((ga, a)), Some((gb, b))) => Some(if ga >= gb { a } else { b }),
-            (Some((_, record)), None) | (None, Some((_, record))) => Some(record),
+            (Some((ga, a, frame_a)), Some((gb, b, frame_b))) => {
+                if ga == gb && frame_a != frame_b {
+                    return Err(FormatError::Invalid(format!(
+                        "{} and {} disagree at generation {ga}",
+                        self.a, self.b
+                    )));
+                }
+                Some(if ga >= gb { a } else { b })
+            }
+            (Some((_, record, _)), None) | (None, Some((_, record, _))) => Some(record),
             (None, None) => None,
         };
         Ok((selected, copies))
@@ -170,13 +224,11 @@ impl AbStore {
         &self,
         backing: &dyn Backing,
     ) -> Result<(Option<u64>, Option<u64>), FormatError> {
-        let a = self
-            .read_side::<T, _>(backing, &self.a, T::decode)?
-            .map(|r| r.generation());
-        let b = self
-            .read_side::<T, _>(backing, &self.b, T::decode)?
-            .map(|r| r.generation());
-        Ok((a, b))
+        self.read_pair(|path| {
+            Ok(self
+                .read_side::<T, _>(backing, path, T::decode)?
+                .map(|r| r.generation()))
+        })
     }
 
     /// Raw generation of each side as `store` ranks it before choosing the
@@ -194,7 +246,7 @@ impl AbStore {
                 .and_then(|bytes| RawGeneration::decode(bytes).ok())
                 .map(|raw| raw.generation))
         };
-        Ok((generation(&self.a)?, generation(&self.b)?))
+        self.read_pair(generation)
     }
 
     /// The side the *next* store will overwrite: a side that does not hold
@@ -208,6 +260,7 @@ impl AbStore {
         &self,
         backing: &dyn Backing,
     ) -> Result<&str, FormatError> {
+        self.require_distinct_target()?;
         let (ga, gb) = self.side_generations::<T>(backing)?;
         Ok(self.target_for(ga, gb))
     }
@@ -230,6 +283,7 @@ impl AbStore {
         backing: &dyn Backing,
         record: &mut T,
     ) -> Result<(), FormatError> {
+        self.require_distinct_target()?;
         let a = self.read_bytes::<T>(backing, &self.a)?;
         let b = self.read_bytes::<T>(backing, &self.b)?;
         self.store_with_images(backing, record, a.as_deref(), b.as_deref())
@@ -243,6 +297,7 @@ impl AbStore {
         a: Option<&[u8]>,
         b: Option<&[u8]>,
     ) -> Result<(), FormatError> {
+        self.require_distinct_target()?;
         let max_existing = [a, b]
             .into_iter()
             .flatten()
@@ -250,7 +305,7 @@ impl AbStore {
             .map(|raw| raw.generation)
             .max()
             .unwrap_or(0);
-        let typed_generation = |bytes: &[u8]| T::decode(bytes).ok().map(|r| r.generation());
+        let typed_generation = |bytes: &[u8]| T::decode_generation(bytes).ok();
         let ta = a.and_then(typed_generation);
         let tb = b.and_then(typed_generation);
         let target = self.target_for(ta, tb);

@@ -70,7 +70,6 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
         say(f"{clock() - started:7.3f}s {message}")
 
     connection = shown()
-    note(f"holding the device open; it shows backend {connection!r}")
     served = 0
     while True:
         if stop_requested():
@@ -80,6 +79,10 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
         try:
             count = device.read()
         except OSError as error:
+            if clock() - started > deadline:
+                note(f"read failed after the {deadline:.0f} s disconnect deadline")
+                device.close()
+                return 4
             failure = error
             break
         if count != BLOCK:
@@ -88,6 +91,8 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
             device.close()
             return 9
         served += 1
+        if served == 1 and connection is not None:
+            note(f"holding the device open; it shows backend {connection!r}")
         if clock() - started > deadline:
             note(f"no read failed within {deadline:.0f} s: no disconnect was seen")
             device.close()
@@ -112,10 +117,13 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
     note(f"closing after holding it {hold_seconds:.1f} s more; the device shows backend {at_close!r}")
     device.close()
     closed = clock()
-    while shown() is not None:
+    while True:
+        backend = shown()
         if clock() - closed > release_seconds:
             note(f"the device still shows a connection {release_seconds:.0f} s after the close")
             return 5
+        if backend is None:
+            break
         sleep(INTERVAL)
     note("the device shows no connection now that it is closed")
     if at_failure != connection or at_close != connection:

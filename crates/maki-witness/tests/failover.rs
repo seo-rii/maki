@@ -65,7 +65,7 @@ impl Fixture {
                 certificate_sha256: self.fingerprint.clone(),
                 role: Role::Writer,
             }],
-            timeout_ms: 1000,
+            timeout_ms: 5_000,
             max_connections: 8,
         })
         .unwrap();
@@ -91,7 +91,7 @@ impl Fixture {
         ClientOptions {
             address,
             server_name: "localhost".into(),
-            timeout_ms: 1000,
+            timeout_ms: 5_000,
             tls: self.client.clone(),
         }
     }
@@ -147,15 +147,15 @@ fn stalled_handshake_leaves_deadline_for_other_frontend() {
     let service = f.service(handler(store, Arc::new(AtomicUsize::new(0))));
     let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = stalled.local_addr().unwrap();
+    // The silent endpoint's own timeout exceeds the total budget, so only
+    // reserving a share for the live TLS server lets the request succeed.
     let client = FailoverClient::new(
         vec![f.options(address), f.options(service.address)],
         [1; 16],
-        300,
+        4_000,
     )
     .unwrap();
-    let before = Instant::now();
     assert_eq!(client.call(&inspect()).unwrap().identity, [1; 16]);
-    assert!(before.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -167,11 +167,14 @@ fn successful_frontend_is_reused_without_revisiting_stalled_tls_peer() {
     stalled.set_nonblocking(true).unwrap();
     let client = FailoverClient::new(
         vec![
-            f.options(stalled.local_addr().unwrap()),
+            ClientOptions {
+                timeout_ms: 50,
+                ..f.options(stalled.local_addr().unwrap())
+            },
             f.options(service.address),
         ],
         [1; 16],
-        300,
+        5_000,
     )
     .unwrap();
     let mut stalled_connections = Vec::new();

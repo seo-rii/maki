@@ -116,4 +116,81 @@ async fn admission_charges_every_touched_unit_in_full() {
     // Unaligned to units: one more unit than the length suggests.
     assert_eq!(engine.admission_cost(512, 2 * UNIT as usize), 3 * unit);
     assert_eq!(engine.admission_cost(0, 0), 0);
+    assert_eq!(engine.admission_cost(u64::MAX - 511, 512), unit);
+    assert_eq!(engine.admission_cost(u64::MAX - 511, 1024), 2 * unit);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(engine.admission_cost(1, usize::MAX), u64::MAX);
+}
+
+#[tokio::test]
+async fn advertised_maximum_covers_the_worst_block_aligned_offset() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let unit = u64::from(UNIT);
+    let options = EngineOptions {
+        limits: EngineLimits {
+            max_request_bytes: unit,
+            max_plaintext_bytes: unit + 512,
+            ..Default::default()
+        },
+        checkpoint: CheckpointPolicy {
+            emergency_reserve_bytes: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let engine = Engine::attach(
+        backing.process(),
+        Arc::new(FakeCryptoProvider::new(UNIT)),
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(engine.max_request_bytes(), 512);
+    let last_block = unit - 512;
+    engine.write(last_block, &[7; 512], false).await.unwrap();
+    assert_eq!(engine.read(last_block, 512).await.unwrap(), vec![7; 512]);
+    // An aligned full-unit request already fits the budget and stays usable.
+    assert!(engine.read(0, UNIT as usize).await.is_ok());
+}
+
+#[tokio::test]
+async fn attach_rejects_a_budget_too_small_for_one_block() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let options = EngineOptions {
+        limits: EngineLimits {
+            max_plaintext_bytes: u64::from(UNIT) - 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = Engine::attach(
+        backing.process(),
+        Arc::new(FakeCryptoProvider::new(UNIT)),
+        options,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(maki_core::engine::AttachError::Config(_))
+    ));
+}
+
+#[tokio::test]
+async fn attach_refuses_a_zero_checkpoint_interval() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let options = EngineOptions {
+        checkpoint: CheckpointPolicy {
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = Engine::attach(backing, Arc::new(FakeCryptoProvider::new(UNIT)), options).await;
+    assert!(
+        matches!(result, Err(maki_core::engine::AttachError::Config(reason))
+        if reason.contains("checkpoint interval"))
+    );
 }

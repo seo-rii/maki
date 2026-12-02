@@ -392,7 +392,7 @@ async fn verify_final(
 }
 
 fn observe(engine: &Engine, resources: &Mutex<ResourceReport>) {
-    let stats = engine.monitoring_snapshot().stats;
+    let stats = engine.resource_usage();
     let mut report = resources.lock().unwrap();
     report.monitor_samples += 1;
     report.observed_peak_active_callbacks = report
@@ -410,14 +410,17 @@ fn observe(engine: &Engine, resources: &Mutex<ResourceReport>) {
 fn peak_rss() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/self/status")
+        std::fs::read("/proc/self/status")
             .ok()?
-            .lines()
+            .split(|&byte| byte == b'\n')
             .find_map(|line| {
-                line.strip_prefix("VmHWM:")
-                    .and_then(|value| value.split_whitespace().next())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .and_then(|value| value.checked_mul(1024))
+                let value = std::str::from_utf8(line.strip_prefix(b"VmHWM:")?).ok()?;
+                value
+                    .split_ascii_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(1024)
             })
     }
     #[cfg(not(target_os = "linux"))]
@@ -561,6 +564,13 @@ pub async fn run(
         } else {
             None
         };
+    // All measured I/O and final verification have finished. Wait for any
+    // background checkpoint before returning the writer to its authority.
+    engine.stop_checkpoint_worker().await;
+    engine
+        .release_writer()
+        .await
+        .map_err(|error| format!("writer release failed: {error}"))?;
     let Samples {
         writes,
         reads,

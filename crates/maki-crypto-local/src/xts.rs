@@ -110,7 +110,7 @@ impl CryptoProvider for AesXtsProvider {
             batch: BatchCapability {
                 supported: true,
                 max_items: 4096,
-                max_bytes: 64 << 20,
+                max_bytes: (64 << 20).max(u64::from(self.unit_size)),
             },
             integrity: Capability::Absent,
             context_binding: Capability::Absent,

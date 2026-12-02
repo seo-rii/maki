@@ -250,6 +250,21 @@ class Fetch(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"image")
         self.assertEqual(len(self.stubs.calls("curl")), 1)
 
+    def test_another_fetch_can_finish_while_this_download_is_open(self):
+        paths = []
+        def curl(argv):
+            destination = Path(argv[argv.index("--output") + 1])
+            destination.write_bytes(b"image")
+            paths.append(destination)
+            if len(paths) == 1:
+                self.driver.fetch(self.guest, self.images)
+            return subprocess.CompletedProcess(argv, 0)
+        with quiet(), mock.patch.object(self.driver.subprocess, "run", side_effect=curl):
+            target = self.driver.fetch(self.guest, self.images)
+        self.assertEqual(target.read_bytes(), b"image")
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(list(self.images.iterdir()), [target])
+
     def test_the_cache_key_names_the_pinned_file_and_its_digest(self):
         for name, guest in self.driver.GUESTS.items():
             with self.subTest(guest=name):
@@ -279,6 +294,9 @@ class Payload(unittest.TestCase):
         self.checkout = self.root / "checkout"
         (self.checkout / "scripts").mkdir(parents=True)
         (self.checkout / "scripts" / "tracked.txt").write_text("tracked\n")
+        shutil.copy2(GUEST_SCRIPT, self.checkout / "scripts")
+        shutil.copy2(ROOT / "scripts/documented_quickstart.py", self.checkout / "scripts")
+        shutil.copytree(ROOT / "docs/getting-started", self.checkout / "docs/getting-started")
 
         def git(*arguments):
             return subprocess.run(["git", "-C", str(self.checkout), *arguments], check=True,
@@ -322,6 +340,17 @@ class Payload(unittest.TestCase):
                 self.assertEqual((output / "source-revision").read_text(), self.head + "\n")
                 self.assertFalse((output / "source").exists())
 
+    def test_payload_uses_committed_helpers_even_with_a_dirty_working_tree(self):
+        guest = self.driver.GUESTS["debian12"]
+        for path in ("scripts/booted-host-guest.py", "scripts/documented_quickstart.py",
+                     "docs/getting-started/quickstart.md"):
+            (self.checkout / path).write_text("uncommitted edit")
+        with quiet():
+            output = self.driver.payload(guest, "guides", self.package(guest), self.root / "payload", self.checkout)
+        self.assertEqual((output / "booted-host-guest.py").read_bytes(), GUEST_SCRIPT.read_bytes())
+        self.assertTrue((output / "quickstart/quickstart.sh").is_file())
+
+
     def test_the_runner_suite_gets_a_clone_of_head_and_the_package(self):
         guest = self.driver.GUESTS["debian12"]
         output = self.root / "payload"
@@ -334,6 +363,29 @@ class Payload(unittest.TestCase):
         self.assertEqual((output / "maki.deb").read_bytes(), b"package debian12")
         self.assertFalse((output / "quickstart").exists())
 
+    def test_a_literal_percent_escape_in_the_checkout_path_is_preserved(self):
+        path = self.root / "checkout%20two"
+        self.checkout.rename(path)
+        guest = self.driver.GUESTS["debian12"]
+        with quiet():
+            output = self.driver.payload(guest, "runner", self.package(guest), self.root / "payload", path)
+        self.assertEqual(self.driver.head_revision(output / "source"), self.head)
+
+
+    def test_change_to_package_after_validation_is_refused(self):
+        guest = self.driver.GUESTS["el9"]
+        bundle = self.package(guest)
+        output = self.root / "payload"
+        copy = shutil.copy2
+        def replace_package(source, destination, **options):
+            if source == bundle / guest.package:
+                source.write_bytes(b"different build")
+            return copy(source, destination, **options)
+        with quiet(), mock.patch.object(self.driver.shutil, "copy2", side_effect=replace_package), \
+                self.assertRaisesRegex(SystemExit, "changed after"):
+            self.driver.payload(guest, "runner", bundle, output, self.checkout)
+        self.assertFalse((output / "source-revision").exists())
+
     def test_a_clone_that_is_not_at_head_is_refused(self):
         # The runner would otherwise validate another revision's scripts
         # beside this commit's package.
@@ -343,6 +395,8 @@ class Payload(unittest.TestCase):
 
         def clone_elsewhere(argv, **options):
             result = clone(argv, **options)
+            if "clone" not in argv:
+                return result
             subprocess.run(["git", "-C", str(argv[-1]), "-c", "user.name=Fixture",
                             "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
                             "commit", "-q", "--allow-empty", "-m", "not the checkout's"],
@@ -355,6 +409,18 @@ class Payload(unittest.TestCase):
                          f"the clone in {output / 'source'} is not at this checkout's HEAD")
         self.assertFalse((output / guest.package).exists())
         self.assertFalse((output / "source-revision").exists())
+
+    def test_a_failed_extraction_can_retry_in_the_same_directory(self):
+        guest = self.driver.GUESTS["el9"]
+        package = self.package(guest)
+        output = self.root / "retry"
+        with quiet(), mock.patch.object(self.driver, "checked", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.driver.payload(guest, "runner", package, output, self.checkout)
+        self.assertFalse(output.exists())
+        with quiet():
+            self.driver.payload(guest, "runner", package, output, self.checkout)
+        self.assertTrue((output / guest.package).is_file())
 
     def test_a_package_that_is_not_this_commits_or_does_not_check_out_is_refused(self):
         guest = self.driver.GUESTS["el9"]
@@ -433,6 +499,23 @@ class Boot(unittest.TestCase):
         self.assertTrue(ssh[3][-1].endswith(" cloud-init status --wait --long"))
         self.assertEqual(json.loads((self.work / "guest.json").read_text())["port"], port)
 
+    def test_a_timed_out_probe_can_retry_before_the_boot_deadline(self):
+        self.stubs.set(qemu_pid=os.getpid())
+        real_run = subprocess.run
+        limits = []
+
+        def probe(argv, **options):
+            if argv[-1] == "true":
+                limits.append(options["timeout"])
+                if len(limits) == 1:
+                    raise subprocess.TimeoutExpired(argv, options["timeout"])
+            return real_run(argv, **options)
+
+        with mock.patch.object(self.driver.subprocess, "run", side_effect=probe):
+            self.boot(timeout=10, interval=1)
+        self.assertEqual(limits, [10, 9])
+
+
     def test_the_seed_creates_a_key_only_user_and_pins_the_host_key(self):
         self.stubs.set(qemu_pid=os.getpid())
         port = self.boot()["port"]
@@ -452,6 +535,19 @@ class Boot(unittest.TestCase):
         self.assertEqual((self.work / "known_hosts").read_text(), f"[127.0.0.1]:{port} {host_key}\n")
         self.assertIn("local-hostname: maki-ci-debian12\n", (self.work / "seed" / "meta-data").read_text())
 
+    def test_console_tail_skips_old_blocks_and_preserves_line_endings(self):
+        content = b"old\n" * 100000 + "first\r\nsecond\rthird".encode()
+        stream = io.BytesIO(content)
+        with mock.patch.object(Path, "open", return_value=contextlib.nullcontext(stream)):
+            self.assertEqual(self.driver.console_tail(self.work, 3), "first\nsecond\nthird")
+        self.assertGreater(stream.tell(), 0)
+        # The final block has all three lines. Earlier blocks are never read.
+        with mock.patch.object(Path, "open", return_value=contextlib.nullcontext(stream)), \
+                mock.patch.object(stream, "read", wraps=stream.read) as reads:
+            self.driver.console_tail(self.work, 3)
+        reads.assert_called_once_with(64 * 1024)
+
+
     def test_ssh_accepts_only_the_pinned_host_key_and_offers_only_the_generated_key(self):
         self.stubs.set(qemu_pid=os.getpid())
         port = self.boot()["port"]
@@ -465,6 +561,17 @@ class Boot(unittest.TestCase):
         self.assertEqual(call[call.index("-p") + 1], str(port))
         self.assertEqual(call[call.index("-F") + 1], "none")
         self.assertIn("ci@127.0.0.1", call)
+
+    def test_late_success_is_not_a_completed_boot(self):
+        self.stubs.set(qemu_pid=os.getpid())
+        def late(*args, timeout, host_timeout):
+            self.assertEqual(host_timeout, timeout)
+            self.clock.sleep(host_timeout + 1)
+            return 0
+
+        with mock.patch.object(self.driver, "run", side_effect=late), self.assertRaisesRegex(SystemExit, "within 10 s"):
+            self.boot(timeout=10)
+
 
     def test_cloud_init_is_awaited_across_the_sshd_restart_it_causes(self):
         # 2 is "done with recoverable errors" on cloud-init 23.4 and later.
@@ -509,6 +616,20 @@ class RunAndFinish(unittest.TestCase):
         (self.work / "seed").mkdir()
         (self.work / "seed" / "user-data").write_text("host key\n")
         (self.work / "console.log").write_text("".join(f"console line {n}\n" for n in range(300)))
+
+    def test_poweroff_request_uses_the_shutdown_budget(self):
+        clock = FakeClock()
+
+        def poweroff(*args, **options):
+            self.assertEqual(options["host_timeout"], 2)
+            clock.sleep(1.75)
+            return 255
+
+        with quiet(), mock.patch.object(self.driver, "qemu_pid", return_value=345), \
+                mock.patch.object(self.driver, "alive", side_effect=[True, True, False, False]), \
+                mock.patch.object(self.driver, "run", side_effect=poweroff):
+            self.assertTrue(self.driver.stop(self.work, 2, clock, clock.sleep))
+        self.assertEqual(clock(), 2)
 
     def test_a_command_runs_as_ci_under_a_time_limit_in_the_guest(self):
         self.stubs.set(command=[3])
@@ -555,6 +676,20 @@ class RunAndFinish(unittest.TestCase):
             self.driver.copy_in(self.work, payload, timeout=1)
         self.assertIn("within 1 s", str(failed.exception))
 
+    def test_stalled_local_tar_is_killed_after_ssh_finishes(self):
+        real_popen = subprocess.Popen
+        tar = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE)
+        try:
+            with quiet(), mock.patch.object(self.driver, "ssh_command", return_value=["ssh"]), \
+                    mock.patch.object(self.driver.subprocess, "Popen", return_value=tar), \
+                    mock.patch.object(self.driver.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    self.assertRaisesRegex(SystemExit, "within"):
+                self.driver.copy_in(self.work, self.work, timeout=0.05)
+            self.assertIsNotNone(tar.returncode)
+        finally:
+            tar.kill()
+            tar.wait()
+
     def test_a_copy_into_the_guest_fails_when_its_tar_or_its_ssh_fails(self):
         # The guest phases would otherwise run on what an earlier copy, or
         # none, left in /var/tmp/maki-ci.
@@ -584,6 +719,17 @@ class RunAndFinish(unittest.TestCase):
             status = self.driver.run(self.work, ["sleep", "100"], timeout=1)
         self.assertEqual(status, 124)
 
+    def test_local_archive_error_keeps_console_and_stops_guest(self):
+        (self.work / "qemu.pid").write_text(str(os.getpid()))
+        output = self.stubs.root / "logs"
+        with quiet(), mock.patch.object(self.driver, "run", return_value=0), \
+                mock.patch.object(self.driver, "copy_out", side_effect=OSError("no space")), \
+                mock.patch.object(self.driver, "stop", return_value=True) as stop:
+            self.assertEqual(self.driver.finish(self.work, output), 1)
+        stop.assert_called_once_with(self.work, timeout=120)
+        self.assertTrue((output / "console.log").is_file())
+
+
     def test_finish_keeps_the_guests_logs_and_console_and_never_a_key_or_the_seed(self):
         qemu = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(qemu.kill)
@@ -603,6 +749,16 @@ class RunAndFinish(unittest.TestCase):
         self.assertIn("cat -- /var/tmp/maki-ci-logs.tar.gz", remote[1])
         self.assertIn("systemctl poweroff", remote[2])
 
+    def test_failed_archive_download_preserves_previous_evidence(self):
+        destination = self.stubs.root / "guest.tar.gz"
+        destination.write_bytes(b"previous collection")
+        self.stubs.set(cat=[255])
+        with quiet():
+            self.assertEqual(self.driver.copy_out(self.work, "/archive", destination), 255)
+        self.assertEqual(destination.read_bytes(), b"previous collection")
+        self.assertEqual(list(destination.parent.glob("guest.tar.gz.*")), [])
+
+
     def test_finish_without_a_running_guest_keeps_the_console_and_fails(self):
         (self.work / "qemu.pid").write_text(f"{dead_pid()}\n")
         output = self.stubs.root / "logs"
@@ -612,9 +768,47 @@ class RunAndFinish(unittest.TestCase):
         self.assertIn("console.log", [entry.name for entry in output.iterdir()])
         self.assertEqual(self.stubs.calls("ssh"), [])
 
-    def test_a_guest_that_does_not_power_off_is_killed(self):
-        qemu = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    def start_qemu_fixture(self, pidfile, console=None):
+        qemu = subprocess.Popen(
+            ["qemu-system-x86_64", "-c", "import time; print('ready', flush=True); time.sleep(60)",
+             "-pidfile", str(pidfile)], executable=sys.executable, stdout=subprocess.PIPE, stderr=console)
+        self.addCleanup(qemu.wait)
         self.addCleanup(qemu.kill)
+        with qemu.stdout as ready:
+            self.assertEqual(ready.readline(), b"ready\n")
+        return qemu
+
+    def test_finish_stops_its_guest_even_without_usable_ssh_state(self):
+        state = self.work / self.driver.STATE
+        state.unlink()
+        for contents in (None, "[]"):
+            with self.subTest(contents=contents):
+                if contents is not None:
+                    state.write_text(contents)
+                qemu = self.start_qemu_fixture(self.work / "qemu.pid")
+                (self.work / "qemu.pid").write_text(str(qemu.pid))
+                with quiet():
+                    self.assertEqual(self.driver.finish(self.work, self.stubs.root / "logs"), 1)
+                self.assertEqual(qemu.wait(3), -15)
+
+    def test_a_relative_pidfile_requires_the_same_open_console(self):
+        command = self.driver.qemu_command(Path("relative"), 22, "tcg", 1, 512)
+        self.assertTrue(Path(command[command.index("-pidfile") + 1]).is_absolute())
+        for directory, expected in ((self.stubs.root, False), (self.work, True)):
+            with self.subTest(directory=directory), (directory / "console.log").open("wb") as console:
+                qemu = self.start_qemu_fixture("qemu.pid", console)
+                with quiet(), mock.patch.object(self.driver.signal, "pidfd_send_signal") as send:
+                    self.assertEqual(self.driver.signal_qemu(self.work, qemu.pid, 15), expected)
+                    self.assertEqual(send.called, expected)
+
+    def test_a_recycled_pid_is_never_signalled(self):
+        (self.work / "qemu.pid").write_text(str(os.getpid()))
+        with quiet(), mock.patch.object(self.driver.signal, "pidfd_send_signal") as send:
+            self.assertFalse(self.driver.stop(self.work, timeout=0))
+        send.assert_not_called()
+
+    def test_a_guest_that_does_not_power_off_is_killed(self):
+        qemu = self.start_qemu_fixture(self.work / "qemu.pid")
         (self.work / "qemu.pid").write_text(f"{qemu.pid}\n")
         self.stubs.set(qemu_pid=qemu.pid)
         clock = FakeClock()
@@ -815,6 +1009,19 @@ class GuestPhases(unittest.TestCase):
         self.assertEqual(len(found), 2)
         self.assertIn("attach record", found[0])
         self.assertIn("maki-1234", found[1])
+
+    def test_inconclusive_cleanup_probes_fail_the_guides_postcondition(self):
+        attribute = self.root / "sys/block/nbd2/backend"
+        attribute.mkdir(parents=True)
+        def result(argv, **options):
+            if argv[0] == "findmnt":
+                return subprocess.CompletedProcess(argv, 2, b"", b"query failed")
+            return subprocess.CompletedProcess(argv, 0, "inactive", "")
+        with mock.patch.object(self.guest.subprocess, "run", side_effect=result):
+            left = self.guest.leftovers(self.root)
+        self.assertTrue(any("findmnt" in reason for reason in left))
+        self.assertTrue(any(str(attribute) in reason for reason in left))
+
 
     def test_the_guides_phase_fails_with_the_program_and_with_what_it_left(self):
         # A program that stops before attaching leaves nothing behind: its
@@ -1025,6 +1232,14 @@ class GuestPhases(unittest.TestCase):
                 with self.subTest(path=path, forbidden=forbidden):
                     self.assertFalse(path.startswith(forbidden), path)
 
+    def test_archive_marker_can_cross_a_read_boundary(self):
+        log = self.root / "split.log"
+        log.write_bytes(b"." * (65536 - 3) + self.guest.PRIVATE_KEY)
+        self.assertTrue(self.guest.contains_private_key(log))
+        log.write_bytes(b"." * 150000)
+        self.assertFalse(self.guest.contains_private_key(log))
+
+
     def test_a_file_that_holds_a_private_key_is_never_packed(self):
         logs = self.root / "logs"
         logs.mkdir()
@@ -1039,6 +1254,20 @@ class GuestPhases(unittest.TestCase):
         (logs / "leaked.log").unlink()
         self.guest.pack(archive, [(logs, "logs", ())])
         self.assertTrue(archive.exists())
+
+    def test_a_failed_journal_is_packed_and_fails_collection(self):
+        archive = self.root / "diagnostics.tar.gz"
+        with quiet(), mock.patch.object(self.guest, "ARCHIVE", archive), \
+                mock.patch.object(self.guest, "collect_members", return_value=[(self.guest.RESULTS, "results", ())]), \
+                mock.patch.object(self.guest.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], code) for code in (0, 1, 0)]) as commands:
+            self.assertEqual(self.guest.collect("debian12"), 1)
+        self.assertEqual(commands.call_count, 3)
+        self.assertEqual(commands.call_args.args[0][-4:],
+                         ["-u", f"maki@{self.guest.VOLUME}.service", "-u", "maki*"])
+        with tarfile.open(archive) as members:
+            self.assertIn("results/journal/kernel.log", members.getnames())
+
 
     def test_the_package_the_snapshot_and_the_builds_are_left_out(self):
         run = self.root / "run"

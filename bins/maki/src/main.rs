@@ -11,7 +11,9 @@
 // which replaces the exit status with 101.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -62,36 +64,63 @@ fn misuse(message: String) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Refuse a word that starts with `-` where the command expects a
-/// configuration or directory path or a reload section: an option given in
-/// its place (`maki check --deep` with the configuration forgotten) would be
-/// opened as a file and fail with status 1. It is misuse, refused before
-/// anything is read. A file whose name starts with `-` is named `./-name`.
-fn misplaced_option(argv: &[&str], by_socket: bool) -> Option<ExitCode> {
-    const CONFIG: &str = "the volume configuration";
-    const ADMIN: &str = "the administrator configuration";
-    const BACKUP: &str = "the backup directory";
-    const SECTION: &str = "the reload section";
-    let operands: &[(usize, &str)] = match argv {
-        ["volume", "snapshot", ..] => &[(2, CONFIG), (3, BACKUP)],
-        ["volume", "restore", ..] => &[(2, ADMIN), (3, BACKUP)],
-        ["volume", "takeover" | "resume-enrollment", ..] => &[(2, ADMIN)],
-        ["volume", ..] => &[(2, CONFIG)],
-        ["reload", ..] if by_socket => &[(1, SECTION)],
-        ["reload", _, "cache", ..] => &[(1, CONFIG)],
-        ["reload", ..] => &[(1, CONFIG), (2, SECTION)],
-        ["check" | "status" | "metrics" | "checkpoint" | "drain", ..] if !by_socket => {
-            &[(1, CONFIG)]
+struct Operands<'a> {
+    words: Vec<&'a str>,
+    config: Option<&'a Path>,
+    backup: Option<&'a Path>,
+}
+
+/// Separate native pathname operands from command and protocol text after
+/// removing global options. A leading dash where a path or section belongs
+/// is a misplaced option; even a non-Unicode filename can start with one.
+fn operands(args: &[OsString], by_socket: bool) -> Result<Operands<'_>, String> {
+    let word = |index: usize| args.get(index).and_then(|arg| arg.to_str());
+    let command = word(0);
+    let config = match command {
+        Some("volume") => Some(2),
+        Some("check" | "status" | "metrics" | "checkpoint" | "drain" | "reload") if !by_socket => {
+            Some(1)
         }
-        _ => &[],
+        _ => None,
     };
-    let (word, what) = operands.iter().find_map(|&(position, what)| {
-        argv.get(position)
-            .filter(|word| word.starts_with('-'))
-            .map(|word| (*word, what))
-    })?;
-    diagnostic!("error: expected {what}, found the option {word:?}\n{USAGE}");
-    Some(ExitCode::from(2))
+    let backup = command == Some("volume") && matches!(word(1), Some("snapshot" | "restore"));
+    let mut parsed = Operands {
+        words: Vec::new(),
+        config: None,
+        backup: None,
+    };
+    for (index, arg) in args.iter().enumerate() {
+        let what = if Some(index) == config {
+            parsed.config = Some(Path::new(arg));
+            if command == Some("volume")
+                && matches!(word(1), Some("takeover" | "restore" | "resume-enrollment"))
+            {
+                Some("the administrator configuration")
+            } else {
+                Some("the volume configuration")
+            }
+        } else if backup && index == 3 {
+            parsed.backup = Some(Path::new(arg));
+            Some("the backup directory")
+        } else {
+            None
+        };
+        let section = command == Some("reload") && index == if by_socket { 1 } else { 2 };
+        if let Some(description) = what.or(section.then_some("the reload section")) {
+            if arg.as_encoded_bytes().starts_with(b"-") {
+                return Err(format!(
+                    "expected {description}, found the option {arg:?}\n{USAGE}"
+                ));
+            }
+        }
+        if what.is_none() {
+            parsed.words.push(
+                arg.to_str()
+                    .ok_or("command-line arguments must be valid UTF-8")?,
+            );
+        }
+    }
+    Ok(parsed)
 }
 
 /// Write `text` to stdout and flush it.
@@ -149,7 +178,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Remove `--timeout <seconds>` from the arguments, if present.
-fn take_timeout(args: &mut Vec<String>) -> Result<Option<Duration>, String> {
+fn take_timeout(args: &mut Vec<OsString>) -> Result<Option<Duration>, String> {
     let Some(i) = args.iter().position(|a| a == "--timeout") else {
         return Ok(None);
     };
@@ -158,8 +187,8 @@ fn take_timeout(args: &mut Vec<String>) -> Result<Option<Duration>, String> {
         .cloned()
         .ok_or_else(|| "--timeout needs a value in seconds".to_string())?;
     let secs: u64 = value
-        .parse()
-        .ok()
+        .to_str()
+        .and_then(|text| text.parse().ok())
         .filter(|s| *s > 0)
         .ok_or_else(|| format!("--timeout: {value:?} is not a positive number of seconds"))?;
     args.drain(i..i + 2);
@@ -182,11 +211,11 @@ const TIMEOUT_COMMANDS: [&str; 8] = [
 
 /// The command word: the first argument that is neither `--timeout` nor
 /// `--socket` nor the value after one of them.
-fn command_word(args: &[String]) -> Option<&str> {
-    let mut args = args.iter().map(String::as_str);
+fn command_word(args: &[OsString]) -> Option<&str> {
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if !matches!(arg, "--timeout" | "--socket") {
-            return Some(arg);
+        if arg != "--timeout" && arg != "--socket" {
+            return arg.to_str();
         }
         args.next();
     }
@@ -194,17 +223,17 @@ fn command_word(args: &[String]) -> Option<&str> {
 }
 
 /// Remove `--socket <path>` from the arguments, if present.
-fn take_socket(args: &mut Vec<String>) -> Result<Option<String>, String> {
+fn take_socket(args: &mut Vec<OsString>) -> Result<Option<PathBuf>, String> {
     let Some(i) = args.iter().position(|a| a == "--socket") else {
         return Ok(None);
     };
     let value = args
         .get(i + 1)
         .cloned()
-        .filter(|path| !path.is_empty() && !path.starts_with("--"))
+        .filter(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"))
         .ok_or_else(|| "--socket needs the control socket path".to_string())?;
     args.drain(i..i + 2);
-    Ok(Some(value))
+    Ok(Some(value.into()))
 }
 
 /// Where a control command connects (BUG-108). The volume configuration
@@ -213,8 +242,8 @@ fn take_socket(args: &mut Vec<String>) -> Result<Option<String>, String> {
 /// every control command before connecting.
 #[cfg_attr(not(unix), allow(dead_code))]
 enum ControlTarget<'a> {
-    Config(&'a str),
-    Socket(String),
+    Config(&'a Path),
+    Socket(PathBuf),
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -223,23 +252,23 @@ impl ControlTarget<'_> {
     /// validated, so one edited for the next start cannot block `drain` on
     /// the running daemon. It is still read through the checked reader: a
     /// substituted file would send the command to another listener.
-    fn socket(&self) -> Result<String, String> {
+    fn socket(&self) -> Result<PathBuf, String> {
         match self {
             Self::Socket(path) => Ok(path.clone()),
             Self::Config(config) => {
-                let path = std::path::Path::new(config);
-                let raw = maki_nbdkit::config_file::read_volume_config(path).map_err(|e| {
+                let raw = maki_nbdkit::config_file::read_volume_config(config).map_err(|e| {
                     if e.is_access_denied() {
                         format!(
-                            "{config}: {e}; without access to the volume configuration pass \
-                             --socket /run/maki-control/<volume>/control.sock"
+                            "{}: {e}; without access to the volume configuration pass \
+                             --socket /run/maki-control/<volume>/control.sock",
+                            config.display()
                         )
                     } else {
-                        format!("{config}: {e}")
+                        format!("{}: {e}", config.display())
                     }
                 })?;
                 let cfg = maki_format::config::parse_config(&raw).map_err(|e| e.to_string())?;
-                Ok(maki_nbdkit::daemon::control_socket_path(&cfg))
+                Ok(maki_nbdkit::daemon::control_socket_path(&cfg).into())
             }
         }
     }
@@ -253,29 +282,11 @@ fn main() -> ExitCode {
     if let Err(e) = maki_backing::raise_open_file_limit() {
         diagnostic!("warning: cannot raise the open-file soft limit: {e}");
     }
-    let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [volume, verb, config] = raw_args.as_slice() {
-        // A leading `-` is an option where the path belongs: misuse, which
-        // the parser below refuses.
-        if volume == "volume" && verb == "inspect" && !config.as_encoded_bytes().starts_with(b"-") {
-            return match inspect(std::path::Path::new(config)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => fail(error),
-            };
-        }
-    }
-    let Ok(mut args) = raw_args
-        .into_iter()
-        .map(std::ffi::OsString::into_string)
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        diagnostic!("error: command-line arguments must be valid UTF-8");
-        return ExitCode::from(2);
-    };
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     // Helper options belong to the helper, including its NBD --socket
     // override. Preserve them before interpreting any control options.
     if matches!(
-        args.first().map(String::as_str),
+        args.first().and_then(|arg| arg.to_str()),
         Some("attach" | "detach" | "grow")
     ) {
         return privileged_helper(&args);
@@ -294,7 +305,7 @@ fn main() -> ExitCode {
     // A leading --timeout can expose a helper verb. Route it before
     // interpreting the helper's NBD socket as a control socket.
     if matches!(
-        args.first().map(String::as_str),
+        args.first().and_then(|arg| arg.to_str()),
         Some("attach" | "detach" | "grow")
     ) {
         return privileged_helper(&args);
@@ -303,22 +314,27 @@ fn main() -> ExitCode {
         Ok(socket) => socket,
         Err(e) => return misuse(e),
     };
-    let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    if let Some(refused) = misplaced_option(&argv, socket.is_some()) {
-        return refused;
-    }
+    let Operands {
+        words,
+        config,
+        backup,
+    } = match operands(&args, socket.is_some()) {
+        Ok(parsed) => parsed,
+        Err(error) => return misuse(error),
+    };
     if let Some(socket) = socket {
-        return control_by_socket(&argv, socket, timeout);
+        return control_by_socket(&words, socket, timeout);
     }
-    match argv.as_slice() {
+    match (config, words.as_slice()) {
         // BUG-112: asking for help is not misuse.
-        ["--help" | "-h" | "help"] => finish(print_result(&format!("{USAGE}\n"))),
-        ["--version" | "-V"] => finish(print_result(&format!(
+        (None, ["--help" | "-h" | "help"]) => finish(print_result(&format!("{USAGE}\n"))),
+        (None, ["--version" | "-V"]) => finish(print_result(&format!(
             "maki {}\n",
             env!("CARGO_PKG_VERSION")
         ))),
-        ["volume", "create", config] | ["volume", "create", config, "--discard"] => {
-            let raw = match read_config_text(std::path::Path::new(config)) {
+        (Some(config), ["volume", "inspect"]) => finish(inspect(config)),
+        (Some(config), ["volume", "create"] | ["volume", "create", "--discard"]) => {
+            let raw = match read_config_text(config) {
                 Ok(raw) => raw,
                 Err(e) => return fail(e),
             };
@@ -326,7 +342,7 @@ fn main() -> ExitCode {
                 Ok(creation) => creation,
                 Err(error) => return fail(error.to_string()),
             };
-            match creation.create(argv.len() == 4) {
+            match creation.create(words.len() == 3) {
                 Ok(sb) => {
                     let cfg = creation.config();
                     let name = &cfg.volume.name;
@@ -359,14 +375,14 @@ fn main() -> ExitCode {
                 Err(e) => fail(e.to_string()),
             }
         }
-        ["volume", verb, config, tail @ ..] => {
+        (Some(config), ["volume", verb, tail @ ..]) => {
             // A malformed approval is misuse, refused before the
             // configuration is read.
-            let command = match (*verb, tail) {
-                ("witness", []) => Ok(RemoteVolume::Witness),
-                ("gc", []) => Ok(RemoteVolume::Gc),
-                ("snapshot", [directory]) => Ok(RemoteVolume::Snapshot { directory }),
-                ("resume-enrollment", [fence, identity] | [fence, identity, "--discard"]) => {
+            let command = match (*verb, backup, tail) {
+                ("witness", None, []) => Ok(RemoteVolume::Witness),
+                ("gc", None, []) => Ok(RemoteVolume::Gc),
+                ("snapshot", Some(directory), []) => Ok(RemoteVolume::Snapshot { directory }),
+                ("resume-enrollment", None, [fence, identity] | [fence, identity, "--discard"]) => {
                     enrollment_approval(fence, identity).map(|(fence, identity)| {
                         RemoteVolume::ResumeEnrollment {
                             fence,
@@ -375,10 +391,10 @@ fn main() -> ExitCode {
                         }
                     })
                 }
-                ("takeover", [fence, root]) => {
+                ("takeover", None, [fence, root]) => {
                     Approval::parse(fence, root).map(|approval| RemoteVolume::Takeover { approval })
                 }
-                ("restore", [directory, fence, root, approved_source]) => {
+                ("restore", Some(directory), [fence, root, approved_source]) => {
                     Approval::parse(fence, root).and_then(|approval| {
                         Ok(RemoteVolume::Restore {
                             directory,
@@ -412,7 +428,7 @@ fn main() -> ExitCode {
                 Err(error) => fail(error),
             }
         }
-        ["check", config] => match check(config, false) {
+        (Some(config), ["check"]) => match check(config, false) {
             Ok(clean) => {
                 if clean {
                     ExitCode::SUCCESS
@@ -422,7 +438,7 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
-        ["check", config, "--deep"] => match check(config, true) {
+        (Some(config), ["check", "--deep"]) => match check(config, true) {
             Ok(clean) => {
                 if clean {
                     ExitCode::SUCCESS
@@ -432,40 +448,40 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
-        ["status", config] => control(
+        (Some(config), ["status"]) => control(
             &ControlTarget::Config(config),
             "status",
             None,
             serde_json::Value::Null,
             timeout.unwrap_or(CONTROL_TIMEOUT),
         ),
-        ["metrics", config] => control(
+        (Some(config), ["metrics"]) => control(
             &ControlTarget::Config(config),
             "metrics",
             None,
             serde_json::Value::Null,
             timeout.unwrap_or(CONTROL_TIMEOUT),
         ),
-        ["checkpoint", config] => control(
+        (Some(config), ["checkpoint"]) => control(
             &ControlTarget::Config(config),
             "checkpoint",
             None,
             serde_json::Value::Null,
             timeout.unwrap_or(CHECKPOINT_TIMEOUT),
         ),
-        ["drain", config] => control(
+        (Some(config), ["drain"]) => control(
             &ControlTarget::Config(config),
             "drain",
             None,
             serde_json::Value::Null,
             timeout.unwrap_or(CHECKPOINT_TIMEOUT),
         ),
-        ["reload", config, "cache", flags @ ..] => reload_cache(
+        (Some(config), ["reload", "cache", flags @ ..]) => reload_cache(
             &ControlTarget::Config(config),
             flags,
             timeout.unwrap_or(CONTROL_TIMEOUT),
         ),
-        ["reload", config, section] => control(
+        (Some(config), ["reload", section]) => control(
             &ControlTarget::Config(config),
             "reload",
             Some(section),
@@ -488,19 +504,22 @@ fn shell_word(value: &str) -> String {
     }
 }
 
-fn privileged_helper(args: &[String]) -> ExitCode {
-    let command = args
+fn privileged_helper(args: &[OsString]) -> ExitCode {
+    let Some(words) = args
         .iter()
-        .map(|arg| shell_word(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
+        .map(|arg| arg.to_str().map(shell_word))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return misuse("command-line arguments must be valid UTF-8".into());
+    };
+    let command = words.join(" ");
     diagnostic!("this operation requires the privileged helper: run `maki-attach {command}`");
     ExitCode::from(3)
 }
 
 /// The control commands with `--socket <path>` in place of the volume
 /// configuration; any other command refuses the option.
-fn control_by_socket(argv: &[&str], socket: String, timeout: Option<Duration>) -> ExitCode {
+fn control_by_socket(argv: &[&str], socket: PathBuf, timeout: Option<Duration>) -> ExitCode {
     let target = ControlTarget::Socket(socket);
     let simple = |command: &str, default: Duration| {
         control(
@@ -801,13 +820,13 @@ enum RemoteVolume<'a> {
     Witness,
     Gc,
     Snapshot {
-        directory: &'a str,
+        directory: &'a Path,
     },
     Takeover {
         approval: Approval,
     },
     Restore {
-        directory: &'a str,
+        directory: &'a Path,
         approval: Approval,
         approved_source: [u8; 32],
     },
@@ -820,7 +839,7 @@ enum RemoteVolume<'a> {
 
 /// Run a remote-volume command and return the line it reports: the
 /// authority's record, the snapshot descriptor or the collection report.
-fn remote_volume(config: &str, command: RemoteVolume<'_>) -> Result<String, String> {
+fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, String> {
     use maki_backing::remote_witness::Phase;
     use maki_backing::{Backing, FileBacking, RollbackBacking};
     use std::path::Path;
@@ -886,8 +905,7 @@ fn remote_volume(config: &str, command: RemoteVolume<'_>) -> Result<String, Stri
             }
             serde_json::to_string(&after).map_err(|e| e.to_string())?
         }
-        RemoteVolume::Snapshot { directory } => {
-            let target = Path::new(directory);
+        RemoteVolume::Snapshot { directory: target } => {
             RollbackBacking::check_snapshot_destination(target).map_err(|e| e.to_string())?;
             let backing = RollbackBacking::open_remote(Path::new(&cfg.backing.root), rpc.clone())
                 .map_err(|e| e.to_string())?;
@@ -933,14 +951,14 @@ fn remote_volume(config: &str, command: RemoteVolume<'_>) -> Result<String, Stri
             approval,
             approved_source,
         } => {
-            let source = read_snapshot(Path::new(directory))?;
+            let source = read_snapshot(directory)?;
             if source.anchor.root != approved_source {
                 return Err("snapshot root does not match the independently approved root".into());
             }
             let before = approved_record(rpc.as_ref(), &approval)?;
             let backing = RollbackBacking::restore_remote(
                 Path::new(&cfg.backing.root),
-                Path::new(directory),
+                directory,
                 &source,
                 rpc.clone(),
                 &before,
@@ -1107,7 +1125,7 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
     print_result(&text)
 }
 
-fn check(config: &str, deep: bool) -> Result<bool, String> {
+fn check(config: &Path, deep: bool) -> Result<bool, String> {
     let cfg = read_config(config)?;
     let backing = existing_backing(&cfg)?;
     let mut reading = Reading::start(&cfg);
@@ -1172,7 +1190,7 @@ fn control(
     let round_trip = async {
         let stream = tokio::net::UnixStream::connect(&socket)
             .await
-            .map_err(|e| format!("{socket}: {e}"))?;
+            .map_err(|e| format!("{}: {e}", socket.display()))?;
         let (rd, mut wr) = tokio::io::split(stream);
         let mut rd = tokio::io::BufReader::new(rd);
         let mut request = maki_control::protocol::Request::new(command);
@@ -1189,8 +1207,9 @@ fn control(
         match within_control_timeout(timeout, round_trip).await {
             Some(result) => result,
             None => Err(format!(
-                "{command}: no response from {socket} within {}s; the daemon may be stalled \
+                "{command}: no response from {} within {}s; the daemon may be stalled \
                  (pass --timeout <seconds> to wait longer)",
+                socket.display(),
                 timeout.as_secs()
             )),
         }

@@ -370,19 +370,28 @@ impl CanonicalState {
         &self.stored.record
     }
 
+    /// Return the inspected record after checking the inspection's preconditions.
+    pub fn inspect(&self, request: &Request) -> io::Result<&Record> {
+        if request.action != Action::Inspect {
+            return Err(input("expected an inspection request"));
+        }
+        if request.authorization.is_some() {
+            return Err(input("inspection must not carry session authorization"));
+        }
+        if request
+            .expected
+            .as_ref()
+            .is_some_and(|record| record != self.record())
+        {
+            return Err(conflict());
+        }
+        Ok(self.record())
+    }
+
     /// Apply an exact full-record CAS, including authenticated-role-bound replay.
     pub fn apply(&self, role: Role, request: &Request) -> io::Result<Self> {
         if request.action == Action::Inspect {
-            if request.authorization.is_some() {
-                return Err(input("inspection must not carry session authorization"));
-            }
-            if request
-                .expected
-                .as_ref()
-                .is_some_and(|r| r != self.record())
-            {
-                return Err(conflict());
-            }
+            self.inspect(request)?;
             return Ok(self.clone());
         }
         if request.operation_id == [0; 16] {

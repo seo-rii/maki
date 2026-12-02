@@ -1642,6 +1642,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             (temp / "coverage" / "fuzz-coverage-journal_scan").mkdir(parents=True)
             (temp / "coverage" / "fuzz-coverage-journal_scan" / "coverage.json").write_text(json.dumps({
                 "target": "journal_scan", "binary_sha256": digest, "merge_exit": 0, "attempts": 1,
+                "max_len": plan["matrix"][0]["max_len"],
                 "artifacts": [], "coverage_exit": 0, "cov": 169, "ft": 300, "inputs": 9, "bytes": 900,
                 "seeds": 7, "planned_shards": 1, "unmerged": [],
                 "sources": [{"shard": 1, "artifact": "fuzz-shard-journal_scan-1", "inputs": 4,
@@ -1651,6 +1652,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                 with self.subTest(cpu=cpu):
                     (temp / "stats" / "fuzz-stats-journal_scan-1" / "shard.json").write_text(json.dumps({
                         "target": "journal_scan", "shard": 1, "binary_sha256": digest, "artifacts": [],
+                        "max_len": plan["matrix"][0]["max_len"],
                         "corpus": {"inputs": 4, "bytes": 400},
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,

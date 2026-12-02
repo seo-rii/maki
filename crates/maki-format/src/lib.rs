@@ -59,6 +59,21 @@ pub mod layout {
         KEY_CANARY_B,
     ];
 
+    // Layout numbers use lower-case hex, zero-padded only up to the minimum width.
+    fn parse_index(hex: &str, width: usize) -> Option<u64> {
+        if !(width..=16).contains(&hex.len()) || (hex.len() > width && hex.starts_with('0')) {
+            return None;
+        }
+        hex.bytes().try_fold(0, |value, byte| {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => return None,
+            };
+            Some((value << 4) | u64::from(digit))
+        })
+    }
+
     pub fn shard_data(shard: u64) -> String {
         format!("{DATA_DIR}/shard-{shard:08x}.dat")
     }
@@ -67,8 +82,7 @@ pub mod layout {
     /// index. Only the exact spelling [`shard_data`] produces is a shard.
     pub fn parse_shard_data(name: &str) -> Option<u64> {
         let hex = name.strip_prefix("shard-")?.strip_suffix(".dat")?;
-        let index = u64::from_str_radix(hex, 16).ok()?;
-        (shard_data(index) == format!("{DATA_DIR}/{name}")).then_some(index)
+        parse_index(hex, 8)
     }
 
     pub fn shard_alloc_a(shard: u64) -> String {
@@ -87,9 +101,7 @@ pub mod layout {
         let hex = rest
             .strip_suffix(".alloc.a")
             .or_else(|| rest.strip_suffix(".alloc.b"))?;
-        let index = u64::from_str_radix(hex, 16).ok()?;
-        let path = format!("{DATA_DIR}/{name}");
-        (shard_alloc_a(index) == path || shard_alloc_b(index) == path).then_some(index)
+        parse_index(hex, 8)
     }
 
     pub fn shard_discard_a(shard: u64) -> String {
@@ -110,7 +122,6 @@ pub mod layout {
     /// second spelling (upper-case hex, a sign) must never be accepted.
     pub fn parse_journal_segment(name: &str) -> Option<u64> {
         let hex = name.strip_prefix("seg-")?;
-        let index = u64::from_str_radix(hex, 16).ok()?;
-        (journal_segment(index) == format!("{JOURNAL_DIR}/{name}")).then_some(index)
+        parse_index(hex, 16)
     }
 }

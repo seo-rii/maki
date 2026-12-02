@@ -272,6 +272,7 @@ fn main() -> ExitCode {
     let config = creation.config();
     // Validate the workload before creating or recovering any backing state.
     let io_size = options.io_size;
+    let maximum_io = config.nbd.maximum_io.0;
     let working_set_bytes = options.working_set.unwrap_or_else(|| {
         let slots = config
             .volume
@@ -343,15 +344,12 @@ fn main() -> ExitCode {
     // Recovered volumes keep their on-disk geometry even when a copied
     // configuration describes a larger new volume. Recheck before any I/O.
     let actual_block = engine.geometry().device_block_size as usize;
-    if slots == 0
-        || io_size as u64 > engine.max_request_bytes()
-        || !io_size.is_multiple_of(actual_block)
-    {
+    if slots == 0 || io_size as u64 > maximum_io || !io_size.is_multiple_of(actual_block) {
         diagnostic!(
             "io-size {io_size} does not fit the attached volume: size {}, block {}, maximum I/O {}",
             engine.size(),
             actual_block,
-            engine.max_request_bytes()
+            maximum_io
         );
         return ExitCode::from(2);
     }

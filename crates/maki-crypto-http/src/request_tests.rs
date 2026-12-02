@@ -38,7 +38,7 @@ fn golden_batch(
     items_path: &str,
     item_fields: &[(String, FieldSource)],
     context: &CryptoContext,
-    items: &[(u64, SecretBuffer)],
+    items: &[(u64, &[u8])],
 ) -> Result<SecretBuffer, CryptoError> {
     let mut root = WipedJson::new(Value::Object(Default::default()));
     for (pointer, source) in fields {
@@ -55,7 +55,7 @@ fn golden_batch(
             pointer_set(
                 &mut element.0,
                 pointer,
-                HttpCryptoProvider::scalar(source, context, *unit, ordinal, payload.expose()),
+                HttpCryptoProvider::scalar(source, context, *unit, ordinal, payload),
             )?;
         }
         array.0.as_array_mut().unwrap().push(element.take());
@@ -175,6 +175,10 @@ fn borrowed_batch_preserves_root_collisions_item_order_and_empty_payloads() {
                     )
                 })
                 .collect();
+            let items: Vec<_> = items
+                .iter()
+                .map(|(unit, data)| (*unit, data.expose()))
+                .collect();
             let expected =
                 golden_batch(&fields, items_path, &item_fields, &context, &items).unwrap();
             let encoded =
@@ -194,7 +198,7 @@ fn borrowed_batch_preserves_mapping_error_order_for_empty_and_nonempty_items() {
     )];
     let valid = vec![("/field".into(), FieldSource::UnitIndex)];
     let empty = [];
-    let one = [(1, SecretBuffer::from_slice(b"payload"))];
+    let one = [(1, &b"payload"[..])];
     for (fields, path, item_fields, items) in [
         (&malformed_root, "bad-items", &malformed_item, &one[..]),
         (&valid, "bad-items", &malformed_item, &one[..]),

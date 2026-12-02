@@ -753,6 +753,17 @@ class Opener(unittest.TestCase):
         # It held the device for the time it says after the failed read.
         self.assertGreaterEqual(clock.now, 3 * self.module.INTERVAL + 2.0)
 
+    def test_late_read_failure_misses_the_disconnect_deadline(self):
+        device = mock.Mock()
+        device.read.side_effect = [self.module.BLOCK, OSError(errno.EIO, "disconnected")]
+        now = [0.0]
+        def sleep(_):
+            now[0] = 100
+        status = self.module.hold(device, lambda: "maki-1", lambda: False,
+                                  clock=lambda: now[0], sleep=sleep, say=lambda _: None)
+        self.assertEqual(status, 4)
+        device.close.assert_called_once()
+
     def test_attributes_gone_while_held_open_are_refused(self):
         # The kernel would then not have kept the connection's attributes:
         # the detach's wait for its opener was not exercised.
@@ -766,6 +777,11 @@ class Opener(unittest.TestCase):
                 status, output, _, _ = self.hold([True, errno.EIO], **case)
                 self.assertEqual(status, 8, output)
                 self.assertIn("stopped showing the connection while it was held open", output)
+
+    def test_no_readiness_signal_before_the_first_served_read(self):
+        status, output, _, _ = self.hold([errno.EIO])
+        self.assertEqual(status, 6)
+        self.assertNotIn("holding the device open", output)
 
     def test_attributes_that_outlive_the_close_are_refused(self):
         status, output, _, clock = self.hold([True, errno.EIO], gone_after_close=False)
@@ -929,13 +945,21 @@ class HelperOutputs(unittest.TestCase):
         self.assertIn("timeout: Duration::from_secs(15),", rust_span(
             "command.rs", "pub(super) const PROBE: Self", "};"))
         self.assertEqual(self.module.TIMEOUT, 15)
-        with mock.patch.object(self.module.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 2, stdout=b"out\n", stderr=b"")
-            self.assertEqual(self.module.run(["blkid"]),
-                             {"argv": ["blkid"], "status": 2, "stdout": "out\n", "stderr": "",
-                              "truncated": False})
-        run.assert_called_once_with(["blkid"], env=self.module.ENVIRONMENT,
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        probe = [sys.executable, "-c",
+                 "import sys; print('out'); sys.stderr.write('x' * 131072); sys.exit(2)"]
+        with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            result = self.module.run(probe)
+        popen.assert_called_once_with(probe, env=self.module.ENVIRONMENT,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE)
+        self.assertEqual(result, {"argv": probe, "status": 2, "stdout": "out\n",
+                                  "stderr": "x" * self.module.MAX_OUTPUT, "truncated": True})
+
+    def test_a_silent_probe_is_stopped_at_the_deadline(self):
+        probe = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(self.module, "TIMEOUT", 0.1):
+            result = self.module.run(probe)
+        self.assertIn("timed out", result["error"])
 
     def test_the_attributes_are_the_ones_the_helpers_readers_open(self):
         opened = set()
