@@ -1458,7 +1458,10 @@ impl CryptoProvider for EndpointSet {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        let mut caps = self.common_caps().await?.clone();
+        let deadline = self
+            .max_operation_time()
+            .map(|limit| self.clock.now().saturating_add(limit));
+        let mut caps = self.common_caps_with_deadline(deadline).await?.clone();
         let budget = self.rpc_byte_limit();
         // Callers may plan either direction. Account for the largest ciphertext
         // they could have to submit, as well as the plaintext byte limit.

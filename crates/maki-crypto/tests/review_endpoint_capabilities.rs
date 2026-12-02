@@ -517,7 +517,14 @@ impl CryptoProvider for StalledCapabilities {
     }
 }
 
-async fn stalled_capabilities_respect_deadline(decrypt: bool) {
+enum TimedRequest {
+    Encrypt,
+    Decrypt,
+    Capabilities,
+    SchedulerCapabilities,
+}
+
+async fn stalled_capabilities_respect_deadline(request: TimedRequest) {
     let peer = Arc::new(StalledCapabilities {
         started: tokio::sync::Notify::new(),
     });
@@ -527,9 +534,20 @@ async fn stalled_capabilities_respect_deadline(decrypt: bool) {
         config(),
         clock.clone(),
     ));
+    let through_scheduler = matches!(request, TimedRequest::SchedulerCapabilities);
     let request_set = set.clone();
+    let request_clock = clock.clone();
     let mut call = tokio::spawn(async move {
-        if decrypt {
+        if matches!(request, TimedRequest::Capabilities) {
+            request_set.capabilities().await.map(|_| ())
+        } else if matches!(request, TimedRequest::SchedulerCapabilities) {
+            let scheduler = maki_crypto::scheduler::BatchScheduler::new(
+                request_set,
+                Default::default(),
+                request_clock,
+            );
+            scheduler.capabilities().await.map(|_| ())
+        } else if matches!(request, TimedRequest::Decrypt) {
             request_set
                 .decrypt_batch(
                     &context(),
@@ -558,16 +576,24 @@ async fn stalled_capabilities_respect_deadline(decrypt: bool) {
         .expect("capability discovery exceeded the operation deadline")
         .unwrap();
     assert!(matches!(result, Err(CryptoError::Retryable(_))));
-    assert_eq!(set.metrics().deadline_exceeded_total(), 1);
+    if !through_scheduler {
+        assert_eq!(set.metrics().deadline_exceeded_total(), 1);
+    }
     assert_eq!(set.global_inflight(), (0, 0));
 }
 
 #[tokio::test]
 async fn encrypt_deadline_includes_capability_discovery() {
-    stalled_capabilities_respect_deadline(false).await;
+    stalled_capabilities_respect_deadline(TimedRequest::Encrypt).await;
 }
 
 #[tokio::test]
 async fn decrypt_deadline_includes_capability_discovery() {
-    stalled_capabilities_respect_deadline(true).await;
+    stalled_capabilities_respect_deadline(TimedRequest::Decrypt).await;
+}
+
+#[tokio::test]
+async fn direct_capability_queries_observe_the_deadline() {
+    stalled_capabilities_respect_deadline(TimedRequest::Capabilities).await;
+    stalled_capabilities_respect_deadline(TimedRequest::SchedulerCapabilities).await;
 }
