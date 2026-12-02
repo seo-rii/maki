@@ -520,3 +520,48 @@ fn shutdown_retries_remote_release_before_acknowledging_detach() {
         );
     }
 }
+
+/// `volume create` claims a writer while it initializes the volume and left
+/// its release to the drop of the backing, which discards a failure: with an
+/// authority that did not take the release, the creation reported success
+/// and the first attach was then refused by an authority still held by a
+/// session nobody has. The creation now confirms the release and fails,
+/// saying that the volume exists, when it cannot.
+#[tokio::test]
+async fn a_creation_fails_when_the_release_of_its_writer_is_not_confirmed() {
+    for (fault, phase) in [
+        (ReleaseFault::BeforeCommit, Phase::Active),
+        (ReleaseFault::AfterCommit, Phase::Released),
+    ] {
+        let authority = Authority::new();
+        let config = authority.config(("", ""));
+        *authority.release_fault.lock().unwrap() = Some(fault);
+        let error = match create_volume_from_config_str(&config) {
+            Ok(_) => panic!("a creation whose release was not confirmed succeeded"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("volume remote-compare was created")
+                && message.contains("release of its writer session")
+                && message.contains("maki volume witness"),
+            "{message}"
+        );
+        assert!(matches!(error, DaemonError::Io(_)), "{error:?}");
+        let record = authority.record();
+        assert_eq!(record.phase, phase);
+        assert!(record.current.is_some(), "the volume was not activated");
+        // Whatever the authority holds, the volume exists and is never
+        // created again.
+        *authority.release_fault.lock().unwrap() = None;
+        assert!(create_volume_from_config_str(&config).is_err());
+        assert_eq!(authority.record(), record);
+        let attached = attach_from_config(&parse_and_validate(&config).unwrap()).await;
+        match phase {
+            // The release reached the authority: the volume attaches.
+            Phase::Released => drop(attached.unwrap()),
+            // It did not: the authority is held until a takeover.
+            _ => assert!(attached.is_err(), "an occupied authority was claimed"),
+        }
+    }
+}

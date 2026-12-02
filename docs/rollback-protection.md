@@ -91,6 +91,20 @@ namespace. Normal attach requires a released session;
 crashes, ambiguous responses and failed copies require explicit administrator
 intervention. Cached and overlay reads also consult the remote authority.
 
+`maki volume create` claims a writer while it initializes the volume, and
+reports success only once the authority has confirmed the release of that
+session. If the authority stops answering after the volume is initialized,
+the command fails with `volume <name> was created, but the release of its
+writer session at the remote witness could not be confirmed`: the volume is
+complete and is not created again. Inspect the authority with
+`maki volume witness`. A `phase` of `released` means the volume can be
+started as usual. If the phase is `active`, the creation's writer may still
+hold the authority, or another writer may have claimed it since the release.
+Verify which process owns the volume. For a stale writer, follow the
+[administrator takeover procedure](remote-witness-service.md#snapshot-takeover-and-restore)
+to quiesce the workload and approve the exact fence and root. Earlier Maki
+releases printed `created volume` even when the release was unconfirmed.
+
 Remote authority and transport v2 bind each claim to a random private session
 capability. Activation, advance and release require both that capability and the
 exact public predecessor; another process cannot gain ownership by inspecting
