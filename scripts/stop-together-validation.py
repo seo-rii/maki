@@ -229,8 +229,11 @@ def leftovers(name, device, run, sleep, state=STATE, sysfs=SYSFS):
             found.append(f"{name}: {unit} is {active}")
     if (state / f"{name}.nbd").exists():
         found.append(f"{name}: its attach record remains")
-    if run(["findmnt", "-M", f"/srv/{name}"], capture_output=True, timeout=30).returncode == 0:
+    probe = run(["findmnt", "-M", f"/srv/{name}"], capture_output=True, timeout=30)
+    if probe.returncode == 0:
         found.append(f"{name}: /srv/{name} is still mounted")
+    elif probe.returncode != 1:
+        found.append(f"{name}: could not check /srv/{name} (findmnt exited {probe.returncode})")
     backend = sysfs / device.removeprefix("/dev/") / "backend"
     if backend.exists() and backend.read_text().strip():
         found.append(f"{name}: {device} still shows the connection {backend.read_text().strip()}")

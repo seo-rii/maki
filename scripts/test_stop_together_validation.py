@@ -376,6 +376,15 @@ class StopTogether(unittest.TestCase):
         self.assertFalse([event for event in self.events if event[0] == "journalctl"
                           and "UNIT=maki-attach@stop2.service" in event])
 
+    def test_an_inconclusive_mount_query_fails_the_stop_validation(self):
+        host = self.host
+        def inconclusive(argv, **options):
+            if argv[0] == "findmnt":
+                return subprocess.CompletedProcess(argv, 2)
+            return host(argv, **options)
+        with mock.patch.object(self, "host", inconclusive), self.assertRaisesRegex(RuntimeError, "findmnt exited 2"):
+            self.stop()
+
     def test_an_opener_that_never_holds_its_device_stops_before_any_stop(self):
         with self.assertRaisesRegex(RuntimeError, "did not start holding /dev/nbd0"):
             self.stop(holds=False, status=2)
