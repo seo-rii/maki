@@ -2070,11 +2070,32 @@ fn create_volume_from_config(
             #[cfg(target_os = "linux")]
             {
                 match &rollback.remote {
-                    Some(remote) => Arc::new(RollbackBacking::create_remote(
-                        Path::new(&config.backing.root),
-                        remote_witness_client(remote)?,
-                        rollback.capacity.0,
-                    )?),
+                    Some(remote) => {
+                        let backing = RollbackBacking::create_remote(
+                            Path::new(&config.backing.root),
+                            remote_witness_client(remote)?,
+                            rollback.capacity.0,
+                        )?;
+                        let superblock = initialize_volume(config, &backing, discard)?;
+                        // Dropping the backing releases its writer too, but
+                        // discards a failure, and an authority that did not
+                        // take the release stays held by a session that
+                        // ends here: the first attach is then refused.
+                        backing.release_writer().map_err(|error| {
+                            std::io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "volume {} was created, but the release of its writer \
+                                     session at the remote witness could not be confirmed \
+                                     ({error}); do not create it again: inspect the authority \
+                                     with `maki volume witness` and, unless its phase is \
+                                     `released`, take it over before the first start",
+                                    config.volume.name
+                                ),
+                            )
+                        })?;
+                        return Ok(superblock);
+                    }
                     None => {
                         let root = Path::new(&config.backing.root);
                         let witness = Path::new(&rollback.witness_root);

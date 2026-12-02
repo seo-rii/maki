@@ -1616,6 +1616,12 @@ left unchanged. Until a creation is complete, opening the pair MUST fail
 with an error that says the creation did not complete and names
 `volume create`.
 
+Creating a volume with a remote witness claims a writer at the authority
+and releases it once the volume is initialized. `volume create` MUST NOT
+report success before the authority has confirmed that release; when it
+cannot be confirmed, the command MUST fail with an error that says the
+volume was created.
+
 A remote witness configuration MUST select exactly one numeric `address` or
 `addresses` set (1–8 distinct nonzero socket ports). A set MUST include the
 independently approved nonzero `storage_identity`; every returned authority

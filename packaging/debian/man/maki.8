@@ -23,6 +23,12 @@ maki \- administer Maki encrypted block volumes
 .SH DESCRIPTION
 .B volume create
 initializes the backing described by the configuration.
+With a remote witness it succeeds only once the authority has confirmed the
+release of the writer session it claimed; when that cannot be confirmed it
+fails with an error that says the volume was created, and the authority is
+inspected with
+.B "volume witness"
+before the first start.
 .B volume inspect
 reports the stored volume metadata and does not compare the configuration's
 geometry or crypto identity with it.

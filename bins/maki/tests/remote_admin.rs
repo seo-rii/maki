@@ -50,6 +50,9 @@ struct Fixture {
     /// listed, is answered as unavailable (the client's "witness request
     /// failed"), which changes nothing.
     unavailable_at: Arc<Mutex<Vec<usize>>>,
+    /// While set, a release is answered as unavailable before the authority
+    /// is given it, which changes nothing.
+    release_outage: Arc<AtomicBool>,
     /// Where a data configuration's control socket is bound.
     sockets: tempfile::TempDir,
 }
@@ -169,6 +172,8 @@ impl Fixture {
         let sent = actions.clone();
         let countdown = takeover_after.clone();
         let outage = unavailable_at.clone();
+        let release_outage = Arc::new(AtomicBool::new(false));
+        let unreleased = release_outage.clone();
         let handler: Arc<maki_witness::Handler> = Arc::new(move |role, request: &[u8]| {
             let parsed = serde_json::from_slice::<Request>(request).ok();
             if let Some(request) = &parsed {
@@ -188,6 +193,13 @@ impl Fixture {
                     // Answered as unavailable, which stops no session.
                     return Err(std::io::Error::other("unavailable for the test"));
                 }
+            }
+            if unreleased.load(Ordering::SeqCst)
+                && parsed
+                    .as_ref()
+                    .is_some_and(|request| request.action == Action::Release)
+            {
+                return Err(std::io::Error::other("unavailable for the test"));
             }
             let answer = state(role, request)?;
             if parsed.is_some_and(|request| request.action == Action::Inspect) {
@@ -292,6 +304,7 @@ client_key_file={key:?}
             actions,
             takeover_after,
             unavailable_at,
+            release_outage,
             sockets: short_dir::tempdir().unwrap(),
         }
     }
@@ -1148,6 +1161,45 @@ fn volume_create_whose_marker_write_failed_can_be_run_again() {
     let created = inspect(f.writer.as_ref());
     assert_eq!((created.fence, created.phase), (1, Phase::Released));
     assert!(created.current.is_some());
+}
+
+/// A `volume create` whose writer release the authority never took fails and
+/// says that the volume exists: it used to print `created volume` and leave
+/// the authority held by a session that ended with the command, which the
+/// first start of the daemon then found. An administrator's takeover of the
+/// state the authority names is the way out.
+#[test]
+fn volume_create_fails_when_the_release_of_its_writer_is_not_confirmed() {
+    let f = Fixture::new();
+    f.release_outage.store(true, Ordering::SeqCst);
+    let failed = run(&["volume", "create", f.path(false)]);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(failed.stdout.is_empty(), "{failed:?}");
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        error.contains(
+            "error: volume admin-test was created, but the release of its writer session"
+        ) && error.contains("maki volume witness"),
+        "{error}"
+    );
+    f.release_outage.store(false, Ordering::SeqCst);
+    let held = inspect(f.writer.as_ref());
+    assert_eq!((held.fence, held.phase), (1, Phase::Active));
+    // The volume is complete: it is not created again, and nothing claims
+    // the authority while that session holds it.
+    failure(&["volume", "create", f.path(false)], "already enrolled");
+    assert!(RollbackBacking::open_remote(&f.root, f.writer.clone()).is_err());
+    assert_eq!(inspect(f.writer.as_ref()), held);
+
+    let (fence, root) = (held.fence.to_string(), root_hex(&held));
+    success(&["volume", "takeover", f.path(true), &fence, &root]);
+    let released = inspect(f.writer.as_ref());
+    assert_eq!((released.fence, released.phase), (2, Phase::Released));
+    let inspected = success(&["volume", "inspect", f.path(false)]);
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("uuid:"));
+    let backing = RollbackBacking::open_remote(&f.root, f.writer.clone()).unwrap();
+    let envelope = maki_format::superblock::load_volume_superblock(&backing).unwrap();
+    assert_eq!(envelope.superblock.provider_type, "local-aes-gcm-siv");
 }
 
 /// Whether this `maki` binary has the test-only `fake` provider compiled in.
