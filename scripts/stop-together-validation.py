@@ -305,7 +305,6 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
               "stopped_seconds": round(stopped - started, 3),
               "volumes": [{"volume": name, "device": devices[name], **times[name],
                            "opener_status": accounts[name][0]} for name in volumes]}
-    (directory / "stop-together.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"\n{'volume':8} {'device':10} {'stop began':>11} {'stop ended':>11} {'stop took':>11}  result")
     def seconds(value):
         return "        - " if value is None else f"{value:9.3f} s"
@@ -330,6 +329,9 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
         if accounts[name][0]:
             problems.append(f"the opener of {devices[name]} exited with status {accounts[name][0]}")
         problems += leftovers(name, devices[name], run, sleep, state, sysfs)
+    report["problems"] = problems
+    report["passed"] = not problems
+    (directory / "stop-together.json").write_text(json.dumps(report, indent=2) + "\n")
     if problems:
         raise RuntimeError("; ".join(problems))
     return report
