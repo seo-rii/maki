@@ -1600,6 +1600,20 @@ class Summary(unittest.TestCase):
         self.coverage("witness_etcd", binary_sha256="cd" * 32)
         self.assertEqual(self.verdicts()["witness_etcd"], ["a binary that is not the build job's"])
 
+    def test_nonfinite_measurements_do_not_qualify(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        shard = json.loads(path.read_text())
+        for worker in shard["workers"]:
+            worker["cpu_seconds"] = "MEASURED"
+        for number in ("1e309", "NaN", "Infinity", "1e308", "1" + "0" * 400):
+            with self.subTest(number=number):
+                path.write_text(json.dumps(shard).replace('"MEASURED"', number))
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertTrue(summary["targets"][0]["qualified"])
+                json.dumps(summary, allow_nan=False)
+                self.assertNotIn("inf CPU-hours", campaign().markdown(summary))
+
     def test_an_unreadable_record_or_no_build_record_does_not_qualify(self):
         (self.root / "stats" / "fuzz-stats-witness_etcd-1" / "shard.json").write_text("{")
         summary = self.summarize()
