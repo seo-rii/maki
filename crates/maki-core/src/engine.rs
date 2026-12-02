@@ -652,6 +652,11 @@ impl Engine {
                 "max_active_callbacks must allow at least one callback".into(),
             ));
         }
+        if options.checkpoint.interval.is_zero() {
+            return Err(AttachError::Config(
+                "checkpoint interval must be positive".into(),
+            ));
+        }
         let required_pending = maki_format::journal::max_record_len(geometry.max_ciphertext_size);
         if options.checkpoint.max_pending_bytes < required_pending {
             return Err(AttachError::Config(format!(

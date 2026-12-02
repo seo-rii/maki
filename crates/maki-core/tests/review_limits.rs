@@ -172,3 +172,21 @@ async fn attach_rejects_a_budget_too_small_for_one_block() {
         Err(maki_core::engine::AttachError::Config(_))
     ));
 }
+
+#[tokio::test]
+async fn attach_refuses_a_zero_checkpoint_interval() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let options = EngineOptions {
+        checkpoint: CheckpointPolicy {
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = Engine::attach(backing, Arc::new(FakeCryptoProvider::new(UNIT)), options).await;
+    assert!(
+        matches!(result, Err(maki_core::engine::AttachError::Config(reason))
+        if reason.contains("checkpoint interval"))
+    );
+}
