@@ -945,13 +945,21 @@ class HelperOutputs(unittest.TestCase):
         self.assertIn("timeout: Duration::from_secs(15),", rust_span(
             "command.rs", "pub(super) const PROBE: Self", "};"))
         self.assertEqual(self.module.TIMEOUT, 15)
-        with mock.patch.object(self.module.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 2, stdout=b"out\n", stderr=b"")
-            self.assertEqual(self.module.run(["blkid"]),
-                             {"argv": ["blkid"], "status": 2, "stdout": "out\n", "stderr": "",
-                              "truncated": False})
-        run.assert_called_once_with(["blkid"], env=self.module.ENVIRONMENT,
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        probe = [sys.executable, "-c",
+                 "import sys; print('out'); sys.stderr.write('x' * 131072); sys.exit(2)"]
+        with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            result = self.module.run(probe)
+        popen.assert_called_once_with(probe, env=self.module.ENVIRONMENT,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE)
+        self.assertEqual(result, {"argv": probe, "status": 2, "stdout": "out\n",
+                                  "stderr": "x" * self.module.MAX_OUTPUT, "truncated": True})
+
+    def test_a_silent_probe_is_stopped_at_the_deadline(self):
+        probe = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(self.module, "TIMEOUT", 0.1):
+            result = self.module.run(probe)
+        self.assertIn("timed out", result["error"])
 
     def test_the_attributes_are_the_ones_the_helpers_readers_open(self):
         opened = set()
