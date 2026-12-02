@@ -523,7 +523,8 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(value)
         .map_err(|_| corrupt("invalid etcd witness base64"))?;
-    if bytes.len() > MAX_STATE_BYTES || encoded(&bytes) != value {
+    // STANDARD rejects noncanonical padding and nonzero trailing bits.
+    if bytes.len() > MAX_STATE_BYTES {
         return Err(corrupt("invalid or oversized etcd witness encoding"));
     }
     let revision = decimal(&entry["mod_revision"])?;
