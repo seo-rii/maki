@@ -1362,6 +1362,17 @@ class Summary(unittest.TestCase):
         self.assertIn("run https://github.com/owner/repository/actions/runs/42.", text)
         self.assertTrue(text.rstrip().endswith("Qualified: every target"))
 
+    def test_only_an_integer_shard_number_can_supply_shard_evidence(self):
+        path = self.root / "stats/fuzz-stats-format_decoders-1/shard.json"
+        shard = json.loads(path.read_text())
+        for value in (True, 1.0, "1", [1]):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(dict(shard, shard=value)))
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertIn("no record of shard 1", summary["targets"][0]["reasons"])
+                self.assertTrue(summary["targets"][1]["qualified"])
+
     def test_one_worker_cannot_account_for_four_planned_workers(self):
         path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
         shard = json.loads(path.read_text())
