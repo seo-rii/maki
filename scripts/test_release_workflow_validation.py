@@ -651,7 +651,8 @@ class Assembly(unittest.TestCase):
                 original(source, destination)
         with mock.patch.object(assets.shutil, "copyfileobj", side_effect=copy), \
                 self.assertRaisesRegex(SystemExit, "changed after checksum verification"):
-            assets.assemble("v0.1.0-rc.1", COMMIT, REPOSITORY, deb, rpm, TEMPLATE, output, notes, self.cargo)
+            assets.assemble("v0.1.0-rc.1", self.deb_manifest["source"]["commit"], REPOSITORY,
+                            deb, rpm, TEMPLATE, output, notes, self.cargo)
         self.assertFalse(notes.exists())
         self.assertFalse(output.exists())
 
