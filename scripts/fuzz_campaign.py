@@ -858,7 +858,9 @@ def build_record(directory):
             for line in sums.read_text().splitlines():
                 match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line.strip())
                 if match:
-                    digests[match.group(2)] = match.group(1)
+                    digest, target = match.groups()
+                    if digests.setdefault(target, digest) != digest:
+                        digests[target] = None
         info = Path(directory) / "versions.txt"
         if info.is_file():
             versions = info.read_text().strip()
@@ -938,7 +940,9 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
             used.add(result["binary_sha256"])
         if len(used) > 1:
             reasons.append("the shards and the merge fuzzed different binaries")
-        if digests and used and used != {digests.get(target)}:
+        if target in digests and digests[target] is None:
+            reasons.append("the build job lists conflicting checksums for this target")
+        elif digests and used and used != {digests.get(target)}:
             reasons.append("a binary that is not the build job's")
         rows.append({"target": target, "max_len": max_len(target),
                      "shards": len(found), "processes": len(workers),
