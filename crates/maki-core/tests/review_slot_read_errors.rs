@@ -241,10 +241,21 @@ fn validated_journal_still_classifies_actual_slot_damage_as_recoverable() {
 #[test]
 fn deep_check_reads_a_sparse_shards_length_once_for_all_unlisted_slots() {
     let backing = fixture(false);
-    backing.fault.shard_len_queries.store(0, Ordering::Relaxed);
+    let queries = &backing.fault.shard_len_queries;
+    queries.store(0, Ordering::Relaxed);
+    assert!(maki_format::checker::check_volume(backing.as_ref())
+        .unwrap()
+        .ok());
+    let fast_queries = queries.swap(0, Ordering::Relaxed);
+    assert_eq!(
+        fast_queries, 1,
+        "fast check verifies the published shard size"
+    );
+
     assert!(deep_check(backing.clone(), 4096).unwrap().ok());
-    // One query at store open and one for the offline unlisted-slot scan.
-    assert_eq!(backing.fault.shard_len_queries.load(Ordering::Relaxed), 2);
+    // Deep check includes the fast check, then queries once at store open
+    // and once for the entire unlisted-slot scan.
+    assert_eq!(queries.load(Ordering::Relaxed), fast_queries + 2);
 }
 
 #[test]
