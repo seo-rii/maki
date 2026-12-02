@@ -879,8 +879,10 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
     for record in load(stats, "shard.json"):
         if "unreadable" in record:
             unreadable.append(record["unreadable"])
+        elif not numbered(record):
+            unreadable.append(f"{record.get('target')}: expected an integer shard ID")
         else:
-            key = (record.get("target"), record.get("shard"))
+            key = (record.get("target"), record["shard"])
             if key in shards:
                 duplicate_targets.add(key[0])
                 unreadable.append(f"duplicate shard record for {key[0]} shard {key[1]}")
