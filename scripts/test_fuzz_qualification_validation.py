@@ -1512,6 +1512,19 @@ class Summary(unittest.TestCase):
             (duplicate / filename).unlink()
             duplicate.rmdir()
 
+    def test_conflicting_build_checksums_disqualify_in_either_order(self):
+        path = self.root / "build" / "SHA256SUMS"
+        original = path.read_text()
+        conflicting = "00" * 32 + "  witness_etcd\n"
+        for manifest in (conflicting + original, original + conflicting):
+            with self.subTest(manifest=manifest):
+                path.write_text(manifest)
+                self.assertEqual(self.verdicts()["witness_etcd"],
+                                 ["the build job lists conflicting checksums for this target"])
+                self.assertEqual(self.verdicts()["format_decoders"], [])
+        path.write_text(original + original)
+        self.assertTrue(self.summarize()["qualified"])
+
     def test_a_binary_the_build_did_not_make_does_not_qualify(self):
         self.shard("witness_etcd", 1, binary_sha256="cd" * 32)
         self.assertIn("the shards and the merge fuzzed different binaries",
