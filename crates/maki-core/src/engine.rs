@@ -1746,6 +1746,29 @@ impl Engine {
         self.stats_from_snapshot(&snapshot, cache, backing_free_bytes)
     }
 
+    /// Sample admission and storage occupancy without collecting latency histograms.
+    /// A busy volume supplies its most recent completed storage observation.
+    pub fn resource_usage(&self) -> ResourceUsage {
+        let (overlay_bytes, journal_pending_bytes) = match self.inner.volume.try_read() {
+            Ok(volume) => (volume.overlay_bytes(), volume.journal_pending_bytes()),
+            Err(_) => {
+                let volume = self.inner.observed_volume.lock();
+                (volume.overlay_bytes, volume.journal_pending_bytes)
+            }
+        };
+        self.resource_usage_from(overlay_bytes, journal_pending_bytes)
+    }
+
+    fn resource_usage_from(&self, overlay_bytes: u64, journal_pending_bytes: u64) -> ResourceUsage {
+        let admission = &self.inner.admission;
+        ResourceUsage {
+            active_callbacks: (admission.max_items() - admission.available_items()) as u64,
+            plaintext_bytes_in_flight: admission.max_bytes() - admission.available_bytes(),
+            overlay_bytes,
+            journal_pending_bytes,
+        }
+    }
+
     /// Monitoring never acquires the storage lock or refreshes free space.
     /// A busy volume uses its last completed observation, with age and busy
     /// flags; cache contention is explicitly unavailable. The snapshot is
@@ -1782,16 +1805,16 @@ impl Engine {
         cache: maki_cache::CacheStats,
         backing_free_bytes: Option<u64>,
     ) -> EngineStats {
-        let admission = &self.inner.admission;
-        let admission_slots = (admission.max_items() - admission.available_items()) as u64;
+        let resources =
+            self.resource_usage_from(volume.overlay_bytes, volume.journal_pending_bytes);
         EngineStats {
-            active_callbacks: admission_slots,
-            admission_slots,
+            active_callbacks: resources.active_callbacks,
+            admission_slots: resources.active_callbacks,
             active_requests: self.inner.active_requests.load(Ordering::Relaxed),
             requests_success_total: self.inner.requests_success_total.load(Ordering::Relaxed),
             requests_error_total: self.inner.requests_error_total.load(Ordering::Relaxed),
             requests_cancelled_total: self.inner.requests_cancelled_total.load(Ordering::Relaxed),
-            plaintext_bytes_in_flight: admission.max_bytes() - admission.available_bytes(),
+            plaintext_bytes_in_flight: resources.plaintext_bytes_in_flight,
             flush_latency: self.inner.flush_latency.snapshot(),
             fua_latency: self.inner.fua_latency.snapshot(),
             request_latency: self.inner.request_latency.snapshot(),
@@ -1806,12 +1829,12 @@ impl Engine {
             checkpoint_sequence: volume.checkpoint_sequence,
             checkpoint_lag_bytes: volume.checkpoint_lag_bytes,
             journal_segments: volume.journal_segments,
-            journal_pending_bytes: volume.journal_pending_bytes,
+            journal_pending_bytes: resources.journal_pending_bytes,
             journal_total_bytes: volume.journal_total_bytes,
             journal_sync_failures_total: volume.journal_sync_failures_total,
             journal_writeback_uncertain: volume.journal_writeback_uncertain,
             overlay_units: volume.overlay_units,
-            overlay_bytes: volume.overlay_bytes,
+            overlay_bytes: resources.overlay_bytes,
             cache_hits: cache.hits,
             cache_misses: cache.misses,
             cache_bytes: cache.bytes,
@@ -2514,6 +2537,15 @@ impl VolumeSnapshot {
             overlay_bytes: volume.overlay_bytes(),
         }
     }
+}
+
+/// Instantaneous occupancy used by the benchmark's resource sampler.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceUsage {
+    pub active_callbacks: u64,
+    pub plaintext_bytes_in_flight: u64,
+    pub overlay_bytes: u64,
+    pub journal_pending_bytes: u64,
 }
 
 /// An observation for status/metrics, which must remain usable during stalls.
