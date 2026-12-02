@@ -410,14 +410,17 @@ fn observe(engine: &Engine, resources: &Mutex<ResourceReport>) {
 fn peak_rss() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/self/status")
+        std::fs::read("/proc/self/status")
             .ok()?
-            .lines()
+            .split(|&byte| byte == b'\n')
             .find_map(|line| {
-                line.strip_prefix("VmHWM:")
-                    .and_then(|value| value.split_whitespace().next())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .and_then(|value| value.checked_mul(1024))
+                let value = std::str::from_utf8(line.strip_prefix(b"VmHWM:")?).ok()?;
+                value
+                    .split_ascii_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()?
+                    .checked_mul(1024)
             })
     }
     #[cfg(not(target_os = "linux"))]
