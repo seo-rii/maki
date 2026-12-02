@@ -299,8 +299,7 @@ async fn cancelling_several_waiters_together_releases_the_batch_and_its_queued_t
     let survivor = waiting.remove(2);
     drop(waiting);
     settle().await;
-    assert_eq!(scheduler.stats().pending_items(), 1);
-    assert_eq!(scheduler.stats().pending_bytes(), 64);
+    assert_eq!(scheduler.stats().pending(), (1, 64));
     assert_eq!(provider.encrypt_calls(), 1);
 
     provider.set_latency(clock.clone(), Duration::ZERO);

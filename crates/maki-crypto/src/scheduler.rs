@@ -94,8 +94,7 @@ impl Default for SchedulerConfig {
 /// Observability (SPEC §40 `maki_crypto_pending_*`).
 #[derive(Default)]
 pub struct SchedulerStats {
-    pending_items: AtomicU64,
-    pending_bytes: AtomicU64,
+    pending: parking_lot::Mutex<(u64, u64)>,
     batches: AtomicU64,
     batched_items: AtomicU64,
     coalesced_batches: AtomicU64,
@@ -104,8 +103,13 @@ pub struct SchedulerStats {
 }
 
 impl SchedulerStats {
+    /// Queued items and resident bytes from the same observation.
+    pub fn pending(&self) -> (u64, u64) {
+        *self.pending.lock()
+    }
+
     pub fn pending_items(&self) -> u64 {
-        self.pending_items.load(Ordering::SeqCst)
+        self.pending().0
     }
 
     /// Provider calls dispatched and not yet answered (SPEC §40
@@ -115,7 +119,7 @@ impl SchedulerStats {
     }
 
     pub fn pending_bytes(&self) -> u64 {
-        self.pending_bytes.load(Ordering::SeqCst)
+        self.pending().1
     }
 
     /// Provider calls made.
@@ -187,12 +191,9 @@ struct PendingCharge {
 
 impl Drop for PendingCharge {
     fn drop(&mut self) {
-        self.stats
-            .pending_items
-            .fetch_sub(self.items, Ordering::SeqCst);
-        self.stats
-            .pending_bytes
-            .fetch_sub(self.bytes, Ordering::SeqCst);
+        let mut pending = self.stats.pending.lock();
+        pending.0 -= self.items;
+        pending.1 -= self.bytes;
     }
 }
 
@@ -482,8 +483,11 @@ impl<I: UnitIndexed + Send + 'static, O: Send + 'static> Lane<I, O> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let count = items.len() as u64;
-        stats.pending_items.fetch_add(count, Ordering::SeqCst);
-        stats.pending_bytes.fetch_add(bytes, Ordering::SeqCst);
+        {
+            let mut pending = stats.pending.lock();
+            pending.0 += count;
+            pending.1 += bytes;
+        }
         let group = Group {
             context: context.clone(),
             items,
