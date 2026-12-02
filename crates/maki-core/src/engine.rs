@@ -997,9 +997,11 @@ impl Engine {
             return 0;
         }
         let unit = self.unit_size();
-        let first = offset / unit;
-        let last = (offset + len as u64 - 1) / unit;
-        (last - first + 1) * unit
+        // Only the offset within the first unit matters. Use a wider intermediate
+        // so even the rounded-up cost of an out-of-volume request cannot wrap.
+        let unit = u128::from(unit);
+        let span = u128::from(offset) % unit + len as u128;
+        u64::try_from(span.div_ceil(unit) * unit).unwrap_or(u64::MAX)
     }
 
     fn unit_size(&self) -> u64 {
