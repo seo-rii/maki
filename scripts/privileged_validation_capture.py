@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 
 SYSFS = Path("/sys/class/block")
@@ -85,14 +86,18 @@ def uuid_value(source):
 def run(argv):
     """Run `argv` as the helper runs a probe."""
     try:
-        result = subprocess.run(argv, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=TIMEOUT)
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            result = subprocess.run(argv, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
+                                    stdout=stdout, stderr=stderr, timeout=TIMEOUT)
+            stdout.seek(0)
+            stderr.seek(0)
+            out, err = stdout.read(MAX_OUTPUT + 1), stderr.read(MAX_OUTPUT + 1)
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"argv": argv, "error": str(error)}
     return {"argv": argv, "status": result.returncode,
-            "stdout": result.stdout[:MAX_OUTPUT].decode("utf-8", "backslashreplace"),
-            "stderr": result.stderr[:MAX_OUTPUT].decode("utf-8", "backslashreplace"),
-            "truncated": len(result.stdout) > MAX_OUTPUT or len(result.stderr) > MAX_OUTPUT}
+            "stdout": out[:MAX_OUTPUT].decode("utf-8", "backslashreplace"),
+            "stderr": err[:MAX_OUTPUT].decode("utf-8", "backslashreplace"),
+            "truncated": len(out) > MAX_OUTPUT or len(err) > MAX_OUTPUT}
 
 
 def nodes(sysfs, name):
