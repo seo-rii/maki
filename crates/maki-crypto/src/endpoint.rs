@@ -1558,7 +1558,7 @@ impl CryptoProvider for EndpointSet {
                 "plaintext unit exceeds the common endpoint contract".into(),
             ));
         }
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::new();
         let mut start = 0;
         while start < items.len() {
             let end = start
@@ -1580,6 +1580,12 @@ impl CryptoProvider for EndpointSet {
             // Earlier chunks of this call were sent.
             match result.map_err(|error| if start > 0 { error.maybe_sent() } else { error })? {
                 Response::Encrypted(mut result) => {
+                    if start == 0 {
+                        if end == items.len() {
+                            return Ok(result);
+                        }
+                        out.reserve_exact(items.len());
+                    }
                     out.append(&mut result);
                 }
                 Response::Decrypted(_) => unreachable!(),
@@ -1626,7 +1632,7 @@ impl CryptoProvider for EndpointSet {
                 "plaintext unit exceeds the common endpoint batch byte limit".into(),
             ));
         }
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::new();
         let mut start = 0;
         while start < items.len() {
             let end = start
@@ -1648,6 +1654,12 @@ impl CryptoProvider for EndpointSet {
             // Earlier chunks of this call were sent.
             match result.map_err(|error| if start > 0 { error.maybe_sent() } else { error })? {
                 Response::Decrypted(mut result) => {
+                    if start == 0 {
+                        if end == items.len() {
+                            return Ok(result);
+                        }
+                        out.reserve_exact(items.len());
+                    }
                     out.append(&mut result);
                 }
                 Response::Encrypted(_) => unreachable!(),

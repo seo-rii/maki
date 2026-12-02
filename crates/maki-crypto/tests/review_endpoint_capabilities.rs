@@ -559,6 +559,59 @@ async fn invalid_ciphertext_is_refused_before_sending_any_chunk() {
     }
 }
 
+#[tokio::test]
+async fn a_single_rpc_retains_the_owned_result_in_both_directions() {
+    struct RecordingProvider {
+        inner: FakeCryptoProvider,
+        result_address: AtomicUsize,
+    }
+    #[async_trait]
+    impl CryptoProvider for RecordingProvider {
+        async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+            self.inner.capabilities().await
+        }
+        async fn encrypt_batch(
+            &self,
+            ctx: &CryptoContext,
+            items: &[PlaintextUnit],
+        ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+            let result = self.inner.encrypt_batch(ctx, items).await?;
+            self.result_address
+                .store(result.as_ptr() as usize, Ordering::SeqCst);
+            Ok(result)
+        }
+        async fn decrypt_batch(
+            &self,
+            ctx: &CryptoContext,
+            items: &[CiphertextUnit],
+        ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+            let result = self.inner.decrypt_batch(ctx, items).await?;
+            self.result_address
+                .store(result.as_ptr() as usize, Ordering::SeqCst);
+            Ok(result)
+        }
+    }
+    let peer = Arc::new(RecordingProvider {
+        inner: FakeCryptoProvider::new(UNIT as u32).with_max_batch(8, 65536),
+        result_address: AtomicUsize::new(0),
+    });
+    let set = EndpointSet::new(
+        vec![("peer".into(), peer.clone())],
+        config(),
+        Arc::new(SystemClock::new()),
+    );
+    let encrypted = set.encrypt_batch(&context(), &items()).await.unwrap();
+    assert_eq!(
+        encrypted.as_ptr() as usize,
+        peer.result_address.load(Ordering::SeqCst)
+    );
+    let decrypted = set.decrypt_batch(&context(), &encrypted).await.unwrap();
+    assert_eq!(
+        decrypted.as_ptr() as usize,
+        peer.result_address.load(Ordering::SeqCst)
+    );
+}
+
 struct StalledCapabilities {
     started: tokio::sync::Notify,
 }
