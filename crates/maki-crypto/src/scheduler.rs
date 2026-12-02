@@ -729,6 +729,11 @@ fn deliver<O>(
 ) {
     match result {
         Ok(out) if out.len() == items => {
+            if replies.len() == 1 {
+                let reply = replies.into_iter().next().expect("one caller");
+                let _ = reply.send(Ok(out));
+                return;
+            }
             let mut out = out.into_iter();
             for (len, reply) in lengths.into_iter().zip(replies) {
                 let part: Vec<O> = out.by_ref().take(len).collect();
@@ -1092,6 +1097,17 @@ impl CryptoProvider for BatchScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_caller_receives_the_provider_result_buffer() {
+        let out: Vec<_> = (0..117u64).collect();
+        let pointer = out.as_ptr();
+        let (reply, mut receiver) = oneshot::channel();
+        deliver(Ok(out), 117, vec![117], vec![reply]);
+        let received = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(received.len(), 117);
+        assert_eq!(received.as_ptr(), pointer);
+    }
 
     struct CountedUnit(Arc<AtomicU64>);
 
