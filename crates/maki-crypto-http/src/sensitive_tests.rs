@@ -642,7 +642,7 @@ fn http_json_batch_rejection_erases_earlier_decoded_payloads_and_json_strings() 
     op.response.data_path = Some("/data".into());
     op.response.item_index_path = Some("/unit".into());
     op.response.encoding = PayloadEncoding::HexLower;
-    let items = [(3, SecretBuffer::zeroed(0)), (4, SecretBuffer::zeroed(0))];
+    let items = [(3, &[][..]), (4, &[][..])];
     let selection = op.response.batch_selection(items.len());
     for (second, minimum) in [
         // A later element's payload string is read, then refused (odd hex).
@@ -945,11 +945,11 @@ async fn per_item_build_error_does_not_copy_borrowed_request_metadata() {
     });
     let provider = test_provider(&op);
     let context = test_context();
-    let items = [(0, SecretBuffer::from_slice(&[0]))];
+    let items = [(0, &[0][..])];
 
     begin_inspection();
     let result = provider
-        .run_per_item(&op, Direction::Encrypt, &context, items.into())
+        .run_per_item(&op, Direction::Encrypt, &context, &items)
         .await;
     assert!(result.is_err());
     drop(result);
@@ -971,10 +971,7 @@ async fn batch_build_error_does_not_copy_borrowed_item_metadata() {
     });
     let provider = test_provider(&op);
     let context = test_context();
-    let items = vec![
-        (0, SecretBuffer::from_slice(&[0])),
-        (1, SecretBuffer::from_slice(&[0])),
-    ];
+    let items = vec![(0, &[0][..]), (1, &[0][..])];
 
     begin_inspection();
     let result = provider
@@ -1007,9 +1004,9 @@ async fn http_request_borrows_compatibility_id_without_an_owned_copy() {
     });
     let provider = test_provider(&op);
     let context = test_context();
-    let items = [(3, SecretBuffer::zeroed(0))];
+    let items = [(3, &[][..])];
     let mut operation =
-        std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, items.into()));
+        std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
     begin_inspection_for_size(PAYLOAD_LEN);
     let result = operation.as_mut().poll(&mut Context::from_waker(
         futures_util::task::noop_waker_ref(),
@@ -1037,10 +1034,10 @@ async fn http_request_streams_payload_encoding_without_an_owned_string() {
         });
         let provider = test_provider(&op);
         let context = test_context();
-        let items = [(3, SecretBuffer::from_slice(&[FILL; PAYLOAD_LEN]))];
-        let length = encoding.encode(items[0].1.expose()).len();
+        let items = [(3, &[FILL; PAYLOAD_LEN][..])];
+        let length = encoding.encode(items[0].1).len();
         let mut operation =
-            std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, items.into()));
+            std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
         begin_inspection_for_size(length);
         let result = operation.as_mut().poll(&mut Context::from_waker(
             futures_util::task::noop_waker_ref(),
@@ -1098,14 +1095,13 @@ async fn http_request_cancellation_erases_the_guarded_wire_body() {
     });
     let provider = test_provider(&op);
     let context = test_context();
-    let items = [(3, SecretBuffer::from_slice(&[FILL; PAYLOAD_LEN]))];
+    let items = [(3, &[FILL; PAYLOAD_LEN][..])];
     let wire_len = format!(
         "{{\"data\":\"{}\"}}",
-        PayloadEncoding::Base64.encode(items[0].1.expose())
+        PayloadEncoding::Base64.encode(items[0].1)
     )
     .len();
-    let mut operation =
-        Box::pin(provider.run_per_item(&op, Direction::Encrypt, &context, items.into()));
+    let mut operation = Box::pin(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
     begin_inspection_for_size(wire_len);
     let result = operation.as_mut().poll(&mut Context::from_waker(
         futures_util::task::noop_waker_ref(),
@@ -1136,18 +1132,13 @@ async fn empty_per_item_request_does_not_evaluate_invalid_mapping() {
     });
     let provider = test_provider(&op);
     assert!(provider
-        .run_per_item(&op, Direction::Encrypt, &test_context(), vec![])
+        .run_per_item(&op, Direction::Encrypt, &test_context(), &[])
         .await
         .unwrap()
         .is_empty());
     assert!(matches!(
         provider
-            .run_per_item(
-                &op,
-                Direction::Encrypt,
-                &test_context(),
-                vec![(1, SecretBuffer::zeroed(0))]
-            )
+            .run_per_item(&op, Direction::Encrypt, &test_context(), &[(1, &[])])
             .await,
         Err(maki_crypto::CryptoError::ProviderFatal(_))
     ));
@@ -1256,11 +1247,10 @@ async fn f02_http_echo_response_is_erased_before_rejection() {
 }
 
 #[tokio::test]
-async fn raw_request_allocates_one_owned_payload_per_operation() {
+async fn http_request_copies_input_only_for_owned_raw_bodies() {
     use maki_crypto::{CiphertextUnit, CryptoProvider, PlaintextUnit};
 
     const LENGTH: usize = 65_539;
-    let provider = test_provider(&test_op(BodySpec::Raw));
     let context = test_context();
     let plain = [PlaintextUnit {
         unit_index: 7,
@@ -1270,20 +1260,37 @@ async fn raw_request_allocates_one_owned_payload_per_operation() {
         unit_index: 7,
         data: vec![0; LENGTH],
     }];
-    for encrypt in [true, false] {
-        begin_inspection_for_size(LENGTH);
-        if encrypt {
-            let mut call = std::pin::pin!(provider.encrypt_batch(&context, &plain));
-            let _ = call.as_mut().poll(&mut Context::from_waker(
-                futures_util::task::noop_waker_ref(),
-            ));
-        } else {
-            let mut call = std::pin::pin!(provider.decrypt_batch(&context, &cipher));
-            let _ = call.as_mut().poll(&mut Context::from_waker(
-                futures_util::task::noop_waker_ref(),
-            ));
+    let json = |batched: bool| BodySpec::Json {
+        fields: vec![(
+            "/payload".into(),
+            FieldSource::Payload(PayloadEncoding::Base64),
+        )],
+        items_path: batched.then(|| "/units".into()),
+        item_fields: vec![(
+            "/payload".into(),
+            FieldSource::Payload(PayloadEncoding::Base64),
+        )],
+    };
+    for (body, expected) in [(BodySpec::Raw, 1), (json(false), 0), (json(true), 0)] {
+        let provider = test_provider(&test_op(body));
+        for encrypt in [true, false] {
+            begin_inspection_for_size(LENGTH);
+            if encrypt {
+                let mut call = std::pin::pin!(provider.encrypt_batch(&context, &plain));
+                let _ = call.as_mut().poll(&mut Context::from_waker(
+                    futures_util::task::noop_waker_ref(),
+                ));
+            } else {
+                let mut call = std::pin::pin!(provider.decrypt_batch(&context, &cipher));
+                let _ = call.as_mut().poll(&mut Context::from_waker(
+                    futures_util::task::noop_waker_ref(),
+                ));
+            }
+            let observed = finish_inspection();
+            assert_eq!(
+                observed.allocations, expected,
+                "encrypt={encrypt}: {observed:?}"
+            );
         }
-        let observed = finish_inspection();
-        assert_eq!(observed.allocations, 1, "encrypt={encrypt}: {observed:?}");
     }
 }
