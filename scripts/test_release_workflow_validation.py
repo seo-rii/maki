@@ -633,6 +633,28 @@ class Assembly(unittest.TestCase):
         listed = [line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()]
         self.assertEqual(listed, sorted(expected))
 
+    def test_changed_input_during_assembly_is_refused(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("release_assets", HELPER)
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        deb, rpm = self.work / "deb", self.work / "rpm"
+        write_bundle(deb, self.deb_files, self.deb_manifest)
+        write_bundle(rpm, self.rpm_files, self.rpm_manifest)
+        output, notes = self.work / "out", self.work / "notes"
+        original = shutil.copyfileobj
+        def copy(source, destination):
+            if pathlib.Path(source.name).name == self.deb_name:
+                destination.write(b"concurrent build")
+            else:
+                original(source, destination)
+        with mock.patch.object(assets.shutil, "copyfileobj", side_effect=copy), \
+                self.assertRaisesRegex(SystemExit, "changed after checksum verification"):
+            assets.assemble("v0.1.0-rc.1", COMMIT, REPOSITORY, deb, rpm, TEMPLATE, output, notes, self.cargo)
+        self.assertFalse(notes.exists())
+        self.assertFalse(output.exists())
+
     def test_the_notes_say_what_each_asset_is_and_what_the_release_is_not(self):
         result, output, notes, _, _ = self.assemble()
         self.assertEqual(result.returncode, 0, result.stderr)
