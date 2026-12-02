@@ -145,7 +145,6 @@ def fetch(guest, directory):
     the pinned digest, and replaced otherwise."""
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / guest.image
-    partial = directory / (guest.image + ".partial")
     if target.exists():
         actual = file_digest(target, guest.algorithm)
         if actual == guest.digest:
@@ -154,25 +153,23 @@ def fetch(guest, directory):
             say(f"{guest.algorithm}: {actual} (the pinned digest)")
             return target
         say(f"{target} has {guest.algorithm} {actual}, not the pinned {guest.digest}: downloading it again")
-        target.unlink()
     failures = []
     for url in guest.urls:
-        if partial.exists():
-            partial.unlink()
-        argv = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
-                "--connect-timeout", "30", "--speed-limit", "100000", "--speed-time", "60",
-                "--output", partial, url]
-        command_line(argv)
-        status = subprocess.run([str(word) for word in argv]).returncode
-        if status != 0:
-            failures.append(f"{url}: curl exited with status {status}")
-            continue
-        actual = file_digest(partial, guest.algorithm)
-        if actual != guest.digest:
-            partial.unlink()
-            raise SystemExit(f"{url} has {guest.algorithm} {actual}, not the pinned "
-                             f"{guest.digest}: refusing it")
-        partial.rename(target)
+        with tempfile.TemporaryDirectory(prefix=".maki-download-", dir=directory) as stage:
+            partial = Path(stage) / guest.image
+            argv = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+                    "--connect-timeout", "30", "--speed-limit", "100000", "--speed-time", "60",
+                    "--output", partial, url]
+            command_line(argv)
+            status = subprocess.run([str(word) for word in argv]).returncode
+            if status != 0:
+                failures.append(f"{url}: curl exited with status {status}")
+                continue
+            actual = file_digest(partial, guest.algorithm)
+            if actual != guest.digest:
+                raise SystemExit(f"{url} has {guest.algorithm} {actual}, not the pinned "
+                                 f"{guest.digest}: refusing it")
+            partial.replace(target)
         say(f"image: {guest.title}")
         say(f"file: {guest.image} ({target.stat().st_size} bytes)")
         say(f"url: {url}")

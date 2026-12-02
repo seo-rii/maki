@@ -250,6 +250,21 @@ class Fetch(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"image")
         self.assertEqual(len(self.stubs.calls("curl")), 1)
 
+    def test_another_fetch_can_finish_while_this_download_is_open(self):
+        paths = []
+        def curl(argv):
+            destination = Path(argv[argv.index("--output") + 1])
+            destination.write_bytes(b"image")
+            paths.append(destination)
+            if len(paths) == 1:
+                self.driver.fetch(self.guest, self.images)
+            return subprocess.CompletedProcess(argv, 0)
+        with quiet(), mock.patch.object(self.driver.subprocess, "run", side_effect=curl):
+            target = self.driver.fetch(self.guest, self.images)
+        self.assertEqual(target.read_bytes(), b"image")
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(list(self.images.iterdir()), [target])
+
     def test_the_cache_key_names_the_pinned_file_and_its_digest(self):
         for name, guest in self.driver.GUESTS.items():
             with self.subTest(guest=name):
