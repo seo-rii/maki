@@ -252,6 +252,16 @@ class StopTogether(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0 if argv[-1] == f"/srv/{self.mounted}" else 1)
         raise AssertionError(argv)
 
+    def test_a_previous_stop_signal_is_cleared_before_launch(self):
+        flag = self.work / "stop-opener-stop1"
+        flag.touch()
+        popen = self.popen
+        def before_start(argv, stdout, stderr, **options):
+            self.assertFalse(Path(argv[argv.index("--stop-file") + 1]).exists())
+            return popen(argv, stdout, stderr, **options)
+        with mock.patch.object(self, "popen", before_start):
+            self.stop()
+
     def popen(self, argv, stdout, stderr, **opener):
         self.events.append(["opener", argv[argv.index("--device") + 1],
                             argv[argv.index("--hold") + 1]])

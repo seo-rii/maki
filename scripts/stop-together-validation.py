@@ -249,6 +249,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
     openers = {}
     try:
         for name, device in devices.items():
+            (directory / f"stop-opener-{name}").unlink(missing_ok=True)
             log = directory / f"opener-{name}.txt"
             with log.open("w") as output:
                 openers[name] = (popen([sys.executable, "-B", str(OPENER), "--device", device,
