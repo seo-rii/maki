@@ -1094,6 +1094,7 @@ class Merge(Fixture):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "shard.json").write_text(json.dumps({
                 "target": "witness_etcd", "shard": shard, "binary_sha256": digest,
+                "max_len": self.campaign.max_len("witness_etcd"),
                 "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                 "artifacts": [], "corpus": {"inputs": inputs, "bytes": size},
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
