@@ -633,6 +633,23 @@ class Assembly(unittest.TestCase):
         listed = [line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()]
         self.assertEqual(listed, sorted(expected))
 
+    def test_closed_stdout_preserves_success_after_publication(self):
+        deb, rpm = self.work / "pipe-deb", self.work / "pipe-rpm"
+        write_bundle(deb, self.deb_files, self.deb_manifest)
+        write_bundle(rpm, self.rpm_files, self.rpm_manifest)
+        output, notes = self.work / "pipe-out", self.work / "pipe-notes"
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "wb") as closed:
+            result = subprocess.run([sys.executable, str(HELPER), "assemble", "--tag", "v0.1.0-rc.1",
+                                     "--commit", self.deb_manifest["source"]["commit"], "--repository", REPOSITORY, "--deb-bundle", str(deb),
+                                     "--rpm-bundle", str(rpm), "--template", str(TEMPLATE), "--output", str(output),
+                                     "--notes", str(notes), "--cargo-toml", str(self.cargo)],
+                                    stdout=closed, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((output / "SHA256SUMS").is_file())
+        self.assertTrue(notes.is_file())
+
     def test_the_notes_say_what_each_asset_is_and_what_the_release_is_not(self):
         result, output, notes, _, _ = self.assemble()
         self.assertEqual(result.returncode, 0, result.stderr)

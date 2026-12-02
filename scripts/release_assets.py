@@ -257,8 +257,14 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
             rollback.callback(notes.unlink)
             note_file.write(rendered)
         rollback.pop_all()
-    for name in sorted(names.values()) + ["SHA256SUMS"]:
-        print(output / name)
+    try:
+        for name in sorted(names.values()) + ["SHA256SUMS"]:
+            print(output / name)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The files are already published. Discard further buffered writes at shutdown.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
 def answers(path, what):
