@@ -236,19 +236,19 @@ fn well_formed_commands_that_fail_still_exit_1() {
 
 #[cfg(unix)]
 #[test]
-fn an_argument_that_is_not_utf8_exits_2() {
+fn non_utf8_command_words_and_protocol_values_exit_2() {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
 
     let invalid = OsStr::from_bytes(b"caf\xe9").to_owned();
     for args in [
         vec![invalid.clone()],
-        vec![OsString::from("check"), invalid.clone()],
         vec![
-            OsString::from("status"),
-            OsString::from("--socket"),
-            invalid,
+            OsString::from("volume"),
+            invalid.clone(),
+            OsString::from("config"),
         ],
+        vec![OsString::from("reload"), OsString::from("config"), invalid],
     ] {
         let output = maki(&args);
         let stderr = stderr(&output);
