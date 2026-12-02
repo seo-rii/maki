@@ -73,6 +73,38 @@ fn context() -> CryptoContext {
     }
 }
 
+#[tokio::test]
+async fn checked_provider_advertises_and_accepts_only_its_pinned_size() {
+    let mut peer = Peer::new(4, 65536).await;
+    peer.caps.supported_plaintext_sizes.push((UNIT * 2) as u32);
+    let peer = Arc::new(peer);
+    let checked = maki_crypto::checked::CheckedProvider::pinned(peer.clone(), UNIT as u32);
+    assert_eq!(
+        checked
+            .capabilities()
+            .await
+            .unwrap()
+            .supported_plaintext_sizes,
+        vec![UNIT as u32]
+    );
+    let input = [PlaintextUnit {
+        unit_index: 0,
+        data: SecretBuffer::zeroed(UNIT * 2),
+    }];
+    assert!(matches!(
+        checked.encrypt_batch(&context(), &input).await,
+        Err(CryptoError::NonRetryableRequest(_))
+    ));
+    assert_eq!(peer.inner.encrypt_calls(), 0);
+    let input = items();
+    let ciphertext = checked.encrypt_batch(&context(), &input).await.unwrap();
+    let plaintext = checked
+        .decrypt_batch(&context(), &ciphertext)
+        .await
+        .unwrap();
+    assert_eq!(plaintext[0].data, input[0].data);
+}
+
 fn items() -> Vec<PlaintextUnit> {
     (0..4)
         .map(|unit_index| PlaintextUnit {
