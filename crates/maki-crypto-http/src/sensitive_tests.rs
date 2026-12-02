@@ -1035,7 +1035,7 @@ async fn http_request_streams_payload_encoding_without_an_owned_string() {
         let provider = test_provider(&op);
         let context = test_context();
         let items = [(3, &[FILL; PAYLOAD_LEN][..])];
-        let length = encoding.encode(items[0].1.expose()).len();
+        let length = encoding.encode(items[0].1).len();
         let mut operation =
             std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
         begin_inspection_for_size(length);
@@ -1098,7 +1098,7 @@ async fn http_request_cancellation_erases_the_guarded_wire_body() {
     let items = [(3, &[FILL; PAYLOAD_LEN][..])];
     let wire_len = format!(
         "{{\"data\":\"{}\"}}",
-        PayloadEncoding::Base64.encode(items[0].1.expose())
+        PayloadEncoding::Base64.encode(items[0].1)
     )
     .len();
     let mut operation = Box::pin(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
