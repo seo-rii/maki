@@ -564,6 +564,13 @@ pub async fn run(
         } else {
             None
         };
+    // All measured I/O and final verification have finished. Wait for any
+    // background checkpoint before returning the writer to its authority.
+    engine.stop_checkpoint_worker().await;
+    engine
+        .release_writer()
+        .await
+        .map_err(|error| format!("writer release failed: {error}"))?;
     let Samples {
         writes,
         reads,
