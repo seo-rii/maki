@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use maki_backing::remote_witness::{CanonicalState, Record, Request, Role};
+use maki_backing::remote_witness::{Action, CanonicalState, Record, Request, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -296,6 +296,11 @@ impl EtcdStore {
             let current = current.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key disappeared")
             })?;
+            if request.action == Action::Inspect {
+                let record = current.state.inspect(request)?;
+                remaining(deadline)?;
+                return Ok(record.clone());
+            }
             let candidate = current.state.apply(role, request)?;
             let bytes = candidate.encode()?;
             if bytes == current.bytes {
