@@ -161,6 +161,9 @@ impl AbRecord for AllocationMap {
     fn decode(data: &[u8]) -> Result<Self, FormatError> {
         AllocationMap::decode(data)
     }
+    fn decode_generation(data: &[u8]) -> Result<u64, FormatError> {
+        Self::decode_geometry(data).map(|(generation, _)| generation)
+    }
 }
 
 #[cfg(test)]

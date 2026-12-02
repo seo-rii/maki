@@ -76,6 +76,7 @@ use maki_backing::{Backing, BackingFile, VolumeLock};
 /// Operation descriptor passed to the fault hook.
 #[derive(Debug)]
 pub enum FaultOp<'a> {
+    ReleaseWriter,
     Open {
         path: &'a str,
         create: bool,
@@ -945,6 +946,12 @@ impl Drop for CrashLock {
 }
 
 impl Backing for CrashableBacking {
+    fn release_writer(&self) -> io::Result<()> {
+        self.live("release_writer", "")?
+            .io
+            .check(&FaultOp::ReleaseWriter)
+    }
+
     fn check_freshness(&self) -> io::Result<()> {
         self.live("check_freshness", "").map(drop)
     }

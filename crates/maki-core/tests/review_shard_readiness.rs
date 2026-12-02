@@ -516,3 +516,28 @@ fn creating_a_new_shard_completes_the_adopted_catalog_commit() {
         );
     }
 }
+
+#[test]
+fn failed_catalog_store_does_not_publish_the_abandoned_shard_with_the_next_one() {
+    let _serial = failpoints::test_lock();
+    let backing = fixture(false);
+    let mut volume = recover(&backing);
+    let armed = Arc::new(AtomicBool::new(true));
+    let observed = armed.clone();
+    backing.set_fault_hook(Some(Arc::new(move |op| match op {
+        FaultOp::SyncDir { dir } if dir.is_empty() && observed.swap(false, Ordering::SeqCst) => {
+            Some(io::Error::other("cannot publish catalog"))
+        }
+        _ => None,
+    })));
+    assert!(volume.write_ct(0, &[1; 520], true).is_err());
+    assert!(!armed.load(Ordering::SeqCst));
+    backing.set_fault_hook(None);
+    volume
+        .write_ct(geometry().units_per_shard(), &[2; 520], true)
+        .unwrap();
+    assert_eq!(
+        catalog(&backing).shard_indices().collect::<Vec<_>>(),
+        vec![1]
+    );
+}

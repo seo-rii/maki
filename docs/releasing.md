@@ -216,8 +216,12 @@ a release candidate as a GitHub pre-release. It runs only when a maintainer
 dispatches it (`workflow_dispatch`) on `main`, with the tag to create:
 
 ```bash
-gh workflow run release.yml --ref main -f tag=v0.1.0-rc.1
-gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+set -e
+run_id="$(gh api --method POST 'repos/{owner}/{repo}/actions/workflows/release.yml/dispatches' \
+  -H 'X-GitHub-Api-Version: 2022-11-28' -f ref=main -f 'inputs[tag]=v0.1.0-rc.1' \
+  -F return_run_details=true --jq '.workflow_run_id')"
+test -n "$run_id"
+gh run watch "$run_id" --exit-status
 ```
 
 The Actions tab's "Run workflow" button does the same. The tag must be
@@ -252,10 +256,9 @@ restored from a cache.
   their sums and manifests (one commit, one version), copies the assets under
   release names, writes one `SHA256SUMS` over them and renders the notes from
   [`.github/release-notes.md`](../.github/release-notes.md). It then creates a
-  draft pre-release with the runner's `gh` (`gh release create <tag> --draft
-  --prerelease --latest=false --target <commit>`), checks that every asset
-  arrived under its name and size, and publishes the draft. GitHub creates the
-  tag, at the dispatched commit, only when the draft is published.
+  draft pre-release and records the release ID returned by GitHub. It uploads
+  the assets to that release, checks their names and sizes, and publishes it.
+  GitHub creates the tag at the dispatched commit when the draft is published.
 
 For `v0.1.0-rc.1` the release holds:
 
@@ -281,16 +284,19 @@ nothing: a published candidate has passed the build jobs only, and the
 applies. It does not edit the changelog, the status page or the support
 matrix, and it never marks a release as "latest".
 
-If a run fails before the draft is published, its last step deletes the
-incomplete draft and no tag exists. If it fails after publication (the tag
-did not land on the dispatched commit), nothing is deleted automatically and
-the run's summary names what is left. To remove a bad release and its tag,
-or what a failed run left:
+When publication fails, the run summary reports the observed release and tag
+state. If GitHub confirmed creation, the summary identifies the draft by
+release ID. The failed run leaves it in place because a maintainer might
+publish it while the workflow is checking its state. Inspect the release
+using the ID in the summary and coordinate with other publishers before
+removing it. If the create response was lost, inspect the releases for the
+requested tag to establish ownership first.
 
 ```bash
-gh release delete v0.1.0-rc.1 --cleanup-tag --yes   # a published release and its tag
-gh release delete v0.1.0-rc.1 --yes                 # a draft (it has no tag)
-git push --delete origin v0.1.0-rc.1                # a tag without a release
+gh api 'repos/{owner}/{repo}/releases/<release-id>'                 # inspect the exact release
+gh api --method DELETE 'repos/{owner}/{repo}/releases/<release-id>' # remove that release
+gh release delete v0.1.0-rc.1 --cleanup-tag --yes                   # remove a published release and tag
+git push --delete origin v0.1.0-rc.1                                # remove a tag without a release
 ```
 
 A deleted tag stays in clones that fetched it. Do not publish different

@@ -227,6 +227,8 @@ def plan(selection, cpu_hours, shard_hours, max_parallel, workers=WORKERS, avail
     workers = positive(workers, "workers", 64, integer=True)
     targets = select(selection, available)
     wall_seconds = math.floor(shard_hours * 3600)
+    if wall_seconds < 1:
+        fail("shard_hours must cover at least one whole second")
     per_worker = cpu_hours * 3600 / workers
     shards = math.ceil(per_worker * HEADROOM / wall_seconds)
     cpu_seconds = max(1, math.ceil(per_worker / shards))
@@ -234,13 +236,14 @@ def plan(selection, cpu_hours, shard_hours, max_parallel, workers=WORKERS, avail
     if minutes > JOB_MINUTES - 20:
         fail(f"a shard of {wall_seconds} s needs a {minutes}-minute step, "
              f"beyond a {JOB_MINUTES}-minute job")
+    jobs = len(targets) * shards
+    if jobs > MAX_JOBS:
+        fail(f"{jobs} shards, beyond the {MAX_JOBS} jobs of one matrix: "
+             "select fewer targets or raise shard_hours")
     matrix = [{"target": target, "shard": shard, "shards": shards, "cpu_seconds": cpu_seconds,
                "wall_seconds": wall_seconds, "workers": workers, "max_len": max_len(target),
                "minutes": minutes}
               for target in targets for shard in range(1, shards + 1)]
-    if len(matrix) > MAX_JOBS:
-        fail(f"{len(matrix)} shards, beyond the {MAX_JOBS} jobs of one matrix: "
-             "select fewer targets or raise shard_hours")
     return {"targets": targets, "cpu_hours": cpu_hours, "shard_hours": shard_hours,
             "workers": workers, "shards": shards, "cpu_seconds": cpu_seconds,
             "wall_seconds": wall_seconds, "max_parallel": max_parallel, "matrix": matrix}
@@ -837,7 +840,10 @@ def load(directory, name):
     if directory and Path(directory).is_dir():
         for path in sorted(Path(directory).rglob(name)):
             try:
-                found.append(json.loads(path.read_text()))
+                record = json.loads(path.read_text())
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+                found.append(record)
             except (OSError, ValueError) as error:
                 found.append({"unreadable": f"{path}: {error}"})
     return found

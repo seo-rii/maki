@@ -137,6 +137,13 @@ async fn a_failing_checkpoint_is_not_retried_on_every_write() {
     );
     assert!(matches!(engine.state(), EngineState::Degraded { .. }));
 
+    // A watermark notification just before the deadline must not postpone it.
+    clock.inner.set(INTERVAL - Duration::from_secs(1));
+    let before = clock.sleeps.load(Ordering::SeqCst);
+    engine.write(0, &[0x44; UNIT as usize], true).await.unwrap();
+    parked(&clock, before + 1).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
     // The retry interval elapses: one more attempt, which fails again.
     let before = clock.sleeps.load(Ordering::SeqCst);
     clock.inner.set(INTERVAL);

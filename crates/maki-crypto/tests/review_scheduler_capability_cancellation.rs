@@ -271,3 +271,24 @@ async fn a_live_sibling_keeps_the_check_and_gets_its_own_successful_retry() {
         assert_eq!(fixture.provider.cancelled_checks.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn reported_capabilities_seed_data_admission() {
+    let f = Fixture::new(None);
+    f.scheduler.capabilities().await.unwrap();
+    // Later capability checks wait on this gate; allow the data operation
+    // to succeed immediately so only redundant discovery could stall it.
+    f.provider.calls.store(1, Ordering::SeqCst);
+    let request = tokio::spawn({
+        let scheduler = f.scheduler.clone();
+        async move {
+            scheduler
+                .encrypt_batch(&context(), &[plaintext(0), plaintext(1)])
+                .await
+        }
+    });
+    tokio::select! {
+        result = request => assert_eq!(result.unwrap().unwrap().len(), 2),
+        _ = f.provider.check_started.notified() => panic!("repeated capability discovery"),
+    }
+}
