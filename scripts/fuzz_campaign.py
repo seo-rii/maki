@@ -868,6 +868,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
     environment = os.environ if environment is None else environment
     digests, versions = build_record(build)
     shards = {}
+    duplicate_targets = set()
     unreadable = [] if digests else ["the build job's record (SHA256SUMS) is missing"]
     for record in load(stats, "shard.json"):
         if "unreadable" in record:
@@ -875,6 +876,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         else:
             key = (record.get("target"), record.get("shard"))
             if key in shards:
+                duplicate_targets.add(key[0])
                 unreadable.append(f"duplicate shard record for {key[0]} shard {key[1]}")
             else:
                 shards[key] = record
@@ -885,6 +887,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         else:
             target = record.get("target")
             if target in merged:
+                duplicate_targets.add(target)
                 unreadable.append(f"duplicate merge record for {target}")
             else:
                 merged[target] = record
@@ -904,6 +907,8 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if result is not None:
             artifacts += [dict(artifact, merge=True) for artifact in result.get("artifacts") or []]
         reasons = []
+        if target in duplicate_targets:
+            reasons.append("multiple evidence records identify the same shard or merge")
         if missing:
             reasons.append("no record of shard " + ", ".join(map(str, missing)))
         for record in found:

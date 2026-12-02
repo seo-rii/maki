@@ -1492,6 +1492,8 @@ class Summary(unittest.TestCase):
             (duplicate / filename).write_bytes((self.root / folder / entry / filename).read_bytes())
             summary = self.summarize()
             self.assertFalse(summary["qualified"])
+            verdicts = {row["target"]: row["qualified"] for row in summary["targets"]}
+            self.assertEqual(verdicts, {"format_decoders": True, "witness_etcd": False})
             self.assertIn("duplicate", summary["unreadable"][0])
             (duplicate / filename).unlink()
             duplicate.rmdir()
