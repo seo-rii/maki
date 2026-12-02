@@ -406,7 +406,7 @@ fn volume_and_control_commands_preserve_native_path_operands() {
             OsStr::new("--timeout"),
             OsStr::new("2"),
             OsStr::new(verb),
-            &path,
+            path.as_os_str(),
         ]);
         assert_eq!(result.status.code(), Some(1));
         assert!(
@@ -416,7 +416,12 @@ fn volume_and_control_commands_preserve_native_path_operands() {
         );
     }
     let backup = vol._dir.path().join(OsStr::from_bytes(b"backup-\xff"));
-    let snapshot = run(&[OsStr::new("volume"), OsStr::new("snapshot"), &path, &backup]);
+    let snapshot = run(&[
+        OsStr::new("volume"),
+        OsStr::new("snapshot"),
+        path.as_os_str(),
+        backup.as_os_str(),
+    ]);
     assert!(
         stderr(&snapshot).contains("requires remote rollback protection"),
         "{}",
@@ -430,7 +435,7 @@ fn volume_and_control_commands_preserve_native_path_operands() {
     let result = run(&[
         OsStr::new("status"),
         OsStr::new("--socket"),
-        &socket,
+        socket.as_os_str(),
         OsStr::new("--timeout"),
         OsStr::new("2"),
     ]);
