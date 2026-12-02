@@ -67,17 +67,35 @@ impl AbStore {
             .map_or(T::MAX_ENCODED_LEN, |max| max.min(T::MAX_ENCODED_LEN))
     }
 
+    fn require_distinct_target(&self) -> Result<(), FormatError> {
+        if self.a == self.b {
+            return Err(FormatError::Invalid(
+                "A/B metadata writes require two distinct paths".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A repeated path lets a reader inspect one specific copy.
+    fn read_pair<V>(
+        &self,
+        read: impl Fn(&str) -> Result<Option<V>, FormatError>,
+    ) -> Result<(Option<V>, Option<V>), FormatError> {
+        let a = read(&self.a)?;
+        let b = if self.a == self.b {
+            None
+        } else {
+            read(&self.b)?
+        };
+        Ok((a, b))
+    }
+
     /// Missing, torn or over-long copies are invalid. Other I/O errors are inconclusive.
     fn read_bytes<T: AbRecord>(
         &self,
         backing: &dyn Backing,
         path: &str,
     ) -> Result<Option<Vec<u8>>, FormatError> {
-        if self.a == self.b {
-            return Err(FormatError::Invalid(
-                "A/B metadata requires two distinct paths".into(),
-            ));
-        }
         let file = match backing.open(path, false) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -140,8 +158,7 @@ impl AbStore {
         decode: impl Fn(&[u8]) -> Result<(u64, V), FormatError>,
         usable: impl Fn(&V) -> bool,
     ) -> Result<(Option<V>, usize), FormatError> {
-        let a = self.read_side::<T, _>(backing, &self.a, &decode)?;
-        let b = self.read_side::<T, _>(backing, &self.b, decode)?;
+        let (a, b) = self.read_pair(|path| self.read_side::<T, _>(backing, path, &decode))?;
         let copies = a
             .iter()
             .chain(&b)
@@ -175,13 +192,11 @@ impl AbStore {
         &self,
         backing: &dyn Backing,
     ) -> Result<(Option<u64>, Option<u64>), FormatError> {
-        let a = self
-            .read_side::<T, _>(backing, &self.a, T::decode)?
-            .map(|r| r.generation());
-        let b = self
-            .read_side::<T, _>(backing, &self.b, T::decode)?
-            .map(|r| r.generation());
-        Ok((a, b))
+        self.read_pair(|path| {
+            Ok(self
+                .read_side::<T, _>(backing, path, T::decode)?
+                .map(|r| r.generation()))
+        })
     }
 
     /// Raw generation of each side as `store` ranks it before choosing the
@@ -199,7 +214,7 @@ impl AbStore {
                 .and_then(|bytes| RawGeneration::decode(bytes).ok())
                 .map(|raw| raw.generation))
         };
-        Ok((generation(&self.a)?, generation(&self.b)?))
+        self.read_pair(generation)
     }
 
     /// The side the *next* store will overwrite: a side that does not hold
@@ -213,6 +228,7 @@ impl AbStore {
         &self,
         backing: &dyn Backing,
     ) -> Result<&str, FormatError> {
+        self.require_distinct_target()?;
         let (ga, gb) = self.side_generations::<T>(backing)?;
         Ok(self.target_for(ga, gb))
     }
@@ -235,6 +251,7 @@ impl AbStore {
         backing: &dyn Backing,
         record: &mut T,
     ) -> Result<(), FormatError> {
+        self.require_distinct_target()?;
         let a = self.read_bytes::<T>(backing, &self.a)?;
         let b = self.read_bytes::<T>(backing, &self.b)?;
         self.store_with_images(backing, record, a.as_deref(), b.as_deref())
@@ -248,6 +265,7 @@ impl AbStore {
         a: Option<&[u8]>,
         b: Option<&[u8]>,
     ) -> Result<(), FormatError> {
+        self.require_distinct_target()?;
         let max_existing = [a, b]
             .into_iter()
             .flatten()
