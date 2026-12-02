@@ -226,11 +226,15 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
         assert!(slot_has_bytes(&backing, &geometry, 1));
         assert!(!slot_has_bytes(&backing, &geometry, 9));
         assert_eq!(engine.state(), EngineState::Ready);
-        let before_write = clock.sleeps.load(Ordering::SeqCst);
-        clock.inner.set(Duration::from_secs(seconds + 1));
-        engine.write(10 * 1024, &[0x44; 1024], true).await.unwrap();
-        parked(&clock, before_write + 1).await;
-        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        // Force ordinary watermark checkpoints, including one just before the
+        // retry deadline. Leave the worker idle until the exact deadline below.
+        for offset in [1, 29] {
+            let before_write = clock.sleeps.load(Ordering::SeqCst);
+            clock.inner.set(Duration::from_secs(seconds + offset));
+            engine.write(10 * 1024, &[0x44; 1024], true).await.unwrap();
+            parked(&clock, before_write + 1).await;
+            assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        }
         for _ in 0..200 {
             tokio::task::yield_now().await;
         }
