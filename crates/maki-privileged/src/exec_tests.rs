@@ -623,6 +623,28 @@ impl<F: FnMut(usize)> Clock for ScriptedClock<F> {
     }
 }
 
+#[test]
+fn release_retries_transient_enodev_until_identity_can_be_checked() {
+    let mut clock = ScriptedClock::new(|_| {});
+    let observe = |clock: &ScriptedClock<_>| match clock.sleeps.len() {
+        0 => Ok(Some("own".to_owned())),
+        1 => Err(io::Error::from_raw_os_error(libc::ENODEV)),
+        _ => Ok(None),
+    };
+    let result = await_release(&mut clock, "own", Duration::from_secs(2), observe, || {});
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(clock.sleeps.len(), 2);
+    let error = await_release(
+        &mut clock,
+        "own",
+        NBD_RELEASE_INTERVAL,
+        |_| Err(io::Error::from_raw_os_error(libc::ENODEV)),
+        || {},
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENODEV));
+}
+
 #[derive(Default)]
 struct FakeSystem {
     lvm_report: Option<serde_json::Value>,
