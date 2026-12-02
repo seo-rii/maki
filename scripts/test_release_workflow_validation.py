@@ -681,6 +681,15 @@ class Assembly(unittest.TestCase):
         for name in (path.name for path in output.iterdir()):
             self.assertIn(f"`{name}`", text)
 
+    def test_fedora_rpm_is_refused_before_writing_el9_release_notes(self):
+        self.rpm_manifest["build_host"].update(
+            dist=".fc43", distribution={"id": "fedora", "name": "Fedora", "version_id": "43"})
+        result, output, notes, *_ = self.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Enterprise Linux 9", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
+
     def test_inconsistent_bundles_are_refused(self):
         cases = {
             "tampered package": None,
