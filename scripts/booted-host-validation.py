@@ -338,11 +338,28 @@ def alive(pid):
 
 
 def console_tail(work, lines=80):
+    if lines <= 0:
+        return ""
+    blocks = []
+    breaks = 0
+    newer_starts_with_lf = False
     try:
-        text = (work / "console.log").read_text(encoding="utf-8", errors="replace")
+        with (work / "console.log").open("rb") as stream:
+            position = stream.seek(0, os.SEEK_END)
+            while position and breaks <= lines:
+                size = min(position, 64 * 1024)
+                position -= size
+                stream.seek(position)
+                block = stream.read(size)
+                breaks += block.count(b"\n") + block.count(b"\r") - block.count(b"\r\n")
+                if newer_starts_with_lf and block.endswith(b"\r"):
+                    breaks -= 1
+                newer_starts_with_lf = block.startswith(b"\n")
+                blocks.append(block)
     except OSError:
         return "(no console log)"
-    return "\n".join(text.splitlines()[-lines:])
+    tail = b"".join(reversed(blocks)).decode("utf-8", errors="replace")
+    return "\n".join(tail.splitlines()[-lines:])
 
 
 def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30G",

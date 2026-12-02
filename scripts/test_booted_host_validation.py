@@ -494,6 +494,19 @@ class Boot(unittest.TestCase):
         self.assertEqual((self.work / "known_hosts").read_text(), f"[127.0.0.1]:{port} {host_key}\n")
         self.assertIn("local-hostname: maki-ci-debian12\n", (self.work / "seed" / "meta-data").read_text())
 
+    def test_console_tail_skips_old_blocks_and_preserves_line_endings(self):
+        content = b"old\n" * 100000 + "first\r\nsecond\rthird".encode()
+        stream = io.BytesIO(content)
+        with mock.patch.object(Path, "open", return_value=contextlib.nullcontext(stream)):
+            self.assertEqual(self.driver.console_tail(self.work, 3), "first\nsecond\nthird")
+        self.assertGreater(stream.tell(), 0)
+        # The final block has all three lines. Earlier blocks are never read.
+        with mock.patch.object(Path, "open", return_value=contextlib.nullcontext(stream)), \
+                mock.patch.object(stream, "read", wraps=stream.read) as reads:
+            self.driver.console_tail(self.work, 3)
+        reads.assert_called_once_with(64 * 1024)
+
+
     def test_ssh_accepts_only_the_pinned_host_key_and_offers_only_the_generated_key(self):
         self.stubs.set(qemu_pid=os.getpid())
         port = self.boot()["port"]
