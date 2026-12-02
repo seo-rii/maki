@@ -458,6 +458,23 @@ class Boot(unittest.TestCase):
         self.assertTrue(ssh[3][-1].endswith(" cloud-init status --wait --long"))
         self.assertEqual(json.loads((self.work / "guest.json").read_text())["port"], port)
 
+    def test_a_timed_out_probe_can_retry_before_the_boot_deadline(self):
+        self.stubs.set(qemu_pid=os.getpid())
+        real_run = subprocess.run
+        limits = []
+
+        def probe(argv, **options):
+            if argv[-1] == "true":
+                limits.append(options["timeout"])
+                if len(limits) == 1:
+                    raise subprocess.TimeoutExpired(argv, options["timeout"])
+            return real_run(argv, **options)
+
+        with mock.patch.object(self.driver.subprocess, "run", side_effect=probe):
+            self.boot(timeout=10, interval=1)
+        self.assertEqual(limits, [10, 9])
+
+
     def test_the_seed_creates_a_key_only_user_and_pins_the_host_key(self):
         self.stubs.set(qemu_pid=os.getpid())
         port = self.boot()["port"]
