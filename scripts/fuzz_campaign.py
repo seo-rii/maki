@@ -918,6 +918,10 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if missing:
             reasons.append("no record of shard " + ", ".join(map(str, missing)))
         for record in found:
+            ids = [worker.get("worker") for worker in record["workers"]]
+            if (any(type(number) is not int for number in ids)
+                    or sorted(ids) != list(range(1, plan_record["workers"] + 1))):
+                reasons.append(f"shard {record['shard']}: worker IDs do not match the plan")
             reasons.extend(f"shard {record['shard']}: {reason}"
                            for reason in shard_failures(record))
         if cpu < requested:
