@@ -193,12 +193,12 @@ def journal_times(name, started, run, sleep):
                        "stop request")
 
 
-def unit_state(unit, run):
+def unit_state(unit, run, timeout=30):
     return run(["systemctl", "show", "-P", "ActiveState", unit], capture_output=True, text=True,
-               timeout=30).stdout.strip()
+               timeout=timeout).stdout.strip()
 
 
-def await_stops(volumes, run, sleep):
+def await_stops(volumes, run, sleep, clock=time.monotonic):
     """Look at each attach unit's state until it is inactive or failed,
     for up to STOP_LOOKS looks; return the units that were still stopping.
 
@@ -207,11 +207,21 @@ def await_stops(volumes, run, sleep):
     only for the jobs of the units it names. Until an attach unit has
     stopped, systemd shows no time for the end of its stop."""
     stopping = [f"maki-attach@{name}.service" for name in volumes]
+    deadline = clock() + STOP_LOOKS * STOP_LOOK
     for _ in range(STOP_LOOKS):
-        stopping = [unit for unit in stopping if unit_state(unit, run) not in ("inactive", "failed")]
+        for unit in stopping.copy():
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return stopping
+            try:
+                state = unit_state(unit, run, timeout=min(30, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            if clock() <= deadline and state in ("inactive", "failed"):
+                stopping.remove(unit)
         if not stopping:
             break
-        sleep(STOP_LOOK)
+        sleep(min(STOP_LOOK, max(0, deadline - clock())))
     return stopping
 
 
@@ -266,7 +276,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
         started = clock()
         stop = run(["systemctl", "stop", *targets], timeout=STOP_TIMEOUT)
         returned = clock()
-        unfinished = await_stops(volumes, run, sleep)
+        unfinished = await_stops(volumes, run, sleep, clock)
         stopped = clock()
         times = {}
         for name in volumes:

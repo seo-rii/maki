@@ -361,6 +361,17 @@ class StopTogether(unittest.TestCase):
                 else:
                     self.assertEqual(report["volumes"][0]["result"], "exit-code")
 
+    def test_state_queries_consume_the_stop_budget(self):
+        now = [0.0]
+        def slow(argv, timeout, **options):
+            now[0] += min(1, timeout)
+            return subprocess.CompletedProcess(argv, 0, stdout="deactivating")
+        def sleep(seconds):
+            now[0] += seconds
+        pending = self.driver.await_stops(["a", "b", "c"], slow, sleep, lambda: now[0])
+        self.assertEqual(len(pending), 3)
+        self.assertEqual(now[0], 300)
+
     def test_a_unit_that_stops_only_after_the_wait_is_reported_as_not_stopped(self):
         # stop2 is inactive by the time its leftovers are looked at, so only
         # the wait knows that it outlasted it: the run fails for that, and
