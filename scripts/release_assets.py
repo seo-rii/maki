@@ -107,9 +107,12 @@ def single(bundle, hashes, suffix):
     return names[0]
 
 
-def load_manifest(bundle):
+def load_manifest(bundle, digest):
     try:
-        return json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        data = (bundle / "manifest.json").read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            fail(f"{bundle / 'manifest.json'} changed after checksum verification")
+        return json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as error:
         fail(f"cannot read {bundle / 'manifest.json'}: {error}")
 
@@ -172,7 +175,8 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
         fail(f"{output} or {notes} already exists")
     deb_hashes = read_checksums(deb_bundle)
     rpm_hashes = read_checksums(rpm_bundle)
-    deb_manifest, rpm_manifest_ = load_manifest(deb_bundle), load_manifest(rpm_bundle)
+    deb_manifest = load_manifest(deb_bundle, deb_hashes.get("manifest.json"))
+    rpm_manifest_ = load_manifest(rpm_bundle, rpm_hashes.get("manifest.json"))
     deb = single(deb_bundle, deb_hashes, ".deb")
     source = single(deb_bundle, deb_hashes, "-source.tar.gz")
     rpm = single(rpm_bundle, rpm_hashes, ".rpm")
@@ -248,7 +252,11 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
                 rollback.callback(target.unlink)
                 with sources[key].open("rb") as source_file:
                     shutil.copyfileobj(source_file, destination)
+            source = sources[key]
+            expected = (deb_hashes if source.parent == deb_bundle else rpm_hashes)[source.name]
             hashes[name] = sha256(target)
+            if hashes[name] != expected:
+                fail(f"{source} changed after checksum verification")
         sums = output / "SHA256SUMS"
         with sums.open("x", encoding="utf-8") as listing:
             rollback.callback(sums.unlink)
