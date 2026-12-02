@@ -1305,3 +1305,36 @@ mod quorum {
         drop(frontend);
     }
 }
+
+#[test]
+fn enrollment_requires_evidence_of_an_existing_key_to_report_a_conflict() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    for (transaction, kind) in [
+        (json!({"succeeded":"yes"}), std::io::ErrorKind::InvalidData),
+        (json!({}), std::io::ErrorKind::InvalidData),
+        (
+            json!({"responses":[{"response_range":{}}]}),
+            std::io::ErrorKind::InvalidData,
+        ),
+        (
+            json!({"responses":[{"response_range":range(&initial, 1)}]}),
+            std::io::ErrorKind::AlreadyExists,
+        ),
+    ] {
+        let mut transaction = transaction;
+        transaction["header"] = json!({"cluster_id":"42"});
+        let (address, _requests, worker) = gateway(
+            &credentials,
+            vec![
+                Some(json!({"header":{"cluster_id":"42"},"count":"0"})),
+                Some(transaction),
+            ],
+        );
+        let error = EtcdStore::create(credentials.options(address), IDENTITY)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind);
+        worker.join().unwrap();
+    }
+}
