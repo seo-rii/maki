@@ -559,12 +559,24 @@ impl Volume {
         )))
     }
 
+    fn retry_reclamation(&mut self, retry_deferred: bool) {
+        if self.store.has_deferred_reclamation() && !retry_deferred {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .retry_reclamation(|unit| self.overlay.get(unit).is_none())
+        {
+            tracing::warn!("checkpoint: slot reclamation deferred: {error}");
+        }
+    }
+
     /// Checkpoint (SPEC §26). Consumes only durable journal records;
     /// `checkpoint_sequence <= durable_sequence` always.
     pub fn checkpoint(&mut self) -> Result<u64, CoreError> {
         let prepared = self.prepare_checkpoint()?;
         let completed = prepared.execute()?;
-        self.finish_checkpoint(completed)
+        self.finish_checkpoint(completed, true)
     }
 
     /// Capture a fixed durable horizon and immutable slot-I/O targets. The
@@ -604,6 +616,7 @@ impl Volume {
     pub(crate) fn finish_checkpoint(
         &mut self,
         completed: CompletedCheckpoint,
+        retry_deferred_reclamation: bool,
     ) -> Result<u64, CoreError> {
         // A foreground reservation may have failed fsync while the plan's
         // slot writes ran without this lock, clearing their dirty bits.
@@ -656,12 +669,7 @@ impl Volume {
             // and retried by a later checkpoint, never failed here, or
             // `maki drain` and a clean shutdown could never succeed while it
             // keeps failing (BUG-123).
-            if let Err(error) = self
-                .store
-                .retry_reclamation(|unit| self.overlay.get(unit).is_none())
-            {
-                tracing::warn!("checkpoint: slot reclamation deferred: {error}");
-            }
+            self.retry_reclamation(retry_deferred_reclamation);
             self.sanitize();
             return Ok(base_checkpoint);
         }
@@ -735,12 +743,7 @@ impl Volume {
         // again). A scan failure is remembered for the next sweep while
         // other ranges continue; deferred sweeps use the worker's backoff.
         if !reclamation_failed {
-            if let Err(error) = self
-                .store
-                .retry_reclamation(|unit| self.overlay.get(unit).is_none())
-            {
-                tracing::warn!("checkpoint: slot reclamation deferred: {error}");
-            }
+            self.retry_reclamation(retry_deferred_reclamation);
         }
         self.sanitize();
         Ok(horizon)
@@ -858,7 +861,7 @@ mod discard_tests {
         backing.set_fault_hook(None);
         volume.discard_ct(1, false).unwrap();
         let completed = prepared.execute().unwrap();
-        assert_eq!(volume.finish_checkpoint(completed).unwrap(), 1);
+        assert_eq!(volume.finish_checkpoint(completed, true).unwrap(), 1);
         drop(volume);
         backing.crash_all_lost();
         let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
@@ -903,7 +906,7 @@ mod discard_tests {
             }
             _ => None,
         })));
-        assert_eq!(volume.finish_checkpoint(completed).unwrap(), 2);
+        assert_eq!(volume.finish_checkpoint(completed, true).unwrap(), 2);
         assert_eq!(volume.checkpoint_lag_bytes(), header + 1032);
         backing.set_fault_hook(None);
         volume.flush().unwrap();
@@ -959,7 +962,7 @@ mod reservation_barrier_tests {
         prepared.slots.sync_shards().unwrap();
         assert!(
             volume
-                .finish_checkpoint(CompletedCheckpoint(prepared))
+                .finish_checkpoint(CompletedCheckpoint(prepared), true)
                 .is_err(),
             "checkpoint published after another fsync discarded its dirty writes"
         );
@@ -1086,7 +1089,7 @@ mod volume_tests {
         let prepared = volume.prepare_checkpoint().unwrap();
         backing.revoked.store(true, Ordering::SeqCst);
         let completed = prepared.execute().unwrap();
-        let error = volume.finish_checkpoint(completed).unwrap_err();
+        let error = volume.finish_checkpoint(completed, true).unwrap_err();
         assert!(error.to_string().contains("test writer revoked"));
         assert!(volume.checkpoint().is_err());
 

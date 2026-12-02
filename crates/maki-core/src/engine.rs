@@ -1441,7 +1441,7 @@ impl Engine {
                     Admission::Reclaim => {
                         // Never wait for the checkpoint gate while holding
                         // volume.
-                        engine.inner.checkpoint().await?;
+                        engine.inner.checkpoint(false).await?;
                         reclaims += 1;
                     }
                 }
@@ -1749,7 +1749,7 @@ impl Engine {
     }
 
     pub async fn checkpoint(&self) -> Result<u64, CoreError> {
-        self.inner.checkpoint().await
+        self.inner.checkpoint(true).await
     }
 
     /// Journal/checkpoint/cache observability (metrics inputs, SPEC §40).
@@ -2039,7 +2039,7 @@ impl EngineInner {
     /// A caller may stop waiting, but the owner keeps the gate until data I/O
     /// and metadata publication finish. New writes keep their live overlay
     /// versions while the immutable checkpoint snapshot is applied.
-    async fn checkpoint(self: &Arc<Self>) -> Result<u64, CoreError> {
+    async fn checkpoint(self: &Arc<Self>, force_reclamation: bool) -> Result<u64, CoreError> {
         // Waiting callers own only their cancellable future. Create a durable
         // owner only after admission, so aborting queued calls cannot leave
         // an unbounded set of detached checkpoint owners behind the gate.
@@ -2057,11 +2057,28 @@ impl EngineInner {
             let publishing = inner.clone();
             storage_task(move || {
                 let checkpoint_before = volume.checkpoint_sequence();
-                let outcome = completed.and_then(|plan| volume.finish_checkpoint(plan));
+                let retry_deferred = force_reclamation
+                    || publishing
+                        .reclamation_retry_at
+                        .lock()
+                        .is_none_or(|deadline| publishing.clock.now() >= deadline);
+                let outcome =
+                    completed.and_then(|plan| volume.finish_checkpoint(plan, retry_deferred));
                 // Publish the counters and state under the same lock as the
                 // new horizon, so a coherent stats snapshot includes both.
                 match &outcome {
                     Ok(sequence) => {
+                        {
+                            // Foreground admission and the worker can both trigger a checkpoint.
+                            // Publish the retry deadline while this checkpoint still owns the gate.
+                            let mut retry_at = publishing.reclamation_retry_at.lock();
+                            if !volume.has_deferred_reclamation() {
+                                *retry_at = None;
+                            } else if retry_deferred {
+                                *retry_at =
+                                    Some(publishing.clock.now() + publishing.policy.interval);
+                            }
+                        }
                         publishing.checkpoints_total.fetch_add(1, Ordering::Relaxed);
                         // A no-op administrative checkpoint must not postpone
                         // the worker's deadline for syncing volatile records.
@@ -2288,7 +2305,7 @@ impl EngineInner {
             }
         }
         if !self.checkpoint_stop.load(Ordering::SeqCst) {
-            match self.checkpoint().await {
+            match self.checkpoint(false).await {
                 Err(e) => {
                     tracing::warn!("checkpoint worker: checkpoint failed: {e}");
                     self.defer_checkpoint_retry();
@@ -2300,9 +2317,6 @@ impl EngineInner {
                         *self.checkpoint_retry_at.lock() = None;
                     }
                     let volume = self.volume.read().await;
-                    *self.reclamation_retry_at.lock() = volume
-                        .has_deferred_reclamation()
-                        .then(|| self.clock.now() + self.policy.interval);
                     if !sync_failed && volume.has_pending_reclamation() {
                         // Continue this bounded sweep past failed ranges;
                         // retry those only after finishing the sweep and
@@ -2344,14 +2358,21 @@ fn spawn_checkpoint_worker(
             let remaining = weak
                 .upgrade()
                 .and_then(|inner| {
-                    let mut retry = inner.checkpoint_retry_at.lock();
-                    let delay = (*retry)?.saturating_sub(clock.now());
-                    if delay.is_zero() {
-                        // Consume a due timer even if an independent checkpoint
-                        // already cleared the work. Otherwise an idle worker spins.
-                        *retry = None;
+                    // A failed checkpoint blocks all worker passes. Otherwise,
+                    // keep a deferred sweep's original deadline across write wakeups.
+                    for timer in [&inner.checkpoint_retry_at, &inner.reclamation_retry_at] {
+                        let mut retry = timer.lock();
+                        if let Some(deadline) = *retry {
+                            let delay = deadline.saturating_sub(clock.now());
+                            if delay.is_zero() {
+                                // An independent checkpoint may already have cleared
+                                // the work; consume the stale timer instead of spinning.
+                                *retry = None;
+                            }
+                            return Some(delay);
+                        }
                     }
-                    Some(delay)
+                    None
                 })
                 .unwrap_or(interval);
             let sleep = clock.sleep(remaining.min(interval));
