@@ -834,13 +834,28 @@ def merge_failures(record, planned):
     return reasons
 
 
+def finite_int(text):
+    number = int(text)
+    if abs(number) > sys.float_info.max:
+        raise ValueError("evidence integer exceeds the range of finite measurements")
+    return number
+
+
+def finite_float(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite evidence value: {text}")
+    return number
+
+
 def load(directory, name):
     """Every JSON file called `name` below `directory`."""
     found = []
     if directory and Path(directory).is_dir():
         for path in sorted(Path(directory).rglob(name)):
             try:
-                record = json.loads(path.read_text())
+                record = json.loads(path.read_text(), parse_int=finite_int, parse_float=finite_float,
+                                    parse_constant=finite_float)
                 if not isinstance(record, dict):
                     raise ValueError("expected a JSON object")
                 found.append(record)
@@ -904,8 +919,8 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         missing = [shard for shard, record in enumerate(found, 1) if record is None]
         found = [record for record in found if record is not None]
         workers = [worker for record in found for worker in record["workers"]]
-        cpu = sum(worker.get("cpu_seconds") or 0 for worker in workers)
-        wall = sum(worker.get("wall_seconds") or 0 for worker in workers)
+        cpu = sum((worker.get("cpu_seconds") or 0 for worker in workers), 0.0)
+        wall = sum((worker.get("wall_seconds") or 0 for worker in workers), 0.0)
         executions = sum(worker.get("executions") or 0 for worker in workers)
         artifacts = [dict(artifact, shard=record["shard"]) for record in found
                      for artifact in record["artifacts"]]
@@ -924,6 +939,10 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                 reasons.append(f"shard {record['shard']}: worker IDs do not match the plan")
             reasons.extend(f"shard {record['shard']}: {reason}"
                            for reason in shard_failures(record))
+        if not math.isfinite(cpu) or not math.isfinite(wall):
+            reasons.append("total worker time exceeds the range of finite measurements")
+            cpu = cpu if math.isfinite(cpu) else 0
+            wall = wall if math.isfinite(wall) else 0
         if cpu < requested:
             reasons.append(f"{hours(cpu)} of {plan_record['cpu_hours']:g} CPU-hours")
         if result is None:
