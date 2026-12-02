@@ -515,10 +515,14 @@ def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
         say("QEMU is not running")
         return True
     # The connection drops as the guest goes down: its status says nothing.
-    run(work, ["systemctl", "poweroff"], timeout=30, root=True)
     deadline = clock() + timeout
-    while alive(pid) and clock() < deadline:
-        sleep(1)
+    if timeout > 0:
+        run(work, ["systemctl", "poweroff"], timeout=min(30, timeout), root=True, host_timeout=timeout)
+    while alive(pid):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min(1, remaining))
     if not alive(pid):
         say("the guest powered off")
         return True

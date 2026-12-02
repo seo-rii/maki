@@ -576,6 +576,20 @@ class RunAndFinish(unittest.TestCase):
         (self.work / "seed" / "user-data").write_text("host key\n")
         (self.work / "console.log").write_text("".join(f"console line {n}\n" for n in range(300)))
 
+    def test_poweroff_request_uses_the_shutdown_budget(self):
+        clock = FakeClock()
+
+        def poweroff(*args, **options):
+            self.assertEqual(options["host_timeout"], 2)
+            clock.sleep(1.75)
+            return 255
+
+        with quiet(), mock.patch.object(self.driver, "qemu_pid", return_value=345), \
+                mock.patch.object(self.driver, "alive", side_effect=[True, True, False, False]), \
+                mock.patch.object(self.driver, "run", side_effect=poweroff):
+            self.assertTrue(self.driver.stop(self.work, 2, clock, clock.sleep))
+        self.assertEqual(clock(), 2)
+
     def test_a_command_runs_as_ci_under_a_time_limit_in_the_guest(self):
         self.stubs.set(command=[3])
         with quiet():
