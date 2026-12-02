@@ -209,6 +209,8 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
         fail(f"package version {package_version!r} does not identify {version} at {commit}")
     if not rpm_label:
         fail("the RPM bundle does not record its distribution tag (%{dist})")
+    if rpm_label != "el9" or str(rpm_distribution.get("version_id", "")).split(".")[0] != "9":
+        fail("release notes require an Enterprise Linux 9 RPM")
     label = tag[1:]
     names = {
         "deb": f"maki-{label}-{deb_label}-{deb_architecture}.deb",
