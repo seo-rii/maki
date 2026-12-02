@@ -226,30 +226,34 @@ def payload(guest, suite, package_directory, output, checkout):
     """Assemble what the guest receives in /var/tmp/maki-ci."""
     package, revision = check_package(guest, package_directory, checkout)
     output.mkdir(parents=True, exist_ok=False)
-    with (output / Path(GUEST_SCRIPT).name).open("wb") as helper:
-        checked(["git", "-C", checkout, "show", f"{revision}:{GUEST_SCRIPT}"], stdout=helper)
-    if suite == "guides":
-        quickstart = output / "quickstart"
-        with tempfile.TemporaryDirectory() as directory:
-            snapshot = Path(directory)
-            archive = snapshot / "guides.tar"
-            checked(["git", "-C", checkout, "archive", "--output", archive, revision,
-                     QUICKSTART_WRITER, "docs/getting-started"])
-            checked(["tar", "-xf", archive, "-C", snapshot])
-            writer = load_quickstart_writer(snapshot / QUICKSTART_WRITER)
-            say(f"writing the {guest.installation} guide's program to {quickstart}")
-            if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
-                raise SystemExit("documented_quickstart.py failed")
-        # The guide installs the package from the directory the program runs in.
-        shutil.copy2(package, quickstart / guest.package)
-    else:
-        source = output / "source"
-        checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
-                 "--depth", "1", checkout.resolve().as_uri(), source])
-        if head_revision(source) != revision:
-            raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
-        shutil.copy2(package, output / guest.package)
-    (output / "source-revision").write_text(revision + "\n", encoding="utf-8")
+    try:
+        with (output / Path(GUEST_SCRIPT).name).open("wb") as helper:
+            checked(["git", "-C", checkout, "show", f"{revision}:{GUEST_SCRIPT}"], stdout=helper)
+        if suite == "guides":
+            quickstart = output / "quickstart"
+            with tempfile.TemporaryDirectory() as directory:
+                snapshot = Path(directory)
+                archive = snapshot / "guides.tar"
+                checked(["git", "-C", checkout, "archive", "--output", archive, revision,
+                         QUICKSTART_WRITER, "docs/getting-started"])
+                checked(["tar", "-xf", archive, "-C", snapshot])
+                writer = load_quickstart_writer(snapshot / QUICKSTART_WRITER)
+                say(f"writing the {guest.installation} guide's program to {quickstart}")
+                if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
+                    raise SystemExit("documented_quickstart.py failed")
+            # The guide installs the package from the directory the program runs in.
+            shutil.copy2(package, quickstart / guest.package)
+        else:
+            source = output / "source"
+            checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
+                     "--depth", "1", checkout.resolve().as_uri(), source])
+            if head_revision(source) != revision:
+                raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
+            shutil.copy2(package, output / guest.package)
+        (output / "source-revision").write_text(revision + "\n", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(output)
+        raise
     return output
 
 
