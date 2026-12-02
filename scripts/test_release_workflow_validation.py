@@ -673,6 +673,19 @@ class Assembly(unittest.TestCase):
                 result, *_ = self.assemble(tag=tag, name=f"tag-{tag}")
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_invalid_template_leaves_both_outputs_retryable(self):
+        from unittest import mock
+
+        bad = self.work / "bad-template"
+        bad.write_text("release $unknown")
+        with mock.patch(f"{__name__}.TEMPLATE", bad):
+            failed, output, notes, *_ = self.assemble()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
+        retry, *_ = self.assemble()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+
     def test_an_existing_output_is_refused(self):
         result, output, notes, *_ = self.assemble()
         self.assertEqual(result.returncode, 0, result.stderr)

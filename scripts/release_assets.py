@@ -14,6 +14,7 @@ All commands use only the standard library.
 """
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -222,13 +223,6 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     sources = {"deb": deb_bundle / deb, "deb_manifest": deb_bundle / "manifest.json",
                "rpm": rpm_bundle / rpm, "rpm_manifest": rpm_bundle / "manifest.json",
                "source": deb_bundle / source}
-    output.mkdir(parents=True)
-    hashes = {}
-    for key, name in names.items():
-        shutil.copyfile(sources[key], output / name)
-        hashes[name] = sha256(output / name)
-    (output / "SHA256SUMS").write_text("".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)),
-                                       encoding="utf-8")
     values = dict(
         names, tag=tag, label=label, commit=commit, repository=repository, version=package_version,
         rpm_release=rpm_manifest_["package"].get("release", ""),
@@ -243,7 +237,26 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
         rendered = string.Template(template.read_text(encoding="utf-8")).substitute(values)
     except (KeyError, ValueError) as error:
         fail(f"cannot render {template}: {error}")
-    notes.write_text(rendered, encoding="utf-8")
+    # Claim each path exclusively and roll back our files on any publication error.
+    with ExitStack() as rollback:
+        output.mkdir(parents=True)
+        rollback.callback(output.rmdir)
+        hashes = {}
+        for key, name in names.items():
+            target = output / name
+            with target.open("xb") as destination:
+                rollback.callback(target.unlink)
+                with sources[key].open("rb") as source_file:
+                    shutil.copyfileobj(source_file, destination)
+            hashes[name] = sha256(target)
+        sums = output / "SHA256SUMS"
+        with sums.open("x", encoding="utf-8") as listing:
+            rollback.callback(sums.unlink)
+            listing.writelines(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
+        with notes.open("x", encoding="utf-8") as note_file:
+            rollback.callback(notes.unlink)
+            note_file.write(rendered)
+        rollback.pop_all()
     for name in sorted(names.values()) + ["SHA256SUMS"]:
         print(output / name)
 
