@@ -24,6 +24,7 @@ struct Peer {
     inner: FakeCryptoProvider,
     caps: CryptoCapabilities,
     largest_request: AtomicUsize,
+    unavailable_caps: std::sync::atomic::AtomicBool,
 }
 
 impl Peer {
@@ -34,6 +35,7 @@ impl Peer {
             inner,
             caps,
             largest_request: AtomicUsize::new(0),
+            unavailable_caps: false.into(),
         }
     }
 }
@@ -41,6 +43,9 @@ impl Peer {
 #[async_trait]
 impl CryptoProvider for Peer {
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+        if self.unavailable_caps.swap(false, Ordering::SeqCst) {
+            return Err(CryptoError::Retryable("temporarily disconnected".into()));
+        }
         Ok(self.caps.clone())
     }
 
@@ -62,6 +67,39 @@ impl CryptoProvider for Peer {
         self.largest_request
             .fetch_max(items.len(), Ordering::SeqCst);
         self.inner.decrypt_batch(context, items).await
+    }
+}
+
+#[tokio::test]
+async fn a_quarantined_discovery_failure_does_not_stop_service_or_weaken_the_contract() {
+    for (max_items, compatible) in [(8, true), (1, false)] {
+        let serving = Arc::new(Peer::new(8, 65536).await);
+        let candidate = Arc::new(Peer::new(max_items, 65536).await);
+        candidate.unavailable_caps.store(true, Ordering::SeqCst);
+        let set = EndpointSet::with_quarantine(
+            vec![
+                ("serving".into(), serving.clone(), true),
+                ("candidate".into(), candidate.clone(), false),
+            ],
+            Some(Arc::new(|_, _, _| Box::pin(async { Ok(()) }))),
+            config(),
+            Arc::new(SystemClock::new()),
+        );
+        assert!(set.encrypt_batch(&context(), &items()).await.is_ok());
+        assert!(serving.inner.encrypt_calls() > 0);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let candidate = &set.endpoint_status()[1];
+                if candidate.validated || candidate.rejected {
+                    assert_eq!(candidate.validated, compatible);
+                    assert_eq!(candidate.rejected, !compatible);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 
