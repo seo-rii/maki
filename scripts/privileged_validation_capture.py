@@ -128,12 +128,15 @@ def tree(sysfs, name):
 
 def mount_source(mountinfo, mountpoint):
     """The source of the mount at `mountpoint` in `mountinfo`, or None."""
+    def unescape(field):
+        return re.sub(r"\\(040|011|012|134)", lambda match: chr(int(match[1], 8)), field)
+
     for line in mountinfo.splitlines():
         fields = line.split(" ")
-        if len(fields) > 4 and fields[4] == mountpoint and " - " in line:
+        if len(fields) > 4 and unescape(fields[4]) == mountpoint and " - " in line:
             after = line.split(" - ", 1)[1].split(" ")
             if len(after) > 1:
-                return after[1]
+                return unescape(after[1])
     return None
 
 
