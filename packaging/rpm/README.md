@@ -116,9 +116,13 @@ processing that would change them.
 
 ## Scriptlets and removal
 
-`%post` runs `systemd-sysusers` and `systemd-tmpfiles --create` for Maki's
-files and `systemctl daemon-reload` when systemd is running, like the Debian
-`postinst`. `%postun` reloads systemd after an erase. `%preun` refuses an
+`%post` runs `systemd-sysusers maki.conf` and
+`systemd-tmpfiles --create maki.conf`, and `systemctl daemon-reload` when
+systemd is running, the same commands as the Debian `postinst`. Both tools
+are given the file's name, not its path, so a `maki.conf` under
+`/etc/sysusers.d/` or `/etc/tmpfiles.d/` replaces the packaged rules and a
+link to `/dev/null` there turns them off, as at boot. `%postun` reloads
+systemd after an erase. `%preun` refuses an
 erase while any volume is attached (an attachment record under
 `/run/maki-attach/`, or an active `maki@`, `maki-attach@`, `maki-recover@` or
 `maki-workload@` unit, or a failed `systemctl` query), with the same check and

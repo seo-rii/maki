@@ -44,6 +44,24 @@ The package installs section 8 manual pages for all three commands.
 The package version and upstream release notes are available under
 `/usr/share/doc/maki` in `changelog.Debian.gz` and `NEWS.gz`.
 
+When the package is configured (an install, an upgrade or a reinstall), its
+`postinst` runs `systemd-sysusers maki.conf` and
+`systemd-tmpfiles --create maki.conf`, and `systemctl daemon-reload` when
+systemd is running. Both tools are given the file's name, not the path of the
+packaged file, so they look it up as systemd does at boot: a `maki.conf` under
+`/etc/sysusers.d/` or `/etc/tmpfiles.d/` (or the same directory under `/run`)
+replaces the packaged rules, and a link to `/dev/null` there turns them off.
+The rules that are found must apply: when either tool fails (a replacement
+with a line the tool does not accept, or masked sysusers rules on a host that
+has no `maki` or `maki-admin` group for the tmpfiles rules), the `postinst`
+stops there with the tool's status and the package is left unconfigured.
+Correct the rules and run `dpkg --configure maki`.
+Earlier packages passed the path of the packaged file, which both tools then
+apply whatever the administrator put in its place: every install and upgrade
+put the packaged owners and modes back on the directories until the next boot,
+and created the local `maki` user and groups although their rules were
+replaced or masked.
+
 The package deliberately owns no file below
 `/etc/maki`, does not enable a volume, and does not start or restart a service
 during install or upgrade. Stop and detach the workload with the old package,

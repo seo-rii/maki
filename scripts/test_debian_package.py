@@ -249,8 +249,8 @@ class DebianPackageTests(unittest.TestCase):
 
         postinst = (control / "postinst").read_text()
         subprocess.run(["sh", "-n", control / "postinst"], check=True)
-        self.assertIn("systemd-sysusers", postinst)
-        self.assertIn("systemd-tmpfiles", postinst)
+        self.assertIn("    systemd-sysusers maki.conf\n", postinst)
+        self.assertIn("    systemd-tmpfiles --create maki.conf\n", postinst)
         self.assertIn("daemon-reload", postinst)
         # No maintainer script may start, stop or restart a volume: the
         # operator owns the lifecycle (stop workloads, unmount, then drain).
@@ -266,6 +266,53 @@ class DebianPackageTests(unittest.TestCase):
                     rf'(?m)^\s*(?:systemctl|"\$systemctl_bin")\s+{unsafe_action}\b',
                     f"{script} must not run systemctl {unsafe_action}",
                 )
+
+    def test_postinst_applies_users_and_directories_by_configuration_name(self):
+        # Given a path, systemd-sysusers and systemd-tmpfiles read exactly
+        # that file. Only a bare file name is looked up in /etc, /run and
+        # /usr/lib in that order, so only then does an administrator's
+        # /etc/sysusers.d/maki.conf or /etc/tmpfiles.d/maki.conf, or a mask
+        # (a link to /dev/null), still hold after an install or an upgrade.
+        root, control = self.extract(self.build(), "postinst")
+        tools = self.work / "tools"
+        tools.mkdir()
+        calls = self.work / "calls"
+        for name in ("systemd-sysusers", "systemd-tmpfiles", "systemctl"):
+            tool = tools / name
+            tool.write_text(
+                "#!/bin/sh\n"
+                f"echo \"{name} $*\" >> \"$MAKI_TEST_CALLS\"\n"
+                f"if [ \"$MAKI_TEST_FAILING_TOOL\" = {name} ]; then exit 65; fi\n"
+            )
+            tool.chmod(0o755)
+
+        def run(*arguments, failing=""):
+            calls.write_text("")
+            environment = dict(os.environ, MAKI_TEST_CALLS=str(calls),
+                               MAKI_TEST_FAILING_TOOL=failing,
+                               PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+            status = subprocess.run(["sh", str(control / "postinst"), *arguments],
+                                    env=environment, capture_output=True, text=True).returncode
+            return status, calls.read_text().splitlines()
+
+        status, configured = run("configure", "")
+        self.assertEqual(status, 0)
+        self.assertEqual(configured[:2], ["systemd-sysusers maki.conf",
+                                          "systemd-tmpfiles --create maki.conf"])
+        # systemd is reloaded only where it runs, and nothing else is called.
+        self.assertIn(configured[2:], ([], ["systemctl daemon-reload"]))
+        # The names are those of the files the package installs.
+        for directory in ("sysusers.d", "tmpfiles.d"):
+            self.assertTrue((root / "usr/lib" / directory / "maki.conf").is_file(), directory)
+        self.assertEqual(run("abort-upgrade", "0.1.0"), (0, []))
+        # The rules found by name may be an administrator's, which the tools
+        # can refuse (65 is systemd-tmpfiles' status for a line it does not
+        # accept or a group that does not exist). The package is then not
+        # configured: the postinst stops with that status at the failed step.
+        self.assertEqual(run("configure", "", failing="systemd-sysusers"),
+                         (65, ["systemd-sysusers maki.conf"]))
+        self.assertEqual(run("configure", "", failing="systemd-tmpfiles"),
+                         (65, configured[:2]))
 
     # --- R4-003: removal must not orphan a live attachment -----------------
 
