@@ -841,6 +841,19 @@ class GuestPhases(unittest.TestCase):
         self.assertIn("attach record", found[0])
         self.assertIn("maki-1234", found[1])
 
+    def test_inconclusive_cleanup_probes_fail_the_guides_postcondition(self):
+        attribute = self.root / "sys/block/nbd2/backend"
+        attribute.mkdir(parents=True)
+        def result(argv, **options):
+            if argv[0] == "findmnt":
+                return subprocess.CompletedProcess(argv, 2, b"", b"query failed")
+            return subprocess.CompletedProcess(argv, 0, "inactive", "")
+        with mock.patch.object(self.guest.subprocess, "run", side_effect=result):
+            left = self.guest.leftovers(self.root)
+        self.assertTrue(any("findmnt" in reason for reason in left))
+        self.assertTrue(any(str(attribute) in reason for reason in left))
+
+
     def test_the_guides_phase_fails_with_the_program_and_with_what_it_left(self):
         # A program that stops before attaching leaves nothing behind: its
         # own status must still fail the phase.
