@@ -1509,6 +1509,16 @@ class Summary(unittest.TestCase):
         self.assertFalse(summary["qualified"])
         self.assertEqual(summary["unreadable"], ["the build job's record (SHA256SUMS) is missing"])
 
+    def test_non_object_records_keep_the_other_targets_results(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        for data in ("null", "[]", "true"):
+            with self.subTest(data=data):
+                path.write_text(data)
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertTrue(summary["targets"][0]["qualified"])
+                self.assertIn("expected a JSON object", summary["unreadable"][0])
+
     def test_a_plan_without_targets_does_not_qualify(self):
         self.plan = dict(self.plan, targets=[])
         summary = self.summarize()
