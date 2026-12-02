@@ -24,6 +24,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -107,9 +108,12 @@ def single(bundle, hashes, suffix):
     return names[0]
 
 
-def load_manifest(bundle):
+def load_manifest(bundle, digest):
     try:
-        return json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        data = (bundle / "manifest.json").read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            fail(f"{bundle / 'manifest.json'} changed after checksum verification")
+        return json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as error:
         fail(f"cannot read {bundle / 'manifest.json'}: {error}")
 
@@ -131,8 +135,8 @@ def rpm_manifest(package, version, commit):
     """manifest.json and SHA256SUMS for the RPM bundle (the RPM's own directory)."""
     if not COMMIT.fullmatch(commit):
         fail(f"{commit!r} is not a full commit id")
-    if not package.is_file():
-        fail(f"{package} does not exist")
+    if not package.is_file() or package.is_symlink():
+        fail(f"{package} is not a regular file")
     bundle = package.parent
     others = sorted(path.name for path in bundle.iterdir() if path != package)
     if others:
@@ -162,6 +166,29 @@ def rpm_manifest(package, version, commit):
                                        encoding="utf-8")
 
 
+def revision_count(checkout, commit):
+    """Count the candidate's ancestors without modifying a shallow publish checkout."""
+    def git(directory, *arguments):
+        return subprocess.run(["git", "--no-replace-objects", "-C", directory, *arguments],
+                              check=True, capture_output=True, text=True,
+                              env={**os.environ, "GIT_GRAFT_FILE": os.devnull}).stdout.strip()
+
+    if git(checkout, "rev-parse", "--is-shallow-repository") == "false":
+        return git(checkout, "rev-list", "--count", commit)
+
+    # The release publisher checks out only the tip. Fetch the commit graph
+    # into a disposable repository, leaving the caller's clone untouched.
+    origin = git(checkout, "remote", "get-url", "origin")
+    if not pathlib.Path(origin).is_absolute() and (origin.startswith(".") or (checkout / origin).exists()):
+        origin = str((checkout / origin).resolve())
+    with tempfile.TemporaryDirectory(prefix="maki-release-history-") as directory:
+        git(directory, "init", "--bare", "--quiet")
+        git(directory, "fetch", "--no-tags", "--filter=tree:0", origin, commit)
+        if git(directory, "rev-parse", "--is-shallow-repository") != "false":
+            fail("candidate versions require complete Git history")
+        return git(directory, "rev-list", "--count", commit)
+
+
 def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, notes, cargo_toml):
     if not COMMIT.fullmatch(commit):
         fail(f"{commit!r} is not a full commit id")
@@ -172,7 +199,8 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
         fail(f"{output} or {notes} already exists")
     deb_hashes = read_checksums(deb_bundle)
     rpm_hashes = read_checksums(rpm_bundle)
-    deb_manifest, rpm_manifest_ = load_manifest(deb_bundle), load_manifest(rpm_bundle)
+    deb_manifest = load_manifest(deb_bundle, deb_hashes.get("manifest.json"))
+    rpm_manifest_ = load_manifest(rpm_bundle, rpm_hashes.get("manifest.json"))
     deb = single(deb_bundle, deb_hashes, ".deb")
     source = single(deb_bundle, deb_hashes, "-source.tar.gz")
     rpm = single(rpm_bundle, rpm_hashes, ".rpm")
@@ -207,8 +235,13 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     expected_version = rf"{re.escape(version)}~rc\+rev[1-9][0-9]*\.git{commit[:12]}"
     if not isinstance(package_version, str) or not re.fullmatch(expected_version, package_version):
         fail(f"package version {package_version!r} does not identify {version} at {commit}")
+    expected_revision = revision_count(cargo_toml.resolve().parent, commit)
+    if package_version != f"{version}~rc+rev{expected_revision}.git{commit[:12]}":
+        fail(f"package version {package_version!r} does not identify revision {expected_revision} of {commit}")
     if not rpm_label:
         fail("the RPM bundle does not record its distribution tag (%{dist})")
+    if rpm_label != "el9" or str(rpm_distribution.get("version_id", "")).split(".")[0] != "9":
+        fail("release notes require an Enterprise Linux 9 RPM")
     label = tag[1:]
     names = {
         "deb": f"maki-{label}-{deb_label}-{deb_architecture}.deb",
@@ -248,7 +281,11 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
                 rollback.callback(target.unlink)
                 with sources[key].open("rb") as source_file:
                     shutil.copyfileobj(source_file, destination)
+            source = sources[key]
+            expected = (deb_hashes if source.parent == deb_bundle else rpm_hashes)[source.name]
             hashes[name] = sha256(target)
+            if hashes[name] != expected:
+                fail(f"{source} changed after checksum verification")
         sums = output / "SHA256SUMS"
         with sums.open("x", encoding="utf-8") as listing:
             rollback.callback(sums.unlink)
@@ -257,8 +294,14 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
             rollback.callback(notes.unlink)
             note_file.write(rendered)
         rollback.pop_all()
-    for name in sorted(names.values()) + ["SHA256SUMS"]:
-        print(output / name)
+    try:
+        for name in sorted(names.values()) + ["SHA256SUMS"]:
+            print(output / name)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The files are already published. Discard further buffered writes at shutdown.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
 def answers(path, what):

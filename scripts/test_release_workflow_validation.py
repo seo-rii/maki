@@ -577,29 +577,38 @@ class Assembly(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.work = pathlib.Path(temporary.name)
         self.cargo = cargo_toml(self.work)
-        self.deb_name = f"maki_{VERSION}_amd64.deb"
-        self.source_name = f"maki-{VERSION}-source.tar.gz"
-        self.rpm_name = f"maki-{VERSION}-1.x86_64.rpm"
+        subprocess.run(["git", "init", "--quiet", str(self.work)], check=True)
+        subprocess.run(["git", "-C", str(self.work), "add", "Cargo.toml"], check=True)
+        subprocess.run(["git", "-C", str(self.work), "-c", "user.name=fixture",
+                        "-c", "user.email=fixture@example.com", "commit", "--quiet", "-m", "candidate"], check=True)
+        self.commit = subprocess.check_output(["git", "-C", str(self.work), "rev-parse", "HEAD"],
+                                              text=True).strip()
+        self.version = f"0.1.0~rc+rev1.git{self.commit[:12]}"
+        self.deb_name = f"maki_{self.version}_amd64.deb"
+        self.source_name = f"maki-{self.version}-source.tar.gz"
+        self.rpm_name = f"maki-{self.version}-1.x86_64.rpm"
         self.deb_files = {self.deb_name: b"debian package\n", self.source_name: b"source archive\n"}
         self.rpm_files = {self.rpm_name: b"rpm package\n"}
         self.deb_manifest = {
             "workspace_version": "0.1.0",
-            "source": {"commit": COMMIT, "filename": self.source_name,
+            "source": {"commit": self.commit, "filename": self.source_name,
                        "sha256": hashlib.sha256(b"source archive\n").hexdigest()},
             "build_host": {"distribution": {"id": "debian", "version_id": "12", "version_codename": "bookworm"},
                            "architecture": "amd64"},
-            "package": {"filename": self.deb_name, "version": VERSION,
+            "package": {"filename": self.deb_name, "version": self.version,
                         "sha256": hashlib.sha256(b"debian package\n").hexdigest()},
         }
         self.rpm_manifest = {
-            "source": {"commit": COMMIT},
+            "source": {"commit": self.commit},
             "build_host": {"distribution": {"id": "centos", "version_id": "9", "name": "CentOS Stream"},
                            "dist": ".el9", "architecture": "x86_64"},
-            "package": {"filename": self.rpm_name, "version": VERSION, "release": "1",
+            "package": {"filename": self.rpm_name, "version": self.version, "release": "1",
                         "sha256": hashlib.sha256(b"rpm package\n").hexdigest()},
         }
 
-    def assemble(self, tag="v0.1.0-rc.1", commit=COMMIT, name="out"):
+    def assemble(self, tag="v0.1.0-rc.1", commit=None, name="out"):
+        if commit is None:
+            commit = self.commit
         deb, rpm = self.work / f"{name}-deb", self.work / f"{name}-rpm"
         if not deb.exists():
             write_bundle(deb, self.deb_files, self.deb_manifest)
@@ -633,6 +642,29 @@ class Assembly(unittest.TestCase):
         listed = [line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()]
         self.assertEqual(listed, sorted(expected))
 
+    def test_changed_input_during_assembly_is_refused(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("release_assets", HELPER)
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        deb, rpm = self.work / "deb", self.work / "rpm"
+        write_bundle(deb, self.deb_files, self.deb_manifest)
+        write_bundle(rpm, self.rpm_files, self.rpm_manifest)
+        output, notes = self.work / "out", self.work / "notes"
+        original = shutil.copyfileobj
+        def copy(source, destination):
+            if pathlib.Path(source.name).name == self.deb_name:
+                destination.write(b"concurrent build")
+            else:
+                original(source, destination)
+        with mock.patch.object(assets.shutil, "copyfileobj", side_effect=copy), \
+                self.assertRaisesRegex(SystemExit, "changed after checksum verification"):
+            assets.assemble("v0.1.0-rc.1", self.deb_manifest["source"]["commit"], REPOSITORY,
+                            deb, rpm, TEMPLATE, output, notes, self.cargo)
+        self.assertFalse(notes.exists())
+        self.assertFalse(output.exists())
+
     def test_the_notes_say_what_each_asset_is_and_what_the_release_is_not(self):
         result, output, notes, _, _ = self.assemble()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -643,9 +675,9 @@ class Assembly(unittest.TestCase):
             "sha256sum --check --ignore-missing SHA256SUMS",
             f"`maki-0.1.0-rc.1-debian12-amd64.deb` | Debian package for Debian 12 (bookworm), amd64",
             "`maki-0.1.0-rc.1-el9-x86_64.rpm` | RPM package for RHEL 9 and its rebuilds, x86_64",
-            "`maki-0.1.0-rc.1-source.tar.gz` | The exact committed source of `" + COMMIT + "`",
-            f"`{VERSION}`", f"`{VERSION}-1`",
-            f"[`{COMMIT}`](https://github.com/{REPOSITORY}/commit/{COMMIT})",
+            "`maki-0.1.0-rc.1-source.tar.gz` | The exact committed source of `" + self.commit + "`",
+            f"`{self.version}`", f"`{self.version}-1`",
+            f"[`{self.commit}`](https://github.com/{REPOSITORY}/commit/{self.commit})",
             blob + "docs/status.md", blob + "docs/deployment/support-matrix.md",
             blob + "docs/getting-started/installation-debian.md",
             blob + "docs/getting-started/installation-rhel.md", blob + "CHANGELOG.md",
@@ -658,11 +690,20 @@ class Assembly(unittest.TestCase):
         for name in (path.name for path in output.iterdir()):
             self.assertIn(f"`{name}`", text)
 
+    def test_fedora_rpm_is_refused_before_writing_el9_release_notes(self):
+        self.rpm_manifest["build_host"].update(
+            dist=".fc43", distribution={"id": "fedora", "name": "Fedora", "version_id": "43"})
+        result, output, notes, *_ = self.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Enterprise Linux 9", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
+
     def test_inconsistent_bundles_are_refused(self):
         cases = {
             "tampered package": None,
             "other commit": lambda: self.rpm_manifest["source"].__setitem__("commit", OTHER),
-            "other version": lambda: self.rpm_manifest["package"].__setitem__("version", VERSION + ".1"),
+            "other version": lambda: self.rpm_manifest["package"].__setitem__("version", self.version + ".1"),
             "other workspace version": lambda: self.deb_manifest.__setitem__("workspace_version", "0.2.0"),
             "extra file": lambda: self.deb_files.__setitem__("notes.txt", b"extra\n"),
             "second package": lambda: self.rpm_files.__setitem__("maki-other-1.x86_64.rpm", b"rpm\n"),
@@ -685,6 +726,24 @@ class Assembly(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, name)
                 self.assertTrue(result.stderr.startswith("release-assets: "), result.stderr)
                 self.assertFalse(notes.exists())
+
+    def test_wrong_positive_revision_for_the_right_commit_is_refused(self):
+        wrong = f"0.1.0~rc+rev999.git{self.commit[:12]}"
+        for manifest in (self.deb_manifest, self.rpm_manifest):
+            manifest["package"]["version"] = wrong
+        result, output, notes, *_ = self.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("revision 1", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
+
+    def test_shallow_publish_checkout_can_verify_the_revision_and_stays_shallow(self):
+        shallow = self.work / "shallow"
+        subprocess.run(["git", "clone", "--depth", "1", "--quiet", self.work.as_uri(), str(shallow)], check=True)
+        self.cargo = shallow / "Cargo.toml"
+        result, *_ = self.assemble()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((shallow / ".git" / "shallow").exists())
 
     def test_matching_bundle_versions_must_identify_the_requested_source(self):
         for index, version in enumerate(("0.8.0~rc+rev7.git0123456789ab",
@@ -720,6 +779,23 @@ class Assembly(unittest.TestCase):
         self.assertFalse(notes.exists())
         retry, *_ = self.assemble()
         self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_closed_stdout_preserves_success_after_publication(self):
+        deb, rpm = self.work / "pipe-deb", self.work / "pipe-rpm"
+        write_bundle(deb, self.deb_files, self.deb_manifest)
+        write_bundle(rpm, self.rpm_files, self.rpm_manifest)
+        output, notes = self.work / "pipe-out", self.work / "pipe-notes"
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "wb") as closed:
+            result = subprocess.run([sys.executable, str(HELPER), "assemble", "--tag", "v0.1.0-rc.1",
+                                     "--commit", self.deb_manifest["source"]["commit"], "--repository", REPOSITORY, "--deb-bundle", str(deb),
+                                     "--rpm-bundle", str(rpm), "--template", str(TEMPLATE), "--output", str(output),
+                                     "--notes", str(notes), "--cargo-toml", str(self.cargo)],
+                                    stdout=closed, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((output / "SHA256SUMS").is_file())
+        self.assertTrue(notes.is_file())
 
     def test_an_existing_output_is_refused(self):
         result, output, notes, *_ = self.assemble()
@@ -837,6 +913,16 @@ class RpmManifest(unittest.TestCase):
     def manifest(self, version=VERSION, commit=COMMIT):
         return helper("rpm-manifest", "--package", str(self.package), "--version", version, "--commit", commit,
                       environment=self.environment)
+
+    def test_a_symlinked_rpm_is_refused_without_creating_a_manifest(self):
+        source = self.bundle.parent / "source.rpm"
+        self.package.rename(source)
+        self.package.symlink_to(source)
+        result = self.manifest()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertFalse((self.bundle / "manifest.json").exists())
+        self.assertFalse((self.bundle / "SHA256SUMS").exists())
 
     def test_the_bundle_records_the_package_and_checks_out(self):
         result = self.manifest()

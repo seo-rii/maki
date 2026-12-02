@@ -145,7 +145,6 @@ def fetch(guest, directory):
     the pinned digest, and replaced otherwise."""
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / guest.image
-    partial = directory / (guest.image + ".partial")
     if target.exists():
         actual = file_digest(target, guest.algorithm)
         if actual == guest.digest:
@@ -154,25 +153,23 @@ def fetch(guest, directory):
             say(f"{guest.algorithm}: {actual} (the pinned digest)")
             return target
         say(f"{target} has {guest.algorithm} {actual}, not the pinned {guest.digest}: downloading it again")
-        target.unlink()
     failures = []
     for url in guest.urls:
-        if partial.exists():
-            partial.unlink()
-        argv = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
-                "--connect-timeout", "30", "--speed-limit", "100000", "--speed-time", "60",
-                "--output", partial, url]
-        command_line(argv)
-        status = subprocess.run([str(word) for word in argv]).returncode
-        if status != 0:
-            failures.append(f"{url}: curl exited with status {status}")
-            continue
-        actual = file_digest(partial, guest.algorithm)
-        if actual != guest.digest:
-            partial.unlink()
-            raise SystemExit(f"{url} has {guest.algorithm} {actual}, not the pinned "
-                             f"{guest.digest}: refusing it")
-        partial.rename(target)
+        with tempfile.TemporaryDirectory(prefix=".maki-download-", dir=directory) as stage:
+            partial = Path(stage) / guest.image
+            argv = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+                    "--connect-timeout", "30", "--speed-limit", "100000", "--speed-time", "60",
+                    "--output", partial, url]
+            command_line(argv)
+            status = subprocess.run([str(word) for word in argv]).returncode
+            if status != 0:
+                failures.append(f"{url}: curl exited with status {status}")
+                continue
+            actual = file_digest(partial, guest.algorithm)
+            if actual != guest.digest:
+                raise SystemExit(f"{url} has {guest.algorithm} {actual}, not the pinned "
+                                 f"{guest.digest}: refusing it")
+            partial.replace(target)
         say(f"image: {guest.title}")
         say(f"file: {guest.image} ({target.stat().st_size} bytes)")
         say(f"url: {url}")
@@ -219,37 +216,45 @@ def check_package(guest, package_directory, checkout):
     if built != head:
         raise SystemExit(f"the package was built from {built}, not from this checkout's {head}")
     say(f"built from {built}, this checkout's HEAD")
-    return package_directory / guest.package, built
+    return package_directory / guest.package, built, listed[guest.package]
 
 
 def payload(guest, suite, package_directory, output, checkout):
     """Assemble what the guest receives in /var/tmp/maki-ci."""
-    package, revision = check_package(guest, package_directory, checkout)
+    package, revision, package_digest = check_package(guest, package_directory, checkout)
     output.mkdir(parents=True, exist_ok=False)
-    with (output / Path(GUEST_SCRIPT).name).open("wb") as helper:
-        checked(["git", "-C", checkout, "show", f"{revision}:{GUEST_SCRIPT}"], stdout=helper)
-    if suite == "guides":
-        quickstart = output / "quickstart"
-        with tempfile.TemporaryDirectory() as directory:
-            snapshot = Path(directory)
-            archive = snapshot / "guides.tar"
-            checked(["git", "-C", checkout, "archive", "--output", archive, revision,
-                     QUICKSTART_WRITER, "docs/getting-started"])
-            checked(["tar", "-xf", archive, "-C", snapshot])
-            writer = load_quickstart_writer(snapshot / QUICKSTART_WRITER)
-            say(f"writing the {guest.installation} guide's program to {quickstart}")
-            if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
-                raise SystemExit("documented_quickstart.py failed")
-        # The guide installs the package from the directory the program runs in.
-        shutil.copy2(package, quickstart / guest.package)
-    else:
-        source = output / "source"
-        checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
-                 "--depth", "1", checkout.resolve().as_uri(), source])
-        if head_revision(source) != revision:
-            raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
-        shutil.copy2(package, output / guest.package)
-    (output / "source-revision").write_text(revision + "\n", encoding="utf-8")
+    try:
+        with (output / Path(GUEST_SCRIPT).name).open("wb") as helper:
+            checked(["git", "-C", checkout, "show", f"{revision}:{GUEST_SCRIPT}"], stdout=helper)
+        if suite == "guides":
+            quickstart = output / "quickstart"
+            with tempfile.TemporaryDirectory() as directory:
+                snapshot = Path(directory)
+                archive = snapshot / "guides.tar"
+                checked(["git", "-C", checkout, "archive", "--output", archive, revision,
+                         QUICKSTART_WRITER, "docs/getting-started"])
+                checked(["tar", "-xf", archive, "-C", snapshot])
+                writer = load_quickstart_writer(snapshot / QUICKSTART_WRITER)
+                say(f"writing the {guest.installation} guide's program to {quickstart}")
+                if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
+                    raise SystemExit("documented_quickstart.py failed")
+            # The guide installs the package from the directory the program runs in.
+            destination = quickstart / guest.package
+        else:
+            source = output / "source"
+            checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
+                     "--depth", "1", checkout.resolve().as_uri(), source])
+            if head_revision(source) != revision:
+                raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
+            destination = output / guest.package
+        shutil.copy2(package, destination)
+        if file_digest(destination, "sha256") != package_digest:
+            destination.unlink()
+            raise SystemExit(f"{package} changed after its checksums were verified")
+        (output / "source-revision").write_text(revision + "\n", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(output)
+        raise
     return output
 
 
@@ -482,15 +487,19 @@ def copy_in(work, source, timeout=300):
     remote = (f"mkdir -p {GUEST_DIRECTORY} && chmod 0755 {GUEST_DIRECTORY} && "
               f"tar -C {GUEST_DIRECTORY} -xf -")
     say(f"copying {source} into the guest's {GUEST_DIRECTORY}")
+    deadline = time.monotonic() + timeout
     pack = subprocess.Popen(["tar", "-C", str(source), "-cf", "-", "."], stdout=subprocess.PIPE)
     try:
-        status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout, timeout=timeout).returncode
+        with pack.stdout:
+            status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout,
+                                    timeout=max(0, deadline - time.monotonic())).returncode
+        packed = pack.wait(timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        pack.kill()
         raise SystemExit(f"copying {source} into the guest did not finish within {timeout} s")
     finally:
-        pack.stdout.close()
-        packed = pack.wait()
+        if pack.poll() is None:
+            pack.kill()
+        pack.wait()
     if packed != 0 or status != 0:
         raise SystemExit(f"copying {source} into the guest failed (tar {packed}, ssh {status})")
 

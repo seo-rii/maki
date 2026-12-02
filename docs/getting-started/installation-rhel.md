@@ -158,6 +158,7 @@ enable a volume, and never starts, stops or restarts a service.
 ## Install the Maki package
 
 ```bash
+set -e
 dnf install -y ./maki.rpm
 ! rpm -q nbdkit-selinux   # expected: package nbdkit-selinux is not installed
 ```
@@ -182,6 +183,7 @@ directories exist once the command returns:
 Make sure the kernel module is available now and after reboot:
 
 ```bash
+set -e
 modprobe nbd
 echo nbd > /etc/modules-load.d/maki.conf
 ```
@@ -321,6 +323,7 @@ To remove Maki, stop the workloads, stop each
 Then:
 
 ```bash
+set -e
 rpm -e maki
 dnf autoremove
 ```

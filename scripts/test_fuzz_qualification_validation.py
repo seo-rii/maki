@@ -569,6 +569,28 @@ class Run(Fixture):
                                               "process 1 was interrupted with the step",
                                               "process 2 was interrupted with the step"])
 
+    def test_partial_worker_startup_reaps_children_and_removes_the_temporary_directory(self):
+        children = []
+        launch = subprocess.Popen
+
+        def fail_second(*args, **kwargs):
+            if children:
+                raise OSError("failed to start second worker")
+            child = launch([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append(child)
+            return child
+
+        try:
+            with unittest.mock.patch.object(self.campaign.subprocess, "Popen", side_effect=fail_second):
+                with self.assertRaisesRegex(OSError, "second worker"):
+                    self.run_shard(workers=2)
+            self.assertIsNotNone(children[0].poll())
+            self.assertEqual(list(self.temp.iterdir()), [])
+        finally:
+            for child in children:
+                child.kill()
+                child.wait()
+
     def test_a_process_fuzzes_in_rounds_until_it_has_been_charged_its_share(self):
         # Each round of this stand-in is charged a quarter of a second.
         os.environ.update(FAKE_MODES=json.dumps(["burn"] * 12), FAKE_BURN="0.25")
@@ -634,12 +656,35 @@ class Run(Fixture):
         self.assertGreaterEqual(worker["cpu_seconds"], 0.5)
         self.assertEqual(record["failures"], [])
 
+    def test_run_refuses_worker_counts_outside_the_plan_limits(self):
+        for count in ("0", "-1", "65"):
+            with self.subTest(count=count), self.assertRaisesRegex(SystemExit, "workers"):
+                self.campaign.main(["run", "--binary", str(self.binary), "--target", "journal_scan",
+                                    "--shard", "1", "--cpu-seconds", "1", "--wall-seconds", "5",
+                                    "--workers", count, "--seeds", str(self.seeds),
+                                    "--out", str(self.root / "shard")])
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse((self.root / "shard").exists())
+
     def test_a_shard_without_seeds_is_refused(self):
         empty = self.root / "empty"
         empty.mkdir()
         with self.assertRaises(SystemExit):
             self.campaign.run(self.binary, "journal_scan", 1, 1, 5, 1, empty, self.root / "shard")
         self.assertEqual(self.calls_made(), [])
+
+    def test_log_parser_consumes_a_single_pass_iterator(self):
+        def lines():
+            yield from REAL_LOG.splitlines(True)
+            yield "#1 INITED cov: 7 ft: 8 corp: 1/1b\n"
+            yield "==42== ERROR: first\n"
+            yield "==87== ERROR: later\n"
+            yield "stat::peak_rss_mb: 1\n"
+
+        found = self.campaign.parse_log(lines())
+        self.assertEqual((found["inited_cov"], found["inited_ft"]), (2866, 5239))
+        self.assertEqual((found["last_status"], found["cov"]), ("INITED", 7))
+        self.assertEqual((found["error"], found["peak_rss_mb"]), ("==42== ERROR: first", 184))
 
     def test_the_final_statistics_of_a_real_run_are_read(self):
         # libFuzzer's output of `helper_sysfs` (libfuzzer-sys 0.4.13, cargo-fuzz 0.13.2).
@@ -1094,6 +1139,7 @@ class Merge(Fixture):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "shard.json").write_text(json.dumps({
                 "target": "witness_etcd", "shard": shard, "binary_sha256": digest,
+                "max_len": self.campaign.max_len("witness_etcd"),
                 "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                 "artifacts": [], "corpus": {"inputs": inputs, "bytes": size},
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
@@ -1313,7 +1359,7 @@ class Summary(unittest.TestCase):
         cpu = self.plan["cpu_seconds"] * 1.0 if cpu is None else cpu
         record = {"target": target, "shard": shard, "binary_sha256": self.DIGEST,
                   "cpu_seconds": self.plan["cpu_seconds"], "wall_seconds": self.plan["wall_seconds"],
-                  "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
+                  "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
                                "error": None} for worker in range(1, 5)]}
@@ -1323,7 +1369,8 @@ class Summary(unittest.TestCase):
         (directory / "shard.json").write_text(json.dumps(record))
 
     def coverage(self, target, **changes):
-        record = {"target": target, "binary_sha256": self.DIGEST, "merge_exit": 0,
+        record = {"target": target, "max_len": campaign().max_len(target),
+                  "binary_sha256": self.DIGEST, "merge_exit": 0,
                   "coverage_exit": 0, "cov": 300, "ft": 900, "inputs": 40, "bytes": 5000,
                   "seeds": 30, "error": None, "attempts": 1, "artifacts": [],
                   "planned_shards": self.plan["shards"],
@@ -1341,6 +1388,21 @@ class Summary(unittest.TestCase):
 
     def verdicts(self):
         return {row["target"]: row["reasons"] for row in self.summarize()["targets"]}
+
+    def test_shard_and_merge_lengths_are_taken_from_the_saved_plan(self):
+        target = "format_decoders"
+        row = next(entry for entry in self.plan["matrix"] if entry["target"] == target)
+        row["max_len"] = 4321
+        self.shard(target, 1, max_len=1)
+        self.coverage(target, max_len=None)
+        summary = self.summarize()["targets"][0]
+        self.assertEqual(summary["max_len"], 4321)
+        self.assertEqual(summary["reasons"], [
+            "shard 1: max_len 1 does not match the planned 4321",
+            "merge: max_len None does not match the planned 4321"])
+        self.shard(target, 1, max_len=4321)
+        self.coverage(target, max_len=4321)
+        self.assertTrue(self.summarize()["qualified"])
 
     def test_a_campaign_whose_processes_were_charged_their_shares_qualifies(self):
         summary = self.summarize()
@@ -1362,6 +1424,17 @@ class Summary(unittest.TestCase):
         self.assertIn("run https://github.com/owner/repository/actions/runs/42.", text)
         self.assertTrue(text.rstrip().endswith("Qualified: every target"))
 
+    def test_only_an_integer_shard_number_can_supply_shard_evidence(self):
+        path = self.root / "stats/fuzz-stats-format_decoders-1/shard.json"
+        shard = json.loads(path.read_text())
+        for value in (True, 1.0, "1", [1]):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(dict(shard, shard=value)))
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertIn("no record of shard 1", summary["targets"][0]["reasons"])
+                self.assertTrue(summary["targets"][1]["qualified"])
+
     def test_one_worker_cannot_account_for_four_planned_workers(self):
         path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
         shard = json.loads(path.read_text())
@@ -1369,6 +1442,18 @@ class Summary(unittest.TestCase):
         path.write_text(json.dumps(shard))
         self.assertFalse(self.summarize()["qualified"])
         self.assertIn("shard 1: worker IDs do not match the plan", self.verdicts()["witness_etcd"])
+
+    def test_a_shard_cannot_reduce_its_workers_planned_shares(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        shard = json.loads(path.read_text())
+        shard["cpu_seconds"] = 1
+        for worker, share in zip(shard["workers"], (1, 1, 1, 3597)):
+            worker["cpu_seconds"] = share
+        path.write_text(json.dumps(shard))
+        reasons = self.verdicts()["witness_etcd"]
+        self.assertEqual(reasons, [
+            f"shard 1: process {worker} was charged 1 of its 900 CPU seconds in 18000 s"
+            for worker in range(1, 4)])
 
     def test_measured_cpu_time_short_of_the_request_does_not_qualify(self):
         # The processes ran (wall time) but were charged less CPU time.
@@ -1512,12 +1597,39 @@ class Summary(unittest.TestCase):
             (duplicate / filename).unlink()
             duplicate.rmdir()
 
+    def test_conflicting_build_checksums_disqualify_in_either_order(self):
+        path = self.root / "build" / "SHA256SUMS"
+        original = path.read_text()
+        conflicting = "00" * 32 + "  witness_etcd\n"
+        for manifest in (conflicting + original, original + conflicting):
+            with self.subTest(manifest=manifest):
+                path.write_text(manifest)
+                self.assertEqual(self.verdicts()["witness_etcd"],
+                                 ["the build job lists conflicting checksums for this target"])
+                self.assertEqual(self.verdicts()["format_decoders"], [])
+        path.write_text(original + original)
+        self.assertTrue(self.summarize()["qualified"])
+
     def test_a_binary_the_build_did_not_make_does_not_qualify(self):
         self.shard("witness_etcd", 1, binary_sha256="cd" * 32)
         self.assertIn("the shards and the merge fuzzed different binaries",
                       self.verdicts()["witness_etcd"])
         self.coverage("witness_etcd", binary_sha256="cd" * 32)
         self.assertEqual(self.verdicts()["witness_etcd"], ["a binary that is not the build job's"])
+
+    def test_nonfinite_measurements_do_not_qualify(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        shard = json.loads(path.read_text())
+        for worker in shard["workers"]:
+            worker["cpu_seconds"] = "MEASURED"
+        for number in ("1e309", "NaN", "Infinity", "1e308", "1" + "0" * 400):
+            with self.subTest(number=number):
+                path.write_text(json.dumps(shard).replace('"MEASURED"', number))
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertTrue(summary["targets"][0]["qualified"])
+                json.dumps(summary, allow_nan=False)
+                self.assertNotIn("inf CPU-hours", campaign().markdown(summary))
 
     def test_an_unreadable_record_or_no_build_record_does_not_qualify(self):
         (self.root / "stats" / "fuzz-stats-witness_etcd-1" / "shard.json").write_text("{")

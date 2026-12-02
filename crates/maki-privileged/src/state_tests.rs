@@ -420,10 +420,14 @@ fn a_bounded_lock_attempt_gives_up_at_its_deadline() {
     drop(lock);
 }
 
-/// Wait until `condition` holds, or give up after a few seconds.
+/// Wait until the kernel reports the expected queue state.
 fn until(condition: impl Fn() -> bool) {
     let started = Instant::now();
-    while !condition() && started.elapsed() < Duration::from_secs(5) {
+    while !condition() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "timed out waiting for the kernel lock queue"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -440,8 +444,10 @@ fn a_bounded_lock_wait_is_served_before_helpers_that_queue_after_it() {
     let held = state.lock().unwrap();
     let order = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
+        // On a failed queue observation, unlock before the scope joins its waiters.
+        let held = held;
         scope.spawn(|| {
-            let lock = state.lock_until(Instant::now() + Duration::from_secs(15));
+            let lock = state.lock_until(Instant::now() + Duration::from_secs(60));
             order.lock().unwrap().push(("bounded", lock.is_ok()));
         });
         until(|| state.lock_waiters() >= 1);

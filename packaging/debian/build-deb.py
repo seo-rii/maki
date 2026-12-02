@@ -198,6 +198,26 @@ def validate_shared_object(path, interpreter, pie):
         fail(f"{path.name} must be an ELF shared object, not a PIE executable ({marker})")
 
 
+def validate_plugin_export(plugin):
+    """Read the loader's symbol table without executing the target plugin."""
+    try:
+        result = subprocess.run(
+            ["readelf", "--use-dynamic", "--symbols", "--wide", str(plugin)],
+            capture_output=True, text=True, errors="replace", env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError as error:
+        fail(f"checking {plugin.name} requires readelf (binutils): {error}")
+    if result.returncode:
+        fail(f"cannot inspect {plugin.name} dynamic symbols: {result.stderr.strip()}")
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if (len(fields) >= 8 and fields[3] in {"FUNC", "IFUNC"}
+                and fields[4] in {"GLOBAL", "WEAK"} and fields[5] in {"DEFAULT", "PROTECTED"}
+                and fields[6] != "UND" and fields[7].split("@@", 1)[0] == "plugin_init"):
+            return
+    fail(f"{plugin.name} does not export the nbdkit plugin_init function")
+
+
 def validate_executable(path, e_type, entry_point, interpreter, pie):
     if entry_point == 0:
         fail(f"{path.name} must have a nonzero ELF executable entry point")
@@ -439,6 +459,7 @@ def create_tree(package_root, args, runtimes, epoch):
         for entry in shared_library_dependencies(package_root):
             if entry not in depends:
                 depends.append(entry)
+        validate_plugin_export(package_root / RELEASE_FILES["libmaki_nbdkit.so"])
         for runtime in sorted(runtimes):
             if not any(entry.split()[0] == runtime for entry in depends):
                 depends.append(runtime)

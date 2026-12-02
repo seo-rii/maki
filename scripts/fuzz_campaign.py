@@ -25,6 +25,7 @@ Only the standard library; Linux (os.waitid, os.wait4).
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -280,27 +281,36 @@ def asan_environment():
     return environment
 
 
-def parse_log(text):
-    """What a libFuzzer process printed: its seed, its last status line, its
-    final statistics (-print_final_stats=1) and the first error report."""
-    found = {}
-    seed = re.search(r"^INFO: Seed: (\d+)$", text, re.MULTILINE)
-    found["seed"] = int(seed.group(1)) if seed else None
-    statuses = STATUS.findall(text)
-    if statuses:
-        runs, event, cov, ft, inputs, size = statuses[-1]
-        found.update(last_status=event, runs=int(runs), cov=int(cov), ft=int(ft),
-                     corpus_inputs=int(inputs), corpus_size=size)
-    else:
-        found.update(last_status=None, runs=None, cov=None, ft=None, corpus_inputs=None,
-                     corpus_size=None)
-    inited = [status for status in statuses if status[1] == "INITED"]
-    found["inited_cov"] = int(inited[0][2]) if inited else None
-    for key, stat in FINAL_STATS.items():
-        value = re.search(rf"^stat::{stat}:\s+(\d+)$", text, re.MULTILINE)
-        found[key] = int(value.group(1)) if value else None
-    error = ERROR.search(text)
-    found["error"] = error.group(1).strip() if error else None
+def parse_log(lines):
+    """Read a worker log once, keeping its last status and first seed, INITED,
+    error and final statistics."""
+    found = dict.fromkeys(("seed", "last_status", "runs", "cov", "ft", "corpus_inputs",
+                           "corpus_size", "inited_cov", "inited_ft", "error", *FINAL_STATS))
+    if isinstance(lines, str):
+        lines = io.StringIO(lines)
+    for line in lines:
+        if line.startswith("#"):
+            status = STATUS.match(line)
+            if status:
+                runs, event, cov, ft, inputs, size = status.groups()
+                found.update(last_status=event, runs=int(runs), cov=int(cov), ft=int(ft),
+                             corpus_inputs=int(inputs), corpus_size=size)
+                if event == "INITED" and found["inited_cov"] is None:
+                    found.update(inited_cov=int(cov), inited_ft=int(ft))
+        if found["seed"] is None and line.startswith("INFO: Seed: "):
+            seed = re.match(r"^INFO: Seed: (\d+)$", line)
+            if seed:
+                found["seed"] = int(seed.group(1))
+        if line.startswith("stat::"):
+            for key, stat in FINAL_STATS.items():
+                if found[key] is None:
+                    value = re.match(rf"^stat::{stat}:\s+(\d+)$", line)
+                    if value:
+                        found[key] = int(value.group(1))
+        if found["error"] is None:
+            error = ERROR.match(line)
+            if error:
+                found["error"] = error.group(1).strip()
     return found
 
 
@@ -345,6 +355,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     `wall_seconds` are spent, with a temporary directory of the shard's own
     below `temp` (by default /dev/shm where it can be written). Returns the
     shard's record."""
+    workers = positive(workers, "workers", 64, integer=True)
     if not TARGET_NAME.fullmatch(target):
         fail(f"target name {target!r} is not lower-case letters, digits and underscores")
     seeds = Path(seeds)
@@ -465,7 +476,8 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
             record["user_seconds"] = round(usage.ru_utime, 3)
             record["system_seconds"] = round(usage.ru_stime, 3)
             record["cpu_seconds"] = round(usage.ru_utime + usage.ru_stime, 3)
-            record.update(parse_log((out / record["log"]).read_text(errors="replace")))
+            with (out / record["log"]).open(errors="replace") as lines:
+                record.update(parse_log(lines))
             seconds = next_round(worker, record)
             if seconds is not None:
                 start(worker, seconds)
@@ -496,7 +508,6 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         everything = list(shard_temp.rglob("*"))
         left = sorted(str(path.relative_to(shard_temp)) for path in everything
                       if len(path.relative_to(shard_temp).parts) <= 2)
-        shutil.rmtree(shard_temp, ignore_errors=True)
         inputs, size = files_in(corpus)
         seed_inputs, seed_bytes = files_in(seeds)
         record = {"target": target, "shard": shard, "cpu_seconds": cpu_seconds,
@@ -511,7 +522,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
                   "corpus": {"inputs": inputs, "bytes": size}, "artifacts": found,
                   "interrupted": interrupted.is_set(),
                   "workers": list(workers_records.values()), "host": host()}
-        record["failures"] = shard_failures(record)
+        record["failures"] = shard_failures(record, cpu_seconds)
         (out / "shard.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
 
@@ -527,12 +538,21 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
             reap()
         finally:
             finished.set()
+            wake.set()
+            guard.join()
         return write()
     finally:
+        # A later start or a log read can fail while another child is live.
+        remaining = [process for process in processes.values() if process.returncode is None]
+        for process in remaining:
+            process.kill()
+        for process in remaining:
+            process.wait()
+        shutil.rmtree(shard_temp, ignore_errors=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
-def shard_failures(record):
+def shard_failures(record, cpu_share):
     """Why a shard did not qualify: the step or a process was interrupted
     or stopped at its deadline, a process exited nonzero, ended
     MAX_EARLY_ROUNDS rounds in a row early or was not charged its share, or
@@ -551,9 +571,9 @@ def shard_failures(record):
         elif worker.get("ended_early"):
             reasons.append(f"process {worker['worker']} ended {MAX_EARLY_ROUNDS} rounds in a row "
                            "before half of their time")
-        elif (worker.get("cpu_seconds") or 0) < record.get("cpu_seconds", 0):
+        elif (worker.get("cpu_seconds") or 0) < cpu_share:
             reasons.append(f"process {worker['worker']} was charged {worker['cpu_seconds']:.0f} "
-                           f"of its {record['cpu_seconds']:g} CPU seconds "
+                           f"of its {cpu_share:g} CPU seconds "
                            f"in {record.get('wall_seconds'):g} s")
     for artifact in record["artifacts"]:
         if artifact["kind"] in FAILING_ARTIFACTS:
@@ -746,8 +766,10 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
         measured = run_group([str(binary), "-runs=0", *limits, str(corpus)],
                              out / "coverage.log", environment, interrupted)
     shutil.rmtree(merge_temp, ignore_errors=True)
-    attempts = len(MERGE_ATTEMPT.findall((out / "merge.log").read_text(errors="replace")))
-    found = parse_log((out / "coverage.log").read_text(errors="replace"))
+    with (out / "merge.log").open(errors="replace") as lines:
+        attempts = sum(1 for line in lines if MERGE_ATTEMPT.match(line))
+    with (out / "coverage.log").open(errors="replace") as lines:
+        found = parse_log(lines)
     inputs, size = files_in(corpus)
     seed_inputs, _ = files_in(Path(seeds))
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
@@ -758,12 +780,8 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
               "merge_exit": merged, "attempts": attempts,
               "artifacts": artifacts_in(out / "artifacts"),
               "coverage_exit": measured, "inputs": inputs, "bytes": size,
-              "cov": found["inited_cov"], "ft": None, "error": found["error"],
+              "cov": found["inited_cov"], "ft": found["inited_ft"], "error": found["error"],
               "interrupted": interrupted.is_set()}
-    inited = [status for status in STATUS.findall((out / "coverage.log").read_text(errors="replace"))
-              if status[1] == "INITED"]
-    if inited:
-        record["ft"] = int(inited[0][3])
     record["failures"] = merge_failures(record, planned)
     (out / "coverage.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
@@ -834,6 +852,20 @@ def merge_failures(record, planned):
     return reasons
 
 
+def finite_int(text):
+    number = int(text)
+    if abs(number) > sys.float_info.max:
+        raise ValueError("evidence integer exceeds the range of finite measurements")
+    return number
+
+
+def finite_float(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite evidence value: {text}")
+    return number
+
+
 def require_fields(record, fields):
     if not isinstance(record, dict):
         raise ValueError("expected a JSON object")
@@ -870,7 +902,8 @@ def load(directory, name):
     if directory and Path(directory).is_dir():
         for path in sorted(Path(directory).rglob(name)):
             try:
-                record = json.loads(path.read_text())
+                record = json.loads(path.read_text(), parse_int=finite_int, parse_float=finite_float,
+                                    parse_constant=finite_float)
                 validate_evidence(record, name)
                 found.append(record)
             except (OSError, ValueError) as error:
@@ -887,7 +920,9 @@ def build_record(directory):
             for line in sums.read_text().splitlines():
                 match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line.strip())
                 if match:
-                    digests[match.group(2)] = match.group(1)
+                    digest, target = match.groups()
+                    if digests.setdefault(target, digest) != digest:
+                        digests[target] = None
         info = Path(directory) / "versions.txt"
         if info.is_file():
             versions = info.read_text().strip()
@@ -908,8 +943,10 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
     for record in load(stats, "shard.json"):
         if "unreadable" in record:
             unreadable.append(record["unreadable"])
+        elif not numbered(record):
+            unreadable.append(f"{record.get('target')}: expected an integer shard ID")
         else:
-            key = (record.get("target"), record.get("shard"))
+            key = (record.get("target"), record["shard"])
             if key in shards:
                 duplicate_targets.add(key[0])
                 unreadable.append(f"duplicate shard record for {key[0]} shard {key[1]}")
@@ -926,6 +963,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                 unreadable.append(f"duplicate merge record for {target}")
             else:
                 merged[target] = record
+    planned_lengths = {entry["target"]: entry["max_len"] for entry in plan_record["matrix"]}
     requested = plan_record["cpu_hours"] * 3600
     rows = []
     for target in plan_record["targets"]:
@@ -933,8 +971,8 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         missing = [shard for shard, record in enumerate(found, 1) if record is None]
         found = [record for record in found if record is not None]
         workers = [worker for record in found for worker in record["workers"]]
-        cpu = sum(worker.get("cpu_seconds") or 0 for worker in workers)
-        wall = sum(worker.get("wall_seconds") or 0 for worker in workers)
+        cpu = sum((worker.get("cpu_seconds") or 0 for worker in workers), 0.0)
+        wall = sum((worker.get("wall_seconds") or 0 for worker in workers), 0.0)
         executions = sum(worker.get("executions") or 0 for worker in workers)
         artifacts = [dict(artifact, shard=record["shard"]) for record in found
                      for artifact in record["artifacts"]]
@@ -942,6 +980,14 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if result is not None:
             artifacts += [dict(artifact, merge=True) for artifact in result.get("artifacts") or []]
         reasons = []
+        length = planned_lengths[target]
+        evidence = [(f"shard {record['shard']}", record) for record in found]
+        if result is not None:
+            evidence.append(("merge", result))
+        for label, record in evidence:
+            observed = record.get("max_len")
+            if type(observed) is not int or observed != length:
+                reasons.append(f"{label}: max_len {observed} does not match the planned {length}")
         if target in duplicate_targets:
             reasons.append("multiple evidence records identify the same shard or merge")
         if missing:
@@ -952,7 +998,11 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                     or sorted(ids) != list(range(1, plan_record["workers"] + 1))):
                 reasons.append(f"shard {record['shard']}: worker IDs do not match the plan")
             reasons.extend(f"shard {record['shard']}: {reason}"
-                           for reason in shard_failures(record))
+                           for reason in shard_failures(record, plan_record["cpu_seconds"]))
+        if not math.isfinite(cpu) or not math.isfinite(wall):
+            reasons.append("total worker time exceeds the range of finite measurements")
+            cpu = cpu if math.isfinite(cpu) else 0
+            wall = wall if math.isfinite(wall) else 0
         if cpu < requested:
             reasons.append(f"{hours(cpu)} of {plan_record['cpu_hours']:g} CPU-hours")
         if result is None:
@@ -965,9 +1015,11 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
             used.add(result["binary_sha256"])
         if len(used) > 1:
             reasons.append("the shards and the merge fuzzed different binaries")
-        if digests and used and used != {digests.get(target)}:
+        if target in digests and digests[target] is None:
+            reasons.append("the build job lists conflicting checksums for this target")
+        elif digests and used and used != {digests.get(target)}:
             reasons.append("a binary that is not the build job's")
-        rows.append({"target": target, "max_len": max_len(target),
+        rows.append({"target": target, "max_len": length,
                      "shards": len(found), "processes": len(workers),
                      "cpu_seconds": round(cpu, 3), "process_seconds": round(wall, 3),
                      "executions": executions,
@@ -1009,7 +1061,7 @@ def markdown(summary):
                      f"kernel {entry.get('kernel')}, image {entry.get('image')}.")
     if summary["hosts"]:
         lines.append("")
-    lines.append("| Target | -max_len | CPU-hours | Process-hours | Executions | Edges | Features "
+    lines.append("| Target | Planned -max_len | CPU-hours | Process-hours | Executions | Edges | Features "
                  "| Corpus | Inputs it stopped on | Verdict |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
     for row in summary["targets"]:

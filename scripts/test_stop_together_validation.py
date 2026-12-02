@@ -107,7 +107,8 @@ class DocumentedVolumes(unittest.TestCase):
             entry(unit, 50.5, STOPPED, JOB_ID=7, JOB_TYPE="stop", JOB_RESULT="done"),
             entry(unit, 100.25, STOPPING, JOB_ID=42, JOB_TYPE="stop"),
             entry(unit, 110.49, SUCCEEDED),
-            entry(unit, 110.5, STOPPED, JOB_ID=42, JOB_TYPE="stop", JOB_RESULT="done"))
+            entry(unit, 110.5, STOPPED, JOB_ID=42, JOB_TYPE="stop", JOB_RESULT="done"),
+            entry(unit, 111.0, FAILED, JOB_ID=43, UNIT_RESULT="exit-code"))
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=found))
         self.assertEqual(self.driver.journal_times("stop1", 100.0, run, lambda _: None),
                          {"stop_began": 0.25, "stop_ended": 10.5, "stop_seconds": 10.25,
@@ -252,6 +253,16 @@ class StopTogether(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0 if argv[-1] == f"/srv/{self.mounted}" else 1)
         raise AssertionError(argv)
 
+    def test_a_previous_stop_signal_is_cleared_before_launch(self):
+        flag = self.work / "stop-opener-stop1"
+        flag.touch()
+        popen = self.popen
+        def before_start(argv, stdout, stderr, **options):
+            self.assertFalse(Path(argv[argv.index("--stop-file") + 1]).exists())
+            return popen(argv, stdout, stderr, **options)
+        with mock.patch.object(self, "popen", before_start):
+            self.stop()
+
     def popen(self, argv, stdout, stderr, **opener):
         self.events.append(["opener", argv[argv.index("--device") + 1],
                             argv[argv.index("--hold") + 1]])
@@ -312,6 +323,26 @@ class StopTogether(unittest.TestCase):
                     self.stop(**opener)
                 self.assertTrue((self.work / "stop-together.json").exists())
 
+    def test_report_is_saved_when_a_cleanup_probe_times_out(self):
+        host = self.host
+        def timeout(argv, **options):
+            if argv[0] == "findmnt":
+                raise subprocess.TimeoutExpired(argv, 30)
+            return host(argv, **options)
+        with mock.patch.object(self, "host", timeout), self.assertRaisesRegex(RuntimeError, "could not check cleanup"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertEqual(len(report["problems"]), 3)
+
+    def test_report_records_postcondition_failures(self):
+        self.mounted = "stop2"
+        with self.assertRaisesRegex(RuntimeError, "still mounted"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertIn("stop2: /srv/stop2 is still mounted", report["problems"])
+
     def test_each_attach_units_times_are_read_once_it_has_stopped(self):
         report, _ = self.stop()
         for index in (1, 2, 3):
@@ -361,6 +392,17 @@ class StopTogether(unittest.TestCase):
                 else:
                     self.assertEqual(report["volumes"][0]["result"], "exit-code")
 
+    def test_state_queries_consume_the_stop_budget(self):
+        now = [0.0]
+        def slow(argv, timeout, **options):
+            now[0] += min(1, timeout)
+            return subprocess.CompletedProcess(argv, 0, stdout="deactivating")
+        def sleep(seconds):
+            now[0] += seconds
+        pending = self.driver.await_stops(["a", "b", "c"], slow, sleep, lambda: now[0])
+        self.assertEqual(len(pending), 3)
+        self.assertEqual(now[0], 300)
+
     def test_a_unit_that_stops_only_after_the_wait_is_reported_as_not_stopped(self):
         # stop2 is inactive by the time its leftovers are looked at, so only
         # the wait knows that it outlasted it: the run fails for that, and
@@ -375,6 +417,15 @@ class StopTogether(unittest.TestCase):
         self.assertNotIn("job_result", stop2)
         self.assertFalse([event for event in self.events if event[0] == "journalctl"
                           and "UNIT=maki-attach@stop2.service" in event])
+
+    def test_an_inconclusive_mount_query_fails_the_stop_validation(self):
+        host = self.host
+        def inconclusive(argv, **options):
+            if argv[0] == "findmnt":
+                return subprocess.CompletedProcess(argv, 2)
+            return host(argv, **options)
+        with mock.patch.object(self, "host", inconclusive), self.assertRaisesRegex(RuntimeError, "findmnt exited 2"):
+            self.stop()
 
     def test_an_opener_that_never_holds_its_device_stops_before_any_stop(self):
         with self.assertRaisesRegex(RuntimeError, "did not start holding /dev/nbd0"):

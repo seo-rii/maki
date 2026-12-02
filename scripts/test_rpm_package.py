@@ -537,6 +537,14 @@ class RpmPackageTests(unittest.TestCase):
         owner = subprocess.run(["rpm", "-qf", "--queryformat", "%{NAME}", loader],
                                capture_output=True, text=True)
         architecture = subprocess.check_output(["rpm", "--eval", "%{_arch}"], text=True).strip()
+        # The native loader gate runs before inspecting the staged plugin.
+        if owner.returncode == 0:
+            error = self.build_failure("missing-entry.rpm", architecture=architecture, opt_out=False)
+            self.assertIn("plugin_init", error)
+        plugin_source = self.work / "plugin.c"
+        plugin_source.write_text("void *plugin_init(void) { return 0; }\n")
+        subprocess.run(["cc", "-shared", "-fPIC", "-Wl,-soname,libmaki_nbdkit.so",
+                        str(plugin_source), "-o", self.release / "libmaki_nbdkit.so"], check=True)
         output, command = self.builder_command("native.rpm", architecture=architecture)
         result = subprocess.run(command, cwd=ROOT, env=self.environment, capture_output=True, text=True)
         if owner.returncode:
