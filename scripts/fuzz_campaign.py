@@ -25,6 +25,7 @@ Only the standard library; Linux (os.waitid, os.wait4).
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -280,27 +281,36 @@ def asan_environment():
     return environment
 
 
-def parse_log(text):
-    """What a libFuzzer process printed: its seed, its last status line, its
-    final statistics (-print_final_stats=1) and the first error report."""
-    found = {}
-    seed = re.search(r"^INFO: Seed: (\d+)$", text, re.MULTILINE)
-    found["seed"] = int(seed.group(1)) if seed else None
-    statuses = STATUS.findall(text)
-    if statuses:
-        runs, event, cov, ft, inputs, size = statuses[-1]
-        found.update(last_status=event, runs=int(runs), cov=int(cov), ft=int(ft),
-                     corpus_inputs=int(inputs), corpus_size=size)
-    else:
-        found.update(last_status=None, runs=None, cov=None, ft=None, corpus_inputs=None,
-                     corpus_size=None)
-    inited = [status for status in statuses if status[1] == "INITED"]
-    found["inited_cov"] = int(inited[0][2]) if inited else None
-    for key, stat in FINAL_STATS.items():
-        value = re.search(rf"^stat::{stat}:\s+(\d+)$", text, re.MULTILINE)
-        found[key] = int(value.group(1)) if value else None
-    error = ERROR.search(text)
-    found["error"] = error.group(1).strip() if error else None
+def parse_log(lines):
+    """Read a worker log once, keeping its last status and first seed, INITED,
+    error and final statistics."""
+    found = dict.fromkeys(("seed", "last_status", "runs", "cov", "ft", "corpus_inputs",
+                           "corpus_size", "inited_cov", "inited_ft", "error", *FINAL_STATS))
+    if isinstance(lines, str):
+        lines = io.StringIO(lines)
+    for line in lines:
+        if line.startswith("#"):
+            status = STATUS.match(line)
+            if status:
+                runs, event, cov, ft, inputs, size = status.groups()
+                found.update(last_status=event, runs=int(runs), cov=int(cov), ft=int(ft),
+                             corpus_inputs=int(inputs), corpus_size=size)
+                if event == "INITED" and found["inited_cov"] is None:
+                    found.update(inited_cov=int(cov), inited_ft=int(ft))
+        if found["seed"] is None and line.startswith("INFO: Seed: "):
+            seed = re.match(r"^INFO: Seed: (\d+)$", line)
+            if seed:
+                found["seed"] = int(seed.group(1))
+        if line.startswith("stat::"):
+            for key, stat in FINAL_STATS.items():
+                if found[key] is None:
+                    value = re.match(rf"^stat::{stat}:\s+(\d+)$", line)
+                    if value:
+                        found[key] = int(value.group(1))
+        if found["error"] is None:
+            error = ERROR.match(line)
+            if error:
+                found["error"] = error.group(1).strip()
     return found
 
 
@@ -465,7 +475,8 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
             record["user_seconds"] = round(usage.ru_utime, 3)
             record["system_seconds"] = round(usage.ru_stime, 3)
             record["cpu_seconds"] = round(usage.ru_utime + usage.ru_stime, 3)
-            record.update(parse_log((out / record["log"]).read_text(errors="replace")))
+            with (out / record["log"]).open(errors="replace") as lines:
+                record.update(parse_log(lines))
             seconds = next_round(worker, record)
             if seconds is not None:
                 start(worker, seconds)
@@ -746,8 +757,10 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
         measured = run_group([str(binary), "-runs=0", *limits, str(corpus)],
                              out / "coverage.log", environment, interrupted)
     shutil.rmtree(merge_temp, ignore_errors=True)
-    attempts = len(MERGE_ATTEMPT.findall((out / "merge.log").read_text(errors="replace")))
-    found = parse_log((out / "coverage.log").read_text(errors="replace"))
+    with (out / "merge.log").open(errors="replace") as lines:
+        attempts = sum(1 for line in lines if MERGE_ATTEMPT.match(line))
+    with (out / "coverage.log").open(errors="replace") as lines:
+        found = parse_log(lines)
     inputs, size = files_in(corpus)
     seed_inputs, _ = files_in(Path(seeds))
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
@@ -758,12 +771,8 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
               "merge_exit": merged, "attempts": attempts,
               "artifacts": artifacts_in(out / "artifacts"),
               "coverage_exit": measured, "inputs": inputs, "bytes": size,
-              "cov": found["inited_cov"], "ft": None, "error": found["error"],
+              "cov": found["inited_cov"], "ft": found["inited_ft"], "error": found["error"],
               "interrupted": interrupted.is_set()}
-    inited = [status for status in STATUS.findall((out / "coverage.log").read_text(errors="replace"))
-              if status[1] == "INITED"]
-    if inited:
-        record["ft"] = int(inited[0][3])
     record["failures"] = merge_failures(record, planned)
     (out / "coverage.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record

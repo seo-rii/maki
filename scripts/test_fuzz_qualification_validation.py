@@ -641,6 +641,19 @@ class Run(Fixture):
             self.campaign.run(self.binary, "journal_scan", 1, 1, 5, 1, empty, self.root / "shard")
         self.assertEqual(self.calls_made(), [])
 
+    def test_log_parser_consumes_a_single_pass_iterator(self):
+        def lines():
+            yield from REAL_LOG.splitlines(True)
+            yield "#1 INITED cov: 7 ft: 8 corp: 1/1b\n"
+            yield "==42== ERROR: first\n"
+            yield "==87== ERROR: later\n"
+            yield "stat::peak_rss_mb: 1\n"
+
+        found = self.campaign.parse_log(lines())
+        self.assertEqual((found["inited_cov"], found["inited_ft"]), (2866, 5239))
+        self.assertEqual((found["last_status"], found["cov"]), ("INITED", 7))
+        self.assertEqual((found["error"], found["peak_rss_mb"]), ("==42== ERROR: first", 184))
+
     def test_the_final_statistics_of_a_real_run_are_read(self):
         # libFuzzer's output of `helper_sysfs` (libfuzzer-sys 0.4.13, cargo-fuzz 0.13.2).
         found = self.campaign.parse_log(REAL_LOG)
