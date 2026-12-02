@@ -31,7 +31,7 @@ impl ShardCatalog {
         self.shards.insert(shard)
     }
 
-    pub fn shard_indices(&self) -> impl Iterator<Item = u64> + '_ {
+    pub fn shard_indices(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
         self.shards.iter().copied()
     }
 
@@ -57,7 +57,7 @@ impl ShardCatalog {
 
     /// Largest encoded size of a catalog listing at most `shards` shards.
     pub fn max_encoded_len(shards: u64) -> u64 {
-        ENCODED_FIXED_BYTES + shards.saturating_mul(8)
+        ENCODED_FIXED_BYTES + shards.min(MAX_SHARDS) * 8
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, FormatError> {

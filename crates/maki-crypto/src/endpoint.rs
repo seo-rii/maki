@@ -181,6 +181,7 @@ struct Endpoint {
 struct Revalidation {
     /// No attempt starts before this time.
     not_before: Duration,
+    next_reference: usize,
     /// Spacing after the next inconclusive attempt.
     delay: Duration,
 }
@@ -189,6 +190,7 @@ impl Revalidation {
     fn new(config: &DispatchConfig) -> Self {
         Self {
             not_before: Duration::ZERO,
+            next_reference: 0,
             delay: config.validation_interval,
         }
     }
@@ -953,22 +955,38 @@ impl EndpointSet {
         if pending.is_empty() {
             return;
         }
-        let Some(reference) = self
-            .endpoints
-            .iter()
-            .find(|e| e.validated.load(Ordering::SeqCst) && e.breaker.would_allow())
-            .cloned()
-        else {
-            return;
-        };
         let now = self.clock.now();
         for endpoint in pending {
-            if now < endpoint.revalidation.lock().not_before {
-                continue;
-            }
-            if endpoint.validating.swap(true, Ordering::SeqCst) {
-                continue;
-            }
+            let reference = {
+                let mut retry = endpoint.revalidation.lock();
+                // A completing validator publishes its verdict before
+                // releasing the running flag. Read that flag first.
+                if now < retry.not_before
+                    || endpoint.validating.load(Ordering::SeqCst)
+                    || endpoint.validated.load(Ordering::SeqCst)
+                    || endpoint.rejected.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+                // A serving peer may fail only its validation RPCs, leaving
+                // its circuit closed. Give the next eligible peer a turn.
+                let Some((index, reference)) = self
+                    .endpoints
+                    .iter()
+                    .enumerate()
+                    .cycle()
+                    .skip(retry.next_reference)
+                    .take(self.endpoints.len())
+                    .find(|(_, peer)| {
+                        peer.validated.load(Ordering::SeqCst) && peer.breaker.would_allow()
+                    })
+                else {
+                    continue;
+                };
+                endpoint.validating.store(true, Ordering::SeqCst);
+                retry.next_reference = (index + 1) % self.endpoints.len();
+                reference.clone()
+            };
             // The validator is *invoked* here (its attempt is accounted
             // synchronously); only the resulting future runs in the
             // background.
@@ -981,7 +999,7 @@ impl EndpointSet {
                 })
             };
             let attempt = validator(
-                bounded(reference.clone(), true),
+                bounded(reference, true),
                 bounded(endpoint.clone(), false),
                 context.clone(),
             );

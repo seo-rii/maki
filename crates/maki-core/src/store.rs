@@ -948,6 +948,11 @@ impl SlotStore {
         &self.geometry
     }
 
+    pub(crate) fn has_shard_for_unit(&self, unit: u64) -> bool {
+        self.shards
+            .contains_key(&self.geometry.shard_of_unit(unit).0)
+    }
+
     /// Number of cataloged shards.
     pub fn shard_count(&self) -> usize {
         self.shards.len()

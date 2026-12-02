@@ -523,3 +523,27 @@ async fn large_advertised_self_test_batches_fit_single_rpc_byte_capacity() {
     );
     assert_eq!(set.global_inflight(), (0, 0));
 }
+
+#[tokio::test]
+async fn inconclusive_validation_tries_another_serving_reference() {
+    let clock = Arc::new(ManualClock::new());
+    let first = Gated::new();
+    first.malformed_decrypt.store(true, Ordering::SeqCst);
+    let set = EndpointSet::with_quarantine(
+        vec![
+            ("first".into(), first, true),
+            ("second".into(), Gated::new(), true),
+            ("candidate".into(), Gated::new(), false),
+        ],
+        Some(validator()),
+        cfg(),
+        clock.clone(),
+    );
+    set.encrypt_batch(&ctx(), &input()).await.unwrap();
+    settle().await;
+    assert!(!set.endpoint_status()[2].validated);
+    clock.advance(Duration::from_secs(2));
+    set.encrypt_batch(&ctx(), &input()).await.unwrap();
+    settle().await;
+    assert!(set.endpoint_status()[2].validated);
+}

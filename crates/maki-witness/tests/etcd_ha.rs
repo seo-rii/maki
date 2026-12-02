@@ -19,7 +19,6 @@ fn encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-#[cfg(all(unix, feature = "etcd-qualification"))]
 fn inspect() -> Request {
     Request {
         authorization: None,
@@ -179,6 +178,33 @@ fn range(state: &CanonicalState, revision: u64) -> Value {
         "kvs": [{"key": encode(b"/maki/witness/test"), "value": encode(&state.encode().unwrap()), "mod_revision": revision.to_string()}],
         "count": "1"
     })
+}
+
+#[test]
+fn inspect_checks_preconditions_on_the_linearizable_record() {
+    let credentials = Credentials::new();
+    let state = CanonicalState::initial(IDENTITY).unwrap();
+    let (address, requests, worker) = gateway(&credentials, vec![Some(range(&state, 1)); 4]);
+    let store = EtcdStore::open(credentials.options(address)).unwrap();
+    let mut request = inspect();
+    request.expected = Some(state.record().clone());
+    assert_eq!(
+        store.handle(Role::Writer, &request).unwrap(),
+        *state.record()
+    );
+    request.expected.as_mut().unwrap().fence += 1;
+    assert!(store.handle(Role::Writer, &request).is_err());
+    request.expected = None;
+    request.authorization =
+        Some(maki_backing::remote_witness::SessionAuthorization::from_bytes([1; 32]));
+    assert_eq!(
+        store.handle(Role::Writer, &request).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    worker.join().unwrap();
+    assert!(requests
+        .into_iter()
+        .all(|(path, _)| path.contains("/v3/kv/range")));
 }
 
 #[test]
@@ -1303,5 +1329,38 @@ mod quorum {
             "the read-only view sent more than inspections"
         );
         drop(frontend);
+    }
+}
+
+#[test]
+fn enrollment_requires_evidence_of_an_existing_key_to_report_a_conflict() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    for (transaction, kind) in [
+        (json!({"succeeded":"yes"}), std::io::ErrorKind::InvalidData),
+        (json!({}), std::io::ErrorKind::InvalidData),
+        (
+            json!({"responses":[{"response_range":{}}]}),
+            std::io::ErrorKind::InvalidData,
+        ),
+        (
+            json!({"responses":[{"response_range":range(&initial, 1)}]}),
+            std::io::ErrorKind::AlreadyExists,
+        ),
+    ] {
+        let mut transaction = transaction;
+        transaction["header"] = json!({"cluster_id":"42"});
+        let (address, _requests, worker) = gateway(
+            &credentials,
+            vec![
+                Some(json!({"header":{"cluster_id":"42"},"count":"0"})),
+                Some(transaction),
+            ],
+        );
+        let error = EtcdStore::create(credentials.options(address), IDENTITY)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), kind);
+        worker.join().unwrap();
     }
 }

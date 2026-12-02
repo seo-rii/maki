@@ -216,8 +216,12 @@ a release candidate as a GitHub pre-release. It runs only when a maintainer
 dispatches it (`workflow_dispatch`) on `main`, with the tag to create:
 
 ```bash
-gh workflow run release.yml --ref main -f tag=v0.1.0-rc.1
-gh run watch "$(gh run list --workflow release.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+set -e
+run_id="$(gh api --method POST 'repos/{owner}/{repo}/actions/workflows/release.yml/dispatches' \
+  -H 'X-GitHub-Api-Version: 2022-11-28' -f ref=main -f 'inputs[tag]=v0.1.0-rc.1' \
+  -F return_run_details=true --jq '.workflow_run_id')"
+test -n "$run_id"
+gh run watch "$run_id" --exit-status
 ```
 
 The Actions tab's "Run workflow" button does the same. The tag must be

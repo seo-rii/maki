@@ -284,3 +284,18 @@ fn xts_refuses_identical_key_halves() {
     keys.insert("distinct", (0..64u8).collect());
     AesXtsProvider::new(&keys, "distinct", 4096, "xts-v1").unwrap();
 }
+
+#[tokio::test]
+async fn local_batch_byte_limits_can_carry_each_declared_unit() {
+    for (size, limit) in [(4096, 64 << 20), ((64 << 20) + 16, (64 << 20) + 16)] {
+        let gcm = AesGcmSivProvider::new(&keys(), "vol-key", size, "profile").unwrap();
+        let xts = AesXtsProvider::new(&keys(), "xts-key", size, "profile").unwrap();
+        for caps in [
+            gcm.capabilities().await.unwrap(),
+            xts.capabilities().await.unwrap(),
+        ] {
+            assert_eq!(caps.supported_plaintext_sizes, [size]);
+            assert_eq!(caps.batch.max_bytes, limit);
+        }
+    }
+}

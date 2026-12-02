@@ -110,11 +110,7 @@ impl Inner {
             capacity as u64 > per_unit && self.padded_units.len() as u64 > vacant_after_insert
         });
         if let Some((capacity, unit)) = to_compact {
-            let entry = self.map.get_mut(&unit).expect("padded unit exists");
-            let compact = entry.data.duplicate();
-            self.bytes = self.bytes - capacity as u64 + compact.capacity() as u64;
-            self.padded_units.pop_last();
-            entry.data = Arc::new(compact);
+            self.compact_read_unit(capacity, unit);
         }
 
         let capacity = data.capacity() as u64;
@@ -125,6 +121,50 @@ impl Inner {
             data.duplicate()
         } else {
             data
+        }
+    }
+
+    fn compact_read_unit(&mut self, capacity: usize, unit: u64) {
+        let entry = self.map.get_mut(&unit).expect("padded unit exists");
+        let compact = entry.data.duplicate();
+        self.bytes = self.bytes - capacity as u64 + compact.capacity() as u64;
+        self.padded_units.remove(&(capacity, unit));
+        entry.data = Arc::new(compact);
+    }
+
+    /// Keep the longest prefix of recent entries that can fit after reclaiming
+    /// provider padding. Evict older entries before copying any retained data.
+    fn shrink_to_budget(&mut self) {
+        if self.bytes <= self.max_bytes || self.padded_units.is_empty() {
+            self.make_room(0);
+            return;
+        }
+        let padding: u64 = self
+            .padded_units
+            .iter()
+            .map(|&(capacity, unit)| (capacity - self.map[&unit].data.len()) as u64)
+            .sum();
+        let mut required = self.bytes - padding;
+        while required > self.max_bytes {
+            let (_, &unit) = self
+                .recency
+                .first_key_value()
+                .expect("entries exceed budget");
+            let data = &self.map[&unit].data;
+            let charge = if self.padded_units.contains(&(data.capacity(), unit)) {
+                data.len()
+            } else {
+                data.capacity()
+            };
+            required -= charge as u64;
+            self.remove(unit);
+        }
+        while self.bytes > self.max_bytes {
+            let &(capacity, unit) = self
+                .padded_units
+                .last()
+                .expect("remaining padding exceeds budget");
+            self.compact_read_unit(capacity, unit);
         }
     }
 
@@ -303,7 +343,7 @@ impl VersionedLruCache {
             inner.clear();
             inner.map.shrink_to_fit();
         } else {
-            inner.make_room(0);
+            inner.shrink_to_budget();
         }
     }
 
