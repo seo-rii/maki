@@ -515,7 +515,7 @@ class RunAndFinish(unittest.TestCase):
 
         def poweroff(*args, **options):
             self.assertEqual(options["host_timeout"], 2)
-            clock.sleep(2)
+            clock.sleep(1.75)
             return 255
 
         with quiet(), mock.patch.object(self.driver, "qemu_pid", return_value=345), \
