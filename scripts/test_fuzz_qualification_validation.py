@@ -1653,6 +1653,29 @@ class Summary(unittest.TestCase):
                 self.assertTrue(summary["targets"][0]["qualified"])
                 self.assertIn("expected a JSON object", summary["unreadable"][0])
 
+    def test_incomplete_objects_leave_other_target_verdicts_available(self):
+        for folder, filename, missing in (
+                ("stats/fuzz-stats-witness_etcd-1", "shard.json", "artifacts"),
+                ("stats/fuzz-stats-witness_etcd-1", "shard.json", "binary_sha256"),
+                ("coverage/fuzz-coverage-witness_etcd", "coverage.json", "merge_exit"),
+                ("coverage/fuzz-coverage-witness_etcd", "coverage.json", "bytes")):
+            path = self.root / folder / filename
+            original = path.read_text()
+            record = json.loads(original)
+            del record[missing]
+            with self.subTest(missing=missing):
+                path.write_text(json.dumps(record))
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertTrue(summary["targets"][0]["qualified"])
+                self.assertIn(str(path), summary["unreadable"][0])
+                self.assertIn(missing, campaign().markdown(summary))
+            path.write_text(original)
+        self.shard("witness_etcd", 1, workers=[{}])
+        self.assertTrue(self.summarize()["unreadable"])
+        self.shard("witness_etcd", 1, artifacts=[{"kind": "crash"}])
+        self.assertTrue(self.summarize()["unreadable"])
+
     def test_a_plan_without_targets_does_not_qualify(self):
         self.plan = dict(self.plan, targets=[])
         summary = self.summarize()
