@@ -174,6 +174,11 @@ pub fn encode_record_parts(
     unit_index: u64,
     payload: &[u8],
 ) -> Result<Vec<u8>, FormatError> {
+    if sequence == u64::MAX {
+        return Err(FormatError::Invalid(
+            "journal sequence has no representable successor".into(),
+        ));
+    }
     if payload.len() > MAX_PAYLOAD as usize {
         return Err(FormatError::Invalid(format!(
             "journal payload length {} exceeds maximum {MAX_PAYLOAD}",
