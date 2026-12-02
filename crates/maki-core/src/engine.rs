@@ -997,11 +997,10 @@ impl Engine {
             return 0;
         }
         let unit = self.unit_size();
-        // Only the offset within the first unit matters. Use a wider intermediate
-        // so even the rounded-up cost of an out-of-volume request cannot wrap.
-        let unit = u128::from(unit);
-        let span = u128::from(offset) % unit + len as u128;
-        u64::try_from(span.div_ceil(unit) * unit).unwrap_or(u64::MAX)
+        // Only the offset within the first unit matters. If the span or its
+        // rounded charge exceeds u64, the largest representable charge suffices.
+        let span = (offset % unit).saturating_add(len as u64);
+        span.div_ceil(unit).saturating_mul(unit)
     }
 
     fn unit_size(&self) -> u64 {
