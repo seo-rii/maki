@@ -855,6 +855,8 @@ def validate_evidence(record, name):
             require_fields(worker, ("worker", "cpu_seconds"))
     else:
         require_fields(record, ("merge_exit", "coverage_exit", "cov"))
+        if record.get("inputs") is not None and type(record.get("bytes")) is not int:
+            raise ValueError("expected integer bytes for the merged corpus")
     artifacts = record.get("artifacts", [])
     if not isinstance(artifacts, list):
         raise ValueError("expected an artifacts array")

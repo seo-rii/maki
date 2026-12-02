@@ -1545,7 +1545,8 @@ class Summary(unittest.TestCase):
         for folder, filename, missing in (
                 ("stats/fuzz-stats-witness_etcd-1", "shard.json", "artifacts"),
                 ("stats/fuzz-stats-witness_etcd-1", "shard.json", "binary_sha256"),
-                ("coverage/fuzz-coverage-witness_etcd", "coverage.json", "merge_exit")):
+                ("coverage/fuzz-coverage-witness_etcd", "coverage.json", "merge_exit"),
+                ("coverage/fuzz-coverage-witness_etcd", "coverage.json", "bytes")):
             path = self.root / folder / filename
             original = path.read_text()
             record = json.loads(original)
