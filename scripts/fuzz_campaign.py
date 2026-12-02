@@ -236,13 +236,14 @@ def plan(selection, cpu_hours, shard_hours, max_parallel, workers=WORKERS, avail
     if minutes > JOB_MINUTES - 20:
         fail(f"a shard of {wall_seconds} s needs a {minutes}-minute step, "
              f"beyond a {JOB_MINUTES}-minute job")
+    jobs = len(targets) * shards
+    if jobs > MAX_JOBS:
+        fail(f"{jobs} shards, beyond the {MAX_JOBS} jobs of one matrix: "
+             "select fewer targets or raise shard_hours")
     matrix = [{"target": target, "shard": shard, "shards": shards, "cpu_seconds": cpu_seconds,
                "wall_seconds": wall_seconds, "workers": workers, "max_len": max_len(target),
                "minutes": minutes}
               for target in targets for shard in range(1, shards + 1)]
-    if len(matrix) > MAX_JOBS:
-        fail(f"{len(matrix)} shards, beyond the {MAX_JOBS} jobs of one matrix: "
-             "select fewer targets or raise shard_hours")
     return {"targets": targets, "cpu_hours": cpu_hours, "shard_hours": shard_hours,
             "workers": workers, "shards": shards, "cpu_seconds": cpu_seconds,
             "wall_seconds": wall_seconds, "max_parallel": max_parallel, "matrix": matrix}

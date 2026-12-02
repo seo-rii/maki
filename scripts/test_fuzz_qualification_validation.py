@@ -289,6 +289,12 @@ class Plan(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     module.plan(*arguments)
 
+    def test_rejected_plans_do_not_build_matrix_entries(self):
+        module = campaign()
+        with unittest.mock.patch.object(module, "max_len", side_effect=AssertionError("allocated row")):
+            with self.assertRaisesRegex(SystemExit, "beyond"):
+                module.plan("all", 1000, 1, 4)
+
     def test_target_names_are_safe_in_artifact_names_and_patterns(self):
         module = campaign()
         with self.assertRaises(SystemExit):
