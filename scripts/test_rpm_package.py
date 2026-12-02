@@ -621,6 +621,12 @@ class RpmPackageTests(unittest.TestCase):
         self.assertIn("* Mon Jan 01 1990 ", query(package, "[* %{CHANGELOGTIME:day} %{CHANGELOGNAME}\n]"))
         self.assertEqual(query(package, "%{BUILDTIME}"), "631152000")
 
+    def test_unrepresentable_rpm_timestamps_are_refused(self):
+        for epoch in ("4294967296", "4294967295"):
+            with self.subTest(epoch=epoch):
+                self.environment["SOURCE_DATE_EPOCH"] = epoch
+                self.assertIn("32-bit timestamp", self.build_failure("too-late.rpm"))
+
     def test_output_cannot_replace_a_required_release_input(self):
         for name in RELEASE_NAMES:
             original = (self.release / name).read_bytes()
