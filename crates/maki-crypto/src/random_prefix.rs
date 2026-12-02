@@ -129,9 +129,11 @@ impl RandomPrefixProvider {
                 self.caps.crypto_compatibility_id, context.crypto_compatibility_id
             )));
         }
-        let mut translated = context.clone();
-        translated.crypto_compatibility_id = self.inner_compatibility_id.clone();
-        Ok(translated)
+        Ok(CryptoContext {
+            volume_uuid: context.volume_uuid,
+            format_version: context.format_version,
+            crypto_compatibility_id: self.inner_compatibility_id.clone(),
+        })
     }
 
     fn validate_batch(&self, count: usize, bytes: u64) -> Result<(), CryptoError> {

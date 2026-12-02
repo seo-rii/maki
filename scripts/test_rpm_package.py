@@ -405,8 +405,8 @@ class RpmPackageTests(unittest.TestCase):
     def test_scriptlets_create_users_and_directories_and_never_touch_a_service(self):
         package = self.build()
         post = scriptlet(package, "POSTIN")
-        self.assertIn("systemd-sysusers /usr/lib/sysusers.d/maki.conf", post)
-        self.assertIn("systemd-tmpfiles --create /usr/lib/tmpfiles.d/maki.conf", post)
+        self.assertIn("systemd-sysusers maki.conf", post)
+        self.assertIn("systemd-tmpfiles --create maki.conf", post)
         self.assertIn("daemon-reload", post)
         self.assertIn("daemon-reload", scriptlet(package, "POSTUN"))
         self.assertRegex(scriptlet(package, "POSTUN"), r'"\$1" -eq 0', "reload only on erase")
@@ -621,6 +621,12 @@ class RpmPackageTests(unittest.TestCase):
         self.assertIn("* Mon Jan 01 1990 ", query(package, "[* %{CHANGELOGTIME:day} %{CHANGELOGNAME}\n]"))
         self.assertEqual(query(package, "%{BUILDTIME}"), "631152000")
 
+    def test_unrepresentable_rpm_timestamps_are_refused(self):
+        for epoch in ("4294967296", "4294967295"):
+            with self.subTest(epoch=epoch):
+                self.environment["SOURCE_DATE_EPOCH"] = epoch
+                self.assertIn("32-bit timestamp", self.build_failure("too-late.rpm"))
+
     def test_output_cannot_replace_a_required_release_input(self):
         for name in RELEASE_NAMES:
             original = (self.release / name).read_bytes()
@@ -640,6 +646,23 @@ class RpmPackageTests(unittest.TestCase):
         self.build()
         self.assertEqual(previous.read_bytes(), b"previous package")
         self.assertEqual(query(output, "%{NAME}"), "maki")
+
+    def test_closed_output_after_rpmbuild_does_not_fail_publication(self):
+        output, command = self.builder_command("pipe.rpm", extra=["--no-autoreq"])
+        with subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as build:
+            # rpmbuild prints its target banner before the builder prints the final path.
+            self.assertTrue(build.stdout.readline())
+            build.stdout.close()
+            error = build.stderr.read()
+            self.assertEqual(build.wait(), 0, error)
+        self.assertEqual(query(output, "%{NAME}"), "maki")
+
+    def test_builds_with_a_space_in_the_temporary_directory(self):
+        directory = self.work / "RPM staging"
+        directory.mkdir()
+        self.environment["TMPDIR"] = str(directory)
+        self.assertEqual(query(self.build(), "%{NAME}"), "maki")
 
     def test_build_succeeds_with_restrictive_caller_umask(self):
         package = self.build(umask=0o077)

@@ -193,7 +193,10 @@ kernel's page size (4096 on x86_64); 4096 by default.
 .SS Overrides
 Each of these options replaces one attachment setting.
 .BR attach ", " detach ", " recover ", " cleanup " and " grow
-accept them;
+accept them, except that
+.B \-\-fs-uuid
+is accepted only by
+.BR attach " and " grow .
 .B verify
 and
 .B recover-failed-start

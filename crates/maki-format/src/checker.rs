@@ -113,7 +113,20 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
     let cat_ab = AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B).with_max_len(
         ShardCatalog::max_encoded_len(superblock.geometry.num_shards()),
     );
-    let (catalog, copies) = cat_ab.load_with_copy_count::<ShardCatalog>(backing)?;
+    let shard_limit = superblock.geometry.num_shards();
+    let (catalog, copies) = cat_ab.load_with_copy_count_by::<ShardCatalog, _>(
+        backing,
+        |bytes| {
+            let catalog = ShardCatalog::decode(bytes)?;
+            Ok((catalog.generation(), catalog))
+        },
+        |catalog| {
+            catalog
+                .shard_indices()
+                .next_back()
+                .is_none_or(|last| last < shard_limit)
+        },
+    )?;
     let catalog = match catalog {
         Some(c) => c,
         None => {

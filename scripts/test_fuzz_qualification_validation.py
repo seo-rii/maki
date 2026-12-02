@@ -279,7 +279,7 @@ class Plan(unittest.TestCase):
         module = campaign()
         for arguments in (("nope", "24", "5", "16"), ("all;rm", "24", "5", "16"),
                           ("", "24", "5", "16"), ("all", "0", "5", "16"), ("all", "-1", "5", "16"),
-                          ("all", "nan", "5", "16"), ("all", "inf", "5", "16"),
+                          ("all", "24", "0.0001", "16"), ("all", "nan", "5", "16"), ("all", "inf", "5", "16"),
                           ("all", "24", "6", "16"), ("all", "24", "0", "16"),
                           ("all", "24", "5", "21"), ("all", "24", "5", "0"),
                           ("all", "24", "5", "2.5"), ("all", "24", "5", "x"),
@@ -288,6 +288,12 @@ class Plan(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 with self.assertRaises(SystemExit):
                     module.plan(*arguments)
+
+    def test_rejected_plans_do_not_build_matrix_entries(self):
+        module = campaign()
+        with unittest.mock.patch.object(module, "max_len", side_effect=AssertionError("allocated row")):
+            with self.assertRaisesRegex(SystemExit, "beyond"):
+                module.plan("all", 1000, 1, 4)
 
     def test_target_names_are_safe_in_artifact_names_and_patterns(self):
         module = campaign()
@@ -1510,6 +1516,16 @@ class Summary(unittest.TestCase):
         summary = self.summarize()
         self.assertFalse(summary["qualified"])
         self.assertEqual(summary["unreadable"], ["the build job's record (SHA256SUMS) is missing"])
+
+    def test_non_object_records_keep_the_other_targets_results(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        for data in ("null", "[]", "true"):
+            with self.subTest(data=data):
+                path.write_text(data)
+                summary = self.summarize()
+                self.assertFalse(summary["qualified"])
+                self.assertTrue(summary["targets"][0]["qualified"])
+                self.assertIn("expected a JSON object", summary["unreadable"][0])
 
     def test_a_plan_without_targets_does_not_qualify(self):
         self.plan = dict(self.plan, targets=[])
