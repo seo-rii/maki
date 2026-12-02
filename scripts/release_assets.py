@@ -8,10 +8,13 @@ assemble       verify both bundles, give the assets their release names,
 state          report whether a release (draft, pre-release, release) and a tag exist
 uploaded       compare the draft's uploaded assets with the local ones
 
-Only the standard library; runs on Python 3.9 (RHEL 9) and later.
+Requires Python 3.11 for check-tag and assemble, which read Cargo.toml.
+The remaining commands, including rpm-manifest on RHEL 9, run on Python 3.9.
+All commands use only the standard library.
 """
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -44,7 +47,10 @@ def sha256(path):
 
 
 def workspace_version(cargo_toml):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        fail("check-tag and assemble require Python 3.11 or later to read Cargo.toml")
 
     try:
         version = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
@@ -198,6 +204,9 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     for actual, expected, what in checks:
         if actual != expected:
             fail(f"{what} is {actual!r}, expected {expected!r}")
+    expected_version = rf"{re.escape(version)}~rc\+rev[1-9][0-9]*\.git{commit[:12]}"
+    if not isinstance(package_version, str) or not re.fullmatch(expected_version, package_version):
+        fail(f"package version {package_version!r} does not identify {version} at {commit}")
     if not rpm_label:
         fail("the RPM bundle does not record its distribution tag (%{dist})")
     label = tag[1:]
@@ -214,13 +223,6 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     sources = {"deb": deb_bundle / deb, "deb_manifest": deb_bundle / "manifest.json",
                "rpm": rpm_bundle / rpm, "rpm_manifest": rpm_bundle / "manifest.json",
                "source": deb_bundle / source}
-    output.mkdir(parents=True)
-    hashes = {}
-    for key, name in names.items():
-        shutil.copyfile(sources[key], output / name)
-        hashes[name] = sha256(output / name)
-    (output / "SHA256SUMS").write_text("".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)),
-                                       encoding="utf-8")
     values = dict(
         names, tag=tag, label=label, commit=commit, repository=repository, version=package_version,
         rpm_release=rpm_manifest_["package"].get("release", ""),
@@ -235,7 +237,26 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
         rendered = string.Template(template.read_text(encoding="utf-8")).substitute(values)
     except (KeyError, ValueError) as error:
         fail(f"cannot render {template}: {error}")
-    notes.write_text(rendered, encoding="utf-8")
+    # Claim each path exclusively and roll back our files on any publication error.
+    with ExitStack() as rollback:
+        output.mkdir(parents=True)
+        rollback.callback(output.rmdir)
+        hashes = {}
+        for key, name in names.items():
+            target = output / name
+            with target.open("xb") as destination:
+                rollback.callback(target.unlink)
+                with sources[key].open("rb") as source_file:
+                    shutil.copyfileobj(source_file, destination)
+            hashes[name] = sha256(target)
+        sums = output / "SHA256SUMS"
+        with sums.open("x", encoding="utf-8") as listing:
+            rollback.callback(sums.unlink)
+            listing.writelines(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
+        with notes.open("x", encoding="utf-8") as note_file:
+            rollback.callback(notes.unlink)
+            note_file.write(rendered)
+        rollback.pop_all()
     for name in sorted(names.values()) + ["SHA256SUMS"]:
         print(output / name)
 

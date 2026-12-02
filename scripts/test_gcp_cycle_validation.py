@@ -8,6 +8,7 @@ import os
 import pathlib
 import shlex
 import subprocess
+import shutil
 import sys
 import tempfile
 import unittest
@@ -111,7 +112,7 @@ class CycleBoundaryContracts(unittest.TestCase):
             guest_config="/mnt/maki-data/config.toml",
             guest_plugin="/opt/maki/libmaki_nbdkit.so", guest_maki="/opt/maki/maki")
 
-    def run_local_campaign(self, cycles, profile):
+    def run_local_campaign(self, cycles, profile, alter=None):
         args = self.campaign_args(cycles, profile)
         client = MemoryNbd()
         launches, resets = [], []
@@ -146,6 +147,8 @@ class CycleBoundaryContracts(unittest.TestCase):
             def expect(event, timeout):
                 value = events.pop(0)
                 self.assertEqual(value["event"], event)
+                if alter:
+                    alter(event, value)
                 return value
 
             process = mock.Mock(cycle=cycle)
@@ -184,6 +187,18 @@ class CycleBoundaryContracts(unittest.TestCase):
         ledger = args.output / "host-acks.jsonl"
         self.assertEqual(len(ledger.read_text().splitlines()), cycles)
         self.assertEqual(self.host.load_ledger(ledger, profile)["cycle"], cycles - 1)
+
+    def test_readback_and_verification_require_integer_wire_types(self):
+        for frame, key, wrong in (("readback", "generation", False), ("verified", "generation", False),
+                                  ("verified", "count", 16.0)):
+            with self.subTest(frame=frame, key=key):
+                def alter(event, record):
+                    if event == frame:
+                        record[key] = wrong
+                with self.assertRaisesRegex(ValueError, "wrong generation|incomplete readback"):
+                    self.run_local_campaign(2, "v2", alter)
+                shutil.rmtree(self.campaign_args(2, "v2").output)
+
 
     def test_prior_campaign_blocks_cannot_verify_an_ack_from_this_run(self):
         for profile in ("v2", "v3-discard"):

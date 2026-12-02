@@ -359,7 +359,8 @@ class ReleaseCandidates(DocumentTest):
 
     def test_no_document_says_there_is_no_tagged_release(self):
         workflow = RELEASE_WORKFLOW.read_text()
-        self.has(workflow, "--prerelease", "release.yml")
+        self.has(workflow, "-F prerelease=true", "release.yml")
+        self.lacks(workflow, "-F prerelease=false", "release.yml")
         self.has(workflow, "v<workspace version>-rc.<n>", "release.yml")
         version, = re.findall(r'(?ms)^\[workspace\.package\]\n.*?^version = "([^"]+)"$',
                               (ROOT / "Cargo.toml").read_text())

@@ -94,8 +94,7 @@ impl Default for SchedulerConfig {
 /// Observability (SPEC §40 `maki_crypto_pending_*`).
 #[derive(Default)]
 pub struct SchedulerStats {
-    pending_items: AtomicU64,
-    pending_bytes: AtomicU64,
+    pending: parking_lot::Mutex<(u64, u64)>,
     batches: AtomicU64,
     batched_items: AtomicU64,
     coalesced_batches: AtomicU64,
@@ -104,8 +103,13 @@ pub struct SchedulerStats {
 }
 
 impl SchedulerStats {
+    /// Queued items and resident bytes from the same observation.
+    pub fn pending(&self) -> (u64, u64) {
+        *self.pending.lock()
+    }
+
     pub fn pending_items(&self) -> u64 {
-        self.pending_items.load(Ordering::SeqCst)
+        self.pending().0
     }
 
     /// Provider calls dispatched and not yet answered (SPEC §40
@@ -115,7 +119,7 @@ impl SchedulerStats {
     }
 
     pub fn pending_bytes(&self) -> u64 {
-        self.pending_bytes.load(Ordering::SeqCst)
+        self.pending().1
     }
 
     /// Provider calls made.
@@ -187,12 +191,9 @@ struct PendingCharge {
 
 impl Drop for PendingCharge {
     fn drop(&mut self) {
-        self.stats
-            .pending_items
-            .fetch_sub(self.items, Ordering::SeqCst);
-        self.stats
-            .pending_bytes
-            .fetch_sub(self.bytes, Ordering::SeqCst);
+        let mut pending = self.stats.pending.lock();
+        pending.0 -= self.items;
+        pending.1 -= self.bytes;
     }
 }
 
@@ -482,8 +483,11 @@ impl<I: UnitIndexed + Send + 'static, O: Send + 'static> Lane<I, O> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let count = items.len() as u64;
-        stats.pending_items.fetch_add(count, Ordering::SeqCst);
-        stats.pending_bytes.fetch_add(bytes, Ordering::SeqCst);
+        {
+            let mut pending = stats.pending.lock();
+            pending.0 += count;
+            pending.1 += bytes;
+        }
         let group = Group {
             context: context.clone(),
             items,
@@ -725,6 +729,11 @@ fn deliver<O>(
 ) {
     match result {
         Ok(out) if out.len() == items => {
+            if replies.len() == 1 {
+                let reply = replies.into_iter().next().expect("one caller");
+                let _ = reply.send(Ok(out));
+                return;
+            }
             let mut out = out.into_iter();
             for (len, reply) in lengths.into_iter().zip(replies) {
                 let part: Vec<O> = out.by_ref().take(len).collect();
@@ -964,7 +973,7 @@ impl CryptoProvider for BatchScheduler {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        let mut caps = self.inner.capabilities().await?;
+        let mut caps = self.inner_caps().await?.clone();
         let decrypt_unit = u64::from(self.decrypt_unit_size(&caps)?);
         // Both lanes admit whole groups. The decrypt lane charges a fixed
         // logical size and must hold each unit's worst-case ciphertext.
@@ -1088,6 +1097,17 @@ impl CryptoProvider for BatchScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_caller_receives_the_provider_result_buffer() {
+        let out: Vec<_> = (0..117u64).collect();
+        let pointer = out.as_ptr();
+        let (reply, mut receiver) = oneshot::channel();
+        deliver(Ok(out), 117, vec![117], vec![reply]);
+        let received = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(received.len(), 117);
+        assert_eq!(received.as_ptr(), pointer);
+    }
 
     struct CountedUnit(Arc<AtomicU64>);
 

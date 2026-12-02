@@ -144,7 +144,7 @@ has the procedure.
 
 ## Builds and tests
 
-`SOURCE_DATE_EPOCH` is required, 1990-01-01 or later: the build time, every
+`SOURCE_DATE_EPOCH` is required, from 1990-01-01 through 2106-02-06 UTC. The build time, every
 file time and the changelog entry come from it, and rpm cannot date a
 changelog entry before 1990 (it reports "bad date in %changelog" and still
 writes a package without the entry). The build is reproducible for a given

@@ -673,14 +673,15 @@ def campaign(args):
                 validate_resource_identity(baseline, current_resources)
                 if cycle:
                     readback = process.expect("readback", args.timeout)
-                    if readback.get("generation") != cycle - 1:
+                    if type(readback.get("generation")) is not int or readback["generation"] != cycle - 1:
                         raise ValueError("guest read back the wrong generation")
                     expected = (expected_discard_manifest(cycle - 1, token)["final"]
                                 if args.profile == "v3-discard" else expected_records(cycle - 1, token))
                     actual = readback.get("manifest") if args.profile == "v3-discard" else readback.get("records")
                     verify_readbacks(expected, actual)
                     verified = process.expect("verified", args.timeout)
-                    if verified.get("generation") != cycle - 1 or verified.get("count") != 16:
+                    if (type(verified.get("generation")) is not int or verified["generation"] != cycle - 1
+                            or type(verified.get("count")) is not int or verified["count"] != 16):
                         raise ValueError("incomplete readback verification")
                     entry["verified_generation"] = cycle - 1
                     entry["verified_units"] = 16

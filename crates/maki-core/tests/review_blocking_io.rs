@@ -511,3 +511,21 @@ async fn cancelled_freshness_work_retains_admission_before_other_callbacks() {
     assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0; 1024]);
     assert_eq!(engine.stats().await.admission_slots, 0);
 }
+
+#[tokio::test]
+async fn sparse_reads_check_the_snapshot_independently_of_its_length() {
+    let backing = backing();
+    let engine = Engine::attach(
+        backing.clone(),
+        Arc::new(FakeCryptoProvider::new(1024)),
+        options(),
+    )
+    .await
+    .unwrap();
+    engine.stop_checkpoint_worker().await;
+    for len in [1024, 4096, 16384] {
+        backing.freshness_calls.store(0, Ordering::SeqCst);
+        assert_eq!(engine.read(0, len).await.unwrap(), vec![0; len]);
+        assert_eq!(backing.freshness_calls.load(Ordering::SeqCst), 2);
+    }
+}

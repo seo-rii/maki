@@ -99,7 +99,9 @@ impl Drop for BreakerPermit<'_> {
 }
 
 impl CircuitBreaker {
-    pub fn new(config: BreakerConfig, clock: Arc<dyn Clock>) -> Self {
+    /// A zero half-open limit supplied directly uses one recovery slot.
+    pub fn new(mut config: BreakerConfig, clock: Arc<dyn Clock>) -> Self {
+        config.half_open_max_requests = config.half_open_max_requests.max(1);
         let open_duration = config.open_initial;
         Self {
             config,

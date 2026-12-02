@@ -75,12 +75,12 @@ fail-closed privileged helper for NBD, LVM, XFS, and workload recovery.
 %build
 
 %install
-cp -pR %{maki_stage}/. %{buildroot}/
+cp -pR "%{maki_stage}/." "%{buildroot}/"
 
 %post
 set -e
-systemd-sysusers /usr/lib/sysusers.d/maki.conf
-systemd-tmpfiles --create /usr/lib/tmpfiles.d/maki.conf
+systemd-sysusers maki.conf
+systemd-tmpfiles --create maki.conf
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
 fi

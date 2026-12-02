@@ -174,13 +174,12 @@ impl NbdAdapter {
         #[cfg(not(unix))]
         let _ = (&crypto_stats, &endpoints, &nbd_socket); // only the Unix control socket reports them
 
-        // The engine's request bound is `nbd.maximum_io` (see
-        // `daemon::engine_options`, validated as a wire-sized value);
-        // advertise and validate at the same value.
+        // Configuration validates the admission cost at nbd.minimum_io,
+        // which may align requests more strictly than the device block size.
         let block_sizes = (
             config.nbd.minimum_io,
             config.nbd_preferred_io(),
-            engine.max_request_bytes().min(u32::MAX as u64) as u32,
+            config.nbd.maximum_io.0 as u32,
         );
 
         let admission = Arc::new(crate::drain::DrainGate::default());
