@@ -217,7 +217,7 @@ impl EtcdStore {
                 .http1_only()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .pool_max_idle_per_host(0)
+                .pool_max_idle_per_host(1)
                 .resolve(
                     base.host_str().expect("validated endpoint host"),
                     endpoint.address,
@@ -371,7 +371,6 @@ impl EtcdStore {
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::CONNECTION, "close")
             .body(bytes)
             .timeout(budget)
             .send()

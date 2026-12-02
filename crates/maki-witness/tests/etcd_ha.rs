@@ -109,21 +109,27 @@ fn client_key(cert: &rcgen::CertifiedKey) -> Vec<u8> {
     cert.key_pair.serialize_der()
 }
 
-/// One HTTP request per TLS connection; None commits then loses its reply.
-fn gateway(
-    credentials: &Credentials,
-    replies: Vec<Option<Value>>,
-) -> (
+type Gateway = (
     SocketAddr,
     mpsc::Receiver<(String, Value)>,
     std::thread::JoinHandle<()>,
-) {
+);
+
+/// One HTTP request per TLS connection; None commits then loses its reply.
+fn gateway(credentials: &Credentials, replies: Vec<Option<Value>>) -> Gateway {
+    gateway_connections(
+        credentials,
+        replies.into_iter().map(|reply| vec![reply]).collect(),
+    )
+}
+
+fn gateway_connections(credentials: &Credentials, connections: Vec<Vec<Option<Value>>>) -> Gateway {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let config = credentials.server.clone();
     let (sender, requests) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        for reply in replies {
+        for replies in connections {
             let (socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(3)))
@@ -133,38 +139,46 @@ fn gateway(
                 .unwrap();
             let conn = rustls::ServerConnection::new(config.clone()).unwrap();
             let mut tls = rustls::StreamOwned::new(conn, socket);
-            let mut header = Vec::new();
-            while !header.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                tls.read_exact(&mut byte).unwrap();
-                header.push(byte[0]);
-                assert!(header.len() < 8192);
-            }
-            let header = String::from_utf8(header).unwrap();
-            let length: usize = header
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':').and_then(|(name, value)| {
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
+            let mut replies = replies.into_iter().peekable();
+            while let Some(reply) = replies.next() {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    tls.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                    assert!(header.len() < 8192);
+                }
+                let header = String::from_utf8(header).unwrap();
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
                     })
-                })
-                .unwrap();
-            assert!(length < 256 * 1024);
-            let mut body = vec![0; length];
-            tls.read_exact(&mut body).unwrap();
-            sender
-                .send((
-                    header.lines().next().unwrap().to_owned(),
-                    serde_json::from_slice(&body).unwrap(),
-                ))
-                .unwrap();
-            if let Some(reply) = reply {
-                let body = serde_json::to_vec(&reply).unwrap();
-                write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
-                let result = tls.write_all(&body).and_then(|()| tls.flush());
-                if body.len() <= 256 * 1024 {
-                    result.unwrap();
+                    .unwrap();
+                assert!(length < 256 * 1024);
+                let mut body = vec![0; length];
+                tls.read_exact(&mut body).unwrap();
+                sender
+                    .send((
+                        header.lines().next().unwrap().to_owned(),
+                        serde_json::from_slice(&body).unwrap(),
+                    ))
+                    .unwrap();
+                if let Some(reply) = reply {
+                    let body = serde_json::to_vec(&reply).unwrap();
+                    let connection = if replies.peek().is_some() {
+                        "keep-alive"
+                    } else {
+                        "close"
+                    };
+                    write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", body.len()).unwrap();
+                    let result = tls.write_all(&body).and_then(|()| tls.flush());
+                    if body.len() <= 256 * 1024 {
+                        result.unwrap();
+                    }
                 }
             }
         }
@@ -178,6 +192,23 @@ fn range(state: &CanonicalState, revision: u64) -> Value {
         "kvs": [{"key": encode(b"/maki/witness/test"), "value": encode(&state.encode().unwrap()), "mod_revision": revision.to_string()}],
         "count": "1"
     })
+}
+
+#[test]
+fn sequential_inspects_reuse_a_gateway_connection() {
+    let credentials = Credentials::new();
+    let state = CanonicalState::initial(IDENTITY).unwrap();
+    let (address, requests, worker) =
+        gateway_connections(&credentials, vec![vec![Some(range(&state, 1)); 3]]);
+    let store = EtcdStore::open(credentials.options(address)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.handle(Role::Writer, &inspect()).unwrap(),
+            *state.record()
+        );
+    }
+    worker.join().unwrap();
+    assert_eq!(requests.into_iter().count(), 3);
 }
 
 #[test]
