@@ -50,3 +50,6 @@ rcgen.workspace = true
 h2 = "0.4"
 http = "1"
 bytes = "1"
+# Reads back the options of a socket the TCP connector made
+# (`keepalive_tests.rs`); the version hyper-util sets them with.
+socket2 = { version = "0.6", features = ["all"] }

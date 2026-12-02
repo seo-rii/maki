@@ -142,6 +142,12 @@ impl ConnectionCache {
         }
     }
 
+    /// The connector every connection of this cache is dialed with.
+    #[cfg(test)]
+    pub(super) fn connector(&self) -> HttpConnector {
+        self.connector.clone()
+    }
+
     pub(super) fn exchange(&self) -> Exchange<'_> {
         let mut current = self.current.lock().expect("gRPC connection mutex poisoned");
         // A payload-free attempt can finish after its final waiter left.
