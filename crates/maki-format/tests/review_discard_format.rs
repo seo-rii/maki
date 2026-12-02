@@ -99,7 +99,12 @@ fn catalog_shard(backing: &MemBacking, discard_units: u64, both: bool) {
     let mut alloc = AllocationMap::new(sb().geometry.units_per_shard());
     let alloc_store = AbStore::new(layout::shard_alloc_a(0), layout::shard_alloc_b(0));
     alloc_store.store(backing, &mut alloc).unwrap();
-    backing.open(&layout::shard_data(0), true).unwrap();
+    let geometry = sb().geometry;
+    backing
+        .open(&layout::shard_data(0), true)
+        .unwrap()
+        .set_len(geometry.units_per_shard() * geometry.slot_size)
+        .unwrap();
     let mut discard = AllocationMap::new(discard_units);
     let discard_store = AbStore::new(layout::shard_discard_a(0), layout::shard_discard_b(0));
     discard_store.store(backing, &mut discard).unwrap();
@@ -225,5 +230,22 @@ fn checker_counts_only_geometry_compatible_map_copies() {
             .warnings
             .iter()
             .any(|msg| msg.contains(&format!("{label} map has one valid copy"))));
+    }
+}
+
+#[test]
+fn fast_check_rejects_a_cataloged_shard_cut_short_after_publication() {
+    let backing = MemBacking::new();
+    init::create_volume_with_discard(&backing, sb()).unwrap();
+    catalog_shard(&backing, sb().geometry.units_per_shard(), true);
+    let data = backing.open(&layout::shard_data(0), false).unwrap();
+    let size = data.len().unwrap();
+    for len in [size - 1, 0] {
+        data.set_len(len).unwrap();
+        let report = check_volume(&backing).unwrap();
+        assert!(report
+            .errors
+            .iter()
+            .any(|reason| reason.contains("data file is truncated")));
     }
 }
