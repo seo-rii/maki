@@ -129,6 +129,10 @@ async fn advertised_maximum_covers_the_worst_block_aligned_offset() {
             max_plaintext_bytes: unit + 512,
             ..Default::default()
         },
+        checkpoint: CheckpointPolicy {
+            emergency_reserve_bytes: 0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let engine = Engine::attach(
