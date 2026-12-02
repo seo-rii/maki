@@ -328,7 +328,10 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
             problems.append(f"the stop job of maki-attach@{name}.service ended {times[name]['job_result']}")
         if accounts[name][0]:
             problems.append(f"the opener of {devices[name]} exited with status {accounts[name][0]}")
-        problems += leftovers(name, devices[name], run, sleep, state, sysfs)
+        try:
+            problems += leftovers(name, devices[name], run, sleep, state, sysfs)
+        except (OSError, subprocess.SubprocessError) as error:
+            problems.append(f"{name}: could not check cleanup: {error}")
     report["problems"] = problems
     report["passed"] = not problems
     (directory / "stop-together.json").write_text(json.dumps(report, indent=2) + "\n")
