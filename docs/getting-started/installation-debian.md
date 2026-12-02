@@ -123,6 +123,7 @@ This installs `maki`, `maki-attach`, `maki-check`, the nbdkit plugin at
 Make sure the kernel module is available now and after reboot:
 
 ```bash
+set -e
 modprobe nbd
 echo nbd > /etc/modules-load.d/maki.conf
 ```
