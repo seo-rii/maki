@@ -193,12 +193,12 @@ def journal_times(name, started, run, sleep):
                        "stop request")
 
 
-def unit_state(unit, run):
+def unit_state(unit, run, timeout=30):
     return run(["systemctl", "show", "-P", "ActiveState", unit], capture_output=True, text=True,
-               timeout=30).stdout.strip()
+               timeout=timeout).stdout.strip()
 
 
-def await_stops(volumes, run, sleep):
+def await_stops(volumes, run, sleep, clock=time.monotonic):
     """Look at each attach unit's state until it is inactive or failed,
     for up to STOP_LOOKS looks; return the units that were still stopping.
 
@@ -207,11 +207,21 @@ def await_stops(volumes, run, sleep):
     only for the jobs of the units it names. Until an attach unit has
     stopped, systemd shows no time for the end of its stop."""
     stopping = [f"maki-attach@{name}.service" for name in volumes]
+    deadline = clock() + STOP_LOOKS * STOP_LOOK
     for _ in range(STOP_LOOKS):
-        stopping = [unit for unit in stopping if unit_state(unit, run) not in ("inactive", "failed")]
+        for unit in stopping.copy():
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return stopping
+            try:
+                state = unit_state(unit, run, timeout=min(30, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            if clock() <= deadline and state in ("inactive", "failed"):
+                stopping.remove(unit)
         if not stopping:
             break
-        sleep(STOP_LOOK)
+        sleep(min(STOP_LOOK, max(0, deadline - clock())))
     return stopping
 
 
@@ -229,8 +239,11 @@ def leftovers(name, device, run, sleep, state=STATE, sysfs=SYSFS):
             found.append(f"{name}: {unit} is {active}")
     if (state / f"{name}.nbd").exists():
         found.append(f"{name}: its attach record remains")
-    if run(["findmnt", "-M", f"/srv/{name}"], capture_output=True, timeout=30).returncode == 0:
+    probe = run(["findmnt", "-M", f"/srv/{name}"], capture_output=True, timeout=30)
+    if probe.returncode == 0:
         found.append(f"{name}: /srv/{name} is still mounted")
+    elif probe.returncode != 1:
+        found.append(f"{name}: could not check /srv/{name} (findmnt exited {probe.returncode})")
     backend = sysfs / device.removeprefix("/dev/") / "backend"
     if backend.exists() and backend.read_text().strip():
         found.append(f"{name}: {device} still shows the connection {backend.read_text().strip()}")
@@ -246,6 +259,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
     openers = {}
     try:
         for name, device in devices.items():
+            (directory / f"stop-opener-{name}").unlink(missing_ok=True)
             log = directory / f"opener-{name}.txt"
             with log.open("w") as output:
                 openers[name] = (popen([sys.executable, "-B", str(OPENER), "--device", device,
@@ -266,7 +280,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
         started = clock()
         stop = run(["systemctl", "stop", *targets], timeout=STOP_TIMEOUT)
         returned = clock()
-        unfinished = await_stops(volumes, run, sleep)
+        unfinished = await_stops(volumes, run, sleep, clock)
         stopped = clock()
         times = {}
         for name in volumes:
@@ -305,7 +319,6 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
               "stopped_seconds": round(stopped - started, 3),
               "volumes": [{"volume": name, "device": devices[name], **times[name],
                            "opener_status": accounts[name][0]} for name in volumes]}
-    (directory / "stop-together.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"\n{'volume':8} {'device':10} {'stop began':>11} {'stop ended':>11} {'stop took':>11}  result")
     def seconds(value):
         return "        - " if value is None else f"{value:9.3f} s"
@@ -329,7 +342,13 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
             problems.append(f"the stop job of maki-attach@{name}.service ended {times[name]['job_result']}")
         if accounts[name][0]:
             problems.append(f"the opener of {devices[name]} exited with status {accounts[name][0]}")
-        problems += leftovers(name, devices[name], run, sleep, state, sysfs)
+        try:
+            problems += leftovers(name, devices[name], run, sleep, state, sysfs)
+        except (OSError, subprocess.SubprocessError) as error:
+            problems.append(f"{name}: could not check cleanup: {error}")
+    report["problems"] = problems
+    report["passed"] = not problems
+    (directory / "stop-together.json").write_text(json.dumps(report, indent=2) + "\n")
     if problems:
         raise RuntimeError("; ".join(problems))
     return report

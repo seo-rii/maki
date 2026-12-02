@@ -131,8 +131,8 @@ pub fn response(data: &[u8]) -> bool {
     let op = operation(spec);
     if batch {
         let count = 1 + usize::from(parameter % 4);
-        let units: Vec<(u64, SecretBuffer)> = (0..count as u64)
-            .map(|i| (FIRST_UNIT + i, SecretBuffer::zeroed(0)))
+        let units: Vec<(u64, &[u8])> = (0..count as u64)
+            .map(|i| (FIRST_UNIT + i, &[][..]))
             .collect();
         if let Some(reference) = &reference {
             agrees_batch(&op.response, body.expose(), count, reference);

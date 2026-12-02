@@ -187,7 +187,7 @@ pub(super) fn encode_batch(
     items_path: &str,
     item_fields: &[(String, FieldSource)],
     context: &CryptoContext,
-    items: &[(u64, SecretBuffer)],
+    items: &[(u64, &[u8])],
 ) -> Result<SecretBuffer, CryptoError> {
     let mut root = MappedValue::object();
     for (pointer, source) in fields {
@@ -207,7 +207,7 @@ pub(super) fn encode_batch(
                     context,
                     *unit_index,
                     batch_index,
-                    payload.expose(),
+                    payload,
                 )),
             )?;
         }

@@ -39,8 +39,8 @@ impl CheckedProvider {
         }
     }
 
-    /// A checked provider that also pins decrypt results to `unit_size`
-    /// (C-08): a provider declaring several plaintext sizes could otherwise
+    /// Advertise and accept the volume's `unit_size`, and check that decrypted
+    /// results have that same size. A provider declaring several sizes could otherwise
     /// return a shorter or longer unit that the engine would slice out of
     /// range or silently re-encrypt at the wrong length.
     pub fn pinned(inner: Arc<dyn CryptoProvider>, unit_size: u32) -> Self {
@@ -53,7 +53,18 @@ impl CheckedProvider {
 
     async fn caps(&self) -> Result<&CryptoCapabilities, CryptoError> {
         self.caps
-            .get_or_try_init(|| self.inner.capabilities())
+            .get_or_try_init(|| async {
+                let caps = self.inner.capabilities().await?;
+                if self
+                    .unit_size
+                    .is_some_and(|size| !caps.supported_plaintext_sizes.contains(&size))
+                {
+                    return Err(CryptoError::Contract(
+                        "provider does not support the pinned volume unit size".into(),
+                    ));
+                }
+                Ok(caps)
+            })
             .await
     }
 
@@ -215,7 +226,11 @@ impl CryptoProvider for CheckedProvider {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        Ok(self.caps().await?.clone())
+        let mut caps = self.caps().await?.clone();
+        if let Some(size) = self.unit_size {
+            caps.supported_plaintext_sizes = vec![size];
+        }
+        Ok(caps)
     }
 
     async fn encrypt_batch(
@@ -224,6 +239,14 @@ impl CryptoProvider for CheckedProvider {
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
         let caps = self.caps().await?;
+        if self
+            .unit_size
+            .is_some_and(|size| items.iter().any(|item| item.data.len() != size as usize))
+        {
+            return Err(CryptoError::NonRetryableRequest(
+                "plaintext does not match the volume unit size".into(),
+            ));
+        }
         let out = self.inner.encrypt_batch(context, items).await?;
         validate_owned_encrypt_result(self.inner.as_ref(), items, out, caps)
     }

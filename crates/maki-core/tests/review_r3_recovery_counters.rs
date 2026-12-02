@@ -75,14 +75,20 @@ impl Fixture {
         };
         let mut bytes = header.encode();
         for &sequence in sequences {
-            bytes.extend(
-                encode_record(&JournalRecord {
-                    sequence,
-                    unit_index: 0,
-                    payload: vec![42; 540],
-                })
-                .unwrap(),
-            );
+            let mut record = encode_record(&JournalRecord {
+                sequence: sequence.min(u64::MAX - 1),
+                unit_index: 0,
+                payload: vec![42; 540],
+            })
+            .unwrap();
+            if sequence == u64::MAX {
+                // Supply an invalid sequence with an intact on-disk header checksum.
+                record[4..12].copy_from_slice(&sequence.to_le_bytes());
+                let crc = crc32fast::hash(&record[..RECORD_HEADER_SIZE - 4]);
+                record[RECORD_HEADER_SIZE - 4..RECORD_HEADER_SIZE]
+                    .copy_from_slice(&crc.to_le_bytes());
+            }
+            bytes.extend(record);
         }
         self.backing
             .open(&layout::journal_segment(index), true)

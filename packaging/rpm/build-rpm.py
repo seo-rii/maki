@@ -263,6 +263,8 @@ def main():
         stage = work / "root"
         stage.mkdir(mode=0o755)
         create_tree(stage, args)
+        if args.autoreq:
+            from_debian_builder(DEB.validate_plugin_export, stage / DEB.RELEASE_FILES["libmaki_nbdkit.so"])
         DEB.normalize_directory_permissions(stage)
         DEB.normalize_timestamps(stage, epoch)
         built = build(stage, work / "rpmbuild", args, epoch, owners)

@@ -621,6 +621,12 @@ class DebianPackageTests(unittest.TestCase):
         for name in RELEASE_NAMES:
             options = ["-shared", "-fPIC"] if name.endswith(".so") else []
             subprocess.run(["cc", *options, str(source), "-o", self.release / name], check=True)
+        error = self.build_failure("missing-entry.deb", architecture=architecture, opt_out=False)
+        self.assertIn("plugin_init", error)
+        plugin_source = self.work / "plugin.c"
+        plugin_source.write_text("void *plugin_init(void) { return 0; }\n")
+        subprocess.run(["cc", "-shared", "-fPIC", str(plugin_source), "-o",
+                        self.release / "libmaki_nbdkit.so"], check=True)
         good, command = self.builder_command("native.deb", "1", architecture)
         subprocess.run(command, check=True, capture_output=True)
         self.assertTrue(good.is_file())

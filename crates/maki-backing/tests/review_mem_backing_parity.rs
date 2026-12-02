@@ -222,3 +222,19 @@ fn filesystem_listing_refuses_names_that_cannot_round_trip() {
         std::io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn unrepresentable_memory_file_lengths_return_errors_and_preserve_the_file() {
+    let backing = MemBacking::new();
+    let file = backing.open("data", true).unwrap();
+    file.write_at(0, b"x").unwrap();
+    let limit = isize::MAX as u64;
+    for result in [
+        file.set_len(limit + 1),
+        file.write_at(limit, b"x"),
+        file.allocate_range(limit, 1),
+    ] {
+        assert!(result.is_err());
+        assert_eq!(file.len().unwrap(), 1);
+    }
+}
