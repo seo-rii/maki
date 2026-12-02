@@ -425,3 +425,40 @@ fn both_checks_report_the_unusable_superblock_copy_without_repairing_it() {
         }
     }
 }
+
+#[test]
+fn equally_new_discard_copies_must_agree_before_exposing_data() {
+    use maki_format::ab::AbRecord;
+
+    let backing = Arc::new(MemBacking::new());
+    init::create_volume_with_discard(backing.as_ref(), block()).unwrap();
+    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    volume.write_ct(1, &[0x42; 128], true).unwrap();
+    volume.checkpoint().unwrap();
+    assert!(volume.read_ct(1).unwrap().is_some());
+    drop(volume);
+
+    let mut map = AllocationMap::new(block().geometry.units_per_shard());
+    map.set_generation(12);
+    for path in [layout::shard_discard_a(0), layout::shard_discard_b(0)] {
+        backing
+            .open(&path, false)
+            .unwrap()
+            .write_at(0, &map.encode())
+            .unwrap();
+    }
+    assert!(check_volume(backing.as_ref()).unwrap().ok());
+    map.set(1, true);
+    backing
+        .open(&layout::shard_discard_a(0), false)
+        .unwrap()
+        .write_at(0, &map.encode())
+        .unwrap();
+    let fast = check_volume(backing.as_ref()).unwrap();
+    assert!(fast
+        .errors
+        .iter()
+        .any(|e| e.contains("conflicting discard maps")));
+    assert!(!deep_check(backing.clone(), 1 << 20).unwrap().ok());
+    assert!(Volume::recover(backing, VolumeOptions::default()).is_err());
+}
