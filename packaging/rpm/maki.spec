@@ -75,7 +75,7 @@ fail-closed privileged helper for NBD, LVM, XFS, and workload recovery.
 %build
 
 %install
-cp -pR %{maki_stage}/. %{buildroot}/
+cp -pR "%{maki_stage}/." "%{buildroot}/"
 
 %post
 set -e
