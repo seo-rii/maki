@@ -119,6 +119,61 @@ async fn admission_charges_every_touched_unit_in_full() {
 }
 
 #[tokio::test]
+async fn advertised_maximum_covers_the_worst_block_aligned_offset() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let unit = u64::from(UNIT);
+    let options = EngineOptions {
+        limits: EngineLimits {
+            max_request_bytes: unit,
+            max_plaintext_bytes: unit + 512,
+            ..Default::default()
+        },
+        checkpoint: CheckpointPolicy {
+            emergency_reserve_bytes: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let engine = Engine::attach(
+        backing.process(),
+        Arc::new(FakeCryptoProvider::new(UNIT)),
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(engine.max_request_bytes(), 512);
+    let last_block = unit - 512;
+    engine.write(last_block, &[7; 512], false).await.unwrap();
+    assert_eq!(engine.read(last_block, 512).await.unwrap(), vec![7; 512]);
+    // An aligned full-unit request already fits the budget and stays usable.
+    assert!(engine.read(0, UNIT as usize).await.is_ok());
+}
+
+#[tokio::test]
+async fn attach_rejects_a_budget_too_small_for_one_block() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let options = EngineOptions {
+        limits: EngineLimits {
+            max_plaintext_bytes: u64::from(UNIT) - 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = Engine::attach(
+        backing.process(),
+        Arc::new(FakeCryptoProvider::new(UNIT)),
+        options,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(maki_core::engine::AttachError::Config(_))
+    ));
+}
+
+#[tokio::test]
 async fn attach_refuses_a_zero_checkpoint_interval() {
     let backing = Arc::new(CrashableBacking::new());
     init::create_volume(backing.as_ref(), superblock()).unwrap();

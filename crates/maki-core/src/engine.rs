@@ -688,6 +688,11 @@ impl Engine {
         // The NBD adapter advertises and enforces this size, so a bound that is
         // not a block multiple would make every large request fail as
         // misaligned instead of being served.
+        if options.limits.max_plaintext_bytes < u64::from(geometry.crypto_unit_size) {
+            return Err(AttachError::Config(
+                "max_plaintext_bytes must hold at least one crypto unit".into(),
+            ));
+        }
         let block = geometry.device_block_size as u64;
         if options.limits.max_request_bytes == 0
             || !options.limits.max_request_bytes.is_multiple_of(block)
@@ -968,10 +973,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Largest read or write [`Engine::read_secret`] / [`Engine::write`]
-    /// accept, in bytes.
+    /// Maximum request size admissible at any device-block-aligned offset
+    /// where it fits. A caller with stronger alignment can submit a larger
+    /// request within the configured limit if its actual charge fits.
     pub fn max_request_bytes(&self) -> u64 {
-        self.inner.max_request_bytes
+        let unit = self.unit_size();
+        let units = self.inner.admission.max_bytes() / unit;
+        if units >= self.inner.geometry.num_units() {
+            return self.inner.max_request_bytes;
+        }
+        // The worst starting position leaves one block in the first unit.
+        let block = u64::from(self.inner.geometry.device_block_size);
+        self.inner.max_request_bytes.min((units - 1) * unit + block)
     }
 
     /// Plaintext bytes a request charges against the admission budget:
