@@ -588,14 +588,21 @@ def collect(guest):
     RESULTS.mkdir(parents=True, exist_ok=True)
     journal = RESULTS / "journal"
     journal.mkdir(exist_ok=True)
+    failed = []
     for name, argv in (("journal.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic"]),
                        ("kernel.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic", "-k"]),
                        ("maki-units.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic",
-                                           "-u", "maki*"])):
+                                           # A literal unit keeps an empty glob a valid empty journal.
+                                           "-u", f"maki@{VOLUME}.service", "-u", "maki*"])):
         with open(journal / name, "w", encoding="utf-8") as output:
-            subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT)
+            status = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT).returncode
+            if status:
+                failed.append(f"{name} (exit {status})")
     pack(ARCHIVE, collect_members())
     say(f"packed {ARCHIVE} ({ARCHIVE.stat().st_size} bytes)")
+    if failed:
+        say("journal collection failed: " + ", ".join(failed))
+        return 1
     return 0
 
 
