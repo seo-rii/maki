@@ -973,7 +973,7 @@ impl CryptoProvider for BatchScheduler {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        let mut caps = self.inner_caps().await?.clone();
+        let mut caps = self.with_deadline(self.inner_caps()).await?.clone();
         let decrypt_unit = u64::from(self.decrypt_unit_size(&caps)?);
         // Both lanes admit whole groups. The decrypt lane charges a fixed
         // logical size and must hold each unit's worst-case ciphertext.

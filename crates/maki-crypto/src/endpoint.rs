@@ -168,6 +168,8 @@ struct Endpoint {
     /// Validation proved the endpoint serves another contract: never
     /// retried.
     rejected: AtomicBool,
+    /// The peer could not participate when the serving contract was frozen.
+    contract_deferred: AtomicBool,
     /// A background validation of this endpoint is running.
     validating: AtomicBool,
     revalidation: parking_lot::Mutex<Revalidation>,
@@ -714,6 +716,7 @@ impl EndpointSet {
                     inflight: AtomicU32::new(0),
                     validated: AtomicBool::new(validated),
                     rejected: AtomicBool::new(false),
+                    contract_deferred: AtomicBool::new(false),
                     validating: AtomicBool::new(false),
                     revalidation: parking_lot::Mutex::new(Revalidation::new(&config)),
                 })
@@ -762,8 +765,8 @@ impl EndpointSet {
         self.global.max_bytes.min(endpoint.max_bytes())
     }
 
-    /// Freeze the contract across all configured peers, including ones that
-    /// are quarantined. Promotion must never lower the serving limits.
+    /// Freeze the contract across serving peers and the available contracts
+    /// of quarantined peers. A peer discovered later must satisfy these limits.
     async fn common_caps(&self) -> Result<&CryptoCapabilities, CryptoError> {
         self.caps
             .get_or_try_init(|| async {
@@ -781,8 +784,22 @@ impl EndpointSet {
                     let endpoint = &self.endpoints[index];
                     let caps = if index == first {
                         common.clone()
-                    } else {
+                    } else if endpoint.validated.load(Ordering::SeqCst) {
                         endpoint.provider.capabilities().await?
+                    } else {
+                        // Static contracts from quarantined peers still constrain the set.
+                        // A peer that cannot answer immediately must qualify against the
+                        // frozen contract in the background before it can serve.
+                        let caps = tokio::select! {
+                            biased;
+                            result = endpoint.provider.capabilities() => result.ok(),
+                            _ = std::future::ready(()) => None,
+                        };
+                        endpoint
+                            .contract_deferred
+                            .store(caps.is_none(), Ordering::SeqCst);
+                        let Some(caps) = caps else { continue };
+                        caps
                     };
                     if caps.crypto_compatibility_id != common.crypto_compatibility_id {
                         if !endpoint.validated.load(Ordering::SeqCst) {
@@ -937,7 +954,7 @@ impl EndpointSet {
     /// endpoint that was unreachable at attach and may be so still, so it
     /// runs in a background task: awaiting it on the request path stalled
     /// every request behind that endpoint's transport timeout (C-03).
-    fn promote_quarantined(&self, context: &CryptoContext) {
+    fn promote_quarantined(&self, context: &CryptoContext, contract: &CryptoCapabilities) {
         let Some(validator) = &self.validator else {
             return;
         };
@@ -1016,9 +1033,33 @@ impl EndpointSet {
                 endpoint: endpoint.clone(),
                 changed: changed.clone(),
             };
+            let frozen = endpoint
+                .contract_deferred
+                .load(Ordering::SeqCst)
+                .then(|| contract.clone());
             let task = tokio::spawn(async move {
                 let _guard = guard;
-                let result = attempt.await;
+                let result = async {
+                    if let Some(frozen) = frozen {
+                        let advertised =
+                            endpoint.provider.capabilities().await.map_err(|error| {
+                                CryptoError::Retryable(format!(
+                                    "quarantined endpoint contract is unavailable: {error}"
+                                ))
+                            })?;
+                        if frozen.crypto_compatibility_id != advertised.crypto_compatibility_id
+                            || advertised.max_ciphertext_size == 0
+                            || advertised.supported_plaintext_sizes.contains(&0)
+                            || frozen.clone().intersect(&advertised) != frozen
+                        {
+                            return Err(CryptoError::ProviderFatal(
+                                "quarantined endpoint cannot serve the frozen contract".into(),
+                            ));
+                        }
+                    }
+                    attempt.await
+                }
+                .await;
                 match result {
                     Ok(()) => {
                         endpoint.validated.store(true, Ordering::SeqCst);
@@ -1261,7 +1302,7 @@ impl EndpointSet {
                 }
             }
 
-            self.promote_quarantined(context);
+            self.promote_quarantined(context, caps);
 
             // One pass: try each admissible endpoint once, failing over
             // between them. Endpoints that broke the contract for this
@@ -1458,7 +1499,10 @@ impl CryptoProvider for EndpointSet {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        let mut caps = self.common_caps().await?.clone();
+        let deadline = self
+            .max_operation_time()
+            .map(|limit| self.clock.now().saturating_add(limit));
+        let mut caps = self.common_caps_with_deadline(deadline).await?.clone();
         let budget = self.rpc_byte_limit();
         // Callers may plan either direction. Account for the largest ciphertext
         // they could have to submit, as well as the plaintext byte limit.
@@ -1514,7 +1558,7 @@ impl CryptoProvider for EndpointSet {
                 "plaintext unit exceeds the common endpoint contract".into(),
             ));
         }
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::new();
         let mut start = 0;
         while start < items.len() {
             let end = start
@@ -1536,6 +1580,12 @@ impl CryptoProvider for EndpointSet {
             // Earlier chunks of this call were sent.
             match result.map_err(|error| if start > 0 { error.maybe_sent() } else { error })? {
                 Response::Encrypted(mut result) => {
+                    if start == 0 {
+                        if end == items.len() {
+                            return Ok(result);
+                        }
+                        out.reserve_exact(items.len());
+                    }
                     out.append(&mut result);
                 }
                 Response::Decrypted(_) => unreachable!(),
@@ -1582,7 +1632,7 @@ impl CryptoProvider for EndpointSet {
                 "plaintext unit exceeds the common endpoint batch byte limit".into(),
             ));
         }
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::new();
         let mut start = 0;
         while start < items.len() {
             let end = start
@@ -1604,6 +1654,12 @@ impl CryptoProvider for EndpointSet {
             // Earlier chunks of this call were sent.
             match result.map_err(|error| if start > 0 { error.maybe_sent() } else { error })? {
                 Response::Decrypted(mut result) => {
+                    if start == 0 {
+                        if end == items.len() {
+                            return Ok(result);
+                        }
+                        out.reserve_exact(items.len());
+                    }
                     out.append(&mut result);
                 }
                 Response::Encrypted(_) => unreachable!(),

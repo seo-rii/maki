@@ -20,7 +20,7 @@ pub struct CheckpointState {
 
 impl CheckpointState {
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
+        let mut w = Writer::with_capacity(Self::MAX_ENCODED_LEN as usize);
         w.bytes(CHECKPOINT_MAGIC)
             .u32(CHECKPOINT_VERSION)
             .u64(self.generation)

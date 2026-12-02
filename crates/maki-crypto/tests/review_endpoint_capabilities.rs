@@ -24,6 +24,7 @@ struct Peer {
     inner: FakeCryptoProvider,
     caps: CryptoCapabilities,
     largest_request: AtomicUsize,
+    unavailable_caps: std::sync::atomic::AtomicBool,
 }
 
 impl Peer {
@@ -34,6 +35,7 @@ impl Peer {
             inner,
             caps,
             largest_request: AtomicUsize::new(0),
+            unavailable_caps: false.into(),
         }
     }
 }
@@ -41,6 +43,9 @@ impl Peer {
 #[async_trait]
 impl CryptoProvider for Peer {
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+        if self.unavailable_caps.swap(false, Ordering::SeqCst) {
+            return Err(CryptoError::Retryable("temporarily disconnected".into()));
+        }
         Ok(self.caps.clone())
     }
 
@@ -65,12 +70,77 @@ impl CryptoProvider for Peer {
     }
 }
 
+#[tokio::test]
+async fn a_quarantined_discovery_failure_does_not_stop_service_or_weaken_the_contract() {
+    for (max_items, compatible) in [(8, true), (1, false)] {
+        let serving = Arc::new(Peer::new(8, 65536).await);
+        let candidate = Arc::new(Peer::new(max_items, 65536).await);
+        candidate.unavailable_caps.store(true, Ordering::SeqCst);
+        let set = EndpointSet::with_quarantine(
+            vec![
+                ("serving".into(), serving.clone(), true),
+                ("candidate".into(), candidate.clone(), false),
+            ],
+            Some(Arc::new(|_, _, _| Box::pin(async { Ok(()) }))),
+            config(),
+            Arc::new(SystemClock::new()),
+        );
+        assert!(set.encrypt_batch(&context(), &items()).await.is_ok());
+        assert!(serving.inner.encrypt_calls() > 0);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let candidate = &set.endpoint_status()[1];
+                if candidate.validated || candidate.rejected {
+                    assert_eq!(candidate.validated, compatible);
+                    assert_eq!(candidate.rejected, !compatible);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
 fn context() -> CryptoContext {
     CryptoContext {
         volume_uuid: uuid::Uuid::from_u128(4004),
         format_version: 1,
         crypto_compatibility_id: "test-profile-v1".into(),
     }
+}
+
+#[tokio::test]
+async fn checked_provider_advertises_and_accepts_only_its_pinned_size() {
+    let mut peer = Peer::new(4, 65536).await;
+    peer.caps.supported_plaintext_sizes.push((UNIT * 2) as u32);
+    let peer = Arc::new(peer);
+    let checked = maki_crypto::checked::CheckedProvider::pinned(peer.clone(), UNIT as u32);
+    assert_eq!(
+        checked
+            .capabilities()
+            .await
+            .unwrap()
+            .supported_plaintext_sizes,
+        vec![UNIT as u32]
+    );
+    let input = [PlaintextUnit {
+        unit_index: 0,
+        data: SecretBuffer::zeroed(UNIT * 2),
+    }];
+    assert!(matches!(
+        checked.encrypt_batch(&context(), &input).await,
+        Err(CryptoError::NonRetryableRequest(_))
+    ));
+    assert_eq!(peer.inner.encrypt_calls(), 0);
+    let input = items();
+    let ciphertext = checked.encrypt_batch(&context(), &input).await.unwrap();
+    let plaintext = checked
+        .decrypt_batch(&context(), &ciphertext)
+        .await
+        .unwrap();
+    assert_eq!(plaintext[0].data, input[0].data);
 }
 
 fn items() -> Vec<PlaintextUnit> {
@@ -489,6 +559,59 @@ async fn invalid_ciphertext_is_refused_before_sending_any_chunk() {
     }
 }
 
+#[tokio::test]
+async fn a_single_rpc_retains_the_owned_result_in_both_directions() {
+    struct RecordingProvider {
+        inner: FakeCryptoProvider,
+        result_address: AtomicUsize,
+    }
+    #[async_trait]
+    impl CryptoProvider for RecordingProvider {
+        async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+            self.inner.capabilities().await
+        }
+        async fn encrypt_batch(
+            &self,
+            ctx: &CryptoContext,
+            items: &[PlaintextUnit],
+        ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+            let result = self.inner.encrypt_batch(ctx, items).await?;
+            self.result_address
+                .store(result.as_ptr() as usize, Ordering::SeqCst);
+            Ok(result)
+        }
+        async fn decrypt_batch(
+            &self,
+            ctx: &CryptoContext,
+            items: &[CiphertextUnit],
+        ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+            let result = self.inner.decrypt_batch(ctx, items).await?;
+            self.result_address
+                .store(result.as_ptr() as usize, Ordering::SeqCst);
+            Ok(result)
+        }
+    }
+    let peer = Arc::new(RecordingProvider {
+        inner: FakeCryptoProvider::new(UNIT as u32).with_max_batch(8, 65536),
+        result_address: AtomicUsize::new(0),
+    });
+    let set = EndpointSet::new(
+        vec![("peer".into(), peer.clone())],
+        config(),
+        Arc::new(SystemClock::new()),
+    );
+    let encrypted = set.encrypt_batch(&context(), &items()).await.unwrap();
+    assert_eq!(
+        encrypted.as_ptr() as usize,
+        peer.result_address.load(Ordering::SeqCst)
+    );
+    let decrypted = set.decrypt_batch(&context(), &encrypted).await.unwrap();
+    assert_eq!(
+        decrypted.as_ptr() as usize,
+        peer.result_address.load(Ordering::SeqCst)
+    );
+}
+
 struct StalledCapabilities {
     started: tokio::sync::Notify,
 }
@@ -517,7 +640,14 @@ impl CryptoProvider for StalledCapabilities {
     }
 }
 
-async fn stalled_capabilities_respect_deadline(decrypt: bool) {
+enum TimedRequest {
+    Encrypt,
+    Decrypt,
+    Capabilities,
+    SchedulerCapabilities,
+}
+
+async fn stalled_capabilities_respect_deadline(request: TimedRequest) {
     let peer = Arc::new(StalledCapabilities {
         started: tokio::sync::Notify::new(),
     });
@@ -527,9 +657,20 @@ async fn stalled_capabilities_respect_deadline(decrypt: bool) {
         config(),
         clock.clone(),
     ));
+    let through_scheduler = matches!(request, TimedRequest::SchedulerCapabilities);
     let request_set = set.clone();
+    let request_clock = clock.clone();
     let mut call = tokio::spawn(async move {
-        if decrypt {
+        if matches!(request, TimedRequest::Capabilities) {
+            request_set.capabilities().await.map(|_| ())
+        } else if matches!(request, TimedRequest::SchedulerCapabilities) {
+            let scheduler = maki_crypto::scheduler::BatchScheduler::new(
+                request_set,
+                Default::default(),
+                request_clock,
+            );
+            scheduler.capabilities().await.map(|_| ())
+        } else if matches!(request, TimedRequest::Decrypt) {
             request_set
                 .decrypt_batch(
                     &context(),
@@ -558,16 +699,24 @@ async fn stalled_capabilities_respect_deadline(decrypt: bool) {
         .expect("capability discovery exceeded the operation deadline")
         .unwrap();
     assert!(matches!(result, Err(CryptoError::Retryable(_))));
-    assert_eq!(set.metrics().deadline_exceeded_total(), 1);
+    if !through_scheduler {
+        assert_eq!(set.metrics().deadline_exceeded_total(), 1);
+    }
     assert_eq!(set.global_inflight(), (0, 0));
 }
 
 #[tokio::test]
 async fn encrypt_deadline_includes_capability_discovery() {
-    stalled_capabilities_respect_deadline(false).await;
+    stalled_capabilities_respect_deadline(TimedRequest::Encrypt).await;
 }
 
 #[tokio::test]
 async fn decrypt_deadline_includes_capability_discovery() {
-    stalled_capabilities_respect_deadline(true).await;
+    stalled_capabilities_respect_deadline(TimedRequest::Decrypt).await;
+}
+
+#[tokio::test]
+async fn direct_capability_queries_observe_the_deadline() {
+    stalled_capabilities_respect_deadline(TimedRequest::Capabilities).await;
+    stalled_capabilities_respect_deadline(TimedRequest::SchedulerCapabilities).await;
 }

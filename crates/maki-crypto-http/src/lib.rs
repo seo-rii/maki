@@ -1232,21 +1232,16 @@ impl HttpCryptoProvider {
         op: &OpSpec,
         direction: Direction,
         context: &CryptoContext,
-        items: Vec<(u64, SecretBuffer)>,
+        items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let mut out = Vec::with_capacity(items.len());
-        for (batch_index, (unit_index, payload)) in items.into_iter().enumerate() {
+        for (batch_index, &(unit_index, payload)) in items.iter().enumerate() {
             let payload_len = payload.len();
             let (body, json): (reqwest::Body, bool) = match &op.body {
-                BodySpec::Raw => (body_from(payload), false),
+                BodySpec::Raw => (body_from(SecretBuffer::from_slice(payload)), false),
                 BodySpec::Json { fields, .. } => {
-                    let encoded = request::encode_single(
-                        fields,
-                        context,
-                        unit_index,
-                        batch_index,
-                        payload.expose(),
-                    )?;
+                    let encoded =
+                        request::encode_single(fields, context, unit_index, batch_index, payload)?;
                     (body_from(encoded), true)
                 }
             };
@@ -1275,7 +1270,7 @@ impl HttpCryptoProvider {
         &self,
         op: &OpSpec,
         context: &CryptoContext,
-        items: &[(u64, SecretBuffer)],
+        items: &[(u64, &[u8])],
         items_path: &str,
         fields: &[(String, FieldSource)],
         item_fields: &[(String, FieldSource)],
@@ -1289,7 +1284,7 @@ impl HttpCryptoProvider {
     fn parse_batch(
         op: &OpSpec,
         response: SecretBuffer,
-        items: &[(u64, SecretBuffer)],
+        items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let selection = op.response.batch_selection(items.len());
         let value = response::parse(response.expose(), &selection)
@@ -1302,7 +1297,7 @@ impl HttpCryptoProvider {
     fn extract_batch(
         op: &OpSpec,
         value: &response::Value,
-        items: &[(u64, SecretBuffer)],
+        items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let resp_items_path = op
             .response
@@ -1350,7 +1345,7 @@ impl HttpCryptoProvider {
         &self,
         direction: Direction,
         context: &CryptoContext,
-        items: Vec<(u64, SecretBuffer)>,
+        items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let op = match direction {
             Direction::Encrypt => &self.spec.encrypt,
@@ -1362,7 +1357,7 @@ impl HttpCryptoProvider {
                 items_path: Some(items_path),
                 item_fields,
             } => {
-                self.run_batched(op, context, &items, items_path, fields, item_fields)
+                self.run_batched(op, context, items, items_path, fields, item_fields)
                     .await
             }
             _ => self.run_per_item(op, direction, context, items).await,
@@ -1620,11 +1615,11 @@ impl CryptoProvider for HttpCryptoProvider {
         context: &CryptoContext,
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
-        let payloads: Vec<(u64, SecretBuffer)> = items
+        let payloads: Vec<_> = items
             .iter()
-            .map(|i| (i.unit_index, i.data.duplicate()))
+            .map(|i| (i.unit_index, i.data.expose()))
             .collect();
-        let results = self.run_op(Direction::Encrypt, context, payloads).await?;
+        let results = self.run_op(Direction::Encrypt, context, &payloads).await?;
         Ok(results
             .into_iter()
             .zip(items.iter())
@@ -1640,11 +1635,11 @@ impl CryptoProvider for HttpCryptoProvider {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        let payloads: Vec<(u64, SecretBuffer)> = items
+        let payloads: Vec<_> = items
             .iter()
-            .map(|i| (i.unit_index, SecretBuffer::from_slice(&i.data)))
+            .map(|i| (i.unit_index, i.data.as_slice()))
             .collect();
-        let results = self.run_op(Direction::Decrypt, context, payloads).await?;
+        let results = self.run_op(Direction::Decrypt, context, &payloads).await?;
         Ok(results
             .into_iter()
             .zip(items.iter())

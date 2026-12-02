@@ -8,12 +8,30 @@ use maki_format::journal::{
 };
 
 fn record(sequence: u64) -> Vec<u8> {
-    encode_record(&JournalRecord {
-        sequence,
+    let mut bytes = encode_record(&JournalRecord {
+        sequence: sequence.min(u64::MAX - 1),
         unit_index: 7,
         payload: vec![42; 8],
     })
-    .unwrap()
+    .unwrap();
+    if sequence == u64::MAX {
+        // Model a corrupt disk record that the public encoder refuses to emit.
+        bytes[4..12].copy_from_slice(&sequence.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[..RECORD_HEADER_SIZE - 4]);
+        bytes[RECORD_HEADER_SIZE - 4..RECORD_HEADER_SIZE].copy_from_slice(&crc.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn encoder_refuses_a_sequence_without_a_successor() {
+    let entry = JournalRecord {
+        sequence: u64::MAX,
+        unit_index: 7,
+        payload: vec![42; 8],
+    };
+    assert!(encode_record(&entry).is_err());
+    assert!(maki_format::journal::encode_record_parts(u64::MAX, 7, &[]).is_err());
 }
 
 #[test]

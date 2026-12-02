@@ -250,6 +250,21 @@ class Fetch(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"image")
         self.assertEqual(len(self.stubs.calls("curl")), 1)
 
+    def test_another_fetch_can_finish_while_this_download_is_open(self):
+        paths = []
+        def curl(argv):
+            destination = Path(argv[argv.index("--output") + 1])
+            destination.write_bytes(b"image")
+            paths.append(destination)
+            if len(paths) == 1:
+                self.driver.fetch(self.guest, self.images)
+            return subprocess.CompletedProcess(argv, 0)
+        with quiet(), mock.patch.object(self.driver.subprocess, "run", side_effect=curl):
+            target = self.driver.fetch(self.guest, self.images)
+        self.assertEqual(target.read_bytes(), b"image")
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(list(self.images.iterdir()), [target])
+
     def test_the_cache_key_names_the_pinned_file_and_its_digest(self):
         for name, guest in self.driver.GUESTS.items():
             with self.subTest(guest=name):
@@ -356,6 +371,20 @@ class Payload(unittest.TestCase):
             output = self.driver.payload(guest, "runner", self.package(guest), self.root / "payload", path)
         self.assertEqual(self.driver.head_revision(output / "source"), self.head)
 
+
+    def test_change_to_package_after_validation_is_refused(self):
+        guest = self.driver.GUESTS["el9"]
+        bundle = self.package(guest)
+        output = self.root / "payload"
+        copy = shutil.copy2
+        def replace_package(source, destination, **options):
+            if source == bundle / guest.package:
+                source.write_bytes(b"different build")
+            return copy(source, destination, **options)
+        with quiet(), mock.patch.object(self.driver.shutil, "copy2", side_effect=replace_package), \
+                self.assertRaisesRegex(SystemExit, "changed after"):
+            self.driver.payload(guest, "runner", bundle, output, self.checkout)
+        self.assertFalse((output / "source-revision").exists())
 
     def test_a_clone_that_is_not_at_head_is_refused(self):
         # The runner would otherwise validate another revision's scripts
@@ -634,6 +663,20 @@ class RunAndFinish(unittest.TestCase):
         with quiet(), self.assertRaises(SystemExit) as failed:
             self.driver.copy_in(self.work, payload, timeout=1)
         self.assertIn("within 1 s", str(failed.exception))
+
+    def test_stalled_local_tar_is_killed_after_ssh_finishes(self):
+        real_popen = subprocess.Popen
+        tar = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE)
+        try:
+            with quiet(), mock.patch.object(self.driver, "ssh_command", return_value=["ssh"]), \
+                    mock.patch.object(self.driver.subprocess, "Popen", return_value=tar), \
+                    mock.patch.object(self.driver.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    self.assertRaisesRegex(SystemExit, "within"):
+                self.driver.copy_in(self.work, self.work, timeout=0.05)
+            self.assertIsNotNone(tar.returncode)
+        finally:
+            tar.kill()
+            tar.wait()
 
     def test_a_copy_into_the_guest_fails_when_its_tar_or_its_ssh_fails(self):
         # The guest phases would otherwise run on what an earlier copy, or
