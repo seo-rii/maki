@@ -216,6 +216,21 @@ fn options() -> Options {
     }
 }
 
+#[tokio::test]
+async fn sampled_resource_usage_matches_the_full_snapshot() {
+    let (engine, _) = fixture().await;
+    engine.write(0, &[0x21; 4096], false).await.unwrap();
+    let usage = engine.resource_usage();
+    let full = engine.monitoring_snapshot().stats;
+    assert_eq!(usage.active_callbacks, full.active_callbacks);
+    assert_eq!(
+        usage.plaintext_bytes_in_flight,
+        full.plaintext_bytes_in_flight
+    );
+    assert_eq!(usage.overlay_bytes, full.overlay_bytes);
+    assert_eq!(usage.journal_pending_bytes, full.journal_pending_bytes);
+}
+
 fn samples() -> Samples {
     Samples {
         writes: Latencies::new(),

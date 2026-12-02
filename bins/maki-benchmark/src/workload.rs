@@ -392,7 +392,7 @@ async fn verify_final(
 }
 
 fn observe(engine: &Engine, resources: &Mutex<ResourceReport>) {
-    let stats = engine.monitoring_snapshot().stats;
+    let stats = engine.resource_usage();
     let mut report = resources.lock().unwrap();
     report.monitor_samples += 1;
     report.observed_peak_active_callbacks = report
