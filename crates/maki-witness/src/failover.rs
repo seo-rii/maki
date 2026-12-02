@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{Client, ClientOptions};
 use maki_backing::remote_witness::{Record, Request, Rpc};
@@ -12,7 +12,7 @@ use maki_backing::remote_witness::{Record, Request, Rpc};
 pub struct FailoverClient {
     endpoints: Vec<Client>,
     identity: [u8; 16],
-    timeout: std::time::Duration,
+    timeout: Duration,
     // A routing hint only: no authoritative records or outcomes are cached.
     preferred: AtomicUsize,
 }
@@ -65,10 +65,13 @@ impl Rpc for FailoverClient {
             let index = (preferred + attempt) % self.endpoints.len();
             let endpoint = &self.endpoints[index];
             let remaining = crate::remaining(deadline)?;
-            // Reserve time for every untried endpoint, including a stalled TLS handshake.
-            let slice = remaining / (self.endpoints.len() - attempt) as u32;
-            let attempt_deadline = Instant::now() + slice.min(endpoint.timeout);
-            match endpoint.call_until::<_, Record>(request, attempt_deadline.min(deadline)) {
+            let attempt_end = attempt_deadline(
+                deadline,
+                remaining,
+                self.endpoints.len() - attempt,
+                endpoint.timeout,
+            );
+            match endpoint.call_until::<_, Record>(request, attempt_end) {
                 Ok(record) => {
                     record.validate()?;
                     if record.identity != self.identity {
@@ -94,5 +97,35 @@ impl Rpc for FailoverClient {
             }
         }
         Err(last)
+    }
+}
+
+/// Divide the time left between untried endpoints and enforce this endpoint's
+/// own limit. Anchor the deadline to when the remaining budget was sampled.
+fn attempt_deadline(
+    deadline: Instant,
+    remaining: Duration,
+    untried: usize,
+    endpoint_timeout: Duration,
+) -> Instant {
+    let start = deadline - remaining;
+    start + (remaining / untried as u32).min(endpoint_timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_attempt_obeys_the_smaller_of_its_own_timeout_and_its_share() {
+        let start = Instant::now();
+        let remaining = Duration::from_secs(8);
+        let deadline = start + remaining;
+        for (untried, timeout, expected) in [(2, 30, 4), (2, 1, 1), (1, 2, 2), (1, 30, 8)] {
+            assert_eq!(
+                attempt_deadline(deadline, remaining, untried, Duration::from_secs(timeout)),
+                start + Duration::from_secs(expected)
+            );
+        }
     }
 }
