@@ -412,7 +412,11 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
         if remaining <= 0:
             raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
                              "last lines:\n" + console_tail(work))
-        waited = run(work, ["cloud-init", "status", "--wait", "--long"], timeout=remaining)
+        waited = run(work, ["cloud-init", "status", "--wait", "--long"],
+                     timeout=remaining, host_timeout=remaining)
+        if clock() >= deadline:
+            raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
+                             "last lines:\n" + console_tail(work))
         if waited != 255:
             break
         if not alive(qemu_pid(work)):
@@ -425,7 +429,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     return state
 
 
-def run(work, command, timeout=600, root=False):
+def run(work, command, timeout=600, root=False, *, host_timeout=None):
     """Run `command` in the guest as the CI user, or as root through sudo with
     `root`; return its status. With `root` the time limit runs inside sudo:
     there `timeout` signals the command's whole process group, root children
@@ -435,10 +439,12 @@ def run(work, command, timeout=600, root=False):
     remote = shlex.join(["sudo", *limit, *command] if root else [*limit, *command])
     argv = ssh_command(work, remote)
     say("guest$ " + shlex.join(command))
+    if host_timeout is None:
+        host_timeout = timeout + CONNECTION_MARGIN
     try:
-        status = subprocess.run(argv, timeout=timeout + CONNECTION_MARGIN).returncode
+        status = subprocess.run(argv, timeout=host_timeout).returncode
     except subprocess.TimeoutExpired:
-        say(f"the guest did not answer within {timeout + CONNECTION_MARGIN} s; "
+        say(f"the guest did not answer within {host_timeout} s; "
             "gave up on the connection")
         return 124
     if status == 124:

@@ -508,6 +508,17 @@ class Boot(unittest.TestCase):
         self.assertEqual(call[call.index("-F") + 1], "none")
         self.assertIn("ci@127.0.0.1", call)
 
+    def test_late_success_is_not_a_completed_boot(self):
+        self.stubs.set(qemu_pid=os.getpid())
+        def late(*args, timeout, host_timeout):
+            self.assertEqual(host_timeout, timeout)
+            self.clock.sleep(host_timeout + 1)
+            return 0
+
+        with mock.patch.object(self.driver, "run", side_effect=late), self.assertRaisesRegex(SystemExit, "within 10 s"):
+            self.boot(timeout=10)
+
+
     def test_cloud_init_is_awaited_across_the_sshd_restart_it_causes(self):
         # 2 is "done with recoverable errors" on cloud-init 23.4 and later.
         for statuses in ([255, 0], [255, 255, 2]):
