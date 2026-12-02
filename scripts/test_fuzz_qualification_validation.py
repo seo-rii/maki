@@ -1313,7 +1313,7 @@ class Summary(unittest.TestCase):
         cpu = self.plan["cpu_seconds"] * 1.0 if cpu is None else cpu
         record = {"target": target, "shard": shard, "binary_sha256": self.DIGEST,
                   "cpu_seconds": self.plan["cpu_seconds"], "wall_seconds": self.plan["wall_seconds"],
-                  "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
+                  "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
                                "error": None} for worker in range(1, 5)]}
@@ -1323,7 +1323,8 @@ class Summary(unittest.TestCase):
         (directory / "shard.json").write_text(json.dumps(record))
 
     def coverage(self, target, **changes):
-        record = {"target": target, "binary_sha256": self.DIGEST, "merge_exit": 0,
+        record = {"target": target, "max_len": campaign().max_len(target),
+                  "binary_sha256": self.DIGEST, "merge_exit": 0,
                   "coverage_exit": 0, "cov": 300, "ft": 900, "inputs": 40, "bytes": 5000,
                   "seeds": 30, "error": None, "attempts": 1, "artifacts": [],
                   "planned_shards": self.plan["shards"],
@@ -1341,6 +1342,21 @@ class Summary(unittest.TestCase):
 
     def verdicts(self):
         return {row["target"]: row["reasons"] for row in self.summarize()["targets"]}
+
+    def test_shard_and_merge_lengths_are_taken_from_the_saved_plan(self):
+        target = "format_decoders"
+        row = next(entry for entry in self.plan["matrix"] if entry["target"] == target)
+        row["max_len"] = 4321
+        self.shard(target, 1, max_len=1)
+        self.coverage(target, max_len=None)
+        summary = self.summarize()["targets"][0]
+        self.assertEqual(summary["max_len"], 4321)
+        self.assertEqual(summary["reasons"], [
+            "shard 1: max_len 1 does not match the planned 4321",
+            "merge: max_len None does not match the planned 4321"])
+        self.shard(target, 1, max_len=4321)
+        self.coverage(target, max_len=4321)
+        self.assertTrue(self.summarize()["qualified"])
 
     def test_a_campaign_whose_processes_were_charged_their_shares_qualifies(self):
         summary = self.summarize()

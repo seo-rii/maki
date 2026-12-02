@@ -897,6 +897,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                 unreadable.append(f"duplicate merge record for {target}")
             else:
                 merged[target] = record
+    planned_lengths = {entry["target"]: entry["max_len"] for entry in plan_record["matrix"]}
     requested = plan_record["cpu_hours"] * 3600
     rows = []
     for target in plan_record["targets"]:
@@ -913,6 +914,14 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if result is not None:
             artifacts += [dict(artifact, merge=True) for artifact in result.get("artifacts") or []]
         reasons = []
+        length = planned_lengths[target]
+        evidence = [(f"shard {record['shard']}", record) for record in found]
+        if result is not None:
+            evidence.append(("merge", result))
+        for label, record in evidence:
+            observed = record.get("max_len")
+            if type(observed) is not int or observed != length:
+                reasons.append(f"{label}: max_len {observed} does not match the planned {length}")
         if target in duplicate_targets:
             reasons.append("multiple evidence records identify the same shard or merge")
         if missing:
@@ -938,7 +947,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
             reasons.append("the shards and the merge fuzzed different binaries")
         if digests and used and used != {digests.get(target)}:
             reasons.append("a binary that is not the build job's")
-        rows.append({"target": target, "max_len": max_len(target),
+        rows.append({"target": target, "max_len": length,
                      "shards": len(found), "processes": len(workers),
                      "cpu_seconds": round(cpu, 3), "process_seconds": round(wall, 3),
                      "executions": executions,
@@ -980,7 +989,7 @@ def markdown(summary):
                      f"kernel {entry.get('kernel')}, image {entry.get('image')}.")
     if summary["hosts"]:
         lines.append("")
-    lines.append("| Target | -max_len | CPU-hours | Process-hours | Executions | Edges | Features "
+    lines.append("| Target | Planned -max_len | CPU-hours | Process-hours | Executions | Edges | Features "
                  "| Corpus | Inputs it stopped on | Verdict |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|---|")
     for row in summary["targets"]:
