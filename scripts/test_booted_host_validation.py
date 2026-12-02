@@ -1048,6 +1048,8 @@ class GuestPhases(unittest.TestCase):
                     subprocess.CompletedProcess([], code) for code in (0, 1, 0)]) as commands:
             self.assertEqual(self.guest.collect("debian12"), 1)
         self.assertEqual(commands.call_count, 3)
+        self.assertEqual(commands.call_args.args[0][-4:],
+                         ["-u", f"maki@{self.guest.VOLUME}.service", "-u", "maki*"])
         with tarfile.open(archive) as members:
             self.assertIn("results/journal/kernel.log", members.getnames())
 

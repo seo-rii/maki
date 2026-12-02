@@ -577,7 +577,8 @@ def collect(guest):
     for name, argv in (("journal.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic"]),
                        ("kernel.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic", "-k"]),
                        ("maki-units.log", ["journalctl", "-b", "--no-pager", "-o", "short-monotonic",
-                                           "-u", "maki*"])):
+                                           # A literal unit keeps an empty glob a valid empty journal.
+                                           "-u", f"maki@{VOLUME}.service", "-u", "maki*"])):
         with open(journal / name, "w", encoding="utf-8") as output:
             status = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT).returncode
             if status:
