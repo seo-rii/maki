@@ -350,24 +350,90 @@ fn helper_hint_preserves_the_operation_and_shell_arguments() {
 
 #[cfg(unix)]
 #[test]
-fn inspect_reads_a_config_with_a_non_utf8_filename() {
+fn volume_and_control_commands_preserve_native_path_operands() {
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
     let vol = setup("nativepath", "e2e-cli-key");
-    let create = maki(
-        &["volume", "create", &vol.config_path],
-        Some(("MAKI_CREDENTIAL_E2E_CLI_KEY", KEY_HEX)),
-    );
-    assert!(create.status.success(), "{}", stderr(&create));
-    let path = vol
-        ._dir
-        .path()
-        .join(std::ffi::OsStr::from_bytes(b"caf\xe9.toml"));
+    let path = vol._dir.path().join(OsStr::from_bytes(b"caf\xe9.toml"));
+    let control = vol._dir.path().join("native-control.sock");
+    let mut cfg = std::fs::read_to_string(&vol.config_path).unwrap();
+    cfg.push_str(&format!(
+        "\n[control]\nsocket = {:?}\n",
+        control.to_str().unwrap()
+    ));
+    volume_config::write(&vol.config_path, cfg).unwrap();
     std::fs::rename(&vol.config_path, &path).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_maki"))
-        .args(["volume", "inspect"])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{}", stderr(&result));
-    assert!(stdout(&result).contains("nativepath"));
+
+    let run = |args: &[&OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_maki"))
+            .args(args)
+            .env("MAKI_CREDENTIAL_E2E_CLI_KEY", KEY_HEX)
+            .output()
+            .unwrap()
+    };
+    for (args, expected) in [
+        (
+            vec![
+                OsStr::new("volume"),
+                OsStr::new("create"),
+                path.as_os_str(),
+                OsStr::new("--discard"),
+            ],
+            "created volume nativepath",
+        ),
+        (
+            vec![
+                OsStr::new("volume"),
+                OsStr::new("inspect"),
+                path.as_os_str(),
+            ],
+            "nativepath",
+        ),
+        (
+            vec![OsStr::new("check"), path.as_os_str(), OsStr::new("--deep")],
+            "check passed",
+        ),
+    ] {
+        let result = run(&args);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(stdout(&result).contains(expected), "{}", stdout(&result));
+    }
+
+    for verb in ["status", "metrics", "checkpoint", "drain"] {
+        let result = run(&[
+            OsStr::new("--timeout"),
+            OsStr::new("2"),
+            OsStr::new(verb),
+            &path,
+        ]);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(
+            stderr(&result).contains(control.to_str().unwrap()),
+            "{}",
+            stderr(&result)
+        );
+    }
+    let backup = vol._dir.path().join(OsStr::from_bytes(b"backup-\xff"));
+    let snapshot = run(&[OsStr::new("volume"), OsStr::new("snapshot"), &path, &backup]);
+    assert!(
+        stderr(&snapshot).contains("requires remote rollback protection"),
+        "{}",
+        stderr(&snapshot)
+    );
+
+    // A stale socket has a different error from a missing, lossily converted pathname.
+    let socket = vol._dir.path().join(OsStr::from_bytes(b"sock-\xff"));
+    drop(UnixListener::bind(&socket).unwrap());
+    let expected = UnixStream::connect(&socket).unwrap_err().to_string();
+    let result = run(&[
+        OsStr::new("status"),
+        OsStr::new("--socket"),
+        &socket,
+        OsStr::new("--timeout"),
+        OsStr::new("2"),
+    ]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(stderr(&result).contains(&expected), "{}", stderr(&result));
 }
