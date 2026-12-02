@@ -35,7 +35,7 @@ impl ShardCatalog {
         self.shards.remove(&shard)
     }
 
-    pub fn shard_indices(&self) -> impl Iterator<Item = u64> + '_ {
+    pub fn shard_indices(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
         self.shards.iter().copied()
     }
 
