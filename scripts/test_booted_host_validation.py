@@ -334,6 +334,15 @@ class Payload(unittest.TestCase):
         self.assertEqual((output / "maki.deb").read_bytes(), b"package debian12")
         self.assertFalse((output / "quickstart").exists())
 
+    def test_a_literal_percent_escape_in_the_checkout_path_is_preserved(self):
+        path = self.root / "checkout%20two"
+        self.checkout.rename(path)
+        guest = self.driver.GUESTS["debian12"]
+        with quiet():
+            output = self.driver.payload(guest, "runner", self.package(guest), self.root / "payload", path)
+        self.assertEqual(self.driver.head_revision(output / "source"), self.head)
+
+
     def test_a_clone_that_is_not_at_head_is_refused(self):
         # The runner would otherwise validate another revision's scripts
         # beside this commit's package.

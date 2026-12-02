@@ -236,7 +236,7 @@ def payload(guest, suite, package_directory, output, checkout):
     else:
         source = output / "source"
         checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
-                 "--depth", "1", f"file://{checkout.resolve()}", source])
+                 "--depth", "1", checkout.resolve().as_uri(), source])
         if head_revision(source) != head_revision(checkout):
             raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
         shutil.copy2(package, output / guest.package)
