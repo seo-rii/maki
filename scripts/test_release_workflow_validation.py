@@ -286,7 +286,7 @@ elif path.startswith("https://uploads.github.test/releases/71/assets?name="):
     local = pathlib.Path(args[args.index("--input") + 1])
     assert local.name == name
     release = next(r for r in state["releases"] if r.get("id") == 71)
-    if state.get("fail") == "upload" and release["assets"]:
+    if state.get("fail") in ("upload", "concurrent-publication") and release["assets"]:
         sys.exit("HTTP 502: upload failed")
     if state.get("fail") == "rename":
         name = name.replace("-rc.", "-rc_")
@@ -296,6 +296,12 @@ elif path == prefix + "releases/71":
     release = next(r for r in state["releases"] if r.get("id") == 71)
     if method == "GET":
         print(json.dumps(release["draft"] if "--jq" in args else release))
+        if "--jq" in args and state.get("fail") == "concurrent-publication":
+            # A maintainer publishes this exact draft after GitHub answers the status read.
+            release["draft"] = False
+            state["refs"].append({"ref": f"refs/tags/{release['tag_name']}",
+                                  "object": {"sha": release["target"], "type": "commit"}})
+            save()
     elif method == "PATCH":
         assert "draft=false" in args
         release["draft"] = False
@@ -305,7 +311,6 @@ elif path == prefix + "releases/71":
             state["fail"] = "api"
         save()
     elif method == "DELETE":
-        assert release["draft"]
         state["releases"].remove(release)
         save()
     else:
@@ -478,7 +483,7 @@ else:
         other, = self.published()["releases"]
         self.assertEqual((other["id"], other["assets"]), (42, [{"name": "other-work"}]))
 
-    def test_an_interrupted_upload_leaves_no_release_and_no_tag(self):
+    def test_an_interrupted_upload_reports_the_remaining_draft_id(self):
         for failure in ("upload", "rename"):
             with self.subTest(failure=failure):
                 self.calls.unlink(missing_ok=True)
@@ -489,10 +494,23 @@ else:
                 self.assertFalse([call for call in self.gh_calls() if "PATCH" in call],
                                  "an incomplete draft must never be published")
                 self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
-                self.assertIn(["api", f"repos/{REPOSITORY}/releases/71", "--method", "DELETE", "--silent"], self.gh_calls())
-                self.assertEqual(self.published()["releases"], [])
+                self.assertFalse(any("DELETE" in call for call in self.gh_calls()))
+                draft, = self.published()["releases"]
+                self.assertTrue(draft["draft"])
                 self.assertEqual(self.published()["refs"], [])
-                self.assertIn("Deleted the incomplete draft release", self.summary.read_text())
+                self.assertIn(f"gh api repos/{REPOSITORY}/releases/{draft['id']}", self.summary.read_text())
+
+    def test_cleanup_preserves_a_draft_published_immediately_after_inspection(self):
+        self.github(fail="concurrent-publication")
+        result, cleanup = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+        self.assertFalse(any("DELETE" in call for call in self.gh_calls()))
+        published, = self.published()["releases"]
+        self.assertFalse(published["draft"])
+        tag, = self.published()["refs"]
+        self.assertEqual(tag["object"]["sha"], COMMIT)
+        self.assertIn(f"gh api repos/{REPOSITORY}/releases/{published['id']}", self.summary.read_text())
 
     def test_a_published_release_with_the_wrong_tag_is_reported_not_deleted(self):
         self.github(fail="wrong-tag")

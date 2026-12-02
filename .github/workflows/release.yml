@@ -250,13 +250,11 @@ jobs:
             fi
             release_api="repos/$GITHUB_REPOSITORY/releases/$release_id"
             if [ "$(gh api "$release_api" --jq '.draft')" = true ]; then
-              if gh api "$release_api" --method DELETE --silent; then
-                report "Deleted the incomplete draft release $TAG (ID $release_id); no tag was created."
-              else
-                report "Could not delete this run's draft for $TAG (ID $release_id). Inspect it manually."
-              fi
+              # Deleting by ID is unconditional. Another publisher can publish the
+              # draft between the status read and a delete request.
+              report "Release $release_id for $TAG was observed as a draft. Inspect its current state: gh api $release_api"
             else
-              report "Could not confirm that release $release_id is still a draft. Inspect it manually."
+              report "Could not confirm that release $release_id is still a draft. Inspect its current state: gh api $release_api"
             fi
           elif [ "$release" = none ] && [ "$tag" = none ]; then
             report "Nothing is left for $TAG."

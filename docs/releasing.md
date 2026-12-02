@@ -280,17 +280,19 @@ nothing: a published candidate has passed the build jobs only, and the
 applies. It does not edit the changelog, the status page or the support
 matrix, and it never marks a release as "latest".
 
-When a run fails before publication, its last step deletes the draft by the
-release ID confirmed by the create response. If that response was lost, the
-step leaves the draft for a maintainer to inspect. If it fails after publication (the tag
-did not land on the dispatched commit), nothing is deleted automatically and
-the run's summary names what is left. To remove a bad release and its tag,
-or what a failed run left:
+When publication fails, the run summary reports the observed release and tag
+state. If GitHub confirmed creation, the summary identifies the draft by
+release ID. The failed run leaves it in place because a maintainer might
+publish it while the workflow is checking its state. Inspect the release
+using the ID in the summary and coordinate with other publishers before
+removing it. If the create response was lost, inspect the releases for the
+requested tag to establish ownership first.
 
 ```bash
-gh release delete v0.1.0-rc.1 --cleanup-tag --yes   # a published release and its tag
-gh release delete v0.1.0-rc.1 --yes                 # a draft (it has no tag)
-git push --delete origin v0.1.0-rc.1                # a tag without a release
+gh api 'repos/{owner}/{repo}/releases/<release-id>'                 # inspect the exact release
+gh api --method DELETE 'repos/{owner}/{repo}/releases/<release-id>' # remove that release
+gh release delete v0.1.0-rc.1 --cleanup-tag --yes                   # remove a published release and tag
+git push --delete origin v0.1.0-rc.1                                # remove a tag without a release
 ```
 
 A deleted tag stays in clones that fetched it. Do not publish different
