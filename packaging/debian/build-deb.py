@@ -442,11 +442,15 @@ def create_tree(package_root, args, runtimes, epoch):
         for runtime in sorted(runtimes):
             if not any(entry.split()[0] == runtime for entry in depends):
                 depends.append(runtime)
+    # The rules are named, not given by path: with a path both tools read
+    # exactly that file, and an administrator's /etc/sysusers.d/maki.conf or
+    # /etc/tmpfiles.d/maki.conf (or a mask of either) would be overridden at
+    # every install and upgrade. The RPM's %post runs the same commands.
     postinst = """#!/bin/sh
 set -e
 if [ "$1" = configure ]; then
-    systemd-sysusers /usr/lib/sysusers.d/maki.conf
-    systemd-tmpfiles --create /usr/lib/tmpfiles.d/maki.conf
+    systemd-sysusers maki.conf
+    systemd-tmpfiles --create maki.conf
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
     fi

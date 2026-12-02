@@ -109,8 +109,9 @@ def tree(root):
 
 
 def busy_check(script, opening, closing):
-    """The lines of the removal check between the exact `opening` and
-    `closing` lines, without indentation."""
+    """The lines of a maintainer script between the exact `opening` and
+    `closing` lines (the removal check, the configuration steps), without
+    indentation."""
     lines = script.splitlines()
     start = lines.index(opening) + 1
     return [line.strip() for line in lines[start:lines.index(closing, start)]]
@@ -738,6 +739,17 @@ class SameFilesAsTheDebianPackage(unittest.TestCase):
         rpm = busy_check(preun, 'if [ "$1" -eq 0 ]; then', "fi")
         self.assertGreater(len(rpm), 20)
         self.assertEqual(rpm, busy_check(prerm, "    remove|deconfigure)", "        ;;"))
+
+    def test_both_packages_create_users_and_directories_with_the_same_commands(self):
+        # A fix to one package's commands must reach the other: the RPM
+        # applied its rules by file name, which honours an administrator's
+        # override or mask in /etc, while the Debian package still passed
+        # the path of the packaged file, which does not.
+        postinst = (self.deb_control / "postinst").read_text()
+        rpm = busy_check(scriptlet(self.rpm, "POSTIN"), "set -e", "exit 0")
+        self.assertEqual(rpm[:2], ["systemd-sysusers maki.conf",
+                                   "systemd-tmpfiles --create maki.conf"])
+        self.assertEqual(rpm, busy_check(postinst, 'if [ "$1" = configure ]; then', "fi"))
 
     def test_both_packages_declare_the_same_runtime_components(self):
         depends = subprocess.run(["dpkg-deb", "--field", str(self.deb), "Depends"], check=True,
