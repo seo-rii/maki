@@ -112,6 +112,7 @@ else:
                 with self.subTest(name=name, observed=observed):
                     process = runner.__new__(runner)
                     process.token, process.boot, process.cycle = token, 0, 0
+                    process.ready_boot_id = None
                     process.buffer, process.total = bytearray(), 0
                     process.selector = mock.Mock()
                     process.child = mock.Mock()
