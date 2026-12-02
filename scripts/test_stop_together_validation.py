@@ -322,6 +322,26 @@ class StopTogether(unittest.TestCase):
                     self.stop(**opener)
                 self.assertTrue((self.work / "stop-together.json").exists())
 
+    def test_report_is_saved_when_a_cleanup_probe_times_out(self):
+        host = self.host
+        def timeout(argv, **options):
+            if argv[0] == "findmnt":
+                raise subprocess.TimeoutExpired(argv, 30)
+            return host(argv, **options)
+        with mock.patch.object(self, "host", timeout), self.assertRaisesRegex(RuntimeError, "could not check cleanup"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertEqual(len(report["problems"]), 3)
+
+    def test_report_records_postcondition_failures(self):
+        self.mounted = "stop2"
+        with self.assertRaisesRegex(RuntimeError, "still mounted"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertIn("stop2: /srv/stop2 is still mounted", report["problems"])
+
     def test_each_attach_units_times_are_read_once_it_has_stopped(self):
         report, _ = self.stop()
         for index in (1, 2, 3):
