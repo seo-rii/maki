@@ -345,6 +345,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     `wall_seconds` are spent, with a temporary directory of the shard's own
     below `temp` (by default /dev/shm where it can be written). Returns the
     shard's record."""
+    workers = positive(workers, "workers", 64, integer=True)
     if not TARGET_NAME.fullmatch(target):
         fail(f"target name {target!r} is not lower-case letters, digits and underscores")
     seeds = Path(seeds)

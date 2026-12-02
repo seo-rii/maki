@@ -634,6 +634,16 @@ class Run(Fixture):
         self.assertGreaterEqual(worker["cpu_seconds"], 0.5)
         self.assertEqual(record["failures"], [])
 
+    def test_run_refuses_worker_counts_outside_the_plan_limits(self):
+        for count in ("0", "-1", "65"):
+            with self.subTest(count=count), self.assertRaisesRegex(SystemExit, "workers"):
+                self.campaign.main(["run", "--binary", str(self.binary), "--target", "journal_scan",
+                                    "--shard", "1", "--cpu-seconds", "1", "--wall-seconds", "5",
+                                    "--workers", count, "--seeds", str(self.seeds),
+                                    "--out", str(self.root / "shard")])
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse((self.root / "shard").exists())
+
     def test_a_shard_without_seeds_is_refused(self):
         empty = self.root / "empty"
         empty.mkdir()
