@@ -496,7 +496,6 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         everything = list(shard_temp.rglob("*"))
         left = sorted(str(path.relative_to(shard_temp)) for path in everything
                       if len(path.relative_to(shard_temp).parts) <= 2)
-        shutil.rmtree(shard_temp, ignore_errors=True)
         inputs, size = files_in(corpus)
         seed_inputs, seed_bytes = files_in(seeds)
         record = {"target": target, "shard": shard, "cpu_seconds": cpu_seconds,
@@ -527,8 +526,17 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
             reap()
         finally:
             finished.set()
+            wake.set()
+            guard.join()
         return write()
     finally:
+        # A later start or a log read can fail while another child is live.
+        remaining = [process for process in processes.values() if process.returncode is None]
+        for process in remaining:
+            process.kill()
+        for process in remaining:
+            process.wait()
+        shutil.rmtree(shard_temp, ignore_errors=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
