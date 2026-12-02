@@ -68,7 +68,7 @@ impl AbStore {
         self
     }
 
-    /// Refuse two valid frames with the same generation and differing contents.
+    /// When loading, refuse two valid frames with the same generation and differing contents.
     /// A v3 discard map determines whether stored data is visible, so a tie
     /// cannot be resolved by choosing a side arbitrarily.
     pub fn require_matching_ties(mut self) -> Self {
@@ -143,7 +143,8 @@ impl AbStore {
             .and_then(|bytes| decode(&bytes).ok()))
     }
 
-    /// Best valid copy, if any. `Err` only for hard I/O failures.
+    /// Best valid copy, if any. Reports hard I/O errors and, when requested,
+    /// conflicting copies of the same generation.
     pub fn load<T: AbRecord>(&self, backing: &dyn Backing) -> Result<Option<T>, FormatError> {
         Ok(self.load_with_copy_count::<T>(backing)?.0)
     }
