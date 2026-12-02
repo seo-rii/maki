@@ -511,7 +511,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
                   "corpus": {"inputs": inputs, "bytes": size}, "artifacts": found,
                   "interrupted": interrupted.is_set(),
                   "workers": list(workers_records.values()), "host": host()}
-        record["failures"] = shard_failures(record)
+        record["failures"] = shard_failures(record, cpu_seconds)
         (out / "shard.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
         return record
 
@@ -532,7 +532,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
-def shard_failures(record):
+def shard_failures(record, cpu_share):
     """Why a shard did not qualify: the step or a process was interrupted
     or stopped at its deadline, a process exited nonzero, ended
     MAX_EARLY_ROUNDS rounds in a row early or was not charged its share, or
@@ -551,9 +551,9 @@ def shard_failures(record):
         elif worker.get("ended_early"):
             reasons.append(f"process {worker['worker']} ended {MAX_EARLY_ROUNDS} rounds in a row "
                            "before half of their time")
-        elif (worker.get("cpu_seconds") or 0) < record.get("cpu_seconds", 0):
+        elif (worker.get("cpu_seconds") or 0) < cpu_share:
             reasons.append(f"process {worker['worker']} was charged {worker['cpu_seconds']:.0f} "
-                           f"of its {record['cpu_seconds']:g} CPU seconds "
+                           f"of its {cpu_share:g} CPU seconds "
                            f"in {record.get('wall_seconds'):g} s")
     for artifact in record["artifacts"]:
         if artifact["kind"] in FAILING_ARTIFACTS:
@@ -923,7 +923,7 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                     or sorted(ids) != list(range(1, plan_record["workers"] + 1))):
                 reasons.append(f"shard {record['shard']}: worker IDs do not match the plan")
             reasons.extend(f"shard {record['shard']}: {reason}"
-                           for reason in shard_failures(record))
+                           for reason in shard_failures(record, plan_record["cpu_seconds"]))
         if cpu < requested:
             reasons.append(f"{hours(cpu)} of {plan_record['cpu_hours']:g} CPU-hours")
         if result is None:
