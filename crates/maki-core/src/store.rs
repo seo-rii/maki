@@ -55,7 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use maki_backing::{Backing, BackingFile};
-use maki_format::ab::AbStore;
+use maki_format::ab::{AbRecord, AbStore};
 use maki_format::allocation::AllocationMap;
 use maki_format::catalog::ShardCatalog;
 use maki_format::geometry::Geometry;
@@ -1168,12 +1168,15 @@ impl SlotStore {
         // durable: a failed store or sync must not leave it listing a shard
         // that is not open (R5-009).
         fp("store.catalog_store")?;
-        let mut catalog = self.catalog.clone();
-        catalog.insert(shard_idx);
-        self.catalog_ab.store(self.backing.as_ref(), &mut catalog)?;
-        self.backing.sync_dir("")?;
-        self.catalog = catalog;
-        self.catalog_dirty = false;
+        let generation = self.catalog.generation();
+        let inserted = self.catalog.insert(shard_idx);
+        if let Err(error) = self.publish_catalog() {
+            if inserted {
+                self.catalog.remove(shard_idx);
+            }
+            self.catalog.set_generation(generation);
+            return Err(error);
+        }
 
         self.shards.insert(
             shard_idx,
@@ -1190,6 +1193,14 @@ impl SlotStore {
                 dirty_discard: false,
             },
         );
+        Ok(())
+    }
+
+    fn publish_catalog(&mut self) -> Result<(), CoreError> {
+        self.catalog_ab
+            .store(self.backing.as_ref(), &mut self.catalog)?;
+        self.backing.sync_dir("")?;
+        self.catalog_dirty = false;
         Ok(())
     }
 
@@ -1409,10 +1420,7 @@ impl SlotStore {
         if self.catalog_dirty {
             self.prove_unproven_data_files(progress)?;
             fp("store.catalog_store")?;
-            self.catalog_ab
-                .store(self.backing.as_ref(), &mut self.catalog)?;
-            self.backing.sync_dir("")?;
-            self.catalog_dirty = false;
+            self.publish_catalog()?;
             progress();
         }
         Ok(())
