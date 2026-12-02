@@ -834,6 +834,34 @@ def merge_failures(record, planned):
     return reasons
 
 
+def require_fields(record, fields):
+    if not isinstance(record, dict):
+        raise ValueError("expected a JSON object")
+    missing = [field for field in fields if field not in record]
+    if missing:
+        raise ValueError("missing " + ", ".join(missing))
+
+
+def validate_evidence(record, name):
+    """Check the fields consumed by the report before it indexes this artifact."""
+    require_fields(record, ("target", "binary_sha256"))
+    if not isinstance(record["target"], str) or not isinstance(record["binary_sha256"], str):
+        raise ValueError("expected string target and binary_sha256")
+    if name == "shard.json":
+        require_fields(record, ("shard", "workers", "artifacts", "cpu_seconds", "wall_seconds"))
+        if not isinstance(record["workers"], list):
+            raise ValueError("expected a workers array")
+        for worker in record["workers"]:
+            require_fields(worker, ("worker", "cpu_seconds"))
+    else:
+        require_fields(record, ("merge_exit", "coverage_exit", "cov"))
+    artifacts = record.get("artifacts", [])
+    if not isinstance(artifacts, list):
+        raise ValueError("expected an artifacts array")
+    for artifact in artifacts:
+        require_fields(artifact, ("name", "kind"))
+
+
 def load(directory, name):
     """Every JSON file called `name` below `directory`."""
     found = []
@@ -841,8 +869,7 @@ def load(directory, name):
         for path in sorted(Path(directory).rglob(name)):
             try:
                 record = json.loads(path.read_text())
-                if not isinstance(record, dict):
-                    raise ValueError("expected a JSON object")
+                validate_evidence(record, name)
                 found.append(record)
             except (OSError, ValueError) as error:
                 found.append({"unreadable": f"{path}: {error}"})
