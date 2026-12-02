@@ -207,6 +207,10 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
                 low_space_checkpoint_bytes: 0,
                 ..Default::default()
             },
+            limits: maki_core::engine::EngineLimits {
+                max_overlay_entries: 2,
+                ..Default::default()
+            },
             clock: Some(clock.clone() as Arc<dyn Clock>),
             ..Default::default()
         },
@@ -222,6 +226,11 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
         assert!(slot_has_bytes(&backing, &geometry, 1));
         assert!(!slot_has_bytes(&backing, &geometry, 9));
         assert_eq!(engine.state(), EngineState::Ready);
+        let before_write = clock.sleeps.load(Ordering::SeqCst);
+        clock.inner.set(Duration::from_secs(seconds + 1));
+        engine.write(10 * 1024, &[0x44; 1024], true).await.unwrap();
+        parked(&clock, before_write + 1).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         for _ in 0..200 {
             tokio::task::yield_now().await;
         }

@@ -1440,7 +1440,7 @@ impl Engine {
                     Admission::Reclaim => {
                         // Never wait for the checkpoint gate while holding
                         // volume.
-                        engine.inner.checkpoint().await?;
+                        engine.inner.checkpoint(true).await?;
                         reclaims += 1;
                     }
                 }
@@ -1748,7 +1748,7 @@ impl Engine {
     }
 
     pub async fn checkpoint(&self) -> Result<u64, CoreError> {
-        self.inner.checkpoint().await
+        self.inner.checkpoint(true).await
     }
 
     /// Journal/checkpoint/cache observability (metrics inputs, SPEC §40).
@@ -2038,7 +2038,10 @@ impl EngineInner {
     /// A caller may stop waiting, but the owner keeps the gate until data I/O
     /// and metadata publication finish. New writes keep their live overlay
     /// versions while the immutable checkpoint snapshot is applied.
-    async fn checkpoint(self: &Arc<Self>) -> Result<u64, CoreError> {
+    async fn checkpoint(
+        self: &Arc<Self>,
+        retry_deferred_reclamation: bool,
+    ) -> Result<u64, CoreError> {
         // Waiting callers own only their cancellable future. Create a durable
         // owner only after admission, so aborting queued calls cannot leave
         // an unbounded set of detached checkpoint owners behind the gate.
@@ -2056,7 +2059,8 @@ impl EngineInner {
             let publishing = inner.clone();
             storage_task(move || {
                 let checkpoint_before = volume.checkpoint_sequence();
-                let outcome = completed.and_then(|plan| volume.finish_checkpoint(plan));
+                let outcome = completed
+                    .and_then(|plan| volume.finish_checkpoint(plan, retry_deferred_reclamation));
                 // Publish the counters and state under the same lock as the
                 // new horizon, so a coherent stats snapshot includes both.
                 match &outcome {
@@ -2287,7 +2291,7 @@ impl EngineInner {
             }
         }
         if !self.checkpoint_stop.load(Ordering::SeqCst) {
-            match self.checkpoint().await {
+            match self.checkpoint(retry_reclaim).await {
                 Err(e) => {
                     tracing::warn!("checkpoint worker: checkpoint failed: {e}");
                     self.defer_checkpoint_retry();
@@ -2299,9 +2303,14 @@ impl EngineInner {
                         *self.checkpoint_retry_at.lock() = None;
                     }
                     let volume = self.volume.read().await;
-                    *self.reclamation_retry_at.lock() = volume
-                        .has_deferred_reclamation()
-                        .then(|| self.clock.now() + self.policy.interval);
+                    {
+                        let mut retry_at = self.reclamation_retry_at.lock();
+                        if !volume.has_deferred_reclamation() {
+                            *retry_at = None;
+                        } else if retry_reclaim || retry_at.is_none() {
+                            *retry_at = Some(self.clock.now() + self.policy.interval);
+                        }
+                    }
                     if !sync_failed && volume.has_pending_reclamation() {
                         // Continue this bounded sweep past failed ranges;
                         // retry those only after finishing the sweep and
