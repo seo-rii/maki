@@ -107,7 +107,8 @@ class DocumentedVolumes(unittest.TestCase):
             entry(unit, 50.5, STOPPED, JOB_ID=7, JOB_TYPE="stop", JOB_RESULT="done"),
             entry(unit, 100.25, STOPPING, JOB_ID=42, JOB_TYPE="stop"),
             entry(unit, 110.49, SUCCEEDED),
-            entry(unit, 110.5, STOPPED, JOB_ID=42, JOB_TYPE="stop", JOB_RESULT="done"))
+            entry(unit, 110.5, STOPPED, JOB_ID=42, JOB_TYPE="stop", JOB_RESULT="done"),
+            entry(unit, 111.0, FAILED, JOB_ID=43, UNIT_RESULT="exit-code"))
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=found))
         self.assertEqual(self.driver.journal_times("stop1", 100.0, run, lambda _: None),
                          {"stop_began": 0.25, "stop_ended": 10.5, "stop_seconds": 10.25,

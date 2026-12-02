@@ -184,7 +184,8 @@ def journal_times(name, started, run, sleep):
         if ended is None:
             continue
         failure = next((item.get("UNIT_RESULT", "failed") for at, item in entries
-                        if at >= begun[0] and item.get("MESSAGE_ID") == UNIT_FAILED), None)
+                        if begun[0] <= at <= ended[0] and item.get("MESSAGE_ID") == UNIT_FAILED
+                        and item.get("JOB_ID", begun[1].get("JOB_ID")) == begun[1].get("JOB_ID")), None)
         return {"stop_began": round(begun[0] / 1e6 - started, 3),
                 "stop_ended": round(ended[0] / 1e6 - started, 3),
                 "stop_seconds": round((ended[0] - begun[0]) / 1e6, 3),
