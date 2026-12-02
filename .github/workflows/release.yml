@@ -196,17 +196,28 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" > dist/refs.json || return 1
             python3 -B scripts/release_assets.py state --tag "$TAG" --releases dist/releases.json --refs dist/refs.json
           }
+          rm -f dist/created-release-id dist/draft-requested
           before="$(state)"
           if [ "$before" != "$(printf 'release=none\ntag=none')" ]; then
             echo "refusing to publish $TAG:" $before >&2
             exit 1
           fi
           touch dist/draft-requested
-          gh release create "$TAG" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
-            --title "Maki $TAG" --notes-file dist/notes.md dist/release/*
-          gh release view "$TAG" --json assets > dist/uploaded.json
+          created="$(gh api "repos/$GITHUB_REPOSITORY/releases" --method POST \
+            -f tag_name="$TAG" -f name="Maki $TAG" -f target_commitish="$GITHUB_SHA" \
+            -F draft=true -F prerelease=true -f make_latest=false -F body=@dist/notes.md \
+            --jq '[.id, (.upload_url | split("{")[0])] | @tsv')"
+          IFS=$'\t' read -r release_id upload_url <<< "$created"
+          [[ "$release_id" =~ ^[1-9][0-9]*$ && -n "$upload_url" ]]
+          printf '%s\n' "$release_id" > dist/created-release-id
+          release_api="repos/$GITHUB_REPOSITORY/releases/$release_id"
+          for asset in dist/release/*; do
+            gh api "$upload_url?name=${asset##*/}" --method POST --input "$asset" \
+              -H 'Content-Type: application/octet-stream' --silent
+          done
+          gh api "$release_api" > dist/uploaded.json
           python3 -B scripts/release_assets.py uploaded --view dist/uploaded.json --assets dist/release
-          gh release edit "$TAG" --draft=false
+          gh api "$release_api" --method PATCH -F draft=false --silent
           after="$(state)"
           if [ "$after" != "$(printf 'release=prerelease\ntag=%s' "$GITHUB_SHA")" ]; then
             echo "after publishing $TAG:" $after "(expected a pre-release and the tag at $GITHUB_SHA)" >&2
@@ -232,12 +243,18 @@ jobs:
           release="$(printf '%s\n' "$left" | sed -n 's/^release=//p')"
           tag="$(printf '%s\n' "$left" | sed -n 's/^tag=//p')"
           if [ "$release" = draft ] && [ "$tag" = none ]; then
-            # This run created the draft (no release of that name existed
-            # before); it has no tag and was never published.
-            if gh release delete "$TAG" --yes; then
-              report "Deleted the incomplete draft release $TAG; no tag was created."
+            if [ ! -s dist/created-release-id ] || ! read -r release_id < dist/created-release-id ||
+                ! [[ "$release_id" =~ ^[1-9][0-9]*$ ]]; then
+              report "A draft for $TAG exists. This run has no confirmed release ID; inspect it manually."
+              exit 0
+            fi
+            release_api="repos/$GITHUB_REPOSITORY/releases/$release_id"
+            if [ "$(gh api "$release_api" --jq '.draft')" = true ]; then
+              # Deleting by ID is unconditional. Another publisher can publish the
+              # draft between the status read and a delete request.
+              report "Release $release_id for $TAG was observed as a draft. Inspect its current state: gh api $release_api"
             else
-              report "An incomplete draft release $TAG is left (no tag). Delete it: gh release delete $TAG --yes"
+              report "Could not confirm that release $release_id is still a draft. Inspect its current state: gh api $release_api"
             fi
           elif [ "$release" = none ] && [ "$tag" = none ]; then
             report "Nothing is left for $TAG."

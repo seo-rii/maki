@@ -229,9 +229,9 @@ class Workflow(unittest.TestCase):
         publish = self.step("publish", "publish")
         self.assertIn("          GH_TOKEN: ${{ github.token }}\n", publish)
         script = run_script(publish)
-        self.assertIn('gh release create "$TAG" --draft --prerelease --latest=false --target "$GITHUB_SHA"', script)
-        self.assertLess(script.index("gh release create"), script.index("release_assets.py uploaded"))
-        self.assertLess(script.index("release_assets.py uploaded"), script.index('gh release edit "$TAG" --draft=false'))
+        self.assertIn("-F draft=true -F prerelease=true -f make_latest=false", script)
+        self.assertLess(script.index("--method POST"), script.index("release_assets.py uploaded"))
+        self.assertLess(script.index("release_assets.py uploaded"), script.index("--method PATCH"))
         self.assertIn("        if: failure()\n", self.step("publish", "what a failed publication left"))
 
     def test_the_publish_step_stops_at_a_query_that_fails(self):
@@ -262,9 +262,60 @@ def find(tag):
     return [release for release in state["releases"] if release["tag_name"] == tag]
 if os.environ.get("GH_TOKEN") != "token":
     sys.exit("fake gh: no token")
-if args[0] == "api":
-    path = args[1]
-    prefix = f"repos/{os.environ['GITHUB_REPOSITORY']}/"
+method = args[args.index("--method") + 1] if "--method" in args else "GET"
+prefix = f"repos/{os.environ['GITHUB_REPOSITORY']}/"
+assert args[0] == "api"
+path = args[1]
+if path == prefix + "releases" and method == "POST":
+    options = dict(arg.split("=", 1) for arg in args if "=" in arg)
+    tag = options["tag_name"]
+    if state.get("fail") == "competing-draft":
+        state["releases"].append({"id": 42, "tag_name": tag, "draft": True,
+                                  "prerelease": False, "assets": [{"name": "other-work"}]})
+        save()
+        sys.exit("draft already exists")
+    assert options["make_latest"] == "false" and options["body"] == "@dist/notes.md"
+    state["releases"].append({"id": 71, "tag_name": tag, "draft": options["draft"] == "true",
+                              "prerelease": options["prerelease"] == "true",
+                              "target": options["target_commitish"], "assets": []})
+    save()
+    print("71\thttps://uploads.github.test/releases/71/assets")
+elif path.startswith("https://uploads.github.test/releases/71/assets?name="):
+    assert method == "POST"
+    name = path.split("?name=", 1)[1]
+    local = pathlib.Path(args[args.index("--input") + 1])
+    assert local.name == name
+    release = next(r for r in state["releases"] if r.get("id") == 71)
+    if state.get("fail") in ("upload", "concurrent-publication") and release["assets"]:
+        sys.exit("HTTP 502: upload failed")
+    if state.get("fail") == "rename":
+        name = name.replace("-rc.", "-rc_")
+    release["assets"].append({"name": name, "size": local.stat().st_size, "state": "uploaded"})
+    save()
+elif path == prefix + "releases/71":
+    release = next(r for r in state["releases"] if r.get("id") == 71)
+    if method == "GET":
+        print(json.dumps(release["draft"] if "--jq" in args else release))
+        if "--jq" in args and state.get("fail") == "concurrent-publication":
+            # A maintainer publishes this exact draft after GitHub answers the status read.
+            release["draft"] = False
+            state["refs"].append({"ref": f"refs/tags/{release['tag_name']}",
+                                  "object": {"sha": release["target"], "type": "commit"}})
+            save()
+    elif method == "PATCH":
+        assert "draft=false" in args
+        release["draft"] = False
+        sha = OTHER if state.get("fail") == "wrong-tag" else release["target"]
+        state["refs"].append({"ref": f"refs/tags/{release['tag_name']}", "object": {"sha": sha, "type": "commit"}})
+        if state.get("fail") == "api-after-publication":
+            state["fail"] = "api"
+        save()
+    elif method == "DELETE":
+        state["releases"].remove(release)
+        save()
+    else:
+        sys.exit("unexpected method: " + method)
+else:
     assert path.startswith(prefix), path
     path = path[len(prefix):]
     query = ("releases" if path == "releases?per_page=100" else
@@ -291,46 +342,6 @@ if args[0] == "api":
     else:
         tag = path[len("git/matching-refs/tags/"):]
         print(json.dumps([ref for ref in state["refs"] if ref["ref"].startswith(f"refs/tags/{tag}")]))
-elif args[:2] == ["release", "create"]:
-    tag = args[2]
-    options = args[3:]
-    files = [argument for argument in options if os.path.isfile(argument) and argument.startswith("dist/release/")]
-    release = {"tag_name": tag, "draft": "--draft" in options, "prerelease": "--prerelease" in options,
-               "target": options[options.index("--target") + 1], "assets": []}
-    state["releases"].append(release)
-    for index, name in enumerate(files):
-        if state.get("fail") == "upload" and index == 1:
-            save()
-            sys.exit("HTTP 502: upload failed")
-        asset = os.path.basename(name)
-        if state.get("fail") == "rename":
-            asset = asset.replace("-rc.", "-rc_")
-        release["assets"].append({"name": asset, "size": os.path.getsize(name), "state": "uploaded"})
-    save()
-elif args[:2] == ["release", "view"]:
-    matching = find(args[2])
-    if not matching:
-        sys.exit("release not found")
-    assert args[3:] == ["--json", "assets"], args
-    print(json.dumps({"assets": matching[0]["assets"]}))
-elif args[:2] == ["release", "edit"]:
-    assert args[3:] == ["--draft=false"], args
-    release = find(args[2])[0]
-    release["draft"] = False
-    sha = OTHER if state.get("fail") == "wrong-tag" else release["target"]
-    state["refs"].append({"ref": f"refs/tags/{release['tag_name']}", "object": {"sha": sha, "type": "commit"}})
-    if state.get("fail") == "api-after-publication":
-        state["fail"] = "api"
-    save()
-elif args[:2] == ["release", "delete"]:
-    assert args[3:] == ["--yes"], args
-    matching = find(args[2])
-    if not matching:
-        sys.exit("release not found")
-    state["releases"].remove(matching[0])
-    save()
-else:
-    sys.exit(f"fake gh: unexpected {args}")
 '''.replace("OTHER", repr(OTHER))
 
     def setUp(self):
@@ -384,11 +395,12 @@ else:
                     refs=[{"ref": "refs/tags/v0.1.0-rc.10", "object": {"sha": OTHER}}])
         result, _ = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
-        create = [call for call in self.gh_calls() if call[:2] == ["release", "create"]]
+        create = [call for call in self.gh_calls() if call[1] == f"repos/{REPOSITORY}/releases"]
         self.assertEqual(len(create), 1)
-        self.assertEqual(create[0][:9], ["release", "create", "v0.1.0-rc.1", "--draft", "--prerelease",
-                                         "--latest=false", "--target", COMMIT, "--title"])
-        self.assertEqual(sorted(os.path.basename(path) for path in create[0] if path.startswith("dist/release/")),
+        self.assertIn("tag_name=v0.1.0-rc.1", create[0])
+        self.assertIn("target_commitish=" + COMMIT, create[0])
+        uploads = [call for call in self.gh_calls() if "--input" in call]
+        self.assertEqual(sorted(pathlib.Path(call[call.index("--input") + 1]).name for call in uploads),
                          sorted(path.name for path in (self.root / "dist/release").iterdir()))
         state = self.published()
         release = [entry for entry in state["releases"] if entry["tag_name"] == "v0.1.0-rc.1"][0]
@@ -407,7 +419,7 @@ else:
                 result, cleanup = self.publish()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("refusing to publish", result.stderr)
-                self.assertFalse([call for call in self.gh_calls() if call[0] == "release"])
+                self.assertFalse([call for call in self.gh_calls() if "--method" in call])
                 self.assertEqual(cleanup.returncode, 0)
                 self.assertIn("Nothing was created", cleanup.stderr)
                 self.assertEqual(self.published()["releases"], releases, "what existed is left alone")
@@ -440,7 +452,7 @@ else:
                 self.github(releases=releases, refs=refs, fail=failure)
                 result, cleanup = self.publish()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertFalse([call for call in self.gh_calls() if call[0] == "release"],
+                self.assertFalse([call for call in self.gh_calls() if "--method" in call],
                                  "nothing may be created while the tag's state is unknown")
                 self.assertFalse((self.root / "dist" / "draft-requested").exists())
                 self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
@@ -448,20 +460,30 @@ else:
                 self.assertEqual(self.published()["releases"], releases, "what existed is left alone")
                 check = self.run_step(check_step)
                 self.assertNotEqual(check.returncode, 0)
-                self.assertFalse([call for call in self.gh_calls() if call[0] == "release"])
+                self.assertFalse([call for call in self.gh_calls() if "--method" in call])
 
     def test_a_query_that_fails_after_publication_deletes_nothing(self):
         self.github(fail="api-after-publication")
         result, cleanup = self.publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(["release", "edit", "v0.1.0-rc.1", "--draft=false"], self.gh_calls())
-        self.assertFalse([call for call in self.gh_calls() if call[:2] == ["release", "delete"]])
+        self.assertIn(["api", f"repos/{REPOSITORY}/releases/71", "--method", "PATCH", "-F", "draft=false", "--silent"], self.gh_calls())
+        self.assertFalse([call for call in self.gh_calls() if "DELETE" in call])
         self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
         self.assertIn("Could not read what is left for v0.1.0-rc.1", self.summary.read_text())
         release = [entry for entry in self.published()["releases"] if entry["tag_name"] == "v0.1.0-rc.1"][0]
         self.assertFalse(release["draft"], "the published release is left for the maintainer")
 
-    def test_an_interrupted_upload_leaves_no_release_and_no_tag(self):
+    def test_another_publishers_concurrent_draft_is_preserved(self):
+        (self.root / "dist" / "created-release-id").write_text("42\n")
+        self.github(fail="competing-draft")
+        result, cleanup = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+        self.assertFalse(any("DELETE" in call for call in self.gh_calls()))
+        other, = self.published()["releases"]
+        self.assertEqual((other["id"], other["assets"]), (42, [{"name": "other-work"}]))
+
+    def test_an_interrupted_upload_reports_the_remaining_draft_id(self):
         for failure in ("upload", "rename"):
             with self.subTest(failure=failure):
                 self.calls.unlink(missing_ok=True)
@@ -469,20 +491,33 @@ else:
                 self.github(fail=failure)
                 result, cleanup = self.publish()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertFalse([call for call in self.gh_calls() if call[:2] == ["release", "edit"]],
+                self.assertFalse([call for call in self.gh_calls() if "PATCH" in call],
                                  "an incomplete draft must never be published")
                 self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
-                self.assertIn(["release", "delete", "v0.1.0-rc.1", "--yes"], self.gh_calls())
-                self.assertEqual(self.published()["releases"], [])
+                self.assertFalse(any("DELETE" in call for call in self.gh_calls()))
+                draft, = self.published()["releases"]
+                self.assertTrue(draft["draft"])
                 self.assertEqual(self.published()["refs"], [])
-                self.assertIn("Deleted the incomplete draft release", self.summary.read_text())
+                self.assertIn(f"gh api repos/{REPOSITORY}/releases/{draft['id']}", self.summary.read_text())
+
+    def test_cleanup_preserves_a_draft_published_immediately_after_inspection(self):
+        self.github(fail="concurrent-publication")
+        result, cleanup = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+        self.assertFalse(any("DELETE" in call for call in self.gh_calls()))
+        published, = self.published()["releases"]
+        self.assertFalse(published["draft"])
+        tag, = self.published()["refs"]
+        self.assertEqual(tag["object"]["sha"], COMMIT)
+        self.assertIn(f"gh api repos/{REPOSITORY}/releases/{published['id']}", self.summary.read_text())
 
     def test_a_published_release_with_the_wrong_tag_is_reported_not_deleted(self):
         self.github(fail="wrong-tag")
         result, cleanup = self.publish()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("expected a pre-release and the tag at", result.stderr)
-        self.assertFalse([call for call in self.gh_calls() if call[:2] == ["release", "delete"]])
+        self.assertFalse([call for call in self.gh_calls() if "DELETE" in call])
         self.assertEqual(cleanup.returncode, 0)
         report = self.summary.read_text()
         self.assertIn("release prerelease, tag " + OTHER, report)
@@ -839,7 +874,7 @@ class Documentation(unittest.TestCase):
     def test_releasing_describes_publication_and_cleanup(self):
         text = (ROOT / "docs" / "releasing.md").read_text()
         section = text.split("\n## Publishing a pre-release\n", 1)[1].split("\n## ", 1)[0]
-        for required in ("workflow_dispatch", ".github/workflows/release.yml", "--prerelease", "not signed",
+        for required in ("workflow_dispatch", ".github/workflows/release.yml", "draft pre-release", "not signed",
                          "gh release delete", "--cleanup-tag", "git push --delete origin", "SHA256SUMS"):
             with self.subTest(required=required):
                 self.assertIn(required, section)
