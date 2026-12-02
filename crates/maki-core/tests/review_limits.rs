@@ -117,3 +117,21 @@ async fn admission_charges_every_touched_unit_in_full() {
     assert_eq!(engine.admission_cost(512, 2 * UNIT as usize), 3 * unit);
     assert_eq!(engine.admission_cost(0, 0), 0);
 }
+
+#[tokio::test]
+async fn attach_refuses_a_zero_checkpoint_interval() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let options = EngineOptions {
+        checkpoint: CheckpointPolicy {
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let result = Engine::attach(backing, Arc::new(FakeCryptoProvider::new(UNIT)), options).await;
+    assert!(
+        matches!(result, Err(maki_core::engine::AttachError::Config(reason))
+        if reason.contains("checkpoint interval"))
+    );
+}
