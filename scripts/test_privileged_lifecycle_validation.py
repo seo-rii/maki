@@ -753,6 +753,17 @@ class Opener(unittest.TestCase):
         # It held the device for the time it says after the failed read.
         self.assertGreaterEqual(clock.now, 3 * self.module.INTERVAL + 2.0)
 
+    def test_late_read_failure_misses_the_disconnect_deadline(self):
+        device = mock.Mock()
+        device.read.side_effect = [self.module.BLOCK, OSError(errno.EIO, "disconnected")]
+        now = [0.0]
+        def sleep(_):
+            now[0] = 100
+        status = self.module.hold(device, lambda: "maki-1", lambda: False,
+                                  clock=lambda: now[0], sleep=sleep, say=lambda _: None)
+        self.assertEqual(status, 4)
+        device.close.assert_called_once()
+
     def test_attributes_gone_while_held_open_are_refused(self):
         # The kernel would then not have kept the connection's attributes:
         # the detach's wait for its opener was not exercised.
