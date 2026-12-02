@@ -26,7 +26,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
+import selectors
+import time
 
 
 SYSFS = Path("/sys/class/block")
@@ -85,16 +86,34 @@ def uuid_value(source):
 
 def run(argv):
     """Run `argv` as the helper runs a probe."""
+    captured = [bytearray(), bytearray()]
     try:
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            result = subprocess.run(argv, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
-                                    stdout=stdout, stderr=stderr, timeout=TIMEOUT)
-            stdout.seek(0)
-            stderr.seek(0)
-            out, err = stdout.read(MAX_OUTPUT + 1), stderr.read(MAX_OUTPUT + 1)
+        deadline = time.monotonic() + TIMEOUT
+        with subprocess.Popen(argv, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    for stream, prefix in zip((child.stdout, child.stderr), captured):
+                        selector.register(stream, selectors.EVENT_READ, prefix)
+                    while selector.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, TIMEOUT)
+                        for key, _ in selector.select(remaining):
+                            chunk = os.read(key.fd, 65536)
+                            if chunk:
+                                prefix = key.data
+                                prefix.extend(chunk[:MAX_OUTPUT + 1 - len(prefix)])
+                            else:
+                                selector.unregister(key.fileobj)
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        out, err = captured
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"argv": argv, "error": str(error)}
-    return {"argv": argv, "status": result.returncode,
+    return {"argv": argv, "status": status,
             "stdout": out[:MAX_OUTPUT].decode("utf-8", "backslashreplace"),
             "stderr": err[:MAX_OUTPUT].decode("utf-8", "backslashreplace"),
             "truncated": len(out) > MAX_OUTPUT or len(err) > MAX_OUTPUT}
