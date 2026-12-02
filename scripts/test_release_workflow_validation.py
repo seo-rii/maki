@@ -897,6 +897,16 @@ class RpmManifest(unittest.TestCase):
         return helper("rpm-manifest", "--package", str(self.package), "--version", version, "--commit", commit,
                       environment=self.environment)
 
+    def test_a_symlinked_rpm_is_refused_without_creating_a_manifest(self):
+        source = self.bundle.parent / "source.rpm"
+        self.package.rename(source)
+        self.package.symlink_to(source)
+        result = self.manifest()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a regular file", result.stderr)
+        self.assertFalse((self.bundle / "manifest.json").exists())
+        self.assertFalse((self.bundle / "SHA256SUMS").exists())
+
     def test_the_bundle_records_the_package_and_checks_out(self):
         result = self.manifest()
         self.assertEqual(result.returncode, 0, result.stderr)

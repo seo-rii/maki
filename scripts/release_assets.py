@@ -135,8 +135,8 @@ def rpm_manifest(package, version, commit):
     """manifest.json and SHA256SUMS for the RPM bundle (the RPM's own directory)."""
     if not COMMIT.fullmatch(commit):
         fail(f"{commit!r} is not a full commit id")
-    if not package.is_file():
-        fail(f"{package} does not exist")
+    if not package.is_file() or package.is_symlink():
+        fail(f"{package} is not a regular file")
     bundle = package.parent
     others = sorted(path.name for path in bundle.iterdir() if path != package)
     if others:
