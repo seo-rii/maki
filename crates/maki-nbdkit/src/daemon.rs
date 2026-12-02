@@ -2088,8 +2088,8 @@ fn create_volume_from_config(
                                     "volume {} was created, but the release of its writer \
                                      session at the remote witness could not be confirmed \
                                      ({error}); do not create it again: inspect the authority \
-                                     with `maki volume witness` and, unless its phase is \
-                                     `released`, take it over before the first start",
+                                     with `maki volume witness` and confirm that any active \
+                                     writer is stale before takeover",
                                     config.volume.name
                                 ),
                             )

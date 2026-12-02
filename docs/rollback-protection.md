@@ -97,13 +97,13 @@ session. If the authority stops answering after the volume is initialized,
 the command fails with `volume <name> was created, but the release of its
 writer session at the remote witness could not be confirmed`: the volume is
 complete and is not created again. Inspect the authority with
-`maki volume witness`. A `phase` of `released` means the release arrived and
-only its answer was lost: start the volume as usual. A `phase` of `active`
-means the authority is still held by the session that ended with the
-command, so the daemon's first start would be refused: have an administrator
-[take over](remote-witness-service.md#snapshot-takeover-and-restore) the
-state the authority names, which releases it under a higher fence. Earlier
-Maki releases printed `created volume` in both cases.
+`maki volume witness`. A `phase` of `released` means the volume can be
+started as usual. If the phase is `active`, the creation's writer may still
+hold the authority, or another writer may have claimed it since the release.
+Verify which process owns the volume. For a stale writer, follow the
+[administrator takeover procedure](remote-witness-service.md#snapshot-takeover-and-restore)
+to quiesce the workload and approve the exact fence and root. Earlier Maki
+releases printed `created volume` even when the release was unconfirmed.
 
 Remote authority and transport v2 bind each claim to a random private session
 capability. Activation, advance and release require both that capability and the

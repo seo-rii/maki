@@ -1179,7 +1179,8 @@ fn volume_create_fails_when_the_release_of_its_writer_is_not_confirmed() {
     assert!(
         error.contains(
             "error: volume admin-test was created, but the release of its writer session"
-        ) && error.contains("maki volume witness"),
+        ) && error.contains("maki volume witness")
+            && error.contains("confirm that any active writer is stale before takeover"),
         "{error}"
     );
     f.release_outage.store(false, Ordering::SeqCst);
