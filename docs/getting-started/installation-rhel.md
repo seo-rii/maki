@@ -183,6 +183,7 @@ directories exist once the command returns:
 Make sure the kernel module is available now and after reboot:
 
 ```bash
+set -e
 modprobe nbd
 echo nbd > /etc/modules-load.d/maki.conf
 ```
