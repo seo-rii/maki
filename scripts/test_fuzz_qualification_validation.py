@@ -569,6 +569,28 @@ class Run(Fixture):
                                               "process 1 was interrupted with the step",
                                               "process 2 was interrupted with the step"])
 
+    def test_partial_worker_startup_reaps_children_and_removes_the_temporary_directory(self):
+        children = []
+        launch = subprocess.Popen
+
+        def fail_second(*args, **kwargs):
+            if children:
+                raise OSError("failed to start second worker")
+            child = launch([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append(child)
+            return child
+
+        try:
+            with unittest.mock.patch.object(self.campaign.subprocess, "Popen", side_effect=fail_second):
+                with self.assertRaisesRegex(OSError, "second worker"):
+                    self.run_shard(workers=2)
+            self.assertIsNotNone(children[0].poll())
+            self.assertEqual(list(self.temp.iterdir()), [])
+        finally:
+            for child in children:
+                child.kill()
+                child.wait()
+
     def test_a_process_fuzzes_in_rounds_until_it_has_been_charged_its_share(self):
         # Each round of this stand-in is charged a quarter of a second.
         os.environ.update(FAKE_MODES=json.dumps(["burn"] * 12), FAKE_BURN="0.25")
