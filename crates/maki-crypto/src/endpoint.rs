@@ -959,10 +959,12 @@ impl EndpointSet {
         for endpoint in pending {
             let reference = {
                 let mut retry = endpoint.revalidation.lock();
+                // A completing validator publishes its verdict before
+                // releasing the running flag. Read that flag first.
                 if now < retry.not_before
+                    || endpoint.validating.load(Ordering::SeqCst)
                     || endpoint.validated.load(Ordering::SeqCst)
                     || endpoint.rejected.load(Ordering::SeqCst)
-                    || endpoint.validating.load(Ordering::SeqCst)
                 {
                     continue;
                 }
