@@ -465,15 +465,20 @@ def copy_in(work, source, timeout=300):
 
 def copy_out(work, remote, local, timeout=180):
     say(f"copying the guest's {remote} to {local}")
-    try:
-        with open(local, "wb") as output:
+    local = Path(local)
+    with tempfile.NamedTemporaryFile(dir=local.parent, prefix=local.name + ".", delete=False) as output:
+        temporary = Path(output.name)
+        try:
             status = subprocess.run(ssh_command(work, shlex.join(["cat", "--", remote])),
                                     stdout=output, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        status = 124
-    if status != 0:
-        Path(local).unlink()
-    return status
+            output.close()
+            if status == 0:
+                temporary.replace(local)
+            return status
+        except subprocess.TimeoutExpired:
+            return 124
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):

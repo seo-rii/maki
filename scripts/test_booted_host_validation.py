@@ -628,6 +628,16 @@ class RunAndFinish(unittest.TestCase):
         self.assertIn("cat -- /var/tmp/maki-ci-logs.tar.gz", remote[1])
         self.assertIn("systemctl poweroff", remote[2])
 
+    def test_failed_archive_download_preserves_previous_evidence(self):
+        destination = self.stubs.root / "guest.tar.gz"
+        destination.write_bytes(b"previous collection")
+        self.stubs.set(cat=[255])
+        with quiet():
+            self.assertEqual(self.driver.copy_out(self.work, "/archive", destination), 255)
+        self.assertEqual(destination.read_bytes(), b"previous collection")
+        self.assertEqual(list(destination.parent.glob("guest.tar.gz.*")), [])
+
+
     def test_finish_without_a_running_guest_keeps_the_console_and_fails(self):
         (self.work / "qemu.pid").write_text(f"{dead_pid()}\n")
         output = self.stubs.root / "logs"
