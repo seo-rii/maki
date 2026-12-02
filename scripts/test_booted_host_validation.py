@@ -637,6 +637,24 @@ class RunAndFinish(unittest.TestCase):
         self.assertIn("console.log", [entry.name for entry in output.iterdir()])
         self.assertEqual(self.stubs.calls("ssh"), [])
 
+    def test_finish_stops_its_guest_even_without_usable_ssh_state(self):
+        state = self.work / self.driver.STATE
+        state.unlink()
+        for contents in (None, "[]"):
+            with self.subTest(contents=contents):
+                if contents is not None:
+                    state.write_text(contents)
+                qemu = subprocess.Popen(["qemu-system-x86_64", "-c", "import time; time.sleep(60)",
+                                         "-pidfile", str(self.work / "qemu.pid")], executable=sys.executable)
+                try:
+                    (self.work / "qemu.pid").write_text(str(qemu.pid))
+                    with quiet():
+                        self.assertEqual(self.driver.finish(self.work, self.stubs.root / "logs"), 1)
+                    self.assertEqual(qemu.wait(3), -15)
+                finally:
+                    qemu.kill()
+                    qemu.wait()
+
     def test_a_relative_pidfile_requires_the_same_open_console(self):
         command = self.driver.qemu_command(Path("relative"), 22, "tcg", 1, 512)
         self.assertTrue(Path(command[command.index("-pidfile") + 1]).is_absolute())

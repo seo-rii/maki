@@ -292,7 +292,10 @@ def qemu_command(work, port, accel, cpus, memory):
 
 
 def read_state(work):
-    return json.loads((work / STATE).read_text(encoding="utf-8"))
+    state = json.loads((work / STATE).read_text(encoding="utf-8"))
+    if not isinstance(state, dict):
+        raise ValueError("guest state must be a JSON object")
+    return state
 
 
 def ssh_command(work, remote, connect_timeout=10):
@@ -520,7 +523,11 @@ def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
     # The connection drops as the guest goes down: its status says nothing.
     deadline = clock() + timeout
     if timeout > 0:
-        run(work, ["systemctl", "poweroff"], timeout=min(30, timeout), root=True, host_timeout=timeout)
+        try:
+            run(work, ["systemctl", "poweroff"], timeout=min(30, timeout), root=True, host_timeout=timeout)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            say(f"could not request guest power-off: {error}")
+            deadline = clock()
     while alive(pid):
         remaining = deadline - clock()
         if remaining <= 0:
@@ -529,7 +536,7 @@ def stop(work, timeout=180, clock=time.monotonic, sleep=time.sleep):
     if not alive(pid):
         say("the guest powered off")
         return True
-    say(f"the guest did not power off within {timeout} s: killing QEMU (PID {pid})")
+    say(f"the guest did not power off: stopping QEMU (PID {pid})")
     if not signal_qemu(work, pid, signal.SIGTERM):
         return False
     for _ in range(20):
@@ -556,9 +563,11 @@ def finish(work, output):
         output.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         failed.append(f"creating the log directory: {error}")
-    if (work / STATE).exists() and alive(qemu_pid(work)):
+    if alive(qemu_pid(work)):
         def collect():
             guest = read_state(work)["guest"]
+            if not isinstance(guest, str):
+                raise ValueError("guest name must be a string")
             return run(work, ["python3", "-B", f"{GUEST_DIRECTORY}/booted-host-guest.py",
                               "collect", "--guest", guest], timeout=240, root=True) == 0
 
