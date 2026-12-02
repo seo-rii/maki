@@ -201,7 +201,10 @@ fn quick_check_reads_map_frames_without_copying_the_bitmaps() {
     ALLOCATION_BYTES.with(|counter| counter.set(Some(0)));
     let report = maki_format::checker::check_volume(&backing).unwrap();
     let allocated = ALLOCATION_BYTES.with(|counter| counter.replace(None).unwrap());
-    assert!(report.ok(), "{:?}", report.errors);
+    // This bitmap-allocation fixture has a zero-length data placeholder to
+    // avoid reserving the simulated shard's multi-gigabyte slot span.
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains("data file is truncated"));
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     // Allow the four encoded A/B frames and fixed report/metadata overhead.
     let frame_bytes = 4 * AllocationMap::encoded_len(units) as usize;
