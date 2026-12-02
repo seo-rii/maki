@@ -219,12 +219,12 @@ def check_package(guest, package_directory, checkout):
     if built != head:
         raise SystemExit(f"the package was built from {built}, not from this checkout's {head}")
     say(f"built from {built}, this checkout's HEAD")
-    return package_directory / guest.package, built
+    return package_directory / guest.package, built, listed[guest.package]
 
 
 def payload(guest, suite, package_directory, output, checkout):
     """Assemble what the guest receives in /var/tmp/maki-ci."""
-    package, revision = check_package(guest, package_directory, checkout)
+    package, revision, package_digest = check_package(guest, package_directory, checkout)
     output.mkdir(parents=True, exist_ok=False)
     with (output / Path(GUEST_SCRIPT).name).open("wb") as helper:
         checked(["git", "-C", checkout, "show", f"{revision}:{GUEST_SCRIPT}"], stdout=helper)
@@ -241,14 +241,18 @@ def payload(guest, suite, package_directory, output, checkout):
             if writer.main(["--installation", guest.installation, str(quickstart)]) != 0:
                 raise SystemExit("documented_quickstart.py failed")
         # The guide installs the package from the directory the program runs in.
-        shutil.copy2(package, quickstart / guest.package)
+        destination = quickstart / guest.package
     else:
         source = output / "source"
         checked(["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local",
                  "--depth", "1", checkout.resolve().as_uri(), source])
         if head_revision(source) != revision:
             raise SystemExit(f"the clone in {source} is not at this checkout's HEAD")
-        shutil.copy2(package, output / guest.package)
+        destination = output / guest.package
+    shutil.copy2(package, destination)
+    if file_digest(destination, "sha256") != package_digest:
+        destination.unlink()
+        raise SystemExit(f"{package} changed after its checksums were verified")
     (output / "source-revision").write_text(revision + "\n", encoding="utf-8")
     return output
 

@@ -357,6 +357,20 @@ class Payload(unittest.TestCase):
         self.assertEqual(self.driver.head_revision(output / "source"), self.head)
 
 
+    def test_change_to_package_after_validation_is_refused(self):
+        guest = self.driver.GUESTS["el9"]
+        bundle = self.package(guest)
+        output = self.root / "payload"
+        copy = shutil.copy2
+        def replace_package(source, destination, **options):
+            if source == bundle / guest.package:
+                source.write_bytes(b"different build")
+            return copy(source, destination, **options)
+        with quiet(), mock.patch.object(self.driver.shutil, "copy2", side_effect=replace_package), \
+                self.assertRaisesRegex(SystemExit, "changed after"):
+            self.driver.payload(guest, "runner", bundle, output, self.checkout)
+        self.assertFalse((output / "source-revision").exists())
+
     def test_a_clone_that_is_not_at_head_is_refused(self):
         # The runner would otherwise validate another revision's scripts
         # beside this commit's package.
