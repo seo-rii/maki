@@ -623,8 +623,30 @@ class RunAndFinish(unittest.TestCase):
         self.assertIn("console.log", [entry.name for entry in output.iterdir()])
         self.assertEqual(self.stubs.calls("ssh"), [])
 
+    def test_a_relative_pidfile_requires_the_same_open_console(self):
+        command = self.driver.qemu_command(Path("relative"), 22, "tcg", 1, 512)
+        self.assertTrue(Path(command[command.index("-pidfile") + 1]).is_absolute())
+        for directory, expected in ((self.stubs.root, False), (self.work, True)):
+            with self.subTest(directory=directory), (directory / "console.log").open("wb") as console:
+                qemu = subprocess.Popen(["qemu-system-x86_64", "-c", "import time; time.sleep(60)",
+                                         "-pidfile", "qemu.pid"], executable=sys.executable, stdout=console)
+                try:
+                    with quiet(), mock.patch.object(self.driver.signal, "pidfd_send_signal") as send:
+                        self.assertEqual(self.driver.signal_qemu(self.work, qemu.pid, 15), expected)
+                        self.assertEqual(send.called, expected)
+                finally:
+                    qemu.kill()
+                    qemu.wait()
+
+    def test_a_recycled_pid_is_never_signalled(self):
+        (self.work / "qemu.pid").write_text(str(os.getpid()))
+        with quiet(), mock.patch.object(self.driver.signal, "pidfd_send_signal") as send:
+            self.assertFalse(self.driver.stop(self.work, timeout=0))
+        send.assert_not_called()
+
     def test_a_guest_that_does_not_power_off_is_killed(self):
-        qemu = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        qemu = subprocess.Popen(["qemu-system-x86_64", "-c", "import time; time.sleep(60)",
+                                 "-pidfile", str(self.work / "qemu.pid")], executable=sys.executable)
         self.addCleanup(qemu.kill)
         (self.work / "qemu.pid").write_text(f"{qemu.pid}\n")
         self.stubs.set(qemu_pid=qemu.pid)
