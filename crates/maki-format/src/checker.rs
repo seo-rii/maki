@@ -349,12 +349,22 @@ fn check_discard_map(
         layout::shard_discard_a(shard),
         layout::shard_discard_b(shard),
     )
-    .with_max_len(AllocationMap::encoded_len(units));
-    let (map_units, copies) = discard_ab.load_with_copy_count_by::<AllocationMap, _>(
+    .with_max_len(AllocationMap::encoded_len(units))
+    .require_matching_ties();
+    let (map_units, copies) = match discard_ab.load_with_copy_count_by::<AllocationMap, _>(
         backing,
         AllocationMap::decode_geometry,
         |&found| found == units,
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(FormatError::Invalid(reason)) => {
+            report
+                .errors
+                .push(format!("shard {shard}: conflicting discard maps: {reason}"));
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
     let Some(found) = map_units else {
         report
             .errors

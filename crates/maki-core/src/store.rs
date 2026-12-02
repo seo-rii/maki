@@ -791,7 +791,8 @@ impl SlotStore {
                     layout::shard_discard_a(shard_idx),
                     layout::shard_discard_b(shard_idx),
                     &geometry,
-                );
+                )
+                .require_matching_ties();
                 let discard = discard_ab
                     .load::<AllocationMap>(backing.as_ref())?
                     .ok_or_else(|| {

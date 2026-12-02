@@ -49,6 +49,7 @@ pub struct AbStore {
     /// valid size follows from context (a shard's geometry), applied to every
     /// read and write through this store (R5-025).
     max_len: Option<u64>,
+    require_matching_ties: bool,
 }
 
 impl AbStore {
@@ -57,12 +58,21 @@ impl AbStore {
             a: a.into(),
             b: b.into(),
             max_len: None,
+            require_matching_ties: false,
         }
     }
 
     /// Reject an encoded record longer than `max_len` on reads and writes.
     pub fn with_max_len(mut self, max_len: u64) -> Self {
         self.max_len = Some(max_len);
+        self
+    }
+
+    /// When loading, refuse two valid frames with the same generation and differing contents.
+    /// A v3 discard map determines whether stored data is visible, so a tie
+    /// cannot be resolved by choosing a side arbitrarily.
+    pub fn require_matching_ties(mut self) -> Self {
+        self.require_matching_ties = true;
         self
     }
 
@@ -133,7 +143,8 @@ impl AbStore {
             .and_then(|bytes| decode(&bytes).ok()))
     }
 
-    /// Best valid copy, if any. `Err` only for hard I/O failures.
+    /// Best valid copy, if any. Reports hard I/O errors and, when requested,
+    /// conflicting copies of the same generation.
     pub fn load<T: AbRecord>(&self, backing: &dyn Backing) -> Result<Option<T>, FormatError> {
         Ok(self.load_with_copy_count::<T>(backing)?.0)
     }
@@ -162,15 +173,32 @@ impl AbStore {
         decode: impl Fn(&[u8]) -> Result<(u64, V), FormatError>,
         usable: impl Fn(&V) -> bool,
     ) -> Result<(Option<V>, usize), FormatError> {
-        let (a, b) = self.read_pair(|path| self.read_side::<T, _>(backing, path, &decode))?;
+        let (a, b) = self.read_pair(|path| {
+            Ok(self.read_bytes::<T>(backing, path)?.and_then(|bytes| {
+                let (generation, value) = decode(&bytes).ok()?;
+                Some((
+                    generation,
+                    value,
+                    self.require_matching_ties.then_some(bytes),
+                ))
+            }))
+        })?;
         let copies = a
             .iter()
             .chain(&b)
-            .filter(|(_, value)| usable(value))
+            .filter(|(_, value, _)| usable(value))
             .count();
         let selected = match (a, b) {
-            (Some((ga, a)), Some((gb, b))) => Some(if ga >= gb { a } else { b }),
-            (Some((_, record)), None) | (None, Some((_, record))) => Some(record),
+            (Some((ga, a, frame_a)), Some((gb, b, frame_b))) => {
+                if ga == gb && frame_a != frame_b {
+                    return Err(FormatError::Invalid(format!(
+                        "{} and {} disagree at generation {ga}",
+                        self.a, self.b
+                    )));
+                }
+                Some(if ga >= gb { a } else { b })
+            }
+            (Some((_, record, _)), None) | (None, Some((_, record, _))) => Some(record),
             (None, None) => None,
         };
         Ok((selected, copies))
