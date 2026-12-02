@@ -158,6 +158,7 @@ enable a volume, and never starts, stops or restarts a service.
 ## Install the Maki package
 
 ```bash
+set -e
 dnf install -y ./maki.rpm
 ! rpm -q nbdkit-selinux   # expected: package nbdkit-selinux is not installed
 ```
