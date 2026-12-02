@@ -276,9 +276,9 @@ def meta_data(guest):
 
 
 def qemu_command(work, port, accel, cpus, memory):
-    for path in (work,):
-        if "," in str(path):
-            raise SystemExit(f"QEMU cannot take a path with a comma: {path}")
+    work = work.resolve()
+    if "," in str(work):
+        raise SystemExit(f"QEMU cannot take a path with a comma: {work}")
     return ["qemu-system-x86_64", "-name", "maki-ci-guest",
             "-machine", f"q35,accel={accel}", "-cpu", "host" if accel == "kvm" else "max",
             "-smp", str(cpus), "-m", str(memory),
@@ -481,9 +481,21 @@ def signal_qemu(work, pid, sig):
         return False
     try:
         args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        if (os.path.basename(args[0]) != b"qemu-system-x86_64"
-                or b"-pidfile" not in args or args.index(b"-pidfile") + 1 >= len(args)
-                or Path(os.fsdecode(args[args.index(b"-pidfile") + 1])).resolve() != (work / "qemu.pid").resolve()):
+        pidfile = None
+        if b"-pidfile" in args[:-1]:
+            value = args[args.index(b"-pidfile") + 1]
+            if value:
+                pidfile = Path(os.fsdecode(value))
+        matches = False
+        if os.path.basename(args[0]) == b"qemu-system-x86_64" and pidfile is not None:
+            if pidfile.is_absolute():
+                matches = pidfile.resolve() == (work / "qemu.pid").resolve()
+            elif pidfile.name == "qemu.pid":
+                # Older launches used a relative path. The daemon may have
+                # changed directory, but it still holds this guest's console.
+                console = (work / "console.log").resolve()
+                matches = any(fd.resolve() == console for fd in Path(f"/proc/{pid}/fd").iterdir())
+        if not matches:
             say(f"PID {pid} no longer identifies the QEMU guest in {work}")
             return False
         signal.pidfd_send_signal(descriptor, sig)
