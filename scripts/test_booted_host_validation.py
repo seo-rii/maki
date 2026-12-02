@@ -410,6 +410,18 @@ class Payload(unittest.TestCase):
         self.assertFalse((output / guest.package).exists())
         self.assertFalse((output / "source-revision").exists())
 
+    def test_a_failed_extraction_can_retry_in_the_same_directory(self):
+        guest = self.driver.GUESTS["el9"]
+        package = self.package(guest)
+        output = self.root / "retry"
+        with quiet(), mock.patch.object(self.driver, "checked", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.driver.payload(guest, "runner", package, output, self.checkout)
+        self.assertFalse(output.exists())
+        with quiet():
+            self.driver.payload(guest, "runner", package, output, self.checkout)
+        self.assertTrue((output / guest.package).is_file())
+
     def test_a_package_that_is_not_this_commits_or_does_not_check_out_is_refused(self):
         guest = self.driver.GUESTS["el9"]
         for case, arguments, expected in (
