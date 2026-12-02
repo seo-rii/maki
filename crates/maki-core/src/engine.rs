@@ -997,9 +997,10 @@ impl Engine {
             return 0;
         }
         let unit = self.unit_size();
-        let first = offset / unit;
-        let last = (offset + len as u64 - 1) / unit;
-        (last - first + 1) * unit
+        // Only the offset within the first unit matters. If the span or its
+        // rounded charge exceeds u64, the largest representable charge suffices.
+        let span = (offset % unit).saturating_add(len as u64);
+        span.div_ceil(unit).saturating_mul(unit)
     }
 
     fn unit_size(&self) -> u64 {
