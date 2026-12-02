@@ -1050,6 +1050,14 @@ class GuestPhases(unittest.TestCase):
                 with self.subTest(path=path, forbidden=forbidden):
                     self.assertFalse(path.startswith(forbidden), path)
 
+    def test_archive_marker_can_cross_a_read_boundary(self):
+        log = self.root / "split.log"
+        log.write_bytes(b"." * (65536 - 3) + self.guest.PRIVATE_KEY)
+        self.assertTrue(self.guest.contains_private_key(log))
+        log.write_bytes(b"." * 150000)
+        self.assertFalse(self.guest.contains_private_key(log))
+
+
     def test_a_file_that_holds_a_private_key_is_never_packed(self):
         logs = self.root / "logs"
         logs.mkdir()
