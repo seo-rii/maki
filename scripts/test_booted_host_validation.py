@@ -635,6 +635,20 @@ class RunAndFinish(unittest.TestCase):
             self.driver.copy_in(self.work, payload, timeout=1)
         self.assertIn("within 1 s", str(failed.exception))
 
+    def test_stalled_local_tar_is_killed_after_ssh_finishes(self):
+        real_popen = subprocess.Popen
+        tar = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE)
+        try:
+            with quiet(), mock.patch.object(self.driver, "ssh_command", return_value=["ssh"]), \
+                    mock.patch.object(self.driver.subprocess, "Popen", return_value=tar), \
+                    mock.patch.object(self.driver.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    self.assertRaisesRegex(SystemExit, "within"):
+                self.driver.copy_in(self.work, self.work, timeout=0.05)
+            self.assertIsNotNone(tar.returncode)
+        finally:
+            tar.kill()
+            tar.wait()
+
     def test_a_copy_into_the_guest_fails_when_its_tar_or_its_ssh_fails(self):
         # The guest phases would otherwise run on what an earlier copy, or
         # none, left in /var/tmp/maki-ci.

@@ -482,15 +482,19 @@ def copy_in(work, source, timeout=300):
     remote = (f"mkdir -p {GUEST_DIRECTORY} && chmod 0755 {GUEST_DIRECTORY} && "
               f"tar -C {GUEST_DIRECTORY} -xf -")
     say(f"copying {source} into the guest's {GUEST_DIRECTORY}")
+    deadline = time.monotonic() + timeout
     pack = subprocess.Popen(["tar", "-C", str(source), "-cf", "-", "."], stdout=subprocess.PIPE)
     try:
-        status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout, timeout=timeout).returncode
+        with pack.stdout:
+            status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout,
+                                    timeout=max(0, deadline - time.monotonic())).returncode
+        packed = pack.wait(timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        pack.kill()
         raise SystemExit(f"copying {source} into the guest did not finish within {timeout} s")
     finally:
-        pack.stdout.close()
-        packed = pack.wait()
+        if pack.poll() is None:
+            pack.kill()
+        pack.wait()
     if packed != 0 or status != 0:
         raise SystemExit(f"copying {source} into the guest failed (tar {packed}, ssh {status})")
 
