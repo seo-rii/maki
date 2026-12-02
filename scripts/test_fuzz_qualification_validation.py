@@ -1370,6 +1370,18 @@ class Summary(unittest.TestCase):
         self.assertFalse(self.summarize()["qualified"])
         self.assertIn("shard 1: worker IDs do not match the plan", self.verdicts()["witness_etcd"])
 
+    def test_a_shard_cannot_reduce_its_workers_planned_shares(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        shard = json.loads(path.read_text())
+        shard["cpu_seconds"] = 1
+        for worker, share in zip(shard["workers"], (1, 1, 1, 3597)):
+            worker["cpu_seconds"] = share
+        path.write_text(json.dumps(shard))
+        reasons = self.verdicts()["witness_etcd"]
+        self.assertEqual(reasons, [
+            f"shard 1: process {worker} was charged 1 of its 900 CPU seconds in 18000 s"
+            for worker in range(1, 4)])
+
     def test_measured_cpu_time_short_of_the_request_does_not_qualify(self):
         # The processes ran (wall time) but were charged less CPU time.
         self.shard("witness_etcd", 1, cpu=self.plan["cpu_seconds"] * 0.8)
