@@ -647,6 +647,17 @@ class RpmPackageTests(unittest.TestCase):
         self.assertEqual(previous.read_bytes(), b"previous package")
         self.assertEqual(query(output, "%{NAME}"), "maki")
 
+    def test_closed_output_after_rpmbuild_does_not_fail_publication(self):
+        output, command = self.builder_command("pipe.rpm", extra=["--no-autoreq"])
+        with subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as build:
+            # rpmbuild prints its target banner before the builder prints the final path.
+            self.assertTrue(build.stdout.readline())
+            build.stdout.close()
+            error = build.stderr.read()
+            self.assertEqual(build.wait(), 0, error)
+        self.assertEqual(query(output, "%{NAME}"), "maki")
+
     def test_builds_with_a_space_in_the_temporary_directory(self):
         directory = self.work / "RPM staging"
         directory.mkdir()

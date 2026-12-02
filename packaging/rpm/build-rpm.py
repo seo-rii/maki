@@ -271,7 +271,12 @@ def main():
             shutil.copyfile(built, temporary_output)
             temporary_output.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
             temporary_output.replace(args.output)
-    print(args.output)
+    try:
+        print(args.output, flush=True)
+    except BrokenPipeError:
+        # The package was published. Avoid retrying buffered output on exit.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
 
 
 if __name__ == "__main__":
