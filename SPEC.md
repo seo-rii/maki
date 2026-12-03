@@ -2648,6 +2648,13 @@ closed circuit
 least inflight
 ```
 
+An endpoint's inflight count includes every request admitted to it, from its
+admission on. Ties go to the endpoint configured first, so configuration
+order is a preference order: with one request at a time every request goes
+to the first serving endpoint, and the others serve only overlapping requests
+and failover. A fault that a later endpoint develops after attach then shows
+only when a request reaches it.
+
 ---
 
 # 35. Availability Policy
@@ -2705,7 +2712,9 @@ no endpoint failed that batch. An operation sent as several RPC batches, one
 after another, reports only the current one: an earlier batch that has since
 succeeded does not explain why the operation is late. A batch scheduler caller
 reports the RPC batch that was in progress at its own deadline in the provider
-call serving it (its coalesced batch or its own re-send). A result that arrives
+call serving it (its coalesced batch or its own re-send); once its coalesced
+batch has ended, until its own re-send starts (while that re-send waits for an
+RPC slot), no batch of its request is in progress. A result that arrives
 at or after the deadline, including a failure, MUST NOT be returned. Every
 operation that ends this way (with batching, every caller) MUST count exactly
 once in `maki_crypto_deadline_exceeded_total`, whatever error it returned. An

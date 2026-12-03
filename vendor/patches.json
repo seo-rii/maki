@@ -30,7 +30,7 @@
     },
     "rustls": {
       "files": {
-        "Cargo.lock": "302eb89ebe7288bce7d007849d4a8b8eb436249e1866b242bce72eddbf0d186f",
+        "Cargo.lock": "e64944829e6318cd77925535ed6bc17d8d52fed2317bdbc3d5a2fa5b6ac639ea",
         "Cargo.toml": "00dd3b8b7ac1cc718dc2235c5c1cefe4dd1881322595a42629d116ee06ad7db2",
         "src/client/client_conn.rs": "ad612ecbd8b83b6e202b5cc88242f1d737b0f69ceea9b40bcc20aef38403d854",
         "src/common_state.rs": "55067ac48526ad68c5415ef27476322fd73eebe131c5d160614489b9ae1279ca",
@@ -123,7 +123,7 @@
     },
     "tungstenite": {
       "files": {
-        "Cargo.lock": "91768d72d2059b3ee6c53db56ba382d98c831b09edf1f98ca9ae3a7010741193",
+        "Cargo.lock": "3c1018fa1fe9921a612f8c493dfc858fda562e9248e0e5076e3dc41431b6c8fb",
         "Cargo.toml": "dbf154a766d01bfc2f27054c6e6ed922d4a8368ad9cb2636f47cddac56c6d4c6",
         "src/buffer.rs": "67102a9adde8421ce61e12da72d87ce4d920cf3de4ba4c8d7bb45d5e6eae506f",
         "src/handshake/client.rs": "909326c12e65ca520c31a8291f643b4b1e1213046b8d3784212abe26ed4b57af",

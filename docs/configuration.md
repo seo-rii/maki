@@ -771,7 +771,13 @@ endpoints, as the check's text calls them, and the one whose reply refused
 it: "cross-endpoint check of "<name>" (A) and "<name>" (B), refused by
 "<name>": …". The endpoint set lists its endpoints in configuration order,
 whatever their state at attach, and that order breaks ties between equally
-loaded endpoints. A lone
+loaded endpoints: a request goes to the serving endpoint with the fewest
+requests admitted, the earliest configured among equals, so with one request
+at a time every request goes to the first, and the others serve only
+overlapping requests and failover. List first the endpoint that should carry
+the load. A fault that a later endpoint develops after attach (an expired
+certificate, a wrong route) shows in `status` and opens its circuit only once
+a request reaches it. A lone
 endpoint is the exception when none of its attempts gave an endpoint
 failure and its probe request may be sent again: the provider is
 `retry_safe`, or every attempt failed before the request left Maki (a
