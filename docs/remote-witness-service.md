@@ -29,7 +29,10 @@ runuser -u maki-witness -- maki-witness init /var/lib/maki-witness/volume 012345
 ```
 
 Initialization refuses existing state. Local `serve` holds the authority's
-exclusive process lock until exit. Copied local directories are separate
+exclusive process lock (`remote.lock` in the state directory) until exit; a
+second `serve` or an `init` on the same directory meanwhile is refused with
+"the remote witness state directory's remote.lock is held by another
+process". Copied local directories are separate
 histories; they cannot be used as failover replicas.
 
 `init` publishes the first record the way `serve` publishes every later one:

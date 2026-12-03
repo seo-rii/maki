@@ -73,7 +73,10 @@ impl FileBacking {
     /// and syncs nothing while opening the root, and opens files read-only
     /// with the same no-follow, regular-file and single-link checks. Creating
     /// or removing entries, renames, directory syncs and `try_lock` fail with
-    /// `ReadOnlyFilesystem`, and an opened file's descriptor is read-only.
+    /// `ReadOnlyFilesystem`. An opened file's descriptor is read-only, and
+    /// the file refuses every change with `ReadOnlyFilesystem` too: writes,
+    /// length changes, allocations, hole punches, syncs (which would flush
+    /// another writer's dirty pages) and owner changes.
     /// [`Backing::try_lock_shared_existing`] excludes writers instead and
     /// never creates the lock file; `try_lock_shared`, which a restore
     /// uses, creates one that is missing, as `try_lock` does.
@@ -353,6 +356,26 @@ fn create_private_dir_all(path: &Path) -> io::Result<()> {
 
 pub struct RealFile {
     file: File,
+    /// Opened through a [`FileBacking::read_only`] view: every change, a
+    /// sync and an owner change included, is refused with
+    /// `ReadOnlyFilesystem`, as [`Backing::is_read_only`] promises. The
+    /// descriptor itself is read-only, but the kernel still syncs through
+    /// one (flushing another writer's dirty pages) and changes its owner,
+    /// and refuses a write or a truncation with EBADF or EINVAL.
+    read_only: bool,
+}
+
+impl RealFile {
+    /// Refuse a change to a file opened through a read-only view.
+    fn writable(&self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::ReadOnlyFilesystem,
+                "file opened through a read-only backing view",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -372,14 +395,17 @@ impl BackingFile for RealFile {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.writable()?;
         write_all_at(&self.file, offset, data)
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
+        self.writable()?;
         self.file.set_len(len)
     }
 
     fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.writable()?;
         let _end = offset
             .checked_add(len)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "allocation overflow"))?;
@@ -406,6 +432,10 @@ impl BackingFile for RealFile {
                 unsafe { libc::posix_fallocate(self.file.as_raw_fd(), offset, len) }
             })
         }
+        // Development platforms only: the check and the growth are two
+        // calls, so this is the trait default's race (a concurrent write
+        // past `_end` between them is cut back). Production runs on Linux,
+        // whose `posix_fallocate` never shrinks the file.
         #[cfg(not(target_os = "linux"))]
         {
             if self.len()? < _end {
@@ -416,6 +446,7 @@ impl BackingFile for RealFile {
     }
 
     fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.writable()?;
         if len == 0 {
             return Ok(());
         }
@@ -474,10 +505,12 @@ impl BackingFile for RealFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
+        self.writable()?;
         self.file.sync_data()
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        self.writable()?;
         self.file.sync_all()
     }
 
@@ -493,6 +526,7 @@ impl BackingFile for RealFile {
 
     #[cfg(unix)]
     fn set_owner(&self, owner: crate::FileOwner) -> io::Result<()> {
+        self.writable()?;
         std::os::unix::fs::fchown(&self.file, Some(owner.uid), Some(owner.gid))
     }
 }
@@ -601,7 +635,10 @@ impl Backing for FileBacking {
                 "backing entry is not a regular file",
             ));
         }
-        Ok(Arc::new(RealFile { file }))
+        Ok(Arc::new(RealFile {
+            file,
+            read_only: self.read_only,
+        }))
     }
 
     fn exists(&self, path: &str) -> io::Result<bool> {
@@ -648,10 +685,7 @@ impl Backing for FileBacking {
             .open(&p)?;
         match file.try_lock() {
             Ok(()) => Ok(Box::new(FileLock { file })),
-            Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "VOLUME_ALREADY_ATTACHED",
-            )),
+            Err(std::fs::TryLockError::WouldBlock) => Err(crate::lock_held(path)),
             Err(std::fs::TryLockError::Error(e)) => Err(e),
         }
     }

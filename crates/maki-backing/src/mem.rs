@@ -308,10 +308,7 @@ impl Backing for MemBacking {
         ns.require_file_name(path)?;
         let file = ns.files.entry(path.to_string()).or_default();
         if file.locked.swap(true, Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "VOLUME_ALREADY_ATTACHED",
-            ));
+            return Err(crate::lock_held(path));
         }
         Ok(Box::new(MemLock { file: file.clone() }))
     }

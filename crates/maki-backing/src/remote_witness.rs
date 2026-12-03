@@ -34,6 +34,20 @@ const EMPTY_STATE: &str = "remote witness state file remote.state is empty: an e
     remove remote.state and remote.next from the state directory and initialize it again; an \
     authority that a volume was enrolled with must not be initialized again";
 
+/// Take the state directory's exclusive lock, saying what holds it when it
+/// is held: another witness process that serves or initializes the same
+/// directory.
+fn lock(backing: &dyn Backing) -> io::Result<Box<dyn VolumeLock>> {
+    backing.try_lock(LOCK_FILE).map_err(|error| {
+        crate::reword_held_lock(error, || {
+            format!(
+                "the remote witness state directory's {LOCK_FILE} is held by another process: \
+                 another witness server, or an `init`, uses this state directory"
+            )
+        })
+    })
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -533,7 +547,7 @@ impl StateStore {
         if identity == [0; 16] {
             return Err(input("nil remote witness identity"));
         }
-        let lock = backing.try_lock(LOCK_FILE)?;
+        let lock = lock(backing.as_ref())?;
         if backing.exists(STATE_FILE)? {
             // Whatever it holds, it is never replaced: an empty file may be
             // all that is left of an enrolled authority's state.
@@ -571,7 +585,7 @@ impl StateStore {
 
     /// Re-publish selected page-cache bytes before acknowledging any request.
     pub fn open_backing(backing: Arc<dyn Backing>) -> io::Result<Self> {
-        let lock = backing.try_lock(LOCK_FILE)?;
+        let lock = lock(backing.as_ref())?;
         let stored = read(backing.as_ref()).map_err(|error| {
             if error.kind() != io::ErrorKind::NotFound {
                 return error;
