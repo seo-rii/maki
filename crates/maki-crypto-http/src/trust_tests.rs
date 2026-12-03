@@ -22,6 +22,38 @@ fn missing_compiled_in_roots(roots: &rustls::RootCertStore) -> usize {
         .count()
 }
 
+/// FNV-1a over every compiled-in anchor (subject, key and name constraints,
+/// each length-prefixed): stable across toolchains, unlike `DefaultHasher`.
+fn compiled_in_roots_fingerprint() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for root in COMPILED_IN_ROOTS {
+        feed(root.subject.as_ref());
+        feed(root.subject_public_key_info.as_ref());
+        feed(root.name_constraints.as_deref().unwrap_or_default());
+    }
+    hash
+}
+
+/// The compiled-in set is the one last reviewed. A root that upstream drops
+/// carries no advisory, so `webpki-roots` is kept at its newest release
+/// (Dependabot proposes each one, `vendor/README.md`), and a release that
+/// adds, drops or replaces a root changes this count or fingerprint, which
+/// shows the change in review.
+#[test]
+fn the_compiled_in_root_set_is_the_reviewed_one() {
+    assert_eq!(
+        (COMPILED_IN_ROOTS.len(), compiled_in_roots_fingerprint()),
+        (112, 0xcb98_8681_ca09_14b7),
+        "the compiled-in root set changed: review it and update this count and fingerprint"
+    );
+}
+
 #[test]
 fn the_default_roots_hold_every_compiled_in_public_root() {
     assert!(!COMPILED_IN_ROOTS.is_empty());

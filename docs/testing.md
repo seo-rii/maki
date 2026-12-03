@@ -533,6 +533,19 @@ The current vendored pin is 0.23.46, which includes the subsequent
 `RUSTSEC-2026-0346` through `RUSTSEC-2026-0349` fixes while retaining the local
 plaintext-erasure patch and its allocator-observed regressions.
 
+A root that upstream drops from the compiled-in `webpki-roots` set carries no
+advisory, so the audit never moves that pin. Dependabot
+([`.github/dependabot.yml`](../.github/dependabot.yml)) proposes each new
+`webpki-roots` release for the workspace lockfile weekly; the standalone
+vendor lockfiles follow it by hand (their hashes are in
+`vendor/patches.json`). The unit test
+`the_compiled_in_root_set_is_the_reviewed_one`
+(`crates/maki-crypto-http/src/trust_tests.rs`) pins the number of compiled-in
+roots and a fingerprint of their subjects, keys and name constraints, so an
+update that adds, drops or replaces one fails until the set is reviewed,
+and `scripts/test_debian_package.py` fails until
+`packaging/debian/copyright` is regenerated with the new version.
+
 The scheduled `nightly-gates` job runs:
 
 | Test identifier | Workload |

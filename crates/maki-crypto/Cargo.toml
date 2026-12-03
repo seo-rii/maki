@@ -23,7 +23,7 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 # The one webpki-roots line in the workspace (tonic's own feature would add
 # the 0.26 line).
-webpki-roots = { version = "1.0.10", optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

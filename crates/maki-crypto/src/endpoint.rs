@@ -305,12 +305,21 @@ fn proves_another_contract(error: &CryptoError) -> bool {
 }
 
 /// Order admission candidates by their inflight count, least first, ties in
-/// configuration order. RPCs start and finish on other tasks meanwhile, so
-/// each count is read once and the sort compares that snapshot: a key read
-/// again on every comparison is no total order, and the standard sort
-/// panics on detecting that in a slice of more than 20 endpoints.
+/// configuration order (so with one request at a time the first configured
+/// endpoint serves them all, SPEC §34). The count is the endpoint's held
+/// admission permits: a serving admission takes its permit under the
+/// admission turn, while `inflight` rises only once the RPC starts after the
+/// turn is released, so an admission decided in between would read an old
+/// count. RPCs start and finish on other tasks meanwhile, so each count is
+/// read once and the sort compares that snapshot: a key read again on every
+/// comparison is no total order, and the standard sort panics on detecting
+/// that in a slice of more than 20 endpoints.
 fn least_inflight_first(candidates: &mut [Arc<Endpoint>]) {
-    candidates.sort_by_cached_key(|e| e.inflight.load(Ordering::SeqCst));
+    candidates.sort_by_cached_key(|e| {
+        e.semaphore
+            .max_items()
+            .saturating_sub(e.semaphore.available_items())
+    });
 }
 
 /// Decrements the endpoint's inflight count when dropped, so an RPC future
@@ -707,6 +716,13 @@ impl DispatchObserver {
 
     pub(crate) fn take(&self) -> DispatchReport {
         std::mem::take(&mut *self.0.report.lock())
+    }
+
+    /// The dispatcher request that served this caller has ended and the
+    /// caller's next one has not started: no RPC batch of its request is in
+    /// progress, so no endpoint error is its answer until one starts.
+    pub(crate) fn request_ended(&self) {
+        self.update(|report| report.last_error = None);
     }
 
     fn update(&self, update: impl Fn(&mut DispatchReport)) {
@@ -1927,12 +1943,44 @@ mod admission_order_tests {
     #[test]
     fn candidates_are_ordered_least_inflight_first_ties_in_configuration_order() {
         let set = set_of(5);
-        for (endpoint, inflight) in set.endpoints.iter().zip([2, 0, 1, 0, 2]) {
-            endpoint.inflight.store(inflight, Ordering::SeqCst);
+        let mut held = Vec::new();
+        for (endpoint, admitted) in set.endpoints.iter().zip([2, 0, 1, 0, 2]) {
+            for _ in 0..admitted {
+                held.push(endpoint.semaphore.try_acquire(0).expect("a free permit"));
+            }
         }
         let mut candidates = set.endpoints.clone();
         least_inflight_first(&mut candidates);
         assert_eq!(names(&candidates), ["e1", "e3", "e2", "e0", "e4"]);
+    }
+
+    async fn admitted(set: &EndpointSet) -> EndpointAdmission {
+        match set.admit_endpoint(&[], 1, None, true).await {
+            Ok(Some(admission)) => admission,
+            _ => panic!("no endpoint admitted the request"),
+        }
+    }
+
+    /// A request counts against its endpoint from its admission, under the
+    /// admission turn, not only once its RPC starts after the turn is
+    /// released: an admission decided in between prefers an idle peer
+    /// instead of reading the earlier endpoint's old count.
+    #[tokio::test]
+    async fn an_admitted_request_counts_before_its_rpc_starts() {
+        let set = set_of(2);
+        let first = admitted(&set).await;
+        assert_eq!(first.endpoint.name, "e0");
+        let second = admitted(&set).await;
+        assert_eq!(
+            second.endpoint.name, "e1",
+            "the admission read a stale count"
+        );
+        drop(first);
+        let third = admitted(&set).await;
+        assert_eq!(
+            third.endpoint.name, "e0",
+            "a released admission no longer counts"
+        );
     }
 
     /// RPCs start and finish on other tasks while admission orders the
@@ -1953,8 +2001,7 @@ mod admission_order_tests {
                 scope.spawn(move || {
                     for i in 0..TOGGLES_PER_THREAD {
                         let endpoint = &endpoints[(i * 7 + thread * 11) % ENDPOINTS];
-                        endpoint.inflight.fetch_add(1, Ordering::SeqCst);
-                        endpoint.inflight.fetch_sub(1, Ordering::SeqCst);
+                        drop(endpoint.semaphore.try_acquire(0).expect("a free permit"));
                     }
                     running.fetch_sub(1, Ordering::SeqCst);
                 });
