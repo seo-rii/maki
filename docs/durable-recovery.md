@@ -12,7 +12,10 @@ The current writable recovery path refuses envelope-v1 volumes before changing
 recovery metadata. It may acquire or create the advisory volume lock first.
 Read-only checks still inspect v1 and report a legacy warning: those checks
 cannot reconstruct a missing acknowledgement horizon or certify ambiguous
-history. There is **no automatic in-place upgrade** or downgrade procedure.
+history. A deep check of a v1 volume that finds no error states `deep check
+verdict: legacy`, never `clean`, writable or read-only: the next attach of
+this build refuses it. There is **no automatic in-place upgrade** or downgrade
+procedure.
 Never delete proof files, alter version bytes, or reinitialize an existing
 volume to silence a refusal.
 

@@ -128,7 +128,9 @@ refuses return 1. A check that finds no error returns zero whatever its deep
 verdict: zero does not mean
 .BR clean .
 A deep check reporting
-.BR recoverable ,
+.BR recoverable " or " legacy
+(a volume in the superblock envelope v1 of an earlier release, which no
+attach accepts until it is migrated),
 or, read-only (above),
 .BR unproven ,
 returns zero too; a script that needs

@@ -15,6 +15,7 @@ Status reports these observation boundaries:
 | `observability.volume_snapshot_age_ms` | Age of that volume observation, using the engine's monotonic clock |
 | `observability.backing_space` | `cached` after an operational free-space query completes, or `unavailable` before one has completed |
 | `observability.backing_space_age_ms` | Age of the free-space sample, or `null` when unavailable |
+| `backing_free_space_error` | The error of the last free-space query, or `null` once a query answered, with or without a reading |
 | `observability.cache_snapshot` | `current` when cache statistics can be observed immediately, otherwise `unavailable` |
 | `io_state`, `drain_error`, `io_active_callbacks` | Current admission/drain state and the number of admitted NBD callbacks that have not finished, independently of the volume metadata observation |
 
