@@ -444,6 +444,12 @@ environment variable name can hold (a lookup of `A=B` would even return part
 of variable `A`); any other name is accepted, since the source is meant for
 development only.
 A local provider key may be stored raw or as a hex string (decoded on load).
+A local key that is all zero bytes (for AES-256-XTS, a key with either
+32-byte half all zero) is refused when the provider is built, so a
+zero-filled placeholder (`truncate -s 32`, `fallocate`, or a template's `0`
+hex digits) stops `volume create` and attach instead of encrypting the volume
+under a key anyone can guess. An AES-256-XTS key whose two halves are
+identical is refused too.
 Every other credential (a header or metadata value, a `client_key` PEM) is
 text and is used exactly as stored, surrounding whitespace aside for header
 and metadata values, so a token generated with `openssl rand -hex 32` is sent
