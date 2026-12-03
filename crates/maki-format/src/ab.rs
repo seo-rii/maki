@@ -40,6 +40,11 @@ pub trait AbRecord: Sized {
         Ok(self.encode())
     }
     fn decode(data: &[u8]) -> Result<Self, FormatError>;
+    /// Compare replica contents when a reader requires matching generations to agree.
+    fn equivalent_frames(left: &[u8], right: &[u8]) -> bool {
+        left == right
+    }
+
     /// Validate the complete record when only its generation is needed.
     fn decode_generation(data: &[u8]) -> Result<u64, FormatError> {
         Self::decode(data).map(|record| record.generation())
@@ -194,7 +199,12 @@ impl AbStore {
             .count();
         let selected = match (a, b) {
             (Some((ga, a, frame_a)), Some((gb, b, frame_b))) => {
-                if ga == gb && frame_a != frame_b {
+                if ga == gb
+                    && frame_a
+                        .as_deref()
+                        .zip(frame_b.as_deref())
+                        .is_some_and(|(left, right)| !T::equivalent_frames(left, right))
+                {
                     return Err(FormatError::Invalid(format!(
                         "{} and {} disagree at generation {ga}",
                         self.a, self.b
