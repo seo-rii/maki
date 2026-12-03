@@ -96,7 +96,8 @@ ROOT_TARGETS = (
     "crates/maki-privileged/tests/review_nbd_kernel.rs",
     # Unit tests: workload_verify_tests.rs gives the sentinel to uid 65534;
     # the witness tests in maki-backing check root's owner rules for the
-    # temporary anchor record (owners are recorded, not applied).
+    # temporary anchor record (owners are recorded, not applied), and
+    # root_directory_tests.rs opens a root below immutable ancestors.
     "crates/maki-backing/src/lib.rs",
     "crates/maki-privileged/src/lib.rs",
 )

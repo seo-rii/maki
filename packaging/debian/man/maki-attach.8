@@ -247,10 +247,11 @@ about the state directory, its lock or the attachment file that
 .B verify
 reads also says to run the command as root; one about the attachment file
 of another command does not. Invalid command
-usage returns 2 and prints no plan: an unknown, repeated or misplaced
-option, a malformed volume name, which is checked first, or an option or
-setting value that fails validation, which is checked once the file has been
-read. Without Linux, an action run without
+usage returns 2, names what is wrong and prints no plan: an unknown,
+repeated or misplaced option, a malformed volume name or
+.B \-\-size-bytes
+value, which are checked first, or an option or setting value that fails
+validation, which is checked once the file has been read. Without Linux, an action run without
 .B \-\-plan
 returns 3.
 .SH SEE ALSO

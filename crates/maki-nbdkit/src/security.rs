@@ -17,8 +17,7 @@
 //! Production runs on Linux. The swap topology is checked
 //! at attach; operators must keep it fixed for the lifetime of the attachment.
 
-use std::sync::{Mutex, OnceLock};
-
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use maki_format::config::VolumeConfig;
@@ -41,14 +40,17 @@ pub struct SecurityPosture {
     pub memory_budget: Option<memory::MemoryBudgetPosture>,
 }
 
+/// parking_lot's lock does not poison: a panic under it (none is known,
+/// each section clones or replaces the posture) cannot turn every later
+/// status read or attach into a panic.
 fn posture_slot() -> &'static Mutex<Option<SecurityPosture>> {
-    static SLOT: OnceLock<Mutex<Option<SecurityPosture>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+    static SLOT: Mutex<Option<SecurityPosture>> = Mutex::new(None);
+    &SLOT
 }
 
 /// The posture applied by the last [`apply`] in this process.
 pub fn posture() -> Option<SecurityPosture> {
-    posture_slot().lock().unwrap().clone()
+    posture_slot().lock().clone()
 }
 
 /// JSON for the control socket `status` document.
@@ -556,7 +558,7 @@ mod linux {
 /// every setting (fail closed); other hosts record that nothing was
 /// enforced.
 pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
-    *posture_slot().lock().unwrap() = None;
+    *posture_slot().lock() = None;
     let memory_budget = memory::verify(config)?;
     #[cfg(target_os = "linux")]
     let mut posture = linux::apply(config)?;
@@ -578,7 +580,7 @@ pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
         }
     };
     posture.memory_budget = memory_budget;
-    *posture_slot().lock().unwrap() = Some(posture.clone());
+    *posture_slot().lock() = Some(posture.clone());
     Ok(posture)
 }
 
@@ -586,7 +588,7 @@ pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
 /// policy no longer leaves its required operating headroom.
 pub fn recheck_memory_budget(config: &VolumeConfig) -> Result<(), DaemonError> {
     let observed = memory::verify(config)?;
-    if let Some(posture) = posture_slot().lock().unwrap().as_mut() {
+    if let Some(posture) = posture_slot().lock().as_mut() {
         posture.memory_budget = observed;
     }
     Ok(())

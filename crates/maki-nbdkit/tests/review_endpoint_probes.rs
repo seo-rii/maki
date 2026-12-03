@@ -1,8 +1,8 @@
 //! At attach the daemon probes each endpoint of a set on its own. It used
 //! to probe them one after another: three attempts each for a `retry_safe`
 //! provider, each attempt a self-test whose first request to an endpoint
-//! that never answers costs the transport's `timeout`, twice over WebSocket
-//! (its own reconnect attempt). At the default 10 s three such WebSocket
+//! that never answers costs the transport's `timeout` (twice over WebSocket
+//! then, by its own reconnect attempt). At the default 10 s three such WebSocket
 //! endpoints listed before a healthy one held the healthy endpoint's probe
 //! past `maki@.service`'s `TimeoutStartSec=180` (round-10 audit, C3). The
 //! endpoints are now probed at once, so the attach waits about one probe
@@ -165,16 +165,18 @@ async fn probe_time(unreachable: usize, timeout: &str) -> Duration {
 }
 
 /// One probe of a WebSocket endpoint that never answers: three attempts,
-/// each two requests of `timeout`, and the two delays between them.
+/// each a request of `timeout` (the transport does not try again a
+/// connection it opened itself), and the two delays between them.
 fn one_probe(timeout: Duration) -> Duration {
-    timeout * 6 + DELAY * 2
+    timeout * 3 + DELAY * 2
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unreachable_websocket_endpoints_are_probed_at_once() {
     let timeout = Duration::from_millis(500);
     let elapsed = probe_time(3, "500ms").await;
-    // One after another this took three probes (about 9.3 s).
+    // One after another this took three probes (about 9.3 s, when each
+    // request was tried twice).
     assert!(
         elapsed < one_probe(timeout) * 2,
         "three unreachable WebSocket endpoints delayed the attach by {elapsed:?}, more than two \
@@ -183,8 +185,9 @@ async fn unreachable_websocket_endpoints_are_probed_at_once() {
     );
 }
 
-/// The same at the default `timeout` of 10 s: about a minute, where one
-/// after another took about three (180.38 s in the audit).
+/// The same at the default `timeout` of 10 s: about 30 s, where one after
+/// another took about three minutes (180.38 s in the audit, when each
+/// request was tried twice).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn at_the_default_timeout_three_unreachable_endpoints_fit_the_start_deadline() {

@@ -3,9 +3,66 @@
 use std::io::Write;
 
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
-use serde_json::Value;
+use maki_format::config::decode_pointer_token;
+use serde_json::{json, Value};
 
-use super::{pointer_set, request, FieldSource, HttpCryptoProvider, PayloadEncoding, WipedJson};
+use super::{request, FieldSource, PayloadEncoding};
+
+/// The golden oracle: the `serde_json::Value` tree the provider built its
+/// requests with before `request.rs` serialized them from borrowed input.
+/// Each pointer is applied in order, creating intermediate objects and
+/// replacing whatever stands in the way, and the tree is serialized once.
+/// The borrowed serializer must produce the same bytes and the same errors.
+/// Test data only: nothing here holds a secret, so nothing is wiped.
+mod oracle {
+    use maki_crypto::{CryptoContext, CryptoError};
+    use maki_format::config::decode_pointer_token;
+    use serde_json::{Map, Value};
+
+    use super::FieldSource;
+
+    /// Insert `value` at a JSON pointer, creating intermediate objects.
+    pub fn pointer_set(root: &mut Value, pointer: &str, value: Value) -> Result<(), CryptoError> {
+        let tokens: Vec<&str> = pointer
+            .strip_prefix('/')
+            .ok_or_else(|| {
+                CryptoError::ProviderFatal(format!("JSON pointer {pointer:?} must start with '/'"))
+            })?
+            .split('/')
+            .collect();
+        let mut current = root;
+        for (i, token) in tokens.iter().enumerate() {
+            if !current.is_object() {
+                *current = Value::Object(Map::new());
+            }
+            let map = current.as_object_mut().unwrap();
+            let key = decode_pointer_token(token);
+            if i + 1 == tokens.len() {
+                map.insert(key, value);
+                return Ok(());
+            }
+            current = map.entry(key).or_insert_with(|| Value::Object(Map::new()));
+        }
+        unreachable!("splitting a string yields at least one token")
+    }
+
+    pub fn scalar(
+        source: &FieldSource,
+        context: &CryptoContext,
+        unit_index: u64,
+        batch_index: usize,
+        payload: &[u8],
+    ) -> Value {
+        match source {
+            FieldSource::Payload(encoding) => Value::String(encoding.encode(payload)),
+            FieldSource::UnitIndex => Value::from(unit_index),
+            FieldSource::VolumeId => Value::String(context.volume_uuid.to_string()),
+            FieldSource::CompatibilityId => Value::String(context.crypto_compatibility_id.clone()),
+            FieldSource::FormatVersion => Value::from(u64::from(context.format_version)),
+            FieldSource::BatchIndex => Value::from(batch_index as u64),
+        }
+    }
+}
 
 fn context(profile: &str) -> CryptoContext {
     CryptoContext {
@@ -21,16 +78,16 @@ fn golden_single(
     unit: u64,
     ordinal: usize,
     payload: &[u8],
-) -> Result<SecretBuffer, CryptoError> {
-    let mut root = WipedJson::new(Value::Object(Default::default()));
+) -> Result<Vec<u8>, CryptoError> {
+    let mut root = Value::Object(Default::default());
     for (pointer, source) in fields {
-        pointer_set(
-            &mut root.0,
+        oracle::pointer_set(
+            &mut root,
             pointer,
-            HttpCryptoProvider::scalar(source, context, unit, ordinal, payload),
+            oracle::scalar(source, context, unit, ordinal, payload),
         )?;
     }
-    HttpCryptoProvider::encode_and_wipe(&mut root.0)
+    Ok(serde_json::to_vec(&root).unwrap())
 }
 
 fn golden_batch(
@@ -39,29 +96,85 @@ fn golden_batch(
     item_fields: &[(String, FieldSource)],
     context: &CryptoContext,
     items: &[(u64, &[u8])],
-) -> Result<SecretBuffer, CryptoError> {
-    let mut root = WipedJson::new(Value::Object(Default::default()));
+) -> Result<Vec<u8>, CryptoError> {
+    let mut root = Value::Object(Default::default());
     for (pointer, source) in fields {
-        pointer_set(
-            &mut root.0,
+        oracle::pointer_set(
+            &mut root,
             pointer,
-            HttpCryptoProvider::scalar(source, context, 0, 0, &[]),
+            oracle::scalar(source, context, 0, 0, &[]),
         )?;
     }
-    let mut array = WipedJson::new(Value::Array(Vec::with_capacity(items.len())));
+    let mut array = Vec::with_capacity(items.len());
     for (ordinal, (unit, payload)) in items.iter().enumerate() {
-        let mut element = WipedJson::new(Value::Object(Default::default()));
+        let mut element = Value::Object(Default::default());
         for (pointer, source) in item_fields {
-            pointer_set(
-                &mut element.0,
+            oracle::pointer_set(
+                &mut element,
                 pointer,
-                HttpCryptoProvider::scalar(source, context, *unit, ordinal, payload),
+                oracle::scalar(source, context, *unit, ordinal, payload),
             )?;
         }
-        array.0.as_array_mut().unwrap().push(element.take());
+        array.push(element);
     }
-    pointer_set(&mut root.0, items_path, array.take())?;
-    HttpCryptoProvider::encode_and_wipe(&mut root.0)
+    oracle::pointer_set(&mut root, items_path, Value::Array(array))?;
+    Ok(serde_json::to_vec(&root).unwrap())
+}
+
+/// BUG-024: request pointers decode RFC 6901 escapes (`~1` → `/`, `~0` →
+/// `~`) the same way `Value::pointer` does on the response side. A vendor
+/// field literally named `key/slot` is addressed as `/key~1slot` and must
+/// be sent as the field `key/slot`, not `key~1slot`.
+#[test]
+fn request_pointers_decode_rfc6901_escapes() {
+    let context = context("profile");
+    let fields = vec![
+        ("/key~1slot".into(), FieldSource::UnitIndex),
+        ("/tilde~0field".into(), FieldSource::BatchIndex),
+        ("/nested/~01combo".into(), FieldSource::CompatibilityId),
+        (
+            "/a/b".into(),
+            FieldSource::Payload(PayloadEncoding::HexLower),
+        ),
+    ];
+    let encoded = request::encode_single(&fields, &context, 13, 7, b"\x01").unwrap();
+    let root: Value = serde_json::from_slice(encoded.expose()).unwrap();
+
+    // The written field names are the decoded ones.
+    assert_eq!(root["key/slot"], json!(13));
+    assert_eq!(root["tilde~field"], json!(7));
+    assert_eq!(root["nested"]["~1combo"], json!("profile"));
+    assert_eq!(root["a"]["b"], json!("01"));
+    assert!(root.get("key~1slot").is_none(), "escape was not decoded");
+    assert!(root.get("tilde~0field").is_none(), "escape was not decoded");
+
+    // Request and response rules agree: what the request wrote is exactly
+    // what Value::pointer reads back for the same pointer string.
+    for (pointer, value) in [
+        ("/key~1slot", json!(13)),
+        ("/tilde~0field", json!(7)),
+        ("/nested/~01combo", json!("profile")),
+        ("/a/b", json!("01")),
+    ] {
+        assert_eq!(root.pointer(pointer), Some(&value), "{pointer}");
+    }
+}
+
+#[test]
+fn decode_pointer_token_matches_rfc6901_order() {
+    assert_eq!(decode_pointer_token("~01"), "~1");
+    assert_eq!(decode_pointer_token("~1~0"), "/~");
+    assert_eq!(decode_pointer_token("plain"), "plain");
+    for first in ["", "~0", "~1", "~01", "~2", "~~", "/", "한글"] {
+        for second in ["", "~0", "~1", "~01", "~2", "~~", "/", "한글"] {
+            let token = format!("{first}{second}");
+            assert_eq!(
+                decode_pointer_token(&token),
+                token.replace("~1", "/").replace("~0", "~"),
+                "{token:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -89,7 +202,11 @@ fn borrowed_request_preserves_wire_bytes_for_all_payload_encodings() {
                 let encoded =
                     request::encode_single(&fields, &context, u64::MAX, usize::MAX, &payload)
                         .unwrap();
-                assert_eq!(encoded.expose(), expected.expose(), "{encoding:?} {length}");
+                assert_eq!(
+                    encoded.expose(),
+                    expected.as_slice(),
+                    "{encoding:?} {length}"
+                );
             }
         }
     }
@@ -130,7 +247,7 @@ fn borrowed_request_preserves_decoded_key_order_and_replacement_semantics() {
     for fields in field_sets {
         let expected = golden_single(&fields, &context, 13, 7, payload).unwrap();
         let encoded = request::encode_single(&fields, &context, 13, 7, payload).unwrap();
-        assert_eq!(encoded.expose(), expected.expose());
+        assert_eq!(encoded.expose(), expected.as_slice());
     }
 }
 
@@ -183,7 +300,7 @@ fn borrowed_batch_preserves_root_collisions_item_order_and_empty_payloads() {
                 golden_batch(&fields, items_path, &item_fields, &context, &items).unwrap();
             let encoded =
                 request::encode_batch(&fields, items_path, &item_fields, &context, &items).unwrap();
-            assert_eq!(encoded.expose(), expected.expose());
+            assert_eq!(encoded.expose(), expected.as_slice());
         }
     }
 }
@@ -208,7 +325,7 @@ fn borrowed_batch_preserves_mapping_error_order_for_empty_and_nonempty_items() {
         let expected = golden_batch(fields, path, item_fields, &context, items);
         let encoded = request::encode_batch(fields, path, item_fields, &context, items);
         match (expected, encoded) {
-            (Ok(expected), Ok(encoded)) => assert_eq!(encoded.expose(), expected.expose()),
+            (Ok(expected), Ok(encoded)) => assert_eq!(encoded.expose(), expected.as_slice()),
             (Err(expected), Err(encoded)) => {
                 assert!(matches!(encoded, CryptoError::ProviderFatal(_)));
                 assert_eq!(encoded.to_string(), expected.to_string());

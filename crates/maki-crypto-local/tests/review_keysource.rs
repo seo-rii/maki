@@ -74,3 +74,29 @@ fn a_symlinked_key_file_says_it_is_a_symlink() {
     let err = FileKeySource::new(dir.path()).load("linked").unwrap_err();
     assert!(err.to_string().contains("symlink"), "{err}");
 }
+
+/// A key file over the 1 MiB credential bound (a misconfigured path that
+/// names some other, large file) was reported as `credential "…"
+/// unavailable`, the message of a missing file, although it was opened and
+/// passed every check. The refusal says what is wrong and gives the bound.
+#[test]
+fn an_oversized_key_file_is_reported_with_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("volume-key");
+    std::fs::write(&path, vec![b'k'; (1 << 20) + 1]).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let source = FileKeySource::new(dir.path());
+    for result in [source.load("volume-key"), source.load_text("volume-key")] {
+        let message = result
+            .expect_err("an oversized file is refused")
+            .to_string();
+        assert!(message.contains("\"volume-key\""), "{message}");
+        assert!(message.contains("1048577 bytes"), "{message}");
+        assert!(message.contains("1 MiB"), "{message}");
+        assert!(!message.contains("unavailable"), "{message}");
+    }
+
+    // The bound itself is accepted.
+    std::fs::write(&path, vec![b'k'; 1 << 20]).unwrap();
+    assert_eq!(source.load_text("volume-key").unwrap().len(), 1 << 20);
+}

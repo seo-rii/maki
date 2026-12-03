@@ -4,9 +4,9 @@ build, the native suites and the RPM in a RHEL 9 userspace, the kernel
 lifecycle job a whole attachment and the documented quick start on the
 runner's kernel, the booted-host jobs the guides and the privileged runner in
 booted Debian 12 and EL9 guests, the fuzz job every fuzz target from its
-committed seeds, the big-endian job the replay of those seeds on s390x, and
-the fuzz qualification workflow the CPU-hours of SPEC §56 per target,
-recorded."""
+committed seeds, the big-endian job the replay of those seeds on s390x, the
+fuzz qualification workflow the CPU-hours of SPEC §56 per target, recorded,
+and the workspace manifest the baseline toolchain the jobs pin."""
 
 import fnmatch
 import importlib.util
@@ -124,6 +124,23 @@ def run_step(name, root, environment, replacements=()):
 
 
 class ReleaseGateContract(unittest.TestCase):
+    def test_each_nbdkit_header_is_checked_once(self):
+        # The pr job's workspace suite runs review_abi.rs against Ubuntu's
+        # nbdkit-plugin.h with the baseline toolchain, failing without the
+        # header or a C compiler, and rhel9 runs it against EL9's. A
+        # nightly step against Ubuntu's header again proved nothing more.
+        pr = jobs()["pr"]
+        self.assertIn("nbdkit-plugin-dev", pr)
+        self.assertIn("test -f /usr/include/nbdkit-plugin.h\n", pr)
+        self.assertIn("run: python scripts/run_cargo_tests.py --workspace --locked --no-fail-fast\n", pr)
+        self.assertNotRegex(pr, r"(?m)^    if:")
+        self.assertRegex(WORKFLOW.read_text(), r'(?m)^  MAKI_TEST_REQUIRE_NBD_HEADERS: "1"$')
+        self.assertIn("--test review_abi", jobs()["rhel9"])
+        for name, body in jobs().items():
+            if name != "rhel9":
+                with self.subTest(job=name):
+                    self.assertNotIn("--test review_abi", body)
+
     def test_nightly_does_not_stop_at_the_first_failing_gate_binary(self):
         workflow = WORKFLOW.read_text()
         self.assertIn(
@@ -182,6 +199,43 @@ class ReleaseGateContract(unittest.TestCase):
         ])
         gate = ETCD_GATE.read_text()
         self.assertGreaterEqual(gate.count("#[ignore = \"requires verified MAKI_ETCD_BIN"), 2)
+
+
+class WorkspaceRustVersion(unittest.TestCase):
+    """The workspace declares the baseline toolchain the jobs pin, so an older
+    Cargo refuses the build in one line and Clippy's `incompatible_msrv`
+    reports, on a newer stable, a standard library API the baseline lacks."""
+
+    @staticmethod
+    def manifest():
+        import tomllib
+        return tomllib.loads((ROOT / "Cargo.toml").read_text())
+
+    def test_every_pinned_baseline_toolchain_is_the_workspace_rust_version(self):
+        declared = self.manifest()["workspace"]["package"].get("rust-version")
+        self.assertIsNotNone(declared, "[workspace.package] declares no rust-version")
+        pins = []
+        for workflow in (WORKFLOW, ROOT / ".github" / "workflows" / "release.yml"):
+            for line in workflow.read_text().splitlines():
+                match = re.fullmatch(r"\s+toolchain: (\S+)", line)
+                if match and match.group(1) != "stable" \
+                        and not match.group(1).startswith("nightly-"):
+                    pins.append((workflow.name, match.group(1)))
+        self.assertGreater(len(pins), 0)
+        for workflow, pin in pins:
+            with self.subTest(workflow=workflow):
+                self.assertEqual(pin, declared)
+
+    def test_every_member_inherits_the_rust_version_and_is_not_published(self):
+        import tomllib
+        members = self.manifest()["workspace"]["members"]
+        self.assertGreater(len(members), 0)
+        for member in members:
+            with self.subTest(member=member):
+                package = tomllib.loads((ROOT / member / "Cargo.toml").read_text())["package"]
+                for key in ("version", "edition", "license", "authors", "rust-version"):
+                    self.assertEqual(package.get(key), {"workspace": True}, key)
+                self.assertIs(package.get("publish"), False)
 
 
 class PythonSuites(unittest.TestCase):
@@ -257,7 +311,7 @@ class PythonSuites(unittest.TestCase):
                          sorted(allowed))
         # On Linux only, and before the bytecode gate, which covers it too.
         step = job.index("      - name: script tests that need root (Linux)\n"
-                         "        if: runner.os == 'Linux'\n")
+                         "        if: ${{ !cancelled() && runner.os == 'Linux' }}\n")
         self.assertLess(step, job.index("sudo python3 -B scripts/run_python_tests.py"))
         self.assertLess(job.index("sudo python3 -B scripts/run_python_tests.py"),
                         job.index(f"      - name: {BYTECODE_STEP}\n"))
@@ -265,7 +319,8 @@ class PythonSuites(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "the step runs in bash on Linux runners")
     def test_bytecode_gate_follows_the_suites_and_rejects_a_cache_directory(self):
         job = self.pull_request_job()
-        gate = job.index(f"      - name: {BYTECODE_STEP}\n        if: runner.os == 'Linux'\n")
+        gate = job.index(f"      - name: {BYTECODE_STEP}\n"
+                         "        if: ${{ !cancelled() && runner.os == 'Linux' }}\n")
         self.assertLess(job.rindex("scripts/run_python_tests.py"), gate)
         with tempfile.TemporaryDirectory(prefix="maki-ci-gate-") as directory:
             root = Path(directory)
@@ -390,8 +445,13 @@ class RhelUserspaceJob(unittest.TestCase):
         self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + self.job)
         self.assertIn("\n    container: quay.io/centos/centos:stream9\n", "\n" + self.job)
         self.assertRegex(self.job, r"(?m)^    timeout-minutes: \d+$")
-        self.assertNotRegex(self.job, r"(?m)^    (?:if|needs|continue-on-error):")
+        self.assertNotRegex(self.job, r"(?m)^    (?:if|continue-on-error):")
         self.assertNotIn("continue-on-error", self.job)
+        # It installs the RPM the EL9 guests install, which el9-package
+        # builds; it builds no release binaries and no package of its own.
+        self.assertIn("\n    needs: el9-package\n", "\n" + self.job)
+        self.assertNotIn("--release", self.job)
+        self.assertNotIn("build-rpm.py", self.job)
 
     def test_uses_the_baseline_toolchain_and_its_own_cache(self):
         self.assertEqual([name for name in self.names if name.startswith("dtolnay/")],
@@ -439,7 +499,7 @@ class RhelUserspaceJob(unittest.TestCase):
         name = "root in the runner-owned workspace"
         position = self.names.index(name)
         self.assertEqual(position, self.names.index("actions/checkout") + 1)
-        self.assertLess(position, self.names.index("packaged binaries"))
+        self.assertLess(position, self.names.index("actions/download-artifact"))
         script = self.step(name)
         self.assertIn('git config --global --add safe.directory "$GITHUB_WORKSPACE"', script)
         created = re.findall(r"install -d -o root -g root -m 0755 (/\S+)", script)
@@ -452,14 +512,19 @@ class RhelUserspaceJob(unittest.TestCase):
                              directory)
         self.assertIn(f'echo "TMPDIR={directory}" >> "$GITHUB_ENV"', script)
 
-    def test_builds_tests_and_packages_what_the_debian_package_ships(self):
+    def test_tests_and_installs_the_package_the_el9_guests_install(self):
         order = [self.names.index(name) for name in (
-            "actions/checkout", "packaged binaries", "nbdkit ABI against the EL9 header",
+            "actions/checkout", "actions/download-artifact", "nbdkit ABI against the EL9 header",
             "helper, attach and plugin suites", "RPM package contract",
-            "build, install and remove the RPM")]
+            "install and remove the RPM")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("run: cargo build --release --locked -p maki -p maki-attach -p maki-check "
-                      "-p maki-nbdkit\n", self.step("packaged binaries"))
+        self.assertNotIn("packaged binaries", self.names)
+        # A fixed path: in a container job the runner.temp and
+        # github.workspace contexts name the host's paths, not the
+        # container's.
+        download = self.step("actions/download-artifact")
+        self.assertIn("name: el9-package\n", download)
+        self.assertIn("path: /var/lib/maki-ci-package\n", download)
         self.assertIn("run: cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture\n",
                       self.step("nbdkit ABI against the EL9 header"))
         # One failing test binary must not hide the verdict of the others.
@@ -470,11 +535,16 @@ class RhelUserspaceJob(unittest.TestCase):
                       self.step("RPM package contract"))
 
     def test_the_built_rpm_is_installed_checked_and_refuses_removal_under_a_record(self):
-        script = self.step("build, install and remove the RPM")
+        script = self.step("install and remove the RPM")
         self.assertIn("set -euo pipefail", script)
-        self.assertIn("packaging/rpm/build-rpm.py", script)
-        self.assertIn("--release-dir target/release", script)
-        self.assertNotIn("--no-autoreq", script, "the real package keeps its native requirements")
+        # The el9-package artifact, checked against its checksums and built
+        # from this commit, before anything reads the package.
+        self.assertIn('package=/var/lib/maki-ci-package/maki.rpm\n', script)
+        verify = script.index('(cd /var/lib/maki-ci-package && sha256sum --check --strict SHA256SUMS)\n')
+        revision = script.index('test "$(cat /var/lib/maki-ci-package/source-revision)" = '
+                                '"$(git rev-parse --verify \'HEAD^{commit}\')"\n')
+        self.assertLess(max(verify, revision), script.index('rpm -qp --requires "$package"'))
+        self.assertNotIn("build-rpm.py", script)
         for check in ("grep -qx glibc", "GLIBC_2\\.34", "dnf install -y", "rpm -V maki",
                       "systemd-analyze verify", "/usr/lib/systemd/system/maki@.service",
                       "/run/maki-attach/", "rpm -e maki"):
@@ -734,6 +804,108 @@ class LeftoverCheck(unittest.TestCase):
                 self.assertIn(["findmnt", "/srv/stop2"], calls)
                 self.assertIn(["systemctl", "show", "-P", "ActiveState", "maki-workload@stop2.target"],
                               calls)
+
+
+def workflow_jobs():
+    """Each job's body by name, from the `jobs:` section only (the triggers
+    under `on:` are indented like jobs)."""
+    workflow = WORKFLOW.read_text()
+    section = workflow[workflow.index("\njobs:\n"):]
+    return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", section))
+
+
+def step_condition(body):
+    """A step's `if:` expression, or None."""
+    match = re.search(r"(?m)^        if: (.+)$", body)
+    return match.group(1) if match else None
+
+
+class RunLimits(unittest.TestCase):
+    """What a run costs and what it reports: a superseded pull-request run is
+    cancelled, every job has a time limit, and the host test jobs report every
+    failing step and test binary, not only the first."""
+
+    HOST_JOBS = ("pr", "latest-stable")
+    SHIPPED_CLIPPY = "shipped feature set clippy (release)"
+
+    def test_a_newer_push_to_a_pull_request_cancels_its_older_run_only(self):
+        workflow = WORKFLOW.read_text()
+        top = workflow[:workflow.index("\njobs:\n")]
+        # Keyed on the pull request; every other run (a push to main, the
+        # schedule, a dispatch) has a group of its own, which nothing queued
+        # after it can cancel or hold back.
+        self.assertIn(
+            "\nconcurrency:\n"
+            "  group: ${{ github.event_name == 'pull_request' && "
+            "format('ci-pr-{0}', github.event.pull_request.number) || "
+            "format('ci-run-{0}', github.run_id) }}\n"
+            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+            top)
+        self.assertEqual(workflow.count("concurrency:"), 1)
+        for other in ("release.yml", "fuzz-qualification.yml"):
+            with self.subTest(workflow=other):
+                group = re.search(r"(?m)^  group: (\S+)$",
+                                  (WORKFLOW.parent / other).read_text()).group(1)
+                self.assertFalse(group.startswith("ci-"), group)
+
+    def test_every_job_has_a_time_limit_below_the_hosted_default(self):
+        found = workflow_jobs()
+        self.assertGreater(len(found), 10)
+        for job, body in found.items():
+            with self.subTest(job=job):
+                if "    uses: ./.github/workflows/booted-guest.yml" in body:
+                    body = guest_workflow_job()
+                limit = re.findall(r"(?m)^    timeout-minutes: (\d+)$", body)
+                self.assertEqual(len(limit), 1)
+                # GitHub ends a job at 360 minutes anyway.
+                self.assertLess(int(limit[0]), 360)
+
+    def test_the_host_jobs_run_every_check_after_a_failing_one(self):
+        for job in self.HOST_JOBS:
+            with self.subTest(job=job):
+                listed = steps(workflow_jobs()[job])
+                names = [name for name, _ in listed]
+                # Setup ends with formatting, the first check; every step after
+                # it runs whatever failed before it, unless the run was
+                # cancelled.
+                first = names.index("fmt (Linux)")
+                self.assertLess(first, names.index("clippy"))
+                for name, body in listed[first + 1:]:
+                    condition = step_condition(body)
+                    self.assertIsNotNone(condition, name)
+                    self.assertTrue(condition.startswith("${{ !cancelled()"), (name, condition))
+                    self.assertTrue(condition.endswith(" }}"), (name, condition))
+                for name, body in listed[:first + 1]:
+                    self.assertNotIn("cancelled()", body, name)
+                tests = dict(listed)["workspace tests"]
+                self.assertIn("        run: python scripts/run_cargo_tests.py --workspace --locked "
+                              "--no-fail-fast\n", tests)
+
+    def test_the_host_jobs_lint_the_shipped_feature_set(self):
+        # The workspace's clippy unifies features: the fuzz harness turns on
+        # `fuzzing` and the test dev-dependencies `failpoints` and
+        # `fake-provider`. The shipped packages alone, without their tests,
+        # are what the release builds compile.
+        workflow = WORKFLOW.read_text()
+        shipped = set()
+        for line in re.findall(r"cargo build --release --locked ((?:-p [\w-]+ ?)+)\n", workflow):
+            shipped.update(line.split()[1::2])
+        self.assertEqual(shipped, {"maki", "maki-attach", "maki-check", "maki-nbdkit",
+                                   "maki-witness-cli"})
+        for job in self.HOST_JOBS:
+            with self.subTest(job=job):
+                listed = dict(steps(workflow_jobs()[job]))
+                step = listed[self.SHIPPED_CLIPPY]
+                self.assertEqual(step_condition(step), "${{ !cancelled() }}")
+                run = re.search(r"(?m)^        run: (.+)$", step).group(1)
+                words = run.split()
+                self.assertEqual(words[:4], ["cargo", "clippy", "--locked", "--release"])
+                self.assertEqual(words[-3:], ["--", "-D", "warnings"])
+                packages = words[4:-3]
+                self.assertEqual(packages[0::2], ["-p"] * (len(packages) // 2))
+                self.assertEqual(set(packages[1::2]), shipped)
+                self.assertEqual(len(packages), 2 * len(shipped))
+                self.assertNotIn("fuzz", run)
 
 
 class KernelLifecycleJob(unittest.TestCase):
@@ -1924,7 +2096,8 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,
                                      "wall_seconds": cpu, "executions": 10, "rounds_run": 1,
-                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]} for worker in range(1, 5)]}))
+                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False,
+                                                 "executions": 10}]} for worker in range(1, 5)]}))
                     step_summary.write_text("")
                     result = run_bash(job_step_script(summary, "summarize the campaign"), root, {
                         "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp), "GITHUB_SHA": revision,

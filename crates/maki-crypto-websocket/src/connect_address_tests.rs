@@ -14,6 +14,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::*;
 
 const HOST: &str = "provider.test";
+/// The host of a `ws://` URL: the provider refuses plaintext to any host
+/// that is not loopback, and the test dialer resolves this name to the
+/// addresses each test gives it.
+const PLAIN_HOST: &str = "localhost";
 const PORT: u16 = 7000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(1);
@@ -36,6 +40,8 @@ enum Answer {
 enum Resolution {
     Addresses(Vec<(SocketAddr, Answer)>),
     Never,
+    /// The lookup fails with this I/O error's text.
+    Fails(&'static str),
 }
 
 struct TestDialer {
@@ -119,6 +125,10 @@ impl Dialer for TestDialer {
                 Box::pin(async move { Ok(addresses) })
             }
             Resolution::Never => Box::pin(std::future::pending()),
+            Resolution::Fails(text) => {
+                let text = *text;
+                Box::pin(async move { Err(std::io::Error::other(text)) })
+            }
         }
     }
 
@@ -270,7 +280,7 @@ async fn a_first_address_that_never_answers_leaves_the_next_one_its_share_of_the
         (test_net(1), Answer::Never),
         (test_net(2), Answer::Serve(listener)),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let started = tokio::time::Instant::now();
     let connection = provider.connect(None);
     tokio::pin!(connection);
@@ -301,7 +311,10 @@ async fn a_first_address_that_never_answers_leaves_the_next_one_its_share_of_the
         "connected after {:?}",
         started.elapsed()
     );
-    assert_eq!(dialer.asked.lock().as_slice(), [(HOST.to_owned(), PORT)]);
+    assert_eq!(
+        dialer.asked.lock().as_slice(),
+        [(PLAIN_HOST.to_owned(), PORT)]
+    );
     drop(connection);
 }
 
@@ -313,7 +326,7 @@ async fn an_address_refused_at_once_leaves_its_share_to_the_addresses_after_it()
         (test_net(2), Answer::Never),
         (test_net(3), Answer::Serve(listener)),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let connection = provider.connect(None);
     tokio::pin!(connection);
 
@@ -339,7 +352,7 @@ async fn addresses_that_never_answer_fail_as_a_connect_timeout_at_the_deadline()
         (test_net(2), Answer::Never),
         (test_net(3), Answer::Never),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let started = tokio::time::Instant::now();
     let connection = provider.connect(None);
     tokio::pin!(connection);
@@ -383,7 +396,7 @@ async fn a_connect_after_a_wait_for_the_connection_shares_what_the_request_has_l
         (test_net(1), Answer::Never),
         (test_net(2), Answer::Serve(listener)),
     ]));
-    let mut provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let mut provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     // One attempt: the request has one timeout in all.
     provider.spec.capabilities.retry_safe = false;
     // Another caller holds the connection for 6 s of the request's 10 s.
@@ -423,7 +436,7 @@ async fn a_request_to_addresses_that_never_answer_fails_retryable_and_unsent_wit
         (test_net(1), Answer::Never),
         (test_net(2), Answer::Never),
     ]));
-    let mut provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let mut provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     // One attempt, so the call spends one timeout.
     provider.spec.capabilities.retry_safe = false;
     let started = tokio::time::Instant::now();
@@ -448,7 +461,7 @@ async fn a_dead_ipv6_address_gives_way_to_ipv4_after_300_ms() {
         (doc_net(1), Answer::Never),
         (test_net(2), Answer::Serve(listener)),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let started = tokio::time::Instant::now();
     let connection = provider.connect(None);
     tokio::pin!(connection);
@@ -497,7 +510,7 @@ async fn a_short_timeout_starts_the_other_family_at_half_of_what_is_left() {
             (doc_net(1), Answer::Never),
             (test_net(2), Answer::Serve(listener)),
         ]));
-        let mut provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+        let mut provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
         provider.spec.timeout = timeout;
         let started = tokio::time::Instant::now();
         let connection = provider.connect(None);
@@ -538,7 +551,7 @@ async fn a_request_with_little_time_left_after_a_wait_starts_the_other_family_at
         (doc_net(1), Answer::Never),
         (test_net(2), Answer::Serve(listener)),
     ]));
-    let mut provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let mut provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     // One attempt: the request has one timeout in all.
     provider.spec.capabilities.retry_safe = false;
     // Another caller holds the connection for all but 200 ms of the
@@ -583,7 +596,7 @@ async fn a_preferred_address_that_connects_after_the_other_family_started_drops_
         ),
         (test_net(2), Answer::Never),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let connection = provider.connect(None);
     tokio::pin!(connection);
 
@@ -611,7 +624,7 @@ async fn a_refused_preferred_family_starts_the_other_family_at_once() {
         (doc_net(2), Answer::Refuse),
         (test_net(3), Answer::Serve(listener)),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let started = tokio::time::Instant::now();
     let connection = provider.connect(None);
     tokio::pin!(connection);
@@ -638,7 +651,7 @@ async fn both_families_dead_fail_at_the_deadline_with_each_family_dialed_on_its_
         (doc_net(2), Answer::Never),
         (test_net(2), Answer::Never),
     ]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let started = tokio::time::Instant::now();
     let connection = provider.connect(None);
     tokio::pin!(connection);
@@ -732,8 +745,8 @@ async fn an_upgrade_refused_at_the_first_address_is_not_retried_at_the_other_fam
         (doc_net(1), Answer::Serve(refusing_address)),
         (test_net(2), Answer::Serve(serving)),
     ]));
-    // Retry-safe, so only the class can stop a second attempt.
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    // Retry-safe, but a refused upgrade is never asked again at once.
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     assert_eq!(
         endpoint_failure(&provider).await,
         "endpoint fatal: websocket upgrade HTTP 403"
@@ -748,7 +761,7 @@ async fn an_upgrade_refused_at_the_first_address_is_not_retried_at_the_other_fam
 #[tokio::test(start_paused = true)]
 async fn a_resolution_that_never_returns_ends_at_the_connect_deadline() {
     let dialer = TestDialer::new(Resolution::Never);
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let started = tokio::time::Instant::now();
     let result = provider.connect(None).await;
     assert!(is_connect_timeout(&result));
@@ -772,7 +785,7 @@ async fn the_connection_disables_nagles_algorithm() {
         test_net(1),
         Answer::Serve(listener),
     )]));
-    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
     let connection = tokio::time::timeout(TIMEOUT, provider.connect(None))
         .await
         .expect("the connect has its own deadline")
@@ -786,20 +799,80 @@ async fn the_connection_disables_nagles_algorithm() {
     drop(connection);
 }
 
+/// A failed connect names its cause, the I/O error the resolver or the
+/// connect reported, so a name that does not resolve reads otherwise than
+/// a refused connection.
+#[tokio::test]
+async fn a_failed_connect_names_what_the_resolver_or_the_connect_reported() {
+    for (resolution, cause) in [
+        (
+            Resolution::Fails("failed to lookup address information: Name or service not known"),
+            "failed to lookup address information: Name or service not known",
+        ),
+        (
+            Resolution::Addresses(vec![(test_net(1), Answer::Refuse)]),
+            "connection refused",
+        ),
+    ] {
+        let dialer = TestDialer::new(resolution);
+        let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+        let error = provider
+            .connect(None)
+            .await
+            .err()
+            .expect("the connect fails");
+        assert_eq!(error.class(), maki_crypto::ErrorClass::Retryable);
+        assert_eq!(
+            error.to_string(),
+            format!("retryable: websocket connection failed before upgrade completed: {cause}")
+        );
+    }
+}
+
+/// tungstenite's own failures of an unfinished upgrade are named by a fixed
+/// description; an I/O error that holds a rustls error, which displays
+/// rustls's text (names the peer's certificate presents), shows nothing.
+#[test]
+fn an_unfinished_upgrade_names_its_cause_from_a_fixed_description() {
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+    for (error, shown) in [
+        (
+            Error::Protocol(ProtocolError::HandshakeIncomplete),
+            "retryable: websocket connection failed before upgrade completed: \
+             the connection ended during the upgrade",
+        ),
+        (
+            Error::ConnectionClosed,
+            "retryable: websocket connection failed before upgrade completed: \
+             the connection was closed",
+        ),
+        (
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::EncryptError,
+            )),
+            "retryable: websocket connection failed before upgrade completed",
+        ),
+    ] {
+        assert_eq!(classify_connect(error).to_string(), shown);
+    }
+}
+
 #[tokio::test]
 async fn the_resolver_is_asked_for_the_url_host_and_the_scheme_port() {
     for (url, host, port) in [
         ("WSS://provider.test/path?q=1", "provider.test", 443),
-        ("ws://provider.test/", "provider.test", 80),
+        ("ws://localhost/", "localhost", 80),
         ("ws://[::1]:8080/", "::1", 8080),
-        ("ws://192.0.2.7:9443", "192.0.2.7", 9443),
+        ("ws://127.0.0.7:9443", "127.0.0.7", 9443),
     ] {
         let dialer = TestDialer::new(Resolution::Addresses(Vec::new()));
         let provider = provider(url, None, &dialer);
         let result = provider.connect(None).await;
         assert!(
             matches!(&result, Err(CryptoError::Retryable(message))
-                if message == "websocket connection failed before upgrade completed"),
+                if message == "websocket connection failed before upgrade completed: \
+                               could not resolve to any address"),
             "{url}: a name with no address is a retryable connect failure"
         );
         assert_eq!(

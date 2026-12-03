@@ -96,9 +96,7 @@ fn choose_once(
         }
         // A PID alone is sufficient to establish occupancy, including NBDs
         // connected by clients that do not publish a backend identifier.
-        if sysfs.join(&root).join("pid").try_exists()?
-            || super::nbd_backend_at(sysfs, &device)?.is_some()
-        {
+        if crate::nbd_kernel::device_shows_connection(sysfs, index)? {
             continue;
         }
         if !names.contains(&root) {

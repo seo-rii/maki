@@ -365,6 +365,55 @@ fn a_raw_disconnect_touches_only_its_own_connection() {
     }
 }
 
+/// The connect's busy retries, the identity checks and allocation read the
+/// same two sysfs attributes and must give one answer for each state of
+/// them: "no connection" only when both are known to be absent, an error
+/// whenever what decides cannot be read, and a `pid` without a backend
+/// identifier a connection (which the identity checks refuse to claim).
+#[test]
+fn the_connection_readers_agree_on_every_sysfs_state() {
+    let fixture = Fixture::new();
+    let sysfs = fixture.0.join("sys");
+    // (pid, backend): None is absent, Some(None) a directory in its place,
+    // which is there but cannot be read as an attribute.
+    type Attribute = Option<Option<&'static str>>;
+    let states: [(Attribute, Attribute); 7] = [
+        (None, None),
+        (Some(Some("4242")), None),
+        (None, Some(Some("maki-x"))),
+        (None, Some(Some(""))),
+        (Some(Some("4242")), Some(Some("maki-x"))),
+        (Some(Some("4242")), Some(None)),
+        (None, Some(None)),
+    ];
+    for (index, (pid, backend)) in states.into_iter().enumerate() {
+        let directory = sysfs.join(format!("nbd{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, attribute) in [("pid", pid), ("backend", backend)] {
+            match attribute {
+                Some(Some(value)) => {
+                    std::fs::write(directory.join(name), format!("{value}\n")).unwrap()
+                }
+                Some(None) => std::fs::create_dir(directory.join(name)).unwrap(),
+                None => {}
+            }
+        }
+    }
+    // A device node that is not a directory: neither attribute can be read.
+    std::fs::write(sysfs.join("nbd7"), "").unwrap();
+    for index in 0..=8u32 {
+        let device = format!("/dev/nbd{index}");
+        let backend = nbd_backend_at(&sysfs, &device);
+        let shows = crate::nbd_kernel::device_shows_connection(&sysfs, index);
+        match (&backend, &shows) {
+            (Ok(Some(_)), Ok(true)) | (Ok(None), Ok(false)) => {}
+            (Err(error), Ok(true)) if error.kind() == io::ErrorKind::Unsupported => {}
+            (Err(error), Err(_)) if error.kind() != io::ErrorKind::Unsupported => {}
+            _ => panic!("nbd{index}: the backend reads {backend:?}, the connection {shows:?}"),
+        }
+    }
+}
+
 /// The kernel acknowledges a disconnect before the device stops showing the
 /// connection: it keeps `pid` and `backend`, and refuses a new connect,
 /// until the last opener of the device has closed it (udev probes a device
@@ -663,6 +712,9 @@ struct FakeSystem {
     readiness_failure: bool,
     replace_on_failure: bool,
     replace_after_deactivate: bool,
+    /// `lvm-deactivate` exits 0 and leaves the mapping active, as a
+    /// `--select` over a PV LVM cannot read does.
+    deactivation_without_effect: bool,
     defer_disconnect: bool,
     /// See [`Linger`]; the device the disconnect left lingering, and the
     /// sleeps since.
@@ -1002,6 +1054,40 @@ fn lvm_preflight_rejects_a_forged_unbound_activation_plan() {
     );
 }
 
+/// Each verb has a run of its own: a plan whose steps belong to two of
+/// attach, detach and grow is none of them, and nothing of it runs. No
+/// plan builder makes one.
+#[test]
+fn a_plan_that_mixes_verbs_runs_no_step() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    let mut attach_and_detach = plan_attach(&request());
+    attach_and_detach
+        .steps
+        .extend(plan_detach(&request()).steps);
+    let error = execute_with(&attach_and_detach, Some(&state), &mut system).unwrap_err();
+    assert!(error.to_string().contains("mixes the steps of"), "{error}");
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+    assert!(system.backends.is_empty());
+    assert!(state.read("pg").unwrap().is_none());
+
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    let attached = state.read("pg").unwrap();
+    system.steps.clear();
+    for mixed in [
+        [plan_detach(&request()), plan_grow(&grow_request())],
+        [plan_grow(&grow_request()), plan_attach(&request())],
+    ] {
+        let [mut plan, other] = mixed;
+        plan.steps.extend(other.steps);
+        let error = execute_with(&plan, Some(&state), &mut system).unwrap_err();
+        assert!(error.to_string().contains("mixes the steps of"), "{error}");
+        assert!(system.steps.is_empty(), "{:?}", system.steps);
+        assert_eq!(state.read("pg").unwrap(), attached);
+    }
+}
+
 #[test]
 fn lvm_preflight_failure_does_not_adopt_a_new_external_mapping_for_rollback() {
     for appeared in [false, true] {
@@ -1220,7 +1306,7 @@ impl System for FakeSystem {
                 }
             }
             PlannedStep::LvmDeactivate { .. } => {
-                self.vg_active = false;
+                self.vg_active &= self.deactivation_without_effect;
                 if self.replace_after_deactivate {
                     self.backends
                         .insert("/dev/nbd3".into(), "other-connection".into());
@@ -2314,6 +2400,25 @@ fn detach_refuses_changed_incomplete_or_unreadable_state_before_any_command() {
     }
 }
 
+/// O-02: a detach whose device is left on `auto` must disconnect the device
+/// its attach recorded. Without a record it is refused before anything
+/// runs: it never allocates "a free device" to disconnect.
+#[test]
+fn a_detach_without_a_record_is_refused_before_anything_runs() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let _lock = state.lock().unwrap();
+    let mut system = FakeSystem::default();
+    let detach = plan_detach(&request());
+    assert!(detach.needs_device_allocation(), "the device is on auto");
+    let error = execute_with(&detach, Some(&state), &mut system).unwrap_err();
+    assert!(
+        error.to_string().contains("no trusted attach record"),
+        "{error}"
+    );
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+}
+
 fn grow_request() -> GrowRequest {
     let r = request();
     GrowRequest {
@@ -3235,7 +3340,41 @@ mod workload_verify_tests;
 /// inherited everything. The PATH is systemd's default service PATH.
 #[test]
 fn step_commands_do_not_inherit_the_callers_environment() {
-    std::env::set_var("MAKI_ENV_PROBE_LEAK", "leaked");
+    // The caller's variable is set in a copy of this test binary from its
+    // start: setting it here would change the environment of a process
+    // whose other tests run meanwhile.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "exec::tests::child_runs_a_step_with_a_variable_to_leak",
+            "--test-threads=1",
+        ])
+        .env(ENV_PROBE_CHILD, "1")
+        .env("MAKI_ENV_PROBE_LEAK", "leaked")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .contains("test exec::tests::child_runs_a_step_with_a_variable_to_leak ... ok"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const ENV_PROBE_CHILD: &str = "MAKI_PRIVILEGED_EXEC_TEST_ENV_PROBE";
+
+/// Runs only in the copy of this binary that the test above starts.
+#[test]
+fn child_runs_a_step_with_a_variable_to_leak() {
+    if std::env::var_os(ENV_PROBE_CHILD).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var("MAKI_ENV_PROBE_LEAK").as_deref(),
+        Ok("leaked")
+    );
     let step = PlannedStep::ModprobeNbd;
     run(
         &step,

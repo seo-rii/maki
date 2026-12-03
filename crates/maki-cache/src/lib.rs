@@ -22,6 +22,12 @@
 //! passes it to [`VersionedLruCache::put_read_unit_since`], which refuses a unit
 //! invalidated since. Otherwise the dead version's plaintext stayed cached,
 //! where no lookup can hit it, until LRU pressure removed it.
+//!
+//! Every lookup, insertion and invalidation takes the one entries lock.
+//! Plaintext the cache lets go of under it (an evicted, expired, replaced or
+//! invalidated entry, a compacted buffer) is dropped only after the lock is
+//! released, so its zeroization and, with page locking, its `munlock` never
+//! hold up other lookups or a writer's invalidation.
 
 // Diagnostics go through `tracing`: the `print!` family panics when the
 // write fails (a closed pipe, a full disk). Tests may print.
@@ -75,6 +81,26 @@ struct Entry {
     last_used: u64,
 }
 
+/// Plaintext the cache let go of under its lock, dropped (zeroized, and its
+/// pages unlocked) once the lock is released.
+#[derive(Default)]
+#[must_use = "dropping released plaintext under the cache lock zeroizes it there"]
+struct Released {
+    entries: Vec<Arc<SecretBuffer>>,
+    /// An inserted buffer replaced by its compact copy.
+    padded: Option<SecretBuffer>,
+    /// An inserted buffer the cache did not keep.
+    rejected: Option<SecretBuffer>,
+}
+
+impl Released {
+    fn entry(&mut self, entry: Option<Entry>) {
+        if let Some(entry) = entry {
+            self.entries.push(entry.data);
+        }
+    }
+}
+
 struct Inner {
     map: HashMap<u64, Entry>,
     /// last_used tick -> unit, oldest first. Ticks are unique.
@@ -83,6 +109,7 @@ struct Inner {
     padded_units: BTreeSet<(usize, u64)>,
     bytes: u64,
     max_bytes: u64,
+    ttl: Duration,
     tick: u64,
     /// Invalidations so far; an [`InvalidationMark`] holds a value of it.
     invalidations: u64,
@@ -121,14 +148,15 @@ impl Inner {
                 .is_some_and(|&count| count > mark.0)
     }
 
-    fn remove(&mut self, unit: u64) {
-        if let Some(entry) = self.map.remove(&unit) {
-            self.recency.remove(&entry.last_used);
-            self.bytes -= entry.data.capacity() as u64;
-            if entry.data.capacity() > entry.data.len() {
-                self.padded_units.remove(&(entry.data.capacity(), unit));
-            }
+    /// Unlink `unit`; the caller drops the entry after the lock.
+    fn remove(&mut self, unit: u64) -> Option<Entry> {
+        let entry = self.map.remove(&unit)?;
+        self.recency.remove(&entry.last_used);
+        self.bytes -= entry.data.capacity() as u64;
+        if entry.data.capacity() > entry.data.len() {
+            self.padded_units.remove(&(entry.data.capacity(), unit));
         }
+        Some(entry)
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -153,7 +181,7 @@ impl Inner {
     /// logical slot per temporarily padded entry, so filling each subsequent
     /// slot needs at most one old entry repacked. Padding that fits even at
     /// full occupancy can stay indefinitely.
-    fn fit_read_unit(&mut self, data: SecretBuffer) -> SecretBuffer {
+    fn fit_read_unit(&mut self, data: SecretBuffer, released: &mut Released) -> SecretBuffer {
         let units = self.max_bytes / data.len() as u64;
         let per_unit = self.max_bytes / units;
         let vacant_after_insert = units.saturating_sub(self.map.len() as u64 + 1);
@@ -162,7 +190,7 @@ impl Inner {
             capacity as u64 > per_unit && self.padded_units.len() as u64 > vacant_after_insert
         });
         if let Some((capacity, unit)) = to_compact {
-            self.compact_read_unit(capacity, unit);
+            self.compact_read_unit(capacity, unit, released);
         }
 
         let capacity = data.capacity() as u64;
@@ -170,25 +198,29 @@ impl Inner {
             && (capacity - per_unit > per_unit
                 || self.padded_units.len() as u64 >= vacant_after_insert)
         {
-            data.duplicate()
+            let compact = data.duplicate();
+            released.padded = Some(data);
+            compact
         } else {
             data
         }
     }
 
-    fn compact_read_unit(&mut self, capacity: usize, unit: u64) {
+    fn compact_read_unit(&mut self, capacity: usize, unit: u64, released: &mut Released) {
         let entry = self.map.get_mut(&unit).expect("padded unit exists");
         let compact = entry.data.duplicate();
         self.bytes = self.bytes - capacity as u64 + compact.capacity() as u64;
         self.padded_units.remove(&(capacity, unit));
-        entry.data = Arc::new(compact);
+        released
+            .entries
+            .push(std::mem::replace(&mut entry.data, Arc::new(compact)));
     }
 
     /// Keep the longest prefix of recent entries that can fit after reclaiming
     /// provider padding. Evict older entries before copying any retained data.
-    fn shrink_to_budget(&mut self) {
+    fn shrink_to_budget(&mut self, released: &mut Released) {
         if self.bytes <= self.max_bytes || self.padded_units.is_empty() {
-            self.make_room(0);
+            self.make_room(0, released);
             return;
         }
         let padding: u64 = self
@@ -209,44 +241,49 @@ impl Inner {
                 data.capacity()
             };
             required -= charge as u64;
-            self.remove(unit);
+            released.entry(self.remove(unit));
         }
         while self.bytes > self.max_bytes {
             let &(capacity, unit) = self
                 .padded_units
                 .last()
                 .expect("remaining padding exceeds budget");
-            self.compact_read_unit(capacity, unit);
+            self.compact_read_unit(capacity, unit, released);
         }
     }
 
     /// Evict LRU entries until `need` bytes fit within the budget.
-    fn make_room(&mut self, need: u64) {
+    fn make_room(&mut self, need: u64, released: &mut Released) {
         while self.bytes > self.max_bytes.saturating_sub(need) {
             let Some((&_, &unit)) = self.recency.iter().next() else {
                 return;
             };
-            self.remove(unit);
+            released.entry(self.remove(unit));
         }
     }
 
-    fn clear(&mut self) {
+    /// Empty the cache; the caller drops the returned entries after the
+    /// lock. The new table holds no allocation.
+    #[must_use = "dropping released plaintext under the cache lock zeroizes it there"]
+    fn clear(&mut self) -> HashMap<u64, Entry> {
         // No pending read may repopulate a cleared or disabled cache.
         self.invalidations += 1;
         self.forgotten = self.invalidations;
         self.recent_invalidations.clear();
         self.last_invalidated.clear();
-        self.map.clear();
         self.recency.clear();
         self.padded_units.clear();
         self.bytes = 0;
+        std::mem::take(&mut self.map)
     }
 }
 
 pub struct VersionedLruCache {
-    ttl: Mutex<Duration>,
     clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
+    /// `Inner::max_bytes`, stored under the entries lock, for
+    /// [`Self::can_hold`], which reads it without that lock.
+    max_bytes: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -254,7 +291,6 @@ pub struct VersionedLruCache {
 impl VersionedLruCache {
     pub fn new(config: CacheConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
-            ttl: Mutex::new(config.ttl),
             clock,
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
@@ -262,12 +298,14 @@ impl VersionedLruCache {
                 padded_units: BTreeSet::new(),
                 bytes: 0,
                 max_bytes: config.max_bytes,
+                ttl: config.ttl,
                 tick: 0,
                 invalidations: 0,
                 recent_invalidations: VecDeque::new(),
                 last_invalidated: HashMap::new(),
                 forgotten: 0,
             }),
+            max_bytes: AtomicU64::new(config.max_bytes),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -313,31 +351,58 @@ impl VersionedLruCache {
         data: SecretBuffer,
         observed: Option<InvalidationMark>,
     ) {
-        let read_unit = observed.is_some();
+        let mut released = Released::default();
         let mut inner = self.inner.lock();
+        self.insert_locked(
+            &mut inner,
+            unit,
+            write_sequence,
+            data,
+            observed,
+            &mut released,
+        );
+        drop(inner);
+        drop(released);
+    }
+
+    /// Plaintext rejected or displaced here goes to `released`, which the
+    /// caller drops after the lock.
+    fn insert_locked(
+        &self,
+        inner: &mut Inner,
+        unit: u64,
+        write_sequence: u64,
+        data: SecretBuffer,
+        observed: Option<InvalidationMark>,
+        released: &mut Released,
+    ) {
+        let read_unit = observed.is_some();
         if inner
             .map
             .get(&unit)
             .is_some_and(|entry| entry.write_sequence > write_sequence)
             || observed.is_some_and(|mark| inner.invalidated_since(unit, mark))
         {
-            return; // dropped => zeroized
+            released.rejected = Some(data);
+            return;
         }
-        inner.remove(unit);
+        released.entry(inner.remove(unit));
         if data.is_empty() || data.len() as u64 > inner.max_bytes {
+            released.rejected = Some(data);
             return;
         }
         let data = if read_unit && (data.capacity() > data.len() || !inner.padded_units.is_empty())
         {
-            inner.fit_read_unit(data)
+            inner.fit_read_unit(data, released)
         } else {
             data
         };
         let allocation = data.capacity() as u64;
         if allocation > inner.max_bytes {
+            released.rejected = Some(data);
             return;
         }
-        inner.make_room(allocation);
+        inner.make_room(allocation, released);
         if read_unit && data.capacity() > data.len() {
             inner.padded_units.insert((data.capacity(), unit));
         }
@@ -358,7 +423,7 @@ impl VersionedLruCache {
     /// A read can skip its cache-only header probe when an entire unit
     /// cannot fit. Insertion rechecks the limit after concurrent resizing.
     pub fn can_hold(&self, bytes: u64) -> bool {
-        bytes != 0 && bytes <= self.inner.lock().max_bytes
+        bytes != 0 && bytes <= self.max_bytes.load(Ordering::Relaxed)
     }
 
     /// Plaintext for `(unit, current_write_sequence)`, or None. A version
@@ -366,13 +431,14 @@ impl VersionedLruCache {
     /// misses. TTL is evaluated on lookup, not by a background timer. The
     /// returned owner remains valid until dropped, including after eviction.
     pub fn get(&self, unit: u64, write_sequence: u64) -> Option<Arc<SecretBuffer>> {
-        let ttl = self.ttl.lock();
         let mut inner = self.inner.lock();
         let now = self.clock.now();
+        let ttl = inner.ttl;
+        let mut stale = None;
         let result = match inner.map.get(&unit) {
             Some(entry)
                 if entry.write_sequence == write_sequence
-                    && now.saturating_sub(entry.inserted_at) < *ttl =>
+                    && now.saturating_sub(entry.inserted_at) < ttl =>
             {
                 Some(entry.data.clone())
             }
@@ -380,33 +446,38 @@ impl VersionedLruCache {
             // newer entry in place (R5-020).
             Some(entry)
                 if entry.write_sequence > write_sequence
-                    && now.saturating_sub(entry.inserted_at) < *ttl =>
+                    && now.saturating_sub(entry.inserted_at) < ttl =>
             {
                 None
             }
             Some(_) => {
                 // stale version or expired: evict
-                inner.remove(unit);
+                stale = inner.remove(unit);
                 None
             }
             None => None,
         };
-        if let Some(data) = result {
+        if result.is_some() {
             inner.touch(unit);
+        }
+        drop(inner);
+        drop(stale);
+        if result.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(data)
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            None
         }
+        result
     }
 
     /// Remove a unit (write path invalidation), and refuse a read of an
     /// earlier version that finishes later ([`Self::put_read_unit_since`]).
     pub fn invalidate(&self, unit: u64) {
         let mut inner = self.inner.lock();
-        inner.remove(unit);
+        let removed = inner.remove(unit);
         inner.note_invalidation(unit);
+        drop(inner);
+        drop(removed);
     }
 
     /// The invalidations so far, for a later [`Self::put_read_unit_since`].
@@ -415,7 +486,8 @@ impl VersionedLruCache {
     }
 
     pub fn clear(&self) {
-        self.inner.lock().clear();
+        let removed = self.inner.lock().clear();
+        drop(removed);
     }
 
     /// Runtime resize (hot-reloadable, SPEC §20). Shrinking evicts
@@ -425,25 +497,29 @@ impl VersionedLruCache {
     }
 
     /// Apply a byte limit and optional TTL as one configuration change.
-    /// Lookups use the same TTL-then-entries lock order and cannot observe a
-    /// mixture. TTL changes retain the entries' original insertion times.
+    /// Both live under the entries lock a lookup holds, so it cannot observe
+    /// a mixture. TTL changes retain the entries' original insertion times.
     pub fn reconfigure(&self, max_bytes: u64, ttl: Option<Duration>) {
-        let mut current_ttl = self.ttl.lock();
+        let mut released = Released::default();
         let mut inner = self.inner.lock();
         if let Some(ttl) = ttl {
-            *current_ttl = ttl;
+            inner.ttl = ttl;
         }
         inner.max_bytes = max_bytes;
-        if max_bytes == 0 {
-            inner.clear();
-            inner.map.shrink_to_fit();
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+        let cleared = if max_bytes == 0 {
+            inner.clear()
         } else {
-            inner.shrink_to_budget();
-        }
+            inner.shrink_to_budget(&mut released);
+            HashMap::new()
+        };
+        drop(inner);
+        drop(cleared);
+        drop(released);
     }
 
     pub fn set_ttl(&self, ttl: Duration) {
-        *self.ttl.lock() = ttl;
+        self.inner.lock().ttl = ttl;
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -549,9 +625,9 @@ mod ttl_tests {
     use maki_crypto::clock::SleepFuture;
 
     #[derive(Default)]
-    struct InterleavingClock {
-        millis: AtomicU64,
-        on_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(super) struct InterleavingClock {
+        pub(super) millis: AtomicU64,
+        pub(super) on_sample: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
     impl Clock for InterleavingClock {
         fn now(&self) -> Duration {
@@ -621,10 +697,118 @@ mod ttl_tests {
             // If lookup allows reconfiguration after sampling time, publish
             // the longer TTL at age 300ms. Neither TTL ever covers this read.
             advancing.millis.store(300, Ordering::SeqCst);
-            if changing.ttl.try_lock().is_some() && changing.inner.try_lock().is_some() {
+            if changing.inner.try_lock().is_some() {
                 changing.reconfigure(4096, Some(Duration::from_millis(200)));
             }
         }));
         assert!(cache.get(1, 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod lock_hold_tests {
+    use super::ttl_tests::InterleavingClock;
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Weak;
+
+    fn cache(max_bytes: u64, clock: Arc<dyn Clock>) -> Arc<VersionedLruCache> {
+        Arc::new(VersionedLruCache::new(
+            CacheConfig {
+                max_bytes,
+                ttl: Duration::from_secs(60),
+                zeroize_on_evict: true,
+            },
+            clock,
+        ))
+    }
+
+    /// The cache's only owner of `unit`'s plaintext, observed without
+    /// keeping it alive.
+    fn observe(cache: &VersionedLruCache, unit: u64, write_sequence: u64) -> Weak<SecretBuffer> {
+        let data = cache.get(unit, write_sequence).expect("cached");
+        Arc::downgrade(&data)
+    }
+
+    /// Run `insert` and report whether `released` was still alive at the
+    /// moment the insertion sampled its clock, which it does under the
+    /// entries lock after making room.
+    fn alive_under_the_lock(
+        clock: &InterleavingClock,
+        cache: &Arc<VersionedLruCache>,
+        released: Weak<SecretBuffer>,
+        insert: impl FnOnce(),
+    ) -> bool {
+        let alive = Arc::new(AtomicBool::new(false));
+        let sampled = Arc::new(AtomicBool::new(false));
+        {
+            let (alive, sampled, cache) = (alive.clone(), sampled.clone(), cache.clone());
+            *clock.on_sample.lock() = Some(Box::new(move || {
+                assert!(cache.inner.try_lock().is_none(), "sampled under the lock");
+                alive.store(released.strong_count() > 0, Ordering::SeqCst);
+                sampled.store(true, Ordering::SeqCst);
+            }));
+        }
+        insert();
+        assert!(sampled.load(Ordering::SeqCst));
+        alive.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn evicted_plaintext_is_released_after_the_entries_lock() {
+        let clock = Arc::new(InterleavingClock::default());
+        let cache = cache(2, clock.clone());
+        cache.put(0, 1, SecretBuffer::from_slice(&[1, 1]));
+        let evicted = observe(&cache, 0, 1);
+        let watched = evicted.clone();
+        let held = alive_under_the_lock(&clock, &cache, watched, || {
+            cache.put(1, 1, SecretBuffer::from_slice(&[2, 2]))
+        });
+        assert!(held, "the evicted plaintext was zeroized under the lock");
+        assert_eq!(evicted.strong_count(), 0, "eviction released the plaintext");
+        assert!(cache.get(0, 1).is_none());
+        assert_eq!(cache.get(1, 1).unwrap().expose(), &[2, 2]);
+    }
+
+    #[test]
+    fn a_replaced_version_is_released_after_the_entries_lock() {
+        let clock = Arc::new(InterleavingClock::default());
+        let cache = cache(4096, clock.clone());
+        cache.put(0, 1, SecretBuffer::from_slice(&[1]));
+        let replaced = observe(&cache, 0, 1);
+        let watched = replaced.clone();
+        let held = alive_under_the_lock(&clock, &cache, watched, || {
+            cache.put_read_unit(0, 2, SecretBuffer::from_slice(&[2]))
+        });
+        assert!(held, "the replaced plaintext was zeroized under the lock");
+        assert_eq!(
+            replaced.strong_count(),
+            0,
+            "replacement released the plaintext"
+        );
+        assert_eq!(cache.get(0, 2).unwrap().expose(), &[2]);
+    }
+
+    #[test]
+    fn the_size_check_does_not_wait_for_the_entries_lock() {
+        let cache = cache(4096, Arc::new(maki_crypto::SystemClock::new()));
+        let mutation = cache.inner.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let checker = {
+            let cache = cache.clone();
+            std::thread::spawn(move || tx.send(cache.can_hold(4096)).unwrap())
+        };
+        let during = rx.recv_timeout(Duration::from_millis(250));
+        drop(mutation);
+        checker.join().unwrap();
+        assert_eq!(
+            during,
+            Ok(true),
+            "the size check waited for the entries lock"
+        );
+        cache.set_max_bytes(1024);
+        assert!(!cache.can_hold(4096));
+        assert!(cache.can_hold(1024));
+        assert!(!cache.can_hold(0));
     }
 }

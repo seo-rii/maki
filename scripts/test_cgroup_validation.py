@@ -445,6 +445,102 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(target.identifier, "maki-fault-unique-test-1")
         target.remove.assert_called_once_with()
 
+    def docker_probe(self, answers, created):
+        """A Docker stand-in for one-shot containers that answers each command from `answers`."""
+        def docker(command, **_options):
+            action = command[1]
+            if action == "create":
+                created.append(command)
+                return mock.Mock(stdout="", stderr="")
+            if action == "start":
+                self.assertEqual(command[2], "--attach")
+                answer = answers[tuple(created[-1][created[-1].index("fixture-image") + 1:])]
+                if isinstance(answer, Exception):
+                    raise answer
+                return mock.Mock(stdout=answer, stderr="")
+            if action == "inspect":
+                return mock.Mock(stdout='{"Running":false}')
+            self.assertIn(action, ("logs", "rm"))
+            return mock.Mock(stdout="", stderr="")
+        return docker
+
+    def test_the_image_reports_its_nbdkit_and_c_library_from_owned_one_shot_containers(self):
+        directory = pathlib.Path(self.directory.name) / "software"
+        created = []
+        answers = {("nbdkit", "--version"): "nbdkit 1.42.3\n",
+                   ("dpkg-query", "--show", "--showformat", "${Package} ${Version}\\n",
+                    *campaign.IMAGE_PACKAGES): "base-files 13.8\nlibc6 2.41-12\nnbdkit 1.42.3-1\n"}
+        with mock.patch.object(campaign, "run", side_effect=self.docker_probe(answers, created)) as run:
+            software = campaign.image_software("fixture-image", directory)
+        self.assertEqual(software, {"nbdkit_version": "nbdkit 1.42.3",
+                                    "packages": {"base-files": "13.8", "libc6": "2.41-12",
+                                                 "nbdkit": "1.42.3-1"}})
+        # The probe creates no volume and runs under the campaign's own isolation.
+        self.assertEqual(len(created), 2)
+        for command in created:
+            self.assertIn("--network", command)
+            self.assertEqual(command[command.index("--pull") + 1], "never")
+            self.assertNotIn("/opt/maki/maki", command)
+        self.assertEqual([call.args[0][1] for call in run.call_args_list].count("rm"), 2)
+        self.assertEqual(list((directory / "backing-case").iterdir()), [])
+
+    def test_an_incomplete_image_software_report_fails(self):
+        complete = "base-files 13.8\nlibc6 2.41-12\nnbdkit 1.42.3-1\n"
+        cases = (("nbdkit 1.42.3\n", "libc6 2.41-12\nnbdkit 1.42.3-1\n", "base-files"),
+                 ("nbdkit 1.42.3\n", "base-files 13.8\nlibc6 2.41-12\nnbdkit\n", "nbdkit"),
+                 ("nbdkit 1.42.3\n", complete + "libc6 2.41-13\n", "libc6 2.41-13"),
+                 ("nbdkit 1.42.3\n", complete + "zlib1g 1:1.3\n", "zlib1g"),
+                 ("nbdkit 1.42.3\n", RuntimeError("dpkg-query: no packages found matching nbdkit"),
+                  "no packages found"),
+                 ("", complete, "nbdkit --version"),
+                 (RuntimeError("exec: nbdkit: not found"), complete, "not found"))
+        for version, listed, message in cases:
+            with self.subTest(version=version, listed=listed):
+                directory = pathlib.Path(tempfile.mkdtemp(dir=self.directory.name)) / "software"
+                answers = {("nbdkit", "--version"): version,
+                           ("dpkg-query", "--show", "--showformat", "${Package} ${Version}\\n",
+                            *campaign.IMAGE_PACKAGES): listed}
+                with mock.patch.object(campaign, "run", side_effect=self.docker_probe(answers, [])):
+                    with self.assertRaisesRegex((AssertionError, RuntimeError), message):
+                        campaign.image_software("fixture-image", directory)
+
+    def test_the_host_libnbd_version_comes_from_the_loaded_library(self):
+        library = mock.Mock()
+        library.nbd_create.return_value = 1234
+        library.nbd_get_version.return_value = b"1.22.2"
+        with mock.patch.object(ctypes, "CDLL", return_value=library) as load:
+            self.assertEqual(campaign.libnbd_version(), "1.22.2")
+        load.assert_called_once_with("libnbd.so.0")
+        library.nbd_get_version.assert_called_once_with(1234)
+        library.nbd_close.assert_called_once_with(1234)
+        library.nbd_get_version.return_value = None
+        with mock.patch.object(ctypes, "CDLL", return_value=library):
+            with self.assertRaisesRegex(AssertionError, "libnbd"):
+                campaign.libnbd_version()
+        self.assertEqual(library.nbd_close.call_count, 2)
+
+    def test_the_report_names_the_software_it_ran_before_the_first_case(self):
+        info = mock.Mock(stdout=campaign.json.dumps(dict(CgroupVersion="2", MemoryLimit=True,
+                         SwapLimit=True, CpuCfsQuota=True, PidsLimit=True, ServerVersion="fixture")))
+        output = self.ledger.parent / "campaign"
+        software = {"nbdkit_version": "nbdkit 1.42.3", "packages": {"nbdkit": "1.42.3-1"}}
+
+        def create(_image, directory):
+            self.assertEqual(directory.name, "cpu-memory-kill")
+            raise RuntimeError("first case failed")
+
+        with mock.patch.object(campaign, "run", side_effect=[info, mock.Mock(stdout="sha256:immutable\n")]), \
+                mock.patch.object(campaign, "image_software", return_value=software) as image, \
+                mock.patch.object(campaign, "libnbd_version", return_value="1.22.2"), \
+                mock.patch.object(campaign, "Target", side_effect=create):
+            with self.assertRaisesRegex(RuntimeError, "first case failed"):
+                campaign.campaign(argparse.Namespace(output=output, image="fixture", rounds=1))
+        image.assert_called_once_with("sha256:immutable", output / "software")
+        report = campaign.json.loads((output / "results.json").read_text())
+        self.assertEqual(report["image_software"], software)
+        self.assertEqual(report["host_libnbd"], "1.22.2")
+        self.assertFalse(report["passed"])
+
     def test_campaign_uses_json_api_fields_and_pins_inspected_image(self):
         info = mock.Mock(stdout=campaign.json.dumps({
             "CgroupVersion": "2", "MemoryLimit": True, "SwapLimit": True,
@@ -454,10 +550,13 @@ class OracleTests(unittest.TestCase):
         output = pathlib.Path(self.directory.name) / "campaign"
         args = mock.Mock(output=output, image="mutable:tag", rounds=1)
         with mock.patch.object(campaign, "run", side_effect=[info, inspected]), \
+                mock.patch.object(campaign, "image_software", return_value={}) as software, \
+                mock.patch.object(campaign, "libnbd_version", return_value="1.22.2"), \
                 mock.patch.object(campaign, "Target", side_effect=RuntimeError("stop before Docker mutation")) as target:
             with self.assertRaisesRegex(RuntimeError, "stop before Docker mutation"):
                 campaign.campaign(args)
             self.assertEqual(target.call_args.args[0], "sha256:immutable")
+            self.assertEqual(software.call_args.args[0], "sha256:immutable")
 
     def test_oom_gate_is_not_disabled_by_python_optimization(self):
         code = f'''import importlib.util
@@ -500,6 +599,8 @@ module.require_oom({{"Running": False, "ExitCode": 137, "OOMKilled": False}})
             raise RuntimeError("second case failed")
 
         with mock.patch.object(campaign, "run", side_effect=[info, mock.Mock(stdout="image")]), \
+                mock.patch.object(campaign, "image_software", return_value={}), \
+                mock.patch.object(campaign, "libnbd_version", return_value="1.22.2"), \
                 mock.patch.object(campaign, "Target", side_effect=create):
             with self.assertRaisesRegex(RuntimeError, "second case failed"):
                 campaign.campaign(argparse.Namespace(output=output, image="fixture", rounds=1))

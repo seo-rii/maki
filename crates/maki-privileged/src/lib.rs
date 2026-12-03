@@ -4,9 +4,9 @@
 //! growth — and by construction has no code path that touches plaintext,
 //! ciphertext, keys, or crypto credentials (PRIV-010; see Cargo.toml note).
 //!
-//! - [`plan`]: pure, auditable step sequences plus rollback derivation;
+//! - [`plan`]: pure, auditable step sequences;
 //! - [`config`]: the root-owned attach configuration and argument hygiene;
-//! - [`probe`]: pure parsers for mountinfo, sysfs and swap listings;
+//! - [`probe`]: pure parsers for mountinfo and sysfs device names;
 //! - [`verify`]: the secure-mount verifier;
 //! - `exec` (Linux): command execution, observation, allocation, rollback;
 //! - `nbd_kernel` (Linux): the NBD handshake with the volume daemon and the

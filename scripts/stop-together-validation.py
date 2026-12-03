@@ -31,9 +31,11 @@ has begun and has finished, after the stop request. It prints, and writes
 to DIRECTORY/stop-together.json, when each attach unit's stop began and
 ended after the stop was requested, and each opener's account, then requires every stop
 to have succeeded, every opener to have seen its disconnect and kept the
-connection shown until it closed the device, and every attachment to be
-gone. It measures: it requires neither that the stops overlap nor that
-they queue. A run that passes removes the volumes as the quick start's
+connection shown until it closed the device, every stop to have ended after
+its opener closed the device (the opener writes the CLOCK_MONOTONIC time
+just before its close; the journal's timestamps are on that clock), and
+every attachment to be gone. It measures: it requires neither that the
+stops overlap nor that they queue. A run that passes removes the volumes as the quick start's
 clean-up does; one that fails leaves them for inspection.
 """
 import argparse
@@ -41,6 +43,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -72,6 +75,9 @@ STOPPED = "9d1aaa27d60140bd96365438aad20286"
 UNIT_FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
 # A hold the helper's 15 s wait for the opener outlasts.
 MAX_HOLD = 14
+# The line the opener writes just before it closes the device, with the time
+# on CLOCK_MONOTONIC.
+CLOSING = re.compile(r" closing after holding it \S+ s more at CLOCK_MONOTONIC (\d+\.\d+) s;")
 
 
 def load(name):
@@ -192,6 +198,14 @@ def journal_times(name, started, run, sleep):
                 "result": failure or "success", "job_result": ended[1].get("JOB_RESULT")}
     raise RuntimeError(f"the journal shows no stop job of {unit} begun and finished after the "
                        "stop request")
+
+
+def opener_closed(account, started):
+    """When the opener whose output is `account` closed its device, in
+    seconds after `started` (time.monotonic, CLOCK_MONOTONIC as the
+    opener's time is), or None if it wrote no such time."""
+    found = CLOSING.search(account)
+    return None if found is None else round(float(found.group(1)) - started, 3)
 
 
 def unit_state(unit, run, timeout=30):
@@ -323,7 +337,9 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
               "stop_command_seconds": round(returned - started, 3),
               "stopped_seconds": round(stopped - started, 3),
               "volumes": [{"volume": name, "device": devices[name], **times[name],
-                           "opener_status": accounts[name][0]} for name in volumes]}
+                           "opener_status": accounts[name][0],
+                           "opener_closed": opener_closed(accounts[name][1], started)}
+                          for name in volumes]}
     print(f"\n{'volume':8} {'device':10} {'stop began':>11} {'stop ended':>11} {'stop took':>11}  result")
     def seconds(value):
         return "        - " if value is None else f"{value:9.3f} s"
@@ -347,6 +363,20 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
             problems.append(f"the stop job of maki-attach@{name}.service ended {times[name]['job_result']}")
         if accounts[name][0]:
             problems.append(f"the opener of {devices[name]} exited with status {accounts[name][0]}")
+        else:
+            # The device shows the connection until the opener closes it, so
+            # a cleanup that waited for the connection to go ends after the
+            # close; one that retired the record at once ends before it, and
+            # leaves nothing behind once the opener has closed.
+            closed = opener_closed(accounts[name][1], started)
+            ended = times[name].get("stop_ended")
+            if closed is None:
+                problems.append(f"the opener of {devices[name]} wrote no time at which it closed "
+                                "the device")
+            elif ended is not None and ended < closed:
+                problems.append(f"maki-attach@{name}.service stopped {ended:.3f} s after the "
+                                f"request, before the opener of {devices[name]} closed it at "
+                                f"{closed:.3f} s: its cleanup did not wait for the connection to go")
         try:
             problems += leftovers(name, devices[name], run, sleep, state, sysfs)
         except (OSError, subprocess.SubprocessError) as error:

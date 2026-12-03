@@ -9,7 +9,7 @@
 //!   and `maki_fua_seconds` come from the engine.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -127,6 +127,50 @@ async fn a_failed_journal_sync_degrades_the_volume_until_a_barrier_succeeds() {
         .await
         .unwrap();
     assert_eq!(engine.state(), EngineState::Ready);
+}
+
+/// A barrier can fail before its `fdatasync`: a failed write leaves a torn
+/// tail that the next barrier must truncate first, and while that
+/// truncation fails every FLUSH and FUA fails. That is reported and counted
+/// like a failed sync, not as a ready volume.
+#[tokio::test]
+async fn a_barrier_that_cannot_truncate_a_torn_tail_degrades_the_volume() {
+    let backing = Arc::new(CrashableBacking::new());
+    let engine = engine(&backing).await;
+    engine.write(0, &[1u8; UNIT as usize], true).await.unwrap();
+
+    let write_failed = Arc::new(AtomicBool::new(false));
+    backing.set_fault_hook(Some(Arc::new(move |op| match op {
+        FaultOp::WriteAt { path, .. } if is_segment(path) => (!write_failed
+            .swap(true, Ordering::SeqCst))
+        .then(|| io::Error::other("injected write error")),
+        FaultOp::SetLen { path, .. } if is_segment(path) => {
+            Some(io::Error::other("injected truncation error"))
+        }
+        _ => None,
+    })));
+    assert!(engine
+        .write(UNIT as u64, &[2u8; UNIT as usize], false)
+        .await
+        .is_err());
+    assert!(engine.flush().await.is_err());
+    assert!(engine.flush().await.is_err());
+    let state = engine.state();
+    assert!(
+        matches!(&state, EngineState::Degraded { reason } if reason.contains("journal")),
+        "{state:?}"
+    );
+    let stats = engine.stats().await;
+    assert!(matches!(stats.state, EngineState::Degraded { .. }));
+    assert!(stats.journal_writeback_uncertain);
+    assert_eq!(stats.journal_sync_failures_total, 2);
+
+    backing.set_fault_hook(None);
+    engine.flush().await.unwrap();
+    assert_eq!(engine.state(), EngineState::Ready);
+    let stats = engine.stats().await;
+    assert!(!stats.journal_writeback_uncertain);
+    assert_eq!(stats.journal_sync_failures_total, 2);
 }
 
 #[tokio::test]

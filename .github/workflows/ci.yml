@@ -1,7 +1,16 @@
-# CI strategy per SPEC §55.
-# PR: fast, deterministic suites. Nightly: full property/crash/saturation
-# gates. Weekly & release tiers (DB qualification, TLS suite, soak, QEMU
-# power loss) require dedicated runners — see docs/testing.md.
+# CI strategy per SPEC §55; docs/testing.md's "Automated CI" table describes
+# every tier.
+# Every pull request and push: the workspace suites on Ubuntu and Windows
+# (Rust 1.94.0 and latest stable), the dependency audit, the systemd
+# lifecycle, the CentOS Stream 9 userspace, a kernel NBD/LVM/XFS lifecycle on
+# the runner VM, the Debian 12 and EL9 package builds, booted Debian 12 and
+# Rocky Linux 9 KVM guests and the big-endian seed replay. The kernel,
+# package and guest jobs have time limits of 100 to 210 minutes.
+# Scheduled runs, manual dispatch and this repository's review/integration-*
+# pull requests add the ignored release gates, fuzzing and the etcd quorum.
+# The fuzz qualification is fuzz-qualification.yml, dispatched by hand;
+# real-database, soak and hardware power-loss qualification run on no hosted
+# runner.
 
 name: ci
 
@@ -19,6 +28,14 @@ on:
 # read it. No job pushes, tags or publishes.
 permissions:
   contents: read
+
+# A newer push to a pull request cancels the run of the older one, whose
+# results nobody reads and whose jobs would hold runners the newer run
+# waits for. Every other run (a push to main, the schedule, a dispatch) has a
+# group of its own, so nothing cancels it or holds it back.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # A rollback fixture that finds no second filesystem for its witness prints
 # that it is skipped and passes, and test runs do not show the output of
@@ -47,8 +64,11 @@ jobs:
   dependency-audit:
     # Keep the security gate independent so an advisory cannot hide test results.
     runs-on: ubuntu-latest
+    # Under a minute from a warm cache; building cargo-audit from a cold one
+    # takes a few minutes more.
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -75,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -110,12 +130,16 @@ jobs:
 
   pr:
     runs-on: ${{ matrix.os }}
+    # 15 to 25 minutes from a warm cache (November 2026, both platforms); the
+    # limit leaves room for a cold cache's full builds, and a hung test fails
+    # the job in two hours, not GitHub's six.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -130,10 +154,22 @@ jobs:
       - name: fmt (Linux)
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
+      # Every step after formatting runs whatever failed before it, and the
+      # workspace tests run with --no-fail-fast: a lint or one failing test
+      # binary must not hide the verdict of the rest.
       - name: clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The workspace build unifies features: the fuzz harness, a workspace
+      # member, turns on `fuzzing` and the tests' dev-dependencies
+      # `failpoints` and `fake-provider`, so the clippy above never sees the
+      # code the release builds compile. The released packages alone, without
+      # their tests, have none of them.
+      - name: shipped feature set clippy (release)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings
       - name: native NBD test tools (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q nbdkit nbdkit-plugin-dev libnbd-bin dpkg-dev gcc linux-libc-dev rpm cpio
@@ -146,21 +182,23 @@ jobs:
       # failpoint smoke, retry/manual-clock, privilege unit, NBD protocol
       # smoke — all part of the default workspace suite. `--locked` keeps
       # the build reproducible against Cargo.lock (third review).
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() }}
         with:
           python-version: "3.11"
       # The runner VM boots with systemd, so every process sits in a
       # cgroup-v2 group of its own: the memory-budget test that compares the
       # live leaf memory.max must reach it here (on Windows it is not built).
       - name: workspace tests
+        if: ${{ !cancelled() }}
         env:
           MAKI_TEST_REQUIRE_CGROUP_V2_LEAF: "1"
-        run: python scripts/run_cargo_tests.py --workspace --locked
+        run: python scripts/run_cargo_tests.py --workspace --locked --no-fail-fast
       # The helper's kernel NBD test connects a real /dev/nbdN. The runner's
       # kernel may ship the module only in linux-modules-extra; if neither
       # loads, this step fails, so CI says whether the runner has NBD.
       - name: load the NBD kernel module (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           if ! sudo modprobe nbd; then
             sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
@@ -174,22 +212,22 @@ jobs:
       # the listed test executables through sudo; without root it fails
       # instead of skipping. Only here does a missing NBD module fail.
       - name: root-only tests (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           MAKI_TEST_REQUIRE_NBD: "1"
         run: python3 -B scripts/run_root_tests.py --open-build-tree --workspace --locked
       # A separate package invocation avoids workspace dev dependencies
       # supplying tonic's TLS backend and hiding missing production features.
       - name: standalone gRPC TLS provider selection (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --locked -p maki-crypto-grpc --features rustls/aws-lc-rs --test review_tls_handshake_deadline
       - name: pinned plaintext-erasure dependency contract (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           python3 -B scripts/run_python_tests.py scripts.test_vendor_erasure -v
           python3 -B scripts/check_vendor_erasure.py
       - name: parser erasure and upstream compatibility (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           cargo test --manifest-path vendor/serde_json/Cargo.toml --target-dir target --locked
           cargo test --manifest-path vendor/serde_json/Cargo.toml --target-dir target --locked --features raw_value
@@ -208,12 +246,12 @@ jobs:
           cargo check --manifest-path vendor/serde_json/Cargo.toml --target-dir target --locked --no-default-features --features alloc,float_roundtrip --lib
           cargo check --manifest-path vendor/serde_json/Cargo.toml --target-dir target --locked --no-default-features --features alloc,raw_value,arbitrary_precision,float_roundtrip --lib
       - name: TLS erasure and upstream compatibility (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           cargo test --manifest-path vendor/rustls/Cargo.toml --target-dir target --locked --no-default-features --features std,ring,tls12 --lib
           cargo test --manifest-path vendor/rustls/Cargo.toml --target-dir target --locked --no-default-features --features std,aws_lc_rs,tls12 --lib
       - name: transport framing erasure and upstream compatibility (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           cargo test --manifest-path vendor/bytes/Cargo.toml --target-dir target --locked --features serde
           cargo test --manifest-path vendor/hyper/Cargo.toml --target-dir target --locked --features client,server,http1,http2 --lib
@@ -223,13 +261,13 @@ jobs:
       # passes a suite whose tools are missing as `OK (skipped=N)`. The tests
       # allowed to skip here need root and run as root in a later step.
       - name: fault campaign oracles (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           python3 -B scripts/run_python_tests.py \
             --allow-skip test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
             discover -s scripts -p 'test_*validation.py' -v
       - name: Debian package contract (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           python3 -B scripts/run_python_tests.py \
             --allow-skip scripts.test_debian_package.DebianPackageTests.test_output_cannot_replace_input_through_a_bind_mount \
@@ -237,15 +275,15 @@ jobs:
       # Ubuntu's rpm builds the RPM from the same artifacts as the Debian
       # package, so here the two are also compared file by file.
       - name: RPM package contract (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           MAKI_TEST_REQUIRE_DPKG_DEB: "1"
         run: python3 -B scripts/run_python_tests.py scripts.test_rpm_package -v
       - name: release candidate preparation contract (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: python3 -B scripts/run_python_tests.py scripts.test_release_preparation -v
       - name: documentation links (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           python3 -B scripts/run_python_tests.py scripts.test_docs_links -v
           python3 -B scripts/check_docs_links.py
@@ -253,7 +291,7 @@ jobs:
       # unprivileged mount namespace (which a runner may refuse). The steps
       # above allow them to skip; here they must run.
       - name: script tests that need root (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           sudo python3 -B scripts/run_python_tests.py -v \
             scripts.test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
@@ -261,7 +299,7 @@ jobs:
       # Every suite above runs with -B. An interpreter that one of them
       # starts without it compiles scripts/*.py into the checkout.
       - name: Python suites leave no bytecode in the checkout (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           if [ -e scripts/__pycache__ ]; then
             ls -l scripts/__pycache__ >&2
@@ -271,12 +309,14 @@ jobs:
   latest-stable:
     # The baseline is reproducible; new stable warnings are checked separately.
     runs-on: ${{ matrix.os }}
+    # 11 to 21 minutes from a warm cache (November 2026); as for `pr`.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -298,15 +338,23 @@ jobs:
       - name: fmt (Linux)
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
+      # As in the baseline job: every step after formatting runs whatever
+      # failed before it, and the shipped packages are linted on their own.
       - name: clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - name: shipped feature set clippy (release)
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() }}
         with:
           python-version: "3.11"
       - name: workspace tests
+        if: ${{ !cancelled() }}
         env:
           MAKI_TEST_REQUIRE_CGROUP_V2_LEAF: "1"
-        run: python scripts/run_cargo_tests.py --workspace --locked
+        run: python scripts/run_cargo_tests.py --workspace --locked --no-fail-fast
 
   rhel9:
     # A RHEL 9 userspace: glibc 2.34, nbdkit 1.38 at /usr/sbin/nbdkit and its
@@ -314,7 +362,10 @@ jobs:
     # 9 is the public upstream of RHEL 9 (Rocky and Alma rebuild RHEL; UBI
     # lacks nbdkit-devel and CRB). The tag follows the stream on purpose. The
     # kernel is the runner's and nothing attaches a device, so RHEL's kernel,
-    # SELinux and the attach path are not covered here.
+    # SELinux and the attach path are not covered here. It installs the RPM
+    # el9-package built, the one the EL9 guests install, rather than building
+    # the release binaries and the package a second time.
+    needs: el9-package
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     timeout-minutes: 60
@@ -337,7 +388,7 @@ jobs:
           test -f /usr/include/nbdkit-plugin.h
           test -f /usr/include/linux/nbd.h
           test -f /usr/include/linux/nbd-netlink.h
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The steps run as root, but the workspace, RUNNER_TEMP and HOME belong
@@ -359,8 +410,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rhel9
-      - name: packaged binaries
-        run: cargo build --release --locked -p maki -p maki-attach -p maki-check -p maki-nbdkit
+      # A fixed path: in a container job the runner.temp and github.workspace
+      # contexts name the host's paths, not the container's.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: el9-package
+          path: /var/lib/maki-ci-package
       - name: nbdkit ABI against the EL9 header
         run: cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture
       # The container runs as root, so the root-only targets of these crates
@@ -372,13 +427,14 @@ jobs:
         run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast -p maki-privileged -p maki-attach -p maki-nbdkit
       - name: RPM package contract
         run: python3 -B -m unittest scripts.test_rpm_package -v
-      - name: build, install and remove the RPM
+      - name: install and remove the RPM
         run: |
           set -euo pipefail
-          package="$RUNNER_TEMP/maki.rpm"
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            python3 -B packaging/rpm/build-rpm.py --release-dir target/release \
-            --version 0.0.0~ci --architecture "$(rpm --eval '%{_arch}')" --output "$package"
+          package=/var/lib/maki-ci-package/maki.rpm
+          # The package job's artifact: its checksums hold and it was built
+          # from this commit.
+          (cd /var/lib/maki-ci-package && sha256sum --check --strict SHA256SUMS)
+          test "$(cat /var/lib/maki-ci-package/source-revision)" = "$(git rev-parse --verify 'HEAD^{commit}')"
           rpm -qp --requires "$package" | tee "$RUNNER_TEMP/requires"
           # The owner of the binaries' loader, and libraries of EL9's glibc.
           grep -qx glibc "$RUNNER_TEMP/requires"
@@ -464,7 +520,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -671,7 +727,7 @@ jobs:
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             build-essential dpkg-dev python3 git curl ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -710,9 +766,9 @@ jobs:
           retention-days: 7
 
   el9-package:
-    # The RPM the EL9 guests install, built from this commit in the CentOS
-    # Stream 9 container the release workflow builds the published RPM in:
-    # against glibc 2.34, with rpm's library requirements.
+    # The RPM the EL9 guests and rhel9 install, built from this commit in the
+    # CentOS Stream 9 container the release workflow builds the published
+    # RPM in: against glibc 2.34, with rpm's library requirements.
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     # Above the sum of the step limits.
@@ -726,7 +782,7 @@ jobs:
         run: |
           dnf install -y -q --setopt=install_weak_deps=False \
             gcc git-core python3 rpm-build cpio diffutils findutils gzip tar
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -788,8 +844,11 @@ jobs:
   nightly-gates:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/integration-'))
     runs-on: ubuntu-latest
+    # 22 to 32 minutes from a warm cache (November 2026); the limit leaves
+    # room for a cold cache's release builds.
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -811,16 +870,6 @@ jobs:
           # A defined text symbol named exactly plugin_init, not an import.
           nm -D --defined-only target/release/libmaki_nbdkit.so |
             grep -Eq '[[:space:]]T[[:space:]]plugin_init$'
-      # Third review F08: the hand-mirrored nbdkit_plugin struct and the
-      # NBDKIT_* constants are checked against the distribution's header by
-      # a C probe (tests/review_abi.rs), not by comments.
-      - name: nbdkit ABI check against the installed header
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q nbdkit-plugin-dev
-          test -f /usr/include/nbdkit-plugin.h
-          cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture
       # Review M-008: a release build must not accept the non-cryptographic
       # fake provider. (In `cargo test --workspace` feature unification turns
       # it on for the nbdkit crate's own tests, so this is checked here.)
@@ -869,7 +918,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -928,7 +977,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -960,7 +1009,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

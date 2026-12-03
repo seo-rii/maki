@@ -10,11 +10,11 @@
 
 use std::future::Future;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
@@ -27,6 +27,11 @@ pub struct ControlListener {
     listener: UnixListener,
     path: PathBuf,
     identity: (u64, u64),
+    /// How long the drop waits for the socket directory lock.
+    lock_timeout: Duration,
+    /// Whether the socket was renamed to its public address. Until then it
+    /// sits in a private staging directory that the bind removes.
+    published: bool,
 }
 
 impl ControlListener {
@@ -45,17 +50,30 @@ impl std::fmt::Debug for ControlListener {
 
 impl Drop for ControlListener {
     fn drop(&mut self) {
+        if !self.published {
+            return;
+        }
         // BUG-055: an address can have been unlinked and reused while this
         // listener was alive. Serialize with publication, and only remove
-        // the filesystem inode this listener originally published.
-        if let Ok(_directory) = lock_socket_directory(&self.path) {
-            if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
-                if metadata.file_type().is_socket()
-                    && (metadata.dev(), metadata.ino()) == self.identity
-                {
-                    let _ = std::fs::remove_file(&self.path);
+        // the filesystem inode this listener originally published. The
+        // wait is bounded: a clean detach joins the task that drops this
+        // listener before it releases the volume, and anyone who can open
+        // the directory can hold its lock. A drop that gives up leaves its
+        // socket, which the next bind reclaims as a dead one.
+        match lock_socket_directory(&self.path, Instant::now() + self.lock_timeout) {
+            Ok(_directory) => {
+                if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
+                    if metadata.file_type().is_socket()
+                        && (metadata.dev(), metadata.ino()) == self.identity
+                    {
+                        let _ = std::fs::remove_file(&self.path);
+                    }
                 }
             }
+            Err(error) => tracing::warn!(
+                "control socket {} left in place: {error}",
+                self.path.display()
+            ),
         }
     }
 }
@@ -74,24 +92,44 @@ impl Drop for DirectoryLock {
     }
 }
 
+/// How long a bind or a listener drop waits for the socket directory lock.
+/// Its holders only check an address and rename a socket, so a wait this
+/// long means a process outside Maki holds it.
+const SOCKET_DIRECTORY_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A directory lock serializes socket publication and ownership checks
 /// across processes without leaving another persistent filesystem entry.
-fn lock_socket_directory(path: &Path) -> io::Result<DirectoryLock> {
+///
+/// Any process that can open the directory can hold its `flock`, so the
+/// wait ends at `deadline` with `TimedOut`. Nonblocking retries keep the
+/// wait bounded without leaving a worker or an open directory after timeout.
+fn lock_socket_directory(path: &Path, deadline: Instant) -> io::Result<DirectoryLock> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let directory = std::fs::File::open(parent)?;
     loop {
-        // SAFETY: the descriptor stays open in the returned guard, which
-        // unlocks it after the synchronous operation.
-        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(DirectoryLock(directory));
+        match directory.try_lock() {
+            Ok(()) => return Ok(DirectoryLock(directory)),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() != io::ErrorKind::Interrupted =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "control socket directory {} is locked by another process",
+                    parent.display()
+                ),
+            ));
         }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
@@ -127,10 +165,15 @@ const MAX_GROUP_BUFFER: usize = 16 << 20;
 /// be large) does not fit; the buffer is doubled and the lookup retried, up
 /// to `MAX_GROUP_BUFFER` (16 MiB).
 pub fn resolve_gid_with_capacity(name: &str, initial: usize) -> io::Result<u32> {
+    resolve_gid_within(name, initial, MAX_GROUP_BUFFER)
+}
+
+/// [`resolve_gid_with_capacity`] growing the buffer to at most `max` bytes.
+fn resolve_gid_within(name: &str, initial: usize, max: usize) -> io::Result<u32> {
     let cname = std::ffi::CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "group name contains NUL"))?;
     let mut grp: libc::group = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0u8; initial.clamp(1, MAX_GROUP_BUFFER)];
+    let mut buf = vec![0u8; initial.clamp(1, max.max(1))];
     let mut result: *mut libc::group = std::ptr::null_mut();
     loop {
         // SAFETY: all pointers reference live, correctly sized buffers for
@@ -144,12 +187,12 @@ pub fn resolve_gid_with_capacity(name: &str, initial: usize) -> io::Result<u32> 
                 &mut result,
             )
         };
-        if rc == libc::ERANGE && buf.len() < MAX_GROUP_BUFFER {
-            buf = vec![0u8; (buf.len() * 2).min(MAX_GROUP_BUFFER)];
+        if rc == libc::ERANGE && buf.len() < max {
+            buf = vec![0u8; (buf.len() * 2).min(max)];
             continue;
         }
         if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
+            return Err(group_lookup_error(name, rc, buf.len()));
         }
         break;
     }
@@ -162,10 +205,39 @@ pub fn resolve_gid_with_capacity(name: &str, initial: usize) -> io::Result<u32> 
     Ok(grp.gr_gid)
 }
 
+/// The error of a `getgrnam_r` lookup of `name` that returned `rc` (not 0)
+/// with a `capacity`-byte record buffer. It names the group: the caller
+/// adds the socket's path, and a bare errno from an NSS service that is
+/// down reads as a fault of the socket directory instead of
+/// `control.group`.
+fn group_lookup_error(name: &str, rc: i32, capacity: usize) -> io::Error {
+    let error = io::Error::from_raw_os_error(rc);
+    let message = if rc == libc::ERANGE {
+        format!("looking up group {name:?}: its record does not fit in {capacity} bytes ({error})")
+    } else {
+        format!("looking up group {name:?}: {error}")
+    };
+    io::Error::new(error.kind(), message)
+}
+
 /// Bind the control socket (replacing a dead socket, refusing a live socket
 /// and any other kind of file), apply `group` if given, and restrict the mode
 /// to 0660 before publishing its path. Must be called inside a tokio runtime.
+///
+/// Publication and the listener's drop wait at most 5 s for the socket
+/// directory's lock; a bind that gives up fails with `TimedOut` naming the
+/// directory.
 pub fn bind_control_socket(path: &Path, group: Option<&str>) -> io::Result<ControlListener> {
+    bind_control_socket_within(path, group, SOCKET_DIRECTORY_LOCK_TIMEOUT)
+}
+
+/// [`bind_control_socket`] waiting at most `lock_timeout` for the socket
+/// directory lock, at publication and at the listener's drop.
+fn bind_control_socket_within(
+    path: &Path,
+    group: Option<&str>,
+    lock_timeout: Duration,
+) -> io::Result<ControlListener> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -216,6 +288,8 @@ pub fn bind_control_socket(path: &Path, group: Option<&str>) -> io::Result<Contr
         listener,
         path: staged_path.clone(),
         identity: (metadata.dev(), metadata.ino()),
+        lock_timeout,
+        published: false,
     };
     if let Some(gid) = gid {
         std::os::unix::fs::chown(&staged_path, None, Some(gid)).map_err(|e| {
@@ -228,7 +302,7 @@ pub fn bind_control_socket(path: &Path, group: Option<&str>) -> io::Result<Contr
     std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o660))?;
     // Both binders and dropping predecessors take this lock, so checking
     // an existing address and publishing the prepared socket is one step.
-    let _directory = lock_socket_directory(path)?;
+    let _directory = lock_socket_directory(path, Instant::now() + lock_timeout)?;
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_socket() && socket_is_live(path)? => {
             return Err(io::Error::new(
@@ -256,10 +330,9 @@ pub fn bind_control_socket(path: &Path, group: Option<&str>) -> io::Result<Contr
     }
     std::fs::rename(&staged_path, path)?;
     bound.path = path.to_path_buf();
+    bound.published = true;
     Ok(bound)
 }
-
-use std::time::Duration;
 
 use crate::protocol::ProtocolError;
 
@@ -290,7 +363,10 @@ pub async fn serve_with_limits(
 /// An `accept` error is never fatal: EMFILE/ENFILE/ENOBUFS during a client
 /// burst or a transiently short descriptor table used to end this loop,
 /// unlink the socket, and leave the daemon without a control plane for the
-/// rest of its life (O-04). Log, pause briefly, and keep accepting.
+/// rest of its life (O-04). Pause and keep accepting: the pause grows from
+/// 100 ms to 1 s while the failures continue, and they are logged at the
+/// first one and then at most once a minute (`AcceptFailures`). A
+/// shutdown ends the pause.
 ///
 /// At most `limits.max_sessions` sessions are served at once: the session
 /// slot is taken *before* `accept`, so excess clients wait in the kernel
@@ -320,6 +396,7 @@ pub async fn serve_with_shutdown(
     }
     let sessions = Arc::new(Semaphore::new(limits.max_sessions));
     let mut tasks = tokio::task::JoinSet::new();
+    let mut failures = AcceptFailures::default();
     loop {
         // Race the shutdown signal against the slot wait: when every session
         // slot is held by a live session, `acquire_owned` would otherwise
@@ -339,13 +416,32 @@ pub async fn serve_with_shutdown(
             accepted = listener.listener.accept() => match accepted {
                 Ok((stream, _addr)) => stream,
                 Err(e) => {
-                    tracing::warn!("control socket accept failed (retrying): {e}");
                     drop(slot);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+                    let (logged, pause) = failures.failed(tokio::time::Instant::now());
+                    match logged {
+                        Some(_) if failures.streak == 1 => {
+                            tracing::warn!("control socket accept failed (retrying): {e}")
+                        }
+                        Some(suppressed) => tracing::warn!(
+                            "control socket accept still failing after {} attempts \
+                             ({suppressed} not logged since the last line; retrying \
+                             every {} ms): {e}",
+                            failures.streak,
+                            pause.as_millis()
+                        ),
+                        None => {}
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(pause) => continue,
+                    }
                 }
             },
         };
+        if let Some(failed) = failures.recovered() {
+            tracing::info!("control socket accepts again after {failed} failed attempts");
+        }
         let backend = backend.clone();
         tasks.spawn(async move {
             let _slot = slot;
@@ -364,6 +460,63 @@ pub async fn serve_with_shutdown(
     Ok(())
 }
 
+/// First pause after a failed `accept`; each further failure in a row
+/// doubles it, up to [`ACCEPT_PAUSE_MAX`].
+const ACCEPT_PAUSE_FIRST: Duration = Duration::from_millis(100);
+/// Longest pause between `accept` attempts while they keep failing.
+const ACCEPT_PAUSE_MAX: Duration = Duration::from_secs(1);
+/// After the first line of a run of failures, at most one line per interval.
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How the accept loop paces and reports a run of failed `accept` calls.
+///
+/// A process at its descriptor limit (EMFILE) or a host at its file table
+/// limit (ENFILE) fails every `accept` while a client waits in the backlog.
+/// Retrying every 100 ms and logging each failure wrote ten identical lines
+/// a second for as long as that lasted. The pause now doubles up to 1 s, the
+/// first failure is logged at once and later ones at most once a minute with
+/// the count left out, and the first connection accepted afterwards is
+/// reported once.
+#[derive(Debug, Default)]
+struct AcceptFailures {
+    /// Failed calls since the last accepted connection.
+    streak: u64,
+    /// When the run's last line was logged.
+    logged_at: Option<tokio::time::Instant>,
+    /// Failures since that line that were not logged.
+    suppressed: u64,
+}
+
+impl AcceptFailures {
+    /// Count a failed call at `now`: `Some(suppressed)` when it is to be
+    /// logged, and the pause before the next attempt.
+    fn failed(&mut self, now: tokio::time::Instant) -> (Option<u64>, Duration) {
+        self.streak += 1;
+        let doublings = u32::try_from(self.streak - 1).unwrap_or(u32::MAX).min(16);
+        let pause = ACCEPT_PAUSE_FIRST
+            .saturating_mul(1 << doublings)
+            .min(ACCEPT_PAUSE_MAX);
+        let due = self
+            .logged_at
+            .is_none_or(|logged| now.saturating_duration_since(logged) >= ACCEPT_LOG_INTERVAL);
+        if due {
+            self.logged_at = Some(now);
+            (Some(std::mem::take(&mut self.suppressed)), pause)
+        } else {
+            self.suppressed += 1;
+            (None, pause)
+        }
+    }
+
+    /// An accepted connection ends the run: its length, if there was one.
+    fn recovered(&mut self) -> Option<u64> {
+        let streak = std::mem::take(&mut self.streak);
+        self.logged_at = None;
+        self.suppressed = 0;
+        (streak > 0).then_some(streak)
+    }
+}
+
 /// Bind with restrictive permissions and serve forever.
 pub async fn serve_uds(
     path: &Path,
@@ -377,3 +530,7 @@ pub async fn serve_uds(
 #[cfg(test)]
 #[path = "uds_lock_tests.rs"]
 mod uds_lock_tests;
+
+#[cfg(test)]
+#[path = "uds_failure_tests.rs"]
+mod uds_failure_tests;

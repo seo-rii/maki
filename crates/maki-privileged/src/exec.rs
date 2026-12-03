@@ -1,10 +1,10 @@
 //! Plan executor (Linux only): runs each planned step via the corresponding
 //! system utility, with real mount-identity verification (review M-006),
-//! NBD device allocation under the attach lock, readiness waits, and
-//! reverse rollback of the executed prefix when a step fails (review
-//! M-016). All decision logic lives in the pure planner, verifier and
-//! probe parsers so it is testable everywhere; this module only gathers
-//! facts and runs commands.
+//! NBD device allocation under the attach lock, readiness waits, and, when
+//! an attach step fails, a rollback that observes the host again and tears
+//! down what is there, top layer first ([`execute`], R01). The pure
+//! planner, verifier and probe parsers hold the decisions that need no
+//! host, so they are testable everywhere.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -36,7 +36,7 @@ mod displaced;
 pub mod fuzzing;
 
 use crate::detach::DetachObservation;
-use crate::nbd_kernel::NbdError;
+use crate::nbd_kernel::{DeviceConnection, NbdError};
 use crate::plan::{Plan, PlannedStep, MOUNT_OPTIONS, SENTINEL_FILE};
 use crate::probe::{nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices};
 use crate::state::{BoundDeviceRecord, StateLock, TrustedState};
@@ -45,8 +45,6 @@ use crate::verify::{
     MountObservation,
 };
 
-/// Serializes attach helpers system-wide (device allocation + connect).
-pub const ATTACH_LOCK_PATH: &str = "/run/maki-attach/attach.lock";
 const NBD_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `nbd-disconnect`, detach and cleanup wait for a device to stop
 /// showing the connection they disconnected, and how often they look
@@ -202,6 +200,40 @@ fn run_command(step: &PlannedStep, mut command: std::process::Command) -> Result
     Ok(())
 }
 
+/// Run `program` with `arguments` as the helper runs its own commands: in
+/// the clean environment of [`command::controlled`], in a process group of
+/// its own that is ended with it, within `timeout` (output included) and
+/// with output bounded as a probe's. Returns what it wrote to stdout. A
+/// command that does not succeed fails as `step` with the end of its stderr;
+/// one that overruns `timeout` or its output limit fails as an I/O error.
+/// This is for a caller that runs commands outside the executor's steps, the
+/// failed-start hook's `systemctl` calls, so that every command of the
+/// helper runs one way.
+pub fn run_bounded(
+    step: &str,
+    program: &str,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, ExecError> {
+    let mut command = command::controlled(program);
+    command.args(arguments);
+    let out = command::capture(
+        &mut command,
+        command::Policy {
+            timeout,
+            ..command::Policy::PROBE
+        },
+    )?;
+    if !out.status.success() {
+        return Err(ExecError::StepFailed {
+            step: step.to_owned(),
+            status: out.status.code(),
+            detail: stderr_excerpt(&out.stderr),
+        });
+    }
+    Ok(out.stdout)
+}
+
 /// The most of a failed command's stderr that its error carries.
 const STDERR_EXCERPT_BYTES: usize = 512;
 
@@ -261,30 +293,29 @@ pub fn load_trusted_config(path: impl AsRef<Path>) -> Result<crate::config::Atta
     crate::config::parse(&text).map_err(|error| error.to_string())
 }
 
-fn nbd_connected(device: &str) -> bool {
+/// Whether `device` shows a connection of any kind; what cannot be read is
+/// an error ([`crate::nbd_kernel::device_connection`]). A name that is not
+/// a `/dev/nbdN` device shows none.
+fn nbd_connected(device: &str) -> io::Result<bool> {
     match nbd_index(device) {
-        Some(n) => Path::new(&format!("/sys/block/nbd{n}/pid")).exists(),
-        None => false,
+        Some(index) => crate::nbd_kernel::device_shows_connection(Path::new("/sys/block"), index),
+        None => Ok(false),
     }
 }
 
-/// Keep absence and an unreadable kernel observation distinct: recovery may
-/// tear down upper layers only when the backend is known to be absent.
+/// The backend identifier `device` shows under `sysfs`, or none when it
+/// shows no connection. A connection without one is an error: no identity
+/// check can claim it.
 fn nbd_backend_at(sysfs: &Path, device: &str) -> io::Result<Option<String>> {
     let index = nbd_index(device)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid NBD device"))?;
-    let path = sysfs.join(format!("nbd{index}"));
-    match std::fs::read_to_string(path.join("backend")) {
-        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_string())),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => match std::fs::symlink_metadata(path.join("pid")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "connected NBD device has no backend identifier; netlink identity support is required",
-            )),
-        },
+    match crate::nbd_kernel::device_connection(sysfs, index)? {
+        DeviceConnection::None => Ok(None),
+        DeviceConnection::Backend(backend) => Ok(Some(backend)),
+        DeviceConnection::PidOnly => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "connected NBD device has no backend identifier; netlink identity support is required",
+        )),
     }
 }
 
@@ -325,7 +356,8 @@ fn wait_nbd_ready(step: &str, device: &str) -> Result<(), ExecError> {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        size > 0 && nbd_connected(device)
+        // Unreadable is "not ready yet": the wait ends at its limit.
+        size > 0 && nbd_connected(device).unwrap_or(false)
     });
     if ready {
         Ok(())
@@ -697,7 +729,7 @@ fn observe(mountpoint: &str, nbd_device: &str, touch: bool) -> io::Result<MountO
         } else {
             None
         },
-        nbd_connected: nbd_connected(nbd_device),
+        nbd_connected: nbd_connected(nbd_device)?,
         rw_probe: match entry {
             Some(_) if touch => rw_probe(mountpoint).map_err(|error| error.to_string()),
             _ => Err(RW_PROBE_NOT_RUN.into()),
@@ -847,10 +879,11 @@ fn run_step(step: &PlannedStep, connection_id: Option<&str>) -> Result<(), ExecE
 /// kernel shows the identifier.
 ///
 /// The caller coordinates with maki-attach by holding the attach lock
-/// (`ATTACH_LOCK_PATH`) for its whole procedure, as the provisioning guide
-/// does; this takes no lock, so that such a caller does not wait for
-/// itself. It refuses an identifier of the attach-record form and a device
-/// that shows a connection or that a trusted attach record names.
+/// ([`crate::plan::ATTACH_LOCK_FILE`] in the helper's state directory) for
+/// its whole procedure, as the provisioning guide does; this takes no lock,
+/// so that such a caller does not wait for itself. It refuses an identifier
+/// of the attach-record form and a device that shows a connection or that a
+/// trusted attach record names.
 pub fn connect_raw(
     socket: &str,
     device: &str,
@@ -1926,6 +1959,55 @@ fn execute_with(
     execute_with_options(plan, state, &mut Turn::Kept, system, false)
 }
 
+/// What a plan does, read from its steps once: each verb has a run of its
+/// own, and a plan is run as one verb only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    /// Connects a device (`nbd-connect`): a new attachment, under a record
+    /// it publishes before connecting.
+    Attach,
+    /// Disconnects the recorded device (`nbd-disconnect`).
+    Detach,
+    /// Extends the recorded attachment's LV or filesystem (`lvextend`,
+    /// `xfs_growfs`).
+    Grow,
+    /// None of these: steps that need no record and no attach lock.
+    Steps,
+}
+
+impl Verb {
+    /// The verb of `plan`. A plan with the steps of two verbs is none of
+    /// them: no plan builder makes one, and nothing of it runs.
+    fn of(plan: &Plan) -> Result<Self, ExecError> {
+        let has = |kind: fn(&PlannedStep) -> bool| plan.steps.iter().any(kind);
+        let connects = has(|s| matches!(s, PlannedStep::NbdConnect { .. }));
+        let disconnects = has(|s| matches!(s, PlannedStep::NbdDisconnect { .. }));
+        // A grow changes an existing attachment's LVM/XFS in place. It must
+        // be held against the same trusted record and serialized under the
+        // attach lock as attach/detach, or it could extend an unrelated
+        // volume group, or run while a detach is in flight (BUG-018).
+        let grows = has(|s| {
+            matches!(
+                s,
+                PlannedStep::LvExtend { .. } | PlannedStep::XfsGrowfs { .. }
+            )
+        });
+        match (connects, disconnects, grows) {
+            (true, false, false) => Ok(Self::Attach),
+            (false, true, false) => Ok(Self::Detach),
+            (false, false, true) => Ok(Self::Grow),
+            (false, false, false) => Ok(Self::Steps),
+            _ => Err(identity_error(
+                "the plan mixes the steps of attach, detach and grow; it runs none of them",
+            )),
+        }
+    }
+}
+
+/// Run `plan` as its verb ([`Verb`]). Every verb but [`Verb::Steps`] needs
+/// the attach state `state`, whose lock the caller holds as `turn` says;
+/// `allow_proof_deactivation` is cleanup's fallback in a detach
+/// ([`deactivate_recorded`]).
 fn execute_with_options(
     plan: &Plan,
     state: Option<&TrustedState>,
@@ -1933,156 +2015,108 @@ fn execute_with_options(
     system: &mut impl System,
     allow_proof_deactivation: bool,
 ) -> Result<(), ExecError> {
-    let mut plan = plan.clone();
-    let connects = plan
-        .steps
-        .iter()
-        .any(|s| matches!(s, PlannedStep::NbdConnect { .. }));
-    let disconnects = plan
-        .steps
-        .iter()
-        .any(|s| matches!(s, PlannedStep::NbdDisconnect { .. }));
+    let verb = Verb::of(plan)?;
     if plan.steps.iter().any(|step| matches!(step, PlannedStep::LvmActivate { vg_name }
-        if !connects || plan.attachment.as_ref().is_none_or(|identity| &identity.vg_name != vg_name))) {
+        if verb != Verb::Attach || plan.attachment.as_ref().is_none_or(|identity| &identity.vg_name != vg_name))) {
         return Err(identity_error("LVM activation plan is not bound to the attachment identity"));
     }
-    // A grow changes an existing attachment's LVM/XFS in place. It must be
-    // held against the same trusted record and serialized under the attach
-    // lock as attach/detach, or it could extend an unrelated volume group,
-    // or run while a detach is in flight (BUG-018).
-    let grows = plan.steps.iter().any(|s| {
-        matches!(
-            s,
-            PlannedStep::LvExtend { .. } | PlannedStep::XfsGrowfs { .. }
-        )
-    });
-    let mut record = None;
+    match (verb, state) {
+        (Verb::Steps, _) => run_steps(plan, system),
+        (_, None) => Err(identity_error("attach state lock is required")),
+        (Verb::Attach, Some(state)) => attach(plan, state, system),
+        (Verb::Detach, Some(state)) => detach(plan, state, turn, system, allow_proof_deactivation),
+        (Verb::Grow, Some(state)) => grow(plan, state, system),
+    }
+}
+
+/// Refuse a plan that is not an attach and still names the automatic
+/// device: only an attach takes a device, under the lock under which the
+/// records were read, and publishes its own record before connecting.
+fn refuse_allocation(plan: &Plan) -> Result<(), ExecError> {
+    if plan.needs_device_allocation() {
+        return Err(identity_error(
+            "only an attach allocates an NBD device; this plan connects none",
+        ));
+    }
+    Ok(())
+}
+
+/// Run a plan that neither connects, disconnects nor grows, step by step;
+/// a failed step ends it.
+fn run_steps(plan: &Plan, system: &mut impl System) -> Result<(), ExecError> {
+    refuse_allocation(plan)?;
+    for step in &plan.steps {
+        system.run_step(step, None)?;
+    }
+    Ok(())
+}
+
+/// Attach `plan`'s volume under the attach lock of `state`: judge the
+/// volume's earlier record, take a device, publish the new record, and run
+/// the steps, rolling back what is there when one fails.
+fn attach(plan: &Plan, state: &TrustedState, system: &mut impl System) -> Result<(), ExecError> {
+    let mut plan = plan.clone();
+    if let Some(prior) = &state.read(&plan.volume)? {
+        match system.backend(&prior.device)? {
+            None => {
+                // A missing NBD backend is not proof the volume is
+                // fully detached: a crashed daemon can leave a live
+                // mount, an active VG, or other holders behind.
+                // Replacing the trusted record then would discard the
+                // recovery identity of a volume that is still partly
+                // attached, so re-observe and refuse unless every
+                // upper-layer resource is also gone (FUP-002). An
+                // unreadable observation fails closed via `?`.
+                let observed = system.detach_observation(prior)?;
+                if observed.any_live() {
+                    return Err(identity_error(
+                        "recorded device is disconnected but the attachment still has an \
+                         active mount, VG mapping, or holder; complete detach before \
+                         re-attaching",
+                    ));
+                }
+            }
+            Some(identifier) if identifier == prior.connection_id => {
+                return Err(identity_error(
+                    "recorded device is still connected; detach or verify its stale state before attaching",
+                ))
+            }
+            // The device is another connection's now. Its holders are
+            // that connection's, so the check above cannot apply;
+            // the record goes only if nothing of it remains, and
+            // allocation below leaves the device out.
+            Some(identifier) => retire_displaced(prior, &identifier, "to attach", state, system)?,
+        }
+    }
     // The devices other volumes' trusted records name, by device. A record
     // can outlive its connection, and its device then shows no backend,
     // holder or mount: only the records, read under the attach lock every
-    // writer holds, show that it is still that volume's.
-    let mut reserved = BTreeMap::new();
-    if connects || disconnects || grows {
-        let state = state.ok_or_else(|| identity_error("attach state lock is required"))?;
-        let prior = state.read(&plan.volume)?;
-        if connects {
-            if let Some(prior) = &prior {
-                match system.backend(&prior.device)? {
-                    None => {
-                        // A missing NBD backend is not proof the volume is
-                        // fully detached: a crashed daemon can leave a live
-                        // mount, an active VG, or other holders behind.
-                        // Replacing the trusted record then would discard the
-                        // recovery identity of a volume that is still partly
-                        // attached, so re-observe and refuse unless every
-                        // upper-layer resource is also gone (FUP-002). An
-                        // unreadable observation fails closed via `?`.
-                        let observed = system.detach_observation(prior)?;
-                        if observed.any_live() {
-                            return Err(identity_error(
-                                "recorded device is disconnected but the attachment still has an \
-                                 active mount, VG mapping, or holder; complete detach before \
-                                 re-attaching",
-                            ));
-                        }
-                    }
-                    Some(identifier) if identifier == prior.connection_id => {
-                        return Err(identity_error(
-                            "recorded device is still connected; detach or verify its stale state before attaching",
-                        ))
-                    }
-                    // The device is another connection's now. Its holders are
-                    // that connection's, so the check above cannot apply;
-                    // the record goes only if nothing of it remains, and
-                    // allocation below leaves the device out.
-                    Some(identifier) => {
-                        retire_displaced(prior, &identifier, "to attach", state, system)?
-                    }
-                }
-            }
-            // This volume's own record is judged above and replaced below.
-            reserved = state.devices_of_other_volumes(&plan.volume)?;
-        } else {
-            let prior = prior.ok_or_else(|| identity_error(format!(
-                "no trusted attach record at {}; legacy device-only records are not imported, and a pinned device cannot bypass verification",
-                crate::plan::bound_device_record_path(&plan.volume).display(),
-            )))?;
-            if plan.attachment.as_ref() != Some(&prior.attachment)
-                || plan.steps.iter().any(|step| {
-                    matches!(step,
-                        PlannedStep::NbdDisconnect { device } | PlannedStep::LvExtend { nbd_device: device, .. }
-                            if device != crate::plan::AUTO_NBD_DEVICE && device != &prior.device
-                    )
-                })
-            {
-                let what = if disconnects { "detach" } else { "grow" };
-                return Err(identity_error(format!(
-                    "{what} configuration does not match the trusted attach record",
-                )));
-            }
-            if disconnects {
-                // Verify before umount or VG deactivation can affect anything.
-                let connected = match system.backend(&prior.device)? {
-                    Some(identifier) if identifier == prior.connection_id => true,
-                    // Another connection's device: nothing of this attachment
-                    // is left to detach once the record is retired.
-                    Some(identifier) => {
-                        retire_displaced(&prior, &identifier, "to detach", state, system)?;
-                        tracing::warn!(
-                            "maki-attach: volume {} was not attached on {}; nothing was detached",
-                            plan.volume,
-                            prior.device
-                        );
-                        return Ok(());
-                    }
-                    None => false,
-                };
-                observe_detach_state(&prior, system, connected)?;
-                plan.bind_device(&prior.device);
-            } else {
-                // Grow: the attachment must still be the live one whose
-                // identity the record names *and* whose live mount / VG the
-                // record describes, before any lvextend/xfs_growfs — a stored
-                // config plus a matching NBD identity can still coexist with a
-                // replaced mountpoint or a changed active VG mapping (R03).
-                verify_live_attachment(&prior, system)?;
-            }
-            record = Some(prior);
-        }
-    }
+    // writer holds, show that it is still that volume's. This volume's own
+    // record is judged above and replaced below.
+    let reserved = state.devices_of_other_volumes(&plan.volume)?;
     // Whether this attach chose its device itself. Only such a device may
     // be given up for another when the kernel keeps refusing it as busy.
     let allocated = plan.needs_device_allocation();
     if allocated {
-        // Only an attach takes a device: it holds the lock under which the
-        // records were read, and publishes its own before connecting.
-        if !connects {
-            return Err(identity_error(
-                "only an attach allocates an NBD device; this plan connects none",
-            ));
-        }
         system.run_step(&PlannedStep::ModprobeNbd, None)?;
         let device = system.allocate_excluding(&reserved.keys().cloned().collect())?;
         tracing::info!("maki-attach: allocated {device}");
         plan.bind_device(&device);
         system.announce_bound_device(&device);
     }
-    if connects {
-        let device = plan
-            .steps
-            .iter()
-            .find_map(|s| match s {
-                PlannedStep::NbdConnect { device, .. } => Some(device.clone()),
-                _ => None,
-            })
-            .unwrap();
-        let prepared = prepare_attachment(&plan, device, &reserved, system)?;
-        // Persist the unique identity before connecting: process death
-        // cannot leave an unrecorded connection or authorize a later reuse
-        // of the same /dev/nbdN by a different attachment.
-        state.unwrap().write(&prepared)?;
-        record = Some(prepared);
-    }
+    let device = plan
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            PlannedStep::NbdConnect { device, .. } => Some(device.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| identity_error("an attach plan connects a device"))?;
+    let mut record = prepare_attachment(&plan, device, &reserved, system)?;
+    // Persist the unique identity before connecting: process death
+    // cannot leave an unrecorded connection or authorize a later reuse
+    // of the same /dev/nbdN by a different attachment.
+    state.write(&record)?;
 
     let mut activation_identity = None;
     let mut activation_attempted = false;
@@ -2093,34 +2127,6 @@ fn execute_with_options(
         // A copy: the connect step can move the plan to another device.
         let step = &plan.steps[next].clone();
         next += 1;
-        if grows {
-            // Never let a changed mount/backend slip between lvextend and
-            // xfs_growfs. Absolute targets make retries safe after either
-            // command performed its effect but reported failure.
-            verify_live_attachment(record.as_ref().unwrap(), system)?;
-            if let PlannedStep::LvExtend {
-                vg_name,
-                lv_name,
-                target_bytes,
-                ..
-            } = step
-            {
-                if *target_bytes == 0 {
-                    return Err(identity_error("growth target must be positive"));
-                }
-                if system.lv_size(vg_name, lv_name)? >= *target_bytes {
-                    continue;
-                }
-                verify_live_attachment(record.as_ref().unwrap(), system)?;
-            }
-        }
-        if disconnects && !connects {
-            // Reobserve before each step: a previous attempt may already
-            // have completed it, or the mount/device may have changed.
-            if !detach_step_needed(step, record.as_ref().unwrap(), system)? {
-                continue;
-            }
-        }
         // The connect request and the device becoming ready are two
         // outcomes: once the request is sent, a partially-connected device
         // is cleaned up by the observation-based rollback below, which
@@ -2133,8 +2139,8 @@ fn execute_with_options(
                 match connect_recorded(
                     &mut plan,
                     next - 1,
-                    record.as_mut().unwrap(),
-                    state.unwrap(),
+                    &mut record,
+                    state,
                     system,
                     &reserved,
                     allocated,
@@ -2143,18 +2149,14 @@ fn execute_with_options(
                     Err(e) => Err(e),
                 }
             }
-            PlannedStep::NbdDisconnect { .. } => {
-                verify_connection(record.as_ref().unwrap(), system)
-                    .and_then(|()| system.run_step(step, None))
-            }
-            PlannedStep::LvmActivate { .. } if connects => {
-                let current = record.as_mut().unwrap();
+            PlannedStep::LvmActivate { .. } => {
+                let current = &mut record;
                 verify_connection(current, system).and_then(|()| {
                     let verified = system.lvm_preflight(current)?;
                     verify_connection(current, system)?;
                     activation_identity = Some(verified.clone());
                     current.recovery_intent = Some(recover::RecoveryIntent::new(&verified));
-                    state.unwrap().write(current)?;
+                    state.write(current)?;
                     verify_connection(current, system)?;
                     system.activate_lvm(current, &verified, &mut activation_attempted)?;
                     verify_connection(current, system)?;
@@ -2162,74 +2164,17 @@ fn execute_with_options(
                     current.recovery = system.recovery_proof(current)?;
                     current.recovery_intent = None;
                     verify_connection(current, system)?;
-                    state.unwrap().write(current)?;
+                    state.write(current)?;
                     Ok(())
                 })
             }
-            PlannedStep::LvmDeactivate { .. } if disconnects && !connects => {
-                let current = record.as_ref().unwrap();
-                if let Some(intent) = &current.recovery_intent {
-                    verify_connection(current, system)?;
-                    let observed = system.recovery_observation(current)?;
-                    if observed.mounted || !observed.vg_active {
-                        return Err(identity_error(
-                            "persisted activation intent no longer identifies an active, unmounted mapping",
-                        ));
-                    }
-                    system.verify_rollback_lvm(current, intent.verified())?;
-                    verify_connection(current, system)?;
-                    // The intent has no other way down: the direct removal
-                    // below needs the completed mapping proof. LVM can also
-                    // end successfully without having found the volume
-                    // group, so look again instead of trusting its status.
-                    let outcome = match system.deactivate_lvm(current, intent.verified()) {
-                        Ok(()) => system
-                            .recovery_observation(current)?
-                            .vg_active
-                            .then(|| "left its mapping active".to_string()),
-                        Err(ExecError::Step { message, .. }) => Some(format!("failed ({message})")),
-                        Err(error) => Some(format!("failed ({error})")),
-                    };
-                    if let Some(outcome) = outcome {
-                        return Err(identity_error(format!(
-                            "scoped LVM deactivation of the interrupted activation on {} \
-                             {outcome}. LVM reads the volume group from that device and can \
-                             deactivate the mapping only while the volume's daemon serves it; \
-                             keeping the attach record",
-                            current.device
-                        )));
-                    }
-                    Ok(())
-                } else {
-                    match run_recorded_lvm(system, step, current) {
-                        Err(error)
-                            if allow_proof_deactivation
-                                && current.recovery.is_some()
-                                && exited_nonzero(&error) =>
-                        {
-                            system.deactivate_lvm_from_proof(current).map_err(|fallback| {
-                                identity_error(format!(
-                                    "LVM deactivation returned {error}; proof-scoped device-mapper deactivation failed: {fallback}"
-                                ))
-                            })
-                        }
-                        result => result,
-                    }
-                }
-            }
-            PlannedStep::VerifyFilesystemIdentity { .. } if connects => {
-                let current = record.as_ref().unwrap();
-                verify_mount_target(current, system).and_then(|()| {
+            PlannedStep::VerifyFilesystemIdentity { .. } => verify_mount_target(&record, system)
+                .and_then(|()| {
                     system.run_step(step, None)?;
-                    verify_mount_target(current, system)
-                })
-            }
-            PlannedStep::MountXfs { .. } if connects => {
-                verify_mount_target(record.as_ref().unwrap(), system)
-                    .and_then(|()| system.run_step(step, None))
-            }
-            PlannedStep::LvExtend { .. } if grows => {
-                run_recorded_lvm(system, step, record.as_ref().unwrap())
+                    verify_mount_target(&record, system)
+                }),
+            PlannedStep::MountXfs { .. } => {
+                verify_mount_target(&record, system).and_then(|()| system.run_step(step, None))
             }
             other => system.run_step(other, None),
         };
@@ -2240,30 +2185,24 @@ fn execute_with_options(
             // detach or grow is resumed on the next attempt, never rolled
             // back, so its error is the step's own and never claims a
             // rollback ("rolled back 0 step(s)").
-            if !connects {
-                return Err(error);
-            }
             let mut rolled_back = 0usize;
             let clean = attach_rollback(
                 &plan,
-                record.as_ref().unwrap(),
+                &record,
                 system,
                 &mut rolled_back,
                 activation_identity
                     .as_ref()
                     .filter(|_| activation_attempted),
             );
-            if clean {
-                let record = record.as_ref().unwrap();
-                if matches!(system.backend(&record.device), Ok(None)) {
-                    if let Err(error) = state.unwrap().remove(&plan.volume) {
-                        // Preserve the original failure and rollback outcome.
-                        // The record cannot authorize a different backend even
-                        // if its cleanup failed.
-                        tracing::warn!(
-                            "maki-attach: rolled back but could not retire attach record: {error}"
-                        );
-                    }
+            if clean && matches!(system.backend(&record.device), Ok(None)) {
+                if let Err(error) = state.remove(&plan.volume) {
+                    // Preserve the original failure and rollback outcome.
+                    // The record cannot authorize a different backend even
+                    // if its cleanup failed.
+                    tracing::warn!(
+                        "maki-attach: rolled back but could not retire attach record: {error}"
+                    );
                 }
             }
             return Err(ExecError::RolledBack {
@@ -2273,70 +2212,236 @@ fn execute_with_options(
             });
         }
     }
+    Ok(())
+}
+
+/// The trusted record of `plan`'s volume, which a detach or a grow (`verb`)
+/// acts on, once `plan` is found to name the attachment the record names
+/// and no other device.
+fn recorded_attachment(
+    plan: &Plan,
+    state: &TrustedState,
+    verb: &str,
+) -> Result<BoundDeviceRecord, ExecError> {
+    let prior = state.read(&plan.volume)?.ok_or_else(|| identity_error(format!(
+        "no trusted attach record at {}; legacy device-only records are not imported, and a pinned device cannot bypass verification",
+        crate::plan::bound_device_record_path(&plan.volume).display(),
+    )))?;
+    if plan.attachment.as_ref() != Some(&prior.attachment) || plan.steps.iter().any(|step| {
+        matches!(step,
+            PlannedStep::NbdDisconnect { device } | PlannedStep::LvExtend { nbd_device: device, .. }
+                if device != crate::plan::AUTO_NBD_DEVICE && device != &prior.device
+        )
+    }) {
+        return Err(identity_error(format!(
+            "{verb} configuration does not match the trusted attach record",
+        )));
+    }
+    Ok(prior)
+}
+
+/// Detach `plan`'s volume from the device its trusted record names, under
+/// the attach lock of `state`, which `turn` lets go of only for the wait
+/// after the disconnect. Each step runs only while it is still needed, and
+/// a failed one ends the run; the next attempt resumes. The record is
+/// retired only once nothing of the attachment is left.
+fn detach(
+    plan: &Plan,
+    state: &TrustedState,
+    turn: &mut Turn,
+    system: &mut impl System,
+    allow_proof_deactivation: bool,
+) -> Result<(), ExecError> {
+    let mut plan = plan.clone();
+    let record = recorded_attachment(&plan, state, "detach")?;
+    // Verify before umount or VG deactivation can affect anything.
+    let connected = match system.backend(&record.device)? {
+        Some(identifier) if identifier == record.connection_id => true,
+        // Another connection's device: nothing of this attachment
+        // is left to detach once the record is retired.
+        Some(identifier) => {
+            retire_displaced(&record, &identifier, "to detach", state, system)?;
+            tracing::warn!(
+                "maki-attach: volume {} was not attached on {}; nothing was detached",
+                plan.volume,
+                record.device
+            );
+            return Ok(());
+        }
+        None => false,
+    };
+    observe_detach_state(&record, system, connected)?;
+    plan.bind_device(&record.device);
+    refuse_allocation(&plan)?;
+    for step in &plan.steps {
+        // Reobserve before each step: a previous attempt may already
+        // have completed it, or the mount/device may have changed.
+        if !detach_step_needed(step, &record, system)? {
+            continue;
+        }
+        match step {
+            PlannedStep::NbdDisconnect { .. } => {
+                verify_connection(&record, system)?;
+                system.run_step(step, None)?;
+            }
+            PlannedStep::LvmDeactivate { .. } => {
+                deactivate_recorded(step, &record, system, allow_proof_deactivation)?
+            }
+            other => system.run_step(other, None)?,
+        }
+    }
     // Disconnect acknowledgement can precede the kernel dropping its last
     // open-device reference. Retire authority only after observing complete
     // teardown; otherwise a retry must still know which device it owns.
-    if disconnects && !connects {
-        let current = record.as_ref().unwrap();
-        let state = state.unwrap();
-        // Whatever held the device open at the disconnect keeps the
-        // connection's attributes until it closes: wait for that as
-        // `nbd-disconnect` does, without the attach lock. Any connection the
-        // device shows then, this one or another made since, keeps the
-        // record, and one that cannot be read fails; neither needs the lock.
-        let shown = await_release(
-            system,
-            &current.connection_id,
-            release_patience(NBD_RELEASE_TIMEOUT),
-            |system| system.backend(&current.device),
-            || turn.release(),
-        )?;
-        let incomplete = || {
-            identity_error(
-                "disconnect has not completed; keeping the attach record for cleanup retry",
-            )
-        };
-        // A connection under another backend identifier can be that of an
-        // attach of this volume that replaced the record during the wait and
-        // took the same device: it is told apart under the lock, below, and
-        // never reported as a disconnect a cleanup should finish, which would
-        // tear that attachment down. This connection, still shown, is not.
-        let another = shown
-            .as_deref()
-            .is_some_and(|shown| shown != current.connection_id);
-        if shown.is_some() && !another {
-            return Err(incomplete());
-        }
-        // Everything from here on decides under the lock. Another helper of
-        // this volume may have acted while it was let go of: one that
-        // retired the record found nothing of the attachment left, and one
-        // that replaced it attached the volume again.
-        if turn.retake(state)? && !record_after_wait(state, &plan, current)? {
-            return Ok(());
-        }
-        if another {
-            return Err(incomplete());
-        }
-        let observed = system.disconnected_recovery_observation(current)?;
-        if observed.any_live() {
-            return Err(identity_error(
-                "disconnect left active attachment resources; keeping the attach record",
-            ));
-        }
+    let current = &record;
+    // Whatever held the device open at the disconnect keeps the
+    // connection's attributes until it closes: wait for that as
+    // `nbd-disconnect` does, without the attach lock. Any connection the
+    // device shows then, this one or another made since, keeps the
+    // record, and one that cannot be read fails; neither needs the lock.
+    let shown = await_release(
+        system,
+        &current.connection_id,
+        release_patience(NBD_RELEASE_TIMEOUT),
+        |system| system.backend(&current.device),
+        || turn.release(),
+    )?;
+    let incomplete = || {
+        identity_error("disconnect has not completed; keeping the attach record for cleanup retry")
+    };
+    // A connection under another backend identifier can be that of an
+    // attach of this volume that replaced the record during the wait and
+    // took the same device: it is told apart under the lock, below, and
+    // never reported as a disconnect a cleanup should finish, which would
+    // tear that attachment down. This connection, still shown, is not.
+    let another = shown
+        .as_deref()
+        .is_some_and(|shown| shown != current.connection_id);
+    if shown.is_some() && !another {
+        return Err(incomplete());
+    }
+    // Everything from here on decides under the lock. Another helper of
+    // this volume may have acted while it was let go of: one that
+    // retired the record found nothing of the attachment left, and one
+    // that replaced it attached the volume again.
+    if turn.retake(state)? && !record_after_wait(state, &plan, current)? {
+        return Ok(());
+    }
+    if another {
+        return Err(incomplete());
+    }
+    let observed = system.disconnected_recovery_observation(current)?;
+    if observed.any_live() {
+        return Err(identity_error(
+            "disconnect left active attachment resources; keeping the attach record",
+        ));
+    }
+    if system.backend(&current.device)?.is_some() {
+        return Err(identity_error(
+            "backend appeared during final teardown verification; keeping the attach record",
+        ));
+    }
+    retire_when_released(current, state, system, |system| {
         if system.backend(&current.device)?.is_some() {
             return Err(identity_error(
-                "backend appeared during final teardown verification; keeping the attach record",
+                "backend appeared during final teardown verification; keeping the attach \
+                 record",
             ));
         }
-        retire_when_released(current, state, system, |system| {
-            if system.backend(&current.device)?.is_some() {
-                return Err(identity_error(
-                    "backend appeared during final teardown verification; keeping the attach \
-                     record",
-                ));
+        Ok(())
+    })
+}
+
+/// Detach's deactivation of `current`'s volume group (`step`). An
+/// activation intent, which an attach that died before its mapping proof
+/// leaves, is deactivated through LVM scoped to the intent; otherwise the
+/// recorded LVM deactivation runs, and with `allow_proof_deactivation`
+/// (cleanup) a nonzero exit falls back to the device-mapper removal the
+/// mapping proof scopes.
+fn deactivate_recorded(
+    step: &PlannedStep,
+    current: &BoundDeviceRecord,
+    system: &mut impl System,
+    allow_proof_deactivation: bool,
+) -> Result<(), ExecError> {
+    if let Some(intent) = &current.recovery_intent {
+        verify_connection(current, system)?;
+        let observed = system.recovery_observation(current)?;
+        if observed.mounted || !observed.vg_active {
+            return Err(identity_error(
+                "persisted activation intent no longer identifies an active, unmounted mapping",
+            ));
+        }
+        system.verify_rollback_lvm(current, intent.verified())?;
+        verify_connection(current, system)?;
+        // The intent has no other way down: the direct removal
+        // below needs the completed mapping proof. LVM can also
+        // end successfully without having found the volume
+        // group, so look again instead of trusting its status.
+        let outcome = match system.deactivate_lvm(current, intent.verified()) {
+            Ok(()) => system
+                .recovery_observation(current)?
+                .vg_active
+                .then(|| "left its mapping active".to_string()),
+            Err(ExecError::Step { message, .. }) => Some(format!("failed ({message})")),
+            Err(error) => Some(format!("failed ({error})")),
+        };
+        if let Some(outcome) = outcome {
+            return Err(intent_deactivation_refused(current, &outcome));
+        }
+        Ok(())
+    } else {
+        match run_recorded_lvm(system, step, current) {
+            Err(error)
+                if allow_proof_deactivation
+                    && current.recovery.is_some()
+                    && exited_nonzero(&error) =>
+            {
+                system.deactivate_lvm_from_proof(current).map_err(|fallback| {
+                    identity_error(format!(
+                        "LVM deactivation returned {error}; proof-scoped device-mapper deactivation failed: {fallback}"
+                    ))
+                })
             }
-            Ok(())
-        })?;
+            result => result,
+        }
+    }
+}
+
+/// Grow the attachment `plan`'s trusted record names, under the attach lock
+/// of `state`. The attachment must still be the live one whose identity
+/// the record names *and* whose live mount / VG the record describes,
+/// before any lvextend/xfs_growfs — a stored config plus a matching NBD
+/// identity can still coexist with a replaced mountpoint or a changed
+/// active VG mapping (R03). A failed step ends the run; the next attempt
+/// resumes.
+fn grow(plan: &Plan, state: &TrustedState, system: &mut impl System) -> Result<(), ExecError> {
+    let record = recorded_attachment(plan, state, "grow")?;
+    verify_live_attachment(&record, system)?;
+    refuse_allocation(plan)?;
+    for step in &plan.steps {
+        // Never let a changed mount/backend slip between lvextend and
+        // xfs_growfs. Absolute targets make retries safe after either
+        // command performed its effect but reported failure.
+        verify_live_attachment(&record, system)?;
+        match step {
+            PlannedStep::LvExtend {
+                vg_name,
+                lv_name,
+                target_bytes,
+                ..
+            } => {
+                if *target_bytes == 0 {
+                    return Err(identity_error("growth target must be positive"));
+                }
+                if system.lv_size(vg_name, lv_name)? >= *target_bytes {
+                    continue;
+                }
+                verify_live_attachment(&record, system)?;
+                run_recorded_lvm(system, step, &record)?;
+            }
+            other => system.run_step(other, None)?,
+        }
     }
     Ok(())
 }
@@ -2496,6 +2601,19 @@ fn cleanup_in(
             retire_displaced(&record, &identifier, "cleanup", state, system)
         }
     }
+}
+
+/// The refusal when the scoped deactivation of `record`'s activation intent
+/// failed (`outcome` is "failed (<why>)") or ended without effect ("left
+/// its mapping active"), as a `--select` over a PV LVM cannot read does.
+/// Detach, cleanup and disconnected recovery say the same.
+fn intent_deactivation_refused(record: &BoundDeviceRecord, outcome: &str) -> ExecError {
+    identity_error(format!(
+        "scoped LVM deactivation of the interrupted activation on {} {outcome}. LVM reads the \
+         volume group from that device and can deactivate the mapping only while the volume's \
+         daemon serves it; keeping the attach record",
+        record.device
+    ))
 }
 
 /// Finish the rollback of an attach that died between activating the volume
