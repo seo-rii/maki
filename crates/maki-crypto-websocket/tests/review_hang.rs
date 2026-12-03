@@ -133,8 +133,8 @@ async fn request_timeout_retires_the_connection_so_the_next_request_reconnects()
         .expect("request hung");
         assert!(result.unwrap_err().is_retryable());
     }
-    // Each logical request (two transport attempts each, retry_safe) must
-    // have given up on the silent socket and opened a fresh one.
+    // Each logical request must have given up on the silent socket and
+    // opened a fresh one.
     assert!(
         connections.load(Ordering::SeqCst) >= 2,
         "requests kept reusing a connection that never answers ({} connection(s))",

@@ -286,7 +286,9 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   names, or with a scheme the transport does not speak;
 - **plaintext transports to non-loopback hosts**: `http://`, `ws://`, and gRPC
   `http://` endpoints are accepted only for `localhost`, `127.0.0.0/8`, and
-  `::1`. Use `https://` or `wss://` for remote endpoints. An explicit TLS section
+  `::1`. Use `https://` or `wss://` for remote endpoints. The HTTP, WebSocket
+  and gRPC providers refuse such an endpoint themselves too, whatever builds
+  them. An explicit TLS section
   requires encrypted URLs for every endpoint in that transport, including
   loopback, so TLS options cannot be silently ignored;
 - HTTP batch layouts (`body.items_path`) whose response mapping lacks
@@ -660,7 +662,16 @@ already arrived. A timeout reported by the transport send queue can retire the
 generation; expiration of the request's overall attempt deadline while waiting
 to send follows the drain behavior above. Connection loss is retryable, while
 malformed frames are contract errors as described above. A provider with
-`retry_safe = false` returns errors without resending those requests. An
+`retry_safe = false` returns errors without resending those requests. A
+`retry_safe` provider sends a request once more on a new connection, at once,
+only when the connection it found open, which an earlier request opened, is
+lost under it: a peer may close an idle connection just as a request is
+written to it. That resend bypasses the dispatcher's backoff and the
+endpoint's retry budget, so it is kept to that case; every other failure, of
+a connection the request opened itself (a refused upgrade, 429 included, or a
+connection lost before it answered) or a timeout, goes back to the
+dispatcher, which retries it with backoff and charges the retry to the
+endpoint's budget. An
 individual request cancellation does not make its live siblings fail or
 require them to be resent.
 
@@ -763,10 +774,8 @@ lone one included, is probed on its own at attach (three attempts, spaced by
 `retry.initial_delay`, for a `retry_safe` provider; one otherwise). The
 endpoints are probed at the same time, so endpoints that do not answer delay
 the attach by about one probe however many are listed: for a `retry_safe`
-provider three times `timeout` (six times over WebSocket, whose provider
-makes a second attempt of each request of a `retry_safe` provider) and the
-two delays, about 30 s over HTTP or gRPC and 60 s over WebSocket at the
-default 10 s. Each probe ends with the key canary check, which the
+provider three times `timeout` and the two delays, about 30 s at the default
+10 s. Each probe ends with the key canary check, which the
 endpoints take one at a time in configuration order: an endpoint that
 answers its self-test but fails its canary check with a transport failure
 keeps the endpoints after it waiting through its remaining attempts, so

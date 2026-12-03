@@ -974,8 +974,9 @@ fn note_probe_failure(
 /// check ends at attach, whatever its answer, so that the native plugin
 /// extends systemd's start deadline while the probes make progress
 /// (`startup.rs`). Every such request ends within the transport's
-/// `timeout` (twice that over WebSocket, where a retry-safe provider makes a
-/// second attempt), and the probes make a bounded number of them; the
+/// `timeout` (twice that over WebSocket, where a retry-safe provider sends a
+/// request once more when the connection an earlier request opened is lost
+/// under it), and the probes make a bounded number of them; the
 /// endpoint set's own requests never report.
 pub(crate) type ProbeProgress = dyn Fn() + Send + Sync;
 

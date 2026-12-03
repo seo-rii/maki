@@ -62,8 +62,8 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use maki_crypto::remote::OTHER_FAMILY_DELAY;
 use maki_crypto::{
-    CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit,
-    SecretBuffer,
+    CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, ErrorClass,
+    PlaintextUnit, SecretBuffer,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -572,6 +572,37 @@ fn trusted_roots(tls: &WsTlsOptions) -> Result<rustls::RootCertStore, String> {
     maki_crypto::tls_trust::trusted_roots(tls.ca_pem.as_deref()).map_err(|error| error.to_string())
 }
 
+fn is_wss(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"))
+}
+
+/// Whether `url` is a plaintext `ws://` URL whose host is neither
+/// `localhost` nor a loopback address, the only hosts configuration
+/// validation allows plaintext to. A URL that does not parse or names no
+/// host is left to the handshake, which refuses it before any I/O.
+fn plaintext_to_a_remote_host(url: &str) -> bool {
+    use tokio_tungstenite::tungstenite::http::Uri;
+
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    let plaintext = uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ws"));
+    let Some(host) = uri.host().filter(|_| plaintext) else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    !(host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()))
+}
+
 impl WsCryptoProvider {
     pub fn new(mut spec: WsProviderSpec) -> Self {
         // The handshake library compares ws/wss literally. Preserve the path and query.
@@ -580,8 +611,9 @@ impl WsCryptoProvider {
         }
         // Preserve deferred default-root loading: a WSS connection without
         // explicit TLS options reloads the host's trust store on every new
-        // connection.
-        let tls_connector = if spec.tls.is_some() {
+        // connection. Any other URL is checked now: its refusal, kept here,
+        // fails every connect before any I/O.
+        let tls_connector = if spec.tls.is_some() || !is_wss(&spec.url) {
             Self::build_tls_connector(&spec)
         } else {
             Ok(None)
@@ -597,7 +629,8 @@ impl WsCryptoProvider {
         }
     }
 
-    /// Construct a provider after validating its TLS configuration.
+    /// Construct a provider after validating its TLS configuration, and that
+    /// a plaintext `ws://` URL names a loopback host.
     pub fn new_checked(spec: WsProviderSpec) -> Result<Self, CryptoError> {
         let provider = Self::new(spec);
         if let Err(message) = &provider.tls_connector {
@@ -607,14 +640,17 @@ impl WsCryptoProvider {
     }
 
     fn build_tls_connector(spec: &WsProviderSpec) -> Result<Option<Connector>, String> {
-        let is_wss = spec
-            .url
-            .split_once("://")
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"));
+        let is_wss = is_wss(&spec.url);
         if spec.tls.is_some() && !is_wss {
             return Err("websocket TLS options require a wss:// URL".into());
         }
         if !is_wss {
+            // Block plaintext never crosses the network in clear, whoever
+            // built this provider: configuration validation refuses such an
+            // endpoint too, as the gRPC provider does itself.
+            if plaintext_to_a_remote_host(&spec.url) {
+                return Err("plaintext ws:// endpoints are permitted only on loopback".into());
+            }
             return Ok(None);
         }
         // Always supply our own WSS connector, including the default-root
@@ -905,12 +941,17 @@ impl WsCryptoProvider {
     /// writer has not taken from its slot is erased and `handed_over` is
     /// cleared again (`PendingRequest::drop`): it waited in the send queue
     /// and no byte of it was written.
+    /// `lost_reused` becomes true when the request was registered on a
+    /// connection this attempt did not open and that connection then ended
+    /// under it (its writer gone, or its reader failing its requests); a
+    /// timeout never sets it.
     async fn request_once(
         &self,
         id: u64,
         items: usize,
         encoded: SecretBuffer,
         handed_over: &AtomicBool,
+        lost_reused: &AtomicBool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Value, CryptoError> {
         let queued = Arc::new(parking_lot::Mutex::new(Some(request::into_message(
@@ -919,10 +960,12 @@ impl WsCryptoProvider {
 
         let (tx, rx) = oneshot::channel();
         let mut reply = Some(tx);
-        let mut pending_request = {
+        let (mut pending_request, reused) = {
             let mut guard = self.connection.lock().await;
+            let mut reused;
             loop {
                 let connecting = guard.is_none();
+                reused = !connecting;
                 if connecting {
                     *guard = Some(self.connect(deadline).await?);
                 }
@@ -947,7 +990,7 @@ impl WsCryptoProvider {
                 *guard = None;
                 if connecting {
                     // A peer may close immediately after its handshake. Let
-                    // the bounded outer attempt policy handle that failure.
+                    // the dispatcher's retry policy handle that failure.
                     return Err(retryable(
                         "websocket connection closed before request registration",
                     ));
@@ -969,23 +1012,33 @@ impl WsCryptoProvider {
             } else {
                 // Writer gone or wedged: drop this connection if it's still
                 // the registered one.
+                if reused && matches!(sent, Ok(Err(_))) {
+                    lost_reused.store(true, Ordering::SeqCst);
+                }
                 if guard.as_ref().map(|c| c.generation) == Some(generation) {
                     conn.cancellation.retire();
                     *guard = None;
                 }
                 return Err(retryable("websocket send failed"));
             }
-            pending_request
+            (pending_request, reused)
         };
 
         match tokio::time::timeout(self.spec.timeout, rx).await {
             Ok(Ok(result)) => {
                 if result.is_ok() {
                     pending_request.completed = true;
+                } else if reused {
+                    lost_reused.store(true, Ordering::SeqCst);
                 }
                 result
             }
-            Ok(Err(_)) => Err(retryable("websocket response channel closed")),
+            Ok(Err(_)) => {
+                if reused {
+                    lost_reused.store(true, Ordering::SeqCst);
+                }
+                Err(retryable("websocket response channel closed"))
+            }
             Err(_) => {
                 // Stop reusing this generation, allowing live sibling
                 // requests to finish before its final owner closes it.
@@ -994,10 +1047,18 @@ impl WsCryptoProvider {
         }
     }
 
-    /// One logical request with a single transparent reconnect attempt on
-    /// transport failure. A provider that is not `retry_safe` is never sent
-    /// the same request twice (review M-010): the transport failure is
-    /// surfaced as-is. A failure before the connection's writer took the
+    /// One logical request, sent once more on a new connection only when
+    /// the connection it found open (one an earlier request opened) was lost
+    /// under it with a retryable failure: a peer may close an idle
+    /// connection just as a request is written to it. That second attempt
+    /// starts at once, outside the dispatcher's backoff and retry budget
+    /// (SPEC §31, §32), so it is kept to that one case. Every other failure,
+    /// of a connection the attempt opened (connect, TLS, a refused upgrade,
+    /// a lost connection) or a timeout, is returned to the dispatcher, which
+    /// retries it with backoff and charges the retry to the endpoint's
+    /// budget. A provider that is not `retry_safe` is never sent the same
+    /// request twice (review M-010): the transport failure is surfaced
+    /// as-is. A failure before the connection's writer took the
     /// frame of any attempt (connect, TLS, upgrade, the send queue, or the
     /// attempt timeout or a lost connection while the frame still waited in
     /// that queue) is marked [`CryptoError::not_sent`], so the dispatcher
@@ -1027,12 +1088,20 @@ impl WsCryptoProvider {
             // attempt keeps PendingRequest's generation-scoped cleanup and
             // live-sibling ownership unchanged.
             let handed_over = AtomicBool::new(false);
+            let lost_reused = AtomicBool::new(false);
             // A connection this attempt opens ends with the attempt, also
             // after the attempt waited for the connection mutex.
             let deadline = tokio::time::Instant::now().checked_add(self.spec.timeout);
             let result = tokio::time::timeout(
                 self.spec.timeout,
-                self.request_once(id, items.len(), encoded, &handed_over, deadline),
+                self.request_once(
+                    id,
+                    items.len(),
+                    encoded,
+                    &handed_over,
+                    &lost_reused,
+                    deadline,
+                ),
             )
             .await
             .unwrap_or_else(|_| Err(retryable("websocket request timeout")));
@@ -1046,7 +1115,11 @@ impl WsCryptoProvider {
             });
             match result {
                 Ok(response) => return self.parse_response(&response, items),
-                Err(e) if e.is_retryable() => last_err = Some(e),
+                Err(e)
+                    if e.class() == ErrorClass::Retryable && lost_reused.load(Ordering::SeqCst) =>
+                {
+                    last_err = Some(e)
+                }
                 Err(e) => return Err(e),
             }
         }
