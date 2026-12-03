@@ -536,75 +536,39 @@ fn write_sentinel_with_boundary(
     match open_existing() {
         Ok(file) => persist_existing(file, &mut boundary)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // Names are unguessable and operations stay below the pinned
-            // directory descriptor even if the mountpoint path is renamed.
-            let mut nonce = [0u8; 16];
-            let mut filled = 0;
-            while filled < nonce.len() {
-                let amount = unsafe {
-                    libc::getrandom(nonce[filled..].as_mut_ptr().cast(), nonce.len() - filled, 0)
-                };
-                if amount < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error.into());
-                }
-                if amount == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "empty random source",
-                    )
-                    .into());
-                }
-                filled += amount as usize;
-            }
-            let temporary = CString::new(format!(
-                ".maki-sentinel.tmp-{:032x}",
-                u128::from_le_bytes(nonce)
-            ))
-            .unwrap();
+            // The mount root is the workload's, and a helper can be killed
+            // at any point without unwinding. The new sentinel is staged as
+            // an unnamed file and gets only its final name, once its bytes
+            // are synced: no attempt, interrupted or not, leaves another
+            // root-owned entry there. Every operation stays below the
+            // pinned directory descriptor even if the mountpoint path is
+            // renamed.
             let descriptor = unsafe {
                 libc::openat(
                     directory.as_raw_fd(),
-                    temporary.as_ptr(),
-                    libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_RDWR
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC,
+                    c".".as_ptr(),
+                    libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
                     0o600,
                 )
             };
             if descriptor < 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            struct Pending<'a> {
-                directory: &'a File,
-                name: CString,
-            }
-            impl Drop for Pending<'_> {
-                fn drop(&mut self) {
-                    unsafe {
-                        libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0);
-                    }
-                }
-            }
-            let pending = Pending {
-                directory: &directory,
-                name: temporary,
-            };
             let mut file = unsafe { File::from_raw_fd(descriptor) };
             persist(&mut file, &mut boundary)?;
             boundary("publish")?;
+            // linkat never replaces an existing name. Linking a descriptor
+            // by AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH; its /proc name
+            // does not.
+            let staged = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .expect("a descriptor number contains no NUL");
             let result = unsafe {
-                libc::renameat2(
-                    directory.as_raw_fd(),
-                    pending.name.as_ptr(),
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    staged.as_ptr(),
                     directory.as_raw_fd(),
                     name.as_ptr(),
-                    libc::RENAME_NOREPLACE,
+                    libc::AT_SYMLINK_FOLLOW,
                 )
             };
             if result < 0 {
@@ -619,9 +583,6 @@ fn write_sentinel_with_boundary(
             } else {
                 boundary("published")?;
             }
-            // The temporary name is now absent. Its guard also cleans up
-            // unpublished partial writes and every failure before rename.
-            drop(pending);
         }
         Err(error) => return Err(error.into()),
     }
@@ -630,32 +591,24 @@ fn write_sentinel_with_boundary(
     Ok(())
 }
 
-/// Write, fsync, read back and remove a probe file under the mountpoint,
+/// Write, fsync and read back an unnamed probe file in the mount root,
 /// and say why when that fails.
 ///
-/// The mount root is the workload's: the probe is created with
-/// `O_CREAT|O_EXCL|O_NOFOLLOW` under an unpredictable name and read back
-/// through the same descriptor, so a planted symlink, FIFO or file of that
-/// name can neither be followed, truncated as root, nor block the helper
-/// (O-01).
+/// The mount root is the workload's: the probe is an `O_TMPFILE` (with
+/// `O_EXCL`, so it can never be linked) and is read back through the same
+/// descriptor. It has no name, so nothing planted there can be followed,
+/// truncated as root or block the helper (O-01), and a helper killed during
+/// the probe leaves nothing behind: the file goes with its descriptor.
 pub fn rw_probe(mountpoint: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let nonce = {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("{:x}{:x}", std::process::id(), t)
-    };
-    let path = Path::new(mountpoint).join(format!(".maki-rw-probe.{nonce}"));
     let result = (|| -> io::Result<()> {
         let payload = format!("maki-rw-probe {}", std::process::id());
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
+            .mode(0o600)
+            .custom_flags(libc::O_TMPFILE | libc::O_EXCL | libc::O_NOFOLLOW)
+            .open(mountpoint)?;
         file.write_all(payload.as_bytes())?;
         file.sync_all()?;
         let mut back = String::new();
@@ -670,7 +623,6 @@ pub fn rw_probe(mountpoint: &str) -> io::Result<()> {
         }
         Ok(())
     })();
-    let _ = std::fs::remove_file(&path);
     result.map_err(rw_probe_failure)
 }
 

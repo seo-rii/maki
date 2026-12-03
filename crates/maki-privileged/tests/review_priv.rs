@@ -681,15 +681,15 @@ mod mount_root_hygiene {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The rw probe never truncates a planted file: it creates its own,
-    /// unpredictably named file and fails closed on any collision.
+    /// The rw probe never truncates a planted file: its file is unnamed
+    /// (`O_TMPFILE`), so no name the workload plants can be its.
     #[test]
     fn rw_probe_never_overwrites_a_planted_target() {
         let dir = scratch("probe");
         let planted = dir.join("victim");
         std::fs::write(&planted, "precious").unwrap();
-        // The legacy fixed name, and every name the probe could pick, point
-        // at the victim: only an O_EXCL create with our own name is safe.
+        // The legacy fixed name points at the victim: the probe file has
+        // no name, so no planted entry can be opened in its place.
         symlink(&planted, dir.join(".maki-rw-probe")).unwrap();
         rw_probe(dir.to_str().unwrap()).expect("healthy writable dir");
         assert_eq!(std::fs::read_to_string(&planted).unwrap(), "precious");
