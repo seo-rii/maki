@@ -290,6 +290,11 @@ fn select_volume_copy(copies: &VolumeCopies) -> Result<usize, FormatError> {
                         .into(),
                 ));
             }
+            if a.superblock.volume_uuid != b.superblock.volume_uuid {
+                return Err(FormatError::Invalid(
+                    "superblock copies belong to different volumes".into(),
+                ));
+            }
             if a.superblock.generation == b.superblock.generation && a_bytes != b_bytes {
                 return Err(FormatError::Invalid(
                     "conflicting superblocks at the same generation".into(),
