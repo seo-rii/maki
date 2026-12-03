@@ -826,12 +826,19 @@ def merge_failures(record, planned):
     the shards' records and its own say."""
     if record.get("interrupted"):
         return ["the merge was interrupted"]
-    merged = {source["shard"] for source in record.get("sources") or [] if numbered(source)}
+    source_ids = [source["shard"] for source in record.get("sources") or [] if numbered(source)]
+    merged = set(source_ids)
     why = {entry["shard"]: entry.get("why") for entry in record.get("unmerged") or []
            if numbered(entry)}
     reasons = [f"the merge had no corpus of shard {shard}"
                + (f" ({why[shard]})" if isinstance(why.get(shard), str) else "")
                for shard in range(1, planned + 1) if shard not in merged]
+    if len(source_ids) != len(merged):
+        reasons.append("the merge lists a shard corpus more than once")
+    if any(shard < 1 or shard > planned for shard in merged | why.keys()):
+        reasons.append("the merge lists an unplanned shard")
+    if merged & why.keys():
+        reasons.append("the merge lists a shard as both merged and missing")
     if record["merge_exit"] != 0:
         reasons.append(f"the merge ended with status {record['merge_exit']}")
     # A record without the attempts fails too: the merge's success is read
