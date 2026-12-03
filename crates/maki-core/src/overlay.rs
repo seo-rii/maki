@@ -8,7 +8,7 @@
 //! the only crash-safe copy of that unit. An unchanged latest/durable pair
 //! shares its immutable ciphertext, as do internal checkpoint snapshots.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
@@ -121,7 +121,10 @@ impl Overlay {
                 let old_len = entry.latest.ciphertext.len() as u64;
                 self.latest_bytes -= old_len;
                 let old = std::mem::replace(&mut entry.latest, latest);
-                if retain && let Some((_, version)) = self.pending_promotion.get_mut(&old.sequence)
+                if let Some((_, version)) = self
+                    .pending_promotion
+                    .get_mut(&old.sequence)
+                    .filter(|_| retain)
                 {
                     *version = Some(old);
                 } else {
