@@ -11,17 +11,21 @@
 //! failure may follow a delivered request and is never marked unsent; and
 //! like a TLS failure of the connection attempt it ends the call, without
 //! the transparent second attempt a retry-safe provider makes after a lost
-//! connection.
+//! connection that an earlier request opened.
 //!
 //! The control is a connection that ends under the request without TLS
 //! `close_notify`: rustls reports that as an I/O error of its own, without
 //! a rustls error, and it stays a lost connection.
+//!
+//! The retry-safe cases run on a connection that an earlier request opened
+//! and the server answered, the one case in which the transport sends a
+//! request again on its own (`review_transparent_resend.rs`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls;
@@ -98,10 +102,12 @@ struct Server {
 }
 
 /// A TLS server that breaks every connection's session as `how` says once
-/// it has read the first WebSocket message (`websocket`) or the first byte
-/// (a plain TLS client). It keeps the connection open afterwards, so the
-/// client reads what it was sent rather than a reset.
-async fn server(how: Break, websocket: bool) -> Server {
+/// it has read a WebSocket message (`websocket`) past the first `answered`
+/// ones of its first connection, which it answers, or read the first byte
+/// (a plain TLS client). It keeps the
+/// connection open afterwards, so the client reads what it was sent rather
+/// than a reset.
+async fn server(how: Break, websocket: bool, answered: usize) -> Server {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let config = rustls::ServerConfig::builder()
@@ -118,12 +124,24 @@ async fn server(how: Break, websocket: bool) -> Server {
     let accepted = connections.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            accepted.fetch_add(1, Ordering::SeqCst);
+            let answered = if accepted.fetch_add(1, Ordering::SeqCst) == 0 {
+                answered
+            } else {
+                0
+            };
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let mut tls = acceptor.accept(tcp).await.unwrap();
                 if websocket {
                     let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
+                    for _ in 0..answered {
+                        let message = ws.next().await.unwrap().unwrap();
+                        let request: serde_json::Value =
+                            serde_json::from_str(message.to_text().unwrap()).unwrap();
+                        let response =
+                            serde_json::json!({"id": request["id"], "items": request["items"]});
+                        ws.send(response.to_string().into()).await.unwrap();
+                    }
                     ws.next().await.unwrap().unwrap();
                     break_session(ws.get_mut(), how).await;
                     std::future::pending::<()>().await;
@@ -144,7 +162,8 @@ async fn server(how: Break, websocket: bool) -> Server {
     }
 }
 
-async fn encrypt_error(server: &Server, retry_safe: bool) -> CryptoError {
+/// The error of a provider's request after `earlier` requests that succeeded.
+async fn encrypt_error(server: &Server, retry_safe: bool, earlier: usize) -> CryptoError {
     let provider = WsCryptoProvider::new_checked(WsProviderSpec {
         url: format!("wss://127.0.0.1:{}/crypto", server.address.port()),
         capabilities: caps(retry_safe),
@@ -157,26 +176,25 @@ async fn encrypt_error(server: &Server, retry_safe: bool) -> CryptoError {
         }),
     })
     .unwrap();
-    provider
-        .encrypt_batch(
-            &CryptoContext {
-                volume_uuid: uuid::Uuid::from_u128(11),
-                format_version: 1,
-                crypto_compatibility_id: "wss-tls-failure-v1".into(),
-            },
-            &[PlaintextUnit {
-                unit_index: 3,
-                data: SecretBuffer::from_slice(&[0x31; UNIT]),
-            }],
-        )
-        .await
-        .unwrap_err()
+    let context = CryptoContext {
+        volume_uuid: uuid::Uuid::from_u128(11),
+        format_version: 1,
+        crypto_compatibility_id: "wss-tls-failure-v1".into(),
+    };
+    let input = [PlaintextUnit {
+        unit_index: 3,
+        data: SecretBuffer::from_slice(&[0x31; UNIT]),
+    }];
+    for _ in 0..earlier {
+        provider.encrypt_batch(&context, &input).await.unwrap();
+    }
+    provider.encrypt_batch(&context, &input).await.unwrap_err()
 }
 
 /// The error a plain rustls client reads after the server broke the
 /// session: the premise that each break is the TLS failure it names.
 async fn plain_client_error(how: Break) -> std::io::Error {
-    let server = server(how, false).await;
+    let server = server(how, false, 0).await;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server.ca_der.clone()).unwrap();
     let client = rustls::ClientConfig::builder()
@@ -224,8 +242,8 @@ async fn premise_each_break_reaches_a_tls_client_as_what_it_names() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undecryptable_record_on_an_established_connection_is_an_endpoint_failure() {
-    let server = server(Break::UndecryptableRecord, true).await;
-    let error = encrypt_error(&server, false).await;
+    let server = server(Break::UndecryptableRecord, true, 0).await;
+    let error = encrypt_error(&server, false, 0).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error}");
     assert_eq!(error.to_string(), TLS_FAILURE);
     assert!(
@@ -236,8 +254,8 @@ async fn an_undecryptable_record_on_an_established_connection_is_an_endpoint_fai
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fatal_alert_on_an_established_connection_is_an_endpoint_failure() {
-    let server = server(Break::FatalAlert, true).await;
-    let error = encrypt_error(&server, false).await;
+    let server = server(Break::FatalAlert, true, 0).await;
+    let error = encrypt_error(&server, false, 0).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error}");
     assert_eq!(error.to_string(), TLS_FAILURE);
     assert!(
@@ -249,8 +267,8 @@ async fn a_fatal_alert_on_an_established_connection_is_an_endpoint_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_safe_provider_does_not_repeat_a_request_after_a_tls_failure() {
     for how in [Break::UndecryptableRecord, Break::FatalAlert] {
-        let server = server(how, true).await;
-        let error = encrypt_error(&server, true).await;
+        let server = server(how, true, 1).await;
+        let error = encrypt_error(&server, true, 1).await;
         assert_eq!(error.to_string(), TLS_FAILURE, "{how:?}");
         assert!(!error.is_not_sent(), "{how:?}: {error:?}");
         assert_eq!(
@@ -263,14 +281,14 @@ async fn a_retry_safe_provider_does_not_repeat_a_request_after_a_tls_failure() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_a_connection_ended_without_close_notify_is_a_lost_connection() {
-    let server = server(Break::Close, true).await;
-    let error = encrypt_error(&server, false).await;
+    let server = server(Break::Close, true, 0).await;
+    let error = encrypt_error(&server, false, 0).await;
     assert_eq!(error.to_string(), LOST);
     assert!(!error.is_not_sent(), "{error:?}");
 
     // A retry-safe provider sends it once more on a new connection.
-    let server = self::server(Break::Close, true).await;
-    let error = encrypt_error(&server, true).await;
+    let server = self::server(Break::Close, true, 1).await;
+    let error = encrypt_error(&server, true, 1).await;
     assert_eq!(error.to_string(), LOST);
     assert_eq!(server.connections.load(Ordering::SeqCst), 2);
 }

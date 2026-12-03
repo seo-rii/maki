@@ -145,6 +145,36 @@ fn a_url_scheme_other_than_http_or_https_is_refused() {
     }
 }
 
+/// Plaintext HTTP carries block plaintext in clear, so the provider refuses
+/// it to a host that is not loopback itself, as the gRPC provider does,
+/// whoever built it: configuration validation is not the only caller.
+#[test]
+fn plaintext_http_to_a_host_that_is_not_loopback_is_refused() {
+    for url in [
+        "http://192.0.2.7:9",
+        "HTTP://crypto.example/base",
+        "http://[2001:db8::1]:9",
+        "http://localhost.example:9",
+        "http://10.0.0.1",
+    ] {
+        let message = refused(spec(url, raw_op()), url);
+        assert!(message.contains("only on loopback"), "{url}: {message}");
+    }
+    for url in [
+        "http://127.0.0.1:9",
+        "http://127.0.0.7:9/base",
+        "http://localhost:9",
+        "http://LocalHost:9",
+        "http://[::1]:9",
+        "https://192.0.2.7:9",
+        "https://crypto.example/base",
+    ] {
+        if let Err(error) = HttpCryptoProvider::new(spec(url, raw_op())) {
+            panic!("{url}: refused: {error}");
+        }
+    }
+}
+
 #[test]
 fn a_single_item_json_response_without_a_payload_pointer_is_refused() {
     let mut op = raw_op();

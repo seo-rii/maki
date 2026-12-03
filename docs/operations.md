@@ -828,7 +828,8 @@ at attach, each probe request that ends, answered or failed, and each request
 of the cross-endpoint check that follows sends the same extension with
 `STATUS=Probing crypto endpoints`, under the same 30-second limit. Each such
 request ends within the transport's `timeout` (twice that over WebSocket,
-where a `retry_safe` provider makes a second attempt) and the probes
+where a `retry_safe` provider sends a request once more when the connection
+an earlier request opened is lost under it) and the probes
 make a bounded number of them, so an outage extends the deadline only while
 they run, and the deadline expires during them only when no request ends for
 about 150 seconds. Within a probe the longest such time is one request
