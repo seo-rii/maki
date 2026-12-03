@@ -386,6 +386,30 @@ class LockedNbdOperations(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.events = []
 
+    def test_only_a_canonical_device_up_to_nbd255_has_an_index(self):
+        for path, index in (("/dev/nbd0", 0), ("/dev/nbd15", 15), ("/dev/nbd255", 255),
+                            ("/dev/nbd256", None), ("/dev/nbd01", None), ("/dev/nbd", None),
+                            ("nbd0", None), ("/dev/sda", None), ("/dev/nbd1p1", None),
+                            ("/dev/nbd1\n", None)):
+            with self.subTest(path=path):
+                self.assertEqual(self.module.device_index(path), index)
+
+    def test_a_connection_is_a_backend_or_a_pid_and_only_a_pid_alone_is_unreadable(self):
+        self.assertEqual(self.module.connection("nbd15"), (None, False))
+        self.assertIsNone(self.module.backend("nbd15"))
+        (self.sysfs / "pid").write_text("4242\n")
+        self.assertEqual(self.module.connection("nbd15"), (None, True))
+        with self.assertRaisesRegex(RuntimeError, "no readable backend"):
+            self.module.backend("nbd15")
+        (self.sysfs / "backend").write_text(self.identifier + "\n")
+        self.assertEqual(self.module.connection("nbd15"), (self.identifier, True))
+        self.assertEqual(self.module.backend("nbd15"), self.identifier)
+        (self.sysfs / "backend").write_text("x" * 4097)
+        with self.assertRaisesRegex(RuntimeError, "observation limit"):
+            self.module.connection("nbd15")
+        with self.assertRaises(FileNotFoundError):
+            self.module.backend("nbd14")
+
     @contextlib.contextmanager
     def lock(self):
         self.events.append("lock")

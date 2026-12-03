@@ -137,9 +137,15 @@ class LifecycleOrder(unittest.TestCase):
                              '[[ "$killed_status" == 137 ]] ||')
         start = fragment(functions, "start_nbdkit() {\n", "\n}\n")
         self.assert_in_order(start, 'remove_stale_test_socket "$socket_path"',
+                             'launch_nbdkit "the new nbdkit"', 'nbdinfo "$nbd_uri" >"$run_dir/$2.txt"')
+        # The first nbdkit and every restart are launched alike.
+        launch = fragment(self.source, "launch_nbdkit() {\n", "\n}\n")
+        self.assert_in_order(launch,
                              '"${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path"',
                              'config="$config_path" >>"$run_dir/nbdkit.log" 2>&1 &',
-                             "nbdkit_pid=$!", 'nbdinfo "$nbd_uri" >"$run_dir/$2.txt"')
+                             "nbdkit_pid=$!", '[[ -S "$socket_path" ]] || die')
+        self.assert_in_order(self.source, "launch_nbdkit() {\n", ': >"$run_dir/nbdkit.log"\nlaunch_nbdkit nbdkit\n',
+                             'nbdinfo "$nbd_uri" >"$run_dir/nbdinfo-userspace.txt"', "start_nbdkit() {\n")
 
     def test_without_kill_daemon_cleanup_ends_the_attachment(self):
         tail = self.lifecycle[self.lifecycle.index("\nelse\n"):]
@@ -1116,7 +1122,7 @@ class HelperOutputs(unittest.TestCase):
             json.dumps(captured)
 
     def test_only_a_canonical_nbd_device_is_captured(self):
-        for device in ("/dev/sda", "/dev/nbd01", "nbd0"):
+        for device in ("/dev/sda", "/dev/nbd256", "/dev/nbd01", "nbd0"):
             with self.subTest(device=device):
                 with self.assertRaises(SystemExit) as raised, \
                         open(os.devnull, "w") as quiet, mock.patch("sys.stderr", quiet):

@@ -6,7 +6,7 @@ with this page about the *current* state, this page wins and the other
 document needs a fix. Dated reports under [`qualification/`](qualification/README.md)
 describe what was true when they were written and never claim current state.
 
-Last updated: 2026-11-27. External campaign evidence below runs through
+Last updated: 2026-12-03. External campaign evidence below runs through
 2026-10-05; each report identifies the revision it exercised. See the
 [remediation log](review-remediation.md) for implementation changes.
 
@@ -84,6 +84,43 @@ Omitting TTL preserves it. Invalid fields leave both settings unchanged;
 cache mode and payload verification still require a restart.
 See [cache reload](operations.md#growth-and-cache-reload).
 
+## Campaigns after the R5 fixes
+
+Each of these scoped campaigns is a dated record; the
+[qualification index](qualification/README.md) lists them all.
+
+- 2026-10-03, Debian 12 on GCE: ten v3 discard resets, kernel `fstrim`
+  reclamation through XFS/LVM/NBD, the `nosuid,nodev` mount, attach-config
+  ownership and the packaged quick start under the `maki@.service` sandbox
+  ([record](qualification/r5-hardware-validation-2026-10-03.md)); PostgreSQL
+  15 crash and lifecycle tests on a v3 volume with `fstrim` under load, and
+  three lifecycles under the adopted syscall filter
+  ([record](qualification/database-discard-pressure-validation-2026-10-03.md)).
+- 2026-10-04: all three remote transports under that filter, each with mTLS,
+  endpoint failover, a total-outage stall and resume, `fstrim` and a
+  restart, with no syscall outside `@system-service`
+  ([record](qualification/remote-transport-syscall-filter-validation-2026-10-04.md));
+  PostgreSQL 15 over remote gRPC with an endpoint outage under load, under
+  the packaged unit including `MemoryDenyWriteExecute=yes`
+  ([record](qualification/remote-database-zero-mdwe-validation-2026-10-04.md)).
+- 2026-10-04 and 10-05, Debian 13 (systemd 257, glibc 2.41, Linux 6.12): all
+  three remote transports under the shipped sandbox, with latency and packet
+  loss, and NBD zeroing
+  ([record](qualification/debian13-remote-transport-validation-2026-10-04.md));
+  it needs `fc8d697` or later, and ran with nbd-client 3.27 built from
+  source, which the helper no longer uses (see the limitations below).
+  PostgreSQL 17 over a per-item HTTP mapping with the packaged `maki-attach`
+  LVM lifecycle
+  ([record](qualification/debian13-postgresql-http-validation-2026-10-05.md)).
+- 2026-10-05, Debian 12, client and provider on separate VMs with the
+  provider reached by its internal DNS name: all three remote transports
+  under the shipped sandbox
+  ([record](qualification/cross-host-sandbox-validation-2026-10-05.md));
+  hard resets of that provider host during fsync'd writes stalled the
+  writer for 12–20 s per transport, with no failed write and no lost
+  acknowledged data
+  ([record](qualification/provider-host-reset-validation-2026-10-05.md)).
+
 ## Known limitations
 
 - Linux backing files and locks must be regular files with one hard link.
@@ -144,6 +181,14 @@ See [cache reload](operations.md#growth-and-cache-reload).
   server's alert before the connection is lost; a connection reset first
   leaves a retryable lost connection on every transport
   ([provider error signals](configuration.md#provider-error-signals)).
+- Over TLS 1.2 with an AES-GCM cipher suite, every 2^24 records a remote
+  transport's connection runs out of traffic keys and rustls closes it: the
+  requests in flight on it fail as a lost connection counted as sent, so a
+  provider that is not `retry_safe` fails them. No transport retires a
+  connection before its limit. A busy gRPC or WebSocket connection, which
+  carries all of a provider's requests, reaches it after hours at several
+  hundred requests per second; an endpoint that offers TLS 1.3 never does
+  ([provider error signals](configuration.md#provider-error-signals)).
 - An endpoint address that does not answer still costs time on every
   connect. All three remote transports try the other address family 300 ms
   after the first, so a dead IPv6 route before a live IPv4 address costs
@@ -154,8 +199,8 @@ See [cache reload](operations.md#growth-and-cache-reload).
   other family halfway to its deadline instead, and with a `timeout` under
   600 ms the gRPC transport halfway through it. The HTTP transport cannot:
   the 300 ms is set in hyper-util's connector, which reqwest builds and
-  offers no way to change or to replace (the
-  [remote HTTP mapping](configuration.md#remote-http-mapping) says why), so
+  offers no way to change or to replace
+  ([architecture](architecture.md#provider-boundary) says why), so
   with an HTTP `timeout` of 300 ms or less the other family is never tried
   when the first one does not answer, and below 600 ms it has less than
   half of the time; such a `timeout` is accepted with a warning. The HTTP
@@ -178,44 +223,12 @@ See [cache reload](operations.md#growth-and-cache-reload).
   ([configuration](configuration.md#measured-memory-budget)).
 - The volume's XFS filesystem is mounted `nosuid,nodev`; workloads that need
   setuid programs or device nodes on it are not supported.
-- The R5 changes passed one scoped GCE campaign on 2026-10-03
-  ([record](qualification/r5-hardware-validation-2026-10-03.md)): ten v3
-  discard resets, kernel `fstrim` reclamation through XFS/LVM/NBD, the
-  `nosuid,nodev` mount, attach-config ownership, and the packaged quick start
-  under the `maki@.service` sandbox. A further campaign that day ran
-  PostgreSQL 15 crash and lifecycle tests on a v3 volume with `fstrim` under
-  load, and three lifecycles under the adopted syscall filter
-  ([record](qualification/database-discard-pressure-validation-2026-10-03.md)).
-- All three remote transports ran under that filter on 2026-10-04, each
-  with mTLS, endpoint failover, a total-outage stall and resume, `fstrim`
-  and a restart, with no syscall outside `@system-service`
-  ([record](qualification/remote-transport-syscall-filter-validation-2026-10-04.md)).
-  PostgreSQL 15 then passed its crash and lifecycle scenario over remote gRPC,
-  with an endpoint outage under load, under the packaged unit including
-  `MemoryDenyWriteExecute=yes`
-  ([record](qualification/remote-database-zero-mdwe-validation-2026-10-04.md)).
-- Debian 13 (systemd 257, glibc 2.41, Linux 6.12) passed a scoped campaign
-  with all three remote transports under the shipped sandbox, with latency
-  and packet loss, and NBD zeroing
-  ([record](qualification/debian13-remote-transport-validation-2026-10-04.md)).
-  It needs `fc8d697` or later; it ran with nbd-client 3.27 built from source,
-  which the helper no longer uses (see below). That
-  campaign's per-item HTTP mapping was slow under latency (one round trip
-  per 4 KiB unit, in sequence); a request's units now go out concurrently
-  (R5-039). On Debian 13 a per-item HTTP volume then did 0.61 MiB/s of
-  sequential direct I/O with 10 ms ± 5 ms of loopback latency and
-  0.16–0.17 MiB/s with 1 % loss added; prefer a batched mapping. PostgreSQL
-  17 passed its crash and lifecycle scenario over that mapping with the
-  packaged `maki-attach` LVM lifecycle
+- A per-item HTTP mapping (no `body.items_path`) makes one round trip per
+  unit: a request's units go out concurrently (R5-039), but on Debian 13 a
+  per-item HTTP volume did 0.61 MiB/s of sequential direct I/O with
+  10 ms ± 5 ms of loopback latency and 0.16–0.17 MiB/s with 1 % loss added;
+  prefer a batched mapping
   ([record](qualification/debian13-postgresql-http-validation-2026-10-05.md)).
-- With client and provider on separate VMs and the provider reached by its
-  internal DNS name, all three remote transports passed under the shipped
-  sandbox on Debian 12
-  ([record](qualification/cross-host-sandbox-validation-2026-10-05.md)).
-  Hard resets of that provider host during fsync'd writes stalled the
-  writer for 12–20 s per transport, with no failed write and no lost
-  acknowledged data
-  ([record](qualification/provider-host-reset-validation-2026-10-05.md)).
 - Below the backing's emergency reserve plus checkpoint headroom, writes are
   refused. A filesystem on the volume can then neither delete files nor run
   `fstrim` (XFS returned EIO for both); recover by freeing space on the
@@ -242,50 +255,18 @@ See [cache reload](operations.md#growth-and-cache-reload).
 - On every change, CI's `kernel-lifecycle` job drives whole attachments
   through the kernel NBD, udev, device-mapper, LVM and XFS of a disposable
   GitHub Ubuntu runner, not the Debian 12 primary platform
-  ([testing](testing.md#automated-ci)). The privileged runner attaches, writes
-  and fsyncs data, and detaches while another process holds the device open;
-  it requires that the detach returned only after that process had begun to
-  close the device, which keeps showing the connection until then, so the
-  detach must have waited (AUD-197). It attaches again and reads the data
-  back, then kills nbdkit under the mount, cleans up without it, starts a new
-  nbdkit and attaches a third time. The Debian guide's install steps, the
-  quick start and its first-volume bootstrap (AUD-199) then run as written on
-  the package built from the same commit, under systemd with the installed
-  units, including the attach unit's `ExecStop` cleanup on two planned stops.
-  In the job's runs whose logs are kept the killed daemon's device still
-  showed its connection, so that cleanup took cleanup's detach path. The job
-  now also kills nbdkit a second time and disconnects and releases its device
-  by hand so that cleanup takes its disconnected recovery (AUD-203), captures
-  what the helper's readers parse on the attachment, runs the quick start
-  with the bootstrap stopped once (at `mkfs.xfs`, and at `vgchange`) and
-  continued from its record, and stops three volumes together, each device
-  held open for 10 s, recording how long each stop takes. These additions
-  ran on GitHub's runner VMs on 2026-11-27 at commits a6c2006, f933c7c,
-  8b9ef4d and 31b7ef8 of #413 and at a2db40e, the head that merged; the
-  privileged runner and both stopped quick starts passed in each. In the runs
-  whose logs are kept (all but a6c2006's; Linux `7.0.0-1020-azure`, and
-  `7.0.0-1016-aws` at 8b9ef4d) the device still showed the connection after
-  the disconnect, with XFS mounted on the LV and again
-  after the unmount, and showed none once the LV's mapping was removed: the
-  mapping keeps the connection's attributes (the mount sits on the mapping,
-  so its own effect is not told apart); cleanup then took its disconnected
-  recovery and left nothing. The stop together failed in the first three
-  runs on its own reading of systemd's unit timestamps: at a6c2006 and
-  f933c7c, with the same driver, it read them before the attach units had
-  stopped (as f933c7c's log shows), at 8b9ef4d after systemd had forgotten
-  the stopped units; it now reads the journal. Their journals
-  show the stops queued one after another on the global attach lock: about
-  10.2, 20.3 and 30.5 s after they began at f933c7c, and about 30.5 s from
-  the first stop's start to the last one's end at 8b9ef4d (whose driver
-  found every unit stopped after 30.678 s). Detach and cleanup now wait for a held-open device without the
-  attach lock (AUD-205, #410), and at 31b7ef8, which has that change, the
-  stop together passed: the three stops took 10.183, 10.246 and 10.310 s,
-  about the 10 s hold each, and every attach unit had stopped 10.388 s after
-  the request; at a2db40e they took 10.153 to 10.214 s, and 10.488 s in
-  all. That is local-provider volumes on GitHub's runner kernels, and nbdkit
-  is killed only while the filesystem is idle after a sync. How often
-  something holds a device open at a detach on a production host has not
-  been measured.
+  ([testing](testing.md#automated-ci)): the privileged runner's attach,
+  detach while another process holds the device open, nbdkit killed under
+  the mount and cleaned up on both of cleanup's paths, the Debian guide's
+  install steps, the quick start and its first-volume bootstrap as written
+  (also with the bootstrap stopped once, at `mkfs.xfs` or at `vgchange`, and
+  continued) under systemd with the installed units,
+  and three volumes stopped together while their devices are held open.
+  These are local-provider volumes on GitHub's runner kernels, and nbdkit is
+  killed only while the filesystem is idle after a sync. How often something
+  holds a device open at a detach on a production host has not been
+  measured. What the job's runs showed is in the
+  [remediation log](review-remediation.md#third-follow-up-round-2026-11-27-aud-205aud-210).
 - On every change, CI's booted-host jobs boot Debian 12's generic cloud image
   (Debian's standard kernel, Linux 6.1) and Rocky Linux 9.9's GenericCloud
   image with SELinux enforcing as KVM guests on GitHub runner VMs, a fresh

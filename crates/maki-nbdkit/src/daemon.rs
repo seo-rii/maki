@@ -2273,7 +2273,7 @@ mod resume_enrollment_provider_tests {
             })
         };
         let writer = authority(Role::Writer, true);
-        assert!(RollbackBacking::create_remote(root.path(), writer.clone(), 64 * 1024).is_err());
+        assert!(RollbackBacking::create_remote(root.path(), writer.clone(), 2 << 20).is_err());
         let admin = authority(Role::Admin, false);
         let expected = inspect(admin.as_ref());
         assert!(expected.current.is_none());
@@ -2296,7 +2296,7 @@ journal_max_bytes="2MiB"
 checkpoint_reserve_bytes="0B"
 journal_emergency_reserve_bytes="0B"
 [backing.rollback_protection]
-capacity="64KiB"
+capacity="2MiB"
 [backing.rollback_protection.remote]
 address="127.0.0.1:9"
 server_name="localhost"

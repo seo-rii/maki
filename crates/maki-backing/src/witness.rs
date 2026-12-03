@@ -24,6 +24,19 @@ const ANCHOR_FILE: &str = "anchor";
 const TEMP_FILE: &str = "anchor.next";
 const LOCK_FILE: &str = "witness.lock";
 
+/// Take the witness directory's exclusive lock, saying what holds it when
+/// it is held: the writer of the volume whose witness this directory is.
+fn lock(backing: &dyn Backing) -> io::Result<Box<dyn VolumeLock>> {
+    backing.try_lock(LOCK_FILE).map_err(|error| {
+        crate::reword_held_lock(error, || {
+            format!(
+                "the witness directory's {LOCK_FILE} is held by another process (an attached \
+                 volume, or a command that opened the backing to write)"
+            )
+        })
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Anchor {
@@ -75,7 +88,7 @@ impl FileWitness {
         root: [u8; 32],
     ) -> io::Result<Self> {
         validate_identity(&identity)?;
-        let lock = backing.try_lock(LOCK_FILE)?;
+        let lock = lock(backing.as_ref())?;
         if backing.exists(ANCHOR_FILE)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -132,7 +145,7 @@ impl FileWitness {
     }
 
     pub(crate) fn open_backing(backing: Arc<dyn Backing>) -> io::Result<Self> {
-        let lock = backing.try_lock(LOCK_FILE)?;
+        let lock = lock(backing.as_ref())?;
         let anchor = read_anchor(backing.as_ref()).map_err(no_anchor)?;
         // A prior process may have observed rename success and directory-sync
         // failure. Re-publish the exact validated record before returning so

@@ -211,3 +211,18 @@ fn the_daemon_unit_is_sandboxed() {
         assert_eq!(directive(UNIT, name), value, "{name}");
     }
 }
+
+#[test]
+fn the_daemon_unit_is_not_the_oom_killers_first_choice() {
+    // The daemon serves a kernel block device with a filesystem mounted on
+    // it, and its page-locked buffers count toward its OOM badness. Killed
+    // under host memory pressure, it fails every write in flight and the
+    // recovery unit tears the workload down, where killing the workload's
+    // process would have been recovered in place. The score is lowered, not
+    // set to -1000 (never kill): a runaway daemon stays killable, and the
+    // memory drop-in's MemoryMax remains the bound on the daemon itself.
+    let adjust: i32 = directive(UNIT, "OOMScoreAdjust")
+        .parse()
+        .expect("OOMScoreAdjust is an integer");
+    assert!((-999..=-500).contains(&adjust), "OOMScoreAdjust={adjust}");
+}

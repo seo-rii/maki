@@ -83,6 +83,10 @@ pub enum RecoveryError {
     Format(#[from] FormatError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A core failure that is not corruption (a durability, request or
+    /// crypto error), reported as it is rather than as a corrupt volume.
+    #[error(transparent)]
+    Core(crate::error::CoreError),
 }
 
 impl From<crate::error::CoreError> for RecoveryError {
@@ -90,7 +94,10 @@ impl From<crate::error::CoreError> for RecoveryError {
         match e {
             crate::error::CoreError::Io(io) => RecoveryError::Io(io),
             crate::error::CoreError::Format(f) => RecoveryError::Format(f),
-            other => RecoveryError::Corrupt(other.to_string()),
+            // The message alone: `CoreError::Corrupt` would add its own
+            // "corrupt:" to this variant's "volume corrupt:".
+            crate::error::CoreError::Corrupt(message) => RecoveryError::Corrupt(message),
+            other => RecoveryError::Core(other),
         }
     }
 }
@@ -373,6 +380,12 @@ fn recover_with_replay(
     // interrupted creation never wrote. The scan above is read-only, so the
     // required-horizon checks still precede every recovery write.
     let superblock = persist_volume_superblock(backing.as_ref(), &envelope)?.superblock;
+    if let Some(copy) = invalid_partner {
+        tracing::warn!(
+            copy,
+            "recovery: superblock copy missing or invalid; rewrote it from the other copy"
+        );
+    }
     progress();
     // The selected checkpoint state gates which journal segments a later
     // checkpoint may reclaim (`allow_covered_holes_below`, `delete_covered`).
@@ -394,16 +407,31 @@ fn recover_with_replay(
         progress();
     }
 
+    // Each repair is logged once applied: afterwards nothing on disk shows
+    // what it removed.
     for repair in &scan.repairs {
         match repair {
             JournalRepair::Discard { path } => {
                 backing.remove(path)?;
                 backing.sync_dir(layout::JOURNAL_DIR)?;
+                tracing::warn!(
+                    segment = %path,
+                    "journal recovery: removed an unfinished final segment (its creation never \
+                     completed, so it held no acknowledged record)"
+                );
             }
             JournalRepair::Truncate { path, len } => {
                 let file = backing.open(path, false)?;
+                let old_len = file.len()?;
                 file.set_len(*len)?;
                 file.sync_data()?;
+                tracing::warn!(
+                    segment = %path,
+                    old_len,
+                    new_len = *len,
+                    "journal recovery: truncated a torn tail after the last complete record of \
+                     the final segment (bytes never acknowledged)"
+                );
             }
         }
         progress();
@@ -446,6 +474,8 @@ fn recover_with_replay(
         progress();
     }
 
+    let checkpoint_before = checkpoint_state.checkpoint_sequence;
+    let proof_before = durable_proof.durable_sequence;
     // Recovery adopts every accepted tail as durable. Publish that decision
     // in both required copies before exposing the resumed writer. If the
     // checkpoint already covers the old proof's segment, retain its location;
@@ -464,6 +494,7 @@ fn recover_with_replay(
     DurableProofStore::advance(backing.as_ref(), &mut durable_proof)?;
     progress();
 
+    let scanned_segments = scan.segments.len();
     let (checkpoint_state, segments) =
         if checkpoint_replay && scan.durable_sequence > checkpoint_state.checkpoint_sequence {
             let checkpoint_state = checkpoint_validated_replay(
@@ -485,6 +516,21 @@ fn recover_with_replay(
     // was no replay before exposing the volume or pruning later journal.
     store.persist_discards_with_progress(progress)?;
     progress();
+
+    // The journal is contiguous from the checkpoint through the durable
+    // sequence, one sequence per record: replay checkpointed them or hands
+    // them to the volume.
+    tracing::info!(
+        checkpoint_before,
+        checkpoint_after = checkpoint_state.checkpoint_sequence,
+        proof_before,
+        durable_sequence = scan.durable_sequence,
+        segments = scanned_segments,
+        records_replayed = scan.durable_sequence.saturating_sub(checkpoint_before),
+        segments_removed = scanned_segments - segments.len(),
+        repairs = scan.repairs.len(),
+        "journal recovery complete"
+    );
 
     Ok(Recovered {
         lock,
@@ -877,20 +923,26 @@ fn scan_journal_with_proof(
             )));
         }
 
-        // What the durable mark proves about *this* segment, if anything.
+        // What the required durable proof and the advisory durable mark
+        // prove about *this* segment, if anything.
         let proof_here = proof.filter(|p| p.durable_sequence > 0 && p.segment_index == index);
-        let marked_durable: Option<u64> = mark
+        let proof_size = proof_here.map(|p| p.durable_size);
+        let mark_size = mark
             .filter(|m| m.segment_index == index)
-            .map(|m| m.durable_size)
-            .into_iter()
-            .chain(proof_here.map(|p| p.durable_size))
-            .max();
-        if let Some(durable) = marked_durable {
-            if durable > len {
-                return Err(RecoveryError::Corrupt(format!(
-                    "journal segment {name}: durable mark covers {durable} bytes but file has {len}"
-                )));
-            }
+            .map(|m| m.durable_size);
+        let marked_durable: Option<u64> = mark_size.into_iter().chain(proof_size).max();
+        // Name the evidence the file falls short of: the required proof
+        // attests acknowledged bytes, the mark only a synced prefix.
+        if let Some(durable) = proof_size.filter(|&size| size > len) {
+            return Err(RecoveryError::Corrupt(format!(
+                "journal segment {name}: required durable proof covers {durable} bytes but file \
+                 has {len}; acknowledged records are missing"
+            )));
+        }
+        if let Some(durable) = mark_size.filter(|&size| size > len) {
+            return Err(RecoveryError::Corrupt(format!(
+                "journal segment {name}: durable mark covers {durable} bytes but file has {len}"
+            )));
         }
         if is_last {
             final_mark = mark.filter(|m| m.segment_index == index);

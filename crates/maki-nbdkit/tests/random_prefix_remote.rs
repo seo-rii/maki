@@ -234,6 +234,7 @@ max_operation_time = "2s"
 [crypto.capabilities]
 supported_plaintext_sizes = [{raw_unit}]
 max_ciphertext_size = {max_ciphertext}
+retry_safe = true
 integrity = "contractual"
 context_binding = "contractual"
 [crypto.batch]

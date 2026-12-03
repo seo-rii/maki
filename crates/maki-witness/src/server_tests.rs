@@ -8,7 +8,7 @@ struct Fixture {
     listener: TcpListener,
 }
 
-fn files(dir: &Path, name: &str, cert: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
+pub(super) fn files(dir: &Path, name: &str, cert: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
     let tls = TlsFiles {
         ca_file: dir.join(format!("{name}.ca.pem")),
         cert_file: dir.join(format!("{name}.cert.pem")),
@@ -112,7 +112,7 @@ fn authenticated_waiter(
         result
     });
     let connection = rustls::ClientConnection::new(
-        fixture.client.config.clone(),
+        fixture.client.tls.config.clone(),
         fixture.client.server_name.clone(),
     )
     .unwrap();

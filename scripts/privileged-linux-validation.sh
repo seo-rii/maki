@@ -86,8 +86,10 @@ die() {
     exit 1
 }
 
+# A lost log reader must not end the run's cleanup: finish() ignores SIGPIPE,
+# and a line that can no longer be written is dropped.
 log() {
-    printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*"
+    printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*" || true
 }
 
 pass_count=0
@@ -274,7 +276,10 @@ if [[ -z "$run_dir" ]]; then
     [[ -z "$prebuilt_dir" ]] || child_args+=(--prebuilt "$prebuilt_dir")
     snapshot_runner="$run_dir/source/scripts/privileged-linux-validation.sh"
     if [[ "$background" == false ]]; then
-        exec > >(tee -a "$run_dir/run.log") 2>&1
+        # The terminal's Ctrl-C and timeout's signal reach the whole process
+        # group, this tee too: it ignores them and ends when the worker has
+        # closed its output, so cleanup's lines still reach the log.
+        exec > >(trap '' INT TERM HUP; exec tee -a "$run_dir/run.log") 2>&1
         exec "$snapshot_runner" "${child_args[@]}"
     fi
     nohup "$snapshot_runner" "${child_args[@]}" >"$run_dir/run.log" 2>&1 </dev/null &
@@ -392,6 +397,15 @@ remove_stale_test_socket() {
     fi
 }
 
+# Stop the loop that keeps the sudo credential fresh, if it was started.
+stop_sudo_keeper() {
+    if [[ -n "$sudo_keeper_pid" ]]; then
+        : >"$run_dir/stop-sudo-keeper"
+        kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
+        wait "$sudo_keeper_pid" 2>/dev/null || true
+    fi
+}
+
 cleanup() {
     local cleanup_rc=0 previous_connection_id
     set +e
@@ -440,11 +454,7 @@ cleanup() {
     fi
 
     if [[ "$cleanup_safe" == false ]]; then
-        if [[ -n "$sudo_keeper_pid" ]]; then
-            : >"$run_dir/stop-sudo-keeper"
-            kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
-            wait "$sudo_keeper_pid" 2>/dev/null || true
-        fi
+        stop_sudo_keeper
         return "$cleanup_rc"
     fi
 
@@ -506,11 +516,7 @@ cleanup() {
     fi
 
     if [[ "$cleanup_safe" == false ]]; then
-        if [[ -n "$sudo_keeper_pid" ]]; then
-            : >"$run_dir/stop-sudo-keeper"
-            kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
-            wait "$sudo_keeper_pid" 2>/dev/null || true
-        fi
+        stop_sudo_keeper
         return "$cleanup_rc"
     fi
 
@@ -603,11 +609,7 @@ cleanup() {
         log "cleanup warning: preserved $work_dir because nbdkit is still running"
     fi
 
-    if [[ -n "$sudo_keeper_pid" ]]; then
-        : >"$run_dir/stop-sudo-keeper"
-        kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
-        wait "$sudo_keeper_pid" 2>/dev/null || true
-    fi
+    stop_sudo_keeper
     return "$cleanup_rc"
 }
 
@@ -623,6 +625,7 @@ finish() {
     # from running: set -e would end the trap here.
     trap - EXIT ERR
     trap '' INT TERM HUP
+    trap '' PIPE
     local cleanup_rc=0
     printf 'state=cleaning\npid=%s\n' "$$" >"$status_path" ||
         log "cleanup warning: could not write state=cleaning to $status_path"
@@ -868,17 +871,24 @@ volume_uuid="$(awk '$1 == "uuid:" { print $2 }' "$run_dir/volume-inspect.txt")"
     die "volume inspect returned an invalid UUID"
 pass "disposable Maki volume created and inspected"
 
+# Launch nbdkit on the backing in the background, its output appended to
+# nbdkit.log, and wait for its socket ($1: what to call it in a failure).
+launch_nbdkit() {
+    "${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path" \
+        config="$config_path" >>"$run_dir/nbdkit.log" 2>&1 &
+    nbdkit_pid=$!
+    for _ in $(seq 1 200); do
+        [[ -S "$socket_path" ]] && break
+        kill -0 "$nbdkit_pid" 2>/dev/null || die "$1 exited before creating its socket"
+        sleep 0.05
+    done
+    [[ -S "$socket_path" ]] || die "the socket of $1 did not become ready"
+}
+
 log "starting nbdkit as unprivileged user $(id -un) with no-new-privileges"
 nbdkit_launcher=(setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all)
-"${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path" \
-    config="$config_path" >"$run_dir/nbdkit.log" 2>&1 &
-nbdkit_pid=$!
-for _ in $(seq 1 200); do
-    [[ -S "$socket_path" ]] && break
-    kill -0 "$nbdkit_pid" 2>/dev/null || die "nbdkit exited before creating its socket"
-    sleep 0.05
-done
-[[ -S "$socket_path" ]] || die "nbdkit socket did not become ready"
+: >"$run_dir/nbdkit.log"
+launch_nbdkit nbdkit
 nbd_uri="nbd+unix:///?socket=$socket_path"
 nbdinfo "$nbd_uri" >"$run_dir/nbdinfo-userspace.txt"
 pass "nbdkit/libnbd negotiation over Unix socket"
@@ -1338,15 +1348,7 @@ start_nbdkit() {
     log "starting a new nbdkit on the same backing, $1"
     remove_stale_test_socket "$socket_path"
     printf '\n--- a new nbdkit %s ---\n' "$1" >>"$run_dir/nbdkit.log"
-    "${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path" \
-        config="$config_path" >>"$run_dir/nbdkit.log" 2>&1 &
-    nbdkit_pid=$!
-    for _ in $(seq 1 200); do
-        [[ -S "$socket_path" ]] && break
-        kill -0 "$nbdkit_pid" 2>/dev/null || die "the new nbdkit exited before creating its socket"
-        sleep 0.05
-    done
-    [[ -S "$socket_path" ]] || die "the new nbdkit's socket did not become ready"
+    launch_nbdkit "the new nbdkit"
     nbdinfo "$nbd_uri" >"$run_dir/$2.txt"
     pass "a new nbdkit recovered the volume and negotiates, $1"
 }

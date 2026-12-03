@@ -50,6 +50,7 @@ crypto_compatibility_id = "mixed-mapping-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4096
+retry_safe = true
 [crypto.batch]
 target_items = 1
 target_bytes = "4KiB"

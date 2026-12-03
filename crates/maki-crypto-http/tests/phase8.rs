@@ -502,6 +502,7 @@ crypto_compatibility_id = "vendor-profile-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 [[crypto.http.endpoint]]
 name = "a"
 url = "{url}"

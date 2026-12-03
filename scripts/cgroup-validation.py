@@ -7,7 +7,6 @@ The host needs Docker, libnbd.so.0, and Python 3. No Python packages are needed.
 """
 import argparse
 from contextlib import contextmanager
-import ctypes
 from fractions import Fraction
 import hashlib
 import json
@@ -21,9 +20,11 @@ import time
 import uuid
 
 try:
-    from campaign_io import save_json
+    import campaign_io
+    from campaign_io import check_termination, handle_termination, save_json
 except ModuleNotFoundError:
-    from scripts.campaign_io import save_json
+    from scripts import campaign_io
+    from scripts.campaign_io import check_termination, handle_termination, save_json
 
 
 PIDS_LIMIT = "64"
@@ -122,72 +123,24 @@ def unix_socket_path(path):
         os.close(directory)
 
 
-class Nbd:
+class Nbd(campaign_io.Nbd):
     """Small libnbd synchronous client, always run in a deadline-bound child."""
     def __init__(self, path, connected_fd=None):
-        self.lib = ctypes.CDLL("libnbd.so.0")
-        signatures = {
-            "create": (ctypes.c_void_p, []),
-            "get_error": (ctypes.c_char_p, []),
-            "connect_unix": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_char_p]),
-            "connect_socket": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_int]),
-            "can_fua": (ctypes.c_int, [ctypes.c_void_p]),
-            "can_flush": (ctypes.c_int, [ctypes.c_void_p]),
-            "pwrite": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint32]),
-            "pread": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint32]),
-            "flush": (ctypes.c_int, [ctypes.c_void_p, ctypes.c_uint32]),
-            "close": (None, [ctypes.c_void_p]),
-        }
-        for name, (result, args) in signatures.items():
-            function = getattr(self.lib, "nbd_" + name)
-            function.restype, function.argtypes = result, args
-        self.handle = self.lib.nbd_create()
-        if not self.handle:
-            raise RuntimeError("libnbd handle allocation failed")
-        try:
-            connections = pathlib.Path(path).with_name("connections.log")
-            # A previous client of this daemon may already have logged a negotiation.
-            log_offset = connections.stat().st_size
-            with unix_socket_path(path) as address:
-                if connected_fd is None:
-                    self.check(self.lib.nbd_connect_unix(self.handle, os.fsencode(address)))
-                else:
-                    # Queue the connection on the frozen server's socket before
-                    # telling the controller to start its observation interval.
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                        client.connect(os.fsencode(address))
-                        os.write(connected_fd, b"C")
-                        os.close(connected_fd)
-                        self.check(self.lib.nbd_connect_socket(self.handle, client.fileno()))
-                        client.detach()  # libnbd owns the descriptor on success
-            ensure(self.lib.nbd_can_fua(self.handle) == 1, "FUA unavailable on the NBD connection")
-            with connections.open("rb") as log:
-                log.seek(log_offset)
-                connection = next((line for line in log if re.search(rb' connection=\d+ Connect export="" ', line)), b"")
-                ensure(b"fua=2" in connection.split(), "plugin does not provide native FUA")
-            ensure(self.lib.nbd_can_flush(self.handle) == 1, "FLUSH required")
-        except BaseException:
-            self.close()
-            raise
-
-    def check(self, result):
-        if result < 0:
-            raise RuntimeError(self.lib.nbd_get_error().decode(errors="replace"))
-
-    def write(self, offset, data, fua=False):
-        buffer = ctypes.create_string_buffer(data)
-        self.check(self.lib.nbd_pwrite(self.handle, buffer, len(data), offset, int(fua)))
-
-    def read(self, offset, length):
-        buffer = ctypes.create_string_buffer(length)
-        self.check(self.lib.nbd_pread(self.handle, buffer, length, offset, 0))
-        return buffer.raw
-
-    def flush(self):
-        self.check(self.lib.nbd_flush(self.handle, 0))
-
-    def close(self):
-        self.lib.nbd_close(self.handle)
+        connections = pathlib.Path(path).with_name("connections.log")
+        # A previous client of this daemon may already have logged a negotiation.
+        log_offset = connections.stat().st_size
+        with unix_socket_path(path) as address:
+            if connected_fd is None:
+                super().__init__(address, connections_log=connections, log_offset=log_offset)
+                return
+            # Queue the connection on the frozen server's socket before
+            # telling the controller to start its observation interval.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(os.fsencode(address))
+                os.write(connected_fd, b"C")
+                os.close(connected_fd)
+                super().__init__(connected_socket=client, connections_log=connections,
+                                 log_offset=log_offset)
 
 
 def client_main(args):
@@ -218,8 +171,59 @@ def client_main(args):
         client.close()
 
 
+_cleanup_depth = 0
+
+
+@contextmanager
+def cleaning_up():
+    # A stop request must not interrupt the cleanup that removes a container:
+    # killing the Docker CLI does not terminate its container.
+    global _cleanup_depth
+    _cleanup_depth += 1
+    try:
+        yield
+    finally:
+        _cleanup_depth -= 1
+
+
+def stop_if_requested():
+    if not _cleanup_depth:
+        check_termination()
+
+
+def wait_for_child(child, timeout):
+    """Wait for a child process, stopping early when the campaign is asked to stop."""
+    until = time.monotonic() + timeout
+    while True:
+        stop_if_requested()
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(child.args, timeout)
+        try:
+            return child.wait(timeout=min(0.1, remaining))
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def run(command, *, timeout=45, check=True):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    stop_if_requested()
+    until = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            while True:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(0.1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    stop_if_requested()
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+    result = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
     if check and result.returncode:
         raise RuntimeError(f"command {command[0:2]} exited {result.returncode}: {result.stderr[-2000:]}")
     return result
@@ -341,24 +345,17 @@ socket = "/case/control.sock"
             "logfile=/case/connections.log",
         ], extra=["--env", "NOTIFY_SOCKET=/case/ready.sock"])
         run(["docker", "start", self.identifier])
-        until = time.monotonic() + 30
-        while (remaining := until - time.monotonic()) > 0:
-            self.notify.settimeout(min(0.1, remaining))
-            try:
-                if b"READY=1" in self.notify.recv(4096).splitlines() and time.monotonic() < until:
-                    return
-            except socket.timeout:
-                pass
-            remaining = until - time.monotonic()
-            if remaining <= 0:
-                break
+
+        def running(remaining):
             try:
                 state = self.state(timeout=remaining)
             except subprocess.TimeoutExpired:
-                break
+                raise TimeoutError("native startup did not announce READY") from None
             if not state["Running"]:
                 raise RuntimeError("native startup failed before READY")
-        raise TimeoutError("native startup did not announce READY")
+
+        campaign_io.wait_ready(self.notify, time.monotonic() + 30, running,
+                               "native startup did not announce READY")
 
     def stats(self):
         result = {}
@@ -413,13 +410,24 @@ socket = "/case/control.sock"
                                      pass_fds=(descriptor,), stdout=stream, stderr=subprocess.STDOUT)
             sender.close()
             try:
-                receiver.settimeout(30)
-                ensure(receiver.recv(1) == b"C", "client did not connect to the paused server")
+                until = time.monotonic() + 30
+                while True:
+                    stop_if_requested()
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("client did not connect to the paused server in time")
+                    receiver.settimeout(min(0.1, remaining))
+                    try:
+                        connected = receiver.recv(1)
+                        break
+                    except socket.timeout:
+                        pass
+                ensure(connected == b"C", "client did not connect to the paused server")
                 time.sleep(0.5)
                 ensure(child.poll() is None, "paused server unexpectedly completed client")
                 ensure(self.ledger.read_bytes() == before, "paused server produced a durable ACK")
                 run(["docker", "unpause", self.identifier])
-                ensure(child.wait(timeout=120) == 0, "resumed client failed")
+                ensure(wait_for_child(child, 120) == 0, "resumed client failed")
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -434,6 +442,10 @@ socket = "/case/control.sock"
         return state
 
     def remove(self):
+        with cleaning_up():
+            self._remove()
+
+    def _remove(self):
         if self.notify is not None:
             self.notify.close()
             self.notify = None
@@ -579,6 +591,7 @@ def campaign(args):
             record["passed"] = True
             save_json(args.output / "results.json", report)
             print(json.dumps({"scenario": scenario, "passed": True}), flush=True)
+        stop_if_requested()
         report["passed"] = True
     except BaseException as error:
         report["error"] = f"{type(error).__name__}: {error}"
@@ -611,7 +624,8 @@ def main():
     else:
         if not args.image or not args.output or not args.output.is_absolute():
             parser.error("--image and a new absolute --output directory are required")
-        campaign(args)
+        with handle_termination():
+            campaign(args)
 
 
 if __name__ == "__main__":

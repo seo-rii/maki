@@ -94,8 +94,7 @@ fn continue_creation(
     };
     // Serialize with a creation and an attach inside the backing, as
     // `create_volume` does.
-    let volume_lock = backing
-        .try_lock(layout::VOLUME_LOCK)
+    let volume_lock = maki_backing::try_lock_volume(&backing, layout::VOLUME_LOCK)
         .map_err(RollbackCreateError::Backing)?;
     if !unfinished_creation(&backing)? {
         return Err(RollbackCreateError::Backing(refusal));
@@ -234,7 +233,7 @@ fn create_volume_with_metadata_version(
     // guard remains live through the final directory sync: a lock file's
     // presence alone does not prevent another creator from publishing a
     // different UUID over this volume's metadata (BUG-039).
-    let _volume_lock = backing.try_lock(layout::VOLUME_LOCK)?;
+    let _volume_lock = maki_backing::try_lock_volume(backing, layout::VOLUME_LOCK)?;
     if backing.exists(layout::SUPERBLOCK_A)? || backing.exists(layout::SUPERBLOCK_B)? {
         // A superblock file that holds no superblock is not a volume to
         // report as present, and never one to initialize again: a release

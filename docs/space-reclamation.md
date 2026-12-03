@@ -176,29 +176,12 @@ failed batch or shard and the idle worker's interval-spaced retry without new
 writes. The real-file suite also checks that an idle checkpoint
 after recovery releases over 75% of blocks for the 126-of-128-slot discard case.
 
-The complete workspace tests, formatting check, and strict all-target Clippy
-passed against the isolated storage feature snapshot. The native userspace NBD
-test executed through nbdkit and `libnbd.so.0` without skipping: it negotiated
-TRIM, issued FUA write and trim, read zeroes, rewrote the range, and shut down.
-Evidence: `~/logs/maki-discard-workspace-20260920T083655Z/` (`exit.status` 0);
-the separately captured native run is `~/logs/maki-discard-native.ELD0mC.log`.
-
-The frozen `f5bde3e` extended background campaign then completed 100 rounds of
-eight storage suites, including discard crash, model, and reclamation retry:
-800 suite executions and 4,800 passing tests, exit 0. Evidence is retained under
-`~/logs/maki-storage-20260920T111848Z-5111c6/`. Separately, product revision
-`fe259e3` passed ten GCE whole-instance resets through native NBD and the local
-AES-GCM-SIV provider. Eleven boots verified 160 acknowledged units; the final
-offline deep check reported proof/checkpoint sequence 190, eight shards, 15
-allocated slots, and zero invalid slots. Exact-name instance and disk cleanup
-queries were empty. See the [GCE v3 report](qualification/gce-discard-reset-validation-2026-09-20.md).
-These runs do not establish production approval, real-database recovery, or
+The native userspace NBD test runs through nbdkit and `libnbd.so.0`: it
+negotiates TRIM, issues a FUA write and a trim, reads zeroes, rewrites the
+range and shuts down. The local runs of 2026-09-20, and the background
+campaign that repeated the discard suites 100 times, are recorded in
+[local validation runs](qualification/local-validation-runs-2026-09.md#discard-and-reclamation-2026-09-20);
+the GCE whole-instance resets are in the
+[GCE v3 report](qualification/gce-discard-reset-validation-2026-09-20.md).
+None of these establishes production approval, real-database recovery, or
 physical Persistent Disk power-loss behavior.
-
-The post-recovery retry follow-up first reproduced four failing regressions
-and a real-file run that retained all 1,160 allocated blocks. The implementation
-passed all five retry tests, the complete core suite (251 passing, six ignored),
-and strict core Clippy. Both real-file reclamation tests and formatting passed
-in a separate frozen snapshot. Evidence:
-`~/logs/maki-reclaim-green-20260920T093754Z/` and
-`~/logs/maki-reclaim-physical-green-20260920T094025Z/` (both `exit.status` 0).
