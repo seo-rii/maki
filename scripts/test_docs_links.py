@@ -1032,6 +1032,12 @@ class DocumentationReferenceLinks(unittest.TestCase):
             "README.md:8: #nope (missing anchor)",
         ])
 
+    def test_indented_link_after_reference_only_setext_line(self):
+        self.write("README.md", "[home]:\n  docs/target.md\n---\n    [go](missing.md)\n")
+        self.assertEqual(broken_links(self.root), ["README.md:4: missing.md"])
+        self.write("README.md", "Real heading\n---\n    [go](missing.md)\n")
+        self.assertEqual(broken_links(self.root), [])
+
     def test_definition_syntax_variants_are_recognized(self):
         self.write("README.md", "\n".join([
             "[angle]: <docs/missing-angle.md>",
