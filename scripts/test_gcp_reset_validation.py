@@ -400,7 +400,7 @@ class HostContracts(unittest.TestCase):
             with self.subTest(extra=extra):
                 folder = self.path / f"ssh-{extra}"
                 command = [sys.executable, "-c", program, frame.hex(), str(tail_size + extra)]
-                with mock.patch.object(self.host, "MAX_OUTPUT", len(frame) + tail_size), \
+                with mock.patch.object(self.host.RemoteProcess, "max_output", len(frame) + tail_size), \
                         self.host.RemoteProcess(command, folder, self.token, 1) as process:
                     process.expect("verified", 5)
                     if extra:
@@ -934,9 +934,9 @@ class GuestContracts(unittest.TestCase):
                 with self.subTest(record=record):
                     log.write_text(f"2026-01-01 00:00:00 connection=1 {record}\n")
                     with self.assertRaisesRegex(ValueError, "native FUA"):
-                        self.guest.require_native_fua(runtime)
+                        self.guest.require_native_fua(runtime / "connections.log")
             log.write_text('2026-01-01 00:00:00 connection=1 Connect export="" flush=1 fua=2 trim=1\n')
-            self.guest.require_native_fua(runtime)
+            self.guest.require_native_fua(runtime / "connections.log")
 
     def test_ready_capabilities_are_taken_from_real_libnbd_client(self):
         client = object.__new__(self.guest.Nbd)

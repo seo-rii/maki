@@ -163,7 +163,14 @@ checksum, reapply and review each ownership change, and rerun the erasure
 regressions and protocol tests before changing the pinned version. Inspect new
 features and new allocation/clear/consume/shrink paths; an unchanged public API
 does not prove the same internal lifetimes. Update the upstream inventory and
-patch manifest together. The dependency contract
+patch manifest together. `python3 -B scripts/vendor_upstream.py` downloads each
+package's recorded archive from crates.io (or reads `--archives <directory>`),
+requires its `crate_sha256`, requires every file of the archive to be recorded
+with its hash as an upstream or a patched file, and prints the package's patch,
+a diff from the archive to `vendor/<package>` (`--patch <package>`, or
+`--write-patches <directory>` for every package). A rebase can start from that
+patch, and an update can be reviewed as the difference of the old and the new
+patch. It needs the network and CI does not run it. The dependency contract
 (`scripts/check_vendor_erasure.py`) also compares each patched package's
 Cargo features, resolved with every workspace feature enabled, with its reviewed
 feature list; enabling any other feature, directly, through a dependency or

@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import csv
+import ctypes
 import importlib.util
 import io
 import os
@@ -180,6 +181,7 @@ class OracleTests(unittest.TestCase):
             library = mock.Mock()
             library.nbd_create.return_value = 1
             library.nbd_can_fua.return_value = library.nbd_can_flush.return_value = 1
+            library.nbd_can_trim.return_value = 0
 
             def negotiate(_handle, descriptor):
                 with listener.accept()[0]:
@@ -190,7 +192,7 @@ class OracleTests(unittest.TestCase):
                 return 0
 
             library.nbd_connect_socket.side_effect = negotiate
-            with mock.patch.object(campaign.ctypes, "CDLL", return_value=library):
+            with mock.patch.object(ctypes, "CDLL", return_value=library):
                 campaign.Nbd(path, sender.detach()).close()
             library.nbd_connect_unix.assert_not_called()
 

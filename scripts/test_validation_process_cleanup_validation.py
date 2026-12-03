@@ -11,6 +11,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+try:
+    import campaign_io
+except ModuleNotFoundError:
+    from scripts import campaign_io
+
 
 @unittest.skipUnless(sys.platform == "linux", "Linux process-group ownership")
 class ProcessCleanupTests(unittest.TestCase):
@@ -185,7 +190,7 @@ path.write_text(json.dumps(owned))
                     process.buffer, process.total = bytearray(), 0
                     process.selector = mock.Mock()
                     process.child = mock.Mock()
-                    process.serial = process.stdout_log = mock.Mock()
+                    process.stdout_log = mock.Mock()
                     frame = {"event": "ready", "token": token, "boot": 0, "cycle": 0,
                              "boot_id": "00112233-4455-6677-8899-aabbccddeeff"}
                     wire = module.PREFIX + json.dumps(frame).encode() + b"\n"
@@ -217,7 +222,7 @@ path.write_text(json.dumps(owned))
 
     def test_stderr_is_bounded_and_cannot_block_control_stdout(self):
         for name, (module, runner) in self.runners.items():
-            with self.subTest(name=name), mock.patch.object(module, "MAX_OUTPUT", 8192):
+            with self.subTest(name=name), mock.patch.object(runner, "max_output", 8192):
                 folder = self.root / name
                 # Write more than fits in either the stderr pipe or the diagnostic log.
                 program = ("import os; data=b'x'*4096; "
@@ -242,8 +247,7 @@ path.write_text(json.dumps(owned))
             with os.fdopen(high_fd, "rb") as pipe, tempfile.TemporaryFile() as log:
                 writer.write(b"campaign diagnostics")
                 writer.close()
-                module, _ = self.runners["gcp"]
-                module.DiagnosticLog(pipe, log, 8192).finish()
+                campaign_io.DiagnosticLog(pipe, log, 8192).finish()
                 log.seek(0)
                 self.assertEqual(log.read(), b"campaign diagnostics")
 
