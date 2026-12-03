@@ -42,6 +42,20 @@ fn choose(
     mountinfo: &[u8],
     reserved: &BTreeSet<String>,
 ) -> Result<String, ExecError> {
+    crate::sysfs::walk(|| choose_once(sysfs, mountinfo, reserved))
+}
+
+impl crate::sysfs::ListingChanged for ExecError {
+    fn listing_changed(&self) -> bool {
+        matches!(self, ExecError::Io(error) if error.listing_changed())
+    }
+}
+
+fn choose_once(
+    sysfs: &Path,
+    mountinfo: &[u8],
+    reserved: &BTreeSet<String>,
+) -> Result<String, ExecError> {
     if mountinfo.len() > MAX_MOUNTINFO_BYTES {
         return Err(invalid("mount inventory exceeds the allocation observation limit").into());
     }
@@ -57,7 +71,7 @@ fn choose(
     // Group root devices and their partitions in one bounded sysfs pass.
     // Numeric root ordering keeps nbd2 ahead of nbd10.
     let mut devices: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for (count, entry) in std::fs::read_dir(sysfs)?.enumerate() {
+    for (count, entry) in crate::sysfs::list(sysfs)?.enumerate() {
         if count >= MAX_BLOCK_DEVICES {
             return Err(invalid("block inventory exceeds the allocation observation limit").into());
         }
@@ -95,11 +109,11 @@ fn choose(
                 return Err(invalid("invalid NBD partition in block inventory").into());
             }
             let path = sysfs.join(name);
-            let number = crate::detach::device_number(&std::fs::read_to_string(path.join("dev"))?)?;
+            let number = crate::detach::device_number(&crate::sysfs::read(&path.join("dev"))?)?;
             // Direct mounts are absent from holders. Partition holders are
             // absent from the root NBD's holders, so both must be checked.
             if mounted.contains(&number)
-                || std::fs::read_dir(path.join("holders"))?
+                || crate::sysfs::list(&path.join("holders"))?
                     .next()
                     .transpose()?
                     .is_some()

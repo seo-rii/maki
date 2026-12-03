@@ -98,7 +98,7 @@ pub(crate) fn is_nbd_partition(sysfs: &Path, name: &str, nbd: &str) -> io::Resul
     let expected: u32 = suffix
         .parse()
         .map_err(|_| invalid("invalid NBD partition number"))?;
-    let actual: u32 = std::fs::read_to_string(sysfs.join(name).join("partition"))?
+    let actual: u32 = crate::sysfs::read(&sysfs.join(name).join("partition"))?
         .trim()
         .parse()
         .map_err(|_| invalid("invalid NBD partition number"))?;
@@ -127,7 +127,7 @@ fn depends_only_on(
         return Err(invalid("cyclic or excessive block-device dependency depth"));
     }
     let mut any = false;
-    for slave in std::fs::read_dir(sysfs.join(name).join("slaves"))? {
+    for slave in crate::sysfs::list(&sysfs.join(name).join("slaves"))? {
         let name = slave?.file_name();
         let name = name
             .to_str()
@@ -151,6 +151,14 @@ pub(crate) fn observe_kernel(
     mountinfo: &[u8],
     sysfs: &Path,
 ) -> io::Result<DetachObservation> {
+    crate::sysfs::walk(|| observe_kernel_once(record, mountinfo, sysfs))
+}
+
+fn observe_kernel_once(
+    record: &BoundDeviceRecord,
+    mountinfo: &[u8],
+    sysfs: &Path,
+) -> io::Result<DetachObservation> {
     let nbd_index = crate::probe::nbd_index(&record.device)
         .ok_or_else(|| invalid("invalid recorded NBD device"))?;
     let nbd = format!("nbd{nbd_index}");
@@ -159,17 +167,17 @@ pub(crate) fn observe_kernel(
     let mut expected_lv_device = None;
     let mut nbd_devices = HashSet::new();
     let mut nbd_in_use = false;
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
         if name == nbd || is_nbd_partition(sysfs, name, &nbd)? {
-            nbd_devices.insert(device_number(&std::fs::read_to_string(
-                entry.path().join("dev"),
+            nbd_devices.insert(device_number(&crate::sysfs::read(
+                &entry.path().join("dev"),
             )?)?);
-            if std::fs::read_dir(entry.path().join("holders"))?
+            if crate::sysfs::list(&entry.path().join("holders"))?
                 .next()
                 .transpose()?
                 .is_some()
@@ -180,11 +188,11 @@ pub(crate) fn observe_kernel(
         if !name.starts_with("dm-") {
             continue;
         }
-        let dm_name = std::fs::read_to_string(entry.path().join("dm/name"))?;
+        let dm_name = crate::sysfs::read(&entry.path().join("dm/name"))?;
         if mapped_volume_group(dm_name.trim()).as_deref() != Some(&record.attachment.vg_name) {
             continue;
         }
-        let uuid = std::fs::read_to_string(entry.path().join("dm/uuid"))?;
+        let uuid = crate::sysfs::read(&entry.path().join("dm/uuid"))?;
         if !uuid.starts_with("LVM-") || !depends_only_on(sysfs, name, &nbd, &mut HashSet::new())? {
             return Err(invalid(
                 "active VG mapping is not backed exclusively by the recorded NBD device",
@@ -192,8 +200,8 @@ pub(crate) fn observe_kernel(
         }
         vg_active = true;
         if dm_name.trim() == lv_name {
-            expected_lv_device = Some(device_number(&std::fs::read_to_string(
-                entry.path().join("dev"),
+            expected_lv_device = Some(device_number(&crate::sysfs::read(
+                &entry.path().join("dev"),
             )?)?);
         }
     }

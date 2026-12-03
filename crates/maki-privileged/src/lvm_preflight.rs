@@ -197,14 +197,15 @@ fn verify_administrator_pins(
 }
 
 fn kernel_u64(path: &Path) -> io::Result<u64> {
-    std::fs::read_to_string(path)?
+    crate::sysfs::read(path)?
         .trim()
         .parse()
         .map_err(|_| invalid("invalid kernel block geometry"))
 }
 
 fn number(path: &Path) -> io::Result<(u32, u32)> {
-    let metadata = std::fs::metadata(path)?;
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
     if !metadata.file_type().is_block_device() {
         return Err(invalid("LVM candidate is not a block device"));
     }
@@ -216,19 +217,27 @@ fn discover_at(
     device: &str,
     mut dev_number: impl FnMut(&Path) -> io::Result<(u32, u32)>,
 ) -> io::Result<Vec<Device>> {
+    crate::sysfs::walk(|| discover_once(sysfs, device, &mut dev_number))
+}
+
+fn discover_once(
+    sysfs: &Path,
+    device: &str,
+    mut dev_number: impl FnMut(&Path) -> io::Result<(u32, u32)>,
+) -> io::Result<Vec<Device>> {
     if crate::probe::nbd_index(device).is_none() {
         return Err(invalid("invalid NBD device for LVM preflight"));
     }
     let nbd = device
         .strip_prefix("/dev/")
         .ok_or_else(|| invalid("invalid NBD path"))?;
-    let root = sysfs.join(nbd).canonicalize()?;
+    let root = crate::sysfs::canonicalize(&sysfs.join(nbd))?;
     let total = kernel_u64(&root.join("size"))?;
     if total == 0 {
         return Err(invalid("NBD geometry is empty"));
     }
     let mut names = vec![nbd.to_owned()];
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let name = entry?
             .file_name()
             .into_string()
@@ -244,7 +253,7 @@ fn discover_at(
     let mut devices = Vec::new();
     let mut numbers = BTreeSet::new();
     for name in names {
-        let path = sysfs.join(&name).canonicalize()?;
+        let path = crate::sysfs::canonicalize(&sysfs.join(&name))?;
         let (start, sectors) = if name == nbd {
             (0, total)
         } else {
@@ -262,14 +271,14 @@ fn discover_at(
             }
             (start, sectors)
         };
-        if std::fs::read_dir(path.join("holders"))?
+        if crate::sysfs::list(&path.join("holders"))?
             .next()
             .transpose()?
             .is_some()
         {
             return Err(invalid("LVM candidate already has a kernel holder"));
         }
-        let number = device_number(&std::fs::read_to_string(path.join("dev"))?)?;
+        let number = device_number(&crate::sysfs::read(&path.join("dev"))?)?;
         let path = format!("/dev/{name}");
         if !numbers.insert(number) || dev_number(Path::new(&path))? != number {
             return Err(invalid(
@@ -696,12 +705,21 @@ fn verify_recovery_devices(
     sysfs: &Path,
     allow_empty_reset: bool,
 ) -> io::Result<()> {
+    crate::sysfs::walk(|| verify_recovery_devices_once(record, verified, sysfs, allow_empty_reset))
+}
+
+fn verify_recovery_devices_once(
+    record: &BoundDeviceRecord,
+    verified: &VerifiedLvm,
+    sysfs: &Path,
+    allow_empty_reset: bool,
+) -> io::Result<()> {
     let nbd = record
         .device
         .strip_prefix("/dev/")
         .ok_or_else(|| invalid("invalid NBD path"))?;
     let mut actual = BTreeSet::new();
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let name = entry?
             .file_name()
             .into_string()
@@ -740,7 +758,7 @@ fn verify_recovery_devices(
         let sectors = kernel_u64(&path.join("size"))?;
         let size_matches =
             sectors == device.sectors || (allow_empty_reset && name == nbd && sectors == 0);
-        if device_number(&std::fs::read_to_string(path.join("dev"))?)? != device.number
+        if device_number(&crate::sysfs::read(&path.join("dev"))?)? != device.number
             || !size_matches
             || (name != nbd
                 && (kernel_u64(&path.join("start"))? != device.start
@@ -779,6 +797,15 @@ fn verify_mappings(
     sysfs: &Path,
     require_target: bool,
 ) -> io::Result<()> {
+    crate::sysfs::walk(|| verify_mappings_once(record, verified, sysfs, require_target))
+}
+
+fn verify_mappings_once(
+    record: &BoundDeviceRecord,
+    verified: &VerifiedLvm,
+    sysfs: &Path,
+    require_target: bool,
+) -> io::Result<()> {
     let expected_name =
         crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     let expected_uuid = crate::detach::mapper_uuid(&verified.vg_uuid, &verified.lv_uuid);
@@ -799,19 +826,19 @@ fn verify_mappings(
         })
         .collect();
     let mut found = false;
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         if !entry.file_name().as_encoded_bytes().starts_with(b"dm-") {
             continue;
         }
         let path = entry.path();
-        let name = std::fs::read_to_string(path.join("dm/name"))?;
+        let name = crate::sysfs::read(&path.join("dm/name"))?;
         if crate::detach::mapped_volume_group(name.trim()).as_deref()
             != Some(&record.attachment.vg_name)
         {
             continue;
         }
-        let actual_uuid = std::fs::read_to_string(path.join("dm/uuid"))?;
+        let actual_uuid = crate::sysfs::read(&path.join("dm/uuid"))?;
         let actual_uuid = actual_uuid.trim();
         let owned = owned.iter().any(|(mapping_name, base)| {
             let uuid_matches = actual_uuid == base.as_str()

@@ -95,6 +95,15 @@ pub(super) fn remains(
     mounts: &[u8],
     sysfs: &Path,
 ) -> io::Result<Option<String>> {
+    crate::sysfs::walk(|| remains_once(record, vg_uuid, mounts, sysfs))
+}
+
+fn remains_once(
+    record: &BoundDeviceRecord,
+    vg_uuid: &str,
+    mounts: &[u8],
+    sysfs: &Path,
+) -> io::Result<Option<String>> {
     let index = crate::probe::nbd_index(&record.device)
         .ok_or_else(|| invalid("invalid recorded NBD device"))?;
     let nbd = format!("nbd{index}");
@@ -103,14 +112,14 @@ pub(super) fn remains(
     // holders of the device and of its partitions.
     let mut mappings = Vec::new();
     let mut holders = Vec::new();
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         let name = entry
             .file_name()
             .into_string()
             .map_err(|_| invalid("invalid kernel block name"))?;
         if name == nbd || is_nbd_partition(sysfs, &name, &nbd)? {
-            for holder in std::fs::read_dir(entry.path().join("holders"))? {
+            for holder in crate::sysfs::list(&entry.path().join("holders"))? {
                 let holder = holder?
                     .file_name()
                     .into_string()
@@ -119,9 +128,9 @@ pub(super) fn remains(
             }
         }
         if name.starts_with("dm-") {
-            let uuid = std::fs::read_to_string(entry.path().join("dm/uuid"))?;
+            let uuid = crate::sysfs::read(&entry.path().join("dm/uuid"))?;
             if uuid.trim().starts_with(&owned) {
-                let number = device_number(&std::fs::read_to_string(entry.path().join("dev"))?)?;
+                let number = device_number(&crate::sysfs::read(&entry.path().join("dev"))?)?;
                 mappings.push((name, number));
             }
         }
@@ -169,7 +178,7 @@ pub(super) fn remains(
             )));
         }
         // A holder that appeared after the walk above is read here.
-        let uuid = std::fs::read_to_string(sysfs.join(holder).join("dm/uuid"))?;
+        let uuid = crate::sysfs::read(&sysfs.join(holder).join("dm/uuid"))?;
         match lvm_mapping_vg(uuid.trim()) {
             Some(vg) if vg != vg_uuid => {}
             Some(_) => {
