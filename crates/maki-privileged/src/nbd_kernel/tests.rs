@@ -567,9 +567,16 @@ fn a_malformed_identifier_or_block_size_is_refused_before_the_socket() {
             other => panic!("{identifier:?}: {other:?}"),
         }
     }
-    for block_size in [0, 256, 1000, 4097] {
+    // The attach configuration's rule: a power of two from 512 bytes
+    // through the page size, which the refusal names.
+    // SAFETY: sysconf has no preconditions.
+    let page = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    for block_size in [0, 256, 1000, 4097, 2 * page] {
         match connect(&socket, 3, block_size, IDENTIFIER) {
-            Err(NbdError::Failed(message)) => assert!(message.contains("block size"), "{message}"),
+            Err(NbdError::Failed(message)) => assert!(
+                message.contains("block size") && message.contains(&format!("512 and {page}")),
+                "{message}"
+            ),
             other => panic!("{block_size}: {other:?}"),
         }
     }

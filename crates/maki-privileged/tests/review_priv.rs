@@ -1,16 +1,14 @@
-//! Review M-006 / M-016 (pure parts, every platform): rollback derivation,
-//! NBD device binding, attach configuration and argument hygiene, and the
-//! parsers the Linux executor feeds with mountinfo, sysfs and /proc/swaps.
+//! Review M-006 / M-016 (pure parts, every platform): NBD device binding,
+//! attach configuration and argument hygiene, and the parsers the Linux
+//! executor feeds with mountinfo and sysfs.
 
 use maki_privileged::config::{
     check_abs_path, check_argument, check_uuid, parse, AttachConfig, AttachOverrides,
 };
 use maki_privileged::plan::{
-    plan_attach, plan_detach, rollback_steps, LvmIdentityPins, PlannedStep, AUTO_NBD_DEVICE,
+    plan_attach, plan_detach, LvmIdentityPins, PlannedStep, AUTO_NBD_DEVICE,
 };
-use maki_privileged::probe::{
-    choose_free_nbd, nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices,
-};
+use maki_privileged::probe::{nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices};
 use maki_privileged::verify::{
     verify_mount_device, verify_mount_identity, MountExpectation, MountObservation,
 };
@@ -344,32 +342,6 @@ fn init_sentinel_adds_a_write_step_before_verification() {
     );
 }
 
-#[test]
-fn rollback_reverses_the_executed_prefix() {
-    let plan = plan_attach(&request());
-    // Failure at verify: everything before it ran.
-    let executed: Vec<PlannedStep> = plan
-        .steps
-        .iter()
-        .take_while(|step| !matches!(step, PlannedStep::VerifyMountDevice { .. }))
-        .cloned()
-        .collect();
-    let rollback = rollback_steps(&executed);
-    let kinds: Vec<&str> = rollback.iter().map(|s| s.kind()).collect();
-    assert_eq!(kinds, ["umount", "lvm-deactivate", "nbd-disconnect"]);
-    // Failure right after nbd-connect: only the disconnect.
-    let kinds: Vec<&str> = rollback_steps(&plan.steps[..2])
-        .iter()
-        .map(|s| s.kind())
-        .collect();
-    assert_eq!(kinds, ["nbd-disconnect"]);
-    assert!(rollback_steps(&[]).is_empty());
-    assert!(
-        rollback_steps(&plan.steps[..1]).is_empty(),
-        "modprobe needs no undo"
-    );
-}
-
 // ---------- probes ----------
 
 const MOUNTINFO: &str = "\
@@ -395,17 +367,7 @@ fn mountinfo_parsing_finds_the_visible_mount_and_decodes_escapes() {
 }
 
 #[test]
-fn free_nbd_allocation_picks_the_lowest_unconnected_device() {
-    let devices = vec![
-        ("nbd0".to_string(), true),
-        ("nbd10".to_string(), false),
-        ("nbd2".to_string(), false),
-        ("nbd1".to_string(), true),
-        ("sda".to_string(), false),
-    ];
-    assert_eq!(choose_free_nbd(&devices).as_deref(), Some("/dev/nbd2"));
-    assert!(choose_free_nbd(&[("nbd0".to_string(), true)]).is_none());
-    assert!(choose_free_nbd(&[]).is_none());
+fn nbd_names_and_mount_numbers_are_parsed() {
     assert_eq!(nbd_index("/dev/nbd12"), Some(12));
     assert_eq!(nbd_index("/dev/sda"), None);
 }
@@ -575,29 +537,24 @@ fn mountinfo_parsing_exposes_the_device_number() {
 /// With the packaged default (`nbd_device` unset) the detach plan carried
 /// the auto placeholder, and the executor "allocated" the lowest free
 /// device for it: a disconnect of an unrelated device, the real one left
-/// connected. A detach must use the device recorded at attach or
-/// refuse.
+/// connected. A detach must use the device recorded at attach or refuse;
+/// the executor's refusal without a record is
+/// `a_detach_without_a_record_is_refused_before_anything_runs`.
 #[test]
-fn detach_with_an_unrecorded_auto_device_is_unresolved_and_never_allocates() {
+fn detach_on_auto_binds_the_recorded_device() {
     let mut request = request();
     request.nbd_device = AUTO_NBD_DEVICE.to_string();
     request.volume = "no-such-volume-for-this-test".to_string();
     let detach = plan_detach(&request);
-    assert!(
-        detach.unresolved_disconnect(),
-        "detach with no recorded device must be refused, not allocated"
-    );
     // Binding the device recorded at attach resolves it.
     let mut bound = detach.clone();
     bound.bind_device("/dev/nbd3");
-    assert!(!bound.unresolved_disconnect());
+    assert!(!bound.needs_device_allocation());
     assert!(bound.steps.iter().any(|s| matches!(
         s,
         PlannedStep::NbdDisconnect { device } if device == "/dev/nbd3"
     )));
-    // An attach plan connects the device it later refers to: never unresolved.
     let attach = plan_attach(&request);
-    assert!(!attach.unresolved_disconnect());
     assert!(attach.needs_device_allocation());
     // The record lives under the run directory, keyed by volume.
     let record = maki_privileged::plan::bound_device_record_path("pgdata");

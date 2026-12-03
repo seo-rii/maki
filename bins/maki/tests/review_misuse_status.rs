@@ -15,6 +15,10 @@
 //! (`maki check --deep`, the configuration forgotten) was taken for that
 //! path: `maki` tried to open a file named `--deep` and exited 1 with "No
 //! such file or directory". It is misuse too.
+//!
+//! So is a reload section the daemon does not know. `maki reload <config>
+//! --socket <socket>`, the section forgotten, sent the configuration's path
+//! to the daemon as the section and exited 1 with its refusal.
 
 #[path = "support/short_dir.rs"]
 mod short_dir;
@@ -82,6 +86,10 @@ fn malformed_options_and_approvals_exit_2_before_anything_is_read() {
         vec!["reload", config, "cache", "--max-bytes", "1", "--ttl"],
         vec!["reload", config, "cache", "--size", "1"],
         vec!["reload", "--socket", socket, "cache", "--size", "1"],
+        vec!["reload", config, "--socket", socket],
+        vec!["reload", "--socket", socket, config],
+        vec!["reload", config, "crypto"],
+        vec!["reload", "--socket", socket, "Cache"],
         vec!["volume", "takeover", config, "one", ROOT],
         vec!["volume", "takeover", config, "1", &upper],
         vec!["volume", "takeover", config, "1", "00"],
@@ -216,6 +224,8 @@ fn well_formed_commands_that_fail_still_exit_1() {
             "--ttl",
             "1s",
         ],
+        vec!["reload", "--socket", socket, "limits"],
+        vec!["reload", config, "credentials"],
         vec!["volume", "takeover", config, "1", ROOT],
         vec!["volume", "restore", config, backup, "1", ROOT, ROOT],
         vec![
@@ -294,6 +304,34 @@ fn control_command_shapes_keep_their_misuse_answers() {
         let output = maki(&args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(stderr(&output), expected, "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// A reload section the daemon does not know is named in the refusal with
+/// the sections it does, whichever target the command was given; with
+/// `--socket`, a forgotten section leaves the configuration's path there.
+#[test]
+fn an_unknown_reload_section_is_refused_with_the_known_ones() {
+    let dir = short_dir::tempdir().unwrap();
+    let config = dir.path().join("missing.toml");
+    let config = config.to_str().unwrap();
+    let socket = dir.path().join("missing.sock");
+    let socket = socket.to_str().unwrap();
+    let sections = "cache, retry, circuit-breaker, batch, limits, timeouts, \
+                    semaphores, endpoints, credentials";
+    for (args, section) in [
+        (vec!["reload", config, "--socket", socket], config),
+        (vec!["reload", "--socket", socket, config], config),
+        (vec!["reload", config, "crypto"], "crypto"),
+    ] {
+        let output = maki(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            format!("error: reload: unknown section {section:?}; the sections are {sections}\n"),
+            "{args:?}"
+        );
         assert!(output.stdout.is_empty(), "{args:?}");
     }
 }

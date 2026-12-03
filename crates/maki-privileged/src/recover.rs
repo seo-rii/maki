@@ -1,6 +1,15 @@
-//! Recovery authorization lives in root-controlled state, independent of reads
-//! from a filesystem whose NBD server has died. All observations below are
-//! kernel metadata; none opens a file on the mounted volume.
+//! Disconnected recovery: the attachment whose recorded NBD device shows no
+//! connection. Its authorization lives in root-controlled state, never in
+//! reads from the volume. All observations below are kernel metadata; none
+//! opens a file on the mounted volume.
+//!
+//! A filesystem whose NBD server has died does not come here: the kernel
+//! keeps a connection's `backend` and `pid` while anything holds the device
+//! open, a mount or an LV mapping above all, so its device still shows the
+//! connection and cleanup takes the detach path. What [`execute`] reaches
+//! on the kernels read and run is a device with nothing of the attachment
+//! left on it, and it only retires the record; its unmount and deactivation
+//! are kept for the states outside that (see there).
 
 use std::io;
 use std::path::Path;
@@ -60,18 +69,15 @@ impl RecoveryProof {
     }
 
     /// The VG UUID that every recorded mapping's device-mapper uuid
-    /// (`LVM-<VG UUID><LV UUID>[-suffix]`) carries, without dashes. `None`
+    /// (`LVM-<VG UUID><LV UUID>[-suffix]`, read by
+    /// [`crate::detach::lvm_dm_uuid`]) carries, without dashes. `None`
     /// unless the proof has a mapping and all of them agree.
     pub(super) fn vg_uuid(&self) -> Option<String> {
         let mut uuids = self
             .nodes
             .iter()
             .filter_map(|node| node.dm_uuid.as_deref())
-            .map(|uuid| {
-                uuid.strip_prefix("LVM-")
-                    .and_then(|identity| identity.get(..32))
-                    .filter(|vg| vg.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-            });
+            .map(|uuid| crate::detach::lvm_dm_uuid(uuid).map(|parts| parts.vg));
         let first = uuids.next()??;
         uuids
             .all(|uuid| uuid == Some(first))
@@ -593,6 +599,22 @@ fn absent_backend(record: &BoundDeviceRecord, system: &impl System) -> Result<()
     }
 }
 
+/// Recover `plan`'s attachment, whose device shows no connection.
+///
+/// On the kernels the project has read and run, such a device has no mount
+/// or mapping of it left: the kernel keeps `backend` and `pid` while
+/// anything holds the device open, so the first observation finds nothing
+/// and the record is retired, which is all that cleanup's disconnected path
+/// normally does (the privileged runner reaches it only by disconnecting the
+/// device and then unmounting and removing the mapping by hand). The
+/// unmount and deactivation arms below are kept, under the same checks, for
+/// the states outside that, a mount or mapping left after the connection
+/// went: a mapping whose table an operator replaced (`dmsetup wipe_table`),
+/// so that it no longer holds the device, or a kernel that behaves otherwise
+/// than the driver that was read. For an activation intent the scoped
+/// deactivation cannot work there, since LVM reads the VG from the device
+/// nothing serves any more; when it ends without effect the refusal is the
+/// one the connected path gives.
 pub(super) fn execute(
     plan: &Plan,
     state: &TrustedState,
@@ -620,6 +642,9 @@ pub(super) fn execute(
             "recovery plan is not the detach plan of the trusted attachment",
         ));
     }
+    // Whether the last pass ran the intent's scoped deactivation, which can
+    // exit 0 without effect (a `--select` over a PV LVM cannot read).
+    let mut deactivated_intent = false;
     for attempt in 0..4 {
         if let Some(identifier) = backend_other_than_recorded(&record, system)? {
             // Found on entry, the device is another connection's: the record
@@ -637,6 +662,12 @@ pub(super) fn execute(
                 mountpoint: record.attachment.mountpoint.clone(),
             }
         } else if observed.vg_active {
+            if deactivated_intent {
+                return Err(super::intent_deactivation_refused(
+                    &record,
+                    "left its mapping active",
+                ));
+            }
             PlannedStep::LvmDeactivate {
                 vg_name: record.attachment.vg_name.clone(),
             }
@@ -656,7 +687,8 @@ pub(super) fn execute(
         // original record; a retry observes which upper layers remain.
         match (&step, &record.recovery_intent) {
             (PlannedStep::LvmDeactivate { .. }, Some(intent)) => {
-                system.recover_deactivate_lvm(&record, intent.verified())?
+                system.recover_deactivate_lvm(&record, intent.verified())?;
+                deactivated_intent = true;
             }
             (PlannedStep::LvmDeactivate { .. }, None) => {
                 super::run_recorded_lvm(system, &step, &record)?
@@ -887,5 +919,36 @@ mod recorded_scope_tests {
         ] {
             assert!(lvm_preflight::recorded_scope(&record(nodes)).is_err());
         }
+    }
+
+    /// A mapping uuid names its VG only in the form LVM gives it, the form
+    /// the displaced-record check reads too: one cut short after the VG
+    /// UUID, or with a suffix LVM never writes, names none.
+    #[test]
+    fn a_proof_names_its_vg_uuid_only_in_lvms_own_form() {
+        for uuid in [
+            format!("LVM-{VG}"),
+            format!("LVM-{VG}{}", &LV[..31]),
+            format!("LVM-{VG}{LV}x"),
+            format!("LVM-{VG}{LV}-"),
+            format!("LVM-{VG}{LV}-t data"),
+        ] {
+            let mut mapping = node("dm-0", Some("vg_maki_pg-data"), &["nbd3"]);
+            mapping.dm_uuid = Some(uuid.clone());
+            let proven = record(vec![mapping, node("nbd3", None, &[])]);
+            assert_eq!(proven.recovery.as_ref().unwrap().vg_uuid(), None, "{uuid}");
+            assert!(lvm_preflight::recorded_scope(&proven).is_err(), "{uuid}");
+        }
+        let mut internal = node("dm-1", Some("vg_maki_pg-pool_tdata"), &["nbd3"]);
+        internal.dm_uuid = Some(format!("LVM-{VG}{LV}-tdata"));
+        let proven = record(vec![
+            node("dm-0", Some("vg_maki_pg-data"), &["nbd3"]),
+            internal,
+            node("nbd3", None, &[]),
+        ]);
+        assert_eq!(
+            proven.recovery.as_ref().unwrap().vg_uuid().as_deref(),
+            Some(VG)
+        );
     }
 }

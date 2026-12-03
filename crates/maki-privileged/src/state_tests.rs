@@ -435,7 +435,12 @@ impl PausedChild {
         let (mut forked, forked_writer) = std::io::pipe().unwrap();
         let (resume_reader, resume) = std::io::pipe().unwrap();
         let parent_end = resume.as_raw_fd();
-        let mut command = std::process::Command::new("/bin/true");
+        // The child runs this test binary again, asking for a test no test is
+        // named: it exits at once and successfully, on any host.
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "paused child: no test has this name"])
+            .stdout(std::process::Stdio::null());
         // SAFETY: the hook runs in the forked child before `exec` and only
         // closes, writes and reads pipe descriptors; it allocates nothing.
         unsafe {

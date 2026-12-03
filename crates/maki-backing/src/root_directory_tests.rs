@@ -3,7 +3,7 @@
 
 use super::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -148,4 +148,226 @@ fn readonly_existing_filesystem_does_not_require_a_sync_barrier() {
         panic!("read-only existing filesystem must not require directory fsync")
     })
     .unwrap();
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct CapabilityData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const CAP_DAC_OVERRIDE: u32 = 1;
+
+fn thread_capabilities(set: Option<&[CapabilityData; 2]>) -> io::Result<[CapabilityData; 2]> {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    // pid 0 names the calling thread.
+    let mut header = Header {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let mut data = set.copied().unwrap_or_default();
+    let call = if set.is_some() {
+        libc::SYS_capset
+    } else {
+        libc::SYS_capget
+    };
+    // SAFETY: both pointers reference live, correctly laid out structures
+    // for the duration of the call; capget writes two data words.
+    if unsafe { libc::syscall(call, &mut header, data.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(data)
+}
+
+/// Clears CAP_DAC_OVERRIDE from the calling thread's effective set until
+/// the guard drops, so mode bits apply to a root run too. Credentials are
+/// per thread, and libtest runs each test on a thread of its own.
+struct WithoutDacOverride([CapabilityData; 2]);
+
+impl WithoutDacOverride {
+    fn new() -> Self {
+        let saved = thread_capabilities(None).unwrap();
+        let mut reduced = saved;
+        reduced[0].effective &= !(1 << CAP_DAC_OVERRIDE);
+        thread_capabilities(Some(&reduced)).unwrap();
+        Self(saved)
+    }
+}
+
+impl Drop for WithoutDacOverride {
+    fn drop(&mut self) {
+        let _ = thread_capabilities(Some(&self.0));
+    }
+}
+
+/// The documented deployment: root makes the volume directory in a parent
+/// the daemon user may read but not write (`/var/lib/maki`, `root:maki
+/// 0750`), and nothing else syncs that parent. The root's own name must be
+/// made durable by the opener all the same.
+#[test]
+fn the_directory_holding_the_root_name_is_synced_although_it_cannot_be_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("read-only-parent");
+    let root = parent.join("volume");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut synced = Vec::new();
+    let result = {
+        let _unprivileged = WithoutDacOverride::new();
+        assert!(!writable_directory(&File::open(&parent).unwrap()).unwrap());
+        Directory::new_with_sync(&root, |file| {
+            synced.push(path(file));
+            file.sync_all()
+        })
+    };
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert_eq!(synced.first(), Some(&root));
+    assert!(
+        synced.contains(&parent),
+        "the parent holding the root's name was not synced: {synced:?}"
+    );
+}
+
+const FS_IMMUTABLE_FL: libc::c_int = 0x10;
+
+fn set_immutable(path: &Path, immutable: bool) -> io::Result<()> {
+    let file = File::open(path)?;
+    let mut flags: libc::c_int = 0;
+    // SAFETY: the descriptor is open and both ioctls access one c_int.
+    unsafe {
+        if libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if immutable {
+            flags |= FS_IMMUTABLE_FL;
+        } else {
+            flags &= !FS_IMMUTABLE_FL;
+        }
+        if libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Clears the immutable flag again on drop.
+struct Immutable(PathBuf);
+
+impl Drop for Immutable {
+    fn drop(&mut self) {
+        let _ = set_immutable(&self.0, false);
+    }
+}
+
+/// An immutable ancestor (`chattr +i`, kept so that volume directories are
+/// not removed or renamed) answers the write probe EPERM. Nothing could be
+/// created in it, so it owes no barrier and must not fail the open of the
+/// writable root below it; the root's own parent is still synced.
+#[test]
+fn an_immutable_ancestor_does_not_fail_the_open_of_a_writable_root() {
+    const TEST: &str = "an_immutable_ancestor_does_not_fail_the_open_of_a_writable_root";
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("{TEST}: skipped: setting the immutable flag needs root");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    let parent = top.join("parent");
+    let root = parent.join("volume");
+    fs::create_dir_all(&root).unwrap();
+    for immutable in [&top, &parent] {
+        if let Err(error) = set_immutable(immutable, true) {
+            eprintln!("{TEST}: skipped: the filesystem refuses the immutable flag ({error})");
+            let _ = set_immutable(&top, false);
+            return;
+        }
+    }
+    let _top = Immutable(top.clone());
+    let _parent = Immutable(parent.clone());
+    let mut synced = Vec::new();
+    Directory::new_with_sync(&root, |file| {
+        synced.push(path(file));
+        file.sync_all()
+    })
+    .expect("an immutable ancestor is not writable, not an error");
+    assert_eq!(synced.first(), Some(&root));
+    assert!(synced.contains(&parent), "{synced:?}");
+    assert!(!synced.contains(&top), "{synced:?}");
+}
+
+static INTERRUPTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn count_interruption(_: libc::c_int) {
+    INTERRUPTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The syscall a thread of this process is blocked in, if any.
+fn blocked_syscall(tid: libc::pid_t) -> Option<libc::c_long> {
+    let text = fs::read_to_string(format!("/proc/self/task/{tid}/syscall")).ok()?;
+    text.split_whitespace().next()?.parse().ok()
+}
+
+/// `openat` answers EINTR when a signal whose handler was installed without
+/// SA_RESTART interrupts a blocking open (a FIFO here; a FUSE-style backing
+/// in practice). Like std's `File::open`, the wrapper opens again instead of
+/// failing the operation.
+#[test]
+fn an_open_interrupted_by_a_signal_is_retried() {
+    let temp = tempfile::tempdir().unwrap();
+    let fifo = temp.path().join("fifo");
+    let fifo_name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the path is NUL terminated.
+    assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+    // SAFETY: the handler only touches an atomic; SA_RESTART is left out so
+    // the interrupted open returns EINTR.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = count_interruption as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        assert_eq!(
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+            0
+        );
+    }
+    let directory = File::open(temp.path()).unwrap();
+    let (tid_sender, tid) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        // SAFETY: gettid has no preconditions and cannot fail.
+        let tid_value = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+        // SAFETY: pthread_self has no preconditions.
+        tid_sender
+            .send((tid_value, unsafe { libc::pthread_self() }))
+            .unwrap();
+        open_at(&directory, c"fifo", libc::O_RDONLY)
+    });
+    let (tid, thread) = tid.recv().unwrap();
+    // Interrupt the open while it is blocked waiting for a writer.
+    while blocked_syscall(tid) != Some(libc::SYS_openat) {
+        std::thread::yield_now();
+    }
+    let before = INTERRUPTIONS.load(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: the thread is alive: it is blocked in openat.
+    assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR2) }, 0);
+    while INTERRUPTIONS.load(std::sync::atomic::Ordering::SeqCst) == before {
+        std::thread::yield_now();
+    }
+    // Either the open fails with EINTR or it blocks in openat again.
+    while !reader.is_finished() && blocked_syscall(tid) != Some(libc::SYS_openat) {
+        std::thread::yield_now();
+    }
+    // A writer completes a blocked open; with no reader left it gets ENXIO.
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo);
+    let opened = reader.join().unwrap();
+    opened.expect("an interrupted open is retried, not failed with EINTR");
+    writer.unwrap();
 }

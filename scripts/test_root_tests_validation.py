@@ -65,8 +65,6 @@ NOT_ROOT_ONLY = {
         "privilege as an argument and never asks for its own",
     "crates/maki-backing/src/creation_owner_tests.rs":
         "two cases skip as root, which may give files away; the others use the running user",
-    "crates/maki-backing/src/root_directory_tests.rs":
-        "one case skips as root, which DAC cannot deny",
     "crates/maki-crypto-local/tests/review_keysource.rs":
         "one case skips as root, which reads any file",
     "crates/maki-privileged/tests/regression_mount_target.rs":

@@ -15,7 +15,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{check_abs_path, check_instance_name, check_lvm_name, check_uuid};
-use crate::plan::{AttachmentIdentity, BOUND_DEVICE_RECORD_DIR};
+use crate::plan::{AttachmentIdentity, ATTACH_LOCK_FILE, BOUND_DEVICE_RECORD_DIR};
 use crate::probe::nbd_index;
 
 const CONFIG_MAX_BYTES: u64 = 64 * 1024;
@@ -316,14 +316,14 @@ impl TrustedState {
     fn lock_error(&self, error: io::Error) -> io::Error {
         named(
             "attach lock",
-            &self.path.join("attach.lock"),
+            &self.path.join(ATTACH_LOCK_FILE),
             self.owner,
             error,
         )
     }
 
     fn lock_file(&self) -> io::Result<File> {
-        let name = CString::new("attach.lock").unwrap();
+        let name = CString::new(ATTACH_LOCK_FILE).unwrap();
         openat(&self.directory, &name, libc::O_RDWR | libc::O_CREAT, 0o600)
             .and_then(|file| private_regular_file(&file, self.owner).map(|()| file))
             .map_err(|error| self.lock_error(error))
@@ -336,7 +336,7 @@ impl TrustedState {
     /// later helper then creates and locks a new one at once, while this one
     /// is granted the lock on the removed inode once its holder lets go.
     fn still_named(&self, lock: &StateLock) -> io::Result<bool> {
-        let name = CString::new("attach.lock").unwrap();
+        let name = CString::new(ATTACH_LOCK_FILE).unwrap();
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a valid directory descriptor, a NUL-terminated name and
         // initialized storage; the name is not followed if it is a link.
@@ -465,7 +465,7 @@ impl TrustedState {
 
     /// Verification joins the same exclusive lock without creating a file.
     pub fn lock_existing(&self) -> io::Result<StateLock> {
-        let name = CString::new("attach.lock").unwrap();
+        let name = CString::new(ATTACH_LOCK_FILE).unwrap();
         self.take_named(None, || {
             let file = openat(&self.directory, &name, libc::O_RDONLY | libc::O_NOATIME, 0)
                 .and_then(|file| private_regular_file(&file, self.owner).map(|()| file))

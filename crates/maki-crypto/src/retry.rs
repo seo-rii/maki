@@ -53,6 +53,9 @@ struct BudgetState {
     // Low component of the compensated credit: tokens + compensation.
     compensation: f64,
     last_probe: Duration,
+    /// The endpoint's circuit closed and no failure has been charged to it
+    /// since: a retry that spent a token and succeeded gets it back.
+    recovering: bool,
 }
 
 impl BudgetState {
@@ -70,11 +73,31 @@ impl BudgetState {
         self.tokens = total;
     }
 
+    /// Earn `amount`, holding at most `burst` tokens.
+    fn credit(&mut self, amount: f64, burst: u32) {
+        self.add_tokens(amount);
+        let cap = f64::from(burst);
+        if self.has_tokens(cap) {
+            self.tokens = cap;
+            // Clipped credit must not reappear after the bucket is spent.
+            self.compensation = 0.0;
+        }
+    }
+
     fn has_tokens(&self, amount: f64) -> bool {
         // At an exact rounded boundary, a negative compensation means the
         // actual credit is still below it. Never round up eligibility.
         self.tokens > amount || (self.tokens == amount && self.compensation >= 0.0)
     }
+}
+
+/// What admitted a retry ([`RetryBudget::admit_retry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAdmission {
+    /// It spent a token.
+    Token,
+    /// The bucket was empty; the minimum probe rate let it through.
+    Probe,
 }
 
 /// Token-bucket retry budget.
@@ -105,6 +128,7 @@ impl RetryBudget {
                 tokens: 0.0,
                 compensation: 0.0,
                 last_probe: now,
+                recovering: false,
             }),
         }
     }
@@ -114,33 +138,72 @@ impl RetryBudget {
         if !self.config.retry_ratio.is_finite() || self.config.retry_ratio <= 0.0 {
             return;
         }
-        let mut state = self.state.lock();
-        state.add_tokens(self.config.retry_ratio);
-        let cap = f64::from(self.config.burst);
-        if state.has_tokens(cap) {
-            state.tokens = cap;
-            // Clipped credit must not reappear after the bucket is spent.
-            state.compensation = 0.0;
-        }
+        self.state
+            .lock()
+            .credit(self.config.retry_ratio, self.config.burst);
     }
 
     /// May a retry be sent now? Consumes a token, or falls back to the
     /// minimum probe rate when the bucket is empty.
     pub fn allow_retry(&self) -> bool {
+        self.admit_retry().is_some()
+    }
+
+    /// [`allow_retry`](Self::allow_retry), saying what admitted the retry,
+    /// for [`retry_succeeded`](Self::retry_succeeded).
+    pub fn admit_retry(&self) -> Option<RetryAdmission> {
         let mut state = self.state.lock();
         if state.has_tokens(1.0) {
             state.add_tokens(-1.0);
-            return true;
+            return Some(RetryAdmission::Token);
         }
-        let Some(interval) = self.probe_interval else {
-            return false;
-        };
+        let interval = self.probe_interval?;
         let now = self.clock.now();
         if now.saturating_sub(state.last_probe) >= interval {
             state.last_probe = now;
-            return true;
+            return Some(RetryAdmission::Probe);
         }
-        false
+        None
+    }
+
+    /// The endpoint's circuit closed: its half-open probes succeeded. Fill
+    /// the bucket, so that operations stalled through the outage, which
+    /// earn nothing because their first attempts are behind them, are not
+    /// left to the minimum probe rate (one each per probe interval) once
+    /// the endpoint serves again. Until the next
+    /// [`note_failure`](Self::note_failure), a retry that spent a token and
+    /// succeeded gets it back ([`retry_succeeded`](Self::retry_succeeded)).
+    /// A budget that earns nothing (`retry_ratio` 0, negative or not
+    /// finite) holds no tokens to give: its retries stay at the minimum
+    /// probe rate, as configured.
+    pub fn refill(&self) {
+        if !self.config.retry_ratio.is_finite() || self.config.retry_ratio <= 0.0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.tokens = f64::from(self.config.burst);
+        state.compensation = 0.0;
+        state.recovering = true;
+    }
+
+    /// A failure was charged to the endpoint: retries are paid for again.
+    pub fn note_failure(&self) {
+        self.state.lock().recovering = false;
+    }
+
+    /// A retry this budget admitted succeeded. Between a
+    /// [`refill`](Self::refill) and the next failure, a retry that spent a
+    /// token returns it, so the bucket limits only retries that fail; at
+    /// any other time, and for a minimum-rate probe, this changes nothing.
+    pub fn retry_succeeded(&self, admission: RetryAdmission) {
+        if admission != RetryAdmission::Token {
+            return;
+        }
+        let mut state = self.state.lock();
+        if !state.recovering {
+            return;
+        }
+        state.credit(1.0, self.config.burst);
     }
 
     pub fn tokens(&self) -> f64 {

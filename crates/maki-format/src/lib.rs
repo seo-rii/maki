@@ -45,6 +45,13 @@ pub mod layout {
     pub const CHECKPOINT_DIR: &str = "checkpoint";
     /// The journal writer's fdatasync high-water mark (see `journal::DurableMark`).
     pub const JOURNAL_DURABLE_MARK: &str = "journal/durable-mark";
+    /// The two copies of the required acknowledgement horizon (see
+    /// `durable_proof`).
+    pub const DURABLE_PROOF_A: &str = "journal/durable-proof.a";
+    pub const DURABLE_PROOF_B: &str = "journal/durable-proof.b";
+    /// The two copies of the checkpoint state (see `checkpoint`).
+    pub const CHECKPOINT_STATE_A: &str = "checkpoint/state.a";
+    pub const CHECKPOINT_STATE_B: &str = "checkpoint/state.b";
 
     /// Every volume metadata file at the root of the backing except
     /// [`VOLUME_LOCK`]. Volume creation refuses a root that holds any of

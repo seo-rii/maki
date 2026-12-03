@@ -145,7 +145,7 @@ impl Drop for Watch {
 
 pub(super) fn provider() -> WsCryptoProvider {
     WsCryptoProvider::new(WsProviderSpec {
-        url: "ws://unused.invalid/".into(),
+        url: "ws://127.0.0.1:9/".into(),
         capabilities: CryptoCapabilities {
             provider_id: "decoded-response-test".into(),
             crypto_compatibility_id: "decoded-response-test".into(),

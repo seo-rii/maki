@@ -3,9 +3,9 @@
 //!
 //! Review M-016: an attach may leave the NBD device unassigned
 //! ([`AUTO_NBD_DEVICE`]); the executor allocates a free device under the
-//! attach lock and binds it into the plan before running it. Every plan can
-//! be rolled back: [`rollback_steps`] derives the compensating steps for the
-//! prefix that already ran, in reverse order.
+//! attach lock and binds it into the plan before running it. A plan holds
+//! no rollback: the executor undoes a failed attach from what it observes
+//! on the host, not from the steps that ran.
 
 use std::fmt;
 
@@ -163,25 +163,13 @@ impl PlannedStep {
         }
     }
 
-    /// Replace the auto-allocation placeholder with a concrete device.
-    fn bind_device(&mut self, device: &str) {
-        let fields: [&mut String; 1] = match self {
-            PlannedStep::NbdConnect { device: d, .. }
-            | PlannedStep::SetBlockSize { device: d, .. }
-            | PlannedStep::NbdDisconnect { device: d }
-            | PlannedStep::VerifyMountDevice { nbd_device: d, .. }
-            | PlannedStep::VerifyMountIdentity { nbd_device: d, .. } => [d],
-            _ => return,
-        };
-        for field in fields {
-            if field == AUTO_NBD_DEVICE {
-                *field = device.to_string();
-            }
-        }
-    }
-
-    /// Replace the device `from` with `to` wherever the step names it.
-    fn rebind_device(&mut self, from: &str, to: &str) {
+    /// The NBD device the step acts on or checks, which binding sets: the
+    /// one list of the steps that name a device. `LvExtend` is not on it:
+    /// a grow never allocates or binds a device (its plan may keep
+    /// [`AUTO_NBD_DEVICE`]), the executor compares the field with the
+    /// trusted record before anything runs, and the command it runs is
+    /// built from that record.
+    pub fn device(&self) -> Option<&str> {
         match self {
             PlannedStep::NbdConnect { device, .. }
             | PlannedStep::SetBlockSize { device, .. }
@@ -191,8 +179,32 @@ impl PlannedStep {
             }
             | PlannedStep::VerifyMountIdentity {
                 nbd_device: device, ..
-            } if device == from => *device = to.to_string(),
-            _ => {}
+            } => Some(device),
+            _ => None,
+        }
+    }
+
+    /// [`Self::device`], to be bound: the same steps, next to it so that
+    /// the two lists change together.
+    fn device_mut(&mut self) -> Option<&mut String> {
+        match self {
+            PlannedStep::NbdConnect { device, .. }
+            | PlannedStep::SetBlockSize { device, .. }
+            | PlannedStep::NbdDisconnect { device }
+            | PlannedStep::VerifyMountDevice {
+                nbd_device: device, ..
+            }
+            | PlannedStep::VerifyMountIdentity {
+                nbd_device: device, ..
+            } => Some(device),
+            _ => None,
+        }
+    }
+
+    /// Replace the device `from` with `to` wherever the step names it.
+    fn rebind_device(&mut self, from: &str, to: &str) {
+        if let Some(device) = self.device_mut().filter(|device| *device == from) {
+            *device = to.to_string();
         }
     }
 
@@ -401,41 +413,16 @@ impl From<&GrowRequest> for AttachmentIdentity {
 }
 
 impl Plan {
-    /// True when the plan would disconnect a device it never connected and
-    /// does not know: a detach with the device still on `auto` and no
-    /// record from the attach. Allocating "a free device" here would
-    /// disconnect the wrong one (O-02); the executor refuses such a plan.
-    pub fn unresolved_disconnect(&self) -> bool {
-        let connects = self
-            .steps
-            .iter()
-            .any(|s| matches!(s, PlannedStep::NbdConnect { .. }));
-        !connects
-            && self.steps.iter().any(
-                |s| matches!(s, PlannedStep::NbdDisconnect { device } if device == AUTO_NBD_DEVICE),
-            )
-    }
-
     /// True if any step still refers to [`AUTO_NBD_DEVICE`].
     pub fn needs_device_allocation(&self) -> bool {
-        self.steps.iter().any(|s| {
-            matches!(
-                s,
-                PlannedStep::NbdConnect { device, .. }
-                | PlannedStep::SetBlockSize { device, .. }
-                | PlannedStep::NbdDisconnect { device }
-                | PlannedStep::VerifyMountDevice { nbd_device: device, .. }
-                | PlannedStep::VerifyMountIdentity { nbd_device: device, .. }
-                if device == AUTO_NBD_DEVICE
-            )
-        })
+        self.steps
+            .iter()
+            .any(|step| step.device() == Some(AUTO_NBD_DEVICE))
     }
 
     /// Bind an allocated device into every placeholder.
     pub fn bind_device(&mut self, device: &str) {
-        for step in &mut self.steps {
-            step.bind_device(device);
-        }
+        self.rebind_device(AUTO_NBD_DEVICE, device);
     }
 
     /// Move a plan bound to the allocated device `from` to the device `to`:
@@ -518,6 +505,11 @@ pub fn bound_device_record_path(volume: &str) -> std::path::PathBuf {
 /// Directory of the per-volume bound-device records.
 pub const BOUND_DEVICE_RECORD_DIR: &str = "/run/maki-attach";
 
+/// The attach lock's name in [`BOUND_DEVICE_RECORD_DIR`]: it serializes
+/// attach helpers system-wide (device allocation and connect), and a
+/// provisioning procedure that connects devices itself holds it too.
+pub const ATTACH_LOCK_FILE: &str = "attach.lock";
+
 /// A detach never allocates a device: with the device on `auto`, the
 /// executor resolves the trusted record under the attach lock. Plan
 /// rendering never reads runtime state or trusts a device-only record.
@@ -576,27 +568,4 @@ pub fn plan_grow(request: &GrowRequest) -> Plan {
         attachment: Some(request.into()),
         steps,
     }
-}
-
-/// Compensating steps for an already-executed prefix, newest first: a
-/// mount is unmounted, an activated VG deactivated, a connected NBD device
-/// disconnected. Steps without side effects that outlive a failure (module
-/// load, block-size hint, sentinel, verification, growth) have none.
-pub fn rollback_steps(executed: &[PlannedStep]) -> Vec<PlannedStep> {
-    executed
-        .iter()
-        .rev()
-        .filter_map(|step| match step {
-            PlannedStep::MountXfs { mountpoint, .. } => Some(PlannedStep::Umount {
-                mountpoint: mountpoint.clone(),
-            }),
-            PlannedStep::LvmActivate { vg_name } => Some(PlannedStep::LvmDeactivate {
-                vg_name: vg_name.clone(),
-            }),
-            PlannedStep::NbdConnect { device, .. } => Some(PlannedStep::NbdDisconnect {
-                device: device.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
 }

@@ -275,7 +275,7 @@ async fn allocation_map_fallback_never_reads_checkpointed_data_as_zeros() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let store = SlotStore::open(backing.clone() as Arc<dyn Backing>, geometry()).unwrap();
     assert!(
-        store.repaired_allocations().is_empty(),
+        store.repaired_allocations() == 0,
         "checkpoint did not persist the repaired allocation maps"
     );
 }
@@ -347,7 +347,7 @@ async fn deep_check_reports_allocation_repair_and_idle_checkpoint_persists_it() 
         tokio::time::sleep(Duration::from_millis(20)).await;
         let store = SlotStore::open(backing.clone() as Arc<dyn Backing>, geometry()).unwrap();
         assert!(
-            store.repaired_allocations().is_empty(),
+            store.repaired_allocations() == 0,
             "seed {seed}: idle checkpoint did not persist"
         );
         // Two valid copies are not yet the repair: both must list the unit
@@ -533,7 +533,7 @@ fn spare_map_with_wrong_geometry_does_not_suppress_slot_repair() {
         file.write_at(0, &bytes).unwrap();
     }
     let mut slots = SlotStore::open(backing.clone(), geometry()).unwrap();
-    assert_eq!(slots.repaired_allocations(), &[1]);
+    assert_eq!(slots.repaired_allocations(), 1);
     slots.persist_allocations().unwrap();
     drop(slots);
     let slots = SlotStore::open(backing, geometry()).unwrap();

@@ -118,6 +118,11 @@ This installs `maki`, `maki-attach`, `maki-check`, the nbdkit plugin at
 | `/run/maki-control/` | `root:maki-admin 0750` | Administrative control sockets |
 | `/run/maki-attach/` | `root:root 0700` | Trusted attachment records |
 
+The package does not contain the `maki-witness` server of the experimental
+remote rollback mode, only its client side; the
+[remote witness guide](../remote-witness-service.md) says how to build and run
+it.
+
 Make sure the kernel module is available now and after reboot:
 
 ```bash

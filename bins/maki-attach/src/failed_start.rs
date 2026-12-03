@@ -16,12 +16,8 @@ use maki_privileged::config::AttachConfig;
 use maki_privileged::plan::Plan;
 #[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::process::Command;
 #[cfg(any(target_os = "linux", test))]
-use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The rollback's time limits: how long the hook waits for processes the
 /// failed start left in the unit's control group, then for its turn on the
@@ -42,6 +38,15 @@ const SETTLE_WAIT: Duration = Duration::from_secs(15);
 const LOCK_WAIT: Duration = Duration::from_secs(40);
 #[cfg(any(target_os = "linux", test))]
 const COMMAND_BUDGET: Duration = Duration::from_secs(30);
+/// How long each of the hook's two `systemctl` calls may take, the look at
+/// the start job and the request to queue the coordinator, before it is
+/// ended. Both come before the rollback and count against the same stop
+/// timeout; a manager that does not answer in time leaves the hook's error.
+#[cfg(any(target_os = "linux", test))]
+const MANAGER_CALL: Duration = Duration::from_secs(10);
+/// How often the settle wait reads the unit's control group again.
+#[cfg(any(target_os = "linux", test))]
+const SETTLE_POLL: Duration = Duration::from_millis(100);
 
 fn failed_main_process(result: Option<&str>, code: Option<&str>, status: Option<&str>) -> bool {
     if !matches!(
@@ -142,16 +147,51 @@ fn unit_settled(unit: &str, wait: Duration) -> bool {
     else {
         return false;
     };
-    let started = Instant::now();
+    settles(
+        wait,
+        || {
+            std::fs::read_to_string(&listing)
+                .ok()
+                .and_then(|text| other_processes(&text, std::process::id()))
+        },
+        &mut RealClock,
+    )
+}
+
+/// The clock of the settle wait; the tests give it a manual one.
+#[cfg(any(target_os = "linux", test))]
+trait SettleClock {
+    fn now(&self) -> Instant;
+    fn sleep(&mut self, duration: Duration);
+}
+
+#[cfg(target_os = "linux")]
+struct RealClock;
+
+#[cfg(target_os = "linux")]
+impl SettleClock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Whether `others`, a look at the control group (see [`other_processes`]),
+/// finds no other process within `wait`. A look that cannot tell ends the
+/// wait unsettled at once.
+#[cfg(any(target_os = "linux", test))]
+fn settles(
+    wait: Duration,
+    mut others: impl FnMut() -> Option<bool>,
+    clock: &mut impl SettleClock,
+) -> bool {
+    let started = clock.now();
     loop {
-        let others = std::fs::read_to_string(&listing)
-            .ok()
-            .and_then(|text| other_processes(&text, std::process::id()));
-        match others {
+        match others() {
             Some(false) => return true,
-            Some(true) if started.elapsed() < wait => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            Some(true) if clock.now().duration_since(started) < wait => clock.sleep(SETTLE_POLL),
             _ => return false,
         }
     }
@@ -164,7 +204,9 @@ fn detach_plan(volume: &str, config: AttachConfig) -> Result<Plan, String> {
     match crate::verb_plan("cleanup", volume, config, &[], false) {
         Ok((_, plan)) => Ok(plan),
         Err(crate::Refusal::Invalid(reason)) => Err(reason),
-        Err(crate::Refusal::Usage) => Err("cleanup has no plan for this volume".into()),
+        Err(crate::Refusal::Usage(reason)) => {
+            Err(format!("cleanup has no plan for this volume: {reason}"))
+        }
     }
 }
 
@@ -204,9 +246,14 @@ struct LinuxHost;
 
 #[cfg(target_os = "linux")]
 impl Host for LinuxHost {
+    /// The call runs in the helper's clean environment. `--no-pager` and
+    /// output streams that are pipes, not a terminal, keep the manager's
+    /// output plain: no pager, colours or hyperlinks.
     fn start_job_running(&mut self, attach: &str) -> Result<bool, String> {
-        let jobs = Command::new("/usr/bin/systemctl")
-            .args([
+        let jobs = maki_privileged::exec::run_bounded(
+            "systemctl list-jobs",
+            "/usr/bin/systemctl",
+            &[
                 "--no-ask-password",
                 "--no-pager",
                 "--no-legend",
@@ -214,36 +261,37 @@ impl Host for LinuxHost {
                 "--full",
                 "list-jobs",
                 attach,
-            ])
-            .env("LC_ALL", "C")
-            .env("SYSTEMD_COLORS", "0")
-            .env("SYSTEMD_URLIFY", "0")
-            .output()
-            .map_err(|error| format!("cannot inspect failed-start job: {error}"))?;
-        if !jobs.status.success() {
-            return Err("cannot inspect failed-start job; no recovery was queued".into());
-        }
-        let jobs = std::str::from_utf8(&jobs.stdout)
+            ],
+            MANAGER_CALL,
+        )
+        .map_err(|error| {
+            format!("cannot inspect failed-start job: {error}; no recovery was queued")
+        })?;
+        let jobs = std::str::from_utf8(&jobs)
             .map_err(|_| "invalid failed-start job response; no recovery was queued".to_string())?;
         Ok(running_start_job(jobs, attach))
     }
 
     fn schedule(&mut self, unit: &str) -> Result<(), String> {
-        let status = Command::new("/usr/bin/systemctl")
-            .args([
+        maki_privileged::exec::run_bounded(
+            "systemctl start",
+            "/usr/bin/systemctl",
+            &[
                 "--no-ask-password",
                 "--no-block",
                 "--job-mode=replace",
                 "start",
                 unit,
-            ])
-            .status()
-            .map_err(|error| format!("cannot schedule failed-start recovery: {error}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("failed-start recovery job was not accepted; inspect the stopped lifecycle".into())
-        }
+            ],
+            MANAGER_CALL,
+        )
+        .map(drop)
+        .map_err(|error| {
+            format!(
+                "failed-start recovery job was not accepted: {error}; inspect the stopped \
+                 lifecycle"
+            )
+        })
     }
 
     fn interrupted_activation(&mut self, volume: &str) -> Result<bool, String> {
@@ -395,13 +443,14 @@ pub(super) fn run(volume: &str, plan_only: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        failed_main_process, other_processes, recover, running_start_job, unit_cgroup, Host,
-        COMMAND_BUDGET, LOCK_WAIT, SETTLE_WAIT,
+        failed_main_process, other_processes, recover, running_start_job, settles, unit_cgroup,
+        Host, SettleClock, COMMAND_BUDGET, LOCK_WAIT, MANAGER_CALL, SETTLE_POLL, SETTLE_WAIT,
     };
     use maki_privileged::config::{parse, AttachConfig};
     use maki_privileged::plan::Plan;
     use std::ffi::OsString;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     const ATTACH: &str = "maki-attach@recovery-fixture.service";
 
@@ -698,13 +747,85 @@ mountpoint = "/srv/custom"
         }
     }
 
+    /// A clock that only moves when the settle wait sleeps.
+    struct ManualClock {
+        now: Instant,
+        sleeps: Vec<Duration>,
+    }
+
+    impl SettleClock for ManualClock {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn sleep(&mut self, duration: Duration) {
+            self.sleeps.push(duration);
+            self.now += duration;
+        }
+    }
+
+    fn manual_clock() -> ManualClock {
+        ManualClock {
+            now: Instant::now(),
+            sleeps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_settle_wait_ends_once_the_hook_is_alone_in_its_group() {
+        let mut clock = manual_clock();
+        let mut looks = [Some(true), Some(true), Some(true), Some(false)].into_iter();
+        assert!(settles(
+            SETTLE_WAIT,
+            || looks.next().expect("no look after the group settled"),
+            &mut clock
+        ));
+        assert_eq!(clock.sleeps, [SETTLE_POLL; 3]);
+    }
+
+    #[test]
+    fn a_group_that_never_settles_is_given_up_at_the_end_of_the_wait() {
+        let mut clock = manual_clock();
+        let started = clock.now;
+        let mut looks = 0u32;
+        assert!(!settles(
+            SETTLE_WAIT,
+            || {
+                looks += 1;
+                Some(true)
+            },
+            &mut clock
+        ));
+        let waited = clock.now - started;
+        assert!(waited >= SETTLE_WAIT, "gave up after {waited:?}");
+        assert!(waited < SETTLE_WAIT + SETTLE_POLL, "waited {waited:?}");
+        assert_eq!(looks as usize, clock.sleeps.len() + 1);
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_read_is_not_settled() {
+        let mut clock = manual_clock();
+        let mut looks = [Some(true), None].into_iter();
+        assert!(!settles(
+            SETTLE_WAIT,
+            || looks.next().expect("no look after an unreadable group"),
+            &mut clock
+        ));
+        assert_eq!(clock.sleeps, [SETTLE_POLL]);
+        let mut clock = manual_clock();
+        assert!(!settles(SETTLE_WAIT, || None, &mut clock));
+        assert!(clock.sleeps.is_empty());
+    }
+
     /// The unit's stop timeout bounds this hook. The coordinator's job
     /// timeout runs from when the hook queued it and counts the rest of the
     /// hook, the daemon's stop and the coordinator's own cleanup; when it
-    /// expires the lifecycle stays down. The hook's longest run: the settle
-    /// wait, the lock wait, the commands, and about two seconds to kill a
-    /// command the deadline ends. A quarter of the stop timeout stays for
-    /// the hook's two manager calls.
+    /// expires the lifecycle stays down. The rollback's longest run: the
+    /// settle wait, the lock wait, the commands, and about two seconds to
+    /// kill a command the deadline ends. Before it come the hook's two
+    /// manager calls, each bounded the same way, which the stop timeout
+    /// counts too; the coordinator's job exists only once the second has
+    /// queued it. Five seconds stay for starting the hook and reading its
+    /// record and configuration.
     #[test]
     fn the_rollback_budget_fits_the_packaged_timeouts() {
         let seconds = |unit: &str, key: &str| -> Option<u64> {
@@ -716,7 +837,8 @@ mountpoint = "/srv/custom"
         let recovery = include_str!("../../../packaging/systemd/maki-recover@.service");
         let daemon = include_str!("../../../packaging/systemd/maki@.service");
         let hook = (SETTLE_WAIT + LOCK_WAIT + COMMAND_BUDGET).as_secs() + 2;
-        assert!(4 * hook <= 3 * seconds(attach, "TimeoutStopSec=").unwrap());
+        let manager = 2 * (MANAGER_CALL.as_secs() + 2);
+        assert!(manager + hook + 5 <= seconds(attach, "TimeoutStopSec=").unwrap());
         // The daemon sets no stop timeout: systemd's default of 90 seconds.
         let daemon_stop = seconds(daemon, "TimeoutStopSec=").unwrap_or(90);
         let cleanup = seconds(recovery, "TimeoutStartSec=").unwrap();

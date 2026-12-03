@@ -304,3 +304,54 @@ async fn incomplete_identity_and_tls_on_plain_ws_are_configuration_errors() {
         ErrorClass::ProviderFatal
     );
 }
+
+/// A plaintext `ws://` endpoint carries block plaintext in clear, so the
+/// provider refuses one whose host is not loopback itself, as the gRPC
+/// provider does, whoever built it: configuration validation is not the
+/// only caller of the public constructors. `new` cannot refuse, so every
+/// request of such a provider fails before any I/O.
+#[tokio::test]
+async fn plaintext_ws_to_a_host_that_is_not_loopback_is_refused() {
+    let spec = |url: &str| WsProviderSpec {
+        url: url.into(),
+        capabilities: caps(),
+        timeout: Duration::from_millis(100),
+        max_frame_bytes: 1024,
+        tls: None,
+    };
+    for url in [
+        "ws://192.0.2.7:9/crypto",
+        "WS://crypto.example/crypto",
+        "ws://[2001:db8::1]:9/",
+        "ws://localhost.example:9/",
+        "ws://10.0.0.1/",
+    ] {
+        let message = match WsCryptoProvider::new_checked(spec(url)) {
+            Ok(_) => panic!("{url}: plaintext to a host that is not loopback was accepted"),
+            Err(error) => {
+                assert_eq!(error.class(), ErrorClass::ProviderFatal, "{url}: {error:?}");
+                error.to_string()
+            }
+        };
+        assert!(message.contains("only on loopback"), "{url}: {message}");
+        let error = WsCryptoProvider::new(spec(url))
+            .encrypt_batch(&ctx(), &[pt()])
+            .await
+            .unwrap_err();
+        assert_eq!(error.class(), ErrorClass::ProviderFatal, "{url}: {error:?}");
+    }
+    for url in [
+        "ws://127.0.0.1:9/",
+        "ws://127.0.0.7:9/",
+        "ws://localhost:9/",
+        "ws://LocalHost:9/",
+        "ws://[::1]:9/",
+        "wss://192.0.2.7:9/",
+        "wss://crypto.example/",
+    ] {
+        assert!(
+            WsCryptoProvider::new_checked(spec(url)).is_ok(),
+            "{url}: refused"
+        );
+    }
+}
