@@ -126,3 +126,89 @@ fn remote_rollback_sockets_respect_writer_namespaces() {
     volume.control.socket = Some(format!("{}/custom.sock", volume.backing.root));
     volume.validate().unwrap();
 }
+
+/// Each remote witness rule is refused with its own message, which names the
+/// key and no value: the section's eight-odd rules used to share one
+/// sentence, so an operator had to find the broken one by elimination.
+#[test]
+fn each_remote_witness_rule_names_the_key_it_refuses() {
+    let set = remote().replace(
+        "address = \"127.0.0.1:9443\"",
+        "addresses = [\"127.0.0.1:9443\", \"127.0.0.1:9444\"]\nstorage_identity = \"11111111-1111-4111-8111-111111111111\"",
+    );
+    let nine: Vec<String> = (0..9)
+        .map(|i| format!("\"127.0.0.1:{}\"", 9000 + i))
+        .collect();
+    let prefix = "config invalid: [backing.rollback_protection.remote] ";
+    for (section, expected) in [
+        (
+            remote().replace("address = \"127.0.0.1:9443\"", ""),
+            "requires address or addresses",
+        ),
+        (
+            set.replace("remote]\n", "remote]\naddress = \"127.0.0.1:9445\"\n"),
+            "sets both address and addresses: select exactly one",
+        ),
+        (
+            set.replace("\"127.0.0.1:9443\", \"127.0.0.1:9444\"", &nine.join(", ")),
+            "addresses lists more than 8 addresses",
+        ),
+        (
+            set.replace(
+                "storage_identity = \"11111111-1111-4111-8111-111111111111\"",
+                "",
+            ),
+            "addresses requires storage_identity",
+        ),
+        (
+            set.replace(
+                "11111111-1111-4111-8111-111111111111",
+                "00000000-0000-0000-0000-000000000000",
+            ),
+            "storage_identity must not be nil",
+        ),
+        (
+            remote().replace("127.0.0.1:9443", "witness.example.test:9443"),
+            "address must be a numeric socket address with a nonzero port",
+        ),
+        (
+            remote().replace("127.0.0.1:9443", "127.0.0.1:0"),
+            "address must be a numeric socket address with a nonzero port",
+        ),
+        (
+            set.replace("127.0.0.1:9444", "127.0.0.1:0"),
+            "addresses entry 2 must be a numeric socket address with a nonzero port",
+        ),
+        (
+            set.replace("127.0.0.1:9444", "127.0.0.1:9443"),
+            "addresses entry 2 repeats an earlier address",
+        ),
+        (
+            remote().replace("witness.example.test", "witness_1.example.test"),
+            "server_name must be a DNS name of at most 253 bytes without '_', or an IP address",
+        ),
+        (
+            remote().replace("witness.example.test", ""),
+            "server_name must be a DNS name of at most 253 bytes without '_', or an IP address",
+        ),
+        (
+            remote().replace("witness.example.test", &"a.".repeat(127)),
+            "server_name must be a DNS name of at most 253 bytes without '_', or an IP address",
+        ),
+        (
+            remote().replace("timeout_ms = 1500", "timeout_ms = 0"),
+            "timeout_ms must be in 1..=60000",
+        ),
+        (
+            remote().replace("timeout_ms = 1500", "timeout_ms = 60001"),
+            "timeout_ms must be in 1..=60000",
+        ),
+    ] {
+        let message = parse_config(&config(&section))
+            .expect("syntactically valid")
+            .validate()
+            .expect_err(&section)
+            .to_string();
+        assert_eq!(message, format!("{prefix}{expected}"), "{section}");
+    }
+}

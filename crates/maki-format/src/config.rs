@@ -44,12 +44,27 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// The only `config_schema_version` this release reads.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
 /// Parse a volume configuration.
+///
+/// An integer `config_schema_version` other than [`CONFIG_SCHEMA_VERSION`]
+/// is refused before the typed parse: every section refuses unknown keys, so
+/// a configuration written for another schema would otherwise fail at its
+/// first new key as a schema error and never name its version.
 ///
 /// TOML and schema failures expose only a fixed classification and location.
 /// Both values and unknown field names are untrusted input. Neither Display
 /// nor Debug retains the TOML error, its free-form message, or source text.
 pub fn parse_config(input: &str) -> Result<VolumeConfig, ConfigError> {
+    if let Ok(document) = input.parse::<toml::Table>() {
+        if let Some(toml::Value::Integer(version)) = document.get("config_schema_version") {
+            if *version != i64::from(CONFIG_SCHEMA_VERSION) {
+                return Err(unsupported_schema_version(*version));
+            }
+        }
+    }
     toml::from_str(input).map_err(|error| {
         let location = error
             .span()
@@ -62,6 +77,10 @@ pub fn parse_config(input: &str) -> Result<VolumeConfig, ConfigError> {
             .unwrap_or_default();
         ConfigError::Parse(format!("invalid TOML or configuration schema{location}"))
     })
+}
+
+fn unsupported_schema_version(version: i64) -> ConfigError {
+    ConfigError::Invalid(format!("unsupported config_schema_version {version}"))
 }
 
 /// `scheme://host[:port]` of an endpoint URL, for messages: userinfo, path
@@ -959,10 +978,30 @@ fn is_credential_value(value: &str) -> bool {
 /// ([`VolumeConfig::warnings`]).
 pub const HTTP_SHORT_TIMEOUT: Duration = Duration::from_millis(600);
 
+/// A remote transport `timeout` above this is accepted with a warning
+/// ([`VolumeConfig::warnings`]); the remote witness's `timeout_ms` is
+/// refused above the same bound.
+pub const LONG_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A `crypto.batch.max_wait` above this is accepted with a warning
+/// ([`VolumeConfig::warnings`]).
+pub const LONG_BATCH_WAIT: Duration = Duration::from_secs(1);
+
 impl VolumeConfig {
-    /// Settings that are valid but serve badly, one sentence each, which
-    /// `maki volume create`, `maki check` and attach report as warnings. None
-    /// of them refuses the configuration.
+    /// Settings that are valid but serve badly or do nothing, one sentence
+    /// each, which `maki volume create`, `maki check` and attach report as
+    /// warnings. None of them refuses the configuration: each attached
+    /// before its warning existed.
+    ///
+    /// `crypto.max_operation_time` under `availability_policy = "stall"`:
+    /// only `bounded-error` applies it.
+    ///
+    /// A remote transport `timeout` above [`LONG_TRANSPORT_TIMEOUT`], or a
+    /// remote provider's `crypto.batch.max_wait` above [`LONG_BATCH_WAIT`]:
+    /// durations are not bounded above, and such a value is more likely a
+    /// slipped unit (`m` for `ms`) than a choice. An unanswered call holds
+    /// its in-flight slot for the whole `timeout`, and every batch that
+    /// reaches neither target waits out `max_wait`.
     ///
     /// An HTTP `timeout` under [`HTTP_SHORT_TIMEOUT`]: the HTTP transport
     /// starts the other address family of an endpoint's host 300 ms after the
@@ -978,6 +1017,41 @@ impl VolumeConfig {
     /// load balancer's) stays valid, and aliases are not seen.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.crypto.availability_policy == AvailabilityPolicy::Stall
+            && self.crypto.max_operation_time.is_some()
+        {
+            warnings.push(
+                "[crypto] max_operation_time has no effect under availability_policy = \"stall\", \
+                 the default: provider calls are retried without a deadline; set \
+                 availability_policy = \"bounded-error\" to apply it"
+                    .to_string(),
+            );
+        }
+        let (section, timeout) = match &self.crypto.provider[..] {
+            "remote-http" => ("http", self.crypto.http.as_ref().and_then(|t| t.timeout)),
+            "remote-websocket" => (
+                "websocket",
+                self.crypto.websocket.as_ref().and_then(|t| t.timeout),
+            ),
+            "remote-grpc" => ("grpc", self.crypto.grpc.as_ref().and_then(|t| t.timeout)),
+            _ => ("", None),
+        };
+        if let Some(MakiDuration(timeout)) = timeout {
+            if timeout > LONG_TRANSPORT_TIMEOUT {
+                warnings.push(format!(
+                    "[crypto.{section}] timeout is {timeout:?}: above 60 s, a provider call that \
+                     is never answered holds its in-flight slot that long before it fails or \
+                     fails over"
+                ));
+            }
+        }
+        let max_wait = self.crypto.batch.max_wait.0;
+        if self.crypto.provider.starts_with("remote-") && max_wait > LONG_BATCH_WAIT {
+            warnings.push(format!(
+                "[crypto.batch] max_wait is {max_wait:?}: above 1 s, every batch that reaches \
+                 neither target_items nor target_bytes waits that long before it is sent"
+            ));
+        }
         let http_timeout = match (&self.crypto.provider[..], &self.crypto.http) {
             ("remote-http", Some(http)) => http.timeout,
             _ => None,
@@ -1158,11 +1232,10 @@ impl VolumeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.config_schema_version != 1 {
-            return Err(invalid(format!(
-                "unsupported config_schema_version {}",
-                self.config_schema_version
-            )));
+        if self.config_schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(unsupported_schema_version(
+                self.config_schema_version.into(),
+            ));
         }
         if self.volume.name.len() > MAX_VOLUME_NAME_BYTES {
             return Err(invalid(format!(
@@ -1205,31 +1278,71 @@ impl VolumeConfig {
                         "rollback protection selects exactly one local or remote witness",
                     ));
                 }
-                let addresses = if remote.addresses.is_empty() {
-                    std::slice::from_ref(&remote.address)
-                } else {
-                    remote.addresses.as_slice()
+                // One message per rule, naming the key and never a value
+                // (an address or name is not a credential, but the messages
+                // stay value-free like the TLS path one below).
+                let witness =
+                    |rule: &str| invalid(format!("[backing.rollback_protection.remote] {rule}"));
+                if !remote.addresses.is_empty() && !remote.address.is_empty() {
+                    return Err(witness(
+                        "sets both address and addresses: select exactly one",
+                    ));
+                }
+                if remote.addresses.is_empty() && remote.address.is_empty() {
+                    return Err(witness("requires address or addresses"));
+                }
+                if remote.addresses.len() > 8 {
+                    return Err(witness("addresses lists more than 8 addresses"));
+                }
+                if !remote.addresses.is_empty() && remote.storage_identity.is_none() {
+                    return Err(witness("addresses requires storage_identity"));
+                }
+                if remote
+                    .storage_identity
+                    .is_some_and(|identity| identity.is_nil())
+                {
+                    return Err(witness("storage_identity must not be nil"));
+                }
+                let socket_address = |address: &str| {
+                    address
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .filter(|a| a.port() != 0)
                 };
-                let mut unique = std::collections::HashSet::new();
-                if addresses.len() > 8
-                    || (!remote.addresses.is_empty() && !remote.address.is_empty())
-                    || (!remote.addresses.is_empty() && remote.storage_identity.is_none())
-                    || remote
-                        .storage_identity
-                        .is_some_and(|identity| identity.is_nil())
-                    || addresses.iter().any(|address| {
-                        address
-                            .parse::<std::net::SocketAddr>()
-                            .map_or(true, |a| a.port() == 0 || !unique.insert(a))
-                    })
-                    || remote.server_name.contains('_')
+                if remote.addresses.is_empty() {
+                    if socket_address(&remote.address).is_none() {
+                        return Err(witness(
+                            "address must be a numeric socket address with a nonzero port",
+                        ));
+                    }
+                } else {
+                    let mut unique = std::collections::HashSet::new();
+                    for (index, address) in remote.addresses.iter().enumerate() {
+                        let entry = index + 1;
+                        let Some(address) = socket_address(address) else {
+                            return Err(witness(&format!(
+                                "addresses entry {entry} must be a numeric socket address with \
+                                 a nonzero port"
+                            )));
+                        };
+                        if !unique.insert(address) {
+                            return Err(witness(&format!(
+                                "addresses entry {entry} repeats an earlier address"
+                            )));
+                        }
+                    }
+                }
+                if remote.server_name.contains('_')
                     || remote.server_name.len() > 253
                     || rustls_pki_types::ServerName::try_from(remote.server_name.as_str()).is_err()
-                    || !(1..=60_000).contains(&remote.timeout_ms)
                 {
-                    return Err(invalid(
-                        "remote witness requires one address or 1..=8 unique addresses with storage_identity, a TLS server name and timeout_ms in 1..=60000",
+                    return Err(witness(
+                        "server_name must be a DNS name of at most 253 bytes without '_', or an \
+                         IP address",
                     ));
+                }
+                if !(1..=60_000).contains(&remote.timeout_ms) {
+                    return Err(witness("timeout_ms must be in 1..=60000"));
                 }
                 for path in [
                     &remote.ca_file,

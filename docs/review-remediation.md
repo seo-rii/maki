@@ -4732,7 +4732,8 @@ The first group needs a design decision.
 - **Settings validated but not applied.** `cache.lock_memory = false` does
   not stop cache entries from being page-locked under `secure-buffers`, and
   `memory_lock_mode = "off"` requires it even with the cache off;
-  `crypto.max_operation_time` is ignored under the `stall` policy;
+  `crypto.max_operation_time` is ignored under the `stall` policy (accepted
+  with a configuration warning that says so);
   `nbd.socket` and `nbd.connections` are not read at runtime; the attach
   `device_block_size` is never compared with `nbd.minimum_io`. Refusing them
   would reject configurations that attach today.
