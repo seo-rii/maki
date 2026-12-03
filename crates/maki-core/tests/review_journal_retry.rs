@@ -191,13 +191,22 @@ fn failed_tail_cleanup_blocks_appends_and_flush_until_retry_succeeds() {
     volume.write_ct(0, &[1; 932], true).unwrap();
     backing.faults.lock().unwrap().partial_write = Some(700);
     assert!(volume.write_ct(1, &[9; 1000], false).is_err());
+    assert!(!volume.journal_writeback_uncertain());
     backing.faults.lock().unwrap().fail_truncate = true;
     assert!(volume.write_ct(2, &[2; 64], true).is_err());
+    // A barrier that cannot truncate the torn tail fails like a failed
+    // sync, and is reported and counted as one.
+    assert!(volume.journal_writeback_uncertain());
+    assert!(volume.flush().is_err());
     assert!(volume.flush().is_err());
     assert_eq!(volume.journal_appended_sequence(), 1);
+    assert!(volume.journal_writeback_uncertain());
+    assert_eq!(volume.journal_sync_failures(), 2);
 
     backing.faults.lock().unwrap().fail_truncate = false;
     volume.flush().unwrap();
+    assert!(!volume.journal_writeback_uncertain());
+    assert_eq!(volume.journal_sync_failures(), 2);
     assert_eq!(volume.write_ct(2, &[2; 64], true).unwrap(), 2);
     drop(volume);
     backing.inner.crash_all_lost();

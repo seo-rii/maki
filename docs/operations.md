@@ -1854,8 +1854,9 @@ calls.
   FUA that needed it, and every later barrier keeps failing until the journal has *rewritten* the
   unsynced records, verified them against what it accepted, and synced them
   (a bare retry of `fdatasync` succeeds on Linux without writing anything).
-  `maki status` shows `journal_writeback_uncertain: true` and counts
-  `journal_sync_failures_total` while this lasts; reads keep working. If the
+  `maki status` shows `journal_writeback_uncertain: true`, reports `state:
+  degraded`, and counts every failed barrier in `journal_sync_failures_total`
+  while this lasts; reads keep working. If the
   cached bytes no longer match what was accepted, no barrier can succeed:
   restart the daemon so recovery re-scans the journal and discards what was
   never acknowledged. After a restart, recovery rewrites and verifies every
@@ -1866,7 +1867,10 @@ calls.
   segment is truncated back to its last record before anything is appended
   or the segment is sealed, and the segment is sealed only once a sync
   covering that truncation has succeeded; while the truncation itself
-  fails, writes and barriers fail.
+  fails, writes and barriers fail, and `maki status` reports it like a failed sync
+  (`journal_writeback_uncertain: true`, `state: degraded`, each failed
+  barrier counted in `journal_sync_failures_total`) until a barrier
+  succeeds.
 - The NBD plugin advertises `nbd.minimum_io`, `preferred_io` and
   `maximum_io` through nbdkit's block-size negotiation. It refuses a
   misaligned or out-of-range request (EINVAL) before any plaintext is copied,
@@ -1955,6 +1959,12 @@ calls.
   daemon; recovery rebuilds the state from disk and keeps every write a FLUSH
   or FUA acknowledged. `maki drain` fails meanwhile, which is correct: it
   cannot prove durability through that state.
+- If the background checkpoint worker panics (a bug), background checkpoints
+  stop for the life of the daemon: writes are still served, and checkpoint
+  only inline when they reach the journal or overlay bound or when `maki
+  checkpoint` or `drain` asks. `maki status` reports `state: degraded` with a
+  reason starting `checkpoint worker panicked:`, and the log has an `ERROR`
+  line. Nothing clears it; restart the daemon to start a new worker.
 - When the session of a rollback-protected volume stops
   ([rollback protection](rollback-protection.md)), every later request fails
   with EIO. From the first request that finds the stop, `maki status`

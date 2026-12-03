@@ -142,8 +142,14 @@ pub struct JournalWriter {
     /// neighbours' deletion persisted (recovery accepts such holes, K-07)
     /// and the next checkpoint deletes them.
     holes_allowed_below: u64,
-    /// Segment syncs that failed since the writer resumed (observability).
+    /// Barriers on the active segment that failed since the writer resumed,
+    /// at any step: tail truncation, rewrite, sync or proof publication
+    /// (observability).
     sync_failures: u64,
+    /// The last barrier on the active segment failed, or an append could not
+    /// truncate a torn tail, and no barrier has succeeded since. Reported as
+    /// uncertain writeback until a barrier succeeds (observability only).
+    barrier_failed: bool,
     /// The last attempt to open or write the durable mark failed. Its
     /// failures are logged when they start and end, not once per barrier.
     mark_failing: bool,
@@ -178,14 +184,17 @@ impl JournalWriter {
             proof_session: DurableProofSession::default(),
             holes_allowed_below: 0,
             sync_failures: 0,
+            barrier_failed: false,
             mark_failing: false,
         }
     }
 
-    /// Whether accepted bytes or a failed creation's cleanup await a durable
-    /// retry. No barrier succeeds until these obligations are completed.
+    /// Whether accepted bytes, a torn tail's truncation or a failed
+    /// creation's cleanup await a durable retry. No barrier succeeds until
+    /// these obligations are completed.
     pub fn writeback_uncertain(&self) -> bool {
-        self.creation_cleanup.is_some()
+        self.barrier_failed
+            || self.creation_cleanup.is_some()
             || self
                 .active
                 .as_ref()
@@ -193,7 +202,7 @@ impl JournalWriter {
                 .unwrap_or(false)
     }
 
-    /// Segment syncs that failed since the writer resumed.
+    /// Barriers that failed since the writer resumed, at any step.
     pub fn sync_failures(&self) -> u64 {
         self.sync_failures
     }
@@ -301,8 +310,18 @@ impl JournalWriter {
 
     /// fdatasync the active segment's pending records and publish the
     /// durable mark. On success `durable_sequence` covers every appended
-    /// record.
+    /// record. A failure at any step is counted and reported as a failed
+    /// barrier until one succeeds.
     fn sync_active(&mut self) -> Result<(), CoreError> {
+        let result = self.sync_active_steps();
+        self.barrier_failed = result.is_err();
+        if result.is_err() {
+            self.sync_failures += 1;
+        }
+        result
+    }
+
+    fn sync_active_steps(&mut self) -> Result<(), CoreError> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -333,7 +352,6 @@ impl JournalWriter {
         fp("journal.sync")?;
         if let Err(error) = active.file.sync_data() {
             active.needs_redirty = true;
-            self.sync_failures += 1;
             self.sanitize();
             return Err(error.into());
         }
@@ -352,7 +370,6 @@ impl JournalWriter {
                 &mut self.proof_session,
             ) {
                 active.needs_redirty = true;
-                self.sync_failures += 1;
                 self.sanitize();
                 return Err(match error {
                     maki_format::FormatError::Io(error) => CoreError::Io(error),
@@ -619,8 +636,13 @@ impl JournalWriter {
             // A shorter retry cannot overwrite the whole failed prefix.
             // A complete record removes the visible tail below. If its
             // later sync fails, needs_redirty also reasserts this length.
-            fp("journal.tail.truncate")?;
-            active.file.set_len(active.write_offset)?;
+            let truncated =
+                fp("journal.tail.truncate").and_then(|()| active.file.set_len(active.write_offset));
+            if let Err(error) = truncated {
+                // Every barrier fails too until the tail is truncated.
+                self.barrier_failed = true;
+                return Err(error.into());
+            }
         }
         // The accepted logical end must never outrun physical filesystem
         // allocation. Keep cleanup armed while allocation/write may have

@@ -230,13 +230,14 @@ impl Volume {
         self.journal.pending_bytes()
     }
 
-    /// A journal sync failed and its bytes have not been rewritten and
-    /// synced since: no barrier can succeed until they are (F01).
+    /// A journal barrier failed (its sync, or the tail truncation or rewrite
+    /// before it) and no barrier has succeeded since: none can until the
+    /// journal is repaired and synced (F01).
     pub fn journal_writeback_uncertain(&self) -> bool {
         self.journal.writeback_uncertain()
     }
 
-    /// Journal segment syncs that failed since attach.
+    /// Journal barriers that failed since attach, at any step.
     pub fn journal_sync_failures(&self) -> u64 {
         self.journal.sync_failures()
     }

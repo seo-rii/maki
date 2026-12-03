@@ -376,6 +376,10 @@ struct EngineInner {
     /// may have left the in-memory volume half updated: every later request
     /// fails until the volume is attached again (BUG-125).
     failure: OnceLock<String>,
+    /// Set when the background checkpoint worker ended by a panic. Requests
+    /// are still served, but checkpoints run only inline or on request
+    /// until the volume is attached again, so the engine reports degraded.
+    worker_failure: OnceLock<String>,
     /// FLUSH and FUA latency (SPEC §40 `maki_flush_seconds`,
     /// `maki_fua_seconds`), measured on the engine clock.
     flush_latency: LatencyStats,
@@ -823,6 +827,7 @@ impl Engine {
             observed_volume: parking_lot::Mutex::new(observed_volume),
             journal_uncertain: AtomicBool::new(false),
             failure: OnceLock::new(),
+            worker_failure: OnceLock::new(),
             flush_latency: LatencyStats::default(),
             fua_latency: LatencyStats::default(),
             active_requests: AtomicU64::new(0),
@@ -1928,7 +1933,14 @@ impl Engine {
         let now = self.inner.clock.now();
         let (volume, volume_busy) = match self.inner.volume.try_read() {
             Ok(volume) => (VolumeSnapshot::new(&volume, self.state(), now), false),
-            Err(_) => (self.inner.observed_volume.lock().clone(), true),
+            Err(_) => {
+                // The metadata is the last published observation, but the
+                // state needs no volume lock: a session, engine or worker
+                // that stopped meanwhile is reported now, with its reason.
+                let mut volume = self.inner.observed_volume.lock().clone();
+                volume.state = self.state();
+                (volume, true)
+            }
         };
         let cache = self
             .inner
@@ -2098,6 +2110,19 @@ impl EngineInner {
         }
     }
 
+    /// Latch the background checkpoint worker's panic (first one wins); see
+    /// [`Self::worker_failure`].
+    fn worker_panicked(&self, message: &str) {
+        let reason = format!("checkpoint worker panicked: {message}");
+        if self.worker_failure.set(reason).is_ok() {
+            tracing::error!(
+                "background checkpoint worker stopped: it panicked: {message}; checkpoints run \
+                 only when a write reaches the journal or overlay bound or one is requested \
+                 until the volume is attached again"
+            );
+        }
+    }
+
     /// Refuse work once the engine has latched a failure.
     fn check_running(&self) -> Result<(), CoreError> {
         match self.failure.get() {
@@ -2147,11 +2172,20 @@ impl EngineInner {
                 ),
             };
         }
+        if let Some(reason) = self.worker_failure.get() {
+            return EngineState::Degraded {
+                reason: format!(
+                    "{reason}; background checkpoints stopped and run only when a write \
+                     reaches the journal or overlay bound or one is requested; attach the \
+                     volume again"
+                ),
+            };
+        }
         match state {
             EngineState::Ready if self.journal_uncertain.load(Ordering::SeqCst) => {
                 EngineState::Degraded {
-                    reason: "journal sync failed; FLUSH and FUA fail until the unsynced records \
-                             are rewritten and synced"
+                    reason: "journal sync failed; FLUSH and FUA fail until the journal's torn \
+                             tail is truncated and its unsynced records are rewritten and synced"
                         .to_string(),
                 }
             }
@@ -2460,8 +2494,39 @@ impl EngineInner {
 }
 
 /// The background checkpoint worker. Holds only a weak reference so it
-/// exits once the engine is dropped (the engine's drop wakes it).
+/// exits once the engine is dropped (the engine's drop wakes it). The
+/// returned task waits for the worker's own and latches a panic that ends
+/// it as a degraded engine (a panic under the volume write lock also stops
+/// the engine, BUG-125); a worker that stopped silently would leave the
+/// engine ready with no background checkpoints.
 fn spawn_checkpoint_worker(
+    weak: Weak<EngineInner>,
+    notify: Arc<Notify>,
+    clock: Arc<dyn Clock>,
+) -> tokio::task::JoinHandle<()> {
+    let supervisor = weak.clone();
+    let worker = spawn_checkpoint_loop(weak, notify, clock);
+    tokio::spawn(async move {
+        let Err(error) = worker.await else {
+            return;
+        };
+        if !error.is_panic() {
+            return;
+        }
+        let panic = error.into_panic();
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|message| message.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a payload that is not text".to_string());
+        match supervisor.upgrade() {
+            Some(inner) => inner.worker_panicked(&message),
+            None => tracing::error!("background checkpoint worker panicked: {message}"),
+        }
+    })
+}
+
+fn spawn_checkpoint_loop(
     weak: Weak<EngineInner>,
     notify: Arc<Notify>,
     clock: Arc<dyn Clock>,
@@ -2804,10 +2869,12 @@ pub struct EngineStats {
     pub journal_pending_bytes: u64,
     /// Every journal segment on disk.
     pub journal_total_bytes: u64,
-    /// Journal segment syncs that failed since attach (F01).
+    /// Journal barriers that failed since attach (F01), at any step: tail
+    /// truncation, rewrite, sync or proof publication.
     pub journal_sync_failures_total: u64,
-    /// A failed journal sync has not been followed by a successful rewrite
-    /// and sync yet: FLUSH and FUA are failing until it is.
+    /// A failed journal barrier (or a torn tail that could not be truncated)
+    /// has not been followed by a successful barrier yet: FLUSH and FUA are
+    /// failing until it is.
     pub journal_writeback_uncertain: bool,
     pub overlay_units: usize,
     pub overlay_bytes: u64,
