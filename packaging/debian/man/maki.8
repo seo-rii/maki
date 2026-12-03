@@ -23,6 +23,11 @@ maki \- administer Maki encrypted block volumes
 .SH DESCRIPTION
 .B volume create
 initializes the backing described by the configuration.
+It refuses a geometry with more than 262,144 (2^18) possible shards, since
+every shard written keeps an open file descriptor while the volume is
+attached, and names the smallest
+.B volume.shard_logical_size
+that fits; an existing volume with more still attaches.
 With a remote witness it succeeds only once the authority has confirmed the
 release of the writer session it claimed; when that cannot be confirmed it
 fails with an error that says the volume was created, and the authority is
