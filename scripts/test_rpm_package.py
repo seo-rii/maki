@@ -29,7 +29,7 @@ RELEASE_NAMES = ("maki", "maki-attach", "maki-check", "libmaki_nbdkit.so")
 EPOCH = "1789689600"
 VERSION = "0.1.0~rc+rev12.gitabcdef012345"
 REQUIRE_DPKG_DEB = "MAKI_TEST_REQUIRE_DPKG_DEB"
-STATIC_REQUIRES = ["nbdkit-server", "lvm2", "xfsprogs", "util-linux", "systemd >= 249", "kmod"]
+STATIC_REQUIRES = ["nbdkit-server >= 1.32.5", "lvm2", "xfsprogs", "util-linux", "systemd >= 249", "kmod"]
 DEBIAN_NBDKIT = "ExecStart=/usr/bin/nbdkit \\"
 RPM_NBDKIT = "ExecStart=/usr/sbin/nbdkit \\"
 
@@ -72,6 +72,21 @@ def fake_systemctl(path, active_units=()):
     path.write_text("#!/bin/sh\n" + lines + "exit 0\n")
     path.chmod(0o755)
     return path
+
+
+# The host paths the shipped removal guard reads. The guard takes neither
+# from the environment, so the tests run a copy of it with both moved into
+# their own directory, and find their stand-in `systemctl` first on PATH.
+GUARD_PATHS = ("/run/maki-attach", "/run/systemd/system")
+
+
+def guard_under_test(script, state_dir, systemd_dir):
+    """The removal guard `script` with its state directory and its "systemd
+    is running" directory replaced by the test's own."""
+    for shipped, replacement in zip(GUARD_PATHS, (state_dir, systemd_dir)):
+        assert script.count(shipped) == 1, (shipped, script)
+        script = script.replace(shipped, str(replacement))
+    return script
 
 
 def query(package, query_format):
@@ -165,10 +180,15 @@ class RpmPackageTests(unittest.TestCase):
         return result.stderr
 
     def run_preun(self, package, argument, state_dir, systemctl):
-        script = self.work / "preun.sh"
-        script.write_text(scriptlet(package, "PREUN"))
-        environment = dict(os.environ, MAKI_ATTACH_STATE_DIR=str(state_dir),
-                           MAKI_SYSTEMCTL=str(systemctl))
+        """Run the package's %preun against `state_dir` on a host where
+        systemd runs and `systemctl` is the given stand-in."""
+        scratch = pathlib.Path(tempfile.mkdtemp(dir=self.work))
+        (scratch / "bin").mkdir()
+        (scratch / "bin/systemctl").symlink_to(systemctl)
+        (scratch / "systemd").mkdir()
+        script = scratch / "preun.sh"
+        script.write_text(guard_under_test(scriptlet(package, "PREUN"), state_dir, scratch / "systemd"))
+        environment = dict(os.environ, PATH=str(scratch / "bin") + os.pathsep + os.environ["PATH"])
         return subprocess.run(["sh", str(script), str(argument)], env=environment,
                               capture_output=True, text=True)
 
@@ -421,7 +441,7 @@ class RpmPackageTests(unittest.TestCase):
             subprocess.run(["sh", "-n", str(path)], check=True)
             for unsafe_action in ("enable", "start", "stop", "restart", "try-restart"):
                 self.assertNotRegex(
-                    text, rf'(?m)^\s*(?:systemctl|"\$systemctl_bin")\s+{unsafe_action}\b',
+                    text, rf'(?m)^\s*systemctl\s+{unsafe_action}\b',
                     f"{tag} must not run systemctl {unsafe_action}")
 
     def test_preun_refuses_removal_while_a_volume_is_attached(self):
@@ -460,6 +480,17 @@ class RpmPackageTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertIn("systemd", result.stderr)
         self.assertEqual(self.run_preun(package, 1, state, broken).returncode, 0)
+
+    def test_preun_reads_its_paths_and_systemctl_from_no_environment_variable(self):
+        # rpm passes the invoking environment to scriptlets. The guard used
+        # to take its state directory and its systemctl from
+        # MAKI_ATTACH_STATE_DIR and MAKI_SYSTEMCTL, which switched it off.
+        preun = scriptlet(self.build(), "PREUN")
+        self.assertNotIn("MAKI_", preun)
+        self.assertNotIn("${", preun)
+        self.assertIn("for record in /run/maki-attach/*.nbd; do", preun)
+        self.assertIn("if [ -d /run/systemd/system ]; then", preun)
+        self.assertIn("if listed=$(systemctl list-units", preun)
 
     def test_preun_allows_idle_removal_and_never_blocks_an_upgrade(self):
         package = self.build()
@@ -767,6 +798,15 @@ class SameFilesAsTheDebianPackage(unittest.TestCase):
         deb = {entry.split()[0] for entry in depends.split(", ") if not entry.startswith("nbd-client")}
         rpm = {entry.split()[0] for entry in STATIC_REQUIRES}
         self.assertEqual({"nbdkit-server" if name == "nbdkit" else name for name in deb}, rpm)
+
+    def test_both_packages_require_the_same_nbdkit_floor(self):
+        # A server older than the oldest one the handshake, the refusal
+        # reply and the fast-zero assertion were checked against must be
+        # refused by both package managers alike.
+        depends = subprocess.run(["dpkg-deb", "--field", str(self.deb), "Depends"], check=True,
+                                 capture_output=True, text=True).stdout.strip().split(", ")
+        self.assertIn("nbdkit (>= 1.32.5)", depends)
+        self.assertIn("nbdkit-server >= 1.32.5", requires(self.rpm))
 
 
 if __name__ == "__main__":

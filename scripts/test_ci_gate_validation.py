@@ -573,7 +573,7 @@ elif name == "git":
 elif name == "dpkg":
     print("amd64")
 elif name == "dpkg-deb":
-    print("nbdkit, lvm2, xfsprogs, util-linux, systemd (>= 249), kmod")
+    print("nbdkit (>= 1.32.5), lvm2, xfsprogs, util-linux, systemd (>= 249), kmod")
 elif name == "findmnt":
     sys.exit(0 if os.environ.get("MOUNTED") else 1)
 elif name == "systemctl":
