@@ -57,7 +57,7 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 # `test-util` (the pausable clock) is requested only by crates whose tests use it.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "net", "fs"] }
 async-trait = "0.1"
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 rand = "0.9"
 rand_chacha = "0.9"
 parking_lot = "0.12"
