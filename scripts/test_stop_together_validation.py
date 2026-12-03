@@ -436,6 +436,13 @@ class StopTogether(unittest.TestCase):
         with mock.patch.object(self, "host", inconclusive), self.assertRaisesRegex(RuntimeError, "findmnt exited 2"):
             self.stop()
 
+    def test_early_failure_invalidates_previous_success(self):
+        result = self.work / "stop-together.json"
+        result.write_text('{"passed": true}')
+        with self.assertRaisesRegex(RuntimeError, "did not start holding"):
+            self.stop(holds=False, status=2)
+        self.assertFalse(result.exists())
+
     def test_an_opener_that_never_holds_its_device_stops_before_any_stop(self):
         with self.assertRaisesRegex(RuntimeError, "did not start holding /dev/nbd0"):
             self.stop(holds=False, status=2)

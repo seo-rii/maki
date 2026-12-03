@@ -256,6 +256,8 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
     """Hold each started volume's device open, stop every target at once
     and report each attach unit's stop. Raises after the report if a stop
     failed, an opener did not see its disconnect, or anything is left."""
+    result_path = directory / "stop-together.json"
+    result_path.unlink(missing_ok=True)
     devices = {name: device_of(name, state) for name in volumes}
     openers = {}
     try:
@@ -349,7 +351,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
             problems.append(f"{name}: could not check cleanup: {error}")
     report["problems"] = problems
     report["passed"] = not problems
-    (directory / "stop-together.json").write_text(json.dumps(report, indent=2) + "\n")
+    result_path.write_text(json.dumps(report, indent=2) + "\n")
     if problems:
         raise RuntimeError("; ".join(problems))
     return report
