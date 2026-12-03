@@ -158,6 +158,8 @@ if flags.get("runs") == "0":
 
 say(f"INFO: Seed: {1000 + index}")
 say(f"#2\tINITED cov: 10 ft: 12 corp: 1/1b exec/s: 0 rss: 30Mb")
+if mode == "slow":
+    Path(flags["artifact_prefix"] + "slow-unit-0123").write_bytes(b"slow")
 if mode == "crash":
     say(f"==4242== ERROR: libFuzzer: deadly signal")
     Path(flags["artifact_prefix"] + "crash-0123456789abcdef").write_bytes(b"boom")
@@ -507,13 +509,21 @@ class Run(Fixture):
 
     def test_a_slow_unit_is_reported_and_is_no_failure(self):
         out = self.root / "shard"
-        (out / "artifacts").mkdir(parents=True)
-        (out / "artifacts" / "slow-unit-0123").write_bytes(b"slow")
+        os.environ["FAKE_MODES"] = json.dumps(["slow"])
         record = self.campaign.run(self.binary, "journal_scan", 1, 0.001, 5, 1, self.seeds, out,
                                    temp=self.root)
         self.assertEqual(record["artifacts"], [{"name": "slow-unit-0123", "kind": "slow-unit",
                                                 "bytes": 4}])
         self.assertEqual(record["failures"], [])
+
+    def test_run_preserves_previous_shard_evidence(self):
+        os.environ["FAKE_MODES"] = json.dumps(["crash"])
+        out, _ = self.run_shard(workers=1)
+        previous = (out / "shard.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "already holds shard output"):
+            self.run_shard(workers=1)
+        self.assertEqual((out / "shard.json").read_bytes(), previous)
+        self.assertEqual(len(self.calls_made()), 1)
 
     def test_a_process_that_outlives_its_time_is_interrupted_then_killed(self):
         os.environ["FAKE_MODES"] = json.dumps(["ok", "hang", "stubborn"])
