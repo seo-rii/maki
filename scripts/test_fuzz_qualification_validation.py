@@ -1350,7 +1350,7 @@ class Summary(unittest.TestCase):
         build = self.root / "build"
         build.mkdir()
         (build / "SHA256SUMS").write_text(f"{self.DIGEST}  format_decoders\n{self.DIGEST}  witness_etcd\n")
-        (build / "versions.txt").write_text("rustc 1.102.0-nightly\ncargo-fuzz 0.13.2\n")
+        (build / "versions.txt").write_text(f"revision {self.environment['GITHUB_SHA']}\nrustc 1.102.0-nightly\ncargo-fuzz 0.13.2\n")
         for target in self.plan["targets"]:
             self.shard(target, 1)
             self.coverage(target)
@@ -1618,6 +1618,13 @@ class Summary(unittest.TestCase):
                 self.assertEqual(self.verdicts()["format_decoders"], [])
         path.write_text(original + original)
         self.assertTrue(self.summarize()["qualified"])
+
+    def test_build_revision_must_identify_the_run_once(self):
+        path = self.root / "build/versions.txt"
+        for contents in ("", "revision " + "a" * 40, path.read_text() + "revision " + "a" * 40):
+            with self.subTest(contents=contents):
+                path.write_text(contents)
+                self.assertFalse(self.summarize()["qualified"])
 
     def test_a_binary_the_build_did_not_make_does_not_qualify(self):
         self.shard("witness_etcd", 1, binary_sha256="cd" * 32)
