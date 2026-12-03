@@ -13,6 +13,13 @@ on:
   schedule:
     - cron: "0 3 * * *" # nightly gates
 
+# The token may only read the repository, whatever the repository's default
+# for workflows is, and no checkout keeps it in the workspace's git
+# configuration, where every later step (build scripts, tests, actions) could
+# read it. No job pushes, tags or publishes.
+permissions:
+  contents: read
+
 # A rollback fixture that finds no second filesystem for its witness prints
 # that it is skipped and passes, and test runs do not show the output of
 # passing tests. The runners have /dev/shm on a filesystem of its own, so
@@ -35,6 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -58,6 +67,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -94,6 +105,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: rustfmt, clippy
@@ -228,6 +241,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -284,6 +299,8 @@ jobs:
           test -f /usr/include/linux/nbd.h
           test -f /usr/include/linux/nbd-netlink.h
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # The steps run as root, but the workspace, RUNNER_TEMP and HOME belong
       # to the runner's uid 1001. actions/checkout trusts the workspace only
       # in a temporary git config, so root's git refuses it ("dubious
@@ -407,6 +424,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -630,6 +649,8 @@ jobs:
             build-essential dpkg-dev python3 git curl ca-certificates
       - uses: actions/checkout@v4
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       # The steps run as root in a workspace that belongs to the runner's uid
       # 1001: root's git refuses it unless it is a safe directory.
       - name: root in the runner-owned workspace
@@ -681,6 +702,8 @@ jobs:
             gcc git-core python3 rpm-build cpio diffutils findutils gzip tar
       - uses: actions/checkout@v4
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       - name: root in the runner-owned workspace
         timeout-minutes: 1
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -985,6 +1008,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
       # SPEC §55 nightly tier: full property tests, crash cycles, queue
@@ -1061,6 +1086,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-11-24
@@ -1118,6 +1145,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           targets: s390x-unknown-linux-gnu
@@ -1147,6 +1176,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
         with:

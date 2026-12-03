@@ -77,6 +77,10 @@ push does not establish the final commit's remote CI result. Use
 `cargo +1.94.0` for baseline checks and an updated stable toolchain for
 compatibility checks.
 
+Every job of `ci.yml` gets a token that may only read the repository, set in
+the workflow rather than left to the repository's default, and no checkout
+keeps the token in the workspace's git configuration.
+
 The baseline workspace suite includes unit tests, parser mutation smokes,
 the replay of every committed [fuzz seed](#fuzzing), golden format vectors,
 provider conformance, transport chaos, failpoints, manual-clock retry tests,
