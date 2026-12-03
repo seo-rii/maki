@@ -74,8 +74,8 @@ BARE_LINK_TAIL = re.compile(r"[^ \t\r\n\v\f<]*")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 BACKTICKS = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset(string.punctuation)
-# A link label: at most 999 characters, no unescaped brackets.
-LINK_LABEL = re.compile(r"\[((?:[^\\\[\]]|\\.){0,999})\]")
+# cmark-gfm accepts up to 1000 UTF-8 bytes. valid_label checks the byte length.
+LINK_LABEL = re.compile(r"\[((?:[^\\\[\]]|\\.){0,1000})\]")
 # Container margins are consumed in nesting order before classifying a block.
 QUOTE_MARKER = re.compile(r" {0,3}>[ \t]?")
 BLOCK_LIST_MARKER = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
@@ -360,7 +360,7 @@ def label_key(label):
 
 
 def valid_label(label):
-    return bool(label.strip(" \t\r\n"))
+    return len(label.encode("utf-8")) <= 1000 and bool(label.strip(" \t\r\n"))
 
 
 def markdown_entities(text):

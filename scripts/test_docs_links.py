@@ -1021,6 +1021,13 @@ class DocumentationReferenceLinks(unittest.TestCase):
                                 "[dir]: docs/\n")
         self.assertEqual(broken_links(self.root), ["README.md:4: docs/missing.md"])
 
+    def test_reference_limit_counts_utf8_bytes(self):
+        for label, active in (("a" * 1000, True), ("a" * 1001, False),
+                              ("가" * 333, True), ("가" * 334, False)):
+            with self.subTest(size=len(label.encode())):
+                self.write("README.md", f"[go][{label}]\n\n[{label}]: missing.md\n")
+                self.assertEqual(broken_links(self.root), ["README.md:3: missing.md"] if active else [])
+
     def test_definition_anchors_must_name_a_heading(self):
         self.write("README.md", "# Title\n\n[a] [b] [c] [d]\n\n"
                                 "[a]: docs/target.md#present\n"
