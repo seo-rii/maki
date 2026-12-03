@@ -211,6 +211,14 @@ impl crate::ab::AbRecord for VolumeSuperblock {
         VolumeSuperblock::encode(self)
     }
 
+    fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        let bytes = self
+            .superblock
+            .encode_metadata_version(self.metadata_version)?;
+        Self::decode(&bytes)?;
+        Ok(bytes)
+    }
+
     fn decode(data: &[u8]) -> Result<Self, FormatError> {
         VolumeSuperblock::decode(data)
     }
@@ -402,6 +410,12 @@ impl crate::ab::AbRecord for Superblock {
 
     fn encode(&self) -> Vec<u8> {
         Superblock::encode(self)
+    }
+
+    fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        let bytes = self.encode_metadata_version(SUPERBLOCK_VERSION)?;
+        Self::decode(&bytes)?;
+        Ok(bytes)
     }
 
     fn decode(data: &[u8]) -> Result<Self, FormatError> {

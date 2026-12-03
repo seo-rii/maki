@@ -35,6 +35,10 @@ pub trait AbRecord: Sized {
     fn generation(&self) -> u64;
     fn set_generation(&mut self, generation: u64);
     fn encode(&self) -> Vec<u8>;
+    /// Encode a record for persistence, reporting invalid caller-supplied fields.
+    fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        Ok(self.encode())
+    }
     fn decode(data: &[u8]) -> Result<Self, FormatError>;
     /// Validate the complete record when only its generation is needed.
     fn decode_generation(data: &[u8]) -> Result<u64, FormatError> {
@@ -330,9 +334,10 @@ impl AbStore {
             })?;
         let original_generation = record.generation();
         record.set_generation(next);
-        let bytes = record.encode();
+        let encoded = record.try_encode();
         // Preserve the caller's generation on validation or preservation failure.
         record.set_generation(original_generation);
+        let bytes = encoded?;
         if bytes.is_empty() || bytes.len() as u64 > self.bound::<T>() {
             return Err(FormatError::Invalid(format!(
                 "A/B record length {} is outside the store's 1..={} byte bound",
