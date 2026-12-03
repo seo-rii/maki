@@ -360,13 +360,16 @@ Stream 9 is the public upstream of RHEL 9. It installs its tools from BaseOS
 and AppStream, plus `nbdkit-devel` from CRB for the ABI header, without EPEL:
 `nbdkit-server` and `nbdkit-basic-plugins` rather than the `nbdkit`
 metapackage the [RHEL guide](getting-started/installation-rhel.md#selinux)
-warns about, and the kernel UAPI headers. It builds the four packaged
-artifacts in release mode against glibc 2.34; runs `review_abi.rs` against
+warns about, and the kernel UAPI headers. It runs `review_abi.rs` against
 EL9's `nbdkit-plugin.h`; runs the `maki-privileged`, `maki-attach` and
 `maki-nbdkit` suites through `run_cargo_tests.py` with `--no-fail-fast`, so
 the native tests load Maki's plugin into EL9's nbdkit 1.38; and runs
-`scripts/test_rpm_package.py`. It then builds the real RPM, requires that it
-depends on glibc and on `GLIBC_2.34` symbols, installs it with dnf (its
+`scripts/test_rpm_package.py`. It builds no release binaries and no package
+of its own: it waits for the `el9-package` job (below) and installs the RPM
+that job built, the one the EL9 guests install, after checking it against
+its `SHA256SUMS` and its `source-revision` against the commit, so the job
+is skipped when the package build fails. It requires that the RPM depends on
+glibc and on `GLIBC_2.34` symbols, installs it with dnf (its
 `Requires` bring lvm2, xfsprogs and kmod; the metapackage and
 `nbdkit-selinux` must stay absent), requires each of the package's three
 user and group provides once, checks its files and units (`rpm -V`,
@@ -397,8 +400,9 @@ a qcow2 overlay on the runner's disk. The `debian12-package` job builds the
 Debian package from the commit in a `debian:12` container, against bookworm's
 glibc and with `dpkg-shlibdeps`, as the release workflow does; `el9-package`
 builds the RPM in the CentOS Stream 9 container the release workflow builds
-the published RPM in. Both use version `0.0.0~ci` and upload the package with
-its `source-revision` and `SHA256SUMS`.
+the published RPM in, and the `rhel9` job installs that RPM too. Both use
+version `0.0.0~ci` and upload the package with its `source-revision` and
+`SHA256SUMS`.
 
 `debian12-guest` and `el9-guest` then each run two suites, `guides` and
 `runner`, in a guest booted fresh for each. `scripts/booted-host-validation.py`
@@ -615,14 +619,15 @@ MAKI_ETCD_BIN=/opt/etcd-v3.6/etcd MAKI_WITNESS_BIN=$PWD/target/release/maki-witn
   --test etcd_ha -- --ignored --test-threads=1 --nocapture
 ```
 
-The `nightly-gates` job also builds the Linux cdylib, verifies the global
-`plugin_init` symbol,
-installs `nbdkit-plugin-dev` and runs `review_abi.rs`, which compiles a C probe
-against the distribution's `nbdkit-plugin.h` and compares every field offset
-and `NBDKIT_*` constant the shim depends on. The same test runs under WSL
-when the header is installed there, and skips with a message otherwise,
-unless `MAKI_TEST_REQUIRE_NBD_HEADERS=1` (set in CI) makes a missing header
-or C compiler a failure.
+The `nightly-gates` job also builds the Linux cdylib and verifies the global
+`plugin_init` symbol. `review_abi.rs` compiles a C probe against the
+distribution's `nbdkit-plugin.h` and compares every field offset and
+`NBDKIT_*` constant the shim depends on; it runs on every change, against
+Ubuntu's header in the Linux workspace suites and against EL9's in the
+`rhel9` job. The same test runs under WSL when the header is installed
+there, and skips with a message otherwise, unless
+`MAKI_TEST_REQUIRE_NBD_HEADERS=1` (set in CI) makes a missing header or C
+compiler a failure.
 
 The last step of the `nightly-gates` job builds `maki` alone in release mode
 and requires `maki volume create` to refuse a configuration with
