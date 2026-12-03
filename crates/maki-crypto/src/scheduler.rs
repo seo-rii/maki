@@ -557,11 +557,14 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
 
         while items < config.target_items && bytes < config.target_bytes {
             let remaining = deadline.saturating_sub(clock.now());
-            if remaining.is_zero() {
-                break;
-            }
+            // An expired window ends only the wait for new arrivals. Groups
+            // already here (queued behind a full lane, or received and not
+            // yet read) still join while they fit, so a backlog does not
+            // dispatch one provider call per group.
             let next = if let Some(group) = queued.pop_front() {
                 Some(group)
+            } else if remaining.is_zero() {
+                inbox.requests.try_recv().ok()
             } else {
                 tokio::select! {
                     _ = inbox.cancelled.notified() => {
