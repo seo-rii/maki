@@ -192,29 +192,33 @@ impl AbStore {
         decode: impl Fn(&[u8]) -> Result<(u64, V), FormatError>,
         usable: impl Fn(&V) -> bool,
     ) -> Result<(Option<V>, usize), FormatError> {
-        let (a, b) = self.read_pair(|path| {
-            Ok(self.read_bytes::<T>(backing, path)?.and_then(|bytes| {
-                let (generation, value) = decode(&bytes).ok()?;
-                Some((
-                    generation,
-                    value,
-                    self.require_matching_ties.then_some(bytes),
-                ))
-            }))
-        })?;
+        let (a, b, equivalent) = if self.require_matching_ties {
+            let (a, b) = self.read_pair(|path| self.read_bytes::<T>(backing, path))?;
+            // Compare while both buffers are available, then consume them one by
+            // one. A decoded bitmap never has to keep its own raw frame alive.
+            let equivalent = a.as_deref().zip(b.as_deref()).is_none_or(|(left, right)| {
+                // Every A/B header carries its generation at bytes 12..20.
+                // Differing generations never need a content comparison.
+                left.get(12..20) == right.get(12..20) && T::equivalent_frames(left, right)
+            });
+            let decode_owned = |bytes: Vec<u8>| decode(&bytes).ok();
+            (
+                a.and_then(decode_owned),
+                b.and_then(decode_owned),
+                equivalent,
+            )
+        } else {
+            let (a, b) = self.read_pair(|path| self.read_side::<T, _>(backing, path, &decode))?;
+            (a, b, true)
+        };
         let copies = a
             .iter()
             .chain(&b)
-            .filter(|(_, value, _)| usable(value))
+            .filter(|(_, value)| usable(value))
             .count();
         let selected = match (a, b) {
-            (Some((ga, a, frame_a)), Some((gb, b, frame_b))) => {
-                if ga == gb
-                    && frame_a
-                        .as_deref()
-                        .zip(frame_b.as_deref())
-                        .is_some_and(|(left, right)| !T::equivalent_frames(left, right))
-                {
+            (Some((ga, a)), Some((gb, b))) => {
+                if ga == gb && !equivalent {
                     return Err(FormatError::Invalid(format!(
                         "{} and {} disagree at generation {ga}",
                         self.a, self.b
@@ -222,7 +226,7 @@ impl AbStore {
                 }
                 Some(if ga >= gb { a } else { b })
             }
-            (Some((_, record, _)), None) | (None, Some((_, record, _))) => Some(record),
+            (Some((_, record)), None) | (None, Some((_, record))) => Some(record),
             (None, None) => None,
         };
         Ok((selected, copies))
