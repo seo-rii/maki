@@ -11,7 +11,7 @@
 //! it in place. The allocating `Aead` API would instead produce plaintext in
 //! an ordinary, unlocked `Vec` and wrap it afterwards. The cipher object, with
 //! its expanded AES key schedule, lives in a [`SecretBox`]: page-locked under
-//! `secure-buffers` and zeroized on drop (`zeroize` feature).
+//! `secure-buffers` and zeroized on drop by the box itself.
 
 use aes_gcm_siv::aead::{AeadInPlace, KeyInit};
 use aes_gcm_siv::{Aes256GcmSiv, Nonce, Tag};

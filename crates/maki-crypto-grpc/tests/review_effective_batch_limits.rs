@@ -89,6 +89,7 @@ crypto_compatibility_id = "{PROFILE}"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
+retry_safe = true
 integrity = "none"
 context_binding = "none"
 replay_protection = "none"

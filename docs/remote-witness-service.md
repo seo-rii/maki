@@ -408,6 +408,20 @@ alert the frontend sent before closing instead of reporting the broken pipe or
 reset. This relies on Linux keeping received data readable after a reset. A
 connection that closes without an alert remains a transport failure.
 
+Clients and frontends keep TLS session resumption, so a client that calls
+again does not repeat the certificate signatures of a full handshake. A
+resumed handshake carries no certificate, and TLS restores the chain the
+session started with without checking it again; both sides therefore verify
+that chain again at the current time against their CA bundle, the client also
+against its `server_name`. A writer or administrator certificate past its
+notAfter stops authenticating at its expiry, not at the next restart: a
+frontend answers a resumed connection with an expired certificate with a
+denial, reported as `PermissionDenied` like an unlisted certificate, and a
+client refuses a resumed session with a frontend whose certificate has expired
+with a TLS error (`InvalidData`), as a full handshake would. The frontend's
+etcd client does not resume sessions; each new backend connection verifies the
+backend certificate in a full handshake.
+
 Inspect through the configured client without claiming a session:
 
 ```sh

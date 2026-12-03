@@ -149,6 +149,14 @@ See [cache reload](operations.md#growth-and-cache-reload).
   server's alert before the connection is lost; a connection reset first
   leaves a retryable lost connection on every transport
   ([provider error signals](configuration.md#provider-error-signals)).
+- Over TLS 1.2 with an AES-GCM cipher suite, every 2^24 records a remote
+  transport's connection runs out of traffic keys and rustls closes it: the
+  requests in flight on it fail as a lost connection counted as sent, so a
+  provider that is not `retry_safe` fails them. No transport retires a
+  connection before its limit. A busy gRPC or WebSocket connection, which
+  carries all of a provider's requests, reaches it after hours at several
+  hundred requests per second; an endpoint that offers TLS 1.3 never does
+  ([provider error signals](configuration.md#provider-error-signals)).
 - An endpoint address that does not answer still costs time on every
   connect. All three remote transports try the other address family 300 ms
   after the first, so a dead IPv6 route before a live IPv4 address costs
