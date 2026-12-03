@@ -1235,8 +1235,10 @@ for gRPC the `volume_id`, `compatibility_id` and `format_version` fields of
 `CryptoBatchRequest`. A provider that declares context binding MUST tie
 ciphertext to all of them. Maki's attach self-test probes each field
 separately (plus the unit index) and refuses attach when a foreign value
-decrypts to the original plaintext. The probes run on the provider stack the
-volume is served through and MUST reach the provider: with random prefixes
+decrypts to the original plaintext. The foreign volume UUID differs from the
+volume's in its 48 node bits only, so it is a well-formed UUID of the same
+version and variant. The probes run on the provider stack the volume is
+served through and MUST reach the provider: with random prefixes
 (§17) the compatibility-ID probe is forwarded through the wrapper, so the
 provider is asked to decrypt under the same foreign base ID as on a volume
 without a prefix and the verdict is the same. WebSocket and gRPC always send
@@ -1273,11 +1275,15 @@ token under any other HTTP or gRPC status.
 
 A provider that declares integrity MUST answer a ciphertext it cannot
 authenticate with an integrity failure; the attach self-test accepts nothing
-else from its tamper probe. A negative probe (the tamper probe and the
-context probes above) is judged by its classified result alone:
+else from its tamper probes. They decrypt, one at a time, an intact ciphertext
+with one bit of its middle byte flipped, the same ciphertext with its last
+byte changed and, when it is shorter than the provider's
+`max_ciphertext_size`, the same ciphertext with one zero byte appended; a
+ciphertext is never made longer than that bound. A negative probe (each tamper
+probe and the context probes above) is judged by its classified result alone:
 
-- `CryptoError::Integrity` satisfies the tamper probe and every context probe.
-- A successful reply never satisfies the tamper probe, whatever plaintext it
+- `CryptoError::Integrity` satisfies a tamper probe and every context probe.
+- A successful reply never satisfies a tamper probe, whatever plaintext it
   carries. It satisfies a context probe only when it is well formed and its
   plaintext differs from the original.
 - `CryptoError::UnsupportedContext` satisfies only the probe that changed the
