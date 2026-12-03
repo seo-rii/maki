@@ -15,9 +15,21 @@ and [the protocol design](rollback-protection-design.md). This page describes
 executable setup and operator procedures. It does not report a production
 deployment or an external qualification campaign.
 
+The Debian and RPM packages hold only the client side: `maki volume witness`,
+`takeover` and `restore`, and the `[backing.rollback_protection.remote]`
+backing. They do not contain the `maki-witness` server, and nothing in them
+provides its service account, state directory, systemd unit or manual page.
+Build the server from the source archive of the release whose clients it will
+serve (`maki-<tag>-source.tar.gz`, see
+[rebuilding from a published source archive](releasing.md#rebuilding-from-a-published-source-archive)),
+so that both ends speak the same
+[authority protocol](#authority-protocol-compatibility), and provision its
+account, directories, hardening and restart policy yourself.
+
 ## Initialize a local authority
 
-Build the binary with `cargo build --release --locked -p maki-witness-cli`.
+Build the binary with `cargo build --release --locked -p maki-witness-cli`
+from that source (it is not packaged).
 Initialize one authority directory with a fresh, nonzero storage-identity UUID.
 This identity differs from the inner volume superblock UUID. Run it as the
 service account that will serve the authority (`maki-witness` here), below a
@@ -120,9 +132,9 @@ maki-witness serve /etc/maki-witness/server.toml
 ```
 
 Readiness follows credential validation, durable state open and socket bind.
-The line includes the actual listening address. Service-manager integration,
-network policy and independently managed persistent storage are operator
-provisioning steps.
+The line includes the actual listening address. Service-manager integration
+(no unit is shipped), network policy and independently managed persistent
+storage are operator provisioning steps.
 
 ### Server log
 
