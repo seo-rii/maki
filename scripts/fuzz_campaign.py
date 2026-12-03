@@ -575,6 +575,8 @@ def shard_failures(record, cpu_share):
             reasons.append(f"process {worker['worker']} was charged {worker['cpu_seconds']:.0f} "
                            f"of its {cpu_share:g} CPU seconds "
                            f"in {record.get('wall_seconds'):g} s")
+        elif type(worker.get("executions")) is not int or worker["executions"] <= 0:
+            reasons.append(f"process {worker['worker']} has no executed inputs")
     for artifact in record["artifacts"]:
         if artifact["kind"] in FAILING_ARTIFACTS:
             reasons.append(f"{artifact['kind']} input {artifact['name']}")

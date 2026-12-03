@@ -1455,6 +1455,13 @@ class Summary(unittest.TestCase):
             f"shard 1: process {worker} was charged 1 of its 900 CPU seconds in 18000 s"
             for worker in range(1, 4)])
 
+    def test_worker_with_no_executed_inputs_cannot_qualify_on_cpu_time(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        record = json.loads(path.read_text())
+        record["workers"][0]["executions"] = 0
+        path.write_text(json.dumps(record))
+        self.assertIn("shard 1: process 1 has no executed inputs", self.verdicts()["witness_etcd"])
+
     def test_measured_cpu_time_short_of_the_request_does_not_qualify(self):
         # The processes ran (wall time) but were charged less CPU time.
         self.shard("witness_etcd", 1, cpu=self.plan["cpu_seconds"] * 0.8)
