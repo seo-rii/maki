@@ -383,9 +383,16 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
                          "(only a local trial may pass --accel tcg)")
     work.mkdir(parents=True)
     deadline = clock() + timeout
+
+    def remaining():
+        left = deadline - clock()
+        if left <= 0:
+            raise SystemExit("guest preparation exceeded its boot deadline")
+        return left
+
     for name in ("id_ed25519", "host_ed25519"):
         checked(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"maki-ci-{name}",
-                 "-f", work / name])
+                 "-f", work / name], timeout=remaining())
     user_key = (work / "id_ed25519.pub").read_text(encoding="ascii").strip()
     host_public = (work / "host_ed25519.pub").read_text(encoding="ascii").strip()
     host_private = (work / "host_ed25519").read_text(encoding="ascii")
@@ -396,17 +403,17 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     (seed / "user-data").write_text(user_data(user_key, host_private, host_public), encoding="utf-8")
     (seed / "meta-data").write_text(meta_data(guest), encoding="utf-8")
     checked(["genisoimage", "-quiet", "-output", work / "seed.iso", "-volid", "cidata",
-             "-joliet", "-rock", seed / "user-data", seed / "meta-data"])
+             "-joliet", "-rock", seed / "user-data", seed / "meta-data"], timeout=remaining())
     # A copy-on-write layer: the downloaded image is never written.
     checked(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image,
-             work / "disk.qcow2", disk_size])
+             work / "disk.qcow2", disk_size], timeout=remaining())
     state = {"guest": guest.name, "image": guest.image, "port": port, "accel": accel,
              "cpus": cpus, "memory_mib": memory, "disk": disk_size}
     (work / STATE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     argv = qemu_command(work, port, accel, cpus, memory)
     command_line(argv)
     with open(work / "qemu.log", "w", encoding="utf-8") as log:
-        started = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
+        started = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, timeout=remaining())
     if started.returncode != 0:
         raise SystemExit(f"QEMU did not start (status {started.returncode}):\n"
                          + (work / "qemu.log").read_text(encoding="utf-8", errors="replace"))
