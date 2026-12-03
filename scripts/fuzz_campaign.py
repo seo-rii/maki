@@ -24,6 +24,7 @@ Only the standard library; Linux (os.waitid, os.wait4).
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -254,6 +255,15 @@ def compact(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
+@contextmanager
+def snapshot_binary(binary, out):
+    """Keep the image executed and hashed throughout a shard or merge."""
+    with tempfile.TemporaryDirectory(prefix=".fuzzer-", dir=out) as directory:
+        copy = Path(directory) / Path(binary).name
+        shutil.copy2(binary, copy)
+        yield copy
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -391,7 +401,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         log = logs / f"worker-{worker}-round-{len(rounds) + 1}.log"
         with open(log, "wb") as handle:
             process = subprocess.Popen(
-                [str(binary), f"-max_total_time={seconds}", *options, str(corpus), str(seeds)],
+                [str(executable), f"-max_total_time={seconds}", *options, str(corpus), str(seeds)],
                 stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
                 env=environment)
         processes[process.pid] = process
@@ -517,7 +527,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
                   "timeout_seconds": TIMEOUT_SECONDS, "rss_limit_mb": RSS_LIMIT_MB,
                   "command": [Path(binary).name, "-max_total_time=<round>", *options,
                               "corpus/", "seeds/"],
-                  "binary_sha256": sha256(binary),
+                  "binary_sha256": sha256(executable),
                   "seeds": {"inputs": seed_inputs, "bytes": seed_bytes},
                   "corpus": {"inputs": inputs, "bytes": size}, "artifacts": found,
                   "interrupted": interrupted.is_set(),
@@ -530,17 +540,18 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     # SIGINT and must not end this process before then.
     previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        for worker in workers_records:
-            start(worker, max(1, min(math.ceil(cpu_seconds), wall_seconds)))
-        guard = threading.Thread(target=watchdog, daemon=True)
-        guard.start()
-        try:
-            reap()
-        finally:
-            finished.set()
-            wake.set()
-            guard.join()
-        return write()
+        with snapshot_binary(binary, out) as executable:
+            for worker in workers_records:
+                start(worker, max(1, min(math.ceil(cpu_seconds), wall_seconds)))
+            guard = threading.Thread(target=watchdog, daemon=True)
+            guard.start()
+            try:
+                reap()
+            finally:
+                finished.set()
+                wake.set()
+                guard.join()
+            return write()
     finally:
         # A later start or a log read can fail while another child is live.
         remaining = [process for process in processes.values() if process.returncode is None]
@@ -747,8 +758,9 @@ def merge(binary, target, seeds, shards, out, planned, temp=None):
                 for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         sources, unmerged = shard_corpora(shards, target, planned, interrupted)
-        return merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, planned,
-                                limits, environment, merge_temp, interrupted)
+        with snapshot_binary(binary, out) as executable:
+            return merge_and_record(executable, target, seeds, out, corpus, sources, unmerged, planned,
+                                    limits, environment, merge_temp, interrupted)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
