@@ -974,8 +974,9 @@ fn note_probe_failure(
 /// check ends at attach, whatever its answer, so that the native plugin
 /// extends systemd's start deadline while the probes make progress
 /// (`startup.rs`). Every such request ends within the transport's
-/// `timeout` (twice that over WebSocket, where a retry-safe provider makes a
-/// second attempt), and the probes make a bounded number of them; the
+/// `timeout` (twice that over WebSocket, where a retry-safe provider sends a
+/// request once more when the connection an earlier request opened is lost
+/// under it), and the probes make a bounded number of them; the
 /// endpoint set's own requests never report.
 pub(crate) type ProbeProgress = dyn Fn() + Send + Sync;
 
@@ -2187,23 +2188,7 @@ fn create_volume_from_config(
                             rollback.capacity.0,
                         )?;
                         let superblock = initialize_volume(config, &backing, discard)?;
-                        // Dropping the backing releases its writer too, but
-                        // discards a failure, and an authority that did not
-                        // take the release stays held by a session that
-                        // ends here: the first attach is then refused.
-                        backing.release_writer().map_err(|error| {
-                            std::io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "volume {} was created, but the release of its writer \
-                                     session at the remote witness could not be confirmed \
-                                     ({error}); do not create it again: inspect the authority \
-                                     with `maki volume witness` and confirm that any active \
-                                     writer is stale before takeover",
-                                    config.volume.name
-                                ),
-                            )
-                        })?;
+                        release_created_writer(config, &backing)?;
                         return Ok(superblock);
                     }
                     None => {
@@ -2236,6 +2221,26 @@ fn create_volume_from_config(
         None => build_backing(config)?,
     };
     initialize_volume(config, backing.as_ref(), discard)
+}
+
+/// Release the writer session that created the volume of `config`.
+/// Dropping the backing releases it too, but discards a failure, and an
+/// authority that did not take the release stays held by a session that
+/// ends with the command: the first attach is then refused.
+fn release_created_writer(config: &VolumeConfig, backing: &dyn Backing) -> Result<(), DaemonError> {
+    backing.release_writer().map_err(|error| {
+        DaemonError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "volume {} was created, but the release of its writer \
+                 session at the remote witness could not be confirmed \
+                 ({error}); do not create it again: inspect the authority \
+                 with `maki volume witness` and confirm that any active \
+                 writer is stale before takeover",
+                config.volume.name
+            ),
+        ))
+    })
 }
 
 /// Finish initial registration only after an explicitly approved, never-active
@@ -2283,7 +2288,9 @@ fn resume_enrollment(
         rollback.capacity.0,
         expected,
     )?;
-    initialize_volume(config, &backing, discard)
+    let superblock = initialize_volume(config, &backing, discard)?;
+    release_created_writer(config, &backing)?;
+    Ok(superblock)
 }
 
 fn initialize_volume(

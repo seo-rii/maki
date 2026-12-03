@@ -158,6 +158,11 @@ impl Overlay {
         self.units.get(&unit).map(|e| e.latest.as_ref())
     }
 
+    /// Whether any unit of `units` has a version, a tombstone included.
+    pub fn holds_any(&self, units: std::ops::Range<u64>) -> bool {
+        self.units.range(units).next().is_some()
+    }
+
     /// Advance the durable boundary: versions with sequence <=
     /// `durable_sequence` become checkpointable.
     pub fn promote(&mut self, durable_sequence: u64) {

@@ -310,14 +310,15 @@ async fn receive_failure_does_not_poison_a_healthy_successor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_abrupt_disconnect_still_reconnects_when_safe() {
-    let server = Server::start(DISCONNECT_ONCE, false).await;
-    let output = server
-        .provider(true)
-        .encrypt_batch(&context(), &input(0))
-        .await
-        .unwrap();
+    // The transport sends a request again on its own only on a connection
+    // that an earlier request opened (`review_transparent_resend.rs`).
+    let server = Server::start(NORMAL, false).await;
+    let provider = server.provider(true);
+    provider.encrypt_batch(&context(), &input(0)).await.unwrap();
+    server.mode.store(DISCONNECT_ONCE, Ordering::SeqCst);
+    let output = provider.encrypt_batch(&context(), &input(0)).await.unwrap();
     assert_eq!(output[0].data, vec![0x42 ^ 0x5a; UNIT]);
-    assert_eq!(server.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(server.calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -107,13 +107,27 @@ in `journalctl -u maki@<volume>.service` with their level and target. A
 `state: degraded` in `maki status` therefore has a matching `WARN` line
 with the underlying error class (an `ERROR` line for a stopped engine). A
 failed drain's line also says that I/O admission stays closed until a drain
-succeeds. Each circuit-breaker transition of a remote crypto endpoint is
+succeeds. A control socket whose `accept` keeps failing (the daemon at its
+descriptor limit, the host at its file table limit) is retried after a pause
+that grows from 100 ms to 1 s; the first failure is a `WARN` `control socket
+accept failed (retrying)` line, a failure that continues is logged at most
+once a minute with the count of attempts and of the failures not logged, and
+an `INFO` line says when the socket accepts again. A failed lookup of
+`control.group` at attach names the group and the name service's error.
+Each circuit-breaker transition of a remote crypto endpoint is
 logged once: a `WARN` line when its circuit opens (the endpoint's name, how
 long it stays open and the error that opened it, also when a half-open probe
 fails and opens it again) and an `INFO` line when it closes. Under the `stall`
 policy an operation retries for as long as its endpoints fail and never
 returns their errors, so these lines, and each endpoint's `last_failure` in
-`maki status`, are where such an outage shows its cause. A failed NBD request
+`maki status`, are where such an outage shows its cause. A failed connection
+to a remote endpoint names its cause there where the operating system or the
+resolver reported one (a refused connection, a name that does not resolve;
+see [WebSocket and gRPC contracts](configuration.md#websocket-and-grpc-contracts)).
+At `debug`, the gRPC transport (target `maki_crypto_grpc`) also logs each
+failed connection attempt and each channel it retires, with the reason, and
+the WebSocket transport (`maki_crypto_websocket`) each failed connection
+attempt; neither line holds the endpoint URL. A failed NBD request
 (read, write, flush, trim or zero) is logged as a `WARN` `request failed` line
 with the operation, offset, length, errno, cause and error. The `cause` is a
 fixed name of the error's kind (`corrupt`, `integrity`, `io`, `format`,

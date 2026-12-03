@@ -47,6 +47,11 @@ bare number (`4096`, never `"4KiB"`): `volume.device_block_size`,
 there is a schema error, reported with its line and column only.
 Durations use values such as `150us`, `50ms`, `5s`, or `2m` (minutes), always
 as a quoted string with a unit. Unlike byte sizes, a bare integer is rejected.
+No duration has an upper bound, so a slipped unit (`10m` for `10ms`)
+validates; a remote transport `timeout` above 60 s and a remote provider's
+`crypto.batch.max_wait` above 1 s are accepted with a warning that names the
+key and the value, which `maki volume create` and `maki check` print and attach
+logs.
 (The remote witness `timeout_ms` is not such a duration: it is an integer
 number of milliseconds.)
 Rates (`crypto.retry_budget.minimum_probe_rate`) are events per second,
@@ -286,7 +291,9 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   names, or with a scheme the transport does not speak;
 - **plaintext transports to non-loopback hosts**: `http://`, `ws://`, and gRPC
   `http://` endpoints are accepted only for `localhost`, `127.0.0.0/8`, and
-  `::1`. Use `https://` or `wss://` for remote endpoints. An explicit TLS section
+  `::1`. Use `https://` or `wss://` for remote endpoints. The HTTP, WebSocket
+  and gRPC providers refuse such an endpoint themselves too, whatever builds
+  them. An explicit TLS section
   requires encrypted URLs for every endpoint in that transport, including
   loopback, so TLS options cannot be silently ignored;
 - HTTP batch layouts (`body.items_path`) whose response mapping lacks
@@ -660,7 +667,16 @@ already arrived. A timeout reported by the transport send queue can retire the
 generation; expiration of the request's overall attempt deadline while waiting
 to send follows the drain behavior above. Connection loss is retryable, while
 malformed frames are contract errors as described above. A provider with
-`retry_safe = false` returns errors without resending those requests. An
+`retry_safe = false` returns errors without resending those requests. A
+`retry_safe` provider sends a request once more on a new connection, at once,
+only when the connection it found open, which an earlier request opened, is
+lost under it: a peer may close an idle connection just as a request is
+written to it. That resend bypasses the dispatcher's backoff and the
+endpoint's retry budget, so it is kept to that case; every other failure, of
+a connection the request opened itself (a refused upgrade, 429 included, or a
+connection lost before it answered) or a timeout, goes back to the
+dispatcher, which retries it with backoff and charges the retry to the
+endpoint's budget. An
 individual request cancellation does not make its live siblings fail or
 require them to be resent.
 
@@ -729,6 +745,16 @@ and the upgrade then run on that connection, with the certificate verified for
 the URL's host, never for the address it resolved to; their failure is not
 retried at another address. No proxy is used.
 
+A connection attempt that fails ends its error with the cause where the
+operating system or the resolver reported one, as the HTTP transport does,
+as in "grpc connection failed: Connection refused (os error 111)" or
+"websocket connection failed before upgrade completed: failed to lookup
+address information: Name or service not known". A WebSocket peer that
+closes the connection during the upgrade reads "... the connection ended
+during the upgrade". The endpoint URL is never shown, and neither is any
+cause when the failure holds a TLS error, whose text can name what the
+peer's certificate presents.
+
 Providers that do not declare `retry_safe` are sent every request at most
 once (`crypto.capabilities.retry_safe` defaults to `false`; declare
 `retry_safe = true` only for a provider whose operations may be repeated
@@ -755,7 +781,9 @@ progress (one batch of items with its retries and failovers; a call sent as
 several RPC batches reports only the current one), with that error's class, or
 `operation deadline exceeded` when no endpoint failed that batch; either way
 it counts once in `maki_crypto_deadline_exceeded_total`. A shared RPC
-remains active while it still has a live caller.
+remains active while it still has a live caller. Under `stall`, the default,
+`max_operation_time` is not applied: provider calls are retried without a
+deadline, and a configuration that sets it draws a warning that says so.
 Endpoints that could not be cross-validated at attach
 (unreachable at the time) are quarantined and start serving only after the
 cross-endpoint check succeeds against a validated endpoint. Each endpoint, a
@@ -763,10 +791,8 @@ lone one included, is probed on its own at attach (three attempts, spaced by
 `retry.initial_delay`, for a `retry_safe` provider; one otherwise). The
 endpoints are probed at the same time, so endpoints that do not answer delay
 the attach by about one probe however many are listed: for a `retry_safe`
-provider three times `timeout` (six times over WebSocket, whose provider
-makes a second attempt of each request of a `retry_safe` provider) and the
-two delays, about 30 s over HTTP or gRPC and 60 s over WebSocket at the
-default 10 s. Each probe ends with the key canary check, which the
+provider three times `timeout` and the two delays, about 30 s at the default
+10 s. Each probe ends with the key canary check, which the
 endpoints take one at a time in configuration order: an endpoint that
 answers its self-test but fails its canary check with a transport failure
 keeps the endpoints after it waiting through its remaining attempts, so
@@ -1249,7 +1275,9 @@ An inline reclaim keeps what it frees for the write that ran it. From the
 moment a write is refused for the journal or overlay bound until it has
 appended, it holds a reclaim gate, and every other write or discard queues
 behind it in arrival order instead of appending; reads, FLUSH and the
-background worker do not wait. Only admitted requests queue, so
+background worker do not wait. The writes that queued go on one at a time in
+that order once it has appended; a later write that is within both bounds does
+not queue behind them. Only admitted requests queue, so
 `limits.max_active_callbacks` bounds the queue. Nothing is appended between
 the reclaiming write's journal sync and its retry, so its checkpoint covers
 every appended record, and ENOSPC means that the request does not fit even
@@ -1363,6 +1391,11 @@ window, while time waiting for queue admission does not. A full lane can delay
 dispatch beyond that deadline; available capacity does not start a new window,
 but compatible requests that have already arrived then join the batch, up to
 the targets, instead of each becoming a provider call of its own.
+The daemon waits a window shorter than a millisecond, such as the default
+150 µs, on a dedicated timer thread. The kernel's timer slack (50 µs by
+default on Linux) and scheduling delays can postpone its wakeup. Tokio rounds every
+deadline up to a whole millisecond; a `max_wait` of a millisecond or more
+stays on tokio's timer and can end up to about a millisecond late.
 A request's items are never split and keep
 their order. Requests that touch the same unit are never coalesced: one
 provider call never carries a unit twice. A single request with a repeated unit
@@ -1448,10 +1481,16 @@ required_memlock_bytes = "32MiB"
 requires at least that much remaining charged memory in the leaf and every
 visible finite ancestor, before hardening/recovery and again before returning
 the recovered engine. A smaller ancestor ceiling is rejected because it changes
-the configured envelope. Missing, malformed, unreadable or unlimited leaf
-limits fail attach. Ancestors may be unlimited; the real hierarchy root has no
-`memory.max`. Paths come from `/proc/self/cgroup` and `/proc/self/mountinfo`,
-including mountinfo escaping. Other mounts are compared with the cgroup-v2 mount
+the configured envelope. The kernel throttles and reclaims a group above its
+`memory.high` before `memory.max` is reached, so admission reads `memory.high`
+at the same levels: a finite `memory.high` below `max_bytes` in the leaf or a
+visible ancestor is rejected for the same reason, and the remaining memory of
+a level is measured to the lower of its finite `memory.max` and `memory.high`
+(leave `MemoryHigh=` unset, or at least `max_bytes`). Missing, malformed,
+unreadable or unlimited leaf `memory.max` limits fail attach, and so does a
+missing, malformed or unreadable `memory.high`. Ancestors may be unlimited; the
+real hierarchy root has neither file. Paths come from `/proc/self/cgroup` and
+`/proc/self/mountinfo`, including mountinfo escaping. Other mounts are compared with the cgroup-v2 mount
 by their exact path bytes, so one elsewhere whose path is not UTF-8, contains a
 newline or is deeply nested does not affect admission. Records are split by the
 kernel's field layout, so a mount whose source is empty (printed as an empty
@@ -1557,7 +1596,7 @@ described at the top of this guide.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `config_schema_version` | integer | required | Must be `1` |
+| `config_schema_version` | integer | required | Must be `1`. Read before the rest of the document, so a configuration written for another schema version is refused as `unsupported config_schema_version <N>`, not at its first key this release does not know |
 | `volume` | table | required | |
 | `crypto` | table | required | |
 | `limits` | table | every key's default | |
@@ -1585,7 +1624,7 @@ described at the top of this guide.
 | `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
 | `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
 | `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |
-| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error` |
+| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning |
 | `key` | credential reference | unset | The local providers' key, required by them ([credentials](#credentials-and-secrets)); its `name` is fixed at creation |
 | `capabilities` | table | required | |
 | `http` | table | unset | Required by `remote-http` |
@@ -1607,7 +1646,7 @@ described at the top of this guide.
 | `retry_safe` | boolean | `false` | Whether a request that may have been sent can be sent again: by a retry, a failover or a WebSocket resend ([WebSocket and gRPC contracts](#websocket-and-grpc-contracts)) |
 | `integrity` | string | `"none"` | `none`, `contractual`, or the legacy `verified`, which counts as `contractual` |
 | `context_binding` | string | `"none"` | Same values; a declaration requires the context on the wire ([validation rules](#validation-rules)) |
-| `replay_protection` | string | `"none"` | Same values |
+| `replay_protection` | string | `"none"` | Same values. Reported with the provider's capabilities; nothing in this release depends on it |
 
 ### `[crypto.batch]`
 
@@ -1617,7 +1656,7 @@ described at the top of this guide.
 | `target_bytes` | byte size | `"256KiB"` | Or this many bytes; at most `max_bytes` |
 | `max_items` | integer | `128` | Items per provider call |
 | `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit |
-| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)) |
+| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)); above 1 s draws a warning with a remote provider |
 
 ### `[crypto.retry]`
 
@@ -1653,7 +1692,7 @@ described at the top of this guide.
 | `encrypt` | table | unset | Required by `remote-http`, as is `decrypt` ([remote HTTP mapping](#remote-http-mapping)) |
 | `decrypt` | table | unset | |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero; under 600 ms draws a warning |
+| `timeout` | duration | unset: 10 s | Not zero; under 600 ms or above 60 s draws a warning |
 | `max_response_bytes` | byte size | unset: 8 MiB | Must hold the response to a full batch |
 
 ### `[crypto.http.<operation>]`
@@ -1704,7 +1743,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `endpoint` | array of tables | `[]` | `remote-websocket` needs at least one |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens |
+| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens; above 60 s draws a warning |
 | `max_frame_bytes` | byte size | unset: 8 MiB | Must hold a full batch |
 
 ### `[crypto.grpc]`
@@ -1713,7 +1752,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `endpoint` | array of tables | `[]` | `remote-grpc` needs at least one |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero |
+| `timeout` | duration | unset: 10 s | Not zero; above 60 s draws a warning |
 | `max_message_bytes` | byte size | unset: 4 MiB | Must hold a full batch |
 | `encrypt_path` | string | unset: `/maki.CryptoService/EncryptBatch` | Method path ([validation rules](#validation-rules)) |
 | `decrypt_path` | string | unset: `/maki.CryptoService/DecryptBatch` | |

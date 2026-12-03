@@ -1008,6 +1008,11 @@ fn request_target(
     Ok((method, url))
 }
 
+/// A cleartext HTTP endpoint must be loopback.
+fn is_loopback_host(host: &str) -> bool {
+    maki_format::config::is_loopback_host(maki_crypto::remote::unbracketed_host(host))
+}
+
 impl HttpCryptoProvider {
     pub fn new(spec: HttpProviderSpec) -> Result<Self, CryptoError> {
         Self::with_client(spec, std::convert::identity)
@@ -1064,6 +1069,15 @@ impl HttpCryptoProvider {
             let (_, url) = request_target(&spec.base_url, op)?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));
+            }
+            // Block plaintext never crosses the network in clear, whoever
+            // built this provider: configuration validation refuses such an
+            // endpoint too, as the gRPC provider does itself.
+            let loopback = url.host_str().is_some_and(is_loopback_host);
+            if url.scheme() == "http" && !loopback {
+                return Err(fatal(
+                    "plaintext http:// endpoints are permitted only on loopback",
+                ));
             }
         }
         // Never follow redirects: reqwest would replay the body (plaintext

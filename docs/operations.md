@@ -156,6 +156,14 @@ remain supported by `volume create`. On Linux, a root the user running them may 
 as one on a read-only mount, is opened read-only, and what the check then
 reports means less ([checking a backing that cannot be written](#checking-a-backing-that-cannot-be-written)).
 
+The first line of the inspect output, `configured name`, is the
+configuration's volume name: the volume stores none, and inspect does not
+compare the configuration with the volume. The other lines come from the
+volume: `uuid`, `provider`, `compatibility`, `key identity` (the key name the
+volume was created with, quoted, or `none` for a volume a remote provider
+created), `crypto format`, `created` (UTC, then the stored Unix seconds), the
+geometry, `generation` and `metadata envelope`.
+
 The inspect output includes `maximum units`, `maximum shards`, `full slot span
 bytes`, `allocation map A/B bytes`, `discard map A/B bytes`, and `catalog A/B bytes`.
 The discard-map estimate is zero for v2 and equals the allocation-map estimate
@@ -259,8 +267,11 @@ canary), a credential that is unavailable or does not fit the provider, a
 provider that fails its self-test, endpoints that are unreachable or not
 interchangeable, and the memory and swap checks. A valid configuration that
 serves badly passes with a `warning:` line, which `maki volume create` prints
-too and attach logs: an HTTP provider `timeout` under 600 ms, named in the line
-([remote HTTP mapping](configuration.md#remote-http-mapping)).
+too and attach logs, each naming its key: an HTTP provider `timeout` under
+600 ms ([remote HTTP mapping](configuration.md#remote-http-mapping)), a remote
+transport `timeout` above 60 s, a remote provider's `crypto.batch.max_wait`
+above 1 s, and a `crypto.max_operation_time` that the `stall` policy does not
+apply ([configuration](configuration.md#crypto)).
 `maki-check <root>` reads no configuration and compares none. `maki volume
 inspect` reports what the volume stores and does not compare the geometry or crypto identity with the
 configuration; like the check, it stops on a protected backing whose
@@ -629,7 +640,7 @@ Events that matter operationally:
 
 | Level | Event |
 |---|---|
-| `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary; `maki-attach` rollback halted (attach record kept) |
+| `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary (at most one line a second, counting the ones suppressed); `maki-attach` rollback halted (attach record kept) |
 | `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
 | `DEBUG` | free-space query failures, control session lifecycle |
@@ -752,6 +763,13 @@ maki drain --socket /run/maki-control/example/control.sock
 maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 268435456
 ```
 
+Each command prints the daemon's JSON answer on stdout. A request the daemon
+refuses (`"ok": false`) exits 1 and also prints `error: <command>: daemon
+refused: <reason>` on stderr, so a caller that discards stdout, or a journal
+that keeps only stderr, still has the reason. A command with no answer within
+its timeout exits 1 with `error: <command>: no response from <socket> ...`:
+the outcome is unknown, so read `status` before repeating it.
+
 `drain` permanently closes admission to reads, writes, flushes, checkpoints,
 and reloads for that attachment. It waits for already admitted callbacks,
 including writes still waiting for encryption, then flushes and checkpoints.
@@ -810,7 +828,8 @@ at attach, each probe request that ends, answered or failed, and each request
 of the cross-endpoint check that follows sends the same extension with
 `STATUS=Probing crypto endpoints`, under the same 30-second limit. Each such
 request ends within the transport's `timeout` (twice that over WebSocket,
-where a `retry_safe` provider makes a second attempt) and the probes
+where a `retry_safe` provider sends a request once more when the connection
+an earlier request opened is lost under it) and the probes
 make a bounded number of them, so an outage extends the deadline only while
 they run, and the deadline expires during them only when no request ends for
 about 150 seconds. Within a probe the longest such time is one request
@@ -823,8 +842,12 @@ journal size, storage and provider, including a single slow operation that
 cannot report progress within the deadline.
 
 The packaged foreground process is the notification sender. A failed progress
-notification prevents `READY=1`, even if subsequent recovery completes. These
-messages do not persist a replay checkpoint across process termination or OOM;
+notification prevents `READY=1`, even if subsequent recovery completes, and no
+later extension is sent. It is logged when it happens, as "startup progress
+notification failed Ns into startup:" followed by the operating-system error
+(a full receiver queue, a refused connection and a missing socket read
+differently), and the refused readiness repeats that text. The
+notifications do not persist a replay checkpoint across process termination or OOM;
 repeated interrupted recovery still needs the target-profile campaign. Manual
 runs without `NOTIFY_SOCKET` initialize before accepting clients without sending
 service notifications.
@@ -1412,10 +1435,15 @@ for it (other volumes' attach, detach and cleanup), and its commands, with the
 wait for the device after its disconnect, have 30 seconds once it holds the
 lock. If the record or the control group cannot be read, the group does not
 settle, a bound expires, or the rollback is refused, the hook logs the reason
-and the coordinator proceeds as it would have without it. An attach of another
-volume can hold the attach lock for up to its 180-second start timeout, longer
-than any lock wait these timeouts leave room for: contention of that length is
-one way into
+and the coordinator proceeds as it would have without it. Before all of this,
+each of the hook's two `systemctl` calls (the look at the start job and the
+request to queue the coordinator) runs as the helper's other commands do, in a
+clean environment and its own process group, and is ended after 10 seconds;
+the hook then logs the error with the end of what `systemctl` wrote to
+standard error, and a start job it could not look at queues nothing. An attach
+of another volume can hold the attach lock for up to its 180-second start
+timeout, longer than any lock wait these timeouts leave room for: contention of
+that length is one way into
 [the state below](#interrupted-activation-after-the-daemon-stopped).
 
 The planned stop's `cleanup` (`ExecStop`) runs under the same
@@ -1903,7 +1931,12 @@ calls.
   reclaim. Other outstanding failure states can still prevent `ready`.
 - `maki reload` returns an error naming the section for any change the running
   daemon cannot apply; only `cache` is applied at runtime today. An error means
-  the change was not applied: restart the daemon.
+  the change was not applied: restart the daemon. A section other than
+  `cache`, `retry`, `circuit-breaker`, `batch`, `limits`, `timeouts`,
+  `semaphores`, `endpoints` and `credentials` is misuse: `maki` refuses it
+  with exit status 2 before it reads the configuration or contacts the
+  daemon. With `--socket`, that includes a forgotten section, which leaves
+  the configuration's path in its place.
 - `maki status`, `metrics`, `checkpoint`, `drain` and `reload` give up when the
   daemon does not answer within 60 s (600 s for `checkpoint` and `drain`); pass
   `--timeout <seconds>` to wait longer. A timeout means the daemon is stalled
