@@ -160,6 +160,10 @@ fn diagnostics_nobody_reads_do_not_replace_the_exit_status() {
         (vec![], 2),
         (vec!["--no-such-option"], 2),
         (vec!["--journal-segment-size"], 2),
+        (
+            vec![file.to_str().unwrap(), "--journal-segment-size", "0"],
+            2,
+        ),
         (vec![missing.as_str()], 1),
         (vec![file.to_str().unwrap(), "--deep"], 1),
         (vec![protected.to_str().unwrap()], 1),
