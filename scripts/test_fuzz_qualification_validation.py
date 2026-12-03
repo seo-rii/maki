@@ -963,6 +963,23 @@ class Merge(Fixture):
         self.assertEqual(len(list(stale.iterdir())), 48)
         self.assertTrue(self.downloaded(1).exists())
 
+    def test_merge_can_retry_a_failed_launch_without_redownloading_the_archive(self):
+        self.shard(1, b"one")
+        out = self.root / "merged"
+        arguments = ("witness_etcd", self.seeds, self.root / "shards", out, 1)
+        broken = self.root / "broken"
+        broken.write_text("#!/missing-interpreter-for-fuzz-test\n")
+        broken.chmod(0o755)
+        with self.assertRaises(FileNotFoundError):
+            self.campaign.merge(broken, *arguments, temp=self.root)
+        self.assertEqual(list(self.root.glob("maki-fuzz-merge-*")), [])
+        self.assertFalse(self.downloaded(1).exists())
+
+        record = self.campaign.merge(self.binary, *arguments, temp=self.root)
+        self.assertEqual(record["failures"], [])
+        self.assertEqual(record["sources"][0]["inputs"], 1)
+        self.assertFalse((out / ".unpacked-shards").exists())
+
     def test_an_earlier_unpacking_is_replaced_not_merged(self):
         self.shard(1, b"one", b"two")
         stale = self.unpacked(1)
