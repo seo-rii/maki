@@ -569,6 +569,12 @@ class Run(Fixture):
                                               "process 1 was interrupted with the step",
                                               "process 2 was interrupted with the step"])
 
+    def test_unrelated_child_exit_remains_waitable(self):
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(23)"]) as other:
+            self.assertEqual(os.waitid(os.P_PID, other.pid, os.WEXITED | os.WNOWAIT).si_status, 23)
+            self.run_shard(workers=1)
+            self.assertEqual(other.wait(), 23)
+
     def test_partial_worker_startup_reaps_children_and_removes_the_temporary_directory(self):
         children = []
         launch = subprocess.Popen

@@ -456,18 +456,17 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
             with lock:
                 if not live:
                     return
-            # Wait without reaping, so a process the watchdog signals is
-            # still ours; reap it once it is no longer in `live`.
-            ended = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
-            if ended is None:
-                continue
-            with lock:
-                entry = live.pop(ended.si_pid, None)
-            _, status, usage = os.wait4(ended.si_pid, 0)
-            if ended.si_pid in processes:
-                # Reaped: the Popen object must not wait for it again.
-                processes[ended.si_pid].returncode = os.waitstatus_to_exitcode(status)
-            if entry is None:
+                for pid in live:
+                    ended, status, usage = os.wait4(pid, os.WNOHANG)
+                    if ended:
+                        break
+                else:
+                    ended = 0
+                if ended:
+                    entry = live.pop(ended)
+                    processes[ended].returncode = os.waitstatus_to_exitcode(status)
+            if not ended:
+                time.sleep(min(poll, 0.05))
                 continue
             worker, record = entry[0], entry[1]
             record["wall_seconds"] = round(time.monotonic() - record.pop("started"), 3)
