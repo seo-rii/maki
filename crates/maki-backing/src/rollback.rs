@@ -1577,7 +1577,11 @@ impl Backing for RollbackBacking {
         state.check()?;
         state.directory(path::parent(name))?;
         if state.entries.get(name) == Some(&Entry::Directory) {
-            return Err(input("directory removal is unsupported"));
+            // As `unlinkat(2)` without AT_REMOVEDIR answers on Linux.
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "directory removal is unsupported",
+            ));
         }
         state.entries.remove(name).ok_or_else(missing)?;
         state.unlinked_files = None;
@@ -1591,8 +1595,15 @@ impl Backing for RollbackBacking {
         state.directory(path::parent(from))?;
         state.directory(path::parent(to))?;
         let entry = state.entries.get(from).ok_or_else(missing)?.clone();
-        if entry == Entry::Directory || state.entries.get(to) == Some(&Entry::Directory) {
+        if entry == Entry::Directory {
             return Err(input("directory rename is unsupported"));
+        }
+        if state.entries.get(to) == Some(&Entry::Directory) {
+            // As `rename(2)` of a file over a directory answers on Linux.
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "cannot rename a file over a directory",
+            ));
         }
         if path::parent(from) != path::parent(to) {
             return Err(io::Error::new(
