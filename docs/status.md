@@ -168,6 +168,11 @@ Each of these scoped campaigns is a dated record; the
   the volume before it claims a writer at the authority.
 - `local-aes-xts` returns garbage rather than an error for a wrong key once
   the canary check is bypassed by an empty volume; use `local-aes-gcm-siv`.
+- A remote provider that changes its key while its circuit stays closed is
+  not detected before the next attach, and writes it acknowledged meanwhile
+  are unreadable through its peers. One that changes it during an outage
+  (its circuit opened) is validated again, the key canary included, before
+  it serves ([key binding](operations.md#key-binding-at-first-attach)).
 - Remote transport libraries may keep plaintext copies outside `SecretBuffer`,
   and stack temporaries of the local cipher implementations are outside the
   `secure-buffers` page lock ([transport memory](transport-memory.md)).

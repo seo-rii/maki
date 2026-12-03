@@ -228,8 +228,11 @@ configured limits against the endpoint's documented contract.
 | Intrinsic local AEAD capability | Remains verified by the local implementation. |
 
 Endpoint status `validated` means the configured volume's conformance and
-key checks passed. It does not mean that every limit was discovered, that
-all possible inputs were checked, or that replay protection was proven.
+key checks passed, and that the endpoint's circuit has not opened since: an
+endpoint whose circuit opened reports `false` until it has passed them again
+([WebSocket and gRPC contracts](#websocket-and-grpc-contracts) says when).
+It does not mean that every limit was discovered, that all possible inputs
+were checked, or that replay protection was proven.
 Changing a mode cannot bypass the mandatory integrity/context tests.
 
 ## Validation rules
@@ -785,6 +788,18 @@ inconclusive attempt up to `circuit_breaker.open_max`; it serves only once a
 later validation succeeds in full. Attach itself is stricter: a generic
 refusal of a tamper or context probe, or of the other endpoint's ciphertext,
 refuses the attach.
+An endpoint whose circuit opened after it was validated may return from its
+outage as another backend (redeployed with another key, a load balancer now
+pointing elsewhere), so it takes no volume request until the same
+validation, with the same verdicts and backoff, has passed it again, no
+earlier than its circuit would admit a probe (`validated: false` in its
+status meanwhile). The reference is a validated endpoint whose circuit has
+not opened since and that admits requests; with none (every circuit opened
+together, or a lone endpoint) the endpoint is checked against itself, where
+its self-test and the volume's key canary are the evidence. Once every
+endpoint validated before is excluded, every request fails as provider-fatal
+instead of waiting. A key changed while the circuit stays closed is found
+only at the next attach.
 HalfOpen breaker probes return their admission slots on every exit, including
 operation deadlines, cancellation, request/provider errors, and refusal by the
 retry budget. These neutral outcomes leave the endpoint's failure count

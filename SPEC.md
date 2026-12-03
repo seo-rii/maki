@@ -2531,6 +2531,21 @@ After an inconclusive attempt the endpoint stays quarantined and is
 validated again after `open_initial`; the spacing doubles after each further
 inconclusive attempt, up to `open_max` (§33).
 
+An endpoint validated at attach or later whose circuit opens (§33) may come
+back from its outage as another backend: redeployed with another key or
+profile, or behind a load balancer that now points elsewhere. It MUST NOT
+serve a volume request again until the same validation succeeds anew, with
+the same verdicts and backoff, no earlier than its circuit would admit a
+probe; until then its status reports it not validated. The reference is a
+validated endpoint whose circuit has not opened since its validation and
+admits requests. When there is none (every circuit opened together, or a lone endpoint) the
+endpoint is validated against itself, so the evidence comes from the checks
+that need no peer: its self-test and the key canary (§27). Once validation
+has excluded every endpoint validated before, nothing can serve the volume
+again and every request fails as `ProviderFatal`. A provider that changes
+its key while its circuit stays closed is not detected before the next
+attach.
+
 Initial endpoint selection policy:
 
 ```text

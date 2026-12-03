@@ -46,6 +46,8 @@ struct Inner {
     half_open_inflight: u32,
     half_open_successes: u32,
     legacy_admission: Option<u64>,
+    /// How many times the circuit has opened.
+    opened: u64,
 }
 
 pub struct CircuitBreaker {
@@ -115,12 +117,20 @@ impl CircuitBreaker {
                 half_open_inflight: 0,
                 half_open_successes: 0,
                 legacy_admission: None,
+                opened: 0,
             }),
         }
     }
 
     pub fn state(&self) -> CircuitState {
         self.inner.lock().state
+    }
+
+    /// How many times the circuit has opened since it was created. An
+    /// endpoint set compares it with the count its last validation of the
+    /// endpoint covered.
+    pub(crate) fn times_opened(&self) -> u64 {
+        self.inner.lock().opened
     }
 
     /// Would a request be admitted, without consuming a half-open slot?
@@ -245,6 +255,7 @@ impl CircuitBreaker {
                 {
                     inner.state = CircuitState::Open;
                     inner.generation += 1;
+                    inner.opened += 1;
                     // Configured durations have no upper bound: saturate
                     // rather than panic (R5-013).
                     inner.open_until = now.saturating_add(inner.open_duration);
@@ -257,6 +268,7 @@ impl CircuitBreaker {
                     .min(self.config.open_max);
                 inner.state = CircuitState::Open;
                 inner.generation += 1;
+                inner.opened += 1;
                 inner.open_until = now.saturating_add(inner.open_duration);
                 inner.half_open_inflight = 0;
             }
