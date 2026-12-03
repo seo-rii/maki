@@ -77,6 +77,16 @@ push does not establish the final commit's remote CI result. Use
 `cargo +1.94.0` for baseline checks and an updated stable toolchain for
 compatibility checks.
 
+Every workflow names each action by a full commit, with the tag or branch it
+was taken from in a comment (`actions/checkout@<commit> # v4.4.0`), so a moved
+tag or branch cannot change what a job runs. `dtolnay/rust-toolchain` is
+pinned to a commit of its default branch and every step passes the toolchain
+it installs as its `toolchain:` input. Dependabot
+([`.github/dependabot.yml`](../.github/dependabot.yml)) proposes the new commits
+weekly; `scripts/test_ci_security_validation.py` refuses an unpinned action.
+The `debian:12` and `quay.io/centos/centos:stream9` containers are still named
+by tag.
+
 The baseline workspace suite includes unit tests, parser mutation smokes,
 the replay of every committed [fuzz seed](#fuzzing), golden format vectors,
 provider conformance, transport chaos, failpoints, manual-clock retry tests,

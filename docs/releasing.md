@@ -243,6 +243,9 @@ the release becomes "latest". Runs are serialised.
 Every job checks out the dispatched commit (`github.sha`); the build jobs
 fetch its whole history, which the candidate version needs. Nothing is
 restored from a cache.
+Every action is pinned to a full commit, as in CI
+([Automated CI](testing.md#automated-ci)); the build containers are named by
+tag.
 
 - `deb`, in a `debian:12` container: `python3 -B scripts/prepare_release.py
   --output dist/deb` builds the [candidate bundle](#prepare-and-inspect)
