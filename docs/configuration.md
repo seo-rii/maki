@@ -1618,7 +1618,7 @@ described at the top of this guide.
 |---|---|---|---|
 | `method` | string | `"POST"` | `POST` or `PUT`, in any case |
 | `path` | string | required | Starts with `/`; appended to the endpoint URL's path |
-| `headers` | table | `{}` | Header name = string or credential reference; a sensitive name needs a reference ([credentials](#credentials-and-secrets)) |
+| `headers` | table | `{}` | Header name = string or credential reference; a sensitive name needs a reference ([credentials](#credentials-and-secrets)). The transport sets `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Upgrade`, `Expect` and `Trailer`, which are refused here; `Host` may be set |
 | `query` | table | `{}` | Parameter name = string; never a secret |
 | `body` | table | unset: a raw body | |
 | `response` | table | unset: a raw response | |

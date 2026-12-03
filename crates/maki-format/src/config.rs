@@ -1976,6 +1976,21 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Fields the HTTP transport sets itself: the body's framing and the
+/// connection's management. hyper respects a `Content-Length` the caller
+/// set and cuts the body to it, and `Transfer-Encoding` switches it to
+/// chunked framing, so a header table copied from a captured request would
+/// break every request. `Host` stays configurable, for virtual hosts.
+const HTTP_TRANSPORT_HEADERS: [&str; 7] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "expect",
+    "trailer",
+];
+
 /// Check field names before resolving credentials or constructing the request.
 pub fn check_http_header_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
@@ -1984,6 +1999,12 @@ pub fn check_http_header_names<'a>(
     for name in names {
         let field = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| invalid("invalid HTTP header name"))?;
+        // `HeaderName` is lowercase.
+        if HTTP_TRANSPORT_HEADERS.contains(&field.as_str()) {
+            return Err(invalid(format!(
+                "HTTP header {name:?} is set by the HTTP transport and cannot be configured"
+            )));
+        }
         if !seen.insert(field) {
             return Err(invalid("duplicate HTTP header name"));
         }

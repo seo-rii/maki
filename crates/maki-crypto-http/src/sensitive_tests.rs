@@ -747,6 +747,26 @@ fn provider_construction_error_erases_owned_credentials() {
     assert_sensitive_allocations_wiped(inspection, 4);
 }
 
+/// The identity PEM is read once, into the client's TLS configuration. A
+/// provider kept it in its spec until it was dropped at shutdown, one
+/// unlocked copy of the private key per endpoint for the life of the
+/// process; it is now released, and wiped, as soon as the client is built.
+#[test]
+fn provider_releases_its_tls_material_once_the_client_is_built() {
+    let parts = identity_parts();
+    let spec = sensitive_credentials_spec(Some(super::TlsSpec {
+        ca_pem: None,
+        identity_pem: Some(format!("{}{}", parts.key_a, parts.certificate).into_bytes()),
+    }));
+
+    let provider = HttpCryptoProvider::new(spec).unwrap();
+
+    assert!(
+        provider.spec.tls.is_none(),
+        "the provider kept its TLS material after building the client"
+    );
+}
+
 #[test]
 fn tls_spec_drop_erases_identity_pem() {
     let tls = super::TlsSpec {
