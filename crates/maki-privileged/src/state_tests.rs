@@ -467,6 +467,28 @@ fn a_bounded_lock_wait_is_served_before_helpers_that_queue_after_it() {
     );
 }
 
+#[test]
+fn a_bounded_lock_does_not_retry_a_replaced_inode_after_its_deadline() {
+    let fixture = Fixture::new();
+    let state = fixture.state().unwrap();
+    let path = fixture.0.join("state/attach.lock");
+    let deadline = Instant::now();
+    let mut attempts = 0;
+    let result = state.take_named(Some(deadline), || {
+        attempts += 1;
+        let lock = state.lock_once_until(deadline)?;
+        if attempts == 1 {
+            // Remove the uncontended file after its lock is granted and
+            // before the pathname check, without depending on scheduling.
+            std::fs::remove_file(&path)?;
+        }
+        Ok(lock)
+    });
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(attempts, 1);
+    assert!(!path.exists());
+}
+
 /// The three ways a helper takes the attach lock.
 #[derive(Clone, Copy, Debug)]
 enum Taking {

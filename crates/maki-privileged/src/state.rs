@@ -331,17 +331,27 @@ impl TrustedState {
     /// the open, which also checks the file again: so a helper waits for one
     /// that holds the lock on a file created after a removal, a verification
     /// fails as if the file had been missing, and a second name is refused.
-    fn take_named(&self, mut take: impl FnMut() -> io::Result<StateLock>) -> io::Result<StateLock> {
+    fn take_named(
+        &self,
+        deadline: Option<Instant>,
+        mut take: impl FnMut() -> io::Result<StateLock>,
+    ) -> io::Result<StateLock> {
         loop {
             let lock = take()?;
             if self.still_named(&lock)? {
                 return Ok(lock);
             }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the attach lock was replaced and its deadline expired",
+                ));
+            }
         }
     }
 
     pub fn lock(&self) -> io::Result<StateLock> {
-        self.take_named(|| {
+        self.take_named(None, || {
             let file = self.lock_file()?;
             file.lock().map_err(|error| self.lock_error(error))?;
             Ok(StateLock(file))
@@ -360,7 +370,7 @@ impl TrustedState {
     /// is sent into, which releases it, and the helper's exit ends a request
     /// that is still queued.
     pub fn lock_until(&self, deadline: Instant) -> io::Result<StateLock> {
-        self.take_named(|| self.lock_once_until(deadline))
+        self.take_named(Some(deadline), || self.lock_once_until(deadline))
     }
 
     fn lock_once_until(&self, deadline: Instant) -> io::Result<StateLock> {
@@ -420,7 +430,7 @@ impl TrustedState {
     /// Verification joins the same exclusive lock without creating a file.
     pub fn lock_existing(&self) -> io::Result<StateLock> {
         let name = CString::new("attach.lock").unwrap();
-        self.take_named(|| {
+        self.take_named(None, || {
             let file = openat(&self.directory, &name, libc::O_RDONLY | libc::O_NOATIME, 0)
                 .and_then(|file| private_regular_file(&file, self.owner).map(|()| file))
                 .and_then(|file| file.lock().map(|()| file))
