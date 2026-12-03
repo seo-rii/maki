@@ -1,10 +1,10 @@
 //! Plan executor (Linux only): runs each planned step via the corresponding
 //! system utility, with real mount-identity verification (review M-006),
-//! NBD device allocation under the attach lock, readiness waits, and
-//! reverse rollback of the executed prefix when a step fails (review
-//! M-016). All decision logic lives in the pure planner, verifier and
-//! probe parsers so it is testable everywhere; this module only gathers
-//! facts and runs commands.
+//! NBD device allocation under the attach lock, readiness waits, and, when
+//! an attach step fails, a rollback that observes the host again and tears
+//! down what is there, top layer first ([`execute`], R01). The pure
+//! planner, verifier and probe parsers hold the decisions that need no
+//! host, so they are testable everywhere.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -36,7 +36,7 @@ mod displaced;
 pub mod fuzzing;
 
 use crate::detach::DetachObservation;
-use crate::nbd_kernel::NbdError;
+use crate::nbd_kernel::{DeviceConnection, NbdError};
 use crate::plan::{Plan, PlannedStep, MOUNT_OPTIONS, SENTINEL_FILE};
 use crate::probe::{nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices};
 use crate::state::{BoundDeviceRecord, StateLock, TrustedState};
@@ -45,8 +45,6 @@ use crate::verify::{
     MountObservation,
 };
 
-/// Serializes attach helpers system-wide (device allocation + connect).
-pub const ATTACH_LOCK_PATH: &str = "/run/maki-attach/attach.lock";
 const NBD_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `nbd-disconnect`, detach and cleanup wait for a device to stop
 /// showing the connection they disconnected, and how often they look
@@ -295,30 +293,29 @@ pub fn load_trusted_config(path: impl AsRef<Path>) -> Result<crate::config::Atta
     crate::config::parse(&text).map_err(|error| error.to_string())
 }
 
-fn nbd_connected(device: &str) -> bool {
+/// Whether `device` shows a connection of any kind; what cannot be read is
+/// an error ([`crate::nbd_kernel::device_connection`]). A name that is not
+/// a `/dev/nbdN` device shows none.
+fn nbd_connected(device: &str) -> io::Result<bool> {
     match nbd_index(device) {
-        Some(n) => Path::new(&format!("/sys/block/nbd{n}/pid")).exists(),
-        None => false,
+        Some(index) => crate::nbd_kernel::device_shows_connection(Path::new("/sys/block"), index),
+        None => Ok(false),
     }
 }
 
-/// Keep absence and an unreadable kernel observation distinct: recovery may
-/// tear down upper layers only when the backend is known to be absent.
+/// The backend identifier `device` shows under `sysfs`, or none when it
+/// shows no connection. A connection without one is an error: no identity
+/// check can claim it.
 fn nbd_backend_at(sysfs: &Path, device: &str) -> io::Result<Option<String>> {
     let index = nbd_index(device)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid NBD device"))?;
-    let path = sysfs.join(format!("nbd{index}"));
-    match std::fs::read_to_string(path.join("backend")) {
-        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_string())),
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => match std::fs::symlink_metadata(path.join("pid")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "connected NBD device has no backend identifier; netlink identity support is required",
-            )),
-        },
+    match crate::nbd_kernel::device_connection(sysfs, index)? {
+        DeviceConnection::None => Ok(None),
+        DeviceConnection::Backend(backend) => Ok(Some(backend)),
+        DeviceConnection::PidOnly => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "connected NBD device has no backend identifier; netlink identity support is required",
+        )),
     }
 }
 
@@ -359,7 +356,8 @@ fn wait_nbd_ready(step: &str, device: &str) -> Result<(), ExecError> {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        size > 0 && nbd_connected(device)
+        // Unreadable is "not ready yet": the wait ends at its limit.
+        size > 0 && nbd_connected(device).unwrap_or(false)
     });
     if ready {
         Ok(())
@@ -731,7 +729,7 @@ fn observe(mountpoint: &str, nbd_device: &str, touch: bool) -> io::Result<MountO
         } else {
             None
         },
-        nbd_connected: nbd_connected(nbd_device),
+        nbd_connected: nbd_connected(nbd_device)?,
         rw_probe: match entry {
             Some(_) if touch => rw_probe(mountpoint).map_err(|error| error.to_string()),
             _ => Err(RW_PROBE_NOT_RUN.into()),
@@ -881,10 +879,11 @@ fn run_step(step: &PlannedStep, connection_id: Option<&str>) -> Result<(), ExecE
 /// kernel shows the identifier.
 ///
 /// The caller coordinates with maki-attach by holding the attach lock
-/// (`ATTACH_LOCK_PATH`) for its whole procedure, as the provisioning guide
-/// does; this takes no lock, so that such a caller does not wait for
-/// itself. It refuses an identifier of the attach-record form and a device
-/// that shows a connection or that a trusted attach record names.
+/// ([`crate::plan::ATTACH_LOCK_FILE`] in the helper's state directory) for
+/// its whole procedure, as the provisioning guide does; this takes no lock,
+/// so that such a caller does not wait for itself. It refuses an identifier
+/// of the attach-record form and a device that shows a connection or that a
+/// trusted attach record names.
 pub fn connect_raw(
     socket: &str,
     device: &str,

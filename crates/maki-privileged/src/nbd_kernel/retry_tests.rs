@@ -443,5 +443,24 @@ fn a_device_shows_a_connection_by_its_pid_or_backend() {
         [shows(0), shows(1), shows(2), shows(3), shows(4), shows(9)],
         [false, true, true, false, true, false]
     );
+    let connection = |index| device_connection(&sysfs, index).unwrap();
+    assert_eq!(
+        [0, 1, 2, 3, 4, 9].map(connection),
+        [
+            DeviceConnection::None,
+            DeviceConnection::PidOnly,
+            DeviceConnection::Backend("maki-x".into()),
+            DeviceConnection::None,
+            DeviceConnection::Backend("maki-x".into()),
+            DeviceConnection::None,
+        ]
+    );
+    // An attribute that is there but cannot be read decides nothing.
+    std::fs::create_dir(sysfs.join("nbd1/backend")).unwrap();
+    assert!(device_connection(&sysfs, 1).is_err());
+    assert!(device_shows_connection(&sysfs, 1).is_err());
+    // Nor does a link in an attribute's place, whatever it leads to.
+    std::os::unix::fs::symlink("pid", sysfs.join("nbd0/pid")).unwrap();
+    assert!(device_connection(&sysfs, 0).is_err());
     let _ = std::fs::remove_dir_all(&sysfs);
 }

@@ -365,6 +365,55 @@ fn a_raw_disconnect_touches_only_its_own_connection() {
     }
 }
 
+/// The connect's busy retries, the identity checks and allocation read the
+/// same two sysfs attributes and must give one answer for each state of
+/// them: "no connection" only when both are known to be absent, an error
+/// whenever what decides cannot be read, and a `pid` without a backend
+/// identifier a connection (which the identity checks refuse to claim).
+#[test]
+fn the_connection_readers_agree_on_every_sysfs_state() {
+    let fixture = Fixture::new();
+    let sysfs = fixture.0.join("sys");
+    // (pid, backend): None is absent, Some(None) a directory in its place,
+    // which is there but cannot be read as an attribute.
+    type Attribute = Option<Option<&'static str>>;
+    let states: [(Attribute, Attribute); 7] = [
+        (None, None),
+        (Some(Some("4242")), None),
+        (None, Some(Some("maki-x"))),
+        (None, Some(Some(""))),
+        (Some(Some("4242")), Some(Some("maki-x"))),
+        (Some(Some("4242")), Some(None)),
+        (None, Some(None)),
+    ];
+    for (index, (pid, backend)) in states.into_iter().enumerate() {
+        let directory = sysfs.join(format!("nbd{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, attribute) in [("pid", pid), ("backend", backend)] {
+            match attribute {
+                Some(Some(value)) => {
+                    std::fs::write(directory.join(name), format!("{value}\n")).unwrap()
+                }
+                Some(None) => std::fs::create_dir(directory.join(name)).unwrap(),
+                None => {}
+            }
+        }
+    }
+    // A device node that is not a directory: neither attribute can be read.
+    std::fs::write(sysfs.join("nbd7"), "").unwrap();
+    for index in 0..=8u32 {
+        let device = format!("/dev/nbd{index}");
+        let backend = nbd_backend_at(&sysfs, &device);
+        let shows = crate::nbd_kernel::device_shows_connection(&sysfs, index);
+        match (&backend, &shows) {
+            (Ok(Some(_)), Ok(true)) | (Ok(None), Ok(false)) => {}
+            (Err(error), Ok(true)) if error.kind() == io::ErrorKind::Unsupported => {}
+            (Err(error), Err(_)) if error.kind() != io::ErrorKind::Unsupported => {}
+            _ => panic!("nbd{index}: the backend reads {backend:?}, the connection {shows:?}"),
+        }
+    }
+}
+
 /// The kernel acknowledges a disconnect before the device stops showing the
 /// connection: it keeps `pid` and `backend`, and refuses a new connect,
 /// until the last opener of the device has closed it (udev probes a device
@@ -2346,6 +2395,25 @@ fn detach_refuses_changed_incomplete_or_unreadable_state_before_any_command() {
         assert!(system.steps.is_empty(), "{case}");
         assert!(state.read("pg").unwrap().is_some());
     }
+}
+
+/// O-02: a detach whose device is left on `auto` must disconnect the device
+/// its attach recorded. Without a record it is refused before anything
+/// runs: it never allocates "a free device" to disconnect.
+#[test]
+fn a_detach_without_a_record_is_refused_before_anything_runs() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let _lock = state.lock().unwrap();
+    let mut system = FakeSystem::default();
+    let detach = plan_detach(&request());
+    assert!(detach.needs_device_allocation(), "the device is on auto");
+    let error = execute_with(&detach, Some(&state), &mut system).unwrap_err();
+    assert!(
+        error.to_string().contains("no trusted attach record"),
+        "{error}"
+    );
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
 }
 
 fn grow_request() -> GrowRequest {
