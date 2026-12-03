@@ -201,7 +201,10 @@ def check_package(guest, package_directory, checkout):
         if not line.strip():
             continue
         digest, name = line.split(None, 1)
-        listed[name.lstrip("*")] = digest
+        name = name.removeprefix("*")
+        if name in listed:
+            raise SystemExit(f"{sums} lists {name} more than once")
+        listed[name] = digest
     for name in (guest.package, "source-revision"):
         if name not in listed:
             raise SystemExit(f"{sums} does not list {name}")
