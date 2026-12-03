@@ -340,10 +340,14 @@ struct EngineInner {
     /// the space its checkpoint frees is its own. Only admitted requests wait
     /// here, so the queue is bounded by `max_active_callbacks`.
     reclaim_gate: Arc<AsyncMutex<()>>,
-    /// Writes holding or queued for `reclaim_gate` (live [`ReclaimTicket`]s).
-    /// Incremented only under the volume write lock, where admission reads
-    /// it: zero there proves that no write is reclaiming or waiting to.
-    reclaim_queue: AtomicUsize,
+    /// Writes over a bound that hold or await `reclaim_gate` (reclaiming
+    /// [`ReclaimTicket`]s). Incremented only under the volume write lock,
+    /// where admission reads it: zero there proves that no write is
+    /// reclaiming or waiting to. Writes that only queued behind one
+    /// (followers) are not counted: a new write queues behind a reclaimer,
+    /// never behind a follower, so the queue drains once the reclaim ends
+    /// instead of sustaining itself under concurrent writers.
+    reclaimers: AtomicUsize,
     state: parking_lot::Mutex<EngineState>,
     checkpoints_total: AtomicU64,
     checkpoint_failures_total: AtomicU64,
@@ -520,8 +524,9 @@ enum Admission {
     /// The request fits; [`Engine::journal_request`] returns it once the
     /// records are appended.
     Admit,
-    /// Another write holds or awaits the reclaim gate: release the volume
-    /// lock, wait for the gate ([`ReclaimTicket::wait`]), then retry.
+    /// A write over a bound holds or awaits the reclaim gate (or, for a write
+    /// over a bound itself, anyone does): release the volume lock, wait for
+    /// the gate ([`ReclaimTicket::wait`]), then retry.
     Queue,
     /// Over the journal or overlay bound while holding the reclaim gate, and
     /// the journal is synced: release the volume lock, checkpoint, retry.
@@ -529,22 +534,33 @@ enum Admission {
 }
 
 /// A write's place in the inline-reclaim queue
-/// ([`EngineInner::reclaim_gate`]). It joins the queue under the volume write
-/// lock, so every later admission sees it. Dropping it (the write appended,
-/// failed, or its task was dropped) releases the gate and then leaves the
-/// queue, so an empty queue also proves the gate free.
+/// ([`EngineInner::reclaim_gate`]). A write over a bound marks its ticket
+/// reclaiming under the volume write lock, so every later admission sees it.
+/// Dropping the ticket (the write appended, failed, or its task was dropped)
+/// releases the gate and then leaves the reclaimer count.
 struct ReclaimTicket {
     inner: Arc<EngineInner>,
     gate: Option<OwnedMutexGuard<()>>,
+    /// Counted in [`EngineInner::reclaimers`].
+    reclaiming: bool,
 }
 
 impl ReclaimTicket {
     /// Join the queue; the caller holds the volume write lock.
     fn join(inner: &Arc<EngineInner>) -> Self {
-        inner.reclaim_queue.fetch_add(1, Ordering::SeqCst);
         Self {
             inner: inner.clone(),
             gate: None,
+            reclaiming: false,
+        }
+    }
+
+    /// Count this write as one over a bound, so later writes queue behind
+    /// it; the caller holds the volume write lock.
+    fn mark_reclaiming(&mut self) {
+        if !self.reclaiming {
+            self.reclaiming = true;
+            self.inner.reclaimers.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -574,7 +590,9 @@ impl ReclaimTicket {
 impl Drop for ReclaimTicket {
     fn drop(&mut self) {
         drop(self.gate.take());
-        self.inner.reclaim_queue.fetch_sub(1, Ordering::SeqCst);
+        if self.reclaiming {
+            self.inner.reclaimers.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -792,7 +810,7 @@ impl Engine {
             checkpoint_worker: AsyncMutex::new(None),
             checkpoint_gate: Arc::new(AsyncMutex::new(())),
             reclaim_gate: Arc::new(AsyncMutex::new(())),
-            reclaim_queue: AtomicUsize::new(0),
+            reclaimers: AtomicUsize::new(0),
             state: parking_lot::Mutex::new(EngineState::Ready),
             checkpoints_total: AtomicU64::new(0),
             checkpoint_failures_total: AtomicU64::new(0),
@@ -1565,12 +1583,15 @@ impl Engine {
     ///
     /// A request over the journal or overlay bound reclaims only while it
     /// holds the reclaim gate, and every other write queues behind the gate
-    /// while anyone holds or awaits it ([`Admission::Queue`]). Without the
-    /// gate, writers that took the volume lock between a reclaim and its
-    /// retry appended into the space it freed, and a write could exhaust its
-    /// rounds with ENOSPC although the bound was reclaimable throughout. With
-    /// it, nothing is appended between the holder's journal sync and its
-    /// retry, so the checkpoint in between covers every appended record.
+    /// while a write over a bound holds or awaits it ([`Admission::Queue`]).
+    /// Without the gate, writers that took the volume lock between a reclaim
+    /// and its retry appended into the space it freed, and a write could
+    /// exhaust its rounds with ENOSPC although the bound was reclaimable
+    /// throughout. With it, nothing is appended between the holder's journal
+    /// sync and its retry, so the checkpoint in between covers every
+    /// appended record. Writes that only queued behind a reclaimer pass the
+    /// gate in turn; a new write within its bounds does not queue behind
+    /// them once no write over a bound remains.
     ///
     /// A request that still does not fit after its own reclaim is refused
     /// only when nothing more can be reclaimed, i.e. a checkpoint covers
@@ -1587,8 +1608,8 @@ impl Engine {
         // Appending while another write reclaims (or waits to) would take the
         // space its checkpoint frees: queue behind it instead.
         if !ticket.as_ref().is_some_and(ReclaimTicket::holds_gate)
-            && self.inner.reclaim_queue.load(Ordering::SeqCst) > 0
-            && !self.enter_reclaim_gate(ticket)
+            && self.inner.reclaimers.load(Ordering::SeqCst) > 0
+            && !self.enter_reclaim_gate(ticket, false)
         {
             return Ok(Admission::Queue);
         }
@@ -1649,7 +1670,9 @@ impl Engine {
         if !over_overlay && !over_journal {
             return Ok(Admission::Admit);
         }
-        if !self.enter_reclaim_gate(ticket) {
+        // Counted before the gate is tried, under this volume lock: from here
+        // until this write has appended, every other write queues.
+        if !self.enter_reclaim_gate(ticket, true) {
             return Ok(Admission::Queue);
         }
         let exhausted = reclaims > 0
@@ -1680,13 +1703,16 @@ impl Engine {
         Ok(Admission::Reclaim)
     }
 
-    /// Join the reclaim queue (once) and take its gate if that is possible
-    /// without waiting; the caller holds the volume write lock. `false`:
-    /// another write holds or awaits the gate, so this one must queue.
-    fn enter_reclaim_gate(&self, ticket: &mut Option<ReclaimTicket>) -> bool {
-        ticket
-            .get_or_insert_with(|| ReclaimTicket::join(&self.inner))
-            .try_enter()
+    /// Join the reclaim queue (once; `reclaiming` for a write over a bound)
+    /// and take its gate if that is possible without waiting; the caller
+    /// holds the volume write lock. `false`: another write holds or awaits
+    /// the gate, so this one must queue.
+    fn enter_reclaim_gate(&self, ticket: &mut Option<ReclaimTicket>, reclaiming: bool) -> bool {
+        let ticket = ticket.get_or_insert_with(|| ReclaimTicket::join(&self.inner));
+        if reclaiming {
+            ticket.mark_reclaiming();
+        }
+        ticket.try_enter()
     }
 
     /// Hot-resize the plaintext read cache (SPEC §20; 0 disables).
@@ -2881,5 +2907,182 @@ mod latency_tests {
             writer.join().unwrap();
         });
         assert_eq!(series.snapshot().count, 100_000);
+    }
+}
+
+#[cfg(test)]
+mod reclaim_gate_tests {
+    use super::*;
+    use maki_format::{init, superblock::Superblock};
+    use maki_test_support::{CrashableBacking, FakeCryptoProvider};
+
+    const UNIT: u64 = 1024;
+    /// Bounds a hang, not a timing assertion: every awaited step finishes
+    /// at once unless a write waits for a ticket the test holds.
+    const HANG: Duration = Duration::from_secs(10);
+
+    async fn engine(max_overlay_entries: u64) -> Engine {
+        let backing = Arc::new(CrashableBacking::new());
+        init::create_volume(
+            backing.as_ref(),
+            Superblock {
+                generation: 0,
+                volume_uuid: uuid::Uuid::from_u128(0x6A7E),
+                provider_type: "fake".into(),
+                crypto_compatibility_id: "test-profile-v1".into(),
+                key_identity: "k".into(),
+                geometry: Geometry::compute(
+                    512,
+                    UNIT as u32,
+                    512,
+                    UNIT as u32 + 8,
+                    64 * UNIT,
+                    8 * UNIT,
+                )
+                .unwrap(),
+                format_version: 1,
+                created_unix: 0,
+            },
+        )
+        .unwrap();
+        let engine = Engine::attach(
+            backing,
+            Arc::new(FakeCryptoProvider::new(UNIT as u32)),
+            EngineOptions {
+                limits: EngineLimits {
+                    max_active_callbacks: 64,
+                    max_plaintext_bytes: 1 << 20,
+                    max_request_bytes: 8 * UNIT,
+                    max_overlay_bytes: 0,
+                    max_overlay_entries,
+                },
+                checkpoint: CheckpointPolicy {
+                    emergency_reserve_bytes: 0,
+                    low_space_checkpoint_bytes: 0,
+                    interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Only inline reclaim may checkpoint.
+        engine.stop_checkpoint_worker().await;
+        engine
+    }
+
+    /// A ticket holding the gate, as a write has it between taking the gate
+    /// and appending; the gate's waiters count from here.
+    async fn hold_gate(engine: &Engine, reclaiming: bool) -> ReclaimTicket {
+        let _volume = engine.inner.write_volume().await.unwrap();
+        let mut ticket = ReclaimTicket::join(&engine.inner);
+        if reclaiming {
+            ticket.mark_reclaiming();
+        }
+        assert!(ticket.try_enter());
+        ticket
+    }
+
+    /// Wait until one more write than the holder waits for the gate: its
+    /// `lock_owned` future keeps a clone of the gate.
+    async fn until_a_write_waits_for_the_gate(engine: &Engine) {
+        tokio::time::timeout(HANG, async {
+            while Arc::strong_count(&engine.inner.reclaim_gate) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("no write waited for the gate");
+    }
+
+    /// A write that only queued behind a reclaim (a follower) and now holds
+    /// the gate on its way to append reclaims nothing: a write within every
+    /// bound appends without waiting for it, so the queue does not sustain
+    /// itself among closed-loop writers after the reclaim ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_within_its_bounds_does_not_queue_behind_a_follower() {
+        let engine = engine(0).await;
+        let follower = hold_gate(&engine, false).await;
+        tokio::time::timeout(HANG, engine.write(0, &[7; UNIT as usize], false))
+            .await
+            .expect("a write within its bounds queued behind a follower")
+            .unwrap();
+        drop(follower);
+        assert_eq!(
+            engine.read(0, UNIT as usize).await.unwrap(),
+            vec![7; UNIT as usize]
+        );
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
+    }
+
+    /// The space a reclaim frees stays its own: while a write over a bound
+    /// holds the gate, every other write queues behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_queues_behind_a_reclaiming_write() {
+        let engine = engine(0).await;
+        let reclaimer = hold_gate(&engine, true).await;
+        let write = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.write(0, &[7; UNIT as usize], false).await }
+        });
+        until_a_write_waits_for_the_gate(&engine).await;
+        assert!(!write.is_finished(), "a write appended past a reclaim");
+        drop(reclaimer);
+        tokio::time::timeout(HANG, write)
+            .await
+            .expect("the queued write did not resume")
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
+    }
+
+    /// A write over a bound that finds the gate taken by a follower waits for
+    /// it as a reclaimer, so later writes queue behind it, and leaves the
+    /// count once it has reclaimed and appended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_over_a_bound_waits_for_the_gate_as_a_reclaimer() {
+        let engine = engine(2).await;
+        engine
+            .write(0, &[1; 2 * UNIT as usize], false)
+            .await
+            .unwrap();
+        let follower = hold_gate(&engine, false).await;
+        let over = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.write(2 * UNIT, &[3; UNIT as usize], false).await }
+        });
+        until_a_write_waits_for_the_gate(&engine).await;
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 1);
+        let behind = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.write(0, &[2; UNIT as usize], false).await }
+        });
+        tokio::time::timeout(HANG, async {
+            while Arc::strong_count(&engine.inner.reclaim_gate) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a write did not queue behind a waiting reclaimer");
+        assert!(!behind.is_finished() && !over.is_finished());
+        drop(follower);
+        for write in [over, behind] {
+            tokio::time::timeout(HANG, write)
+                .await
+                .expect("a queued write did not resume")
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            engine.read(0, 3 * UNIT as usize).await.unwrap(),
+            [
+                vec![2; UNIT as usize],
+                vec![1; UNIT as usize],
+                vec![3; UNIT as usize]
+            ]
+            .concat()
+        );
     }
 }

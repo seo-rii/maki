@@ -1205,7 +1205,9 @@ An inline reclaim keeps what it frees for the write that ran it. From the
 moment a write is refused for the journal or overlay bound until it has
 appended, it holds a reclaim gate, and every other write or discard queues
 behind it in arrival order instead of appending; reads, FLUSH and the
-background worker do not wait. Only admitted requests queue, so
+background worker do not wait. The writes that queued go on one at a time in
+that order once it has appended; a later write that is within both bounds does
+not queue behind them. Only admitted requests queue, so
 `limits.max_active_callbacks` bounds the queue. Nothing is appended between
 the reclaiming write's journal sync and its retry, so its checkpoint covers
 every appended record, and ENOSPC means that the request does not fit even
