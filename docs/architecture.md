@@ -525,7 +525,12 @@ may have sent the request.
 The optional cache stores plaintext under `(unit_index, write_sequence)`. A
 version mismatch is always a miss, so correctness does not depend on invalidation
 timing. A slow reader's older version never displaces a newer cached one:
-neither its `put` nor its lookup evicts the newer entry. A partial-unit write
+neither its `put` nor its lookup evicts the newer entry. Nor is the dead
+version cached when a write or trim of the unit overtook its decryption: the
+reader takes an invalidation mark with its sequence snapshot, and the cache
+refuses the late insertion of a unit invalidated since (it remembers the last
+4096 invalidations and refuses a reader older than all of them), so discarded
+or overwritten plaintext is not kept where no lookup can reach it. A partial-unit write
 takes the unit's current plaintext from the cache the same way, so a small
 write over a cached unit needs no payload read or decryption. Entries use zeroizing buffers and are never written back. A read
 establishes the current sequence first (overlay entry or 64-byte slot header;

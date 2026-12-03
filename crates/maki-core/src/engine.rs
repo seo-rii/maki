@@ -1022,7 +1022,6 @@ impl Engine {
         if cts.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut out = HashMap::with_capacity(cts.len());
         let unit_size = self.inner.geometry.crypto_unit_size as usize;
         // BatchCapability counts original plaintext bytes. The scheduler
         // separately charges the actual ciphertext bytes to its resident
@@ -1035,23 +1034,7 @@ impl Engine {
                     .decrypt_batch(&self.inner.context, &cts[range])
             })
             .await?;
-        for pts in batches {
-            for pt in pts {
-                // The provider contract pins plaintext to *this volume's*
-                // unit size, not merely to a size the provider supports:
-                // anything else would be sliced out of range or silently
-                // re-encrypted at the wrong length (K-08).
-                if pt.data.len() != unit_size {
-                    return Err(CoreError::Crypto(CryptoError::Contract(format!(
-                        "decrypt of unit {} returned {} bytes, volume unit size is {unit_size}",
-                        pt.unit_index,
-                        pt.data.len()
-                    ))));
-                }
-                out.insert(pt.unit_index, pt.data);
-            }
-        }
-        Ok(out)
+        collect_plaintexts(&cts, batches, unit_size)
     }
 
     /// Read `len` bytes at `offset` into a zeroizing buffer (the data
@@ -1091,11 +1074,15 @@ impl Engine {
         let volume = self.inner.read_volume().await?;
         let inner = self.inner.clone();
         let io_admission = admission.clone();
-        let (mut cached, cts, seqs) = storage_task(move || {
+        let (mut cached, cts, seqs, mark) = storage_task(move || {
             let _admission = io_admission;
             let mut cached = HashMap::new();
             let mut cts = Vec::new();
             let mut seqs = HashMap::new();
+            // Writers invalidate under the volume write lock, so every
+            // invalidation of a unit after this snapshot is after the mark:
+            // a decryption that an overwrite or trim overtook is not cached.
+            let mark = inner.cache.as_ref().map(|cache| cache.invalidation_mark());
             let cache = inner
                 .cache
                 .as_ref()
@@ -1124,7 +1111,7 @@ impl Engine {
             if read_holes {
                 volume.check_freshness()?;
             }
-            Ok::<_, CoreError>((cached, cts, seqs))
+            Ok::<_, CoreError>((cached, cts, seqs, mark))
         })
         .await??;
         let mut plain = self.decrypt_units(cts).await?;
@@ -1156,8 +1143,8 @@ impl Engine {
             let dst = &mut out.expose_mut()[cursor..cursor + (to - from)];
             if let Some(buf) = plain.remove(&unit) {
                 dst.copy_from_slice(&buf.expose()[from..to]);
-                if let Some(cache) = cache {
-                    cache.put_read_unit(unit, seqs[&unit], buf);
+                if let (Some(cache), Some(mark)) = (cache, mark) {
+                    cache.put_read_unit_since(unit, seqs[&unit], buf, mark);
                 }
             } else if let Some(buf) = cached.remove(&unit) {
                 dst.copy_from_slice(&buf.expose()[from..to]);
@@ -1310,6 +1297,10 @@ impl Engine {
         {
             cts.extend(batch);
         }
+        // The plaintext is not needed past encryption: zeroize and free it
+        // now rather than hold it through the journal append, a FUA sync,
+        // the reclaim queue and an inline checkpoint.
+        drop(items);
         // A ciphertext the volume cannot hold must never reach the journal:
         // the slot store would refuse it at every checkpoint and recovery
         // classifies an oversized record as corruption (K-06/K-08).
@@ -1536,7 +1527,8 @@ impl Engine {
             }
             // Any cached plaintext of an older version is now dead. The
             // version key alone already prevents stale reads; this frees
-            // the space eagerly.
+            // the space eagerly, and keeps a read of the older version that
+            // is still decrypting from caching it afterwards.
             if let Some(cache) = &self.inner.cache {
                 cache.invalidate(ct.unit_index);
             }
@@ -2707,6 +2699,143 @@ pub struct EngineStats {
     pub checkpoints_total: u64,
     pub checkpoint_failures_total: u64,
     pub state: EngineState,
+}
+
+/// Key a decryption's plaintexts by unit, checking the provider contract
+/// the assembly of reads and partial writes relies on.
+fn collect_plaintexts(
+    cts: &[CiphertextUnit],
+    batches: Vec<Vec<PlaintextUnit>>,
+    unit_size: usize,
+) -> Result<HashMap<u64, SecretBuffer>, CoreError> {
+    let mut out = HashMap::with_capacity(cts.len());
+    for pts in batches {
+        for pt in pts {
+            // The provider contract pins plaintext to *this volume's*
+            // unit size, not merely to a size the provider supports:
+            // anything else would be sliced out of range or silently
+            // re-encrypted at the wrong length (K-08).
+            if pt.data.len() != unit_size {
+                return Err(CoreError::Crypto(CryptoError::Contract(format!(
+                    "decrypt of unit {} returned {} bytes, volume unit size is {unit_size}",
+                    pt.unit_index,
+                    pt.data.len()
+                ))));
+            }
+            if out.insert(pt.unit_index, pt.data).is_some() {
+                return Err(CoreError::Crypto(CryptoError::Contract(format!(
+                    "decrypt returned more than one plaintext for unit {}",
+                    pt.unit_index
+                ))));
+            }
+        }
+    }
+    // A unit absent from the result reads as zeros in the assembly, and a
+    // partial write would re-encrypt those zeros over the rest of the unit;
+    // a unit that was not submitted would take the place of a hole's zeros
+    // or a cached plaintext. `CheckedProvider` checks count and unit indices
+    // already; the assembly cannot tell either from a hole or a cache hit.
+    if let Some(missing) = cts.iter().find(|ct| !out.contains_key(&ct.unit_index)) {
+        return Err(CoreError::Crypto(CryptoError::Contract(format!(
+            "decrypt returned no plaintext for unit {}",
+            missing.unit_index
+        ))));
+    }
+    // Every submitted unit (each submitted once) is present, so any further
+    // key is a unit that was not submitted.
+    if out.len() != cts.len() {
+        return Err(CoreError::Crypto(CryptoError::Contract(format!(
+            "decrypt returned plaintext for {} units, {} were submitted",
+            out.len(),
+            cts.len()
+        ))));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod collect_plaintexts_tests {
+    use super::*;
+
+    fn ct(unit: u64) -> CiphertextUnit {
+        CiphertextUnit {
+            unit_index: unit,
+            data: vec![1; 8],
+        }
+    }
+
+    fn pt(unit: u64) -> PlaintextUnit {
+        PlaintextUnit {
+            unit_index: unit,
+            data: SecretBuffer::zeroed(16),
+        }
+    }
+
+    fn contract_violation(result: Result<HashMap<u64, SecretBuffer>, CoreError>) -> bool {
+        matches!(result, Err(CoreError::Crypto(CryptoError::Contract(_))))
+    }
+
+    #[test]
+    fn every_submitted_unit_comes_back() {
+        let out = collect_plaintexts(&[ct(3), ct(4)], vec![vec![pt(3)], vec![pt(4)]], 16).unwrap();
+        assert_eq!(out.len(), 2);
+    }
+
+    /// The read and partial-write assembly fill a unit missing from the
+    /// result with zeros: a unit that went to the provider and did not come
+    /// back must fail the request, never read (or be rewritten) as zeros.
+    #[test]
+    fn a_submitted_unit_missing_from_the_result_is_a_contract_violation() {
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3), ct(4)],
+            vec![vec![pt(3)]],
+            16
+        )));
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3), ct(4)],
+            vec![vec![pt(3), pt(5)]],
+            16
+        )));
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3), ct(4)],
+            vec![vec![pt(3), pt(3)]],
+            16
+        )));
+    }
+
+    #[test]
+    fn duplicate_outputs_fail_even_when_every_requested_unit_is_present() {
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3), ct(4)],
+            vec![vec![pt(3), pt(4)], vec![pt(3)]],
+            16
+        )));
+    }
+
+    /// A plaintext for a unit that was not submitted would take the place
+    /// of a hole's zeros or a cached plaintext in the read assembly.
+    #[test]
+    fn a_plaintext_for_an_unsubmitted_unit_is_a_contract_violation() {
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3)],
+            vec![vec![pt(3), pt(5)]],
+            16
+        )));
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3)],
+            vec![vec![pt(3)], vec![pt(4)]],
+            16
+        )));
+    }
+
+    #[test]
+    fn a_plaintext_of_another_length_is_a_contract_violation() {
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3)],
+            vec![vec![pt(3)]],
+            32
+        )));
+    }
 }
 
 #[cfg(test)]
