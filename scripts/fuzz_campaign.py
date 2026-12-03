@@ -356,6 +356,9 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     below `temp` (by default /dev/shm where it can be written). Returns the
     shard's record."""
     workers = positive(workers, "workers", 64, integer=True)
+    for name, seconds in (("cpu_seconds", cpu_seconds), ("wall_seconds", wall_seconds)):
+        if not math.isfinite(seconds) or seconds <= 0:
+            fail(f"{name} must be finite and positive")
     if not TARGET_NAME.fullmatch(target):
         fail(f"target name {target!r} is not lower-case letters, digits and underscores")
     seeds = Path(seeds)
