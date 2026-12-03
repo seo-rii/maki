@@ -29,6 +29,9 @@ pub(super) const MAX_DEVICES: usize = 1 + crate::config::MAX_LVM_PVS;
 /// both limits together.
 pub(super) const MAX_LVS: usize = 64;
 const MAX_REPORT: usize = 64 * 1024;
+/// The `--config` of every LVM command that changes the volume's VG: LVM
+/// must refuse to change one whose PVs it finds more than once.
+const NO_DUPLICATE_PV_CHANGES: &str = "devices { allow_changes_with_duplicate_pvs=0 }";
 const INTERNAL_MAPPING_UUID_SUFFIXES: &[&str] = &[
     "-real", "-tpool", "-tdata", "-tmeta", "-cdata", "-cmeta", "-cvol", "-pool",
 ];
@@ -663,7 +666,7 @@ fn ensure_inactive(record: &BoundDeviceRecord) -> io::Result<()> {
         &super::read_mountinfo()?,
         Path::new("/sys/class/block"),
     )?;
-    if observed.mounted || observed.vg_active || observed.nbd_in_use {
+    if observed.any_live() {
         return Err(invalid(
             "LVM preflight found an existing mount, mapping, or holder",
         ));
@@ -683,7 +686,7 @@ fn activation_command(verified: &VerifiedLvm) -> Command {
         "--select",
         &format!("vg_uuid={}", verified.vg_uuid),
         "--config",
-        "devices { allow_changes_with_duplicate_pvs=0 }",
+        NO_DUPLICATE_PV_CHANGES,
     ]);
     command
 }
@@ -840,16 +843,25 @@ fn verify_mappings_once(
     sysfs: &Path,
     require_target: bool,
 ) -> io::Result<()> {
-    let expected_name = format!(
-        "{}-{}",
-        record.attachment.vg_name.replace('-', "--"),
-        record.attachment.lv_name.replace('-', "--")
-    );
-    let expected_uuid = format!(
-        "LVM-{}{}",
-        verified.vg_uuid.replace('-', ""),
-        verified.lv_uuid.replace('-', "")
-    );
+    let expected_name =
+        crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
+    let expected_uuid = crate::detach::mapper_uuid(&verified.vg_uuid, &verified.lv_uuid);
+    // Every verified LV's mapping name and uuid; a hidden LV (`[name]`) is
+    // mapped under its bare name.
+    let owned: Vec<(String, String)> = verified
+        .lvs
+        .iter()
+        .map(|(lv_name, id)| {
+            let lv_name = lv_name
+                .strip_prefix('[')
+                .and_then(|name| name.strip_suffix(']'))
+                .unwrap_or(lv_name);
+            (
+                crate::probe::mapper_name(&record.attachment.vg_name, lv_name),
+                crate::detach::mapper_uuid(&verified.vg_uuid, id),
+            )
+        })
+        .collect();
     let mut found = false;
     for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
@@ -865,26 +877,12 @@ fn verify_mappings_once(
         }
         let actual_uuid = crate::sysfs::read(&path.join("dm/uuid"))?;
         let actual_uuid = actual_uuid.trim();
-        let owned = verified.lvs.iter().any(|(lv_name, id)| {
-            let base = format!(
-                "LVM-{}{}",
-                verified.vg_uuid.replace('-', ""),
-                id.replace('-', "")
-            );
-            let uuid_matches = actual_uuid == base
+        let owned = owned.iter().any(|(mapping_name, base)| {
+            let uuid_matches = actual_uuid == base.as_str()
                 || actual_uuid
-                    .strip_prefix(&base)
+                    .strip_prefix(base.as_str())
                     .is_some_and(|suffix| INTERNAL_MAPPING_UUID_SUFFIXES.contains(&suffix));
-            let lv_name = lv_name
-                .strip_prefix('[')
-                .and_then(|name| name.strip_suffix(']'))
-                .unwrap_or(lv_name);
-            let mapping_name = format!(
-                "{}-{}",
-                record.attachment.vg_name.replace('-', "--"),
-                lv_name.replace('-', "--")
-            );
-            uuid_matches && name.trim() == mapping_name
+            uuid_matches && name.trim() == mapping_name.as_str()
         });
         if !owned {
             return Err(invalid("activated VG contains an unverified LV UUID"));
@@ -1021,11 +1019,7 @@ pub(super) fn recorded_deactivation_command(scope: &RecordedScope, vg_name: &str
     if let Some(uuid) = &scope.vg_uuid {
         command.args(["--select", &format!("vg_uuid={uuid}")]);
     }
-    command.args([
-        "--config",
-        "devices { allow_changes_with_duplicate_pvs=0 }",
-        vg_name,
-    ]);
+    command.args(["--config", NO_DUPLICATE_PV_CHANGES, vg_name]);
     command
 }
 
@@ -1040,7 +1034,7 @@ pub(super) fn recorded_extend_command(
     let mut command = scoped("lvextend", scope);
     command.args([
         "--config",
-        "devices { allow_changes_with_duplicate_pvs=0 }",
+        NO_DUPLICATE_PV_CHANGES,
         "-L",
         &format!("{target_bytes}b"),
         &format!("{vg_name}/{lv_name}"),
@@ -1058,7 +1052,7 @@ fn deactivation_command(verified: &VerifiedLvm) -> Command {
         "--select",
         &format!("vg_uuid={}", verified.vg_uuid),
         "--config",
-        "devices { allow_changes_with_duplicate_pvs=0 }",
+        NO_DUPLICATE_PV_CHANGES,
     ]);
     command
 }

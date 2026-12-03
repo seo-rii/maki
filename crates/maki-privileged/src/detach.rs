@@ -18,6 +18,14 @@ pub(crate) struct DetachObservation {
     pub nested: bool,
 }
 
+impl DetachObservation {
+    /// Whether anything of the attachment is still live: its mount, a
+    /// mapping of its VG, or a holder or mount of the NBD device.
+    pub(crate) fn any_live(&self) -> bool {
+        self.mounted || self.vg_active || self.nbd_in_use
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -51,6 +59,20 @@ pub(crate) fn mounted_below(path: &[u8], root: &str) -> bool {
     path != root.as_bytes() && Path::new(std::ffi::OsStr::from_bytes(path)).starts_with(root)
 }
 
+/// The device-mapper uuid LVM gives an LV: `LVM-` and the VG and LV UUIDs
+/// without their hyphens. A layer below it, such as a thin pool's data,
+/// appends a suffix (`-tdata`).
+pub(crate) fn mapper_uuid(vg_uuid: &str, lv_uuid: &str) -> String {
+    format!(
+        "LVM-{}{}",
+        vg_uuid.replace('-', ""),
+        lv_uuid.replace('-', "")
+    )
+}
+
+/// The VG name a device-mapper name of an LV starts with (see
+/// [`crate::probe::mapper_name`]), or `None` for a name that has no single
+/// hyphen.
 pub(crate) fn mapped_volume_group(name: &str) -> Option<String> {
     let mut group = String::new();
     let mut chars = name.chars().peekable();
@@ -119,20 +141,11 @@ fn depends_only_on(
     Ok(any)
 }
 
-/// Detach, attach rollback and recovery identify the mount from kernel
-/// metadata only: the recorded LV by device number, root `/`, XFS, and an
-/// exclusive dependency on the recorded NBD device. The sentinel inside the
-/// mount root is workload-controlled, so it proves nothing here and must not
-/// be able to block cleanup (R5-006); attach and `verify` still check it.
-pub(crate) fn observe(
-    record: &BoundDeviceRecord,
-    mountinfo: &[u8],
-    sysfs: &Path,
-) -> io::Result<DetachObservation> {
-    observe_kernel(record, mountinfo, sysfs)
-}
-
-/// Kernel-only observation, shared by detach, rollback and recovery.
+/// Kernel-only observation, shared by detach, rollback and recovery: the
+/// recorded LV by device number, root `/`, XFS, and an exclusive dependency
+/// on the recorded NBD device. The sentinel inside the mount root is
+/// workload-controlled, so it proves nothing here and must not be able to
+/// block cleanup (R5-006); attach and `verify` still check it.
 pub(crate) fn observe_kernel(
     record: &BoundDeviceRecord,
     mountinfo: &[u8],
@@ -149,11 +162,7 @@ fn observe_kernel_once(
     let nbd_index = crate::probe::nbd_index(&record.device)
         .ok_or_else(|| invalid("invalid recorded NBD device"))?;
     let nbd = format!("nbd{nbd_index}");
-    let vg_prefix = format!("{}-", record.attachment.vg_name.replace('-', "--"));
-    let lv_name = format!(
-        "{vg_prefix}{}",
-        record.attachment.lv_name.replace('-', "--")
-    );
+    let lv_name = crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     let mut vg_active = false;
     let mut expected_lv_device = None;
     let mut nbd_devices = HashSet::new();

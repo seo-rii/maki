@@ -824,14 +824,22 @@ impl System for InventorySystem {
     fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError> {
         self.inner.wait_ready(step, device)
     }
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        self.inner.allocate()
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
+        self.inner.allocate_excluding(reserved)
     }
     fn backend(&self, device: &str) -> io::Result<Option<String>> {
         self.inner.backend(device)
     }
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         self.inner.detach_observation(record)
+    }
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        let result = self.inner.run_scoped_lvm(step, command);
+        self.settle(result)
     }
 }
 
@@ -1238,8 +1246,38 @@ impl System for FakeSystem {
         }
     }
 
-    fn allocate(&mut self) -> Result<String, ExecError> {
+    /// Always `/dev/nbd3`, reserved or not: the executor refuses a
+    /// reserved answer itself.
+    fn allocate_excluding(&mut self, _: &BTreeSet<String>) -> Result<String, ExecError> {
         Ok("/dev/nbd3".into())
+    }
+
+    /// No sysfs to capture from: the fake's attach records no mapping
+    /// proof, as attachments from before proofs existed.
+    fn recovery_proof(&self, _: &BoundDeviceRecord) -> io::Result<Option<recover::RecoveryProof>> {
+        Ok(None)
+    }
+
+    /// The fake's one observation serves detach and both recoveries.
+    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        self.detach_observation(record)
+    }
+
+    fn disconnected_recovery_observation(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        self.detach_observation(record)
+    }
+
+    /// The fake runs no commands: a scoped LVM command is its step.
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        drop(command);
+        self.run_step(step, None)
     }
 
     /// Silent, like every fake, except in the child that gives the executor
@@ -2654,8 +2692,8 @@ impl System for ReviewForeignMountSystem {
         self.inner.wait_ready(step, device)
     }
 
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        self.inner.allocate()
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
+        self.inner.allocate_excluding(reserved)
     }
 
     fn backend(&self, device: &str) -> io::Result<Option<String>> {
@@ -2663,7 +2701,31 @@ impl System for ReviewForeignMountSystem {
     }
 
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        crate::detach::observe(record, self.mountinfo.as_bytes(), &self.sysfs)
+        crate::detach::observe_kernel(record, self.mountinfo.as_bytes(), &self.sysfs)
+    }
+
+    /// The attach under test never reaches a mounted volume: no proof.
+    fn recovery_proof(&self, _: &BoundDeviceRecord) -> io::Result<Option<recover::RecoveryProof>> {
+        Ok(None)
+    }
+
+    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        self.detach_observation(record)
+    }
+
+    fn disconnected_recovery_observation(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        self.detach_observation(record)
+    }
+
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        self.inner.run_scoped_lvm(step, command)
     }
 }
 
@@ -2896,11 +2958,20 @@ impl System for ObservedSystem {
     fn wait_ready(&mut self, s: &str, d: &str) -> Result<(), ExecError> {
         self.fake.wait_ready(s, d)
     }
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        self.fake.allocate()
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
+        self.fake.allocate_excluding(reserved)
     }
     fn backend(&self, d: &str) -> io::Result<Option<String>> {
         self.fake.backend(d)
+    }
+    /// The scoped command's effect is its step's, which settles sysfs.
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        drop(command);
+        self.run_step(step, None)
     }
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         let mounts = if self.fake.mounted {
@@ -2911,7 +2982,7 @@ impl System for ObservedSystem {
         } else {
             String::new()
         };
-        crate::detach::observe(record, mounts.as_bytes(), &self.sysfs)
+        crate::detach::observe_kernel(record, mounts.as_bytes(), &self.sysfs)
     }
 }
 

@@ -144,7 +144,3 @@ pub(super) mod fuzzing {
 #[cfg(test)]
 #[path = "allocation_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "review_stale_attach_record.rs"]
-mod review_stale_attach_record;

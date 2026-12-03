@@ -266,11 +266,8 @@ fn force_deactivation_target_at(
         .recovery
         .as_ref()
         .ok_or_else(|| invalid("attachment has no completed recovery proof"))?;
-    let expected_name = format!(
-        "{}-{}",
-        record.attachment.vg_name.replace('-', "--"),
-        record.attachment.lv_name.replace('-', "--")
-    );
+    let expected_name =
+        crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     // Restrict the fallback to the qualified single linear-style target. A
     // multi-LV/internal topology needs LVM metadata handling and stays closed.
     single_deactivation_mapping(&proof.nodes, &expected_name)?;
@@ -416,11 +413,7 @@ pub(super) fn capture(
         ));
     }
     let nodes = inventory(record, sysfs)?;
-    let lv = format!(
-        "{}-{}",
-        record.attachment.vg_name.replace('-', "--"),
-        record.attachment.lv_name.replace('-', "--")
-    );
+    let lv = crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     if !nodes
         .iter()
         .any(|node| node.dm_name.as_deref() == Some(&lv))
@@ -490,7 +483,7 @@ fn observe_with_empty_reset(
             check_mounts(record, mounts, &nodes)?;
             return Ok(observed);
         }
-        if observed.mounted || observed.vg_active || observed.nbd_in_use {
+        if observed.any_live() {
             return Err(invalid(
                 "legacy attachment has no independent recovery proof; refusing live cleanup",
             ));
@@ -643,18 +636,11 @@ pub(super) fn execute(
                 "NBD still has users; keeping recovery state",
             ));
         } else {
-            // A new holder/mapping can appear while observing the kernel,
-            // even if the backend remains absent. Never retire its cleanup
-            // authority based only on the earlier empty snapshot.
-            let confirmed = system.disconnected_recovery_observation(&record)?;
-            absent_backend(&record, system)?;
-            if confirmed.mounted || confirmed.vg_active || confirmed.nbd_in_use {
-                return Err(identity_error(
-                    "attachment gained live resources before record retirement",
-                ));
-            }
-            state.remove(&plan.volume)?;
-            return Ok(());
+            // Never retire the cleanup authority on the earlier empty
+            // snapshot alone.
+            return super::retire_when_released(&record, state, system, |system| {
+                absent_backend(&record, system)
+            });
         };
         // A failed command may already have applied its effect. Keep the
         // original record; a retry observes which upper layers remain.

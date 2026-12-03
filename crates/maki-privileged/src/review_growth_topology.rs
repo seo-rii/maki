@@ -84,20 +84,39 @@ impl System for GrowthSystem {
     fn wait_ready(&mut self, _: &str, _: &str) -> Result<(), ExecError> {
         panic!("no device readiness in growth")
     }
-    fn allocate(&mut self) -> Result<String, ExecError> {
+    fn allocate_excluding(&mut self, _: &BTreeSet<String>) -> Result<String, ExecError> {
         panic!("no allocation in growth")
     }
     fn backend(&self, _: &str) -> io::Result<Option<String>> {
         Ok(Some(self.connection.clone()))
     }
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        crate::detach::observe(record, self.mounts().as_bytes(), &self.root)
+        crate::detach::observe_kernel(record, self.mounts().as_bytes(), &self.root)
     }
     fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         recover::observe(record, self.mounts().as_bytes(), &self.root)
     }
+    fn disconnected_recovery_observation(
+        &self,
+        _: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        panic!("growth needs a connected device")
+    }
+    fn recovery_proof(&self, _: &BoundDeviceRecord) -> io::Result<Option<recover::RecoveryProof>> {
+        panic!("no attach in growth")
+    }
     fn lv_size(&self, _: &str, _: &str) -> Result<u64, ExecError> {
         Ok(self.size)
+    }
+    /// The fixture's `lvextend` is the step; the scoped command's arguments
+    /// are `review_lvm_device_scope.rs`'s subject.
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        drop(command);
+        self.run_step(step, None)
     }
 }
 
