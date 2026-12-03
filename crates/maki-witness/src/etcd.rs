@@ -552,10 +552,17 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
 }
 
 pub fn state_handler(store: EtcdStore) -> Arc<Handler> {
+    let handler = record_handler(store);
+    Arc::new(move |role, bytes| {
+        serde_json::to_value(handler(role, bytes)?).map_err(|_| corrupt("invalid witness state"))
+    })
+}
+
+/// Return native records for direct serialization by the server.
+pub fn record_handler(store: EtcdStore) -> Arc<Handler<Record>> {
     Arc::new(move |role, value| {
         let request = crate::operation(value)?;
-        serde_json::to_value(store.handle(role, &request)?)
-            .map_err(|_| corrupt("invalid witness state"))
+        store.handle(role, &request)
     })
 }
 
