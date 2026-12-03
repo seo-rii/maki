@@ -1144,7 +1144,9 @@ class Merge(Fixture):
                 "artifacts": [], "corpus": {"inputs": inputs, "bytes": size},
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                              "cpu_seconds": plan["cpu_seconds"], "wall_seconds": 3,
-                             "executions": 1000, "error": None} for worker in range(1, 5)]}))
+                             "executions": 1000, "error": None, "rounds_run": 1,
+                             "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]}
+                            for worker in range(1, 5)]}))
 
         recorded(1, 2, 6)
         recorded(2, 1, 5)
@@ -1362,7 +1364,9 @@ class Summary(unittest.TestCase):
                   "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
-                               "error": None} for worker in range(1, 5)]}
+                               "error": None, "rounds_run": 1,
+                               "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]}
+                              for worker in range(1, 5)]}
         record.update(changes)
         directory = self.root / "stats" / f"fuzz-stats-{target}-{shard}"
         directory.mkdir(parents=True, exist_ok=True)
@@ -1474,6 +1478,17 @@ class Summary(unittest.TestCase):
         self.assertEqual(verdicts["witness_etcd"][0], "no record of shard 3")
         self.assertIn("no record of shard 2, 3", verdicts["format_decoders"])
         self.assertIn("no merged corpus", verdicts["format_decoders"])
+
+    def test_an_earlier_failed_round_cannot_be_replaced_by_an_aggregate_success(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        record = json.loads(path.read_text())
+        worker = record["workers"][0]
+        worker["rounds_run"] = 2
+        worker["rounds"].append(dict(worker["rounds"][0], round=2))
+        worker["rounds"][0]["exit"] = 81
+        path.write_text(json.dumps(record))
+        self.assertIn("shard 1: process 1 round 1 did not complete normally",
+                      self.verdicts()["witness_etcd"])
 
     def test_a_crash_a_failed_process_or_a_failed_merge_does_not_qualify(self):
         self.shard("witness_etcd", 1, artifacts=[{"name": "crash-00", "kind": "crash", "bytes": 3},
