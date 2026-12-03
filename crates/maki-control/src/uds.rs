@@ -10,7 +10,6 @@
 
 use std::future::Future;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,56 +101,35 @@ const SOCKET_DIRECTORY_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// across processes without leaving another persistent filesystem entry.
 ///
 /// Any process that can open the directory can hold its `flock`, so the
-/// wait ends at `deadline` with `TimedOut`. A blocking request waits on a
-/// thread of its own and is abandoned at the deadline; a lock granted to it
-/// later is released when its answer finds no receiver.
+/// wait ends at `deadline` with `TimedOut`. Nonblocking retries keep the
+/// wait bounded without leaving a worker or an open directory after timeout.
 fn lock_socket_directory(path: &Path, deadline: Instant) -> io::Result<DirectoryLock> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let directory = std::fs::File::open(parent)?;
-    match directory.try_lock() {
-        Ok(()) => return Ok(DirectoryLock(directory)),
-        Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        Err(std::fs::TryLockError::WouldBlock) => {}
-    }
-    let held = || {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "control socket directory {} is locked by another process",
-                parent.display()
-            ),
-        )
-    };
-    let wait = deadline.saturating_duration_since(Instant::now());
-    if wait.is_zero() {
-        return Err(held());
-    }
-    let (granted, answer) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("control-dir-lock".into())
-        .spawn(move || {
-            let result = loop {
-                // SAFETY: the descriptor stays open in the guard sent back,
-                // which unlocks it after the synchronous operation.
-                if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                    break Ok(DirectoryLock(directory));
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    break Err(error);
-                }
-            };
-            let _ = granted.send(result);
-        })?;
-    match answer.recv_timeout(wait) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(held()),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-            "the control socket directory lock request ended without an answer",
-        )),
+    loop {
+        match directory.try_lock() {
+            Ok(()) => return Ok(DirectoryLock(directory)),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() != io::ErrorKind::Interrupted =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "control socket directory {} is locked by another process",
+                    parent.display()
+                ),
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 

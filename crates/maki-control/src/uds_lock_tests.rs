@@ -101,7 +101,7 @@ fn returns_within_10s<T: Send + 'static>(step: impl FnOnce() -> T + Send + 'stat
 /// Anyone who can open the socket's directory can hold its `flock`. A bind
 /// that waited for it without a bound stalled attach with no message until
 /// systemd's start timeout; it gives up at its deadline, names the directory,
-/// leaves nothing behind, and an abandoned request lets the lock go.
+/// leaves nothing behind, and no pending request keeps the lock.
 #[tokio::test]
 async fn a_bind_gives_up_on_a_socket_directory_lock_held_by_another_process() {
     let dir = tempfile::tempdir().unwrap();
@@ -123,10 +123,10 @@ async fn a_bind_gives_up_on_a_socket_directory_lock_held_by_another_process() {
     );
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(left.is_empty(), "a refused bind left {left:?}");
-    // The abandoned request is granted the lock now, and must let it go.
+    // After timeout no queued request may keep the lock.
     drop(holder);
     let listener = bind_control_socket_within(&socket, None, Duration::from_secs(5))
-        .expect("an abandoned lock request kept the directory lock it was granted");
+        .expect("a timed-out request kept the directory lock");
     assert!(std::fs::symlink_metadata(&socket)
         .unwrap()
         .file_type()
