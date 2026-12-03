@@ -2305,7 +2305,9 @@ impl EngineInner {
             }
         }
         if !self.checkpoint_stop.load(Ordering::SeqCst) {
-            match self.checkpoint(false).await {
+            // A refused write explicitly requests space. Consume that signal once,
+            // even if a previous punch is in backoff; ordinary writes keep its deadline.
+            match self.checkpoint(by_refusal).await {
                 Err(e) => {
                     tracing::warn!("checkpoint worker: checkpoint failed: {e}");
                     self.defer_checkpoint_retry();
