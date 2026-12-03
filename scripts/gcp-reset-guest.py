@@ -8,7 +8,6 @@ whole instance. `--verify-only` is the final read-only campaign boot and exits.
 Python 3.11 or later is required for standard-library TOML parsing.
 """
 import argparse
-import ctypes
 import hashlib
 import json
 import os
@@ -24,9 +23,9 @@ import time
 import tomllib
 
 try:
-    from campaign_io import guest_command_output
+    from campaign_io import Nbd, guest_command_output, require_native_fua, wait_ready
 except ModuleNotFoundError:
-    from scripts.campaign_io import guest_command_output
+    from scripts.campaign_io import Nbd, guest_command_output, require_native_fua, wait_ready
 
 
 PREFIX = b"MAKI_GCP_RESET_V1 "
@@ -83,61 +82,6 @@ def manifest(cycle, blocks):
         rows.append({"offset": offset_for_index(index), "length": 4096,
                      "sha256": hashlib.sha256(block).hexdigest()})
     return rows
-
-
-class Nbd:
-    """Synchronous libnbd I/O; LIBNBD_CMD_FLAG_FUA is one."""
-    def __init__(self, socket_path):
-        self.lib = ctypes.CDLL("libnbd.so.0")
-        handle, pointer = ctypes.c_void_p, ctypes.c_void_p
-        size, offset, flags = ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint32
-        signatures = {
-            "create": (handle, []), "get_error": (ctypes.c_char_p, []),
-            "connect_unix": (ctypes.c_int, [handle, ctypes.c_char_p]),
-            "can_fua": (ctypes.c_int, [handle]), "can_flush": (ctypes.c_int, [handle]),
-            "can_trim": (ctypes.c_int, [handle]),
-            "pwrite": (ctypes.c_int, [handle, pointer, size, offset, flags]),
-            "pread": (ctypes.c_int, [handle, pointer, size, offset, flags]),
-            "trim": (ctypes.c_int, [handle, size, offset, flags]),
-            "flush": (ctypes.c_int, [handle, flags]), "close": (None, [handle]),
-        }
-        for name, (result, arguments) in signatures.items():
-            function = getattr(self.lib, "nbd_" + name)
-            function.restype, function.argtypes = result, arguments
-        self.handle = self.lib.nbd_create()
-        ensure(self.handle, "libnbd allocation failed")
-        self.check(self.lib.nbd_connect_unix(self.handle, os.fsencode(socket_path)))
-        self.can_fua = self.lib.nbd_can_fua(self.handle) == 1
-        self.can_flush = self.lib.nbd_can_flush(self.handle) == 1
-        trim = self.lib.nbd_can_trim(self.handle)
-        self.check(trim)
-        self.can_trim = trim == 1
-        ensure(self.can_fua, "FUA unavailable on the NBD connection")
-        ensure(self.can_flush, "FLUSH unavailable")
-
-    def check(self, result):
-        if result < 0:
-            raise RuntimeError(self.lib.nbd_get_error().decode(errors="replace"))
-
-    def write(self, offset, block, fua=False):
-        buffer = ctypes.create_string_buffer(block, len(block))
-        self.check(self.lib.nbd_pwrite(self.handle, buffer, len(block), offset, int(fua)))
-
-    def read(self, offset):
-        buffer = ctypes.create_string_buffer(4096)
-        self.check(self.lib.nbd_pread(self.handle, buffer, 4096, offset, 0))
-        return buffer.raw
-
-    def trim(self, offset, length, fua=False):
-        self.check(self.lib.nbd_trim(self.handle, length, offset, int(fua)))
-
-    def flush(self):
-        self.check(self.lib.nbd_flush(self.handle, 0))
-
-    def close(self):
-        if self.handle:
-            self.lib.nbd_close(self.handle)
-            self.handle = None
 
 
 def barrier(client, cycle, mode, token):
@@ -268,25 +212,12 @@ def execute_cycle(args, client, emit):
     wait_for_reset()
 
 
-def require_native_fua(runtime):
-    # The NBD handshake advertises one FUA bit for both emulated and native
-    # operation. The log filter records the plugin's nbdkit capability value
-    # during negotiation, before this client can finish connecting.
-    with (runtime / "connections.log").open() as log:
-        for line in log:
-            if re.search(r' connection=\d+ Connect export="" ', line):
-                ensure("fua=2" in line.split(), "plugin does not provide native FUA")
-                return
-    raise ValueError("no nbdkit connection record for native FUA")
-
-
 def run_nbdkit(args, runtime):
     socket_path = runtime / "nbd.sock"
     notify_path = runtime / "notify.sock"
     log_path = runtime / "nbdkit.log"
     notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     notify.bind(str(notify_path))
-    notify.settimeout(0.2)
     environment = dict(os.environ, PATH=SYSTEM_PATH, NOTIFY_SOCKET=str(notify_path))
     log = open(log_path, "x+b")
     child = subprocess.Popen([args.nbdkit, "--exit-with-parent", "--threads", "4", "-U",
@@ -295,17 +226,14 @@ def run_nbdkit(args, runtime):
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                              env=environment, start_new_session=True)
     until = time.monotonic() + args.ready_timeout
+
+    def running(_remaining):
+        if child.poll() is not None:
+            raise RuntimeError(f"nbdkit exited before READY: {child.returncode}")
+
     try:
-        while True:
-            if child.poll() is not None:
-                raise RuntimeError(f"nbdkit exited before READY: {child.returncode}")
-            if time.monotonic() >= until:
-                raise TimeoutError("nbdkit READY deadline")
-            try:
-                if b"READY=1" in notify.recv(4096).splitlines() and time.monotonic() < until:
-                    return child, log, socket_path
-            except socket.timeout:
-                pass
+        wait_ready(notify, until, running)
+        return child, log, socket_path
     except BaseException:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
@@ -388,7 +316,9 @@ def main():
         try:
             client = Nbd(socket_path)
             features = capabilities(client, args.profile)
-            require_native_fua(runtime)
+            # The NBD handshake advertises one FUA bit for both emulated and
+            # native operation; the log filter's record tells them apart.
+            require_native_fua(runtime / "connections.log")
             emit("ready", provider=provider, config=str(config), native_fua=True,
                  kernel=os.uname().release, fs_uuid=fs_uuid, data_device=args.device_name, **features, **witness)
             final = execute_cycle(args, client, emit)

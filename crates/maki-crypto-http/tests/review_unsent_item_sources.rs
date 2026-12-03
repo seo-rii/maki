@@ -40,6 +40,7 @@ crypto_compatibility_id = "item-sources-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4096
+retry_safe = true
 [crypto.http]
 timeout = "5s"
 [[crypto.http.endpoint]]

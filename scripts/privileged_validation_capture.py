@@ -29,6 +29,11 @@ import sys
 import selectors
 import time
 
+try:
+    import privileged_validation_nbd as nbd
+except ModuleNotFoundError:
+    from scripts import privileged_validation_nbd as nbd
+
 
 SYSFS = Path("/sys/class/block")
 MOUNTINFO = Path("/proc/self/mountinfo")
@@ -198,8 +203,8 @@ def main(argv=None):
     parser.add_argument("--lv", required=True)
     parser.add_argument("--mountpoint", required=True)
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"/dev/nbd(?:0|[1-9][0-9]{0,2})", args.device):
-        parser.error("device must be a canonical /dev/nbdN")
+    if nbd.device_index(args.device) is None:
+        parser.error("device must be a canonical /dev/nbdN with N <= 255")
     json.dump(capture(args.device, args.vg, args.lv, args.mountpoint), sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

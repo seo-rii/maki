@@ -1006,6 +1006,7 @@ dependencies = [
  "prost",
  "rcgen",
  "rustls",
+ "socket2 0.6.5",
  "thiserror",
  "tokio",
  "tonic",

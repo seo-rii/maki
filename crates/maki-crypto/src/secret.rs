@@ -339,11 +339,13 @@ impl Eq for SecretBuffer {}
 ///
 /// The allocation is page-locked, when [`set_page_locking`] is on, before
 /// the value is moved into it, and stays locked until the value has been
-/// dropped. The value's own `Drop` is responsible for erasing it (the `aes`
-/// crate's `zeroize` feature does this for key schedules); the box adds the
-/// page lock and erases the staging copy the move leaves behind. Temporaries
-/// the value's constructor made before it was handed over are outside its
-/// reach. No `Clone`; `Debug` is redacted.
+/// dropped and the allocation erased. The box erases all of the value's
+/// bytes itself after the value's own `Drop` has run, so the erasure does not
+/// depend on that `Drop` (for key schedules, on the `aes` crate's optional
+/// `zeroize` feature); it also erases the staging copy the move leaves
+/// behind. Heap blocks the value owns elsewhere are its own `Drop`'s
+/// business, and temporaries the value's constructor made before it was
+/// handed over are outside its reach. No `Clone`; `Debug` is redacted.
 pub struct SecretBox<T> {
     value: std::ptr::NonNull<T>,
     page_lock: Option<PageLock>,
@@ -396,12 +398,21 @@ impl<T> std::ops::Deref for SecretBox<T> {
 
 impl<T> Drop for SecretBox<T> {
     fn drop(&mut self) {
-        // Drop (and so erase) the value while its pages are still locked,
-        // then release the lock, then free the allocation.
+        // Drop the value and erase its bytes while its pages are still
+        // locked, then release the lock, then free the allocation. The
+        // erasure covers every byte, padding included, whatever the value's
+        // own Drop left behind.
         // SAFETY: the value is initialized and dropped exactly once here;
-        // the allocation came from Box::<T>::new_uninit.
+        // its bytes stay allocated until the Box below frees them, and are
+        // written as MaybeUninit<u8>, which any byte pattern satisfies. The
+        // allocation came from Box::<T>::new_uninit.
         unsafe {
             std::ptr::drop_in_place(self.value.as_ptr());
+            std::slice::from_raw_parts_mut(
+                self.value.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                std::mem::size_of::<T>(),
+            )
+            .zeroize();
             self.page_lock.take();
             drop(Box::from_raw(
                 self.value.as_ptr().cast::<std::mem::MaybeUninit<T>>(),

@@ -37,7 +37,8 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
 VERSION = "0.1.0~rc+rev7.git0123456789ab"
 REPOSITORY = "seo-rii/maki"
-ALLOWED_ACTIONS = {"actions/checkout@v4", "actions/upload-artifact@v4", "actions/download-artifact@v4"}
+ALLOWED_ACTIONS = {"actions/checkout", "actions/upload-artifact", "actions/download-artifact"}
+TOOLCHAIN = "dtolnay/rust-toolchain"
 
 
 def body(text, after):
@@ -51,10 +52,12 @@ def jobs():
 
 
 def steps(job):
-    """(name or action, body) of each step, comments removed."""
+    """(name or action, body) of each step, comments removed. An action is
+    named without the commit it is pinned to (test_ci_security_validation
+    checks the pins)."""
     text = "".join(line for line in job.splitlines(keepends=True) if not line.lstrip().startswith("#"))
     found = re.findall(r"(?ms)^      - (?:name: ([^\n]+)|uses: ([^\n]+))\n(.*?)(?=^      - |\Z)", text)
-    return [(name or uses, rest) for name, uses, rest in found]
+    return [(name or uses.split("@", 1)[0], rest) for name, uses, rest in found]
 
 
 def run_script(step):
@@ -142,13 +145,16 @@ class Workflow(unittest.TestCase):
         self.assertIn("    needs: [check, deb, rpm]\n", self.jobs["publish"])
 
     def test_only_first_party_actions_and_the_baseline_toolchain(self):
-        baseline = re.findall(r"uses: (dtolnay/rust-toolchain@[\w.]+)", CI.read_text().split("\n  pr:\n")[1])[0]
-        used = set(re.findall(r"(?m)^\s+- uses: (\S+)$", self.text))
-        self.assertEqual(used - ALLOWED_ACTIONS, {baseline})
+        pull_request = CI.read_text().split("\n  pr:\n")[1].split("\n  latest-stable:\n")[0]
+        baseline = [re.search(r"(?m)^          toolchain: (\S+)$", step)[1]
+                    for name, step in steps(pull_request) if name == TOOLCHAIN][0]
+        used = {value.split("@", 1)[0] for value in re.findall(r"(?m)^\s+- uses: (.+)$", self.text)}
+        self.assertEqual(used - ALLOWED_ACTIONS, {TOOLCHAIN})
         self.assertNotRegex(self.text.lower(), r"release-action|action-gh-release|create-release|upload-release")
         self.assertNotIn("rust-cache", self.text, "release artifacts must not be built from a shared cache")
         for job in ("deb", "rpm"):
-            self.assertIn(baseline, [name for name, _ in steps(self.jobs[job])])
+            with self.subTest(job=job):
+                self.assertIn(f"          toolchain: {baseline}\n", self.step(job, TOOLCHAIN))
 
     def test_inputs_reach_shell_steps_only_through_the_environment(self):
         for name, job in self.jobs.items():
@@ -163,14 +169,14 @@ class Workflow(unittest.TestCase):
     def test_every_checkout_is_the_dispatched_commit_and_the_builds_have_its_history(self):
         for name, job in self.jobs.items():
             with self.subTest(job=name):
-                checkout = dict(steps(job))["actions/checkout@v4"]
+                checkout = dict(steps(job))["actions/checkout"]
                 self.assertIn("          ref: ${{ github.sha }}\n", checkout)
                 if name in ("deb", "rpm"):
                     self.assertIn("          fetch-depth: 0\n", checkout)
 
     def test_the_check_job_refuses_before_anything_is_built(self):
         names = [name for name, _ in steps(self.jobs["check"])]
-        self.assertEqual(names, ["actions/checkout@v4", "tag, workspace version and ref",
+        self.assertEqual(names, ["actions/checkout", "tag, workspace version and ref",
                                  "no release and no tag of that name"])
         self.assertEqual(run_script(self.step("check", "tag, workspace version and ref")),
                          'python3 -B scripts/release_assets.py check-tag --tag "$TAG" --ref "$GITHUB_REF"\n')
@@ -180,11 +186,11 @@ class Workflow(unittest.TestCase):
             with self.subTest(job=job):
                 names = [name for name, _ in steps(self.jobs[job])]
                 trust = names.index("root in the runner-owned workspace")
-                self.assertEqual(trust, names.index("actions/checkout@v4") + 1)
+                self.assertEqual(trust, names.index("actions/checkout") + 1)
                 self.assertEqual(run_script(self.step(job, "root in the runner-owned workspace")),
                                  'git config --global --add safe.directory "$GITHUB_WORKSPACE"\n')
-                self.assertLess(names.index("actions/checkout@v4"), trust)
-                self.assertLess(0, names.index("actions/checkout@v4"), "git is installed before the checkout")
+                self.assertLess(names.index("actions/checkout"), trust)
+                self.assertLess(0, names.index("actions/checkout"), "git is installed before the checkout")
 
     def test_deb_job_builds_the_candidate_bundle_and_checks_it(self):
         install = run_script(self.step("deb", "build dependencies"))
@@ -195,7 +201,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("python3 -B scripts/prepare_release.py --output dist/deb\n", bundle)
         verify = run_script(self.step("deb", "verify the bundle"))
         self.assertIn("(cd dist/deb && sha256sum --check --strict SHA256SUMS)\n", verify)
-        upload = self.step("deb", "actions/upload-artifact@v4")
+        upload = self.step("deb", "actions/upload-artifact")
         for line in ("name: deb", "path: dist/deb", "if-no-files-found: error"):
             self.assertIn(f"          {line}\n", upload)
 
@@ -214,14 +220,14 @@ class Workflow(unittest.TestCase):
                       bundle)
         verify = run_script(self.step("rpm", "verify the bundle"))
         self.assertIn("(cd dist/rpm && sha256sum --check --strict SHA256SUMS)\n", verify)
-        upload = self.step("rpm", "actions/upload-artifact@v4")
+        upload = self.step("rpm", "actions/upload-artifact")
         for line in ("name: rpm", "path: dist/rpm", "if-no-files-found: error"):
             self.assertIn(f"          {line}\n", upload)
 
     def test_publish_assembles_checks_and_creates_a_draft_pre_release_first(self):
         names = [name for name, _ in steps(self.jobs["publish"])]
-        self.assertEqual(names, ["actions/checkout@v4", "actions/download-artifact@v4",
-                                 "actions/download-artifact@v4", "assets and notes", "publish",
+        self.assertEqual(names, ["actions/checkout", "actions/download-artifact",
+                                 "actions/download-artifact", "assets and notes", "publish",
                                  "what a failed publication left"])
         assemble = run_script(self.step("publish", "assets and notes"))
         self.assertIn("--template .github/release-notes.md --output dist/release --notes dist/notes.md", assemble)
@@ -1003,7 +1009,7 @@ class RpmManifest(unittest.TestCase):
         self.assertEqual(manifest["package"]["version"], VERSION)
         self.assertEqual(manifest["package"]["release"], "1")
         self.assertEqual(manifest["package"]["sha256"], sha256(self.package))
-        self.assertIn("nbdkit-server", manifest["package"]["requires"])
+        self.assertIn("nbdkit-server >= 1.32.5", manifest["package"]["requires"])
         self.assertEqual(sorted(manifest["package"]["conflicts"]), ["nbdkit", "nbdkit-selinux"])
         self.assertEqual(manifest["build_host"]["architecture"], "x86_64")
         self.assertIn("rustc 1.94.0", manifest["toolchain"]["rustc"])

@@ -86,6 +86,39 @@ mod other_filesystem;
 use std::io;
 use std::sync::Arc;
 
+/// What [`Backing::try_lock`] answers when another holder has the lock file
+/// `path`: `WouldBlock`, naming the file. Every backing answers so, a test
+/// double included, so that a caller that words its own lock sees the same
+/// error everywhere.
+pub fn lock_held(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("{path} is held by another process"),
+    )
+}
+
+/// `error`, met taking a lock, with a held lock ([`lock_held`]) reworded by
+/// `text`; any other error is returned unchanged.
+pub fn reword_held_lock(error: io::Error, text: impl FnOnce() -> String) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::WouldBlock, text())
+    } else {
+        error
+    }
+}
+
+/// What SPEC §21 prescribes when a volume's exclusive lock is held.
+pub const VOLUME_ALREADY_ATTACHED: &str = "VOLUME_ALREADY_ATTACHED";
+
+/// Take a volume's own exclusive lock, `volume.lock` or a rollback-protected
+/// root's `rollback.lock`, through [`Backing::try_lock`]: a held one fails
+/// with `WouldBlock` and [`VOLUME_ALREADY_ATTACHED`].
+pub fn try_lock_volume(backing: &dyn Backing, path: &str) -> io::Result<Box<dyn VolumeLock>> {
+    backing
+        .try_lock(path)
+        .map_err(|error| reword_held_lock(error, || VOLUME_ALREADY_ATTACHED.to_string()))
+}
+
 /// An open file within a backing namespace. Positional I/O only.
 pub trait BackingFile: Send + Sync {
     /// Read exactly `buf.len()` bytes at `offset`, or fail with
@@ -123,6 +156,14 @@ pub trait BackingFile: Send + Sync {
     /// A zero-length range reserves nothing: every backing returns success
     /// without changing the file (Linux `fallocate(2)` itself would refuse
     /// it with EINVAL).
+    ///
+    /// An allocation never shrinks the file. The default reads the length
+    /// and then grows it in a second call, so it keeps that promise only
+    /// where no write extends the file meanwhile: a write past the range's
+    /// end that lands between the two calls is cut back to it. A backing
+    /// whose files can be written from several threads at once overrides
+    /// it with one that checks and grows under one lock, as `MemBacking`
+    /// and the crash model do (`posix_fallocate` never shrinks a file).
     fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
         let end = offset
             .checked_add(len)
@@ -216,6 +257,16 @@ pub trait Backing: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether [`Self::check_freshness`] can answer anything but `Ok`. A
+    /// caller may skip a check that would need its own blocking dispatch
+    /// when this is false; checks made inline in storage work need not ask.
+    /// The default is true, so a backing that overrides `check_freshness`
+    /// is always asked; only a backing whose check is the default `Ok(())`
+    /// (and that forwards it to no other backing) answers false.
+    fn has_freshness_authority(&self) -> bool {
+        true
+    }
+
     /// Finish a drained writer session. Backings with a remote writer must
     /// confirm its release. A caller can retry after an ambiguous failure.
     fn release_writer(&self) -> io::Result<()> {
@@ -287,8 +338,12 @@ pub trait Backing: Send + Sync + 'static {
     /// Make namespace operations under `dir` durable (fsync of directory).
     fn sync_dir(&self, dir: &str) -> io::Result<()>;
 
-    /// Acquire the exclusive volume lock file. Fails with `WouldBlock` if
-    /// another process/daemon holds it (`VOLUME_ALREADY_ATTACHED`).
+    /// Acquire the exclusive lock file `path`, creating it if it is
+    /// missing. Fails with `WouldBlock` if another holder has it
+    /// ([`lock_held`]): the error names the file and nothing else, since a
+    /// lock file may guard a volume, a witness or a remote operation, and
+    /// the caller words what a held lock means ([`try_lock_volume`] for a
+    /// volume's own lock).
     fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>>;
 
     /// Whether this backing only reads: it creates, writes, syncs and

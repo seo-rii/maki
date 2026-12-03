@@ -86,6 +86,21 @@ a retry after an insufficient-buffer error. The queued KeyUpdate contributes
 to the required buffer size; the retry preserves the wire order. These tests
 retain upstream record encryption and output behavior.
 
+`common_state.rs`, `conn.rs`, `client/client_conn.rs` and `error.rs` also carry
+the TLS 1.2 record-limit fix of upstream 0.23.47. In 0.23.46, a TLS 1.2
+connection whose traffic keys had encrypted as many records as the cipher
+suite's confidentiality limit allows (2^24 for AES-GCM) queued a
+`close_notify` and then reported the refused write, and every later one, as
+written although none of it was encrypted. As in 0.23.47, that write now
+fails with `Error::EncryptError` inside an `io::Error` and sends none of its
+bytes, and every later write fails the same way; Maki's transports classify
+it as a lost connection, not an endpoint failure. The rest of 0.23.47 changes
+the QUIC handshake and a TLS 1.3 server's handling of `EndOfEarlyData`; Maki
+uses neither QUIC nor early data, and that part is not taken. The tests in
+`conn/maki_tls12_record_limit_tests.rs` lower the limit of every TLS 1.2 suite
+and verify the refusal, the `close_notify` and a write that would cross the
+limit.
+
 `bytes` erases discarded exclusive `BytesMut` regions and retired backing
 allocations, including growth and compaction. Shared backing storage is erased
 before its last owner releases it. Live immutable `Bytes` aliases keep their
@@ -148,7 +163,14 @@ checksum, reapply and review each ownership change, and rerun the erasure
 regressions and protocol tests before changing the pinned version. Inspect new
 features and new allocation/clear/consume/shrink paths; an unchanged public API
 does not prove the same internal lifetimes. Update the upstream inventory and
-patch manifest together. The dependency contract
+patch manifest together. `python3 -B scripts/vendor_upstream.py` downloads each
+package's recorded archive from crates.io (or reads `--archives <directory>`),
+requires its `crate_sha256`, requires every file of the archive to be recorded
+with its hash as an upstream or a patched file, and prints the package's patch,
+a diff from the archive to `vendor/<package>` (`--patch <package>`, or
+`--write-patches <directory>` for every package). A rebase can start from that
+patch, and an update can be reviewed as the difference of the old and the new
+patch. It needs the network and CI does not run it. The dependency contract
 (`scripts/check_vendor_erasure.py`) also compares each patched package's
 Cargo features, resolved with every workspace feature enabled, with its reviewed
 feature list; enabling any other feature, directly, through a dependency or

@@ -58,7 +58,7 @@ jobs:
       targets: ${{ steps.plan.outputs.targets }}
       max_parallel: ${{ steps.plan.outputs.max_parallel }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The inputs reach the script through the environment only.
       - name: plan the shards
         id: plan
@@ -82,11 +82,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-11-24
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fuzz-qualification
           workspaces: fuzz
@@ -120,13 +120,13 @@ jobs:
           tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/fuzz-binaries.tar" binaries
           mkdir -p "$RUNNER_TEMP/build-record"
           cp "$out/SHA256SUMS" "$out/versions.txt" "$RUNNER_TEMP/build-record/"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-binaries
           path: ${{ runner.temp }}/fuzz-binaries.tar
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-build
           path: ${{ runner.temp }}/build-record
@@ -144,8 +144,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: fuzz-binaries
           path: ${{ runner.temp }}
@@ -194,21 +194,21 @@ jobs:
           set -euo pipefail
           tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/shard.tar.part" shard
           mv "$RUNNER_TEMP/shard.tar.part" "$RUNNER_TEMP/shard.tar"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: fuzz-shard-${{ matrix.target }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard.tar
           if-no-files-found: warn
           retention-days: 30
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: fuzz-stats-${{ matrix.target }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/shard/shard.json
           if-no-files-found: warn
           retention-days: 90
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: fuzz-crashes-${{ matrix.target }}-${{ matrix.shard }}
@@ -228,8 +228,8 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.plan.outputs.targets) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: fuzz-binaries
           path: ${{ runner.temp }}
@@ -238,7 +238,7 @@ jobs:
           set -euo pipefail
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/fuzz-binaries.tar"
           (cd "$RUNNER_TEMP/binaries" && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: fuzz-shard-${{ matrix.target }}-*
           path: ${{ runner.temp }}/shards
@@ -263,14 +263,14 @@ jobs:
           set -euo pipefail
           tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/merged.tar.part" merged
           mv "$RUNNER_TEMP/merged.tar.part" "$RUNNER_TEMP/merged.tar"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: fuzz-corpus-${{ matrix.target }}
           path: ${{ runner.temp }}/merged.tar
           if-no-files-found: warn
           retention-days: 90
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: fuzz-coverage-${{ matrix.target }}
@@ -286,17 +286,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: fuzz-build
           path: ${{ runner.temp }}/build
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: ${{ !cancelled() }}
         with:
           pattern: fuzz-stats-*
           path: ${{ runner.temp }}/stats
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: ${{ !cancelled() }}
         with:
           pattern: fuzz-coverage-*
@@ -313,7 +313,7 @@ jobs:
             --out "$RUNNER_TEMP/summary" || status=$?
           cat "$RUNNER_TEMP/summary/summary.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: fuzz-qualification-summary
