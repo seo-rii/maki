@@ -216,6 +216,16 @@ pub trait Backing: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether [`Self::check_freshness`] can answer anything but `Ok`. A
+    /// caller may skip a check that would need its own blocking dispatch
+    /// when this is false; checks made inline in storage work need not ask.
+    /// The default is true, so a backing that overrides `check_freshness`
+    /// is always asked; only a backing whose check is the default `Ok(())`
+    /// (and that forwards it to no other backing) answers false.
+    fn has_freshness_authority(&self) -> bool {
+        true
+    }
+
     /// Finish a drained writer session. Backings with a remote writer must
     /// confirm its release. A caller can retry after an ambiguous failure.
     fn release_writer(&self) -> io::Result<()> {

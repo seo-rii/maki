@@ -200,6 +200,12 @@ impl Drop for MemLock {
 }
 
 impl Backing for MemBacking {
+    /// The freshness check is the default `Ok(())`: there is no authority
+    /// to ask.
+    fn has_freshness_authority(&self) -> bool {
+        false
+    }
+
     fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
         validate(path, false)?;
         let mut ns = self.ns.lock();

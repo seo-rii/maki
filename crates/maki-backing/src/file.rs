@@ -585,6 +585,12 @@ impl Drop for FileLock {
 
 #[cfg(not(target_os = "linux"))]
 impl Backing for FileBacking {
+    /// The freshness check is the default `Ok(())`: there is no authority
+    /// to ask.
+    fn has_freshness_authority(&self) -> bool {
+        false
+    }
+
     fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
         if create {
             self.writable()?;
