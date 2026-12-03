@@ -56,6 +56,10 @@ maki-benchmark --json --concurrency 8 --access random --read-percent 70 \
 ```
 
 Compare concurrency 1, 2, 8 and 32 while holding the other parameters fixed.
+The packaged daemon receives at most nbdkit's `--threads` requests at once,
+16 unless a drop-in raises it ([NBD request limits](configuration.md#nbd-request-limits)),
+so a concurrency above that measures a load it serves only with `--threads`
+raised to match.
 Mixed workloads initialize the whole working set before timing and report that
 cost separately. Reports add per-class counts/barrier latency, exact submitted
 pending-work peaks, sampled engine resource peaks and optional Linux process
@@ -94,9 +98,10 @@ key, compatibility identity, integrity and context-binding requirements.
 
 Keep revision, data size, I/O size, caller count, cache state, endpoint count,
 TLS proxy layout and network impairment identical between comparisons. Record
-`crypto.batch`, `limits.max_active_callbacks`, provider concurrency limits,
-retry policy, and actual latency/loss location. Do not increase all concurrency
-limits at once: observe queueing, provider throttling and memory at each step.
+`crypto.batch`, `limits.max_active_callbacks`, nbdkit's `--threads`
+(16 unless given), provider concurrency limits, retry policy, and actual
+latency/loss location. Do not increase all concurrency limits at once:
+observe queueing, provider throttling and memory at each step.
 With one item per HTTP request, the slowest item can dominate the parent
 request even after R5-039's bounded parallelism.
 
