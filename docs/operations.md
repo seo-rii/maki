@@ -758,9 +758,10 @@ drain, its unload error is logged; the next attach performs recovery. Do not
 treat process cleanup or socket removal as proof that the failed barrier
 succeeded.
 
-`reload cache` needs the new size, between 1 byte and the device size; it is
-refused (not silently accepted) outside that range and on a daemon running
-with `cache.mode = "off"`. Optional `--ttl` uses the configuration duration
+`reload cache` needs the new size, between one crypto unit
+(`volume.crypto_unit_size`) and the device size; it is refused (not silently
+accepted) outside that range and on a daemon running with
+`cache.mode = "off"`. Optional `--ttl` uses the configuration duration
 syntax and must be positive; omitting it keeps the current TTL. The daemon
 validates the complete payload before applying size and TTL together. Invalid
 TTL and unknown fields leave both settings unchanged.
@@ -1730,7 +1731,8 @@ The read-cache size and TTL are runtime settings. Send the desired values
 through the control socket with `maki reload <config> cache --max-bytes N
 [--ttl DURATION]`; editing the configuration file alone does not apply them.
 Reducing the byte limit evicts entries immediately. The control command
-requires a positive limit; `cache.mode = "off"` remains an attach-time setting.
+requires a limit of at least one crypto unit, as attach validation does;
+`cache.mode = "off"` remains an attach-time setting.
 Changing TTL retains insertion times, so a shorter TTL can expire entries on
 their next lookup.
 

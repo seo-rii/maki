@@ -391,13 +391,21 @@ impl ControlBackend for EngineControlBackend {
                                 (`maki reload <config> cache --max-bytes N`)"
                         .to_string());
                 };
-                // The same rules as `cache.max_bytes` at startup: positive,
-                // and never more than the device, whose every unit it could
-                // then hold (R5-014).
-                if max_bytes == 0 || max_bytes > self.engine.size() {
+                // At least one unit, as `cache.max_bytes` at startup: the
+                // cache drops every entry larger than its budget. Never more
+                // than the device, whose every unit it could then hold
+                // (R5-014).
+                let unit = self.engine.geometry().crypto_unit_size;
+                if max_bytes < u64::from(unit) {
                     return Err(format!(
-                        "reload cache: max_bytes must be between 1 and the device size {} \
-                         bytes; the change was NOT applied",
+                        "reload cache: max_bytes ({max_bytes}) must be at least the crypto unit \
+                         size ({unit}), or the cache holds no unit; the change was NOT applied"
+                    ));
+                }
+                if max_bytes > self.engine.size() {
+                    return Err(format!(
+                        "reload cache: max_bytes ({max_bytes}) must not exceed the device size \
+                         {} bytes; the change was NOT applied",
                         self.engine.size()
                     ));
                 }

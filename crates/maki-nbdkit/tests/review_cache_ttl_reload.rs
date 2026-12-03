@@ -195,3 +195,29 @@ fn cache_reload_leaves_the_single_runtime_worker_available() {
         engine.stop_checkpoint_worker().await;
     });
 }
+
+/// A size below one crypto unit leaves a cache that can hold no entry (the
+/// cache drops every unit larger than its budget), so the verb refuses it
+/// like startup validation does, naming both values, and keeps the cache.
+#[tokio::test]
+async fn a_size_below_one_crypto_unit_is_refused() {
+    let (engine, backend, _) = fixture(true).await;
+    for max_bytes in [1, 4095] {
+        let error = backend
+            .reload("cache", &json!({ "max_bytes": max_bytes }))
+            .await
+            .expect_err("a cache smaller than one unit was accepted");
+        assert!(
+            error.contains(&format!("max_bytes ({max_bytes})"))
+                && error.contains("crypto unit size (4096)")
+                && error.contains("NOT applied"),
+            "{error}"
+        );
+        assert_eq!(engine.monitoring_snapshot().cache.unwrap().bytes, 8192);
+    }
+    backend
+        .reload("cache", &json!({ "max_bytes": 4096 }))
+        .await
+        .unwrap();
+    engine.stop_checkpoint_worker().await;
+}
