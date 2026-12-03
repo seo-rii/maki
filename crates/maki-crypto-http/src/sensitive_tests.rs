@@ -1235,3 +1235,20 @@ async fn http_request_copies_input_only_for_owned_raw_bodies() {
         }
     }
 }
+
+#[test]
+fn zeroize_json_erases_object_key_allocations() {
+    use super::zeroize_json;
+    use serde_json::Value;
+
+    begin_inspection();
+    let mut root = Value::Object(serde_json::Map::from_iter([(
+        sensitive_string(),
+        Value::Null,
+    )]));
+    zeroize_json(&mut root);
+    drop(root);
+    let inspection = finish_inspection();
+
+    assert_sensitive_allocations_wiped(inspection, 1);
+}

@@ -22,6 +22,7 @@
 
 use std::time::Duration;
 
+use serde_json::Value;
 use async_trait::async_trait;
 use base64::Engine as _;
 use zeroize::{Zeroize, Zeroizing};
@@ -145,6 +146,26 @@ fn append_owned_response_chunk(
             }
         }
         Err(shared) => append_response_chunk(out, &shared, limit),
+    }
+}
+
+/// Wipe every string in a JSON document in place. Payload encodings are
+/// reversible, so an encoded payload is plaintext; the document is wiped
+/// as soon as it has been serialized (request) or read (response).
+pub fn zeroize_json(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(zeroize_json),
+        Value::Object(map) => {
+            // `serde_json::Map` exposes mutable values but not mutable keys.
+            // Drain the object so each owned key can be wiped before its
+            // allocation is released, while recursively wiping every value.
+            for (mut key, mut child) in std::mem::take(map) {
+                key.zeroize();
+                zeroize_json(&mut child);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -306,6 +327,16 @@ impl From<HttpFieldSource> for FieldSource {
             HttpFieldSource::FormatVersion => Self::FormatVersion,
             HttpFieldSource::BatchIndex => Self::BatchIndex,
         }
+    }
+}
+
+impl FieldSource {
+    /// A field mapping's `source` and `encoding`, as validation parses
+    /// them: only the payload takes an encoding.
+    pub fn parse(source: &str, encoding: Option<&str>) -> Result<Self, CryptoError> {
+        HttpFieldSource::parse(source, encoding)
+            .map(Self::from)
+            .map_err(CryptoError::ProviderFatal)
     }
 }
 
