@@ -206,12 +206,16 @@ def check_package(guest, package_directory, checkout):
         if name not in listed:
             raise SystemExit(f"{sums} does not list {name}")
     for name, digest in sorted(listed.items()):
-        actual = file_digest(package_directory / name, "sha256")
+        if name == "source-revision":
+            revision = (package_directory / name).read_bytes()
+            actual = hashlib.sha256(revision).hexdigest()
+        else:
+            actual = file_digest(package_directory / name, "sha256")
         if actual != digest:
             raise SystemExit(f"{package_directory / name} has sha256 {actual}, "
                              f"not {digest} as SHA256SUMS lists")
         say(f"{name}: sha256 {actual}")
-    built = (package_directory / "source-revision").read_text(encoding="utf-8").strip()
+    built = revision.decode("utf-8").strip()
     head = head_revision(checkout)
     if built != head:
         raise SystemExit(f"the package was built from {built}, not from this checkout's {head}")
