@@ -319,12 +319,16 @@ through encryption, decryption and key loading.
 The cipher objects holding the expanded AES key schedules (`Aes256GcmSiv`,
 the XTS pair of `Aes256` instances) live in a `maki_crypto::SecretBox`: a heap
 allocation that is page-locked under `secure-buffers` before the cipher is
-moved into it and stays locked until the cipher has been dropped, which
-zeroizes the schedule (the AES crate's `zeroize` feature). The box also erases
-the staging copy the move leaves behind. Lock failures are counted with every
-other `SecretBuffer` failure. `AesGcmSivProvider::key_schedule_locked()` and
-`AesXtsProvider::key_schedule_locked()` report the state;
-`key_schedules_are_page_locked_under_secure_buffers` requires it.
+moved into it and stays locked until the cipher has been dropped and the
+allocation erased. The box zeroizes every byte of the allocation itself after
+the cipher's own `Drop` (which, with the AES crate's `zeroize` feature, erases
+the schedule too), so the erasure does not depend on a crate feature; it also
+erases the staging copy the move leaves behind. Lock failures are counted with
+every other `SecretBuffer` failure. `AesGcmSivProvider::key_schedule_locked()`
+and `AesXtsProvider::key_schedule_locked()` report the state;
+`key_schedules_are_page_locked_under_secure_buffers` requires it, and
+`review_key_schedule_erasure.rs` requires each provider's cipher block to be
+all zeros when it is freed.
 
 **Residual.** Temporaries the cipher crates create on the stack while
 expanding the key, and stack or register state during encryption and the
