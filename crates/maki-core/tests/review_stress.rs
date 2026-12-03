@@ -357,15 +357,15 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
             }
         }
     }
-    // The worker recovered from every transient fault.
-    let mut ready = false;
-    for _ in 0..200 {
-        if engine.state() == EngineState::Ready {
-            ready = true;
-            break;
+    // The worker recovered from every transient fault. It runs on the real
+    // clock, so give it far longer than it needs on a loaded host.
+    let ready = tokio::time::timeout(Duration::from_secs(60), async {
+        while engine.state() != EngineState::Ready {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .is_ok();
     let stats = engine.stats().await;
     assert!(ready, "engine stuck degraded: {stats:?}");
     assert!(
@@ -374,9 +374,10 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     );
     check_stats(&engine).await;
 
-    // Crash (independent survival per pending op) and recover.
+    // Crash (independent survival per pending op) and recover. The engine
+    // runs on `backing.process()`, so the crash also ends whatever its
+    // worker was doing.
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     backing.crash(&mut rng);
     let engine = attach(&backing, provider()).await;
     let o = oracle.lock().unwrap();
@@ -589,7 +590,6 @@ async fn sweep_one(name: &str, seed: u64) {
 
     // Crash + recover: every durable stamp (or a newer acknowledged one).
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(60)).await;
     backing.crash(&mut rng);
     let engine = attach(&backing, provider()).await;
     for unit in 0..UNITS {

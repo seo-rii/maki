@@ -536,7 +536,13 @@ run. The etcd gates have their own scheduled job, `etcd-qualification`, which
 installs a digest-pinned etcd v3.6.5, builds `maki-witness` and runs the gates
 one at a time (`--test-threads=1`): each starts a three-member cluster and a
 frontend on ports it chose by binding port 0 and releasing it, so two started
-together can take each other's ports. No CI job provides the delegated
+together can take each other's ports. What the store does with each member's
+answer runs in the default suite instead, against a scripted TLS gateway
+(`etcd_ha.rs`): which HTTP statuses end a call and which pass it to the next
+member, that the next call starts at the member that answered, that an
+unanswered transaction is read again and retried on the next member, and
+that the store gives up with an error after two rounds over the members and
+two more attempts. No CI job provides the delegated
 cgroup, so the cgroup gate runs only on an operator's host:
 
 | Feature | Gate | Requires |
