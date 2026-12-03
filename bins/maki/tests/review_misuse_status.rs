@@ -335,3 +335,139 @@ fn an_unknown_reload_section_is_refused_with_the_known_ones() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
 }
+
+/// A repeated `--socket` or `--timeout` was answered by whatever the pass
+/// after the first one made of the second: "not both" for a second socket,
+/// as if a configuration had been given, and the bare usage for a second
+/// timeout. Each is refused by name. A `--socket` before a helper verb is
+/// the control socket option, which the helper does not take: it is
+/// refused with the reason and where the helper's NBD socket goes, whatever
+/// the helper's own options after the verb are, while a leading `--timeout`
+/// keeps the helper route, also beside the helper's own `--timeout`.
+#[test]
+fn repeated_control_options_and_a_socket_before_a_helper_verb_are_named() {
+    let dir = short_dir::tempdir().unwrap();
+    let config = dir.path().join("missing.toml");
+    let config = config.to_str().unwrap();
+    let socket = dir.path().join("missing.sock");
+    let socket = socket.to_str().unwrap();
+    let other = dir.path().join("other.sock");
+    let other = other.to_str().unwrap();
+    let socket_twice = "error: duplicate option: --socket\n";
+    let timeout_twice = "error: duplicate option: --timeout\n";
+    let before = |verb: &str| {
+        format!(
+            "error: --socket before {verb} is the control socket option, which only the \
+             control commands take (status, metrics, checkpoint, drain, reload); give the \
+             helper's NBD socket after the verb\n"
+        )
+    };
+    for (args, expected) in [
+        (
+            vec!["status", "--socket", socket, "--socket", other],
+            socket_twice.to_string(),
+        ),
+        (
+            vec!["--socket", socket, "drain", "--socket", other],
+            socket_twice.to_string(),
+        ),
+        (
+            vec!["reload", "--socket", socket, "--socket", other, "limits"],
+            socket_twice.to_string(),
+        ),
+        (
+            vec!["--timeout", "1", "--timeout", "2", "status", config],
+            timeout_twice.to_string(),
+        ),
+        (
+            vec!["status", config, "--timeout", "1", "--timeout", "2"],
+            timeout_twice.to_string(),
+        ),
+        (
+            vec![
+                "--timeout",
+                "1",
+                "checkpoint",
+                "--socket",
+                socket,
+                "--timeout",
+                "2",
+            ],
+            timeout_twice.to_string(),
+        ),
+        (
+            vec!["--timeout", "1", "--timeout", "2", "attach", "example"],
+            timeout_twice.to_string(),
+        ),
+        (
+            vec!["--socket", socket, "attach", "example"],
+            before("attach"),
+        ),
+        // The helper's own options after the verb do not change the answer.
+        (
+            vec!["--socket", socket, "attach", "example", "--socket", other],
+            before("attach"),
+        ),
+        (
+            vec![
+                "--socket",
+                socket,
+                "attach",
+                "example",
+                "--timeout",
+                "helper-owned",
+            ],
+            before("attach"),
+        ),
+        (
+            vec![
+                "--socket",
+                socket,
+                "--timeout",
+                "5",
+                "detach",
+                "--volume",
+                "example",
+            ],
+            before("detach"),
+        ),
+        (
+            vec![
+                "--timeout",
+                "5",
+                "--socket",
+                socket,
+                "grow",
+                "--volume",
+                "example",
+            ],
+            before("grow"),
+        ),
+    ] {
+        let output = maki(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stderr(&output), expected, "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    // The helper's own `--timeout` after a leading one is not a repetition.
+    let args = [
+        "--timeout",
+        "5",
+        "attach",
+        "example",
+        "--timeout",
+        "helper-owned",
+    ];
+    let output = maki(&args);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("run `maki-attach attach example --timeout helper-owned`"),
+        "{}",
+        stderr(&output)
+    );
+}
