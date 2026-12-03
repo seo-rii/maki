@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Prepare a local Debian release candidate from committed HEAD; never publish it."""
+"""Prepare a local Debian or RPM release candidate from committed HEAD; never publish it.
+
+Both package formats are built by the same steps: the committed source is
+archived and extracted, the build inputs are checked, Cargo builds it, and
+the manifest records the same provenance. Only the packaging step and the
+package's own fields differ."""
 
 import argparse
 import ctypes
@@ -271,8 +276,68 @@ def cargo_configuration(source, environment):
     return records
 
 
+def native_architecture(package_format):
+    if package_format == "deb":
+        architecture = run(["dpkg", "--print-architecture"])
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", architecture):
+            fail("dpkg returned an invalid native architecture")
+    else:
+        architecture = run(["rpm", "--eval", "%{_arch}"])
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_]*", architecture):
+            fail("rpm returned an invalid native architecture")
+    return architecture
+
+
+def build_debian_package(source, release_dir, version, architecture, bundle, environment):
+    """(package path, package fields, packaging tool version, packaging environment)."""
+    package = bundle / f"maki_{version}_{architecture}.deb"
+    run(
+        [sys.executable, "-B", str(source / "packaging/debian/build-deb.py"),
+         "--release-dir", str(release_dir),
+         "--version", version, "--architecture", architecture, "--output", str(package)],
+        cwd=source,
+        env=environment,
+    )
+    fields = {"depends": run(["dpkg-deb", "--field", str(package), "Depends"])}
+    tool = {"dpkg_deb": run(["dpkg-deb", "--version"]).splitlines()[0]}
+    package_environment = {
+        key: environment[key] for key in (
+            "DPKG_DEB_COMPRESSOR_TYPE", "DPKG_DEB_COMPRESSOR_LEVEL", "DPKG_DEB_THREADS_MAX"
+        ) if key in environment
+    }
+    return package, fields, tool, package_environment
+
+
+def build_rpm_package(source, release_dir, version, architecture, bundle, environment):
+    """(package path, package fields, packaging tool version, packaging environment)."""
+    package = bundle / f"maki-{version}-1.{architecture}.rpm"
+    # The automatic requirements stay on: the package requires the shared
+    # libraries and the ELF loader its binaries were linked against here.
+    run(
+        [sys.executable, "-B", str(source / "packaging/rpm/build-rpm.py"),
+         "--release-dir", str(release_dir),
+         "--version", version, "--architecture", architecture, "--output", str(package)],
+        cwd=source,
+        env=environment,
+    )
+    header = run(["rpm", "-qp", "--queryformat", "%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n",
+                  str(package)]).splitlines()
+    if header != ["maki", version, "1", architecture]:
+        fail(f"{package.name} is {' '.join(header)}, not maki {version} 1 {architecture}")
+    fields = {
+        "release": header[2],
+        "requires": run(["rpm", "-qp", "--requires", str(package)]).splitlines(),
+        "conflicts": run(["rpm", "-qp", "--conflicts", str(package)]).splitlines(),
+    }
+    tool = {"rpmbuild": run(["rpmbuild", "--version"])}
+    return package, fields, tool, {}
+
+
+PACKAGE_BUILDERS = {"deb": build_debian_package, "rpm": build_rpm_package}
+
+
 def publish_bundle(bundle, output):
-    # The Debian builder runs on Linux. RENAME_NOREPLACE makes the existence
+    # The package builders run on Linux. RENAME_NOREPLACE makes the existence
     # check part of the rename, including when the destination is an empty dir.
     libc = ctypes.CDLL(None, use_errno=True)
     try:
@@ -289,7 +354,9 @@ def publish_bundle(bundle, output):
         raise OSError(error, os.strerror(error), output)
 
 
-def prepare(output):
+def prepare(output, package_format="deb"):
+    if package_format not in PACKAGE_BUILDERS:
+        fail(f"unknown package format {package_format!r}: expected one of {', '.join(PACKAGE_BUILDERS)}")
     if output.exists() or output.is_symlink():
         fail(f"output already exists: {output}")
     commit, workspace_version, version = candidate_source_version()
@@ -299,9 +366,7 @@ def prepare(output):
              f"features only; unset {', '.join(refused)} before preparing a candidate")
     tree = git("rev-parse", f"{commit}^{{tree}}")
     epoch = commit_epoch(commit)
-    architecture = run(["dpkg", "--print-architecture"])
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", architecture):
-        fail("dpkg returned an invalid native architecture")
+    architecture = native_architecture(package_format)
     # Make the compiler selection explicit instead of probing PATH's rustc
     # while Cargo may select another one from the environment or its config.
     compiler = shutil.which(os.environ.get("RUSTC") or os.environ.get("CARGO_BUILD_RUSTC") or "rustc")
@@ -313,7 +378,7 @@ def prepare(output):
     distribution = {}
     for line in pathlib.Path("/etc/os-release").read_text().splitlines():
         key, separator, value = line.partition("=")
-        if separator and key in ("ID", "VERSION_ID", "VERSION_CODENAME"):
+        if separator and key in ("ID", "VERSION_ID", "VERSION_CODENAME", "NAME"):
             values = shlex.split(value)
             distribution[key.lower()] = values[0] if values else ""
     if not distribution.get("id") or not distribution.get("version_id"):
@@ -325,13 +390,20 @@ def prepare(output):
         work = pathlib.Path(temporary)
         bundle = work / "bundle"
         bundle.mkdir()
-        source_name = f"maki-{version}-source.tar.gz"
-        source_archive = bundle / source_name
         archive_tar = work / "source.tar"
         archive_source(archive_tar, commit, f"maki-{workspace_version}", epoch)
-        with archive_tar.open("rb") as source, source_archive.open("wb") as target:
-            with gzip.GzipFile(fileobj=target, filename="", mode="wb", mtime=epoch) as compressed:
-                shutil.copyfileobj(source, compressed)
+        # The Debian bundle publishes the source archive; the RPM is built from
+        # the same extraction and names the same commit and tree.
+        source_record = {"commit": commit, "tree": tree, "source_date_epoch": epoch}
+        published = {}
+        if package_format == "deb":
+            source_name = f"maki-{version}-source.tar.gz"
+            source_archive = bundle / source_name
+            with archive_tar.open("rb") as source, source_archive.open("wb") as target:
+                with gzip.GzipFile(fileobj=target, filename="", mode="wb", mtime=epoch) as compressed:
+                    shutil.copyfileobj(source, compressed)
+            source_record.update(filename=source_name, sha256=digest(source_archive))
+            published[source_name] = source_record["sha256"]
         extracted = work / "source"
         extracted.mkdir()
         with tarfile.open(archive_tar, encoding="utf-8") as archive:
@@ -363,7 +435,6 @@ def prepare(output):
             "rustc": rustc,
             "rustc_executable": compiler,
             "cargo": run(["cargo", "--version"], cwd=source, env=environment),
-            "dpkg_deb": run(["dpkg-deb", "--version"]).splitlines()[0],
         }
         # Record inherited compiler customization rather than claiming a
         # reproducible build across machines or silently changing its flags.
@@ -383,40 +454,32 @@ def prepare(output):
             "cargo", "build", "--release", "--locked", "--target", host,
             "-p", "maki", "-p", "maki-attach", "-p", "maki-check", "-p", "maki-nbdkit",
         ]
-        print(f"Building candidate {version} for {architecture} from {commit}", flush=True)
+        print(f"Building candidate {version} ({package_format}) for {architecture} from {commit}", flush=True)
         subprocess.run(command, cwd=source, env=environment, check=True)
-        package_name = f"maki_{version}_{architecture}.deb"
-        package = bundle / package_name
-        run(
-            [sys.executable, "-B", str(source / "packaging/debian/build-deb.py"),
-             "--release-dir", str(work / "target" / host / "release"),
-             "--version", version, "--architecture", architecture, "--output", str(package)],
-            cwd=source,
-            env=environment,
-        )
+        package, package_fields, packaging_tool, package_environment = PACKAGE_BUILDERS[package_format](
+            source, work / "target" / host / "release", version, architecture, bundle, environment)
+        toolchain.update(packaging_tool)
+        build_host = {"distribution": distribution, "architecture": architecture, "rust_target": host}
+        if package_format == "rpm":
+            build_host["dist"] = run(["rpm", "--eval", "%{?dist}"])
         manifest = {
             "schema_version": 1,
             "qualification": "candidate-only; production approval remains separate",
             "workspace_version": workspace_version,
-            "source": {"commit": commit, "tree": tree, "source_date_epoch": epoch,
-                       "filename": source_name, "sha256": digest(source_archive)},
-            "build_host": {"distribution": distribution, "architecture": architecture, "rust_target": host},
+            "source": source_record,
+            "build_host": build_host,
             "toolchain": toolchain,
             "build": {
                 "command": command,
                 "compiler_environment": build_environment,
                 "cargo_configuration": configuration,
-                "package_environment": {
-                    key: environment[key] for key in (
-                        "DPKG_DEB_COMPRESSOR_TYPE", "DPKG_DEB_COMPRESSOR_LEVEL", "DPKG_DEB_THREADS_MAX"
-                    ) if key in environment
-                },
+                "package_environment": package_environment,
             },
-            "package": {"filename": package_name, "version": version, "sha256": digest(package),
-                        "depends": run(["dpkg-deb", "--field", str(package), "Depends"])},
+            "package": {"filename": package.name, "version": version, "sha256": digest(package),
+                        **package_fields},
         }
         (bundle / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        hashes = {source_name: manifest["source"]["sha256"], package_name: manifest["package"]["sha256"],
+        hashes = {**published, package.name: manifest["package"]["sha256"],
                   "manifest.json": digest(bundle / "manifest.json")}
         checksums = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
         (bundle / "SHA256SUMS").write_text(checksums)
@@ -435,11 +498,14 @@ def main():
     action.add_argument("--output", type=pathlib.Path, help="new candidate directory")
     action.add_argument("--print-version", action="store_true",
                         help="print the committed source's candidate version without building")
+    parser.add_argument("--package-format", choices=sorted(PACKAGE_BUILDERS), default="deb",
+                        help="package to build with --output: a Debian package with the source archive "
+                        "(default), or an RPM")
     args = parser.parse_args()
     if args.print_version:
         print(candidate_source_version()[2])
     else:
-        prepare(args.output.absolute())
+        prepare(args.output.absolute(), args.package_format)
 
 
 if __name__ == "__main__":
