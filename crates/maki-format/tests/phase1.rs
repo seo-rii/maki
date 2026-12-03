@@ -15,7 +15,9 @@ use maki_format::journal::{
     encode_record, scan_segment, JournalRecord, ScanOutcome, SegmentHeader,
 };
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
-use maki_format::superblock::{Superblock, SUPERBLOCK_SIZE};
+use maki_format::superblock::{
+    Superblock, VolumeSuperblock, SUPERBLOCK_SIZE, SUPERBLOCK_VERSION_V2,
+};
 use maki_test_support::CrashableBacking;
 
 fn uuid1() -> Uuid {
@@ -36,6 +38,15 @@ fn sb() -> Superblock {
         geometry: geom(),
         format_version: 1,
         created_unix: 1_756_684_800,
+    }
+}
+
+/// The superblock as volumes store it: only the versioned envelope is an
+/// A/B record.
+fn volume_sb() -> VolumeSuperblock {
+    VolumeSuperblock {
+        superblock: sb(),
+        metadata_version: SUPERBLOCK_VERSION_V2,
     }
 }
 
@@ -201,13 +212,13 @@ fn ab_store_prefers_highest_valid_generation() {
     let backing = CrashableBacking::new();
     let ab = AbStore::new("superblock.a", "superblock.b");
 
-    assert!(ab.load::<Superblock>(&backing).unwrap().is_none());
+    assert!(ab.load::<VolumeSuperblock>(&backing).unwrap().is_none());
 
-    let mut s = sb();
+    let mut s = volume_sb();
     ab.store(&backing, &mut s).unwrap(); // gen bumped, side A
     ab.store(&backing, &mut s).unwrap(); // side B, higher gen
     let g2 = s.generation();
-    let loaded = ab.load::<Superblock>(&backing).unwrap().unwrap();
+    let loaded = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
     assert_eq!(loaded.generation(), g2);
 
     // Corrupt the newest side: loader falls back to the older valid side.
@@ -218,14 +229,14 @@ fn ab_store_prefers_highest_valid_generation() {
     // find which side holds g2
     let mut buf = vec![0u8; SUPERBLOCK_SIZE];
     a.read_at(0, &mut buf).unwrap();
-    let newest_is_a = Superblock::decode(&buf)
+    let newest_is_a = VolumeSuperblock::decode(&buf)
         .map(|s| s.generation() == g2)
         .unwrap_or(false);
     let newest = if newest_is_a { a } else { b };
     newest.write_at(64, &[0xFF; 8]).unwrap();
     newest.sync_data().unwrap();
 
-    let fallback = ab.load::<Superblock>(&backing).unwrap().unwrap();
+    let fallback = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
     assert_eq!(
         fallback.generation(),
         g2 - 1,
@@ -237,20 +248,20 @@ fn ab_store_prefers_highest_valid_generation() {
 fn ab_store_survives_torn_write_of_new_side() {
     let backing = CrashableBacking::new();
     let ab = AbStore::new("superblock.a", "superblock.b");
-    let mut s = sb();
+    let mut s = volume_sb();
     ab.store(&backing, &mut s).unwrap();
     backing.sync_dir("").unwrap();
     let g1 = s.generation();
 
     // Second store, but the write is torn mid-superblock by a crash.
     // Perform the update without sync by writing directly to the target side.
-    let target = ab.next_target_path::<Superblock>(&backing).unwrap();
+    let target = ab.next_target_path::<VolumeSuperblock>(&backing).unwrap();
     s.set_generation(g1 + 1);
     let f = backing.open(target, true).unwrap();
     f.write_at(0, &s.encode()).unwrap();
     backing.crash_keep_torn_prefix(target, 1000); // torn!
 
-    let loaded = ab.load::<Superblock>(&backing).unwrap().unwrap();
+    let loaded = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
     assert_eq!(
         loaded.generation(),
         g1,
@@ -781,8 +792,8 @@ fn create_volume_initializes_durable_layout() {
     // Everything must survive a lose-all crash immediately after creation.
     backing.crash_all_lost();
     let ab = AbStore::new("superblock.a", "superblock.b");
-    let loaded = ab.load::<Superblock>(&backing).unwrap().unwrap();
-    assert_eq!(loaded.volume_uuid, s.volume_uuid);
+    let loaded = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
+    assert_eq!(loaded.superblock.volume_uuid, s.volume_uuid);
     let cat_ab = AbStore::new("shard-catalog.a", "shard-catalog.b");
     let cat: ShardCatalog = cat_ab.load(&backing).unwrap().unwrap();
     assert_eq!(cat.shard_indices().count(), 0);

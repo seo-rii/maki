@@ -2284,7 +2284,19 @@ impl VolumeConfig {
             ("nbd.maximum_io", n.maximum_io.0),
         ] {
             if v == 0 || !v.is_power_of_two() {
-                return Err(invalid(format!("{name} must be a positive power of two")));
+                // The unset default is the crypto unit, which need not be a
+                // power of two: name it rather than a key the file lacks.
+                if name == "nbd.preferred_io" && n.preferred_io.is_none() {
+                    return Err(invalid(format!(
+                        "nbd.preferred_io is unset and defaults to volume.crypto_unit_size \
+                         {v}, which is not a power of two; set nbd.preferred_io to a power \
+                         of two from nbd.minimum_io ({}) to nbd.maximum_io ({})",
+                        n.minimum_io, n.maximum_io.0
+                    )));
+                }
+                return Err(invalid(format!(
+                    "{name} {v} must be a positive power of two"
+                )));
             }
         }
         if n.minimum_io > 65536 {

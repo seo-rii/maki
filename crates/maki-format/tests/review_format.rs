@@ -17,7 +17,7 @@ use maki_format::journal::{
     JournalRecord, ScanOutcome, DURABLE_MARK_SIZE, MAX_PAYLOAD, RECORD_HEADER_SIZE,
     SEGMENT_HEADER_SIZE,
 };
-use maki_format::superblock::Superblock;
+use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2};
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
@@ -472,7 +472,7 @@ fn oversized_superblock_copy_is_rejected_before_it_is_read() {
     let store = AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B);
     assert!(
         store
-            .load::<Superblock>(backing.as_ref())
+            .load::<VolumeSuperblock>(backing.as_ref())
             .unwrap()
             .is_none(),
         "an over-long superblock copy must be treated as invalid, not decoded from its prefix"
@@ -592,7 +592,10 @@ fn followup_superblock_store_raw_generation_probe_is_also_bounded() {
         inner: backing,
         largest: largest.clone(),
     };
-    let mut current = sb();
+    let mut current = VolumeSuperblock {
+        superblock: sb(),
+        metadata_version: SUPERBLOCK_VERSION_V2,
+    };
     AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B)
         .store(&spy, &mut current)
         .unwrap();

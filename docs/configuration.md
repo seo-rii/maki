@@ -266,7 +266,8 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   silently reduced;
 - NBD I/O sizes that are not powers of two or not ordered
   `device_block_size <= minimum_io <= preferred_io <= maximum_io` (an unset
-  `nbd.preferred_io` is the crypto unit size, raised to `minimum_io`), an
+  `nbd.preferred_io` is the crypto unit size, raised to `minimum_io`, so a
+  crypto unit that is not a power of two needs an explicit `preferred_io`), an
   `nbd.device_block_size` that differs from the volume's, a `minimum_io`
   above 64 KiB, a configured or defaulted `preferred_io` above 32 MiB (nbdkit
   refuses a larger preferred block size, failing every client handshake), an
