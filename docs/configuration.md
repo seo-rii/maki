@@ -1461,7 +1461,7 @@ described at the top of this guide.
 | `supported_plaintext_sizes` | array of integers | required | Must include `volume.crypto_unit_size + crypto.random_prefix_bytes` |
 | `max_ciphertext_size` | integer | required | The largest ciphertext the provider returns for one unit; at least the provider plaintext size (`volume.crypto_unit_size + crypto.random_prefix_bytes`), and 28 bytes more for `local-aes-gcm-siv`. Fixed at creation |
 | `stateless` | boolean | `true` | Reported with the provider's capabilities; nothing in this release depends on it |
-| `retry_safe` | boolean | `true` | Whether a request that may have been sent can be sent again: by a retry, a failover or a WebSocket resend ([WebSocket and gRPC contracts](#websocket-and-grpc-contracts)) |
+| `retry_safe` | boolean | `false` | Whether a request that may have been sent can be sent again: by a retry, a failover or a WebSocket resend ([WebSocket and gRPC contracts](#websocket-and-grpc-contracts)) |
 | `integrity` | string | `"none"` | `none`, `contractual`, or the legacy `verified`, which counts as `contractual` |
 | `context_binding` | string | `"none"` | Same values; a declaration requires the context on the wire ([validation rules](#validation-rules)) |
 | `replay_protection` | string | `"none"` | Same values |
