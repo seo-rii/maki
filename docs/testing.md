@@ -88,8 +88,10 @@ The Linux baseline installs `nbdkit`, `nbdkit-plugin-dev`, `libnbd-bin` and
 runs the native startup, negotiation, drain, process-crash, and ABI regressions
 instead of relying on optional tool availability. The workflow sets
 `MAKI_TEST_REQUIRE_NBDKIT=1` and `MAKI_TEST_REQUIRE_NBD_HEADERS=1`, so the
-helper's NBD handshake tests against nbdkit and its check of the NBD constants
-against the UAPI headers fail there instead of skipping. It also sets
+helper's NBD handshake tests against nbdkit, its check of the NBD constants
+against the UAPI headers and the plugin's ABI check against
+`nbdkit-plugin.h` (`review_abi.rs`) fail there instead of skipping when a
+header or the C compiler is missing. It also sets
 `MAKI_TEST_REQUIRE_IPV6=1`: the HTTP and gRPC tests of a connect to the other
 address family need the IPv6 loopback address, and skip without it unless
 that is set. Native startup uses disposable files and Unix sockets; it
@@ -101,7 +103,17 @@ fault-oracle regressions. Actual Docker cgroup, KVM/Firecracker, and GCE reset
 campaigns remain opt-in host qualification steps. The job runs every
 `scripts/test_*.py` (`scripts/test_ci_gate_validation.py` fails for a module
 the workflow would not run) and fails when those suites leave
-`scripts/__pycache__` in the checkout. There, `scripts/test_rpm_package.py`
+`scripts/__pycache__` in the checkout. It runs them through
+`scripts/run_python_tests.py`, which takes `python3 -m unittest`'s arguments,
+lists every skipped test with its reason and fails the run when a test skips
+that an `--allow-skip` option does not name (by its unittest id, or its
+class's or module's), when an option names no test of the run, or when the
+run loads no test: unittest alone reports a suite whose tool, privilege or
+kernel feature is missing as `OK (skipped=N)` and passes. The only skips the
+runner user's steps allow are of the tests that need root (a record given
+to another user, an unprivileged mount namespace a runner may refuse); a
+later step runs exactly those as root with `sudo`, allowing no skip, and
+`scripts/test_ci_gate_validation.py` holds both lists equal. There, `scripts/test_rpm_package.py`
 also builds the Debian package from the same stub artifacts and compares the
 two packages file by file; `MAKI_TEST_REQUIRE_DPKG_DEB=1` makes a missing
 `dpkg-deb` a failure instead of a skip.
@@ -556,7 +568,9 @@ The `nightly-gates` job also builds the Linux cdylib, verifies the global
 installs `nbdkit-plugin-dev` and runs `review_abi.rs`, which compiles a C probe
 against the distribution's `nbdkit-plugin.h` and compares every field offset
 and `NBDKIT_*` constant the shim depends on. The same test runs under WSL
-when the header is installed there, and skips with a message otherwise.
+when the header is installed there, and skips with a message otherwise,
+unless `MAKI_TEST_REQUIRE_NBD_HEADERS=1` (set in CI) makes a missing header
+or C compiler a failure.
 
 The last step of the `nightly-gates` job builds `maki` alone in release mode
 and requires `maki volume create` to refuse a configuration with
