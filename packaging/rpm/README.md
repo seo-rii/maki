@@ -115,6 +115,12 @@ The builder applies the Debian builder's ELF checks (machine, class, byte
 order, OS ABI, executable versus shared object, PIE markers on the plugin) for
 the RPM architectures RHEL 9 is built for: `x86_64`, `aarch64`, `ppc64le`
 (ELFv2 or ABI-neutral) and `s390x`. Any other architecture is refused.
+Both builders take these checks, the tables of what both packages install
+and the removal guard of `%preun` and the Debian `prerm` from
+[`packaging/common.py`](../common.py); the builder writes the guard into a
+copy of `maki.spec` at its `%{maki_removal_guard}` line. The spec's `%files`
+list is the one other copy of what the package installs: `rpmbuild` refuses
+a staged file it does not list and a listed file that is not staged.
 
 The release binaries are packaged byte for byte: the spec turns off
 stripping, the debuginfo split, build-id links and the other post-install

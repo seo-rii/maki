@@ -229,6 +229,26 @@ class DebianPackageTests(unittest.TestCase):
         self.assertEqual((root / "usr/share/doc/maki/examples" / drop_in).read_bytes(),
                          (examples / drop_in).read_bytes())
 
+    def test_the_builders_leave_no_bytecode_in_the_checkout(self):
+        # Both builders import packaging/common.py. Run as the guides run
+        # them (without -B), they must not leave packaging/__pycache__,
+        # which the SPEC's layout check would read as a packaging directory.
+        checkout = self.work / "checkout"
+        shutil.copytree(ROOT / "packaging", checkout / "packaging",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(ROOT / "CHANGELOG.md", checkout / "CHANGELOG.md")
+        self.builder = checkout / "packaging/debian/build-deb.py"
+        from unittest.mock import patch
+
+        with patch.dict(os.environ):
+            os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+            self.build("checkout.deb")
+            for builder in ("debian/build-deb.py", "rpm/build-rpm.py"):
+                subprocess.run(["python3", str(checkout / "packaging" / builder), "--help"],
+                               check=True, capture_output=True)
+        self.assertEqual(sorted(str(path.relative_to(checkout))
+                                for path in checkout.rglob("__pycache__")), [])
+
     def test_vendored_license_inventory_uses_tracked_paths(self):
         repo = self.work / "checkout"
         source = repo / "vendor" / "example"
