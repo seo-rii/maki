@@ -4,6 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+# `reference-scanner` builds `journal::scan_segment_bounded`, the in-memory
+# journal segment scanner that recovery's streaming scanner (maki-core's
+# `recovery_scan`) is checked against. It holds every payload in memory and
+# no production code uses it: only this crate's and maki-core's tests and the
+# fuzz harness enable it. It adds no dependency.
+[features]
+reference-scanner = []
 
 [dependencies]
 http = "1"
@@ -18,6 +28,7 @@ uuid.workspace = true
 rustls-pki-types = "1"
 
 [dev-dependencies]
+maki-format = { path = ".", features = ["reference-scanner"] }
 maki-test-support.workspace = true
 rand.workspace = true
 tempfile.workspace = true

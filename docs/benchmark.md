@@ -94,6 +94,34 @@ Jobs finish and refill in completion order while request memory remains bounded
 by concurrency and I/O size. Periodic FLUSH drains a cohort before its barrier; if
 the cohort is smaller than concurrency it also limits effective parallelism.
 
+## What a measured write includes
+
+The first write to a slot in an open session reserves that slot's checkpoint
+destination before its journal append: an allocation in the shard's data file
+followed by a full `fsync` of that file, one per shard file a request touches
+([durable recovery](durable-recovery.md#cost-and-verification-limits)). Which slots are reserved is not
+kept across opens, so every run pays this again, on a fresh volume and on a
+reused one under `--destroy-data` alike; a fresh volume also creates each
+shard's data file and allocation map on its first write. Later writes to a
+reserved slot in the same run are overwrites without that barrier.
+
+The two modes therefore time different writes. Mixed mode writes the whole
+working set during setup, so the reservations fall under `setup` and every
+measured write is an overwrite. Phased mode reserves during the write phase:
+every write to an address not written before in the run includes a
+shard-file `fsync`. With the default working set and sequential access that is
+every measured write; only writes that wrap around a smaller `--working-set`,
+or random draws that repeat an address, are overwrites. There is no
+option to prefill in phased mode. Compare write figures only between runs of
+the same mode, and do not attribute a difference between a phased and a
+mixed run to concurrency or access pattern alone.
+
+The report carries no engine counters for the measured interval: neither the
+checkpoints, journal syncs and FUA syncs nor the cache hits and misses that
+fell into it. A run in which a background checkpoint or a warm cache
+influenced the timed window cannot be recognised from its report; repeat it
+and compare the runs.
+
 ## FLUSH among in-flight requests
 
 A FLUSH holds the volume's exclusive lock while it syncs the journal (see

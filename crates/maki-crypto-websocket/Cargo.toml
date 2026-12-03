@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 # `fuzzing` builds `maki_crypto_websocket::fuzzing`, the fuzz harness's way
 # into the connection reader's reading of a message and the provider's
@@ -15,7 +17,6 @@ fuzzing = []
 [dependencies]
 # `tls-trust`: the roots every remote transport trusts.
 maki-crypto = { workspace = true, features = ["tls-trust"] }
-thiserror.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -42,7 +42,8 @@ Current overall state is in [status](../status.md).
 | RHEL 8 and its rebuilds | Unsupported | systemd 239 lacks the recovery unit's `OnSuccess=` |
 | Bare metal (any distribution) | Not qualified | Physical power-loss durability is an **open** gate; see [failure evidence](../status.md#failure-injection-evidence) |
 | AWS EC2, Azure, other clouds | Not qualified | Reset semantics of the block service differ from GCE Persistent Disk |
-| Windows, macOS | Unsupported for the data plane | The workspace builds and its portable tests run; nbdkit plugin and privileged helper are Linux-only |
+| Windows | Unsupported for the data plane | CI builds the workspace and runs its portable tests; nbdkit plugin and privileged helper are Linux-only |
+| macOS | Unsupported for the data plane | Never built or tested: no CI job runs on macOS, so whether the portable crates build there is unchecked |
 
 Host requirements common to every Linux target: the kernel's `nbd` module with
 its generic-netlink interface and the backend identifier in sysfs (the helper

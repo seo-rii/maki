@@ -99,6 +99,28 @@ mod linux {
         unsupported
     }
 
+    /// Where `lseek` with `whence` (`SEEK_HOLE`, `SEEK_DATA`) finds the next
+    /// hole or data in the file at `path` from `offset`.
+    fn seek(path: std::path::PathBuf, offset: usize, whence: libc::c_int) -> usize {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(path).unwrap();
+        // SAFETY: `lseek` on a descriptor this function owns, which only
+        // moves its offset.
+        let found = unsafe { libc::lseek(file.as_raw_fd(), offset as libc::off_t, whence) };
+        assert!(found >= 0, "lseek: {}", io::Error::last_os_error());
+        found as usize
+    }
+
+    /// Write back the whole filesystem that holds `directory`.
+    fn sync_filesystem(directory: &std::path::Path) {
+        use std::os::fd::AsRawFd;
+        let directory = fs::File::open(directory).unwrap();
+        // SAFETY: `syncfs` on a descriptor this function owns, which only
+        // writes back the filesystem it is on.
+        let synced = unsafe { libc::syncfs(directory.as_raw_fd()) };
+        assert_eq!(synced, 0, "syncfs: {}", io::Error::last_os_error());
+    }
+
     #[test]
     fn real_hole_punch_is_durable_preserves_length_and_releases_blocks() {
         let temporary = tempfile::tempdir().unwrap();
@@ -121,12 +143,27 @@ mod linux {
         file.sync_data().unwrap();
         drop(file);
 
-        let blocks_after = fs::metadata(temporary.path().join("data"))
-            .unwrap()
-            .blocks();
+        // The punched range must give its blocks back. Most filesystems
+        // account them at once; one that accounts them later (ZFS, at its
+        // next transaction group) has its filesystem synced and is asked
+        // again for a few seconds. That `lseek` reports a hole is no proof on
+        // its own: an unwritten extent, which a zeroed range leaves, reads as
+        // a hole too, so the hole is only shown when the blocks stay.
+        let path = temporary.path().join("data");
+        let blocks = || fs::metadata(&path).unwrap().blocks();
+        let mut blocks_after = blocks();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while blocks_after >= blocks_before && std::time::Instant::now() < deadline {
+            sync_filesystem(temporary.path());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            blocks_after = blocks();
+        }
         assert!(
             blocks_after < blocks_before,
-            "physical blocks did not decrease"
+            "physical blocks did not decrease: {blocks_before} before, {blocks_after} after; \
+             the next hole from 4 MiB is at {}, the next data at {}",
+            seek(path.clone(), 4 * MIB, libc::SEEK_HOLE),
+            seek(path.clone(), 4 * MIB, libc::SEEK_DATA),
         );
         let reopened = backing.open("data", false).unwrap();
         assert_eq!(reopened.len().unwrap(), (16 * MIB) as u64);

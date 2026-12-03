@@ -472,5 +472,28 @@ class HelperAndWitnessStatements(DocumentTest):
                           "unavailable until a restart", "remote-witness-service.md")
         self.has(guide, "makes it refuse the next request as invalid", "remote-witness-service.md")
 
+    def test_the_pages_that_list_the_package_say_the_witness_server_is_not_in_it(self):
+        # Neither package installs the server; a page that lists what they
+        # contain says so, until a change packages it and must say otherwise.
+        for packaging in ("packaging/debian/build-deb.py", "packaging/rpm/build-rpm.py",
+                          "packaging/rpm/maki.spec"):
+            self.lacks((ROOT / packaging).read_text(), "maki-witness", packaging)
+        for path in ("packaging/systemd", "packaging/examples", "packaging/sysusers.d",
+                     "packaging/debian/man"):
+            for entry in (ROOT / path).rglob("*"):
+                self.assertNotIn("witness", entry.name, entry)
+        pages = {
+            "docs/releasing.md": "The remote witness server `maki-witness` "
+                                 "(package `maki-witness-cli`) is not packaged",
+            "docs/remote-witness-service.md": "They do not contain the `maki-witness` server",
+            "docs/getting-started/installation-debian.md":
+                "The package does not contain the `maki-witness` server",
+            "docs/getting-started/installation-rhel.md":
+                "it does not contain the `maki-witness` server",
+            "packaging/debian/README.md": "It does not contain the `maki-witness` server",
+        }
+        for path, phrase in pages.items():
+            self.has(prose(path), phrase, path)
+
 if __name__ == "__main__":
     unittest.main()

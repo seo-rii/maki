@@ -449,6 +449,12 @@ environment variable name can hold (a lookup of `A=B` would even return part
 of variable `A`); any other name is accepted, since the source is meant for
 development only.
 A local provider key may be stored raw or as a hex string (decoded on load).
+A local key that is all zero bytes (for AES-256-XTS, a key with either
+32-byte half all zero) is refused when the provider is built, so a
+zero-filled placeholder (`truncate -s 32`, `fallocate`, or a template's `0`
+hex digits) stops `volume create` and attach instead of encrypting the volume
+under a key anyone can guess. An AES-256-XTS key whose two halves are
+identical is refused too.
 Every other credential (a header or metadata value, a `client_key` PEM) is
 text and is used exactly as stored, surrounding whitespace aside for header
 and metadata values, so a token generated with `openssl rand -hex 32` is sent
@@ -1005,13 +1011,18 @@ a request that may have been sent is returned without another attempt (see
 [above](#websocket-and-grpc-contracts)).
 
 At attach, a provider that declares `integrity` or `context_binding` is
-given negative probes: a tampered ciphertext to decrypt, and an intact one to
+given negative probes: tampered ciphertexts to decrypt, and an intact one to
 decrypt under a changed unit index, volume UUID, format version or
-compatibility ID. Only these answers pass:
+compatibility ID. The tampered ciphertexts, sent one at a time, are an intact
+one with one bit of its middle byte flipped, with its last byte changed and,
+when it is shorter than `max_ciphertext_size`, with one zero byte appended.
+The changed volume UUID differs from the volume's in its last 12 hexadecimal
+digits only, so it is a well-formed UUID of the same version and variant.
+Only these answers pass:
 
 | Probe | Passes with |
 |---|---|
-| Tampered ciphertext (`integrity`) | An integrity failure. Any successful reply fails the probe, whatever plaintext it carries |
+| Tampered ciphertext (`integrity`) | An integrity failure, to each of them. Any successful reply fails the probe, whatever plaintext it carries |
 | Changed unit index or volume UUID (`context_binding`) | An integrity failure, or a well-formed reply whose plaintext differs from the original |
 | Changed format version or compatibility ID (`context_binding`) | The same, or a context refusal that names the changed field |
 
@@ -1042,10 +1053,18 @@ missing root; attach, `check` and `volume inspect` refuse it with its path and s
 When the backing creates missing root directories, it synchronizes their
 directory entries before returning. Creation therefore requires read access
 to each parent that will receive a new directory, as well as write and search
-access. Existing ancestors still need only search access. Opening a root also
+access. Existing ancestors still need only search access; one the process may
+not write, because of its mode or because it is immutable (`chattr +i`), is
+not an error. Opening a root also
 retries directory synchronization on writable, readable ancestors on its own
 filesystem, so a previously failed creation cannot bypass the durability
-barrier merely because its directories now exist.
+barrier merely because its directories now exist. The directory that holds the
+root's own name, when it is on the root's filesystem, is synchronized whenever
+the process can read it, even when the process may not write it: in the
+packaged layout root creates the volume directory in `/var/lib/maki`
+(`root:maki 0750`, and read-only in the service's view), and opening the
+volume as the daemon user makes that name durable. It is skipped on a
+read-only filesystem.
 
 Keep the backing tree writable only by its owner. Descriptor confinement does
 not authenticate file contents or prevent a process with direct write access
@@ -1321,7 +1340,9 @@ requests are coalesced into one provider call when their items fit
 Otherwise, coalescing stops `max_wait` after the oldest live request entered
 the admitted queue. Time spent queued behind other batches counts toward this
 window, while time waiting for queue admission does not. A full lane can delay
-dispatch beyond that deadline; available capacity does not start a new window.
+dispatch beyond that deadline; available capacity does not start a new window,
+but compatible requests that have already arrived then join the batch, up to
+the targets, instead of each becoming a provider call of its own.
 A request's items are never split and keep
 their order. Requests that touch the same unit are never coalesced: one
 provider call never carries a unit twice. A single request with a repeated unit
@@ -1374,7 +1395,7 @@ attached, fails closed on Linux, and is reported under `security` in
 |---|---|
 | `disable_core_dump` (default true) | `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE = 0`, verified after the call |
 | `madv_dontdump` (default true) | Honoured through `disable_core_dump`; validation refuses it when core dumps stay enabled |
-| `memory_lock_mode = "secure-buffers"` (default) | Attempts to `mlock` registered `SecretBuffer` allocations (including plaintext, keys and cache entries); shared pages stay locked until their last buffer owner releases them. A buffer whose `mlock` fails (`RLIMIT_MEMLOCK` exhausted) is used unlocked: it is counted in `security.secret_buffer_lock_failures` of `maki status` and in the `maki_secret_buffer_lock_failures_total` metric, and logged as a `WARN` at the first failure and each time the count doubles. `security.secret_buffers_locked` reports that the mode is in force, not that every buffer was locked. Local providers produce plaintext in place inside such buffers; their expanded AES key schedules are page-locked in a `SecretBox` and zeroized on drop (see [local providers and key material](transport-memory.md#local-providers-and-key-material)). Separate transport allocations are described in [buffer lifetime limits](transport-memory.md) |
+| `memory_lock_mode = "secure-buffers"` (default) | Attempts to `mlock` registered `SecretBuffer` allocations (including plaintext, keys and cache entries); shared pages stay locked until their last buffer owner releases them. A buffer whose `mlock` fails (`RLIMIT_MEMLOCK` exhausted) is used unlocked: it is counted in `security.secret_buffer_lock_failures` of `maki status` and in the `maki_secret_buffer_lock_failures_total` metric, and logged as a `WARN` at the first failure and each time the count doubles. `security.secret_buffers_locked` reports that the mode is in force, not that every buffer was locked. Local providers produce plaintext in place inside such buffers and encrypt in page-locked working buffers they keep for reuse (up to one per CPU, at most 64, per provider, unlocked when the provider is dropped), so encryption does not lock and unlock pages per unit; their expanded AES key schedules are page-locked in a `SecretBox` and zeroized on drop (see [local providers and key material](transport-memory.md#local-providers-and-key-material)). Separate transport allocations are described in [buffer lifetime limits](transport-memory.md) |
 | `memory_lock_mode = "all"` | `mlockall(MCL_CURRENT \| MCL_FUTURE)`; a failure refuses attach (raise `LimitMEMLOCK`) |
 | `memory_lock_mode = "off"` | No locking. `cache.lock_memory` defaults to `true` (also with the cache off), which validation refuses with this mode, so set `cache.lock_memory = false` too |
 | `require_secure_swap_policy` (default false) | Requires readable, parseable `/proc/swaps` and accepts only RAM-only zram or dm-crypt with proven independent physical backing, including zram writeback. NBD ancestors, cycles, and unknown backing are refused. Device identity determines classification; keep the topology fixed while attached. See [swap dependency checks](operations.md#swap-dependency-checks). The shipped production example enables this policy |

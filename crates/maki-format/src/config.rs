@@ -1150,13 +1150,13 @@ impl VolumeConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.config_schema_version != 1 {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "unsupported config_schema_version {}",
                 self.config_schema_version
             )));
         }
         if self.volume.name.len() > MAX_VOLUME_NAME_BYTES {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "volume name must be at most {MAX_VOLUME_NAME_BYTES} ASCII bytes (got {})",
                 self.volume.name.len()
             )));
@@ -1169,13 +1169,13 @@ impl VolumeConfig {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "volume name {:?} must be non-empty [A-Za-z0-9_-] and must not start with '-'",
                 self.volume.name
             )));
         }
         if !KNOWN_PROVIDERS.contains(&self.crypto.provider.as_str()) {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "unknown crypto provider {:?}",
                 self.crypto.provider
             )));
@@ -1185,15 +1185,15 @@ impl VolumeConfig {
         // (SPEC §8 places volumes under /var/lib/maki/<volume>).
         let root = self.backing.root.as_str();
         if !is_absolute_path(root) || root.contains('\0') {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.root {root:?} must be an absolute path without NUL"
             )));
         }
         if let Some(rollback) = &self.backing.rollback_protection {
             if let Some(remote) = &rollback.remote {
                 if !rollback.witness_root.is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "rollback protection selects exactly one local or remote witness".into(),
+                    return Err(invalid(
+                        "rollback protection selects exactly one local or remote witness",
                     ));
                 }
                 let addresses = if remote.addresses.is_empty() {
@@ -1218,8 +1218,8 @@ impl VolumeConfig {
                     || rustls_pki_types::ServerName::try_from(remote.server_name.as_str()).is_err()
                     || !(1..=60_000).contains(&remote.timeout_ms)
                 {
-                    return Err(ConfigError::Invalid(
-                        "remote witness requires one address or 1..=8 unique addresses with storage_identity, a TLS server name and timeout_ms in 1..=60000".into(),
+                    return Err(invalid(
+                        "remote witness requires one address or 1..=8 unique addresses with storage_identity, a TLS server name and timeout_ms in 1..=60000",
                     ));
                 }
                 for path in [
@@ -1227,40 +1227,40 @@ impl VolumeConfig {
                     &remote.client_cert_file,
                     &remote.client_key_file,
                 ] {
-                    if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
-                        return Err(ConfigError::Invalid(
-                            "remote witness TLS credentials require absolute file paths".into(),
+                    if !is_absolute_path(path) || path.contains('\0') {
+                        return Err(invalid(
+                            "remote witness TLS credentials require absolute file paths",
                         ));
                     }
                 }
             } else {
                 let witness = rollback.witness_root.as_str();
                 if !is_absolute_path(witness) || witness.contains('\0') {
-                    return Err(ConfigError::Invalid(format!(
+                    return Err(invalid(format!(
                         "backing.rollback_protection.witness_root {witness:?} must be an absolute path without NUL"
                     )));
                 }
                 let root_path = resolved_config_path(std::path::Path::new(root));
                 let witness_path = resolved_config_path(std::path::Path::new(witness));
                 if root_path == witness_path {
-                    return Err(ConfigError::Invalid(
-                        "rollback witness and backing root must be distinct".to_string(),
+                    return Err(invalid(
+                        "rollback witness and backing root must be distinct",
                     ));
                 }
                 if root_path.starts_with(&witness_path) || witness_path.starts_with(&root_path) {
-                    return Err(ConfigError::Invalid(
-                        "rollback witness and backing root must not be nested".to_string(),
+                    return Err(invalid(
+                        "rollback witness and backing root must not be nested",
                     ));
                 }
             }
             let capacity = rollback.capacity.0;
             if capacity == 0 || capacity % 4096 != 0 {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.rollback_protection.capacity {capacity} must be a positive multiple of 4096"
                 )));
             }
             if capacity > 1 << 30 {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.rollback_protection.capacity {capacity} must be at most 1GiB"
                 )));
             }
@@ -1270,12 +1270,10 @@ impl VolumeConfig {
                 .0
                 .checked_add(self.backing.journal_emergency_reserve_bytes.0)
                 .ok_or_else(|| {
-                    ConfigError::Invalid(
-                        "backing checkpoint and journal emergency reserves overflow".to_string(),
-                    )
+                    invalid("backing checkpoint and journal emergency reserves overflow")
                 })?;
             if capacity <= progress_reserve {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.rollback_protection.capacity {capacity} must exceed the combined \
                      checkpoint and journal emergency reserves ({progress_reserve})"
                 )));
@@ -1305,19 +1303,16 @@ impl VolumeConfig {
         let max = crate::superblock::MAX_STR;
         let effective_compatibility_id = self.crypto.effective_compatibility_id();
         if effective_compatibility_id.len() > max {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "effective crypto_compatibility_id exceeds {max} bytes"
             )));
         }
         if let Some(key) = &self.crypto.key {
             if key.name.len() > max {
-                return Err(ConfigError::Invalid(format!(
-                    "crypto key name exceeds {max} bytes"
-                )));
+                return Err(invalid(format!("crypto key name exceeds {max} bytes")));
             }
         }
-        self.geometry()
-            .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        self.geometry().map_err(|e| invalid(e.to_string()))?;
         // Validate credential names before using file references in layout checks.
         self.validate_credential_sources()?;
         self.validate_settings()?;
@@ -1328,7 +1323,7 @@ impl VolumeConfig {
             .supported_plaintext_sizes
             .contains(&provider_plaintext_size)
         {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "provider plaintext size {provider_plaintext_size} not in supported_plaintext_sizes"
             )));
         }
@@ -1357,7 +1352,7 @@ impl VolumeConfig {
             &self.crypto.capabilities.replay_protection,
         ] {
             if !["none", "contractual", "verified"].contains(&s.as_str()) {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "capability level {s:?} must be none|contractual|verified"
                 )));
             }
@@ -1365,13 +1360,13 @@ impl VolumeConfig {
         if self.crypto.availability_policy == AvailabilityPolicy::BoundedError
             && self.crypto.max_operation_time.is_none()
         {
-            return Err(ConfigError::Invalid(
-                "availability_policy = \"bounded-error\" requires max_operation_time".to_string(),
+            return Err(invalid(
+                "availability_policy = \"bounded-error\" requires max_operation_time",
             ));
         }
         if self.nbd.connections != 1 {
-            return Err(ConfigError::Invalid(
-                "nbd.connections must be 1 (multi-connection is disabled)".to_string(),
+            return Err(invalid(
+                "nbd.connections must be 1 (multi-connection is disabled)",
             ));
         }
         if self.crypto.provider == "remote-http" {
@@ -1380,7 +1375,7 @@ impl VolumeConfig {
                     for (name, value) in &op.headers {
                         match value {
                             HeaderValue::Literal(_) if is_sensitive_header(name) => {
-                                return Err(ConfigError::Invalid(format!(
+                                return Err(invalid(format!(
                                     "header {name:?} must use a credential reference, \
                                      not a literal secret (SPEC §9)"
                                 )));
@@ -1396,7 +1391,7 @@ impl VolumeConfig {
             for (name, value) in &grpc.metadata {
                 match value {
                     HeaderValue::Literal(_) if is_sensitive_header(name) => {
-                        return Err(ConfigError::Invalid(format!(
+                        return Err(invalid(format!(
                             "gRPC metadata {name:?} must use a credential reference, \
                              not a literal secret (SPEC §9)"
                         )));
@@ -1423,17 +1418,16 @@ fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
     // A malformed reference may contain a pasted secret in either field.
     // Keep semantic errors value-free, just like TOML/schema errors.
     if c.source == "keyring" {
-        return Err(ConfigError::Invalid(
+        return Err(invalid(
             "credential source \"keyring\" is not implemented by this build; \
-             use credential (systemd), file, or env"
-                .to_string(),
+             use credential (systemd), file, or env",
         ));
     }
     if !["credential", "file", "env"].contains(&c.source.as_str()) {
         return Err(invalid("credential source must be credential|file|env"));
     }
     if c.name.is_empty() {
-        return Err(ConfigError::Invalid("credential name is empty".to_string()));
+        return Err(invalid("credential name is empty"));
     }
     // A `file` credential names a path. A relative one resolves against the
     // working directory of whichever process reads it, which is not the one
@@ -1629,18 +1623,18 @@ impl VolumeConfig {
         let seg = self.backing.journal_segment_size.0;
         let max = self.backing.journal_max_bytes.0;
         if seg < 4096 {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_segment_size {seg} must be at least 4096 bytes"
             )));
         }
         if seg > crate::journal::MAX_JOURNAL_SEGMENT_SIZE {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_segment_size {seg} must be at most {} bytes (1 GiB)",
                 crate::journal::MAX_JOURNAL_SEGMENT_SIZE
             )));
         }
         if max < seg.saturating_mul(2) {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_max_bytes {max} must be at least twice journal_segment_size {seg}"
             )));
         }
@@ -1648,13 +1642,12 @@ impl VolumeConfig {
         // remains, and the largest single request must still fit under the
         // hard limit, or the journal could refuse writes forever.
         let record = crate::journal::max_record_len(self.crypto.capabilities.max_ciphertext_size);
-        let progress_overflow = || {
-            ConfigError::Invalid("journal progress bound exceeds u64 byte accounting range".into())
-        };
+        let progress_overflow =
+            || invalid("journal progress bound exceeds u64 byte accounting range");
         let needed = crate::journal::minimum_journal_limit(seg, record, units_per_request)
             .ok_or_else(progress_overflow)?;
         if max < needed {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_max_bytes {max} must be at least {needed}: the largest \
                  request ({units_per_request} records of {record} bytes), all segment headers \
                  and a retained active segment must fit after reclaim"
@@ -1675,7 +1668,7 @@ impl VolumeConfig {
                 .saturating_add(self.backing.journal_emergency_reserve_bytes.0);
             let usable = capacity.saturating_sub(reserves);
             if max > usable {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.journal_max_bytes {max} must be at most {usable} under rollback \
                      protection: backing.rollback_protection.capacity {capacity} less the \
                      checkpoint and journal emergency reserves ({reserves}) holds the journal, \
@@ -1685,7 +1678,7 @@ impl VolumeConfig {
             }
         }
         if self.limits.max_journal_pending_bytes.0 < record {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "limits.max_journal_pending_bytes must hold one maximum journal record ({record} bytes)"
             )));
         }
@@ -2373,9 +2366,7 @@ impl VolumeConfig {
             ("nbd.socket", &self.nbd.socket),
         ] {
             if let Some(socket) = socket {
-                if socket.trim().is_empty()
-                    || !(socket.starts_with('/') || std::path::Path::new(socket).is_absolute())
-                {
+                if socket.trim().is_empty() || !is_absolute_path(socket) {
                     return Err(invalid(format!(
                         "{name} {socket:?} must be an absolute path"
                     )));

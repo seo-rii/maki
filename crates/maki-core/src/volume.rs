@@ -358,7 +358,14 @@ impl Volume {
         // Keep searching without checkpointing or changing the volume.
         // If both valid allocation maps lag behind the slot data, the normal
         // read path can still serve an unlisted slot. Probe those last.
+        // A damaged slot (`Corrupt`: an invalid or foreign header, a CRC
+        // mismatch, a slot beyond the end of a truncated file) is no probe
+        // unit: it reads EIO either way, and any authenticated decrypt of
+        // another unit proves the key just as well. I/O and freshness
+        // errors still end the search.
         let mut previous_shard = None;
+        let mut skipped = 0u64;
+        let mut found = None;
         for unit in self
             .store
             .allocated_units()
@@ -369,11 +376,32 @@ impl Volume {
             if self.overlay.get(unit).is_some() {
                 continue;
             }
-            if let Some(header) = self.store.scan_slot_header(unit, &mut previous_shard)? {
-                return Ok(Some((unit, self.store.read_ciphertext(&header)?)));
+            let read = self
+                .store
+                .scan_slot_header(unit, &mut previous_shard)
+                .and_then(|header| {
+                    header
+                        .map(|header| self.store.read_ciphertext(&header))
+                        .transpose()
+                });
+            match read {
+                Ok(Some(data)) => {
+                    found = Some((unit, data));
+                    break;
+                }
+                Ok(None) => {}
+                Err(CoreError::Corrupt(_)) => skipped += 1,
+                Err(error) => return Err(error),
             }
         }
-        Ok(None)
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                probe_unit = found.as_ref().map(|(unit, _)| *unit),
+                "key probe skipped damaged slots while searching for stored ciphertext"
+            );
+        }
+        Ok(found)
     }
 
     /// Journal a ciphertext write; publish to the overlay on success.
