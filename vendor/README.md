@@ -1,7 +1,7 @@
 # Pinned plaintext-erasure patches
 
 Maki uses local patches of `serde_json` 1.0.151, `rustls` 0.23.46, `bytes`
-1.12.1, `hyper` 1.11.1 and `tungstenite` 0.26.2. Their
+1.12.2, `hyper` 1.11.1 and `tungstenite` 0.26.2. Their
 published sources and licenses are retained here. `upstream.json` records the
 published crate archive SHA-256 and every original file hash; the archive hashes
 were checked against the pre-patch workspace lockfile. These patches change
@@ -109,6 +109,17 @@ contents; wiping them would invalidate other users. Static slices and arbitrary
 `BytesMut::set_len` retains its documented no-write behavior and requires the
 caller to manage initialized and discarded data. Ordinary `Vec` output transfers
 remain caller-owned. The patch is unconditional, including transitive users.
+
+The 1.12.2 update keeps every local erasure edit and takes the upstream
+fixes: `Chain::chunks_vectored` no longer lists the second buffer's slices
+after a first buffer that exposed only part of its bytes, which a vectored
+write would have sent out of order; `try_get_int` and `try_get_int_le` sign
+extend; and `Bytes::truncate(0)` releases its reference at once, so the last
+owner's allocation is erased then rather than when the empty view is dropped.
+Its new `BytesMut` write paths (`extend` of a Vec-backed buffer through
+`Vec::extend`, the `put_u8` fast path, the cold `put` reuse path) write only
+into capacity already reserved and grow through the erasing `reserve`; the
+erasure regressions cover both the truncation and the growth of `extend`.
 
 `hyper` uses the patched mutable backing for its HTTP/1 serialized headers,
 trailers and flattened body queue. Consuming output, compacting the cursor and

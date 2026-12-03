@@ -417,7 +417,7 @@ MAKI-015 and the total-memory work in MAKI-032 remain open.
 
 ## Transport framing copies
 
-The pinned `bytes` 1.12.1 patch extends allocation cleanup to library-owned
+The pinned `bytes` 1.12.2 patch extends allocation cleanup to library-owned
 framing storage shared by hyper, h2, tokio-util, tonic and tungstenite. Mutable
 buffers erase discarded exclusive ranges before clear, truncate, consumption
 and reuse. Growth copies live bytes into a new allocation, then erases the
