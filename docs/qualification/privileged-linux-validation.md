@@ -56,7 +56,10 @@ The automated run checks:
   and no inherited descriptors;
   the device's nodes below `/sys/class/block` (the device, its partitions
   and every mapping above them) in the `helper_sysfs` fuzz input's line
-  format; and the mount table. No key or payload is in it;
+  format; and the mount table. No key or payload is in it. A probe that
+  could not be run or was truncated, or one the attach depends on (all but
+  the mount source's UUID) that exited nonzero, fails the run, naming it,
+  with the file kept;
 - 32 MiB written with `fsync` beside the database, and the SHA-256 of both;
 - a `maki-attach detach` while `scripts/privileged_validation_opener.py`
   holds the device open: the opener reads whole blocks until a read fails
@@ -272,6 +275,19 @@ still be reserved against unrelated administrative commands that bypass the lock
 If nbdkit does not exit after normal termination, the runner deliberately does
 not escalate to `SIGKILL`; it fails and preserves the backing tree so an
 operator can inspect the live process safely.
+
+Whenever cleanup stops short of the end, `run.log` names what it leaves
+(`cleanup: left ...` lines): a running nbdkit or duplicate nbdkit, the
+helper's attachment with the `maki-attach cleanup` command that removes it,
+and those of the work tree (which holds the volume's key and backing), the
+`/run/maki` and `/run/maki-control` directories, the root-owned attach
+configuration directory and the mountpoint that still exist, with the
+`sudo rm -rf --one-file-system --preserve-root=all` command that removes
+them once no attachment, nbdkit or mount uses them (the two options keep it
+from emptying a mounted filesystem, named or below a name). A run whose nbdkit was killed or
+crashed stops there too: no connection is left to remove the disposable LVM
+metadata over. Each name carries the run's PID, so nothing else finds them,
+and every such run leaves its own.
 
 ## Denial-check harness correction — 2026-11-16
 

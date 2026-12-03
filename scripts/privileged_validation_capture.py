@@ -19,6 +19,13 @@ standard output and standard error; the device's nodes below
 in the `helper_sysfs` input's line format (`path=content`, `path/`,
 `path>target`, relative to /sys/class/block); and the mount table the helper
 reads. Nothing it captures is a key or a payload.
+
+The document is written whatever the probes did, and the exit status is 1
+when one of them could not be run or was truncated, or when one the attach
+that has just succeeded depends on (every probe but the mount source's UUID
+value) exited nonzero: such a capture is no record of what the helper read.
+Each one is named on standard error; any other nonzero status is kept as
+evidence.
 """
 import argparse
 import json
@@ -46,6 +53,9 @@ TIMEOUT = 15
 MAX_OUTPUT = 64 * 1024
 # The attributes the helper's sysfs readers open.
 ATTRIBUTES = ("dev", "size", "partition", "start", "pid", "backend", "dm/name", "dm/uuid")
+# The probes that answer with status 0 on a live, mounted attachment: the
+# helper refuses the attach, or reads the mapping, on any other status.
+REQUIRED = ("lvm_report", "pv_label", "filesystem", "dm_info", "lv_size")
 
 
 def lvm_report(devices):
@@ -196,6 +206,20 @@ def capture(device, vg, lv, mountpoint, *, sysfs=SYSFS, mountinfo=MOUNTINFO, exe
             "mountinfo": table}
 
 
+def problems(captured):
+    """Why the commands of `captured` are no record of what the helper read,
+    one line per command."""
+    found = []
+    for name, entry in captured["commands"].items():
+        if "error" in entry:
+            found.append(f"{name}: could not be run: {entry['error']}")
+        elif entry["truncated"]:
+            found.append(f"{name}: output was truncated at {MAX_OUTPUT} bytes")
+        elif name in REQUIRED and entry["status"] != 0:
+            found.append(f"{name}: exit status {entry['status']}")
+    return found
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -206,9 +230,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if nbd.device_index(args.device) is None:
         parser.error("device must be a canonical /dev/nbdN with N <= 255")
-    json.dump(capture(args.device, args.vg, args.lv, args.mountpoint), sys.stdout, indent=2)
+    captured = capture(args.device, args.vg, args.lv, args.mountpoint)
+    json.dump(captured, sys.stdout, indent=2)
     sys.stdout.write("\n")
-    return 0
+    found = problems(captured)
+    for line in found:
+        print(f"capture: {line}", file=sys.stderr)
+    return 1 if found else 0
 
 
 if __name__ == "__main__":

@@ -24,7 +24,8 @@ never written, and a cloud-init NoCloud seed that creates the user `ci`
 (passwordless sudo, key login only, no password) and pins the guest's SSH
 host key; it starts QEMU in the background with KVM, the serial console in
 WORK/console.log and SSH forwarded from 127.0.0.1 only, and waits for SSH and
-for cloud-init to finish. `copy-in` unpacks PAYLOAD into /var/tmp/maki-ci in
+for cloud-init to finish; a wait that fails leaves QEMU running for `finish`,
+and its error names QEMU's PID and that command. `copy-in` unpacks PAYLOAD into /var/tmp/maki-ci in
 the guest. `run` runs COMMAND in the guest as `ci`, or with `--root` as root
 through sudo, under `timeout` (inside sudo with `--root`), and gives up on the
 connection a little later than that limit. `finish` asks the guest
@@ -379,6 +380,18 @@ def console_tail(work, lines=80):
     return "\n".join(tail.splitlines()[-lines:])
 
 
+def left_running(work, message):
+    """`message` as the SystemExit of a failed boot, naming the guest that
+    is left running and how to stop it. boot does not stop it: `finish`,
+    which CI always runs, collects its logs and the console first."""
+    pid = qemu_pid(work)
+    if alive(pid):
+        message += (f"\nQEMU (PID {pid}) is still running: "
+                    f"`booted-host-validation.py finish --work {work} --output LOGS` "
+                    "collects its logs and stops it")
+    return SystemExit(message)
+
+
 def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30G",
          timeout=900, interval=5.0, clock=time.monotonic, sleep=time.sleep):
     """Start the guest and return once SSH answers and cloud-init is done."""
@@ -449,8 +462,8 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
                              + console_tail(work))
         remaining = deadline - clock()
         if remaining <= 0:
-            raise SystemExit(f"SSH did not answer within {timeout} s; the console's last lines:\n"
-                             + console_tail(work))
+            raise left_running(work, f"SSH did not answer within {timeout} s; the console's "
+                               "last lines:\n" + console_tail(work))
         try:
             probe = subprocess.run(ssh_command(work, "true"), capture_output=True, text=True,
                                    timeout=min(remaining, 60))
@@ -468,13 +481,13 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     while True:
         remaining = deadline - clock()
         if remaining <= 0:
-            raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
-                             "last lines:\n" + console_tail(work))
+            raise left_running(work, f"cloud-init did not finish within {timeout} s; the "
+                               "console's last lines:\n" + console_tail(work))
         waited = run(work, ["cloud-init", "status", "--wait", "--long"],
                      timeout=remaining, host_timeout=remaining)
         if clock() >= deadline:
-            raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
-                             "last lines:\n" + console_tail(work))
+            raise left_running(work, f"cloud-init did not finish within {timeout} s; the "
+                               "console's last lines:\n" + console_tail(work))
         if waited != 255:
             break
         if not alive(qemu_pid(work)):
@@ -482,7 +495,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
                              + console_tail(work))
         sleep(max(0, min(interval, deadline - clock())))
     if waited not in (0, 2):
-        raise SystemExit(f"cloud-init did not finish cleanly (status {waited})")
+        raise left_running(work, f"cloud-init did not finish cleanly (status {waited})")
     say(f"the guest is up after {clock() - began:.0f} s")
     return state
 

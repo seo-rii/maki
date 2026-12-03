@@ -9,6 +9,7 @@ kernel device is opened and nothing runs as root.
 """
 import errno
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -235,7 +236,8 @@ class LifecycleFragments(unittest.TestCase):
         source = SCRIPT.read_text()
         cls.functions = fragment(source, "run_helper() {\n", '\nrequire_attached "the first attach"\n')
         cls.nbd_has_pid = fragment(source, "nbd_has_pid() {\n", "\n}\n") + "\n}\n"
-        cls.cleanup = fragment(source, "cleanup() {\n", "\n}\n") + "\n}\n"
+        cls.cleanup = "".join(fragment(source, f"{name}() {{\n", "\n}\n") + "\n}\n"
+                              for name in ("stop_sudo_keeper", "report_left_behind", "cleanup"))
         cls.detach = fragment(source, 'log "detaching while another process holds $device open"\n',
                               "\n# The sentinel exists now.")
 
@@ -743,6 +745,7 @@ disconnect_test_nbd() { :; }
         self.assertNotIn("STOP", result.stdout)
         self.assertIn("CLEANUP 1", result.stdout)
         self.assertNotIn("OPENER none", result.stdout)
+        self.assertNotIn("command not found", result.stderr)
 
 
 class ScriptedDevice:
@@ -1132,6 +1135,42 @@ class HelperOutputs(unittest.TestCase):
             self.assertTrue(captured["sysfs"].startswith("nbd15/\nnbd15/dev=43:240\n"))
             self.assertEqual(captured["mountinfo"], mountinfo.read_text())
             json.dumps(captured)
+
+    def run_main(self, commands):
+        captured = {"device": "/dev/nbd15", "commands": commands}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.module, "capture", return_value=captured), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            status = self.module.main(["--device", "/dev/nbd15", "--vg", "vg", "--lv", "data",
+                                       "--mountpoint", "/srv/maki"])
+        # The capture is kept whatever the verdict: it is the evidence.
+        self.assertEqual(json.loads(out.getvalue()), captured)
+        return status, err.getvalue()
+
+    def test_a_probe_that_did_not_answer_fails_the_capture(self):
+        def answered(status=0, truncated=False):
+            return {"argv": ["probe"], "status": status, "stdout": "", "stderr": "",
+                    "truncated": truncated}
+
+        names = ("lvm_report", "pv_label", "filesystem", "dm_info", "lv_size", "blkid_value")
+        status, err = self.run_main({name: answered() for name in names})
+        self.assertEqual((status, err), (0, ""))
+        # Another probe's nonzero status is evidence, not a failure.
+        status, err = self.run_main({**{name: answered() for name in names},
+                                     "blkid_value": answered(2)})
+        self.assertEqual((status, err), (0, ""))
+        for name in names:
+            for entry, reason in (({"argv": ["probe"], "error": "timed out"},
+                                   "could not be run: timed out"),
+                                  (answered(truncated=True), "output was truncated at 65536 bytes"),
+                                  (answered(5), "exit status 5")):
+                if reason == "exit status 5" and name == "blkid_value":
+                    continue
+                with self.subTest(name=name, reason=reason):
+                    status, err = self.run_main({**{other: answered() for other in names},
+                                                 name: entry})
+                    self.assertEqual(status, 1)
+                    self.assertIn(f"{name}: {reason}", err)
 
     def test_only_a_canonical_nbd_device_is_captured(self):
         for device in ("/dev/sda", "/dev/nbd256", "/dev/nbd01", "nbd0"):
