@@ -1586,7 +1586,7 @@ described at the top of this guide.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `retry_ratio` | number | `0.20` | Retry tokens an endpoint earns per first attempt; finite and not negative |
-| `burst` | integer | `16` | Most tokens an endpoint holds |
+| `burst` | integer | `16` | Most tokens an endpoint holds; the bucket is filled when the endpoint's circuit closes (unless `retry_ratio` is 0), and until its next failure a retry that succeeds returns its token |
 | `minimum_probe_rate` | rate | `"1/s"` | Retries allowed with no token left; in `(0, 1000]` per second |
 
 ### `[crypto.circuit_breaker]`

@@ -60,7 +60,9 @@ use crate::clock::Clock;
 use crate::error::{CryptoError, ErrorClass};
 use crate::flow::{semaphore_limits, DualPermit, DualSemaphore};
 use crate::provider::{private::ValidationCaller, CryptoProvider};
-use crate::retry::{full_jitter_delay, RetryBudget, RetryBudgetConfig, RetryPolicy};
+use crate::retry::{
+    full_jitter_delay, RetryAdmission, RetryBudget, RetryBudgetConfig, RetryPolicy,
+};
 use crate::types::{CiphertextUnit, CryptoCapabilities, CryptoContext, PlaintextUnit};
 
 #[derive(Debug, Clone)]
@@ -208,6 +210,7 @@ impl Endpoint {
     /// interval, so every one is logged.
     fn charge(&self, now: Duration, error: &CryptoError, transition: Option<CircuitTransition>) {
         *self.last_failure.lock() = Some((error.class(), error.to_string(), now));
+        self.budget.note_failure();
         if let Some(CircuitTransition::Opened { open_for, reopened }) = transition {
             let again = if reopened {
                 " again after a failed probe"
@@ -221,13 +224,19 @@ impl Endpoint {
         }
     }
 
-    /// Log the transition a success caused.
-    fn served(&self, transition: Option<CircuitTransition>) {
+    /// Log the transition a success caused. A circuit that closed fills
+    /// the endpoint's retry budget (see [`RetryBudget::refill`]); a retry
+    /// that spent a token gets it back while the endpoint stays healthy.
+    fn served(&self, transition: Option<CircuitTransition>, retry: Option<RetryAdmission>) {
         if transition == Some(CircuitTransition::Closed) {
+            self.budget.refill();
             tracing::info!(
                 "crypto endpoint {:?} circuit closed: half-open probes succeeded",
                 self.name
             );
+        }
+        if let Some(admission) = retry {
+            self.budget.retry_succeeded(admission);
         }
     }
 }
@@ -1502,6 +1511,7 @@ impl EndpointSet {
                     continue;
                 };
                 excluded.push(endpoint.clone());
+                let mut retry_admission = None;
                 if attempted {
                     // Another attempt. A request that may already have
                     // reached a provider is never re-sent unless retry-safe;
@@ -1517,7 +1527,8 @@ impl EndpointSet {
                     let repeat = tried.iter().any(|t| Arc::ptr_eq(t, &endpoint));
                     if repeat {
                         // Endpoint-local retry budget (SPEC §32).
-                        if !endpoint.budget.allow_retry() {
+                        retry_admission = endpoint.budget.admit_retry();
+                        if retry_admission.is_none() {
                             continue;
                         }
                     } else {
@@ -1549,7 +1560,7 @@ impl EndpointSet {
                         return Err(self.expire(last_error));
                     }
                     Ok(Ok(response)) => {
-                        endpoint.served(probe.on_success());
+                        endpoint.served(probe.on_success(), retry_admission);
                         return Ok(response);
                     }
                     Ok(Err(err)) => {

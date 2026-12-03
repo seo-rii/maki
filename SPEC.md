@@ -2449,6 +2449,11 @@ minimum_probe_rate = "1/s"
 
 Even during complete endpoint failure, a low-rate recovery probe MUST continue.
 
+When an endpoint's circuit closes, its bucket is filled to `burst` (unless
+`retry_ratio` is 0, which earns no tokens); until the next failure charged to
+that endpoint, a retry that spent a token and succeeded returns it. Operations stalled through an outage therefore resume together
+once the endpoint recovers, not one per probe interval.
+
 ---
 
 # 33. Circuit Breaker
