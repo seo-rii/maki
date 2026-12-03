@@ -58,6 +58,7 @@ key = {{ source = "file", name = "{key}" }}
 [crypto.capabilities]
 supported_plaintext_sizes = [{plaintext}]
 max_ciphertext_size = 4384
+retry_safe = true
 [backing]
 root = "{root}"
 journal_emergency_reserve_bytes = "0B"
@@ -185,6 +186,7 @@ max_operation_time = "1s"
 [crypto.capabilities]
 supported_plaintext_sizes = [{plaintext}]
 max_ciphertext_size = 528
+retry_safe = true
 stateless = true
 [crypto.batch]
 max_items = 1

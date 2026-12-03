@@ -34,6 +34,7 @@ crypto_compatibility_id = "test-profile-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [{unit}]
 max_ciphertext_size = {}
+retry_safe = true
 [[crypto.http.endpoint]]
 name = "unused"
 url = "http://127.0.0.1:1"

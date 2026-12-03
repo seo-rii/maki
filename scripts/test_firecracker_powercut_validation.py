@@ -1,5 +1,6 @@
 """Host-oracle and guest-barrier contracts, without KVM or device operations."""
 import contextlib
+import ctypes
 import hashlib
 import importlib.util
 import io
@@ -53,6 +54,7 @@ class HostContracts(unittest.TestCase):
                     library = mock.Mock()
                     library.nbd_create.return_value = 1
                     library.nbd_can_fua.return_value = library.nbd_can_flush.return_value = 1
+                    library.nbd_can_trim.return_value = 0
 
                     def negotiate(_handle, _address):
                         with connections.open("a") as log:
@@ -60,7 +62,7 @@ class HostContracts(unittest.TestCase):
                         return 0
 
                     library.nbd_connect_unix.side_effect = negotiate
-                    with mock.patch.object(client.ctypes, "CDLL", return_value=library):
+                    with mock.patch.object(ctypes, "CDLL", return_value=library):
                         if fields == 'Connect export="" fua=2':
                             handle = client.Nbd(socket)
                             handle.lib.nbd_close(handle.handle)
@@ -249,7 +251,7 @@ class GuestContracts(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux guest")
     def test_guest_setup_rejects_exit_observed_after_deadline(self):
         gce = load("gce_deadline", "gcp-reset-guest.py")
-        shared = sys.modules[self.guest.guest_command_output.__module__]
+        shared = self.guest.campaign_io
         clock = mock.Mock(wraps=shared.time)
         command = """import os, sys, time
 os.close(1)

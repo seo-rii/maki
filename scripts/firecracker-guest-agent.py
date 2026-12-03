@@ -6,7 +6,6 @@ nbdkit, libnbd.so.0, mount, blkid; /dev/{console,null,ttyS0} device nodes.
 The data image is already ext4. Only boot 0 may create the Maki volume.
 No host network or kernel NBD device is needed. All sockets/logs are in /run.
 """
-import ctypes
 import hashlib
 import json
 import os
@@ -21,9 +20,9 @@ import time
 import tty
 
 try:
-    from campaign_io import guest_command_output
+    import campaign_io
 except ModuleNotFoundError:
-    from scripts.campaign_io import guest_command_output
+    from scripts import campaign_io
 
 CONFIG = '''config_schema_version = 1
 [volume]
@@ -56,52 +55,11 @@ def ensure(condition, message):
         raise ValueError(message)
 
 
-class Nbd:
-    """Synchronous libnbd ACKs; LIBNBD_CMD_FLAG_FUA=1 (not nbdkit's flag=2)."""
+class Nbd(campaign_io.Nbd):
+    """The campaign's libnbd client, on the one connection of this boot."""
     def __init__(self, socket_path=pathlib.Path("/run/maki/nbd.sock")):
-        self.lib = ctypes.CDLL("libnbd.so.0")
-        handle, pointer = ctypes.c_void_p, ctypes.c_void_p
-        size, offset, flags = ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint32
-        signatures = {
-            "create": (handle, []), "get_error": (ctypes.c_char_p, []),
-            "connect_unix": (ctypes.c_int, [handle, ctypes.c_char_p]),
-            "can_fua": (ctypes.c_int, [handle]), "can_flush": (ctypes.c_int, [handle]),
-            "pwrite": (ctypes.c_int, [handle, pointer, size, offset, flags]),
-            "pread": (ctypes.c_int, [handle, pointer, size, offset, flags]),
-            "flush": (ctypes.c_int, [handle, flags]), "close": (None, [handle]),
-        }
-        for name, (result, args) in signatures.items():
-            function = getattr(self.lib, "nbd_" + name)
-            function.restype, function.argtypes = result, args
-        self.handle = self.lib.nbd_create()
-        ensure(self.handle, "libnbd allocation failed")
-        try:
-            self.check(self.lib.nbd_connect_unix(self.handle, os.fsencode(socket_path)))
-            ensure(self.lib.nbd_can_fua(self.handle) == 1, "FUA unavailable on the NBD connection")
-            ensure(self.lib.nbd_can_flush(self.handle) == 1, "FLUSH unavailable")
-            # The wire bit also accepts emulated FUA. This boot has one client in a fresh /run.
-            with socket_path.with_name("connections.log").open("rb") as log:
-                connection = next((line for line in log if re.search(rb' connection=\d+ Connect export="" ', line)), b"")
-                ensure(b"fua=2" in connection.split(), "plugin does not provide native FUA")
-        except BaseException:
-            self.lib.nbd_close(self.handle)
-            raise
-
-    def check(self, result):
-        if result < 0:
-            raise RuntimeError(self.lib.nbd_get_error().decode(errors="replace"))
-
-    def write(self, offset, payload, fua=False):
-        buffer = ctypes.create_string_buffer(payload, len(payload))
-        self.check(self.lib.nbd_pwrite(self.handle, buffer, len(payload), offset, int(fua)))
-
-    def read(self, offset):
-        buffer = ctypes.create_string_buffer(4096)
-        self.check(self.lib.nbd_pread(self.handle, buffer, 4096, offset, 0))
-        return buffer.raw
-
-    def flush(self):
-        self.check(self.lib.nbd_flush(self.handle, 0))
+        # The wire bit also accepts emulated FUA. This boot has one client in a fresh /run.
+        super().__init__(socket_path, connections_log=socket_path.with_name("connections.log"))
 
 
 def barrier(client, cycle, mode):
@@ -120,7 +78,7 @@ def barrier(client, cycle, mode):
 
 
 def run(command, timeout=30):
-    return guest_command_output(command, timeout=timeout, search_path=SYSTEM_PATH)
+    return campaign_io.guest_command_output(command, timeout=timeout, search_path=SYSTEM_PATH)
 
 
 def mount_guest():
@@ -186,25 +144,19 @@ class Agent:
             ensure(config.read_text() == CONFIG and volume.is_dir(), "existing volume/config missing or changed")
         notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         notify.bind("/run/maki/ready.sock")
-        notify.settimeout(0.1)
         env = dict(os.environ, PATH=SYSTEM_PATH, NOTIFY_SOCKET="/run/maki/ready.sock")
         with open("/run/maki/nbdkit.log", "xb") as log:
             self.daemon = subprocess.Popen(["nbdkit", "--foreground", "--threads", "4", "-U", "/run/maki/nbd.sock",
                                             "--filter=log", "/opt/maki/libmaki_nbdkit.so", "config=" + str(config),
                                             "logfile=/run/maki/connections.log"],
                                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
-        until = time.monotonic() + ready_timeout
+
+        def running(_remaining):
+            if self.daemon.poll() is not None:
+                raise RuntimeError(f"nbdkit failed before READY: {self.daemon.returncode}")
+
         try:
-            while True:
-                if self.daemon.poll() is not None:
-                    raise RuntimeError(f"nbdkit failed before READY: {self.daemon.returncode}")
-                if time.monotonic() >= until:
-                    raise TimeoutError("nbdkit READY deadline")
-                try:
-                    if b"READY=1" in notify.recv(4096).splitlines():
-                        break
-                except socket.timeout:
-                    pass
+            campaign_io.wait_ready(notify, time.monotonic() + ready_timeout, running)
         finally:
             notify.close()
         self.client = Nbd()

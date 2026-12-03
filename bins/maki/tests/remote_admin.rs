@@ -21,6 +21,9 @@ use maki_backing::{Backing, RollbackBacking};
 use maki_witness::{Client, ClientOptions, Principal, Server, ServerOptions, TlsFiles};
 
 const KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+/// The protected capacity of the fixture's volume: room for its 2 MiB journal
+/// bound, which a protected configuration must fit in.
+const CAPACITY: u64 = 2 << 20;
 
 struct Service {
     address: SocketAddr,
@@ -255,7 +258,7 @@ journal_max_bytes="2MiB"
 checkpoint_reserve_bytes="0B"
 journal_emergency_reserve_bytes="0B"
 [backing.rollback_protection]
-capacity="64KiB"
+capacity="2MiB"
 [backing.rollback_protection.remote]
 address="{address}"
 server_name="localhost"
@@ -309,7 +312,7 @@ client_key_file={key:?}
         }
     }
     fn create(&self) -> RollbackBacking {
-        RollbackBacking::create_remote(&self.root, self.writer.clone(), 64 * 1024).unwrap()
+        RollbackBacking::create_remote(&self.root, self.writer.clone(), CAPACITY).unwrap()
     }
     /// A configuration `name` of the writer for a volume that holds data:
     /// a key in a file, a capacity the data fits in and a control socket of
@@ -326,7 +329,7 @@ client_key_file={key:?}
                 r#"key={source="env",name="unused-admin-key"}"#,
                 &format!("key={{source=\"file\",name={:?}}}", key.to_str().unwrap()),
             )
-            .replace(r#"capacity="64KiB""#, r#"capacity="8MiB""#)
+            .replace(r#"capacity="2MiB""#, r#"capacity="8MiB""#)
             + &format!("[control]\nsocket={:?}\n", socket.to_str().unwrap());
         assert!(text.contains(edit.0), "{edit:?}");
         let path = self.dir.path().join(name);
@@ -1069,7 +1072,7 @@ fn resume_enrollment_requires_admin_identity_fence_and_completes_volume_initiali
         assert!(RollbackBacking::create_remote(
             &f.root,
             Arc::new(LoseClaims(f.writer.clone())),
-            64 * 1024
+            CAPACITY
         )
         .is_err());
         let before = inspect(f.writer.as_ref());
@@ -1247,7 +1250,7 @@ fn resume_enrollment_refuses_a_provider_this_build_cannot_construct() {
     assert!(RollbackBacking::create_remote(
         &f.root,
         Arc::new(LoseClaims(f.writer.clone())),
-        64 * 1024
+        CAPACITY
     )
     .is_err());
     let before = inspect(f.writer.as_ref());
@@ -1800,7 +1803,7 @@ fn an_authority_that_changes_before_a_command_fails_is_reported_instead() {
         &capacity,
         std::fs::read_to_string(&fixture.writer_config)
             .unwrap()
-            .replace(r#"capacity="64KiB""#, r#"capacity="128KiB""#),
+            .replace(r#"capacity="2MiB""#, r#"capacity="4MiB""#),
     )
     .unwrap();
     let (path, capacity) = (fixture.path(false), capacity.to_str().unwrap());
@@ -1818,7 +1821,7 @@ fn an_authority_that_changes_before_a_command_fails_is_reported_instead() {
     for args in every(capacity) {
         cases.push((
             args,
-            "protected backing capacity mismatch: configuration 131072, stored 65536".into(),
+            "protected backing capacity mismatch: configuration 4194304, stored 2097152".into(),
         ));
     }
     let failed = |cases: &[(Vec<&str>, String)]| {

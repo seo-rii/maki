@@ -28,6 +28,8 @@ class DuplicateAttachQualification(unittest.TestCase):
         cls.generation = script[start:script.index('\nif [[ "$discard" == true ]]; then', start)]
         start = script.index("stop_process_normally() {\n")
         cls.stop = script[start:script.index("\n}\n", start) + 3]
+        start = script.index("stop_sudo_keeper() {\n")
+        cls.keeper = script[start:script.index("\n}\n", start) + 3]
         start = script.index("cleanup() {\n")
         cls.cleanup = script[start:script.index("\n}\n", start) + 3]
         start = script.index('duplicate_socket="$runtime_dir/duplicate.sock"\n')
@@ -227,12 +229,13 @@ sudo_keeper_pid=""
 '''
         finish = ('\ncleanup_rc=0\ncleanup || cleanup_rc=$?\n'
                   'printf "%s\\n" "$duplicate_pid"\nexit "$cleanup_rc"\n')
-        result = subprocess.run(["bash", "-c", setup + self.cleanup + finish],
+        result = subprocess.run(["bash", "-c", setup + self.keeper + self.cleanup + finish],
                                 env=dict(os.environ, work_root=str(self.root), work_dir=str(work)),
                                 capture_output=True, text=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(sentinel.exists(), "failed duplicate termination must preserve its backing")
         self.assertEqual(result.stdout.strip(), "duplicate", "retain the unfinished process identity")
+        self.assertNotIn("command not found", result.stderr)
 
 
 if __name__ == "__main__":

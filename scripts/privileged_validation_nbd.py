@@ -153,24 +153,47 @@ def kernel_disconnect(index, open_socket=socket.socket):
                                                device), 2)
 
 
-def backend(target):
-    directory = SYSFS / target
-    # A missing device or an unreadable observation is not a free device.
-    directory.stat()
+CANONICAL_DEVICE = re.compile(r"/dev/nbd(0|[1-9][0-9]{0,2})")
+
+
+def device_index(path):
+    """N of a canonical /dev/nbdN with N <= 255, or None for any other path."""
+    match = CANONICAL_DEVICE.fullmatch(str(path))
+    if match is None or int(match.group(1)) > 255:
+        return None
+    return int(match.group(1))
+
+
+def connection(target, sysfs=None):
+    """(backend, pid) of what /sys/block/<target> shows: the backend
+    identifier or None, and whether it shows a `pid`.
+
+    The kernel creates and removes both attributes with a connection's
+    configuration, and Maki's connections always carry an identifier, so
+    either one means the device is still connected.
+    """
+    directory = (SYSFS if sysfs is None else sysfs) / target
     try:
-        with (directory / "backend").open() as source:
+        with (directory / "backend").open(encoding="utf-8", errors="replace") as source:
             value = source.read(4097).strip()
-        if len(value) > 4096:
-            raise RuntimeError("NBD backend identifier exceeds the observation limit")
-        if value:
-            return value
     except FileNotFoundError:
-        pass
+        value = ""
+    if len(value) > 4096:
+        raise RuntimeError("NBD backend identifier exceeds the observation limit")
     try:
         (directory / "pid").lstat()
     except FileNotFoundError:
-        return None
-    raise RuntimeError("connected NBD device has no readable backend identifier")
+        return value or None, False
+    return value or None, True
+
+
+def backend(target):
+    # A missing device or an unreadable observation is not a free device.
+    (SYSFS / target).stat()
+    value, pid = connection(target)
+    if value is None and pid:
+        raise RuntimeError("connected NBD device has no readable backend identifier")
+    return value
 
 
 def attachment_of(volume):
@@ -265,7 +288,7 @@ def main(argv=None):
     parser.add_argument("--volume", help="kernel-disconnect: the volume whose attach record names "
                                          "the connection")
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"/dev/nbd(?:0|[1-9][0-9]{0,2})", args.device) or int(args.device[8:]) > 255:
+    if device_index(args.device) is None:
         parser.error("device must be a canonical /dev/nbdN with N <= 255")
     # Only an attachment's own connection is disconnected by the kernel
     # alone; every other action is on this run's raw connection.

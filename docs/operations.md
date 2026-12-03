@@ -334,7 +334,7 @@ too), for a directory without write permission for that user, and for an
 immutable directory. Where it may, they open the backing as they always did.
 Where it may not, a plain backing is opened read-only, and nothing below the
 root is created, written, synced or removed. Other platforms, which serve
-development only, do not ask and open every root as before. `maki` asks
+development only, do not ask and open every root writable. `maki` asks
 about `backing.root`, and `maki-check` about the root it is given.
 
 For a plain backing only the root decides, in both directions (a local
@@ -344,11 +344,9 @@ user may not write still fails ("Permission denied", or "Operation not
 permitted" for an immutable file), so make the root unwritable too (or mount
 the backing read-only) to check such a copy. Conversely, a root the user may
 not write is checked read-only even when its files are writable (a `0500`
-volume directory holding `0600` files, which was checked as a writable backing
-before): its deep verdict is now `unproven` where it was `clean`, and a
+volume directory holding `0600` files): its deep verdict is `unproven`, and a
 missing `volume.lock` is not recreated there. The deep check stops with
-`volume lock: volume.lock is missing` (before, creating the file in such a
-directory failed with "Permission denied").
+`volume lock: volume.lock is missing`.
 
 A read-only check reads exactly what a writable one reads and finds the same
 damage, but it proves less, and its report says so in a `warning: read-only
@@ -491,14 +489,12 @@ is dropped, including any warning about the connections to the authority, and
 how many before the error. A command that panics drops them too, and logs
 how many. A command that succeeds writes every line it held, up to 16 MiB of
 log text: lines beyond that are counted and not kept, and a warning says how
-many. That keeps what asking before every operation
-proved: the view's locks keep every operation that changes the root out
+many. Asking at those points proves what asking before every operation
+would: the view's locks keep every operation that changes the root out
 while it reads, each read is authenticated, and the authority's record
 never takes an earlier value again, so a record that is the same at the end
-was the same throughout. (Before, the view asked before every backing
-operation, each time over a TLS connection of its own, so the count grew with
-the volume.) The deep verdict is `unproven`, as for a plain backing read
-read-only.
+was the same throughout. The deep verdict is `unproven`, as for a plain
+backing read read-only.
 
 ## Swap dependency checks
 
@@ -581,8 +577,7 @@ offline check shows the repairs the store made at open. The privileged
 helper `maki-attach` installs an equivalent one (from `maki-privileged`, which
 links no crypto crate): every executed step is logged at `INFO` and every
 halted rollback at `ERROR`/`WARN` ("rollback halted…", "keeping the attach
-record"), and it reaches `journalctl -u maki-attach@<volume>.service`. Before
-this, the helper dropped those reasons and showed only its exit status.
+record"), and it reaches `journalctl -u maki-attach@<volume>.service`.
 
 Events that matter operationally:
 
@@ -994,9 +989,8 @@ ended the wait; do not run `cleanup` then, which would detach the new
 attachment. Only a helper of the same volume can replace or retire the record
 meanwhile; until then it still names the device, so no other volume's attach
 takes it: an attach pinned to that device (`nbd_device`) is refused at once,
-where it waited for the lock before and could then take the device once the
-detach had retired the record, and an automatic attach for which that device
-was the last free one fails with no free device. Run it again once the
+and an automatic attach for which that device was the last free one fails
+with no free device. Run it again once the
 detach has finished. The failed-start hook's rollback keeps the lock through
 its wait, within its time for commands.
 
