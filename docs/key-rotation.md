@@ -194,6 +194,23 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    accepted. Preserve access to the encryption key for retained backups and
    the existing volume.
 
+7. Return the workloads to service through the lifecycle target, once
+   recovery is unmasked:
+
+   ```sh
+   sudo systemctl start maki-workload@example.target
+   ```
+
+   The target starts every registered workload that is not already running,
+   each behind its `ExecStartPre=!/usr/bin/maki-attach verify` identity gate.
+   Wait until the target and every registered workload report
+   `ActiveState=active`; a failed gate or a failed unit is a failed rotation
+   step, to be resolved before writers return. A workload unit that the
+   database checks of step 6 started directly keeps running, and this start
+   makes the target active again. Do not leave the target inactive with
+   workloads started by hand: the planned stop and recovery act through the
+   target ([systemd deployment](operations.md#systemd-deployment)).
+
 ## Rotate server certificates and a private server CA
 
 Keep the encryption key/profile, bearer token, and mTLS client identity fixed
@@ -205,8 +222,8 @@ before replacing a server certificate and coordinate their maintenance windows.
 
 Use the stopped sequence above for each stage: quiesce writers, unmount,
 acknowledge drain, mask recovery, stop the target and wait for every unit,
-change inputs, and restart with full peer, mount, and database verification
-before unmasking recovery. This implementation
+change inputs, restart with full peer, mount, and database verification
+before unmasking recovery, and then start the target again. This implementation
 reads the CA file at construction;
 changing it does not reload a running connection pool.
 

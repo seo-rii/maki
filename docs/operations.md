@@ -1121,15 +1121,6 @@ example `packaging/examples/maki-workload.service.d/10-maki.conf`, replace `pg`
 with the volume name, and adapt it below the real workload unit. Its essential
 contract is:
 
-The gate proves current kernel identity, mapping and mount topology, including
-a read-write mount with `nosuid` and `nodev`; a volume mounted before that rule
-(or remounted without it) fails the gate until it is reattached. It does not
-perform data I/O or test nbdkit process liveness. In the qualified crash run it
-still returned success immediately after nbdkit was killed because the kernel
-NBD connection and mapping remained. The lifecycle must react to daemon failure
-and complete cleanup/restart rather than treating `verify` alone as a health
-probe.
-
 ```ini
 [Unit]
 BindsTo=maki-attach@pg.service
@@ -1171,6 +1162,15 @@ and sandbox on the target host. A host check cannot establish which
 filesystem an existing container's bind mount exposes; stop and recreate those
 bindings through the workload recovery procedure. See the
 [gate's checks and limits](storage-recovery.md#checking-storage-before-each-workload-start).
+
+The gate proves current kernel identity, mapping and mount topology, including
+a read-write mount with `nosuid` and `nodev`; a volume mounted before that rule
+(or remounted without it) fails the gate until it is reattached. It does not
+perform data I/O or test nbdkit process liveness. In the qualified crash run it
+still returned success immediately after nbdkit was killed because the kernel
+NBD connection and mapping remained. The lifecycle must react to daemon failure
+and complete cleanup/restart rather than treating `verify` alone as a health
+probe.
 
 Enable the workload so its `RequiredBy=` link is installed, then enable and
 start the lifecycle target:

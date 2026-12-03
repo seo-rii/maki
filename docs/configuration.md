@@ -4,8 +4,14 @@ Maki uses a versioned TOML configuration per volume. Parsing rejects unknown
 fields, and validation checks geometry, limits, provider capabilities, endpoint
 contracts, and credential references before a volume is created or attached.
 
-The complete schema is normative in SPEC §57. A production-oriented remote
-HTTP example is available at
+The schema is the set of section structs in
+[`crates/maki-format/src/config.rs`](../crates/maki-format/src/config.rs);
+the [key reference](#key-reference) below lists every key they accept, with
+its type and default. SPEC §57 is one complete `remote-http` example, not the
+schema: it has no `crypto.key`, WebSocket, gRPC, rollback-protection or
+memory-budget section, and it sets `integrity`, `context_binding` and
+`require_secure_swap_policy` to values other than their defaults. A
+production-oriented remote HTTP example is available at
 [`packaging/examples/postgres-prod.toml`](../packaging/examples/postgres-prod.toml).
 
 ## Top-level sections
@@ -17,6 +23,10 @@ HTTP example is available at
 | `crypto.http` | HTTP endpoints, request/response mapping, credentials, and TLS |
 | `crypto.websocket` | WebSocket endpoints, TLS, timeout, and frame-size limit |
 | `crypto.grpc` | gRPC endpoints, TLS, method paths, metadata, and message-size limit |
+| `crypto.batch` | Coalescing of requests into provider calls |
+| `crypto.retry` | Backoff between attempts |
+| `crypto.retry_budget` | Per-endpoint retry token bucket and minimum probe rate |
+| `crypto.circuit_breaker` | Per-endpoint circuit thresholds and open times |
 | `limits` | Request, byte, queue, batch, endpoint concurrency, and in-memory overlay bounds |
 | `backing` | Backing root, slot alignment, journal sizing, and reserves |
 | `backing.rollback_protection` | Experimental Linux COW format: preallocated logical-page `capacity` and exactly one independent local `witness_root` or mTLS `remote` authority (new volumes only; [remote service](remote-witness-service.md)) |
@@ -24,6 +34,7 @@ HTTP example is available at
 | `nbd` | Socket, negotiated I/O geometry, and Tokio runtime worker count |
 | `control` | Administrative socket and group |
 | `security` | Core-dump, memory-lock, and secure-swap policy |
+| `security.memory_budget` | Optional measured cgroup and memlock admission check |
 
 Byte sizes use values such as `4096`, `256KiB`, `64MiB`, or `16TiB`: a bare
 integer number of bytes, or a quoted string with the unit `B`, `KiB`, `MiB`,
@@ -38,6 +49,8 @@ Durations use values such as `150us`, `50ms`, `5s`, or `2m` (minutes), always
 as a quoted string with a unit. Unlike byte sizes, a bare integer is rejected.
 (The remote witness `timeout_ms` is not such a duration: it is an integer
 number of milliseconds.)
+Rates (`crypto.retry_budget.minimum_probe_rate`) are events per second,
+written as a quoted `"N/s"` or a bare number.
 
 `volume.name` is an operational identifier of 1–64 ASCII bytes, using only
 letters, digits, `_` and `-`, and must not start with `-`, matching the
@@ -1392,6 +1405,317 @@ Set request-count and byte limits together. In particular, size global and
 per-endpoint concurrency below the memory and provider capacity available to a
 single volume. The cache can be resized at runtime; provider identity, backing
 root, geometry, and journal layout cannot.
+
+## Key reference
+
+Every key the parser accepts, by section. A default in code form is the value
+an omitted key takes (`review_docs_config_reference.rs` in maki-format checks
+each against the parser, and that every key of the configuration structs has
+a row); `required` means the file does not parse without it, and *unset* means
+the key has no value unless the note says what is used instead. A section
+whose keys all have defaults may be left out. *Fixed at creation* marks the
+settings that attach and `maki check` compare with the volume and refuse to
+change (see [capacity and limits](#capacity-and-limits)); everything else is
+read at each attach, and only the cache size and TTL change while attached
+([read cache](#read-cache)). Byte sizes, durations and rates use the syntax
+described at the top of this guide.
+
+### Top level
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `config_schema_version` | integer | required | Must be `1` |
+| `volume` | table | required | |
+| `crypto` | table | required | |
+| `limits` | table | every key's default | |
+| `backing` | table | required | |
+| `cache` | table | every key's default | |
+| `nbd` | table | every key's default | |
+| `control` | table | every key's default | |
+| `security` | table | every key's default | |
+
+### `[volume]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | 1–64 ASCII letters, digits, `_` and `-`, not starting with `-` |
+| `max_virtual_size` | byte size | required | Size of the exported device; a positive multiple of `crypto_unit_size` and of `nbd.minimum_io`. Fixed at creation |
+| `device_block_size` | integer | `4096` | A power of two from 512 to 65536. Fixed at creation |
+| `crypto_unit_size` | integer | `4096` | Plaintext bytes encrypted as one unit; a multiple of `device_block_size`. Fixed at creation |
+| `shard_logical_size` | byte size | `"64GiB"` | Logical bytes per shard data file; a positive multiple of `crypto_unit_size`. Fixed at creation |
+
+### `[crypto]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `provider` | string | required | One of the [providers](#providers). Fixed at creation |
+| `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
+| `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
+| `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |
+| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error` |
+| `key` | credential reference | unset | The local providers' key, required by them ([credentials](#credentials-and-secrets)); its `name` is fixed at creation |
+| `capabilities` | table | required | |
+| `http` | table | unset | Required by `remote-http` |
+| `websocket` | table | unset | Required by `remote-websocket` |
+| `grpc` | table | unset | Required by `remote-grpc` |
+| `batch` | table | every key's default | |
+| `retry` | table | every key's default | |
+| `retry_budget` | table | every key's default | |
+| `circuit_breaker` | table | every key's default | |
+
+### `[crypto.capabilities]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `mode` | string | `"declared"` | Only `declared` is accepted ([capability declarations](#capability-declarations-and-checks)) |
+| `supported_plaintext_sizes` | array of integers | required | Must include `volume.crypto_unit_size + crypto.random_prefix_bytes` |
+| `max_ciphertext_size` | integer | required | The largest ciphertext the provider returns for one unit; at least the provider plaintext size (`volume.crypto_unit_size + crypto.random_prefix_bytes`), and 28 bytes more for `local-aes-gcm-siv`. Fixed at creation |
+| `stateless` | boolean | `true` | Reported with the provider's capabilities; nothing in this release depends on it |
+| `retry_safe` | boolean | `false` | Whether a request that may have been sent can be sent again: by a retry, a failover or a WebSocket resend ([WebSocket and gRPC contracts](#websocket-and-grpc-contracts)) |
+| `integrity` | string | `"none"` | `none`, `contractual`, or the legacy `verified`, which counts as `contractual` |
+| `context_binding` | string | `"none"` | Same values; a declaration requires the context on the wire ([validation rules](#validation-rules)) |
+| `replay_protection` | string | `"none"` | Same values |
+
+### `[crypto.batch]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `target_items` | integer | `64` | A batch is dispatched once it holds this many items; at most `max_items` |
+| `target_bytes` | byte size | `"256KiB"` | Or this many bytes; at most `max_bytes` |
+| `max_items` | integer | `128` | Items per provider call |
+| `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit |
+| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)) |
+
+### `[crypto.retry]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `strategy` | string | `"exponential-full-jitter"` | The only strategy |
+| `initial_delay` | duration | `"50ms"` | At most `max_delay`; also the spacing of an endpoint's attach probes |
+| `max_delay` | duration | `"5s"` | Ceiling of one backoff |
+
+### `[crypto.retry_budget]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `retry_ratio` | number | `0.20` | Retry tokens an endpoint earns per first attempt; finite and not negative |
+| `burst` | integer | `16` | Most tokens an endpoint holds |
+| `minimum_probe_rate` | rate | `"1/s"` | Retries allowed with no token left; in `(0, 1000]` per second |
+
+### `[crypto.circuit_breaker]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `failure_threshold` | integer | `8` | Consecutive failures that open an endpoint's circuit |
+| `open_initial` | duration | `"1s"` | How long a circuit first stays open; also the first revalidation delay of a quarantined endpoint. At most `open_max` |
+| `open_max` | duration | `"30s"` | Ceiling of the open time, which doubles after each failed probe |
+| `half_open_max_requests` | integer | `2` | Probe requests in flight while half open |
+| `success_threshold` | integer | `2` | Successful probes that close the circuit |
+
+### `[crypto.http]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `endpoint` | array of tables | `[]` | `remote-http` needs at least one |
+| `encrypt` | table | unset | Required by `remote-http`, as is `decrypt` ([remote HTTP mapping](#remote-http-mapping)) |
+| `decrypt` | table | unset | |
+| `tls` | table | unset | |
+| `timeout` | duration | unset: 10 s | Not zero; under 600 ms draws a warning |
+| `max_response_bytes` | byte size | unset: 8 MiB | Must hold the response to a full batch |
+
+### `[crypto.http.<operation>]`
+
+`<operation>` is `encrypt` or `decrypt`.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `method` | string | `"POST"` | `POST` or `PUT`, in any case |
+| `path` | string | required | Starts with `/`; appended to the endpoint URL's path |
+| `headers` | table | `{}` | Header name = string or credential reference; a sensitive name needs a reference ([credentials](#credentials-and-secrets)) |
+| `query` | table | `{}` | Parameter name = string; never a secret |
+| `body` | table | unset: a raw body | |
+| `response` | table | unset: a raw response | |
+
+### `[crypto.http.<operation>.body]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `type` | string | `"json"` | `json` or `raw` |
+| `fields` | table | `{}` | JSON pointer = field mapping, sent once per request (per item without `items_path`) |
+| `items_path` | string | unset | JSON pointer of the batch array; unset sends one item per request |
+| `item_fields` | table | `{}` | JSON pointer = field mapping, inside each batch element |
+
+### Field mappings
+
+The values of `body.fields` and `body.item_fields`, such as
+`{ source = "payload", encoding = "base64" }`.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `source` | string | required | One of the sources in the [remote HTTP mapping](#remote-http-mapping) |
+| `encoding` | string | unset: base64 | Only with `source = "payload"` |
+
+### `[crypto.http.<operation>.response]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `type` | string | `"json"` | `json` or `raw` |
+| `data_path` | string | unset | JSON pointer of the payload, in the response or in each batch element. A per-item JSON response needs it (without it every response is refused); unset in a batch, each element is the payload string itself |
+| `encoding` | string | unset: base64 | Encoding of the payload |
+| `items_path` | string | unset | JSON pointer of the batch array; required with a batch body |
+| `item_index_path` | string | unset | JSON pointer of the unit-index echo; required with a batch body |
+
+### `[crypto.websocket]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `endpoint` | array of tables | `[]` | `remote-websocket` needs at least one |
+| `tls` | table | unset | |
+| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens |
+| `max_frame_bytes` | byte size | unset: 8 MiB | Must hold a full batch |
+
+### `[crypto.grpc]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `endpoint` | array of tables | `[]` | `remote-grpc` needs at least one |
+| `tls` | table | unset | |
+| `timeout` | duration | unset: 10 s | Not zero |
+| `max_message_bytes` | byte size | unset: 4 MiB | Must hold a full batch |
+| `encrypt_path` | string | unset: `/maki.CryptoService/EncryptBatch` | Method path ([validation rules](#validation-rules)) |
+| `decrypt_path` | string | unset: `/maki.CryptoService/DecryptBatch` | |
+| `metadata` | table | `{}` | Key = string or credential reference; a sensitive key needs a reference |
+
+### `[[crypto.<transport>.endpoint]]`
+
+`<transport>` is `http`, `websocket` or `grpc`; each endpoint is one table of
+the array.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `name` | string | required | Unique within the transport |
+| `url` | string | required | A scheme the transport speaks; plaintext schemes only to loopback hosts |
+
+### `[crypto.<transport>.tls]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `ca_file` | path | unset | Certificates added to the host's and the compiled-in roots |
+| `client_cert_file` | path | unset | Client certificate (over HTTP, also a combined certificate and key) |
+| `client_key` | credential reference | unset | Client private key; WebSocket and gRPC require it with `client_cert_file` |
+| `server_name` | string | unset | Refused: put the certificate's name in the endpoint URL |
+
+### Credential references
+
+An inline table such as `{ source = "credential", name = "crypto-token" }`,
+used by `crypto.key`, `tls.client_key`, and HTTP header and gRPC metadata
+values ([credentials](#credentials-and-secrets)).
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `source` | string | required | `credential`, `file` or `env` (`keyring` is refused) |
+| `name` | string | required | The credential's name, or a `file` credential's absolute path |
+| `format` | string | unset | Header and metadata values only: a template with exactly one `{}` |
+
+### `[limits]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `max_active_callbacks` | integer | `64` | NBD requests admitted at once |
+| `max_plaintext_bytes` | byte size | `"128MiB"` | Plaintext of the admitted requests; must hold the largest request |
+| `max_ciphertext_bytes` | byte size | `"160MiB"` | Ciphertext queued in the decrypt lane |
+| `max_pending_crypto_items` | integer | `4096` | Items queued per lane |
+| `max_pending_crypto_bytes` | byte size | `"128MiB"` | Plaintext queued in the encrypt lane |
+| `max_crypto_inflight_batches` | integer | `32` | Batches in flight in each scheduler lane, and provider calls in flight across all endpoints |
+| `max_crypto_inflight_bytes` | byte size | `"32MiB"` | Bytes of the provider calls in flight across all endpoints |
+| `max_inflight_per_endpoint` | integer | `8` | Provider calls in flight to one endpoint |
+| `max_inflight_bytes_per_endpoint` | byte size | `"8MiB"` | Bytes in flight to one endpoint |
+| `max_journal_pending_bytes` | byte size | `"64MiB"` | See [journal bounds](#journal-bounds) |
+| `max_overlay_bytes` | byte size | `"256MiB"` | `0` disables it ([journal bounds](#journal-bounds)) |
+| `max_overlay_entries` | integer | `262144` | `0` disables it |
+
+None of the other limits may be `0`.
+
+### `[backing]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `root` | path | required | Absolute ([backing directory identity](#backing-directory-identity)) |
+| `rollback_protection` | table | unset | New volumes only ([rollback-protected backing](rollback-protection.md)) |
+| `slot_alignment` | integer | `512` | A power of two of at least 512. Fixed at creation |
+| `journal_segment_size` | byte size | `"256MiB"` | 4096 bytes to 1 GiB ([journal bounds](#journal-bounds)) |
+| `journal_max_bytes` | byte size | `"4GiB"` | At least twice `journal_segment_size` |
+| `checkpoint_reserve_bytes` | byte size | `"4GiB"` | Free-space headroom write admission keeps; the worker checkpoints early below it |
+| `journal_emergency_reserve_bytes` | byte size | `"1GiB"` | `0` turns write admission's free-space check off |
+
+### `[backing.rollback_protection]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `witness_root` | path | `""` | A local witness directory; set exactly one of it and `remote` |
+| `remote` | table | unset | A remote witness authority |
+| `capacity` | byte size | required | A positive multiple of 4096, at most 1 GiB, and more than `backing.checkpoint_reserve_bytes` plus `journal_emergency_reserve_bytes`, so their defaults (5 GiB together) must be lowered. Fixed at creation |
+
+### `[backing.rollback_protection.remote]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `address` | string | `""` | One numeric socket address; set exactly one of it and `addresses` |
+| `addresses` | array of strings | `[]` | 1 to 8 numeric socket addresses ([endpoint sets](#remote-witness-endpoint-sets)) |
+| `storage_identity` | UUID string | unset | Required with `addresses` |
+| `server_name` | string | required | Name the witness certificate is verified for |
+| `timeout_ms` | integer | required | Milliseconds, 1 to 60000, for the whole attempt sequence |
+| `ca_file` | path | required | |
+| `client_cert_file` | path | required | |
+| `client_key_file` | path | required | A secret file (`0600` or `0400`) |
+
+### `[cache]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `mode` | string | `"off"` | `off` or `read` ([read cache](#read-cache)) |
+| `max_bytes` | byte size | `"256MiB"` | Changeable while attached |
+| `ttl` | duration | `"30s"` | Changeable while attached |
+| `lock_memory` | boolean | `true` | Selects nothing; `true` is refused with `security.memory_lock_mode = "off"` |
+| `zeroize_on_evict` | boolean | `true` | Selects nothing: entries are always zeroized |
+| `verify_on_hit` | boolean | `false` | Re-reads and checks the ciphertext on every hit |
+
+### `[nbd]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `socket` | path | unset | When set, the listener nbdkit must have ([NBD request limits](#nbd-request-limits)) |
+| `device_block_size` | integer | unset: `volume.device_block_size` | Must equal it when set |
+| `minimum_io` | integer | `4096` | A power of two from `device_block_size` to 65536 |
+| `preferred_io` | integer | unset: `volume.crypto_unit_size`, at least `minimum_io` | At most 32 MiB |
+| `maximum_io` | byte size | `"1MiB"` | Largest piece of a request the engine takes at once; longer NBD requests are served in pieces |
+| `threads` | integer | `64` | Tokio worker threads, 1 to 256 |
+| `connections` | integer | `1` | Must be `1` |
+
+### `[control]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `socket` | path | unset: `/run/maki-control/<volume>/control.sock` | |
+| `group` | string | unset: the daemon's group | Group of the control socket ([control plane](operations.md#control-plane)) |
+
+### `[security]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `memory_lock_mode` | string | `"secure-buffers"` | `secure-buffers`, `all` or `off` ([security settings](#security-settings)) |
+| `disable_core_dump` | boolean | `true` | |
+| `madv_dontdump` | boolean | `true` | Refused when core dumps stay enabled |
+| `require_secure_swap_policy` | boolean | `false` | |
+| `memory_budget` | table | unset | |
+
+### `[security.memory_budget]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `max_bytes` | byte size | required | The service cgroup's `memory.max` ([measured memory budget](#measured-memory-budget)) |
+| `startup_headroom_bytes` | byte size | required | |
+| `required_memlock_bytes` | byte size | required | |
 
 ## Validate before use
 
