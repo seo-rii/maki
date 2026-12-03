@@ -722,7 +722,7 @@ def unpack(archive, directory, interrupted):
     return None
 
 
-def shard_corpora(shards, target, planned, interrupted=None):
+def shard_corpora(shards, target, planned, interrupted=None, receipts=None):
     """Unpack the archive of each of the `planned` shards of `target`, which
     the merge job downloads to shards/<shard_artifact>/SHARD_ARCHIVE, into
     the directory it was downloaded to, and remove each archive it unpacked:
@@ -737,10 +737,17 @@ def shard_corpora(shards, target, planned, interrupted=None):
     for shard in range(1, planned + 1):
         artifact = shard_artifact(target, shard)
         directory = Path(shards) / artifact
+        archive = directory / SHARD_ARCHIVE
+        receipt = receipts / artifact if receipts is not None else None
         if interrupted.is_set():
             why = "the merge was interrupted before it unpacked it"
+        elif (not archive.exists() and receipt is not None and receipt.is_file()
+              and receipt.read_text() == str(directory.resolve())):
+            why = None
         else:
-            why = unpack(directory / SHARD_ARCHIVE, directory, interrupted)
+            if receipt is not None:
+                receipt.unlink(missing_ok=True)
+            why = unpack(archive, directory, interrupted)
         corpus = directory / "shard" / "corpus"
         if why is None and not corpus.is_dir():
             why = f"{artifact}/{SHARD_ARCHIVE} holds no shard/corpus"
@@ -748,7 +755,13 @@ def shard_corpora(shards, target, planned, interrupted=None):
             # 2.4 s for 405,750 inputs here, within the 10 s an interrupt
             # leaves.
             inputs, size = files_in(corpus)
-            (directory / SHARD_ARCHIVE).unlink()
+            if archive.exists():
+                # Keep a receipt so a failed launch can retry from this
+                # extraction while still freeing each large archive promptly.
+                if receipt is not None:
+                    receipts.mkdir(exist_ok=True)
+                    receipt.write_text(str(directory.resolve()))
+                archive.unlink()
             sources.append({"shard": shard, "artifact": artifact, "path": corpus,
                             "inputs": inputs, "bytes": size})
         else:
@@ -780,11 +793,19 @@ def merge(binary, target, seeds, shards, out, planned, temp=None):
     previous = {sig: signal.signal(sig, lambda *_: interrupted.set())
                 for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        sources, unmerged = shard_corpora(shards, target, planned, interrupted)
+        receipts = out / ".unpacked-shards"
+        sources, unmerged = shard_corpora(shards, target, planned, interrupted, receipts)
         with snapshot_binary(binary, out) as executable:
-            return merge_and_record(executable, target, seeds, out, corpus, sources, unmerged, planned,
-                                    limits, environment, merge_temp, interrupted)
+            record = merge_and_record(executable, target, seeds, out, corpus, sources, unmerged, planned,
+                                      limits, environment, merge_temp, interrupted)
+        shutil.rmtree(receipts, ignore_errors=True)
+        return record
+    except OSError:
+        if not any(corpus.iterdir()):
+            corpus.rmdir()
+        raise
     finally:
+        shutil.rmtree(merge_temp, ignore_errors=True)
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
@@ -800,7 +821,6 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     if not interrupted.is_set():
         measured = run_group([str(binary), "-runs=0", *limits, str(corpus)],
                              out / "coverage.log", environment, interrupted)
-    shutil.rmtree(merge_temp, ignore_errors=True)
     with (out / "merge.log").open(errors="replace") as lines:
         attempts = sum(1 for line in lines if MERGE_ATTEMPT.match(line))
     with (out / "coverage.log").open(errors="replace") as lines:
