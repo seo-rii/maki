@@ -1332,6 +1332,13 @@ impl Engine {
     /// plaintext admission budget, each with its own admission and unit
     /// locks. FUA applies to the last chunk, whose journal sync also makes
     /// every earlier chunk durable (R5-010).
+    ///
+    /// Shards with no data file and no overlay record in the range hold
+    /// only holes, which a trim leaves as they are: they are found under one
+    /// volume read guard and skipped without unit locks, admission bytes or
+    /// a journal pass, so a trim of a mostly empty volume takes one step per
+    /// empty shard, not one per unit. When the range ends in such a shard,
+    /// FUA syncs the journal on its own.
     pub async fn trim(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Trim, fua, self.trim_inner(offset, len, fua))
             .await
@@ -1363,13 +1370,58 @@ impl Engine {
             .max_request_bytes
             .min(self.inner.admission.max_bytes());
         let per_chunk = (chunk_bytes / unit_size).max(1);
-        let mut start = first;
-        while start < end {
-            let stop = start.saturating_add(per_chunk).min(end);
-            self.trim_units(start, stop, fua && stop == end).await?;
-            start = stop;
+        let spans = self.trim_spans(first, end).await?;
+        for &(span_first, span_end) in &spans {
+            let mut start = span_first;
+            while start < span_end {
+                let stop = start.saturating_add(per_chunk).min(span_end);
+                self.trim_units(start, stop, fua && stop == end).await?;
+                start = stop;
+            }
+        }
+        if fua && spans.last().is_none_or(|&(_, span_end)| span_end != end) {
+            self.flush_inner(true).await?;
         }
         Ok(())
+    }
+
+    /// The ascending, disjoint spans of `first..end` a trim must classify
+    /// unit by unit: the parts of shards that have a data file or an overlay
+    /// record in the range. Every other unit reads as zeros and has nothing
+    /// a trim could release (the per-unit probe of such a unit finds no slot
+    /// and no record), as the read path's `is_unmaterialized` shortcut
+    /// already relies on. The snapshot is confirmed fresh once before its
+    /// guard is released; a write racing a skipped unit is a concurrent
+    /// request, ordered after the trim.
+    async fn trim_spans(&self, first: u64, end: u64) -> Result<Vec<(u64, u64)>, CoreError> {
+        let admission = self.inner.admission.acquire(0).await?;
+        let volume = self.inner.read_volume().await?;
+        let per_shard = self.inner.geometry.units_per_shard();
+        storage_task(move || {
+            let _admission = admission;
+            let mut spans: Vec<(u64, u64)> = Vec::new();
+            let mut skipped = false;
+            let mut start = first;
+            while start < end {
+                let stop = (start / per_shard)
+                    .saturating_add(1)
+                    .saturating_mul(per_shard)
+                    .min(end);
+                if volume.is_unmaterialized_span(start, stop) {
+                    skipped = true;
+                } else if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
+                    span.1 = stop;
+                } else {
+                    spans.push((start, stop));
+                }
+                start = stop;
+            }
+            if skipped {
+                volume.check_freshness()?;
+            }
+            Ok::<_, CoreError>(spans)
+        })
+        .await?
     }
 
     /// Journal tombstones for the whole units `first..end`.
@@ -1411,17 +1463,22 @@ impl Engine {
             let (_admission, _guards) = (admission, guards);
             let mut ticket: Option<ReclaimTicket> = None;
             let mut reclaims = 0;
+            // A tombstone batch's classification survives a queued or
+            // reclaiming pass (see `classify_tombstones`).
+            let mut probes: Option<Vec<DiscardProbe>> = None;
             loop {
                 let mut volume = engine.inner.write_volume().await?;
                 let io_engine = engine.clone();
                 let io_admission = _admission.clone();
                 let io_guards = _guards.clone();
                 let mut io_ticket = ticket.take();
-                let (outcome, next_cts, io_ticket) = storage_task(move || {
+                let mut io_probes = probes.take();
+                let (outcome, next_cts, io_ticket, io_probes) = storage_task(move || {
                     let (_admission, _guards) = (io_admission, io_guards);
                     let outcome = io_engine.journal_request(
                         &mut volume,
                         &mut cts,
+                        &mut io_probes,
                         fua,
                         &mut io_ticket,
                         reclaims,
@@ -1434,11 +1491,12 @@ impl Engine {
                     {
                         io_engine.inner.checkpoint_notify.notify_one();
                     }
-                    (outcome, cts, io_ticket)
+                    (outcome, cts, io_ticket, io_probes)
                 })
                 .await?;
                 cts = next_cts;
                 ticket = io_ticket;
+                probes = io_probes;
                 match outcome? {
                     Admission::Admit => return Ok(()),
                     Admission::Queue => {
@@ -1466,35 +1524,17 @@ impl Engine {
     fn journal_request(
         &self,
         volume: &mut Volume,
-        cts: &mut [CiphertextUnit],
+        cts: &mut Vec<CiphertextUnit>,
+        probes: &mut Option<Vec<DiscardProbe>>,
         fua: bool,
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
-        // Already-zero trim hints must not reserve storage or consume journal
-        // capacity. All records in a request are either writes or tombstones.
-        // Only a slot that proves the unit unwritten skips it: no payload is
-        // verified, and a damaged unit is retired by its tombstone instead
-        // of failing the discard with EIO (R5-012).
-        let mut filtered = Vec::new();
-        let mut recheck = false;
-        let cts = if cts.first().is_some_and(|ct| ct.data.is_empty()) {
-            for ct in cts.iter() {
-                match volume.reclaim_unwritten(ct.unit_index)? {
-                    DiscardProbe::Unwritten => continue,
-                    DiscardProbe::Written => {}
-                    // A transient read failure may have hidden a hole. Retry
-                    // classification on this batch before publishing its records.
-                    DiscardProbe::Unreadable => recheck = true,
-                }
-                filtered.push(CiphertextUnit {
-                    unit_index: ct.unit_index,
-                    data: Vec::new(),
-                });
-            }
-            filtered.as_mut_slice()
+        // All records in a request are either writes or tombstones.
+        let recheck = if probes.is_some() || cts.first().is_some_and(|ct| ct.data.is_empty()) {
+            Self::classify_tombstones(volume, cts, probes)?
         } else {
-            cts
+            false
         };
         if !cts.is_empty() {
             match self.admit_journal(volume, cts, ticket, reclaims)? {
@@ -1552,6 +1592,43 @@ impl Engine {
                 .record(self.inner.clock.now().saturating_sub(started));
         }
         Ok(Admission::Admit)
+    }
+
+    /// Drop the units of a tombstone batch that are already zero: an
+    /// already-zero trim hint must not reserve storage or consume journal
+    /// capacity. Only a slot that proves the unit unwritten skips it: no
+    /// payload is verified, and a damaged unit is retired by its tombstone
+    /// instead of failing the discard with EIO (R5-012). Returns whether a
+    /// kept unit could not be read, so its records re-probe at append.
+    ///
+    /// `probes` holds the class of each unit still in `cts` and lets a
+    /// later pass of the same request (after [`Admission::Queue`] or
+    /// [`Admission::Reclaim`]) skip the slot reads: the request holds its
+    /// units' locks throughout, so no write can turn a hole into a written
+    /// unit in between, and a checkpoint only moves a version into its slot
+    /// or a tombstone onto its discard bit, which keeps each class. Only
+    /// units that could not be read are probed again.
+    fn classify_tombstones(
+        volume: &mut Volume,
+        cts: &mut Vec<CiphertextUnit>,
+        probes: &mut Option<Vec<DiscardProbe>>,
+    ) -> Result<bool, CoreError> {
+        let classes = probes.get_or_insert_with(|| {
+            // A unit never probed is probed like an unreadable one.
+            cts.iter().map(|_| DiscardProbe::Unreadable).collect()
+        });
+        debug_assert_eq!(classes.len(), cts.len());
+        for (ct, class) in cts.iter().zip(classes.iter_mut()) {
+            if *class == DiscardProbe::Unreadable {
+                *class = volume.reclaim_unwritten(ct.unit_index)?;
+            }
+        }
+        let mut keep = classes
+            .iter()
+            .map(|class| *class != DiscardProbe::Unwritten);
+        cts.retain(|_| keep.next().unwrap_or(true));
+        classes.retain(|class| *class != DiscardProbe::Unwritten);
+        Ok(classes.contains(&DiscardProbe::Unreadable))
     }
 
     /// Journal admission for one request (SPEC §30 "journal queue"; review
