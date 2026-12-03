@@ -161,6 +161,7 @@ pub(super) fn capture(command: &mut Command, mut policy: Policy) -> io::Result<O
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == -1 {
         return Err(io::Error::last_os_error());
     }
+    reap_children_ourselves()?;
     let started = Instant::now();
     let mut child = command
         .process_group(0)
@@ -198,6 +199,33 @@ pub(super) fn capture(command: &mut Command, mut policy: Policy) -> io::Result<O
             result
         }
     }
+}
+
+/// Leave exited commands for this process to reap. An ignored SIGCHLD
+/// survives exec, so a caller can hand one down (a wrapper that ignores it
+/// and runs the helper directly, through sudo or through bash), and so does
+/// `SA_NOCLDWAIT`. With either the kernel reaps each command when it exits:
+/// waiting for it fails with ECHILD, a command that succeeded was reported
+/// failed after it ran, and the cleanup then signalled a process group whose
+/// leader was gone. Nothing in the helper uses SIGCHLD otherwise, so an
+/// ignored one becomes the default (which discards the signal too), and a
+/// handler, if any, is kept without the flag.
+fn reap_children_ourselves() -> io::Result<()> {
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut current) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if current.sa_sigaction != libc::SIG_IGN && current.sa_flags & libc::SA_NOCLDWAIT == 0 {
+        return Ok(());
+    }
+    if current.sa_sigaction == libc::SIG_IGN {
+        current.sa_sigaction = libc::SIG_DFL;
+    }
+    current.sa_flags &= !libc::SA_NOCLDWAIT;
+    if unsafe { libc::sigaction(libc::SIGCHLD, &current, std::ptr::null_mut()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {

@@ -175,6 +175,32 @@ fn ordinary_exit_status_and_captured_output_are_preserved() {
     fixture.assert_reaped("parent");
 }
 
+/// A caller can hand the helper an ignored SIGCHLD through exec (a wrapper
+/// that ignores it and runs `maki-attach` directly, through sudo or through
+/// bash). The kernel then reaps every exited command itself, so waiting for
+/// one fails with ECHILD: a command that succeeded was reported failed and
+/// its process group signalled although nothing of it was left.
+#[test]
+fn an_inherited_ignored_sigchld_does_not_fail_a_command_that_succeeded() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command("ignored-sigchld");
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGCHLD, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "subprocess fixture, invoked explicitly by the command tests"]
 fn child_fixture() {
@@ -206,6 +232,24 @@ fn child_fixture() {
             let child = descendant.spawn().unwrap();
             std::fs::write(directory.join("descendant"), child.id().to_string()).unwrap();
         }
+        "ignored-sigchld" => {
+            // The precondition: this process started with SIGCHLD ignored.
+            let mut inherited: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut inherited) },
+                0
+            );
+            assert_eq!(inherited.sa_sigaction, libc::SIG_IGN);
+            let patient = Policy {
+                timeout: Duration::from_secs(2),
+                ..policy()
+            };
+            let output = capture(&mut Command::new("/bin/true"), patient)
+                .expect("a command that succeeded is reported as such");
+            assert!(output.status.success());
+            let output = capture(&mut fixture_failure(), patient).unwrap();
+            assert_eq!(output.status.code(), Some(3));
+        }
         "failure" => {
             println!("fixture stdout");
             eprintln!("fixture stderr");
@@ -214,6 +258,13 @@ fn child_fixture() {
         _ => panic!("unknown fixture scenario"),
     }
     std::process::exit(0);
+}
+
+/// A command that exits with status 3 and writes nothing.
+fn fixture_failure() -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "exit 3"]);
+    command
 }
 
 /// A step the helper runs itself (the NBD connect and disconnect) ends at the

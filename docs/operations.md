@@ -914,8 +914,10 @@ Execution (Linux, root) then:
 4. verifies the mount identity (including `nosuid` and `nodev`) from `/proc/self/mountinfo`, `blkid`, sysfs NBD
    state, the sentinel, and a read/write probe (the mount root belongs to the
    workload: the sentinel is opened without following symlinks and read to a
-   4 KiB bound, the probe file is created exclusively under an unpredictable
-   name, so nothing planted there can make root overwrite or block). A
+   4 KiB bound, and the probe file is unnamed (`O_TMPFILE`), so nothing
+   planted there can make root overwrite or block). A new sentinel is staged
+   as an unnamed file too and linked under its name once synced, so a helper
+   killed during either leaves no file of its own in the mount root. A
    failed probe names its cause (`read/write probe failed: No space left on
    device (os error 28)`); a filesystem without a free block cannot pass it,
    see [a full filesystem](#a-full-filesystem-cannot-be-attached);
