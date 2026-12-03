@@ -418,6 +418,15 @@ class StopTogether(unittest.TestCase):
         self.assertFalse([event for event in self.events if event[0] == "journalctl"
                           and "UNIT=maki-attach@stop2.service" in event])
 
+    def test_mount_table_diagnostic_is_inconclusive_even_with_exit_one(self):
+        host = self.host
+        def inconclusive(argv, **options):
+            if argv[0] == "findmnt":
+                return subprocess.CompletedProcess(argv, 1, stderr=b"cannot read mount table")
+            return host(argv, **options)
+        with mock.patch.object(self, "host", inconclusive), self.assertRaisesRegex(RuntimeError, "findmnt exited 1"):
+            self.stop()
+
     def test_an_inconclusive_mount_query_fails_the_stop_validation(self):
         host = self.host
         def inconclusive(argv, **options):
