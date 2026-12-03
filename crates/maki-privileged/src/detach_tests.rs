@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     fn observe(&self, mounts: &str) -> io::Result<DetachObservation> {
-        observe(&self.record, mounts.as_bytes(), &self.root.join("sys"))
+        observe_kernel(&self.record, mounts.as_bytes(), &self.root.join("sys"))
     }
 
     fn partition(&self) {
@@ -267,7 +267,7 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     // An unrelated mount whose path, source and type are not UTF-8 neither
     // fails the observation nor hides the volume.
     let foreign = b"42 25 0:61 / /home/user/fuse-\xff rw,nosuid,nodev - fuse.\xfe \xfd rw\n";
-    let observed = observe(
+    let observed = observe_kernel(
         &fixture.record,
         &[foreign, volume.as_slice()].concat(),
         &sys,
@@ -276,7 +276,7 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     assert!(observed.mounted && !observed.nested && observed.nbd_in_use);
     // The volume is identified by device number, not by its source text.
     assert!(
-        observe(
+        observe_kernel(
             &fixture.record,
             &record("253:0", mountpoint, b"/dev/\xff"),
             &sys
@@ -288,14 +288,22 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     std::fs::remove_dir_all(fixture.root.join("sys/dm-0")).unwrap();
     std::fs::remove_file(fixture.root.join("sys/nbd3/holders/dm-0")).unwrap();
     let direct = record("43:3", b"/srv/\xff", b"/dev/nbd3");
-    assert!(observe(&fixture.record, &direct, &sys).unwrap().nbd_in_use);
+    assert!(
+        observe_kernel(&fixture.record, &direct, &sys)
+            .unwrap()
+            .nbd_in_use
+    );
 
     // A non-UTF-8 name below the mountpoint is nested; one that only shares
     // its text prefix is a sibling.
     let below = record("0:62", &[mountpoint, b"/\xff"].concat(), b"tmpfs");
-    assert!(observe(&fixture.record, &below, &sys).unwrap().nested);
+    assert!(
+        observe_kernel(&fixture.record, &below, &sys)
+            .unwrap()
+            .nested
+    );
     let sibling = record("0:62", &[mountpoint, b"\xff"].concat(), b"tmpfs");
-    let observed = observe(&fixture.record, &sibling, &sys).unwrap();
+    let observed = observe_kernel(&fixture.record, &sibling, &sys).unwrap();
     assert!(!observed.nested && !observed.mounted);
 
     // A replacement character in the configured path never stands for an
@@ -303,7 +311,7 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     let configured = format!("{}\u{fffd}", fixture.record.attachment.mountpoint);
     fixture.record.attachment.mountpoint = configured;
     let lookalike = record("0:62", &[mountpoint, b"\xff"].concat(), b"tmpfs");
-    let observed = observe(&fixture.record, &lookalike, &sys).unwrap();
+    let observed = observe_kernel(&fixture.record, &lookalike, &sys).unwrap();
     assert!(!observed.mounted && !observed.nested);
 }
 

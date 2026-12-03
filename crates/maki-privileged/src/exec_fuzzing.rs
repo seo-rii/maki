@@ -519,7 +519,7 @@ impl Drop for Tree {
 
 fn read(reader: u8, mounts: &[u8], sysfs: &Path) -> bool {
     match reader {
-        OBSERVE => match crate::detach::observe(&record(false), mounts, sysfs) {
+        OBSERVE => match crate::detach::observe_kernel(&record(false), mounts, sysfs) {
             Ok(observed) => {
                 assert!(!observed.writable || observed.mounted, "{observed:?}");
                 true

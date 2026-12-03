@@ -166,7 +166,7 @@ impl AttachConfig {
         let lv = &request.lv_name;
         // Device mapper reserves one of its 128 name bytes for NUL. LVM joins
         // the VG and LV with a hyphen and doubles every hyphen in either name.
-        let mapper_name = format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"));
+        let mapper_name = crate::probe::mapper_name(vg, lv);
         if mapper_name.len() > 127 {
             return Err(ConfigError::Invalid(
                 "vg_name and lv_name exceed the 127-byte device-mapper name limit".into(),

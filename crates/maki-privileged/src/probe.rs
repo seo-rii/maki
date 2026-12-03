@@ -220,6 +220,13 @@ pub fn parse_mountinfo(text: &(impl AsRef<[u8]> + ?Sized), mountpoint: &str) -> 
     found
 }
 
+/// The device-mapper name LVM gives LV `lv` of VG `vg`: the two names
+/// joined by a hyphen, every hyphen in either doubled, so the first single
+/// hyphen ends the VG name.
+pub(crate) fn mapper_name(vg: &str, lv: &str) -> String {
+    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
+}
+
 /// Index of a `/dev/nbdN` device.
 pub fn nbd_index(device: &str) -> Option<u32> {
     // Canonical spelling only (`/dev/nbd1`, never `/dev/nbd01` or `+1`):
