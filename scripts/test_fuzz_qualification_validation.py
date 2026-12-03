@@ -666,6 +666,12 @@ class Run(Fixture):
         self.assertEqual(self.calls_made(), [])
         self.assertFalse((self.root / "shard").exists())
 
+    def test_run_refuses_nonpositive_or_nonfinite_time_budgets(self):
+        for cpu, wall in ((0, 1), (1, 0), (-1, 1), (float("nan"), 1), (1, float("inf"))):
+            with self.subTest(cpu=cpu, wall=wall), self.assertRaises(SystemExit):
+                self.run_shard(workers=1, cpu_seconds=cpu, wall_seconds=wall)
+        self.assertEqual(self.calls_made(), [])
+
     def test_a_shard_without_seeds_is_refused(self):
         empty = self.root / "empty"
         empty.mkdir()
