@@ -603,7 +603,7 @@ async fn attach_still_refuses_an_endpoint_after_a_generic_refusal() {
             "the second endpoint answers the tamper probe with a 421",
             None,
             Some(Refuse::TamperProbe),
-            "unsupported: endpoint \"ep1\" failed its self-test: provider fatal: integrity \
+            "endpoint \"ep1\" failed its self-test: provider fatal: integrity \
              self-test: the negative probe was rejected with a NonRetryableRequest-class error, \
              not a definitive integrity failure — the capability is not proven; attach refused",
         ),

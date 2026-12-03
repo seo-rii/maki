@@ -203,3 +203,50 @@ async fn canary_loss_on_a_pristine_volume_is_a_warning() {
         detach(attach(&backing).await.unwrap()).await;
     }
 }
+
+/// A canary copy is bounded by the volume's geometry: one unit's ciphertext.
+/// A CRC-valid copy far longer than that (well under the record type's own
+/// cap) is an invalid copy to the deep check and to attach alike, which
+/// read it, decoded it and compared it before.
+#[tokio::test]
+async fn a_canary_longer_than_the_geometry_allows_is_an_invalid_copy() {
+    use maki_format::canary::{key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
+
+    let backing: Arc<dyn Backing> = Arc::new(MemBacking::new());
+    let superblock = superblock();
+    init::create_volume_with_discard(backing.as_ref(), superblock.clone()).unwrap();
+    detach(attach(&backing).await.unwrap()).await;
+
+    let oversized = KeyCanary {
+        generation: 40,
+        volume_uuid: superblock.volume_uuid,
+        unit_index: CANARY_UNIT_INDEX,
+        ciphertext: vec![0x5a; superblock.geometry.max_ciphertext_size as usize + 8192],
+    }
+    .encode();
+    for path in [layout::KEY_CANARY_A, layout::KEY_CANARY_B] {
+        let file = backing.open(path, true).unwrap();
+        file.set_len(oversized.len() as u64).unwrap();
+        file.write_at(0, &oversized).unwrap();
+        file.sync_data().unwrap();
+    }
+
+    let report = deep_check(backing.clone(), 256 << 20).unwrap();
+    let (errors, warnings) = canary_lines(&report);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("no copy validates")),
+        "{warnings:?} (info {:?})",
+        report.info
+    );
+
+    // A pristine volume binds a new canary in its place.
+    detach(attach(&backing).await.unwrap()).await;
+    let canary = key_canary_store(&superblock.geometry)
+        .load::<KeyCanary>(backing.as_ref())
+        .unwrap()
+        .expect("attach bound a new canary");
+    assert!(canary.ciphertext.len() <= superblock.geometry.max_ciphertext_size as usize);
+}

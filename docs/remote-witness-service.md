@@ -15,9 +15,21 @@ and [the protocol design](rollback-protection-design.md). This page describes
 executable setup and operator procedures. It does not report a production
 deployment or an external qualification campaign.
 
+The Debian and RPM packages hold only the client side: `maki volume witness`,
+`takeover` and `restore`, and the `[backing.rollback_protection.remote]`
+backing. They do not contain the `maki-witness` server, and nothing in them
+provides its service account, state directory, systemd unit or manual page.
+Build the server from the source archive of the release whose clients it will
+serve (`maki-<tag>-source.tar.gz`, see
+[rebuilding from a published source archive](releasing.md#rebuilding-from-a-published-source-archive)),
+so that both ends speak the same
+[authority protocol](#authority-protocol-compatibility), and provision its
+account, directories, hardening and restart policy yourself.
+
 ## Initialize a local authority
 
-Build the binary with `cargo build --release --locked -p maki-witness-cli`.
+Build the binary with `cargo build --release --locked -p maki-witness-cli`
+from that source (it is not packaged).
 Initialize one authority directory with a fresh, nonzero storage-identity UUID.
 This identity differs from the inner volume superblock UUID. Run it as the
 service account that will serve the authority (`maki-witness` here), below a
@@ -120,9 +132,9 @@ maki-witness serve /etc/maki-witness/server.toml
 ```
 
 Readiness follows credential validation, durable state open and socket bind.
-The line includes the actual listening address. Service-manager integration,
-network policy and independently managed persistent storage are operator
-provisioning steps.
+The line includes the actual listening address. Service-manager integration
+(no unit is shipped), network policy and independently managed persistent
+storage are operator provisioning steps.
 
 ### Server log
 
@@ -322,12 +334,18 @@ root. `takeover`, `restore` and `resume-enrollment` need the administrator
 configuration: run them as root; they create the new writer namespace for the
 daemon user that owns the backing root
 ([below](#snapshot-takeover-and-restore)). Certificates and CA bundles may have
-any owner. The key loader accepts one
+any owner, but one that others may write is refused, and one its group may
+write is read with a warning. The key loader accepts one
 unencrypted PKCS#8, PKCS#1 RSA or SEC1 EC PEM block. Encrypted keys, bag
 attributes, extra blocks and trailing non-whitespace text are refused.
 Private-key PEM, base64 scratch and decoded DER are erased on drop; the pinned
 rustls/ring path owns the signer. Certificate bundles cannot contain private
 keys. Use absolute paths to avoid service-manager working-directory ambiguity.
+A file that cannot be used is named in the refusal with its role and path
+(`configuration`, `TLS CA bundle`, `TLS certificate`, `TLS private key`,
+`state_dir`, and `listen` for an address that cannot be bound), and a
+symlinked configuration or private key is refused as a symbolic link; `maki`
+puts `[backing.rollback_protection.remote]` before the client's refusal.
 
 The nbdkit process's opt-in memory admission policy is separate from the witness
 service. Choose service-manager memory and locked-memory limits for the
@@ -389,7 +407,13 @@ credentials. Do not copy or rewrite an authority record, clear its active claim,
 reuse its identity, or convert a backing snapshot into fresh enrollment. A
 new frontend refuses legacy state before binding its listener. Upgrade every
 frontend and client for a given destination together; mixed wire versions do not
-silently downgrade.
+silently downgrade. A frontend answers a request of another wire version, or
+one whose envelope has a field it does not know, with a refusal bound to the
+request's id (`invalid_request`, or a denial for a certificate the allow-list
+does not name) and logs the refusal, instead of closing the connection,
+which looks like an outage. A client of this release reports either answer as
+final and does not try the other frontends; one of another release receives
+an answer in a version it does not read.
 
 ## Configure frontend failover
 
@@ -488,10 +512,13 @@ writer first, or take over one that stopped without releasing it. It then
 durably writes the bounded canonical `snapshot.json` descriptor and prints it
 as JSON. Keep its approved
 root in a separate independently controlled record. A root stored next to the
-backup is not its own approval. JSON roots are arrays of 32 bytes; convert them
-to lower-case hexadecimal for the commands below. In Python a reviewed current
-root is `bytes(record["current"]["anchor"]["root"]).hex()`; a snapshot root is
-`bytes(descriptor["anchor"]["root"]).hex()`.
+backup is not its own approval. In the JSON, roots and identities are arrays
+of bytes; the commands below take them in another form, which `snapshot` and
+`maki volume witness` print on stderr after the JSON: `snapshot` prints
+`info: snapshot root <hex>`, and `witness` prints
+`info: fence <fence>, current root <hex>, storage identity <uuid>` (`current
+root none` for an authority that was never activated). Roots are 64
+lower-case hexadecimal characters, the storage identity a hyphenated UUID.
 
 Takeover and restore fence whichever writer currently holds the authority,
 a healthy one included: its next commit is refused and its mounted filesystem
@@ -529,7 +556,13 @@ namespace, activates its higher fence, and releases the temporary session.
 The previous session fails freshness checks. The command reports success after
 an authority read confirms the released new session. A concurrent new claim can
 cause confirmation failure even when the transition completed; inspect before
-proceeding.
+proceeding. A release the authority does not answer is sent once more; if that
+fails too, takeover and restore fail with `the takeover completed, but the
+release of its writer session at the remote witness failed: <cause>` (or `the
+restore completed, ...`). The transition stands and must not be approved
+again: inspect the authority with `maki volume witness`, and once you have
+confirmed that the active writer it names is the command's own, which no
+process holds any more, take it over with the fence and root it prints.
 
 A restore cannot be undone from the backing root. Once the restored state is
 activated, the automatic GC pass ([below](#retire-old-writer-namespaces))
@@ -592,9 +625,9 @@ including one containing a foreign namespace left by an earlier faulty restore.
 An initialized descriptor can never be cleared through enrollment recovery,
 including when its activation reply was lost. If authority inspection shows
 `current = null`, preserve the failed backing and review its exact fence,
-storage identity and original configuration capacity. In Python, after
-`import uuid`, format the inspected identity as
-`str(uuid.UUID(bytes=bytes(record["identity"])))`. Then use administrator
+storage identity and original configuration capacity. `maki volume witness`
+prints the fence and the storage identity, as a UUID, on stderr
+([above](#snapshot-takeover-and-restore)). Then use administrator
 credentials:
 
 ```sh

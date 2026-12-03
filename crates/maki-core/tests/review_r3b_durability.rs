@@ -289,63 +289,9 @@ fn image(unit: u64, stamp: u32) -> Vec<u8> {
     v
 }
 
-/// Values a failed (unacknowledged) write may have left in a unit. Such a
-/// write is journaled and published, so it may surface, but only until a
-/// later write to the unit supersedes it (TEST-005): a live read must show
-/// the newer acknowledged write, and after a crash the older value is
-/// acceptable only while that newer write is not yet durable.
-#[derive(Default)]
-struct Maybe {
-    /// What a live read may show instead of the model's value.
-    live: BTreeMap<u64, BTreeSet<Vec<u8>>>,
-    /// What recovery may show instead of the model's value.
-    crash: BTreeMap<u64, BTreeSet<Vec<u8>>>,
-    /// Units acknowledged after their last failed write, not yet durable:
-    /// the next successful barrier retires their `crash` values.
-    superseded: BTreeSet<u64>,
-}
-
-impl Maybe {
-    fn failed(&mut self, unit: u64, value: Vec<u8>) {
-        self.live.entry(unit).or_default().insert(value.clone());
-        self.crash.entry(unit).or_default().insert(value);
-        self.superseded.remove(&unit);
-    }
-
-    fn acknowledged(&mut self, unit: u64, fua: bool) {
-        self.live.remove(&unit);
-        if fua {
-            self.crash.remove(&unit);
-            self.superseded.remove(&unit);
-        } else if self.crash.contains_key(&unit) {
-            self.superseded.insert(unit);
-        }
-    }
-
-    fn flushed(&mut self) {
-        for unit in std::mem::take(&mut self.superseded) {
-            self.crash.remove(&unit);
-        }
-    }
-
-    fn live_may_show(&self, unit: u64, value: &[u8]) -> bool {
-        self.live.get(&unit).is_some_and(|set| set.contains(value))
-    }
-
-    fn crash_may_show(&self, unit: u64, value: &[u8]) -> bool {
-        self.crash.get(&unit).is_some_and(|set| set.contains(value))
-    }
-
-    /// Recovery read the unit: what it showed is the new durable state.
-    fn settled(&mut self, unit: u64) {
-        self.live.remove(&unit);
-        self.crash.remove(&unit);
-        self.superseded.remove(&unit);
-    }
-}
-
 /// Compare every unit after a recovery against the oracle and adopt what
-/// was observed as the new durable state.
+/// was observed as the new durable state. The oracle accepts a failed write
+/// until a newer write to its unit is durable (TEST-005).
 ///
 /// With `exact` (a plain restart with no injected fault) every unit must read
 /// its newest acknowledged value, flushed or not: the page cache keeps the
@@ -357,7 +303,6 @@ impl Maybe {
 async fn check_all(
     engine: &Engine,
     model: &mut ReferenceBlockModel,
-    maybe: &mut Maybe,
     exact: bool,
     what: &str,
     history: &str,
@@ -369,6 +314,12 @@ async fn check_all(
         stats.checkpoint_sequence,
         stats.durable_sequence
     );
+    let newest: Vec<Vec<u8>> = if exact {
+        (0..DEVICE_UNITS).map(|unit| model.read(unit)).collect()
+    } else {
+        Vec::new()
+    };
+    model.crash();
     for unit in 0..DEVICE_UNITS {
         // No damage is injected in these sweeps: every unit must be readable.
         let actual = match engine.read(off(unit), UNIT as usize).await {
@@ -376,62 +327,14 @@ async fn check_all(
             Err(e) => panic!("{what}: unit {unit}: read failed: {e}\n{history}"),
         };
         assert!(
-            !exact || actual == model.read(unit),
+            !exact || actual == newest[unit as usize],
             "{what}: unit {unit} does not read its newest acknowledged write after a plain \
              restart\n{history}"
         );
         if let Err(violation) = model.crash_adopt(unit, &actual) {
-            // An unacknowledged write may or may not have landed; anything
-            // else is a durability violation.
-            let landed = maybe.crash_may_show(unit, &actual);
-            assert!(landed, "{what}: {violation}\n{history}");
-            model.write_fua(unit, &actual);
+            panic!("{what}: {violation}\n{history}");
         }
-        maybe.settled(unit);
     }
-}
-
-/// The sweeps' own oracle (TEST-005): a failed write stops being an
-/// acceptable outcome once a newer write to the unit is acknowledged (live)
-/// or durable (after a crash), and stays one while no newer write is.
-#[test]
-fn a_superseded_failed_write_is_no_longer_an_acceptable_outcome() {
-    let (failed, newer) = (vec![1u8], vec![2u8]);
-    let mut maybe = Maybe::default();
-    maybe.failed(7, failed.clone());
-    assert!(maybe.live_may_show(7, &failed) && maybe.crash_may_show(7, &failed));
-    maybe.acknowledged(7, false);
-    assert!(
-        !maybe.live_may_show(7, &failed),
-        "live view showed a stale write"
-    );
-    assert!(
-        maybe.crash_may_show(7, &failed),
-        "the newer write is not durable yet"
-    );
-    maybe.flushed();
-    assert!(
-        !maybe.crash_may_show(7, &failed),
-        "a FLUSH made the newer write durable"
-    );
-
-    let mut maybe = Maybe::default();
-    maybe.failed(7, failed.clone());
-    maybe.acknowledged(7, true);
-    assert!(
-        !maybe.crash_may_show(7, &failed),
-        "a FUA write is durable at once"
-    );
-
-    let mut maybe = Maybe::default();
-    maybe.failed(7, failed.clone());
-    maybe.acknowledged(7, false);
-    maybe.failed(7, newer.clone());
-    maybe.flushed();
-    assert!(
-        maybe.crash_may_show(7, &failed) && maybe.crash_may_show(7, &newer),
-        "a failed write after the acknowledged one keeps both possible"
-    );
 }
 
 struct Cycle {
@@ -471,7 +374,6 @@ async fn sweep_verbose(
     let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x9E37_79B9).wrapping_add(0x1234));
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
     let mut model = ReferenceBlockModel::new(UNIT as usize, DEVICE_UNITS);
-    let mut maybe = Maybe::default();
     let mut stamp: u32 = 0;
     let mut trace = Trace::default();
     let segment = segment_for(seed, UNIT);
@@ -523,7 +425,6 @@ async fn sweep_verbose(
                                 } else {
                                     model.write(u, &image(u, stamp));
                                 }
-                                maybe.acknowledged(u, fua);
                             }
                         }
                         Err(e) => {
@@ -536,7 +437,7 @@ async fn sweep_verbose(
                                 "seed {seed}: unexpected error class {e}"
                             );
                             for u in first..first + count {
-                                maybe.failed(u, image(u, stamp));
+                                model.write_failed(u, &image(u, stamp));
                             }
                         }
                     }
@@ -550,7 +451,6 @@ async fn sweep_verbose(
                     match result {
                         Ok(()) => {
                             model.flush();
-                            maybe.flushed();
                         }
                         Err(e) => assert!(
                             sync_fault_permille > 0 && matches!(e, CoreError::Io(_)),
@@ -575,19 +475,15 @@ async fn sweep_verbose(
                     let unit = rng.random_range(0..DEVICE_UNITS);
                     let actual = engine.read(off(unit), UNIT as usize).await.unwrap();
                     if actual != model.read(unit) {
-                        // A write whose barrier failed is still journaled
-                        // and published (its data may surface), so the live
-                        // view may show it; from here on it behaves like an
-                        // acknowledged write that the next barrier makes
-                        // durable. Anything else is foreign data.
-                        assert!(
-                            maybe.live_may_show(unit, &actual),
-                            "seed {seed} cycle {cycle_index}: live read of unit {unit} is neither \
-                             the acknowledged value nor a failed write newer than it"
-                        );
                         trace.op(format!("live read of unit {unit} shows a failed write"));
-                        model.write(unit, &actual);
-                        maybe.acknowledged(unit, false);
+                    }
+                    // A write whose barrier failed is still journaled and
+                    // published (its data may surface), so the live view
+                    // may show it; from here on it behaves like an
+                    // acknowledged write that the next barrier makes
+                    // durable. Anything else is foreign data.
+                    if let Err(violation) = model.observe_live(unit, &actual) {
+                        panic!("seed {seed} cycle {cycle_index}: {violation}");
                     }
                 }
             }
@@ -621,15 +517,7 @@ async fn sweep_verbose(
             ),
         };
         let exact = !cycle.power_loss && sync_fault_permille == 0;
-        check_all(
-            &engine,
-            &mut model,
-            &mut maybe,
-            exact,
-            &what,
-            &trace.report(),
-        )
-        .await;
+        check_all(&engine, &mut model, exact, &what, &trace.report()).await;
 
         if sync_fault_permille > 0 || verbose.is_some() {
             backing.set_fault_hook(Some(sync_fault_hook(
@@ -708,7 +596,6 @@ async fn restart_followed_by_power_loss_keeps_recovered_state() {
         let mut rng = StdRng::seed_from_u64(seed);
         let backing = Arc::new(CrashableBacking::new().with_tearing(128));
         let mut model = ReferenceBlockModel::new(UNIT as usize, DEVICE_UNITS);
-        let mut maybe = Maybe::default();
         let engine = attach(&backing).await;
         for stamp in 1..=rng.random_range(4..24u32) {
             let unit = rng.random_range(0..DEVICE_UNITS);
@@ -724,7 +611,6 @@ async fn restart_followed_by_power_loss_keeps_recovered_state() {
         check_all(
             &engine,
             &mut model,
-            &mut maybe,
             true,
             &format!("seed {seed} restart"),
             "",
@@ -737,7 +623,6 @@ async fn restart_followed_by_power_loss_keeps_recovered_state() {
         check_all(
             &engine,
             &mut model,
-            &mut maybe,
             false,
             &format!("seed {seed} power loss"),
             "",
@@ -1170,6 +1055,8 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
             stats.checkpoint_sequence <= stats.durable_sequence,
             "{what}"
         );
+        let newest: Vec<Vec<u8>> = (0..DEVICE_UNITS).map(|unit| model.read(unit)).collect();
+        model.crash();
         for unit in 0..DEVICE_UNITS {
             let actual = engine
                 .read(unit * BIG_UNIT as u64, BIG_UNIT as usize)
@@ -1177,7 +1064,7 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
                 .unwrap();
             // A plain restart keeps every acknowledged write (see `check_all`).
             assert!(
-                power_loss || actual == model.read(unit),
+                power_loss || actual == newest[unit as usize],
                 "{what}: unit {unit} does not read its newest acknowledged write"
             );
             if let Err(violation) = model.crash_adopt(unit, &actual) {
@@ -1387,7 +1274,6 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
     let geometry = superblock().geometry;
     let mut model = ReferenceBlockModel::new(UNIT as usize, DEVICE_UNITS);
-    let mut maybe = Maybe::default();
     let mut stamp: u32 = 0;
     // Every operation, crash and damage, so that a violation reads as a
     // story rather than a seed.
@@ -1419,7 +1305,6 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
                                 } else {
                                     model.write(u, &image(u, stamp));
                                 }
-                                maybe.acknowledged(u, fua);
                             }
                         }
                         // A damaged volume may refuse writes (EIO); the data
@@ -1427,7 +1312,7 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
                         Err(e) => {
                             log.push(format!("{tag} refused: {e}"));
                             for u in first..first + count {
-                                maybe.failed(u, image(u, stamp));
+                                model.write_failed(u, &image(u, stamp));
                             }
                         }
                     }
@@ -1436,7 +1321,6 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
                     Ok(()) => {
                         log.push("flush".to_string());
                         model.flush();
-                        maybe.flushed();
                     }
                     Err(e) => log.push(format!("flush refused: {e}")),
                 },
@@ -1471,11 +1355,11 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
             "seed {seed} cycle {cycle}: checkpoint ran ahead of durability\n{}",
             log.join("\n")
         );
+        model.crash();
         for unit in 0..DEVICE_UNITS {
             match engine.read(off(unit), UNIT as usize).await {
                 Ok(actual) => {
                     if let Err(violation) = model.crash_adopt(unit, &actual) {
-                        let landed = maybe.crash_may_show(unit, &actual);
                         // Documented limitation (S-04): the durable mark is
                         // a plain write and is usually lost in the crash, so
                         // damage inside the final segment's synced records
@@ -1483,17 +1367,17 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
                         // write can revert to its previous durable value.
                         // Only journal damage may explain a violation here.
                         assert!(
-                            landed || journal_damaged,
+                            journal_damaged,
                             "seed {seed} cycle {cycle}: {violation}\nhistory:\n  {}\nstate:\n{}",
                             log.join("\n  "),
                             dump_state(&backing, &geometry, unit)
                         );
-                        model.write_fua(unit, &actual);
+                        model.crash_adopt_explained(unit, &actual);
                     }
-                    maybe.settled(unit);
                 }
                 Err(CoreError::Corrupt(_)) | Err(CoreError::Io(_)) => {
-                    // EIO: the unit keeps its allowed set for later cycles.
+                    // EIO: the unit is not adopted, so the oracle keeps
+                    // every value it could hold for later cycles.
                 }
                 Err(e) => panic!(
                     "seed {seed} cycle {cycle}: unit {unit}: unexpected error class {e}\n{}",

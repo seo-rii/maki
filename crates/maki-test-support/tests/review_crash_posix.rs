@@ -197,6 +197,60 @@ fn a_torn_write_splits_at_absolute_sector_boundaries() {
     );
 }
 
+/// Sectors of an unsynced write reach the disk in any order, so a power loss
+/// can leave any subset of them, not only a prefix or all but one: a store
+/// whose middle or last sector alone survived is what two cut stores of one
+/// record can add up to. A write that grows the file either stops at a
+/// sector boundary with every sector before it kept (the size followed the
+/// data) or covers its whole length, missing sectors holding zeros.
+#[test]
+fn a_torn_write_can_keep_any_subset_of_its_sectors() {
+    const GRAN: usize = 512;
+    const SECTORS: usize = 3;
+    let end = GRAN * (1 + SECTORS);
+    let mut reached = [false; 1 << SECTORS];
+    for seed in 0..4000 {
+        let backing = CrashableBacking::new().with_tearing(GRAN);
+        write_synced(&backing, "f", &[0u8; GRAN]);
+        backing.sync_dir("").unwrap();
+        let file = backing.open("f", true).unwrap();
+        file.write_at(GRAN as u64, &[0xAB; GRAN * SECTORS]).unwrap();
+        drop(file);
+        backing.crash(&mut StdRng::seed_from_u64(seed));
+        let bytes = read(&backing, "f");
+        assert_eq!(bytes.len() % GRAN, 0, "seed {seed}: length off a sector");
+        assert!(bytes.len() >= GRAN && bytes.len() <= end, "seed {seed}");
+        assert!(bytes[..GRAN].iter().all(|b| *b == 0), "seed {seed}");
+        let mut kept = 0;
+        for sector in 0..(bytes.len() / GRAN - 1) {
+            let piece = &bytes[GRAN * (1 + sector)..GRAN * (2 + sector)];
+            if piece.iter().all(|b| *b == 0xAB) {
+                kept |= 1 << sector;
+            } else {
+                assert!(
+                    piece.iter().all(|b| *b == 0),
+                    "seed {seed}: sector {sector} was split"
+                );
+            }
+        }
+        if bytes.len() < end {
+            assert_eq!(
+                kept,
+                (1 << (bytes.len() / GRAN - 1)) - 1,
+                "seed {seed}: a short file is a prefix of the write"
+            );
+        } else {
+            reached[kept] = true;
+        }
+    }
+    for (kept, seen) in reached.iter().enumerate() {
+        assert!(
+            seen,
+            "no crash left exactly the sectors {kept:#05b} of a full-length write"
+        );
+    }
+}
+
 #[test]
 fn directory_rename_reports_unsupported_and_preserves_the_subtree() {
     for backing in [

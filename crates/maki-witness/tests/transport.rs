@@ -369,6 +369,48 @@ fn malformed_frames_and_wrong_version_are_refused_over_real_tls() {
     }
 }
 
+/// A request whose envelope the server refuses (another wire version, an
+/// unknown field) but which still names its request id is answered, bound to
+/// that id: as invalid, or as denied for a certificate the allow-list does
+/// not name. Closing the connection instead looked like an outage to the
+/// client, which then tried every frontend and kept its session running. A
+/// client of this version reads either refusal as final.
+#[test]
+fn a_refused_envelope_that_names_its_request_id_is_answered() {
+    use std::io::{Read, Write};
+    let fixture = Fixture::new();
+    let id = "00000000-0000-0000-0000-000000000007";
+    let older = format!(r#"{{"version":1,"id":"{id}","request":{{}}}}"#);
+    let newer = format!(r#"{{"version":3,"id":"{id}","request":{{}},"session":"x"}}"#);
+    let unknown_field = format!(r#"{{"version":2,"id":"{id}","request":{{}},"extra":true}}"#);
+    for (body, identity, expected) in [
+        (&older, &fixture.alice, "invalid_request"),
+        (&newer, &fixture.alice, "invalid_request"),
+        (&unknown_field, &fixture.alice, "invalid_request"),
+        (&older, &fixture.bob, "permission_denied"),
+    ] {
+        let (address, worker) = serve_once(fixture.server());
+        let mut client = raw_client(&fixture, address, Some(identity));
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(body.as_bytes());
+        client.write_all(&frame).unwrap();
+        client.flush().unwrap();
+        let mut header = [0; 4];
+        client
+            .read_exact(&mut header)
+            .unwrap_or_else(|error| panic!("{body}: no answer: {error}"));
+        let mut answer = vec![0; u32::from_be_bytes(header) as usize];
+        client.read_exact(&mut answer).unwrap();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(
+            answer,
+            json!({"version": 2, "id": id, "response": null, "error": expected}),
+            "{body}"
+        );
+        assert!(worker.join().unwrap().is_err(), "{body}");
+    }
+}
+
 #[test]
 fn role_denial_is_preserved_and_remote_error_text_is_redacted() {
     let fixture = Fixture::new();

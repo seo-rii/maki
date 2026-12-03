@@ -24,6 +24,32 @@ impl DetachObservation {
     pub(crate) fn any_live(&self) -> bool {
         self.mounted || self.vg_active || self.nbd_in_use
     }
+
+    /// What of `record`'s attachment this observation shows live, for a
+    /// refusal, or "nothing": the helper has already read mountinfo, the
+    /// device mapper and the device's holders, and an operator told only
+    /// that "mounts or mappings" remain has to read them again. A mapping
+    /// of the VG holds the device too, so it is reported with the holders.
+    pub(crate) fn live_resources(&self, record: &BoundDeviceRecord) -> String {
+        let mut found = Vec::new();
+        if self.mounted {
+            found.push(format!("{} is mounted", record.attachment.mountpoint));
+        }
+        if self.vg_active {
+            found.push(format!(
+                "VG {} has active mappings",
+                record.attachment.vg_name
+            ));
+        }
+        if self.nbd_in_use {
+            found.push(format!("{} has holders or a mount", record.device));
+        }
+        if found.is_empty() {
+            "nothing".into()
+        } else {
+            found.join(", ")
+        }
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -68,6 +94,39 @@ pub(crate) fn mapper_uuid(vg_uuid: &str, lv_uuid: &str) -> String {
         vg_uuid.replace('-', ""),
         lv_uuid.replace('-', "")
     )
+}
+
+/// An LVM device-mapper uuid read into its parts: the VG and LV UUIDs as
+/// [`mapper_uuid`] writes them, and the suffix of a layer below the LV
+/// (`tdata`, `real`, ...), without its hyphen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LvmDmUuid<'a> {
+    pub vg: &'a str,
+    pub lv: &'a str,
+    pub suffix: Option<&'a str>,
+}
+
+/// The one reading of an LVM device-mapper uuid,
+/// `LVM-<VG UUID><LV UUID>[-suffix]`: each UUID 32 ASCII alphanumerics, a
+/// suffix one or more ASCII alphanumerics or underscores. `None` for every
+/// other uuid, an empty one, one cut short and one with a longer tail
+/// included. A caller that accepts only some suffixes checks them itself.
+pub(crate) fn lvm_dm_uuid(uuid: &str) -> Option<LvmDmUuid<'_>> {
+    let (uuids, tail) = uuid.strip_prefix("LVM-")?.split_at_checked(64)?;
+    if !uuids.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let suffix = match tail {
+        "" => None,
+        tail => Some(tail.strip_prefix('-').filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })?),
+    };
+    let (vg, lv) = uuids.split_at(32);
+    Some(LvmDmUuid { vg, lv, suffix })
 }
 
 /// The VG name a device-mapper name of an LV starts with (see

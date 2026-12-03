@@ -236,7 +236,7 @@ pub enum Expected {
 pub fn expected(case: &Case) -> Expected {
     let body = &case.body;
     let durable = usize::try_from(case.durable_len).expect("a durable length within the body");
-    let (mut records, outcome) = scan_segment_bounded(body, case.first_sequence, Some(durable));
+    let (mut records, outcome) = scan_segment_bounded(body, case.first_sequence, durable);
     let mut ends = Vec::with_capacity(records.len() + 1);
     let mut end = 0usize;
     for record in &records {
@@ -441,11 +441,8 @@ pub fn scan(data: &[u8]) -> bool {
     if u64::from(input.durable) > case.body.len() as u64 {
         // Recovery refuses this before it scans; the format scanner must
         // still call it corrupt, whatever the body holds.
-        let (_, outcome) = scan_segment_bounded(
-            &case.body,
-            case.first_sequence,
-            Some(input.durable as usize),
-        );
+        let (_, outcome) =
+            scan_segment_bounded(&case.body, case.first_sequence, input.durable as usize);
         assert!(
             matches!(outcome, ScanOutcome::Corrupt { .. }),
             "a body shorter than its durable prefix scanned as {outcome:?}"

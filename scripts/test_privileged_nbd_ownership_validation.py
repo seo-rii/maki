@@ -304,6 +304,83 @@ stop_process_normally() { printf '["stop", "%s"]\n' "$1" >> "$FIXTURE/calls.json
                                  (["vgremove", "pvremove"] if empty else []))
                 self.assertEqual(any(call[0] == "disconnect" for call in calls), empty)
 
+    def left_behind_case(self, before, after="", absent=()):
+        """Run the exit trap with every entry cleanup removes in place but
+        `absent`, logging to a file, and return the result, the calls, the
+        log and the entries."""
+        entries = {name: self.root / name for name in
+                   ("work-tree", "runtime", "control-runtime", "attach-config", "mountpoint")}
+        for name, path in entries.items():
+            if name not in absent:
+                path.mkdir()
+        log = self.root / "run.log"
+        setup = (f"work_dir={entries['work-tree']}\nruntime_dir={entries['runtime']}\n"
+                 f"control_runtime_dir={entries['control-runtime']}\n"
+                 f"attach_config_dir={entries['attach-config']}\n"
+                 f"attach_config_path={entries['attach-config']}/attach.toml\n"
+                 f"mountpoint={entries['mountpoint']}\n"
+                 f"log() {{ printf '%s\\n' \"$*\" >> {log}; }}\n")
+        result, calls = self.run_case(attempt=False, full_cleanup=True,
+                                      before=setup + before, after=after)
+        return result, calls, log.read_text() if log.exists() else "", entries
+
+    def assert_left_behind_is_named(self, text, entries, *, kept=()):
+        lines = [line for line in text.splitlines() if line.startswith("cleanup: left ")]
+        self.assertTrue(lines, text)
+        named = "\n".join(lines)
+        for name, path in entries.items():
+            if name in kept:
+                self.assertIn(str(path), named, text)
+            else:
+                self.assertNotIn(str(path), named, text)
+        removal = [line for line in lines if "rm -rf --one-file-system --preserve-root=all --" in line]
+        self.assertEqual(len(removal), 1, text)
+        for name in kept:
+            self.assertIn(str(entries[name]), removal[0])
+
+    def test_cleanup_without_nbdkit_names_what_it_leaves(self):
+        # A killed or crashed nbdkit leaves no connection to remove the
+        # disposable LVM metadata over: cleanup stops there, and must name
+        # the work tree (key and backing), the /run entries, the attach
+        # configuration and the mountpoint it leaves.
+        result, calls, text, entries = self.left_behind_case(
+            'nbdkit_pid=""\nvg_created=true\npv_created=true')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(call[0] in ("connect", "disconnect", "lvm", "stop")
+                             for call in calls), calls)
+        self.assertIn("preserving test LVM metadata", text)
+        self.assert_left_behind_is_named(text, entries, kept=tuple(entries))
+        self.assertNotIn("left nbdkit running", text)
+        for path in entries.values():
+            self.assertTrue(path.exists())
+
+    def test_failed_helper_cleanup_names_the_attachment_and_what_it_leaves(self):
+        result, calls, text, entries = self.left_behind_case(
+            "export HELPER_CLEANUP_RESULT=1\nhelper_cleanup_needed=true\nkill() { [[ $1 == -0 ]]; }")
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_behind_is_named(text, entries, kept=tuple(entries))
+        self.assertIn("cleanup: left nbdkit running (PID fixture)", text)
+        self.assertIn("cleanup: left the helper's attachment of privval-1000-42; remove it first with: "
+                      "sudo /not-opened/maki-attach cleanup --volume privval-1000-42 --config "
+                      f"{entries['attach-config']}/attach.toml", text)
+
+    def test_an_nbdkit_that_does_not_stop_is_named_with_what_is_left(self):
+        # The fixture's paths are outside /run, so cleanup refuses to remove
+        # any of them on this path: all are named.
+        result, calls, text, entries = self.left_behind_case(
+            'stop_process_normally() { [[ "$2" != nbdkit ]]; }')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cleanup: left nbdkit running (PID fixture)", text)
+        self.assertNotIn("preserved", text)
+        self.assert_left_behind_is_named(text, entries, kept=tuple(entries))
+
+    def test_a_removed_entry_is_not_named(self):
+        result, calls, text, entries = self.left_behind_case(
+            'nbdkit_pid=""\nvg_created=true', absent=("runtime", "mountpoint"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_left_behind_is_named(
+            text, entries, kept=("work-tree", "control-runtime", "attach-config"))
+
     def test_cleanup_refuses_foreign_backend_before_lvm_or_disconnect(self):
         self.device_state("foreign")
         result, calls = self.run_case(attempt=False, full_cleanup=True,

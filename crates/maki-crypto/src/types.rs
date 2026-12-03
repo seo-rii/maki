@@ -70,7 +70,9 @@ pub struct BatchCapability {
     pub supported: bool,
     /// Maximum items per batch (1 if batching unsupported).
     pub max_items: u32,
-    /// Maximum total plaintext bytes per batch.
+    /// Maximum total plaintext bytes per batch, in both directions: a decrypt
+    /// batch counts each item as the plaintext unit size it decrypts to, not
+    /// its ciphertext length (see the contract on `CryptoProvider`).
     pub max_bytes: u64,
 }
 

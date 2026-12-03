@@ -29,6 +29,8 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Maki Developers"]
+# The baseline toolchain CI and the release workflow pin.
+rust-version = "1.94.0"
 
 [workspace.dependencies]
 maki-core = { path = "crates/maki-core" }
@@ -55,7 +57,7 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 # `test-util` (the pausable clock) is requested only by crates whose tests use it.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "net", "fs"] }
 async-trait = "0.1"
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 rand = "0.9"
 rand_chacha = "0.9"
 parking_lot = "0.12"
@@ -69,8 +71,17 @@ tokio-rustls = "0.26"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tracing-subscriber = "0.3"
 
+# Workspace crates keep integer overflow checks in release builds (the
+# packaged plugin and the release gates), as the debug suite has them: an
+# overflow panics (on an nbdkit callback, EIO at the plugin's panic
+# boundary) instead of wrapping an offset or length. Dependencies keep
+# their upstream release default (docs/releasing.md).
 [profile.release]
 debug = true
+overflow-checks = true
+
+[profile.release.package."*"]
+overflow-checks = false
 
 [patch.crates-io]
 bytes = { path = "vendor/bytes" }

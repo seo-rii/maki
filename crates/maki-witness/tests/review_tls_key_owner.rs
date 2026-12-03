@@ -189,3 +189,45 @@ fn root_or_process_owned_keys_still_load_beside_foreign_certificates() {
     let error = fixture.etcd().err().expect("no etcd listens on port 1");
     assert_ne!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
 }
+
+/// A CA bundle decides which peer is trusted, and a certificate which
+/// identity is presented, so one that any local user may write is refused
+/// by every loader, as a world-writable volume configuration is. Any owner
+/// stays allowed, and so does a file only its group may write (`umask
+/// 002`), which is read with a warning.
+#[test]
+fn certificates_and_ca_bundles_writable_by_others_are_refused() {
+    let fixture = Fixture::new();
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let refused = |what: &str, error: Option<io::Error>| {
+        let error = error.unwrap_or_else(|| panic!("{what}: accepted"));
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied,
+            "{what}: {error}"
+        );
+        assert!(
+            error.to_string().contains("writable by others"),
+            "{what}: {error}"
+        );
+    };
+    let ca_file = |files: &TlsFiles| files.ca_file.clone();
+    let cert_file = |files: &TlsFiles| files.cert_file.clone();
+    for pick in [
+        &ca_file as &dyn Fn(&TlsFiles) -> std::path::PathBuf,
+        &cert_file,
+    ] {
+        mode(&pick(&fixture.server), 0o666);
+        refused("server", fixture.server().err());
+        mode(&pick(&fixture.server), 0o664);
+        fixture.server().expect("a group-writable file is read");
+        mode(&pick(&fixture.client), 0o646);
+        refused("client", fixture.client().err());
+        refused("failover client", fixture.failover().err());
+        refused("etcd backend", fixture.etcd().err());
+        mode(&pick(&fixture.client), 0o664);
+        fixture.client().expect("a group-writable file is read");
+    }
+}

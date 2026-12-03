@@ -17,8 +17,7 @@
 //! Production runs on Linux. The swap topology is checked
 //! at attach; operators must keep it fixed for the lifetime of the attachment.
 
-use std::sync::{Mutex, OnceLock};
-
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use maki_format::config::VolumeConfig;
@@ -41,14 +40,17 @@ pub struct SecurityPosture {
     pub memory_budget: Option<memory::MemoryBudgetPosture>,
 }
 
+/// parking_lot's lock does not poison: a panic under it (none is known,
+/// each section clones or replaces the posture) cannot turn every later
+/// status read or attach into a panic.
 fn posture_slot() -> &'static Mutex<Option<SecurityPosture>> {
-    static SLOT: OnceLock<Mutex<Option<SecurityPosture>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+    static SLOT: Mutex<Option<SecurityPosture>> = Mutex::new(None);
+    &SLOT
 }
 
 /// The posture applied by the last [`apply`] in this process.
 pub fn posture() -> Option<SecurityPosture> {
-    posture_slot().lock().unwrap().clone()
+    posture_slot().lock().clone()
 }
 
 /// JSON for the control socket `status` document.
@@ -459,7 +461,7 @@ mod linux {
             // SAFETY: plain prctl/setrlimit calls with constant arguments.
             unsafe {
                 if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "security.disable_core_dump: PR_SET_DUMPABLE failed: {}",
                         std::io::Error::last_os_error()
                     )));
@@ -469,13 +471,13 @@ mod linux {
                     rlim_max: 0,
                 };
                 if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "security.disable_core_dump: RLIMIT_CORE=0 failed: {}",
                         std::io::Error::last_os_error()
                     )));
                 }
                 if libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                    return Err(DaemonError::Unsupported(
+                    return Err(DaemonError::Refused(
                         "security.disable_core_dump: process is still dumpable".to_string(),
                     ));
                 }
@@ -489,7 +491,7 @@ mod linux {
             "all" => {
                 // SAFETY: mlockall with constant flags.
                 if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "security.memory_lock_mode = \"all\": mlockall failed: {} \
                          (raise LimitMEMLOCK / RLIMIT_MEMLOCK or use secure-buffers)",
                         std::io::Error::last_os_error()
@@ -511,13 +513,13 @@ mod linux {
             // garbled /proc/swaps refuses attach instead of reading as
             // "no swap" (F05).
             let text = std::fs::read_to_string("/proc/swaps").map_err(|e| {
-                DaemonError::Unsupported(format!(
+                DaemonError::Refused(format!(
                     "security.require_secure_swap_policy: cannot read /proc/swaps ({e}); \
                      the swap layout is unknown, refusing to assume it is safe"
                 ))
             })?;
             let entries = parse_proc_swaps(&text).map_err(|e| {
-                DaemonError::Unsupported(format!(
+                DaemonError::Refused(format!(
                     "security.require_secure_swap_policy: {e}; refusing to assume it is safe"
                 ))
             })?;
@@ -527,9 +529,7 @@ mod linux {
                 .map(|entry| entry.name.clone())
                 .collect();
             if !unsafe_entries.is_empty() {
-                return Err(DaemonError::Unsupported(unsafe_swap_refusal(
-                    &unsafe_entries,
-                )));
+                return Err(DaemonError::Refused(unsafe_swap_refusal(&unsafe_entries)));
             }
             if entries.is_empty() {
                 "enforced: no swap".to_string()
@@ -556,7 +556,7 @@ mod linux {
 /// every setting (fail closed); other hosts record that nothing was
 /// enforced.
 pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
-    *posture_slot().lock().unwrap() = None;
+    *posture_slot().lock() = None;
     let memory_budget = memory::verify(config)?;
     #[cfg(target_os = "linux")]
     let mut posture = linux::apply(config)?;
@@ -578,7 +578,7 @@ pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
         }
     };
     posture.memory_budget = memory_budget;
-    *posture_slot().lock().unwrap() = Some(posture.clone());
+    *posture_slot().lock() = Some(posture.clone());
     Ok(posture)
 }
 
@@ -586,7 +586,7 @@ pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
 /// policy no longer leaves its required operating headroom.
 pub fn recheck_memory_budget(config: &VolumeConfig) -> Result<(), DaemonError> {
     let observed = memory::verify(config)?;
-    if let Some(posture) = posture_slot().lock().unwrap().as_mut() {
+    if let Some(posture) = posture_slot().lock().as_mut() {
         posture.memory_budget = observed;
     }
     Ok(())

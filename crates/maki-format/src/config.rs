@@ -44,12 +44,27 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// The only `config_schema_version` this release reads.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
 /// Parse a volume configuration.
+///
+/// An integer `config_schema_version` other than [`CONFIG_SCHEMA_VERSION`]
+/// is refused before the typed parse: every section refuses unknown keys, so
+/// a configuration written for another schema would otherwise fail at its
+/// first new key as a schema error and never name its version.
 ///
 /// TOML and schema failures expose only a fixed classification and location.
 /// Both values and unknown field names are untrusted input. Neither Display
 /// nor Debug retains the TOML error, its free-form message, or source text.
 pub fn parse_config(input: &str) -> Result<VolumeConfig, ConfigError> {
+    if let Ok(document) = input.parse::<toml::Table>() {
+        if let Some(toml::Value::Integer(version)) = document.get("config_schema_version") {
+            if *version != i64::from(CONFIG_SCHEMA_VERSION) {
+                return Err(unsupported_schema_version(*version));
+            }
+        }
+    }
     toml::from_str(input).map_err(|error| {
         let location = error
             .span()
@@ -62,6 +77,10 @@ pub fn parse_config(input: &str) -> Result<VolumeConfig, ConfigError> {
             .unwrap_or_default();
         ConfigError::Parse(format!("invalid TOML or configuration schema{location}"))
     })
+}
+
+fn unsupported_schema_version(version: i64) -> ConfigError {
+    ConfigError::Invalid(format!("unsupported config_schema_version {version}"))
 }
 
 /// `scheme://host[:port]` of an endpoint URL, for messages: userinfo, path
@@ -511,7 +530,8 @@ pub struct CredentialRef {
     pub source: String,
     pub name: String,
     /// Optional template for header and metadata values, e.g.
-    /// `"Bearer {}"`: exactly one `{}`, replaced by the credential.
+    /// `"Bearer {}"`: exactly one `{}`, replaced by the credential, and
+    /// otherwise a valid header value.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -914,16 +934,44 @@ const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "api_key",
     "-key",
     "_key",
+    "jwt",
+    "bearer",
+    "passcode",
 ];
 
+/// Words that mark a credential header only as a whole `-` or `_`
+/// separated part of its name: `X-Otp`, not `X-Footprint`.
+const SENSITIVE_HEADER_WORDS: &[&str] = &["otp"];
+
 /// Whether a header or gRPC metadata value must come from a credential
-/// reference rather than a literal (SPEC §9).
+/// reference rather than a literal (SPEC §9). A name ending in `key`
+/// counts too (`X-AccessKey`, `X-SubscriptionKey`).
 pub fn is_sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&name.as_str())
+        || name.ends_with("key")
         || SENSITIVE_HEADER_FRAGMENTS
             .iter()
             .any(|fragment| name.contains(fragment))
+        || name
+            .split(['-', '_'])
+            .any(|word| SENSITIVE_HEADER_WORDS.contains(&word))
+}
+
+/// HTTP authorization schemes whose literal value is a credential whatever
+/// header carries it (`X-Upstream = "Bearer eyJ..."`).
+const CREDENTIAL_VALUE_SCHEMES: &[&str] = &["bearer", "basic", "token"];
+
+/// Whether a literal header or metadata value starts with an authorization
+/// scheme followed by whitespace, and so carries a credential.
+fn is_credential_value(value: &str) -> bool {
+    let value = value.trim_start();
+    CREDENTIAL_VALUE_SCHEMES.iter().any(|scheme| {
+        value
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            && value[scheme.len()..].starts_with(|c: char| c.is_ascii_whitespace())
+    })
 }
 
 /// An HTTP provider `timeout` under this is accepted with a warning
@@ -936,10 +984,30 @@ pub const HTTP_SHORT_TIMEOUT: Duration = Duration::from_millis(600);
 /// ([`VolumeConfig::warnings`]).
 const COMMON_PAGE_SIZE: u32 = 4096;
 
+/// A remote transport `timeout` above this is accepted with a warning
+/// ([`VolumeConfig::warnings`]); the remote witness's `timeout_ms` is
+/// refused above the same bound.
+pub const LONG_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A `crypto.batch.max_wait` above this is accepted with a warning
+/// ([`VolumeConfig::warnings`]).
+pub const LONG_BATCH_WAIT: Duration = Duration::from_secs(1);
+
 impl VolumeConfig {
-    /// Settings that are valid but serve badly, one sentence each, which
-    /// `maki volume create`, `maki check` and attach report as warnings. None
-    /// of them refuses the configuration.
+    /// Settings that are valid but serve badly or do nothing, one sentence
+    /// each, which `maki volume create`, `maki check` and attach report as
+    /// warnings. None of them refuses the configuration: each attached
+    /// before its warning existed.
+    ///
+    /// `crypto.max_operation_time` under `availability_policy = "stall"`:
+    /// only `bounded-error` applies it.
+    ///
+    /// A remote transport `timeout` above [`LONG_TRANSPORT_TIMEOUT`], or a
+    /// remote provider's `crypto.batch.max_wait` above [`LONG_BATCH_WAIT`]:
+    /// durations are not bounded above, and such a value is more likely a
+    /// slipped unit (`m` for `ms`) than a choice. An unanswered call holds
+    /// its in-flight slot for the whole `timeout`, and every batch that
+    /// reaches neither target waits out `max_wait`.
     ///
     /// An HTTP `timeout` under [`HTTP_SHORT_TIMEOUT`]: the HTTP transport
     /// starts the other address family of an endpoint's host 300 ms after the
@@ -953,8 +1021,48 @@ impl VolumeConfig {
     /// kernel device block size above the host's page size, so such a volume
     /// can be served through the kernel device only on a host with larger
     /// pages.
+    ///
+    /// Two endpoints of the active transport whose URLs name the same server
+    /// (scheme, host, effective port, path and query): they are one server
+    /// listed twice, not a failover set. A URL listed twice on purpose (a
+    /// load balancer's) stays valid, and aliases are not seen.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.crypto.availability_policy == AvailabilityPolicy::Stall
+            && self.crypto.max_operation_time.is_some()
+        {
+            warnings.push(
+                "[crypto] max_operation_time has no effect under availability_policy = \"stall\", \
+                 the default: provider calls are retried without a deadline; set \
+                 availability_policy = \"bounded-error\" to apply it"
+                    .to_string(),
+            );
+        }
+        let (section, timeout) = match &self.crypto.provider[..] {
+            "remote-http" => ("http", self.crypto.http.as_ref().and_then(|t| t.timeout)),
+            "remote-websocket" => (
+                "websocket",
+                self.crypto.websocket.as_ref().and_then(|t| t.timeout),
+            ),
+            "remote-grpc" => ("grpc", self.crypto.grpc.as_ref().and_then(|t| t.timeout)),
+            _ => ("", None),
+        };
+        if let Some(MakiDuration(timeout)) = timeout {
+            if timeout > LONG_TRANSPORT_TIMEOUT {
+                warnings.push(format!(
+                    "[crypto.{section}] timeout is {timeout:?}: above 60 s, a provider call that \
+                     is never answered holds its in-flight slot that long before it fails or \
+                     fails over"
+                ));
+            }
+        }
+        let max_wait = self.crypto.batch.max_wait.0;
+        if self.crypto.provider.starts_with("remote-") && max_wait > LONG_BATCH_WAIT {
+            warnings.push(format!(
+                "[crypto.batch] max_wait is {max_wait:?}: above 1 s, every batch that reaches \
+                 neither target_items nor target_bytes waits that long before it is sent"
+            ));
+        }
         let http_timeout = match (&self.crypto.provider[..], &self.crypto.http) {
             ("remote-http", Some(http)) => http.timeout,
             _ => None,
@@ -982,6 +1090,19 @@ impl VolumeConfig {
                  {block} bytes, so the kernel device can serve this volume only on a host whose \
                  page size is at least {block} bytes; the setting is fixed at creation"
             ));
+        }
+        let crypto = &self.crypto;
+        let endpoints = match &crypto.provider[..] {
+            "remote-http" => crypto.http.as_ref().map(|s| ("http", &s.endpoint)),
+            "remote-websocket" => crypto
+                .websocket
+                .as_ref()
+                .map(|s| ("websocket", &s.endpoint)),
+            "remote-grpc" => crypto.grpc.as_ref().map(|s| ("grpc", &s.endpoint)),
+            _ => None,
+        };
+        if let Some((transport, endpoints)) = endpoints {
+            warnings.extend(duplicate_endpoint_warnings(transport, endpoints));
         }
         warnings
     }
@@ -1136,14 +1257,13 @@ impl VolumeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.config_schema_version != 1 {
-            return Err(ConfigError::Invalid(format!(
-                "unsupported config_schema_version {}",
-                self.config_schema_version
-            )));
+        if self.config_schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(unsupported_schema_version(
+                self.config_schema_version.into(),
+            ));
         }
         if self.volume.name.len() > MAX_VOLUME_NAME_BYTES {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "volume name must be at most {MAX_VOLUME_NAME_BYTES} ASCII bytes (got {})",
                 self.volume.name.len()
             )));
@@ -1156,13 +1276,13 @@ impl VolumeConfig {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "volume name {:?} must be non-empty [A-Za-z0-9_-] and must not start with '-'",
                 self.volume.name
             )));
         }
         if !KNOWN_PROVIDERS.contains(&self.crypto.provider.as_str()) {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "unknown crypto provider {:?}",
                 self.crypto.provider
             )));
@@ -1172,82 +1292,122 @@ impl VolumeConfig {
         // (SPEC §8 places volumes under /var/lib/maki/<volume>).
         let root = self.backing.root.as_str();
         if !is_absolute_path(root) || root.contains('\0') {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.root {root:?} must be an absolute path without NUL"
             )));
         }
         if let Some(rollback) = &self.backing.rollback_protection {
             if let Some(remote) = &rollback.remote {
                 if !rollback.witness_root.is_empty() {
-                    return Err(ConfigError::Invalid(
-                        "rollback protection selects exactly one local or remote witness".into(),
+                    return Err(invalid(
+                        "rollback protection selects exactly one local or remote witness",
                     ));
                 }
-                let addresses = if remote.addresses.is_empty() {
-                    std::slice::from_ref(&remote.address)
-                } else {
-                    remote.addresses.as_slice()
+                // One message per rule, naming the key and never a value
+                // (an address or name is not a credential, but the messages
+                // stay value-free like the TLS path one below).
+                let witness =
+                    |rule: &str| invalid(format!("[backing.rollback_protection.remote] {rule}"));
+                if !remote.addresses.is_empty() && !remote.address.is_empty() {
+                    return Err(witness(
+                        "sets both address and addresses: select exactly one",
+                    ));
+                }
+                if remote.addresses.is_empty() && remote.address.is_empty() {
+                    return Err(witness("requires address or addresses"));
+                }
+                if remote.addresses.len() > 8 {
+                    return Err(witness("addresses lists more than 8 addresses"));
+                }
+                if !remote.addresses.is_empty() && remote.storage_identity.is_none() {
+                    return Err(witness("addresses requires storage_identity"));
+                }
+                if remote
+                    .storage_identity
+                    .is_some_and(|identity| identity.is_nil())
+                {
+                    return Err(witness("storage_identity must not be nil"));
+                }
+                let socket_address = |address: &str| {
+                    address
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .filter(|a| a.port() != 0)
                 };
-                let mut unique = std::collections::HashSet::new();
-                if addresses.len() > 8
-                    || (!remote.addresses.is_empty() && !remote.address.is_empty())
-                    || (!remote.addresses.is_empty() && remote.storage_identity.is_none())
-                    || remote
-                        .storage_identity
-                        .is_some_and(|identity| identity.is_nil())
-                    || addresses.iter().any(|address| {
-                        address
-                            .parse::<std::net::SocketAddr>()
-                            .map_or(true, |a| a.port() == 0 || !unique.insert(a))
-                    })
-                    || remote.server_name.contains('_')
+                if remote.addresses.is_empty() {
+                    if socket_address(&remote.address).is_none() {
+                        return Err(witness(
+                            "address must be a numeric socket address with a nonzero port",
+                        ));
+                    }
+                } else {
+                    let mut unique = std::collections::HashSet::new();
+                    for (index, address) in remote.addresses.iter().enumerate() {
+                        let entry = index + 1;
+                        let Some(address) = socket_address(address) else {
+                            return Err(witness(&format!(
+                                "addresses entry {entry} must be a numeric socket address with \
+                                 a nonzero port"
+                            )));
+                        };
+                        if !unique.insert(address) {
+                            return Err(witness(&format!(
+                                "addresses entry {entry} repeats an earlier address"
+                            )));
+                        }
+                    }
+                }
+                if remote.server_name.contains('_')
                     || remote.server_name.len() > 253
                     || rustls_pki_types::ServerName::try_from(remote.server_name.as_str()).is_err()
-                    || !(1..=60_000).contains(&remote.timeout_ms)
                 {
-                    return Err(ConfigError::Invalid(
-                        "remote witness requires one address or 1..=8 unique addresses with storage_identity, a TLS server name and timeout_ms in 1..=60000".into(),
+                    return Err(witness(
+                        "server_name must be a DNS name of at most 253 bytes without '_', or an \
+                         IP address",
                     ));
+                }
+                if !(1..=60_000).contains(&remote.timeout_ms) {
+                    return Err(witness("timeout_ms must be in 1..=60000"));
                 }
                 for path in [
                     &remote.ca_file,
                     &remote.client_cert_file,
                     &remote.client_key_file,
                 ] {
-                    if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
-                        return Err(ConfigError::Invalid(
-                            "remote witness TLS credentials require absolute file paths".into(),
+                    if !is_absolute_path(path) || path.contains('\0') {
+                        return Err(invalid(
+                            "remote witness TLS credentials require absolute file paths",
                         ));
                     }
                 }
             } else {
                 let witness = rollback.witness_root.as_str();
                 if !is_absolute_path(witness) || witness.contains('\0') {
-                    return Err(ConfigError::Invalid(format!(
+                    return Err(invalid(format!(
                         "backing.rollback_protection.witness_root {witness:?} must be an absolute path without NUL"
                     )));
                 }
                 let root_path = resolved_config_path(std::path::Path::new(root));
                 let witness_path = resolved_config_path(std::path::Path::new(witness));
                 if root_path == witness_path {
-                    return Err(ConfigError::Invalid(
-                        "rollback witness and backing root must be distinct".to_string(),
+                    return Err(invalid(
+                        "rollback witness and backing root must be distinct",
                     ));
                 }
                 if root_path.starts_with(&witness_path) || witness_path.starts_with(&root_path) {
-                    return Err(ConfigError::Invalid(
-                        "rollback witness and backing root must not be nested".to_string(),
+                    return Err(invalid(
+                        "rollback witness and backing root must not be nested",
                     ));
                 }
             }
             let capacity = rollback.capacity.0;
             if capacity == 0 || capacity % 4096 != 0 {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.rollback_protection.capacity {capacity} must be a positive multiple of 4096"
                 )));
             }
             if capacity > 1 << 30 {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.rollback_protection.capacity {capacity} must be at most 1GiB"
                 )));
             }
@@ -1257,12 +1417,10 @@ impl VolumeConfig {
                 .0
                 .checked_add(self.backing.journal_emergency_reserve_bytes.0)
                 .ok_or_else(|| {
-                    ConfigError::Invalid(
-                        "backing checkpoint and journal emergency reserves overflow".to_string(),
-                    )
+                    invalid("backing checkpoint and journal emergency reserves overflow")
                 })?;
             if capacity <= progress_reserve {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.rollback_protection.capacity {capacity} must exceed the combined \
                      checkpoint and journal emergency reserves ({progress_reserve})"
                 )));
@@ -1292,19 +1450,16 @@ impl VolumeConfig {
         let max = crate::superblock::MAX_STR;
         let effective_compatibility_id = self.crypto.effective_compatibility_id();
         if effective_compatibility_id.len() > max {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "effective crypto_compatibility_id exceeds {max} bytes"
             )));
         }
         if let Some(key) = &self.crypto.key {
             if key.name.len() > max {
-                return Err(ConfigError::Invalid(format!(
-                    "crypto key name exceeds {max} bytes"
-                )));
+                return Err(invalid(format!("crypto key name exceeds {max} bytes")));
             }
         }
-        self.geometry()
-            .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        self.geometry().map_err(|e| invalid(e.to_string()))?;
         // Validate credential names before using file references in layout checks.
         self.validate_credential_sources()?;
         self.validate_settings()?;
@@ -1315,7 +1470,7 @@ impl VolumeConfig {
             .supported_plaintext_sizes
             .contains(&provider_plaintext_size)
         {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "provider plaintext size {provider_plaintext_size} not in supported_plaintext_sizes"
             )));
         }
@@ -1344,7 +1499,7 @@ impl VolumeConfig {
             &self.crypto.capabilities.replay_protection,
         ] {
             if !["none", "contractual", "verified"].contains(&s.as_str()) {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "capability level {s:?} must be none|contractual|verified"
                 )));
             }
@@ -1352,13 +1507,13 @@ impl VolumeConfig {
         if self.crypto.availability_policy == AvailabilityPolicy::BoundedError
             && self.crypto.max_operation_time.is_none()
         {
-            return Err(ConfigError::Invalid(
-                "availability_policy = \"bounded-error\" requires max_operation_time".to_string(),
+            return Err(invalid(
+                "availability_policy = \"bounded-error\" requires max_operation_time",
             ));
         }
         if self.nbd.connections != 1 {
-            return Err(ConfigError::Invalid(
-                "nbd.connections must be 1 (multi-connection is disabled)".to_string(),
+            return Err(invalid(
+                "nbd.connections must be 1 (multi-connection is disabled)",
             ));
         }
         if self.crypto.provider == "remote-http" {
@@ -1367,7 +1522,7 @@ impl VolumeConfig {
                     for (name, value) in &op.headers {
                         match value {
                             HeaderValue::Literal(_) if is_sensitive_header(name) => {
-                                return Err(ConfigError::Invalid(format!(
+                                return Err(invalid(format!(
                                     "header {name:?} must use a credential reference, \
                                      not a literal secret (SPEC §9)"
                                 )));
@@ -1383,7 +1538,7 @@ impl VolumeConfig {
             for (name, value) in &grpc.metadata {
                 match value {
                     HeaderValue::Literal(_) if is_sensitive_header(name) => {
-                        return Err(ConfigError::Invalid(format!(
+                        return Err(invalid(format!(
                             "gRPC metadata {name:?} must use a credential reference, \
                              not a literal secret (SPEC §9)"
                         )));
@@ -1401,6 +1556,14 @@ impl VolumeConfig {
 }
 
 fn validate_header_value(value: &str) -> Result<(), ConfigError> {
+    // Never quote the value: it may be the secret this check refuses.
+    if is_credential_value(value) {
+        return Err(invalid(
+            "a literal HTTP header or gRPC metadata value starting with an authorization \
+             scheme (Bearer, Basic, Token) is a credential; use a credential reference with \
+             `format` (SPEC §9)",
+        ));
+    }
     http::HeaderValue::from_str(value)
         .map(|_| ())
         .map_err(|_| invalid("invalid HTTP header or gRPC metadata value"))
@@ -1410,17 +1573,16 @@ fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
     // A malformed reference may contain a pasted secret in either field.
     // Keep semantic errors value-free, just like TOML/schema errors.
     if c.source == "keyring" {
-        return Err(ConfigError::Invalid(
+        return Err(invalid(
             "credential source \"keyring\" is not implemented by this build; \
-             use credential (systemd), file, or env"
-                .to_string(),
+             use credential (systemd), file, or env",
         ));
     }
     if !["credential", "file", "env"].contains(&c.source.as_str()) {
         return Err(invalid("credential source must be credential|file|env"));
     }
     if c.name.is_empty() {
-        return Err(ConfigError::Invalid("credential name is empty".to_string()));
+        return Err(invalid("credential name is empty"));
     }
     // A `file` credential names a path. A relative one resolves against the
     // working directory of whichever process reads it, which is not the one
@@ -1484,7 +1646,31 @@ fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
              replaced by the credential",
         ));
     }
+    // The rest of the template is sent as written. The provider applies the
+    // header value rule to the value it builds; a template that breaks it
+    // (a pasted line end) would otherwise be refused only at attach.
+    if c.format
+        .as_ref()
+        .is_some_and(|template| !is_valid_http_header_value(template))
+    {
+        return Err(invalid(
+            "credential format is not a valid header value: it must not contain control \
+             characters other than tab",
+        ));
+    }
     Ok(())
+}
+
+/// The HTTP field value rule (visible ASCII, obs-text, SP and HTAB) that the
+/// HTTP provider applies to every header value it sends, credentials
+/// included, and that validation applies to a credential `format`
+/// template. It is also `http::HeaderValue::from_str`'s rule, which the gRPC
+/// provider's metadata values go through. It reads the value in place: `http::HeaderValue::from_str`
+/// would copy a credential into an allocation that is never wiped.
+pub fn is_valid_http_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
 /// The name rule of the credential loaders (`valid_credential_name` in
@@ -1616,18 +1802,18 @@ impl VolumeConfig {
         let seg = self.backing.journal_segment_size.0;
         let max = self.backing.journal_max_bytes.0;
         if seg < 4096 {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_segment_size {seg} must be at least 4096 bytes"
             )));
         }
         if seg > crate::journal::MAX_JOURNAL_SEGMENT_SIZE {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_segment_size {seg} must be at most {} bytes (1 GiB)",
                 crate::journal::MAX_JOURNAL_SEGMENT_SIZE
             )));
         }
         if max < seg.saturating_mul(2) {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_max_bytes {max} must be at least twice journal_segment_size {seg}"
             )));
         }
@@ -1635,13 +1821,12 @@ impl VolumeConfig {
         // remains, and the largest single request must still fit under the
         // hard limit, or the journal could refuse writes forever.
         let record = crate::journal::max_record_len(self.crypto.capabilities.max_ciphertext_size);
-        let progress_overflow = || {
-            ConfigError::Invalid("journal progress bound exceeds u64 byte accounting range".into())
-        };
+        let progress_overflow =
+            || invalid("journal progress bound exceeds u64 byte accounting range");
         let needed = crate::journal::minimum_journal_limit(seg, record, units_per_request)
             .ok_or_else(progress_overflow)?;
         if max < needed {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "backing.journal_max_bytes {max} must be at least {needed}: the largest \
                  request ({units_per_request} records of {record} bytes), all segment headers \
                  and a retained active segment must fit after reclaim"
@@ -1662,7 +1847,7 @@ impl VolumeConfig {
                 .saturating_add(self.backing.journal_emergency_reserve_bytes.0);
             let usable = capacity.saturating_sub(reserves);
             if max > usable {
-                return Err(ConfigError::Invalid(format!(
+                return Err(invalid(format!(
                     "backing.journal_max_bytes {max} must be at most {usable} under rollback \
                      protection: backing.rollback_protection.capacity {capacity} less the \
                      checkpoint and journal emergency reserves ({reserves}) holds the journal, \
@@ -1672,7 +1857,7 @@ impl VolumeConfig {
             }
         }
         if self.limits.max_journal_pending_bytes.0 < record {
-            return Err(ConfigError::Invalid(format!(
+            return Err(invalid(format!(
                 "limits.max_journal_pending_bytes must hold one maximum journal record ({record} bytes)"
             )));
         }
@@ -1879,6 +2064,44 @@ pub fn check_grpc_metadata_keys<'a>(
 pub const DEFAULT_GRPC_ENCRYPT_PATH: &str = "/maki.CryptoService/EncryptBatch";
 pub const DEFAULT_GRPC_DECRYPT_PATH: &str = "/maki.CryptoService/DecryptBatch";
 
+/// One warning for each endpoint whose URL names the same server as an
+/// earlier endpoint's. Never quotes the URL: it can carry tokens.
+fn duplicate_endpoint_warnings(transport: &str, endpoints: &[EndpointConfig]) -> Vec<String> {
+    // The transports drop the fragment and a trailing slash of the path.
+    let server = |endpoint: &EndpointConfig| {
+        url::Url::parse(&endpoint.url).ok().map(|url| {
+            (
+                url.scheme().to_string(),
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+                url.path().trim_end_matches('/').to_string(),
+                url.query()
+                    .filter(|query| !query.is_empty())
+                    .map(str::to_string),
+            )
+        })
+    };
+    let servers: Vec<_> = endpoints.iter().map(server).collect();
+    let mut warnings = Vec::new();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let Some(this) = &servers[index] else {
+            continue;
+        };
+        if let Some(earlier) = servers[..index]
+            .iter()
+            .position(|other| other.as_ref() == Some(this))
+        {
+            warnings.push(format!(
+                "[crypto.{transport}] endpoints {:?} and {:?} have the same URL: they are one \
+                 server, not a failover set, and the cross-endpoint check compares it with \
+                 itself",
+                endpoints[earlier].name, endpoint.name
+            ));
+        }
+    }
+    warnings
+}
+
 fn validate_endpoints(
     transport: &str,
     endpoints: &[EndpointConfig],
@@ -1951,6 +2174,11 @@ fn validate_endpoints(
     Ok(())
 }
 
+/// The largest TLS file (a CA bundle, a certificate or HTTP's combined
+/// identity PEM) the transports read (`maki_crypto_http::read_tls_file`),
+/// and validation admits.
+pub const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
+
 fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
     if tls.server_name.is_some() {
         return Err(invalid(format!(
@@ -1971,9 +2199,16 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
                 )));
             }
             // Check the type before opening: opening a FIFO would block.
-            if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            let Some(meta) = std::fs::metadata(path).ok().filter(|meta| meta.is_file()) else {
                 return Err(invalid(format!(
                     "[crypto.{section}.tls] {field} {path:?} is not readable (missing, or not a regular file)"
+                )));
+            };
+            // The transports refuse a larger file at every attach. Advisory:
+            // the file can still change before then.
+            if meta.len() > MAX_TLS_FILE_BYTES {
+                return Err(invalid(format!(
+                    "[crypto.{section}.tls] {field} {path:?} exceeds 1 MiB"
                 )));
             }
             std::fs::File::open(path).map_err(|e| {
@@ -2001,6 +2236,21 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Fields the HTTP transport sets itself: the body's framing and the
+/// connection's management. hyper respects a `Content-Length` the caller
+/// set and cuts the body to it, and `Transfer-Encoding` switches it to
+/// chunked framing, so a header table copied from a captured request would
+/// break every request. `Host` stays configurable, for virtual hosts.
+const HTTP_TRANSPORT_HEADERS: [&str; 7] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "expect",
+    "trailer",
+];
+
 /// Check field names before resolving credentials or constructing the request.
 pub fn check_http_header_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
@@ -2009,6 +2259,12 @@ pub fn check_http_header_names<'a>(
     for name in names {
         let field = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| invalid("invalid HTTP header name"))?;
+        // `HeaderName` is lowercase.
+        if HTTP_TRANSPORT_HEADERS.contains(&field.as_str()) {
+            return Err(invalid(format!(
+                "HTTP header {name:?} is set by the HTTP transport and cannot be configured"
+            )));
+        }
         if !seen.insert(field) {
             return Err(invalid("duplicate HTTP header name"));
         }
@@ -2372,9 +2628,7 @@ impl VolumeConfig {
             ("nbd.socket", &self.nbd.socket),
         ] {
             if let Some(socket) = socket {
-                if socket.trim().is_empty()
-                    || !(socket.starts_with('/') || std::path::Path::new(socket).is_absolute())
-                {
+                if socket.trim().is_empty() || !is_absolute_path(socket) {
                     return Err(invalid(format!(
                         "{name} {socket:?} must be an absolute path"
                     )));

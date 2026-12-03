@@ -154,12 +154,22 @@ class ActionPinning(unittest.TestCase):
                                        r"(?:1\.94\.0|stable|nightly-\d{4}-\d{2}-\d{2})\n")
 
     def test_dependabot_moves_the_pins(self):
+        # Actions weekly, and of the Cargo graph only the compiled-in TLS
+        # roots, whose removals carry no advisory for `cargo audit` to see.
         self.assertEqual(DEPENDABOT.read_text(), """version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  # A root that upstream drops from webpki-roots carries no RustSec
+  # advisory, so `cargo audit` never moves this pin: propose each release.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: webpki-roots
 """)
 
 

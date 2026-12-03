@@ -416,7 +416,8 @@ enum Occupied {
     NotReplaceable(&'static str, io::Error),
     /// A published binding for another authority or capacity.
     AnotherCreation,
-    /// A published binding that cannot be read.
+    /// A published binding that cannot be read: bytes that are not a
+    /// binding, or an entry under its name that is no file to read.
     UnreadableBinding,
 }
 
@@ -465,18 +466,20 @@ pub(super) fn unwritable(disk: &dyn Backing, name: &str) -> io::Result<Option<io
     match disk.open(name, false) {
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
-            ) || error
-                .raw_os_error()
-                .is_some_and(|code| ENTRY_KIND_ERRORS.contains(&code)) =>
-        {
-            Ok(Some(error))
-        }
+        Err(error) if about_the_entry(&error) => Ok(Some(error)),
         Err(error) => Err(error),
     }
+}
+
+/// Whether a failure to open an entry is an answer about the entry: its
+/// kind, its links, or the right to open it.
+fn about_the_entry(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| ENTRY_KIND_ERRORS.contains(&code))
 }
 
 /// What the system answers an open for an entry that is not a file to open:
@@ -520,11 +523,18 @@ fn examine_remote_root(
             return Ok(Err(Occupied::NotReplaceable(name, cause)));
         }
     }
+    // A binding is unreadable when its bytes are not a binding, or when what
+    // opening it answered is about the entry (a directory or a link under
+    // its name). Any other failure says nothing about the binding and is the
+    // caller's error as it is, as in `unwritable`.
     Ok(match (binding, creation) {
         (true, Some(creation)) => match Enrollment::load(disk) {
             Ok(found) if found == *creation => Ok(()),
             Ok(_) => Err(Occupied::AnotherCreation),
-            Err(_) => Err(Occupied::UnreadableBinding),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData || about_the_entry(&error) => {
+                Err(Occupied::UnreadableBinding)
+            }
+            Err(error) => return Err(error),
         },
         _ => Ok(()),
     })
@@ -684,6 +694,38 @@ fn empty_manifest(identity: [u8; 16], capacity: u64) -> Manifest {
     }
 }
 
+/// Whether a manifest slot holds `image`, the empty initial manifest with its
+/// length, or a torn part of it, and nothing else: each byte of the image is
+/// that byte or a reserved zero, and every byte after it, to the end of the
+/// slot, is zero. A creation reserves a slot at `bound` and never grows it,
+/// so a longer one is another volume's. The slot is read to its end, in
+/// bounded chunks.
+fn initial_slot(file: &dyn BackingFile, image: &[u8], bound: u64) -> io::Result<bool> {
+    const CHUNK: u64 = 64 << 10;
+    let size = file.len()?;
+    if size > bound {
+        return Ok(false);
+    }
+    let mut chunk = vec![0; CHUNK as usize];
+    let mut offset = 0;
+    while offset < size {
+        let part = &mut chunk[..(size - offset).min(CHUNK) as usize];
+        file.read_at(offset, part)?;
+        let expected = image.get(offset as usize..).unwrap_or_default();
+        let (torn, rest) = part.split_at(expected.len().min(part.len()));
+        if torn
+            .iter()
+            .zip(expected)
+            .any(|(byte, expected)| *byte != 0 && byte != expected)
+            || rest.iter().any(|byte| *byte != 0)
+        {
+            return Ok(false);
+        }
+        offset += part.len() as u64;
+    }
+    Ok(true)
+}
+
 /// Show that a root resumed for a never-activated authority holds nothing
 /// another volume can own, before the root is bound or the authority is
 /// claimed. A missing binding proves nothing: activated roots written before
@@ -692,7 +734,8 @@ fn empty_manifest(identity: [u8; 16], capacity: u64) -> Manifest {
 /// or ran GC. Each namespace in its root is the candidate its current claim
 /// names, or an abandoned initial candidate whose manifest slots hold the
 /// empty generation-0 manifest for this identity and capacity, a torn part
-/// of it (a byte is either that byte or a reserved zero), or nothing. A
+/// of it (a byte is either that byte or a reserved zero), or nothing, with
+/// only reserved zeros after it to the end of the slot. A
 /// tombstone or any other manifest belongs to another volume's history:
 /// refuse, and let automatic GC retire only the namespaces examined here.
 fn unactivated_candidates(
@@ -742,13 +785,7 @@ fn unactivated_candidates(
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                         Err(error) => return Err(error),
                     };
-                    let mut prefix = vec![0; file.len()?.min(image.len() as u64) as usize];
-                    file.read_at(0, &mut prefix)?;
-                    if prefix
-                        .iter()
-                        .zip(&image)
-                        .any(|(byte, expected)| *byte != 0 && byte != expected)
-                    {
+                    if !initial_slot(file.as_ref(), &image, manifest_bound(capacity))? {
                         return Err(foreign(&entry));
                     }
                 }

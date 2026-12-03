@@ -175,7 +175,10 @@ async fn replacing_one_unit_reuses_its_overlay_budget() {
         assert_eq!(engine.read(0, UNIT as usize).await.unwrap(), data(7));
 
         engine.write(off(1), &data(8), true).await.unwrap();
-        assert_eq!(engine.stats().await.checkpoints_total, 1);
+        let stats = engine.stats().await;
+        assert_eq!(stats.checkpoints_total, 1);
+        assert_eq!(stats.inline_reclaims_total, 1, "the reclaim is counted");
+        assert_eq!(stats.write_refusals_overlay_limit_total, 0);
         assert_eq!(engine.read(0, UNIT as usize).await.unwrap(), data(7));
     }
 }
@@ -404,4 +407,106 @@ async fn concurrent_write_during_inline_reclaim(fua: bool) {
         vec![0xA5; 2 * UNIT as usize]
     );
     assert_eq!(engine.read(off(0), UNIT as usize).await.unwrap(), data(1));
+}
+
+/// A request the overlay bound cannot hold even after its own reclaim is
+/// refused, and the refusal is counted by its cause beside the reclaim it
+/// took first.
+#[tokio::test]
+async fn an_unreclaimable_overlay_refusal_is_counted() {
+    let _guard = failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    let engine = engine(
+        &backing,
+        EngineLimits {
+            max_overlay_entries: 1,
+            ..Default::default()
+        },
+        Some(manual_clock()),
+    )
+    .await;
+    engine.stop_checkpoint_worker().await;
+    let error = engine
+        .write(0, &vec![0x5A; 2 * UNIT as usize], false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, maki_core::CoreError::Io(e) if e.kind() == io::ErrorKind::StorageFull),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("overlay at its limit"),
+        "{error}"
+    );
+    let stats = engine.stats().await;
+    assert_eq!(stats.write_refusals_overlay_limit_total, 1);
+    assert_eq!(stats.write_refusals_journal_limit_total, 0);
+    assert_eq!(stats.inline_reclaims_total, 1);
+}
+
+/// A write that arrives while another one reclaims inline queues behind it
+/// (see `concurrent_write_during_inline_reclaim`); the wait is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_queued_behind_an_inline_reclaim_is_counted() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let _guard = failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    let engine = engine(
+        &backing,
+        EngineLimits {
+            max_request_bytes: 8 * UNIT as u64,
+            max_overlay_bytes: 18 * CT,
+            ..Default::default()
+        },
+        Some(manual_clock()),
+    )
+    .await;
+    engine.stop_checkpoint_worker().await;
+    engine.write(off(0), &data(1), false).await.unwrap();
+    engine.write(off(1), &data(2), false).await.unwrap();
+
+    // While the reclaim writes slot data (the volume lock is released), a
+    // second writer arrives; the hook holds the reclaim until it has queued.
+    let injected = Arc::new(AtomicBool::new(false));
+    let concurrent = Arc::new(parking_lot::Mutex::new(None));
+    let runtime = tokio::runtime::Handle::current();
+    let other = engine.clone();
+    let once = injected.clone();
+    let spawned = concurrent.clone();
+    let _hook = failpoints::set(
+        "checkpoint.slot_write",
+        failpoints::FailpointAction::Callback(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                let writer = other.clone();
+                *spawned.lock() = Some(runtime.spawn(async move {
+                    writer
+                        .write(off(40), &vec![0xA5; 2 * UNIT as usize], false)
+                        .await
+                }));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while other.monitoring_snapshot().stats.reclaim_queue_waits_total == 0 {
+                    assert!(Instant::now() < deadline, "the second write never queued");
+                    std::thread::yield_now();
+                }
+            }
+            None
+        })),
+    );
+
+    engine
+        .write(off(16), &vec![0xB6; 8 * UNIT as usize], false)
+        .await
+        .unwrap();
+    assert!(injected.load(Ordering::SeqCst), "the reclaim ran");
+    let concurrent = concurrent.lock().take().expect("the hook spawned a write");
+    concurrent.await.unwrap().unwrap();
+    drop(_hook);
+
+    let stats = engine.stats().await;
+    assert!(stats.reclaim_queue_waits_total >= 1);
+    // The queued write may reclaim in its turn too.
+    assert!(stats.inline_reclaims_total >= 1);
+    assert_eq!(stats.write_refusals_overlay_limit_total, 0);
 }

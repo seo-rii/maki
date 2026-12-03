@@ -16,6 +16,13 @@ approval. Use a maintenance window and the deployment's tested database backup,
 shutdown, mount, and restart procedures. The commands below use the packaged
 `example` service instance; substitute the existing instance and its
 configuration paths. Do not run storage commands against an unreviewed target.
+Run every command below as root: `maki-attach` and `systemctl` need it, and
+the volume configuration that `maki drain`, `maki status` and
+`maki volume inspect` read is readable only by root and group `maki`. A member
+of `maki-admin` reaches the running daemon with
+`maki drain --socket /run/maki-control/example/control.sock` and
+`maki status --socket /run/maki-control/example/control.sock` instead
+([control plane](operations.md#control-plane)).
 
 ## What can change
 
@@ -69,7 +76,7 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    Verify the intended attachment:
 
    ```sh
-   sudo maki-attach verify --volume example
+   maki-attach verify --volume example
    ```
 
    Unmount the verified filesystem at the mountpoint from the trusted attach
@@ -80,7 +87,7 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    VG and disconnect NBD after the acknowledgement. The drained daemon no
    longer serves LVM's reads by then, so that stop depends on cleanup's
    single-mapping fallback and completes only on the one-LV topology. If the
-   VG holds an additional LV, run `sudo maki-attach detach --volume example`
+   VG holds an additional LV, run `maki-attach detach --volume example`
    here instead of unmounting by hand: the command (not a stop of the attach
    unit) unmounts, deactivates the VG and disconnects NBD, and leaves the
    daemon running for step 3
@@ -107,8 +114,8 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    procedure, then stop the lifecycle target:
 
    ```sh
-   sudo systemctl mask --runtime maki-recover@example.service
-   sudo systemctl stop maki-workload@example.target
+   systemctl mask --runtime maki-recover@example.service
+   systemctl stop maki-workload@example.target
    ```
 
    The packaged daemon unit starts the recovery coordinator through
@@ -146,7 +153,7 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
 5. Start only the data-plane daemon and keep application writers stopped:
 
    ```sh
-   sudo systemctl start maki@example.service
+   systemctl start maki@example.service
    maki status /etc/maki/volumes/example.toml
    ```
 
@@ -176,7 +183,7 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    dependent workloads held stopped:
 
    ```sh
-   sudo systemctl start maki-attach@example.service
+   systemctl start maki-attach@example.service
    ```
 
    Verify the trusted attachment and mount identity. Recreate container bind
@@ -187,7 +194,7 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    return to normal service:
 
    ```sh
-   sudo systemctl unmask --runtime maki-recover@example.service
+   systemctl unmask --runtime maki-recover@example.service
    ```
 
    Retire the old authentication credential only after this evidence is
@@ -198,7 +205,7 @@ the superblock or delete `canary.a`/`canary.b` to bypass a mismatch.
    recovery is unmasked:
 
    ```sh
-   sudo systemctl start maki-workload@example.target
+   systemctl start maki-workload@example.target
    ```
 
    The target starts every registered workload that is not already running,

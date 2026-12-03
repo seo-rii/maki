@@ -88,8 +88,9 @@ only then removes the attachment record. The kernel keeps showing the
 connection until whatever held the device open at the disconnect has closed
 it. If the device still shows that connection when the wait is over, the
 record is kept and the command fails; run it again once nothing holds the
-device open. If the device shows another connection by then, the record is
-kept as well, and a later
+device open. If the device shows another connection by then, the command
+says that another NBD client connected the device, the record is kept as
+well, and a later
 .B cleanup
 removes it only when nothing of the attachment remains on the host.
 When the device still shows the connection right after the disconnect, a
@@ -242,17 +243,37 @@ Zero indicates success. A failed action returns 1, as does an attachment
 file that cannot be read, is not trusted or does not parse. An error about
 the attachment file, the state directory
 .I /run/maki-attach
-or its lock names that path. When the caller lacks the permission, one
+or its lock names that path, and a refused directory on the way to one of
+them is named with its owner and mode. When the caller lacks the permission, one
 about the state directory, its lock or the attachment file that
 .B verify
 reads also says to run the command as root; one about the attachment file
 of another command does not. Invalid command
-usage returns 2 and prints no plan: an unknown, repeated or misplaced
-option, a malformed volume name, which is checked first, or an option or
-setting value that fails validation, which is checked once the file has been
-read. Without Linux, an action run without
+usage returns 2, names what is wrong and prints no plan: an unknown,
+repeated or misplaced option, a malformed volume name or
+.B \-\-size-bytes
+value, which are checked first, or an option or setting value that fails
+validation, which is checked once the file has been read. Without Linux, an action run without
 .B \-\-plan
 returns 3.
+.PP
+A refusal over what is left of an attachment names it: the mounted
+mountpoint, the VG with active mappings, or the NBD device with holders or
+a mount. A configuration that names another attachment than the attachment
+record is refused with the settings that differ, by name; when no file was
+at the default path, a note says that the built-in settings were used. A
+failed
+.B attach
+reports how many steps its rollback undid; a rollback that stopped keeps
+the attachment record and names
+.BR "maki-attach cleanup" .
+A
+.BR detach ", " cleanup ", " recover " or " grow
+stopped by a failed command is not rolled back: a note says to run the same
+command again once the cause is resolved
+.RB ( grow
+with the same
+.BR \-\-size-bytes ).
 .SH SEE ALSO
 .BR maki (8),
 .BR maki-check (8)

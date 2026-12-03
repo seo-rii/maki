@@ -242,15 +242,3 @@ pub fn nbd_index(device: &str) -> Option<u32> {
     // with partitions disabled a Linux block device has only 20 minor bits.
     rest.parse::<u32>().ok().filter(|&index| index < (1 << 20))
 }
-
-/// Choose the lowest-numbered device that is not connected.
-/// `devices` holds `(sysfs name like "nbd3", connected)`.
-pub fn choose_free_nbd(devices: &[(String, bool)]) -> Option<String> {
-    let mut free: Vec<u32> = devices
-        .iter()
-        .filter(|(_, connected)| !connected)
-        .filter_map(|(name, _)| name.strip_prefix("nbd").and_then(|n| n.parse().ok()))
-        .collect();
-    free.sort_unstable();
-    free.first().map(|n| format!("/dev/nbd{n}"))
-}
