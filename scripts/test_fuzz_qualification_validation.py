@@ -675,9 +675,17 @@ class Run(Fixture):
     def test_a_shard_without_seeds_is_refused(self):
         empty = self.root / "empty"
         empty.mkdir()
+        (empty / "nested").mkdir()
         with self.assertRaises(SystemExit):
             self.campaign.run(self.binary, "journal_scan", 1, 1, 5, 1, empty, self.root / "shard")
         self.assertEqual(self.calls_made(), [])
+
+    def test_nested_seed_files_are_counted(self):
+        seeds = self.seeds / "nested"
+        seeds.mkdir()
+        (seeds / "seed").write_bytes(b"abc")
+        count, size = self.campaign.files_in(self.seeds)
+        self.assertEqual(self.campaign.files_in(self.seeds, recursive=True), (count + 1, size + 3))
 
     def test_log_parser_consumes_a_single_pass_iterator(self):
         def lines():
@@ -1145,7 +1153,7 @@ class Merge(Fixture):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "shard.json").write_text(json.dumps({
                 "target": "witness_etcd", "shard": shard, "binary_sha256": digest,
-                "max_len": self.campaign.max_len("witness_etcd"),
+                "max_len": self.campaign.max_len("witness_etcd"), "seeds": {"inputs": 1, "bytes": 3},
                 "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                 "artifacts": [], "corpus": {"inputs": inputs, "bytes": size},
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
@@ -1366,6 +1374,7 @@ class Summary(unittest.TestCase):
         record = {"target": target, "shard": shard, "binary_sha256": self.DIGEST,
                   "cpu_seconds": self.plan["cpu_seconds"], "wall_seconds": self.plan["wall_seconds"],
                   "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
+                  "seeds": {"inputs": 1, "bytes": 3},
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
                                "error": None} for worker in range(1, 5)]}
@@ -1488,6 +1497,10 @@ class Summary(unittest.TestCase):
             for worker in range(1, 5)] + ["0.80 of 1 CPU-hours"])
         self.assertEqual(self.verdicts()["format_decoders"], [])
         self.assertFalse(self.summarize()["qualified"])
+
+    def test_an_empty_seed_corpus_does_not_qualify(self):
+        self.shard("witness_etcd", 1, seeds={"inputs": 0, "bytes": 0})
+        self.assertIn("shard 1: the shard had no seed inputs", self.verdicts()["witness_etcd"])
 
     def test_a_missing_shard_or_merge_does_not_qualify(self):
         self.plan = campaign().plan("format_decoders witness_etcd", "8", "1", "4")

@@ -262,11 +262,12 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def files_in(directory):
-    """(inputs, bytes) of the regular files directly in `directory`."""
+def files_in(directory, *, recursive=False):
+    """Count regular corpus files, including subdirectories when counting libFuzzer seeds."""
     count = size = 0
     if directory.is_dir():
-        for entry in directory.iterdir():
+        entries = directory.rglob("*") if recursive else directory.iterdir()
+        for entry in entries:
             if entry.is_file():
                 count += 1
                 size += entry.stat().st_size
@@ -362,7 +363,8 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     if not TARGET_NAME.fullmatch(target):
         fail(f"target name {target!r} is not lower-case letters, digits and underscores")
     seeds = Path(seeds)
-    if not seeds.is_dir() or not any(seeds.iterdir()):
+    seed_inputs, seed_bytes = files_in(seeds, recursive=True)
+    if not seed_inputs:
         fail(f"{seeds} holds no seeds")
     out = Path(out)
     corpus, artifacts, logs = out / "corpus", out / "artifacts", out / "logs"
@@ -512,7 +514,6 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         left = sorted(str(path.relative_to(shard_temp)) for path in everything
                       if len(path.relative_to(shard_temp).parts) <= 2)
         inputs, size = files_in(corpus)
-        seed_inputs, seed_bytes = files_in(seeds)
         record = {"target": target, "shard": shard, "cpu_seconds": cpu_seconds,
                   "wall_seconds": wall_seconds, "max_len": length,
                   "temporary_directory": str(shard_temp), "left_in_temporary_directory": left,
@@ -561,6 +562,9 @@ def shard_failures(record, cpu_share):
     MAX_EARLY_ROUNDS rounds in a row early or was not charged its share, or
     a process wrote a failing input."""
     reasons = ["the step was interrupted"] if record.get("interrupted") else []
+    seeds = record.get("seeds")
+    if not isinstance(seeds, dict) or type(seeds.get("inputs")) is not int or seeds["inputs"] <= 0:
+        reasons.append("the shard had no seed inputs")
     for worker in record["workers"]:
         if worker.get("stopped") and worker.get("stop") == "interrupted":
             reasons.append(f"process {worker['worker']} was interrupted with the step")
@@ -776,7 +780,7 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     with (out / "coverage.log").open(errors="replace") as lines:
         found = parse_log(lines)
     inputs, size = files_in(corpus)
-    seed_inputs, _ = files_in(Path(seeds))
+    seed_inputs, _ = files_in(Path(seeds), recursive=True)
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
               "seeds": seed_inputs, "planned_shards": planned,
               "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes")}
