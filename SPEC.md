@@ -2981,6 +2981,12 @@ series MUST include success, error and cancellation; every started request MUST
 record exactly one outcome. `maki_admission_slots` counts retained resource
 permits, including parallel batches and detached storage after cancellation;
 `maki_active_callbacks` remains its compatibility alias.
+`maki_submission_queue_items` and `maki_submission_queue_bytes` are aliases of
+`maki_crypto_pending_items` and `maki_crypto_pending_bytes`: the crypto batch
+scheduler is the submission queue, and its pending counts cover both lanes.
+`maki_ciphertext_bytes` counts the ciphertext queued in the decrypt lane, the
+quantity `limits.max_ciphertext_bytes` bounds; ciphertext held by the overlay
+is `maki_overlay_bytes`, bounded by `limits.max_overlay_bytes`.
 
 `maki_*_request_seconds` measures complete Engine call duration. These clocks
 exclude adapter work before Engine entry. `maki_journal_sync_seconds` measures

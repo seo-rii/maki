@@ -1316,10 +1316,10 @@ segment instead of on every write.
 The overlay bounds exist because `journal_max_bytes` is a *disk* budget: with
 a slow or failing checkpoint the overlay would otherwise grow toward the whole
 journal, and `limits.max_ciphertext_bytes` only governs the remote scheduler's
-queue, not this structure. `maki metrics` reports `maki_overlay_bytes` and
-`maki_overlay_units` (`maki status` does not); the byte figure is the logical
-charge (a shared version is counted twice), not process RSS, and the bound
-applies to that projection.
+queue (reported as `maki_ciphertext_bytes`), not this structure. `maki metrics`
+reports `maki_overlay_bytes` and `maki_overlay_units` (`maki status` does
+not); the byte figure is the logical charge (a shared version is counted
+twice), not process RSS, and the bound applies to that projection.
 
 Free space is read with `statvfs` on Unix hosts. When the emergency reserve is
 enabled, an unavailable or failed query fails write admission with ENOSPC;
@@ -1417,7 +1417,9 @@ item, so a request of eight items counts as eight),
 queue applies backpressure. Local providers are called directly, since
 coalescing an in-process cipher only adds latency. `maki status` reports the
 scheduler under `crypto`, and metrics expose `maki_crypto_pending_items`,
-`maki_crypto_pending_bytes`, and batch counters.
+`maki_crypto_pending_bytes` (both lanes; `maki_submission_queue_*` are their
+aliases), the decrypt lane's queued ciphertext as `maki_ciphertext_bytes`, and
+batch counters.
 
 The engine splits a request into batches of at most the provider's
 `max_items` and runs them concurrently: the request's own admission covers

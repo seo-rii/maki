@@ -9,6 +9,7 @@ Status reports these observation boundaries:
 
 | Field | Meaning |
 |---|---|
+| `version` | Version of the running daemon's build. Packages restart no service on upgrade, so a volume started before an upgrade reports the earlier version until its `maki@` unit is restarted |
 | `state` | `ready` or `degraded` when the volume metadata can be observed immediately; `busy` while its lock is unavailable |
 | `last_observed_state` | Engine state. While `busy`, the volume metadata is the cached observation, but the state is read again without the volume lock: a stopped engine, a stopped rollback session or a stopped checkpoint worker shows at once as `degraded` with its `degraded_reason`. A `ready` value while `busy` does not establish current readiness |
 | `observability.volume_snapshot` | `current` for an immediate metadata observation, or `cached` for the last completed journal/flush/checkpoint observation |
@@ -89,6 +90,20 @@ samples. Provider processing remains the dispatcher's
 `maki_crypto_latency_seconds` completed-attempt series. Use these boundaries
 when attributing a wait; the series do not form an additive partition of a
 request.
+
+## Crypto queue and ciphertext gauges
+
+| Metric | Meaning |
+|---|---|
+| `maki_crypto_pending_items`, `maki_crypto_pending_bytes` | Items and bytes queued in the remote batch scheduler and not yet dispatched, both lanes together: plaintext waiting for encryption and ciphertext waiting for decryption. `0` for local providers, which have no scheduler |
+| `maki_submission_queue_items`, `maki_submission_queue_bytes` | Aliases of `maki_crypto_pending_items` and `maki_crypto_pending_bytes`, the same observation under the names SPEC §40 also lists; do not add them to the pending series |
+| `maki_ciphertext_bytes` | The decrypt lane's share of `maki_crypto_pending_bytes`: ciphertext waiting for decryption, which `limits.max_ciphertext_bytes` bounds. `0` for local providers |
+| `maki_overlay_bytes` | Ciphertext the overlay holds (journaled, not yet checkpointed records), which `limits.max_overlay_bytes` bounds, not `limits.max_ciphertext_bytes` ([journal bounds](configuration.md#journal-bounds)) |
+
+`maki_plaintext_bytes` is the plaintext of admitted requests, which
+`limits.max_plaintext_bytes` bounds. Pair each gauge with the limit named
+here: the overlay may legitimately hold more ciphertext than
+`limits.max_ciphertext_bytes` (256 MiB against 160 MiB by default).
 
 ## Logs
 

@@ -91,10 +91,10 @@ impl Default for SchedulerConfig {
     }
 }
 
-/// Observability (SPEC §40 `maki_crypto_pending_*`).
+/// Observability (SPEC §40 `maki_crypto_pending_*`, `maki_ciphertext_bytes`).
 #[derive(Default)]
 pub struct SchedulerStats {
-    pending: parking_lot::Mutex<(u64, u64)>,
+    pending: parking_lot::Mutex<Pending>,
     batches: AtomicU64,
     batched_items: AtomicU64,
     coalesced_batches: AtomicU64,
@@ -102,10 +102,29 @@ pub struct SchedulerStats {
     deadline_exceeded: AtomicU64,
 }
 
+/// What both lanes hold queued, not yet dispatched.
+#[derive(Default)]
+struct Pending {
+    items: u64,
+    /// Plaintext (encrypt lane) and ciphertext (decrypt lane) together.
+    bytes: u64,
+    /// The decrypt lane's share of `bytes`.
+    ciphertext_bytes: u64,
+}
+
 impl SchedulerStats {
-    /// Queued items and resident bytes from the same observation.
+    /// Queued items and resident bytes, both lanes together, from the same
+    /// observation.
     pub fn pending(&self) -> (u64, u64) {
-        *self.pending.lock()
+        let pending = self.pending.lock();
+        (pending.items, pending.bytes)
+    }
+
+    /// Ciphertext queued in the decrypt lane: what
+    /// `max_pending_ciphertext_bytes` bounds (SPEC §40
+    /// `maki_ciphertext_bytes`).
+    pub fn pending_ciphertext_bytes(&self) -> u64 {
+        self.pending.lock().ciphertext_bytes
     }
 
     pub fn pending_items(&self) -> u64 {
@@ -149,6 +168,9 @@ impl SchedulerStats {
 
 /// A batch item addressed by its crypto unit.
 trait UnitIndexed {
+    /// The lane's queued bytes are ciphertext (the decrypt lane).
+    const CIPHERTEXT: bool = false;
+
     fn unit_index(&self) -> u64;
 }
 
@@ -159,6 +181,8 @@ impl UnitIndexed for PlaintextUnit {
 }
 
 impl UnitIndexed for CiphertextUnit {
+    const CIPHERTEXT: bool = true;
+
     fn unit_index(&self) -> u64 {
         self.unit_index
     }
@@ -186,14 +210,16 @@ struct PendingCharge {
     stats: Arc<SchedulerStats>,
     items: u64,
     bytes: u64,
+    ciphertext_bytes: u64,
     _permit: DualPermit,
 }
 
 impl Drop for PendingCharge {
     fn drop(&mut self) {
         let mut pending = self.stats.pending.lock();
-        pending.0 -= self.items;
-        pending.1 -= self.bytes;
+        pending.items -= self.items;
+        pending.bytes -= self.bytes;
+        pending.ciphertext_bytes -= self.ciphertext_bytes;
     }
 }
 
@@ -483,10 +509,12 @@ impl<I: UnitIndexed + Send + 'static, O: Send + 'static> Lane<I, O> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let count = items.len() as u64;
+        let ciphertext_bytes = if I::CIPHERTEXT { bytes } else { 0 };
         {
             let mut pending = stats.pending.lock();
-            pending.0 += count;
-            pending.1 += bytes;
+            pending.items += count;
+            pending.bytes += bytes;
+            pending.ciphertext_bytes += ciphertext_bytes;
         }
         let group = Group {
             context: context.clone(),
@@ -500,6 +528,7 @@ impl<I: UnitIndexed + Send + 'static, O: Send + 'static> Lane<I, O> {
                 stats: stats.clone(),
                 items: count,
                 bytes,
+                ciphertext_bytes,
                 _permit: permit,
             },
         };

@@ -26,7 +26,7 @@ pub fn verify(config: &VolumeConfig) -> Result<Option<MemoryBudgetPosture>, Daem
     {
         linux::verify(budget)
             .map(Some)
-            .map_err(|e| DaemonError::Unsupported(format!("security.memory_budget: {e}")))
+            .map_err(|e| DaemonError::Refused(format!("security.memory_budget: {e}")))
     }
     #[cfg(not(target_os = "linux"))]
     {
