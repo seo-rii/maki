@@ -164,7 +164,9 @@ fn detach_plan(volume: &str, config: AttachConfig) -> Result<Plan, String> {
     match crate::verb_plan("cleanup", volume, config, &[], false) {
         Ok((_, plan)) => Ok(plan),
         Err(crate::Refusal::Invalid(reason)) => Err(reason),
-        Err(crate::Refusal::Usage) => Err("cleanup has no plan for this volume".into()),
+        Err(crate::Refusal::Usage(reason)) => {
+            Err(format!("cleanup has no plan for this volume: {reason}"))
+        }
     }
 }
 
