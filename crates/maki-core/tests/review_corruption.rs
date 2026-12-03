@@ -508,3 +508,34 @@ async fn recovery_under_random_single_file_corruption() {
         }
     }
 }
+
+#[test]
+fn spare_map_with_wrong_geometry_does_not_suppress_slot_repair() {
+    use maki_core::volume::Volume;
+    use maki_format::{ab::AbRecord, allocation::AllocationMap};
+    let backing = Arc::new(maki_backing::MemBacking::new());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    volume.write_ct(1, &[7; 1024], true).unwrap();
+    volume.checkpoint().unwrap();
+    drop(volume);
+
+    let units = geometry().units_per_shard();
+    for (path, count, generation) in [
+        (layout::shard_alloc_a(0), units, 20),
+        (layout::shard_alloc_b(0), units - 1, 19),
+    ] {
+        let mut map = AllocationMap::new(count);
+        map.set_generation(generation);
+        let bytes = map.encode();
+        let file = backing.open(&path, false).unwrap();
+        file.set_len(bytes.len() as u64).unwrap();
+        file.write_at(0, &bytes).unwrap();
+    }
+    let mut slots = SlotStore::open(backing.clone(), geometry()).unwrap();
+    assert_eq!(slots.repaired_allocations(), &[1]);
+    slots.persist_allocations().unwrap();
+    drop(slots);
+    let slots = SlotStore::open(backing, geometry()).unwrap();
+    assert_eq!(slots.allocated_units().collect::<Vec<_>>(), vec![1]);
+}

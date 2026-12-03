@@ -636,8 +636,10 @@ impl SlotStore {
                 layout::shard_alloc_b(shard_idx),
                 &geometry,
             );
-            let (alloc, valid_copies) =
-                alloc_ab.load_with_copy_count::<AllocationMap>(backing.as_ref())?;
+            let (alloc, valid_copies) = alloc_ab
+                .load_counting_usable::<AllocationMap>(backing.as_ref(), |map| {
+                    map.units() == geometry.units_per_shard()
+                })?;
             let (alloc, dirty_alloc, map_stored) = match alloc {
                 // Even a cataloged shard's valid copies may be cache-only
                 // after sync failure and a plain restart (K-01). Defer

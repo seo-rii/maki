@@ -154,13 +154,23 @@ impl AbStore {
         &self,
         backing: &dyn Backing,
     ) -> Result<(Option<T>, usize), FormatError> {
+        self.load_counting_usable(backing, |_| true)
+    }
+
+    /// Select the newest valid record. Count only replicas usable in the
+    /// caller's context when deciding whether redundancy needs repair.
+    pub fn load_counting_usable<T: AbRecord>(
+        &self,
+        backing: &dyn Backing,
+        usable: impl Fn(&T) -> bool,
+    ) -> Result<(Option<T>, usize), FormatError> {
         self.load_with_copy_count_by::<T, _>(
             backing,
             |bytes| {
                 let record = T::decode(bytes)?;
                 Ok((record.generation(), record))
             },
-            |_| true,
+            usable,
         )
     }
 
