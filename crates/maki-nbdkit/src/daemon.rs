@@ -1476,11 +1476,8 @@ async fn dispatch_endpoint_set(
     // the async dispatcher; cancellation retains the recovered volume lock.
     let reading = volume.clone();
     let canary = tokio::task::spawn_blocking(move || {
-        maki_format::ab::AbStore::new(
-            maki_format::layout::KEY_CANARY_A,
-            maki_format::layout::KEY_CANARY_B,
-        )
-        .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
+        maki_format::canary::key_canary_store(&reading.superblock().geometry)
+            .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
     })
     .await
     .map_err(|e| DaemonError::Unsupported(format!("canary storage worker failed: {e}")))??;
@@ -2190,23 +2187,7 @@ fn create_volume_from_config(
                             rollback.capacity.0,
                         )?;
                         let superblock = initialize_volume(config, &backing, discard)?;
-                        // Dropping the backing releases its writer too, but
-                        // discards a failure, and an authority that did not
-                        // take the release stays held by a session that
-                        // ends here: the first attach is then refused.
-                        backing.release_writer().map_err(|error| {
-                            std::io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "volume {} was created, but the release of its writer \
-                                     session at the remote witness could not be confirmed \
-                                     ({error}); do not create it again: inspect the authority \
-                                     with `maki volume witness` and confirm that any active \
-                                     writer is stale before takeover",
-                                    config.volume.name
-                                ),
-                            )
-                        })?;
+                        release_created_writer(config, &backing)?;
                         return Ok(superblock);
                     }
                     None => {
@@ -2239,6 +2220,26 @@ fn create_volume_from_config(
         None => build_backing(config)?,
     };
     initialize_volume(config, backing.as_ref(), discard)
+}
+
+/// Release the writer session that created the volume of `config`.
+/// Dropping the backing releases it too, but discards a failure, and an
+/// authority that did not take the release stays held by a session that
+/// ends with the command: the first attach is then refused.
+fn release_created_writer(config: &VolumeConfig, backing: &dyn Backing) -> Result<(), DaemonError> {
+    backing.release_writer().map_err(|error| {
+        DaemonError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "volume {} was created, but the release of its writer \
+                 session at the remote witness could not be confirmed \
+                 ({error}); do not create it again: inspect the authority \
+                 with `maki volume witness` and confirm that any active \
+                 writer is stale before takeover",
+                config.volume.name
+            ),
+        ))
+    })
 }
 
 /// Finish initial registration only after an explicitly approved, never-active
@@ -2286,7 +2287,9 @@ fn resume_enrollment(
         rollback.capacity.0,
         expected,
     )?;
-    initialize_volume(config, &backing, discard)
+    let superblock = initialize_volume(config, &backing, discard)?;
+    release_created_writer(config, &backing)?;
+    Ok(superblock)
 }
 
 fn initialize_volume(

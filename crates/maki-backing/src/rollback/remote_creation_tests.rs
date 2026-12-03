@@ -402,6 +402,40 @@ fn a_staged_file_that_fails_to_open_for_an_unrelated_reason_is_not_called_unwrit
     }
 }
 
+/// The same holds for a binding that outlived its marker: a binding that
+/// fails to open for a reason that says nothing about it (too many open
+/// files, an I/O error) is not one that "cannot be read". The creation fails
+/// with the cause, does not call the root occupied, and leaves it as it was,
+/// to be continued once the cause is gone.
+#[test]
+fn a_binding_that_fails_to_open_for_an_unrelated_reason_is_not_called_unreadable() {
+    use super::super::enrollment::FILE;
+    use crate::rollback::review_restore::crash_backing::FaultOp;
+    for errno in [libc::EMFILE, libc::EIO] {
+        let machine = binding_without_marker(FILE, true);
+        let before = machine.process().list("").unwrap();
+        machine.set_fault_hook(Some(Arc::new(move |op| {
+            matches!(op, FaultOp::Open { path, create: false } if *path == FILE)
+                .then(|| io::Error::from_raw_os_error(errno))
+        })));
+        let examined = require_empty_remote_root(machine.process().as_ref(), Some(&CREATION));
+        let error = attempt_binding(&machine).err().unwrap();
+        machine.set_fault_hook(None);
+        let examined = examined.err().unwrap();
+        assert_eq!(examined.raw_os_error(), Some(errno), "{examined}");
+        assert_eq!(error.raw_os_error(), Some(errno), "{error}");
+        assert!(!error.to_string().contains(NOT_EMPTY), "{error}");
+        assert!(!published(&machine), "{errno}");
+        let mut after = machine.process().list("").unwrap();
+        after.retain(|entry| before.contains(entry));
+        assert_eq!(after, before, "{errno}");
+        complete_binding(
+            &machine,
+            &format!("the binding failed to open with {errno}"),
+        );
+    }
+}
+
 /// A binding that recovery finds and accepts is readable, which does not
 /// make its bytes durable: another process may just have written it. Until
 /// recovery has written and synced those bytes again, it must not sync the

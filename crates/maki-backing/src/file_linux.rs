@@ -22,20 +22,28 @@ fn name(value: &OsStr) -> io::Result<CString> {
 }
 
 fn open_at(parent: &File, child: &CStr, flags: i32) -> io::Result<File> {
-    // SAFETY: parent remains open, child is NUL terminated, and a successful
-    // descriptor is newly owned by the File returned here. O_CREAT uses 0600.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            child.as_ptr(),
-            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: parent remains open, child is NUL terminated, and a
+        // successful descriptor is newly owned by the File returned here.
+        // O_CREAT uses 0600.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                child.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
+        if fd >= 0 {
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        // A caught signal interrupts a blocking open (a FUSE-style backing)
+        // with EINTR. Open again, as std's File::open does.
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
-    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Open `child`, creating it owner-only (`0600`) when it is missing. A new
@@ -301,7 +309,44 @@ fn child_dir(parent: &File, child: &CStr, create: bool) -> io::Result<File> {
     open_at(parent, child, libc::O_PATH | libc::O_DIRECTORY)
 }
 
+/// Whether this process may create entries in `directory`: EACCES and a
+/// read-only mount (EROFS) answer `false`; an immutable directory (EPERM)
+/// is an error here, see [`Directory::may_write`].
 fn writable_directory(directory: &File) -> io::Result<bool> {
+    match probe_write(directory) {
+        Ok(()) => Ok(true),
+        Err(error) => match error.raw_os_error() {
+            Some(libc::EACCES | libc::EROFS) => Ok(false),
+            _ => Err(error),
+        },
+    }
+}
+
+/// What [`write_access`] answers for an ancestor of the root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteAccess {
+    /// This process may create entries in it.
+    Writable,
+    /// This process may not (EACCES, or EPERM for an immutable directory),
+    /// but its filesystem is writable: another user, root above all, may
+    /// have created the entries in it.
+    Denied,
+    /// Its filesystem is mounted read-only (EROFS).
+    ReadOnlyFilesystem,
+}
+
+fn write_access(directory: &File) -> io::Result<WriteAccess> {
+    match probe_write(directory) {
+        Ok(()) => Ok(WriteAccess::Writable),
+        Err(error) => match error.raw_os_error() {
+            Some(libc::EACCES | libc::EPERM) => Ok(WriteAccess::Denied),
+            Some(libc::EROFS) => Ok(WriteAccess::ReadOnlyFilesystem),
+            _ => Err(error),
+        },
+    }
+}
+
+fn probe_write(directory: &File) -> io::Result<()> {
     // Use the held directory and effective credentials, including ACLs and
     // read-only mounts. This call cannot create a child in search-only
     // ancestors, so it does not require a publication barrier for them.
@@ -314,13 +359,9 @@ fn writable_directory(directory: &File) -> io::Result<bool> {
         )
     } == 0
     {
-        return Ok(true);
+        return Ok(());
     }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::EACCES | libc::EROFS) => Ok(false),
-        _ => Err(error),
-    }
+    Err(io::Error::last_os_error())
 }
 
 impl Directory {
@@ -334,7 +375,11 @@ impl Directory {
     ) -> io::Result<Self> {
         let mut directory = File::open(if root.is_absolute() { "/" } else { "." })?;
         let mut parents = Vec::new();
-        for component in root.components() {
+        let mut components = root.components().peekable();
+        while let Some(component) = components.next() {
+            // The directory that holds the root's own name.
+            let holds_root_name =
+                matches!(component, Component::Normal(_)) && components.peek().is_none();
             match component {
                 Component::RootDir | Component::CurDir => continue,
                 // The configured root may be relative on development callers;
@@ -363,7 +408,22 @@ impl Directory {
                         // Do not flush unrelated mounts or retain their FDs.
                         parents.clear();
                     } else {
-                        if sync_parent.is_none() && writable_directory(&directory)? {
+                        // A writable ancestor may hold a name this process
+                        // created. The root's own parent is synced also when
+                        // another user created the root there (root makes
+                        // the volume directory below a `root:maki 0750`
+                        // parent and syncs nothing), unless its filesystem is
+                        // read-only. An ancestor this process may not write
+                        // (EACCES, or EPERM when it is immutable) owes it no
+                        // barrier.
+                        let barrier = |directory: &File| -> io::Result<bool> {
+                            Ok(match write_access(directory)? {
+                                WriteAccess::Writable => true,
+                                WriteAccess::Denied => holds_root_name,
+                                WriteAccess::ReadOnlyFilesystem => false,
+                            })
+                        };
+                        if sync_parent.is_none() && barrier(&directory)? {
                             sync_parent =
                                 match open_at(&directory, c".", libc::O_RDONLY | libc::O_DIRECTORY)
                                 {
@@ -396,8 +456,9 @@ impl Directory {
         if writable_directory(&root)? {
             sync(&root)?;
         }
-        // Re-sync existing writable parents too: after a failed directory
-        // sync, the next opener sees EEXIST but still owes the same barrier.
+        // Re-sync existing writable parents, and the root's own parent, too:
+        // after a failed directory sync, the next opener sees EEXIST but
+        // still owes the same barrier.
         // Bottom-up order persists each new directory before its own name.
         for parent in parents.iter().rev() {
             sync(parent)?;

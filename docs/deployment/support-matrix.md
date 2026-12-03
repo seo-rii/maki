@@ -42,7 +42,8 @@ Current overall state is in [status](../status.md).
 | RHEL 8 and its rebuilds | Unsupported | systemd 239 lacks the recovery unit's `OnSuccess=` |
 | Bare metal (any distribution) | Not qualified | Physical power-loss durability is an **open** gate; see [failure evidence](../status.md#failure-injection-evidence) |
 | AWS EC2, Azure, other clouds | Not qualified | Reset semantics of the block service differ from GCE Persistent Disk |
-| Windows, macOS | Unsupported for the data plane | The workspace builds and its portable tests run; nbdkit plugin and privileged helper are Linux-only |
+| Windows | Unsupported for the data plane | CI builds the workspace and runs its portable tests; nbdkit plugin and privileged helper are Linux-only |
+| macOS | Unsupported for the data plane | Never built or tested: no CI job runs on macOS, so whether the portable crates build there is unchecked |
 
 Host requirements common to every Linux target: the kernel's `nbd` module with
 its generic-netlink interface and the backend identifier in sysfs (the helper
@@ -55,7 +56,7 @@ xfsprogs, systemd ≥ 249 for the recovery unit's `OnSuccess=`. Details are in t
 
 | Policy | Status | Notes |
 |---|---|---|
-| Measured `security.memory_budget` with Linux cgroup v2 | Expected | Requires a finite matching leaf `memory.max`, adequate visible ancestor headroom and `RLIMIT_MEMLOCK`, checked before recovery and READY. The service manager applies the limit; full host cgroup visibility is required for ancestor assessment. No universal minimum RAM or sustained headroom guarantee ([configuration](../configuration.md#measured-memory-budget)) |
+| Measured `security.memory_budget` with Linux cgroup v2 | Expected | Requires a finite matching leaf `memory.max`, no `memory.high` below it, adequate visible ancestor headroom and `RLIMIT_MEMLOCK`, checked before recovery and READY. The service manager applies the limit; full host cgroup visibility is required for ancestor assessment. No universal minimum RAM or sustained headroom guarantee ([configuration](../configuration.md#measured-memory-budget)) |
 | Budget with missing/mismatched/unlimited leaf cgroup policy | Refused | No guessed limit or silent downgrade; omit the optional stanza to retain existing behavior |
 | Replay payload storage | Geometry-dependent | 1 MiB grouping target plus one `max_ciphertext_size` payload; metadata, provider/cache buffers and filesystem cache are separate costs. This is not a total-RSS ceiling ([recovery](../durable-recovery.md)) |
 

@@ -228,47 +228,28 @@ fn read_volume_copy(
     backing: &dyn maki_backing::Backing,
     path: &str,
 ) -> Result<Option<(VolumeSuperblock, Vec<u8>)>, FormatError> {
-    let file = match backing.open(path, false) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
     // Never allocate according to an untrusted length. A future envelope may
-    // legitimately have a different size: inspect only its fixed header before
-    // deciding that this side is merely a torn copy of a supported version.
-    let length = file.len()?;
-    if length != SUPERBLOCK_SIZE as u64 {
-        if length >= 12 {
-            let mut header = [0; 12];
-            match file.read_at(0, &mut header) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(error) => return Err(error.into()),
-            }
-            let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-            if &header[..8] == SUPERBLOCK_MAGIC
-                && !matches!(
-                    version,
-                    SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-                )
-            {
-                // The future layout's checksum location is unknown. Refusing
-                // its recognizable header is safer than downgrading policy.
-                return Err(FormatError::Unsupported(format!(
-                    "superblock version {version}"
-                )));
-            }
-        }
+    // legitimately have a different size: only its fixed header is inspected
+    // before deciding that this side is merely a torn copy of a supported
+    // version; refusing a recognizable future header is safer than
+    // downgrading policy.
+    let Some(bytes) = crate::ab::read_fixed_copy::<SUPERBLOCK_SIZE>(
+        backing,
+        path,
+        SUPERBLOCK_MAGIC,
+        |version| {
+            matches!(
+                version,
+                SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
+            )
+        },
+        "superblock",
+    )?
+    else {
         return Ok(None);
-    }
-    let mut bytes = vec![0; SUPERBLOCK_SIZE];
-    match file.read_at(0, &mut bytes) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
+    };
     match VolumeSuperblock::decode(&bytes) {
-        Ok(record) => Ok(Some((record, bytes))),
+        Ok(record) => Ok(Some((record, bytes.to_vec()))),
         // The decoder checks magic and CRC before checking the envelope. An
         // unknown version with a valid CRC is not permission to select v1.
         Err(error @ FormatError::Unsupported(_)) => Err(error),

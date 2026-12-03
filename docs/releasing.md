@@ -7,7 +7,13 @@ qualification and publication state remains in [status](status.md).
 
 The package contains `maki`, `maki-attach`, `maki-check`, the nbdkit plugin,
 systemd units, and configuration examples. `maki-benchmark` is a development
-and qualification tool built separately from the included source. Candidate
+and qualification tool built separately from the included source. The remote
+witness server `maki-witness` (package `maki-witness-cli`) is not packaged
+either: the package holds only the client side of the experimental remote
+rollback mode, and no service account, unit, example or manual page for the
+server. An operator who tries that mode builds the server from the release's
+source archive as the [remote witness guide](remote-witness-service.md)
+describes. Candidate
 preparation does not install packages, create Git tags, publish a GitHub
 Release, start services, or qualify a production deployment. The release
 workflow builds such a candidate, with an RPM beside it, and publishes it as a

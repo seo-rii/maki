@@ -17,3 +17,14 @@ pub mod xts;
 
 pub use gcm_siv::AesGcmSivProvider;
 pub use xts::AesXtsProvider;
+
+/// Whether key material holds only zero bytes: the content of a key file of
+/// the right length that nothing wrote a key into (`truncate`, `fallocate`,
+/// or a template's `0` hex digits, which decode to zero bytes). Zero bytes
+/// are not whitespace, so the blank-credential rule of [`keysource`] lets
+/// them through; the providers refuse them where the key is interpreted.
+/// The fold has no early exit, so the time taken says nothing about where
+/// the first non-zero byte is.
+pub(crate) fn is_all_zero(key: &[u8]) -> bool {
+    key.iter().fold(0u8, |acc, byte| acc | byte) == 0
+}
