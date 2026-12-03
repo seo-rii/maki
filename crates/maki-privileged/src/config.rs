@@ -119,28 +119,33 @@ impl AttachConfig {
                 "nbd_socket must end with a socket filename".into(),
             ));
         }
-        let reserved_state_file = request
-            .nbd_socket
-            .strip_prefix(BOUND_DEVICE_RECORD_DIR)
-            .and_then(|suffix| suffix.strip_prefix('/'))
-            .and_then(|relative| relative.split('/').next())
-            .is_some_and(|name| name == "attach.lock" || name.ends_with(".nbd"));
-        if path_at_or_below(BOUND_DEVICE_RECORD_DIR, &request.nbd_socket) || reserved_state_file {
-            return Err(ConfigError::Invalid(
-                "nbd_socket conflicts with attachment state".into(),
-            ));
-        }
         // These paths describe the Linux host even when rendering a plan elsewhere.
         if path_at_or_below(&request.mountpoint, &request.nbd_socket) {
             return Err(ConfigError::Invalid(
                 "mountpoint cannot be the nbd_socket path or a directory beneath it".into(),
             ));
         }
-        check_outside_mount(
+        let state = resolve_path(std::path::Path::new(BOUND_DEVICE_RECORD_DIR), |_| {})
+            .map_err(|e| ConfigError::Invalid(format!("cannot resolve attachment state: {e}")))?;
+        let mut reserved = false;
+        let socket = resolve_outside_mount(
             std::path::Path::new(&request.nbd_socket),
             &request.mountpoint,
             "NBD socket",
+            |part| {
+                // The state reader treats each direct <volume>.nbd entry as a record.
+                if part.parent() == Some(state.as_path()) {
+                    reserved |= part.file_name().is_some_and(|name| {
+                        name == "attach.lock" || name.as_encoded_bytes().ends_with(b".nbd")
+                    });
+                }
+            },
         )?;
+        if reserved || state.starts_with(socket) {
+            return Err(ConfigError::Invalid(
+                "nbd_socket conflicts with attachment state".into(),
+            ));
+        }
         if path_at_or_below(BOUND_DEVICE_RECORD_DIR, &request.mountpoint) {
             return Err(ConfigError::Invalid(format!(
                 "mountpoint would hide the attachment record directory {BOUND_DEVICE_RECORD_DIR}"
@@ -360,17 +365,29 @@ pub fn check_outside_mount(
     mountpoint: &str,
     description: &str,
 ) -> Result<(), ConfigError> {
+    resolve_outside_mount(path, mountpoint, description, |_| {}).map(|_| ())
+}
+
+fn resolve_outside_mount(
+    path: &std::path::Path,
+    mountpoint: &str,
+    description: &str,
+    mut visit: impl FnMut(&std::path::Path),
+) -> Result<std::path::PathBuf, ConfigError> {
     let mount = std::path::Path::new(mountpoint);
     // These paths describe Linux even when rendering a plan elsewhere.
     let mut hidden = path.starts_with(mount);
-    resolve_path(path, |prefix| hidden |= prefix.starts_with(mount))
-        .map_err(|e| ConfigError::Invalid(format!("cannot resolve {description}: {e}")))?;
+    let resolved = resolve_path(path, |prefix| {
+        hidden |= prefix.starts_with(mount);
+        visit(prefix);
+    })
+    .map_err(|e| ConfigError::Invalid(format!("cannot resolve {description}: {e}")))?;
     if hidden {
         return Err(ConfigError::Invalid(format!(
             "mountpoint would hide the {description}"
         )));
     }
-    Ok(())
+    Ok(resolved)
 }
 
 fn normalize_lvm_identity(mut pins: LvmIdentityPins) -> Result<LvmIdentityPins, ConfigError> {
