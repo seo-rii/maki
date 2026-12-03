@@ -137,6 +137,8 @@ def rpm_manifest(package, version, commit):
         fail(f"{commit!r} is not a full commit id")
     if not package.is_file() or package.is_symlink():
         fail(f"{package} is not a regular file")
+    if package.suffix != ".rpm":
+        fail(f"RPM package name must end in .rpm: {package.name}")
     bundle = package.parent
     others = sorted(path.name for path in bundle.iterdir() if path != package)
     if others:

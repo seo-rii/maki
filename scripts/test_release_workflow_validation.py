@@ -914,6 +914,16 @@ class RpmManifest(unittest.TestCase):
         return helper("rpm-manifest", "--package", str(self.package), "--version", version, "--commit", commit,
                       environment=self.environment)
 
+    def test_metadata_names_cannot_overwrite_the_input(self):
+        original = self.package
+        digest = sha256(original)
+        for name in ("manifest.json", "SHA256SUMS"):
+            self.package = original.rename(self.bundle / name)
+            result = self.manifest()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(sha256(self.package), digest)
+            self.package.rename(original)
+
     def test_a_symlinked_rpm_is_refused_without_creating_a_manifest(self):
         source = self.bundle.parent / "source.rpm"
         self.package.rename(source)
