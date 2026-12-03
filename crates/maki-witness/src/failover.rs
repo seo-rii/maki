@@ -1,5 +1,5 @@
 //! Identity-pinned endpoint failover for one shared freshness authority.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -35,9 +35,19 @@ impl FailoverClient {
                 "failover requires 1..=8 unique endpoints and a nonzero authority identity",
             ));
         }
+        let mut configs = HashMap::new();
         let endpoints = endpoints
             .into_iter()
-            .map(Client::new)
+            .map(|options| {
+                Client::with_tls(options, |files| {
+                    if let Some(config) = configs.get(files) {
+                        return Ok(std::sync::Arc::clone(config));
+                    }
+                    let config = Client::tls_config(files)?;
+                    configs.insert(files.clone(), config.clone());
+                    Ok(config)
+                })
+            })
             .collect::<io::Result<_>>()?;
         Ok(Self {
             endpoints,
