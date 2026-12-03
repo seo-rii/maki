@@ -125,6 +125,7 @@ supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
 integrity = "none"
 context_binding = "none"
+retry_safe = true
 [crypto.retry]
 initial_delay = "1ms"
 max_delay = "20ms"

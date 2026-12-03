@@ -299,12 +299,19 @@ pub fn certificate_file_fingerprint(path: &Path) -> io::Result<String> {
     Ok(certificate_fingerprint(&certificates(path)?[0]))
 }
 
+/// A client's TLS configuration and the verifier it was built with.
+#[derive(Clone)]
+struct ClientTls {
+    config: Arc<rustls::ClientConfig>,
+    verifier: Arc<rustls::client::WebPkiServerVerifier>,
+}
+
 #[derive(Clone)]
 pub struct Client {
     address: SocketAddr,
     server_name: ServerName<'static>,
     timeout: Duration,
-    config: Arc<rustls::ClientConfig>,
+    tls: ClientTls,
 }
 
 impl std::fmt::Debug for Client {
@@ -320,29 +327,45 @@ impl Client {
         Self::with_tls(options, Self::tls_config)
     }
 
-    fn tls_config(files: &TlsFiles) -> io::Result<Arc<rustls::ClientConfig>> {
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(tls_error)?
-        .with_root_certificates(roots(&files.ca_file)?)
-        .with_client_cert_resolver(identity(files)?);
-        Ok(Arc::new(config))
+    fn tls_config(files: &TlsFiles) -> io::Result<ClientTls> {
+        Self::tls_config_at(files, Arc::new(rustls::time_provider::DefaultTimeProvider))
+    }
+
+    /// The configuration with the clock its certificate checks read.
+    fn tls_config_at(
+        files: &TlsFiles,
+        time: Arc<dyn rustls::time_provider::TimeProvider>,
+    ) -> io::Result<ClientTls> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots(&files.ca_file)?),
+            provider.clone(),
+        )
+        .build()
+        .map_err(tls_error)?;
+        let config = rustls::ClientConfig::builder_with_details(provider, time)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_error)?
+            .with_webpki_verifier(verifier.clone())
+            .with_client_cert_resolver(identity(files)?);
+        Ok(ClientTls {
+            config: Arc::new(config),
+            verifier,
+        })
     }
 
     fn with_tls(
         options: ClientOptions,
-        load: impl FnOnce(&TlsFiles) -> io::Result<Arc<rustls::ClientConfig>>,
+        load: impl FnOnce(&TlsFiles) -> io::Result<ClientTls>,
     ) -> io::Result<Self> {
         let timeout = timeout(options.timeout_ms)?;
         let server_name = ServerName::try_from(options.server_name).map_err(tls_error)?;
-        let config = load(&options.tls)?;
+        let tls = load(&options.tls)?;
         Ok(Self {
             address: options.address,
             server_name,
             timeout,
-            config,
+            tls,
         })
     }
 
@@ -370,16 +393,54 @@ impl Client {
         socket.set_nodelay(true).map_err(socket_error)?;
         let io = DeadlineIo { socket, deadline };
         let connection =
-            rustls::ClientConnection::new(self.config.clone(), self.server_name.clone())
+            rustls::ClientConnection::new(self.tls.config.clone(), self.server_name.clone())
                 .map_err(tls_error)?;
         let mut tls = rustls::StreamOwned::new(connection, io);
-        let frame = write_frame(&mut tls, bytes.expose())
+        let frame = handshake(&mut tls)
+            .and_then(|()| self.verify_resumed(&tls.conn))
+            .and_then(|()| write_frame(&mut tls, bytes.expose()))
             .and_then(|()| read_frame(&mut tls))
             .map_err(|error| refusal(&mut tls, error))?;
         let response: WireResponse<R> = parse_response(frame.expose())?;
         remaining(deadline)?;
         answer(response, id)
     }
+
+    /// A resumed handshake restores the server chain that the session's full
+    /// handshake verified, without verifying it again: verify it at the
+    /// current time before the request is sent, so a frontend certificate
+    /// past its notAfter (or no longer valid for the configured name) stops
+    /// authenticating when it expires, not when this process restarts. The
+    /// error is the one a full handshake reports for the same chain.
+    fn verify_resumed(&self, connection: &rustls::ClientConnection) -> io::Result<()> {
+        use rustls::client::danger::ServerCertVerifier as _;
+        if connection.handshake_kind() != Some(rustls::HandshakeKind::Resumed) {
+            return Ok(());
+        }
+        let (end_entity, intermediates) = connection
+            .peer_certificates()
+            .and_then(|chain| chain.split_first())
+            .ok_or_else(|| corrupt("resumed witness session has no server certificate"))?;
+        let now = self
+            .tls
+            .config
+            .time_provider
+            .current_time()
+            .ok_or_else(|| corrupt("current time unavailable for witness certificate check"))?;
+        self.tls
+            .verifier
+            .verify_server_cert(end_entity, intermediates, &self.server_name, &[], now)
+            .map(|_| ())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+}
+
+/// Complete the client's side of the handshake before anything is sent.
+fn handshake(tls: &mut ClientStream) -> io::Result<()> {
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock)?;
+    }
+    Ok(())
 }
 
 /// The client's reading of the server's answer frame.
@@ -597,6 +658,7 @@ pub type Handler<R = serde_json::Value> = dyn Fn(Role, &[u8]) -> io::Result<R> +
 
 pub struct Server {
     config: Arc<rustls::ServerConfig>,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     principals: BTreeMap<String, Role>,
     timeout: Duration,
     max_connections: usize,
@@ -739,6 +801,17 @@ impl Drop for ConnectionPermit {
 
 impl Server {
     pub fn new(options: ServerOptions) -> io::Result<Self> {
+        Self::with_time(
+            options,
+            Arc::new(rustls::time_provider::DefaultTimeProvider),
+        )
+    }
+
+    /// The server with the clock its certificate checks read.
+    fn with_time(
+        options: ServerOptions,
+        time: Arc<dyn rustls::time_provider::TimeProvider>,
+    ) -> io::Result<Self> {
         let timeout = timeout(options.timeout_ms)?;
         if !(1..=256).contains(&options.max_connections) {
             return Err(invalid("max_connections must be in 1..=256"));
@@ -774,13 +847,14 @@ impl Server {
         )
         .build()
         .map_err(tls_error)?;
-        let config = rustls::ServerConfig::builder_with_provider(provider)
+        let config = rustls::ServerConfig::builder_with_details(provider, time)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(tls_error)?
-            .with_client_cert_verifier(verifier)
+            .with_client_cert_verifier(verifier.clone())
             .with_cert_resolver(identity(&options.tls)?);
         Ok(Self {
             config: Arc::new(config),
+            verifier,
             principals,
             timeout,
             max_connections: options.max_connections,
@@ -828,7 +902,8 @@ impl Server {
     }
 
     /// TLS 1.3 with a trusted client certificate, mapped to its listed role.
-    /// A trusted certificate the allow-list does not name has no role; its
+    /// A trusted certificate the allow-list does not name, or a resumed
+    /// session's certificate that no longer verifies, has no role; its
     /// request is answered with a denial (see [`Server::respond`]).
     fn authenticate(
         &self,
@@ -851,11 +926,39 @@ impl Server {
                     "client certificate required",
                 )
             })?;
-        let role = self
-            .principals
-            .get(&certificate_fingerprint(certificate))
-            .copied();
+        let role = if self.still_valid(&connection) {
+            self.principals
+                .get(&certificate_fingerprint(certificate))
+                .copied()
+        } else {
+            None
+        };
         Ok((rustls::StreamOwned::new(connection, io), role))
+    }
+
+    /// A resumed handshake restores the client chain that the session's full
+    /// handshake verified, without calling the verifier: verify it again at
+    /// the current time, so a certificate past its notAfter stops
+    /// authenticating when it expires, not when the frontend restarts and
+    /// forgets its sessions. A chain that no longer verifies has no role and
+    /// its request is denied like an unlisted certificate's. (A full
+    /// handshake refuses it with an alert, which rustls cannot send once the
+    /// handshake is complete.)
+    fn still_valid(&self, connection: &rustls::ServerConnection) -> bool {
+        if connection.handshake_kind() != Some(rustls::HandshakeKind::Resumed) {
+            return true;
+        }
+        let Some((end_entity, intermediates)) = connection
+            .peer_certificates()
+            .and_then(|chain| chain.split_first())
+        else {
+            return false;
+        };
+        self.config.time_provider.current_time().is_some_and(|now| {
+            self.verifier
+                .verify_client_cert(end_entity, intermediates, now)
+                .is_ok()
+        })
     }
 
     /// Answer the connection's one request. Without a role (a trusted but
@@ -1085,6 +1188,9 @@ fn write_frame(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod server_tests;
+
+#[cfg(test)]
+mod resumption_tests;
 
 #[cfg(test)]
 mod tests {

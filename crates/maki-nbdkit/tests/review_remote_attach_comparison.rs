@@ -278,6 +278,7 @@ max_operation_time="1s"
 [crypto.capabilities]
 supported_plaintext_sizes=[4096]
 max_ciphertext_size=4384
+retry_safe=true
 stateless=true
 [crypto.batch]
 max_items=1
