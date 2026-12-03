@@ -890,6 +890,8 @@ def validate_evidence(record, name):
         raise ValueError("expected string target and binary_sha256")
     if name == "shard.json":
         require_fields(record, ("shard", "workers", "artifacts", "cpu_seconds", "wall_seconds"))
+        if record.get("host") is not None and not isinstance(record["host"], dict):
+            raise ValueError("expected a host object")
         if not isinstance(record["workers"], list):
             raise ValueError("expected a workers array")
         for worker in record["workers"]:
