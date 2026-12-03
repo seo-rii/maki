@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -189,7 +190,9 @@ class ReleasePreparationTests(unittest.TestCase):
     def rpm_database(self):
         # build-rpm.py requires the package that owns each ELF interpreter in
         # the build host's RPM database, which a Debian test host has not got.
-        real = shutil.which("rpm")
+        # The fixture PATH is private. Use the same tools the availability check found.
+        (self.tools / "rpmbuild").symlink_to(shutil.which("rpmbuild"))
+        real = shlex.quote(shutil.which("rpm"))
         rpm = self.tools / "rpm"
         rpm.write_text(
             "#!/bin/sh\n"
