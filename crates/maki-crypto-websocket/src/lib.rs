@@ -539,14 +539,50 @@ fn classify_connect(error: tokio_tungstenite::tungstenite::Error) -> CryptoError
         Error::Tls(_) => CryptoError::EndpointFatal(
             "websocket TLS authentication or configuration failure".into(),
         ),
-        Error::Io(_)
-        | Error::ConnectionClosed
-        | Error::AlreadyClosed
-        | Error::Protocol(ProtocolError::HandshakeIncomplete) => {
-            retryable("websocket connection failed before upgrade completed")
+        // Name the cause, so a name that does not resolve, a refused
+        // connection and a peer that closed during the upgrade read apart.
+        Error::Io(error) => match io_cause(&error) {
+            Some(cause) => retryable(format!("{BEFORE_UPGRADE}: {cause}")),
+            None => retryable(BEFORE_UPGRADE),
+        },
+        Error::ConnectionClosed | Error::AlreadyClosed => {
+            retryable(format!("{BEFORE_UPGRADE}: the connection was closed"))
         }
+        Error::Protocol(ProtocolError::HandshakeIncomplete) => retryable(format!(
+            "{BEFORE_UPGRADE}: the connection ended during the upgrade"
+        )),
         _ => CryptoError::EndpointFatal("invalid websocket upgrade or configuration".into()),
     }
+}
+
+const BEFORE_UPGRADE: &str = "websocket connection failed before upgrade completed";
+
+/// What a connect that failed before the upgrade shows of its cause: the
+/// text of the deepest I/O error in `error`'s chain, the operating system's
+/// (a refused connection), the resolver's (a name that does not resolve)
+/// or the dialer's own, as the HTTP and gRPC transports show it. An I/O
+/// error that holds a rustls error displays rustls's text, which can name
+/// what the peer's certificate presents, so with one anywhere in the chain
+/// nothing is shown.
+fn io_cause(error: &std::io::Error) -> Option<String> {
+    let mut io = error;
+    let mut cause = Some(error as &(dyn std::error::Error + 'static));
+    while let Some(error) = cause {
+        if error.is::<rustls::Error>() {
+            return None;
+        }
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            io = error;
+        }
+        // As in `holds_tls_error`: an I/O error's `source()` skips its inner
+        // error.
+        cause = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| error.source());
+    }
+    Some(io.to_string())
 }
 
 /// A TLS authentication or protocol failure of the connection: an endpoint
@@ -735,7 +771,12 @@ impl WsCryptoProvider {
             )
             .await
         };
-        let (ws, _response) = handshake.await.map_err(classify_connect)?;
+        let (ws, _response) = handshake.await.map_err(|error| {
+            let error = classify_connect(error);
+            // The classified error, which holds no URL and no peer text.
+            tracing::debug!("websocket connection attempt failed: {error}");
+            error
+        })?;
         Ok(ws)
     }
 

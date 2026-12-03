@@ -120,7 +120,14 @@ long it stays open and the error that opened it, also when a half-open probe
 fails and opens it again) and an `INFO` line when it closes. Under the `stall`
 policy an operation retries for as long as its endpoints fail and never
 returns their errors, so these lines, and each endpoint's `last_failure` in
-`maki status`, are where such an outage shows its cause. A failed NBD request
+`maki status`, are where such an outage shows its cause. A failed connection
+to a remote endpoint names its cause there where the operating system or the
+resolver reported one (a refused connection, a name that does not resolve;
+see [WebSocket and gRPC contracts](configuration.md#websocket-and-grpc-contracts)).
+At `debug`, the gRPC transport (target `maki_crypto_grpc`) also logs each
+failed connection attempt and each channel it retires, with the reason, and
+the WebSocket transport (`maki_crypto_websocket`) each failed connection
+attempt; neither line holds the endpoint URL. A failed NBD request
 (read, write, flush, trim or zero) is logged as a `WARN` `request failed` line
 with the operation, offset, length, errno, cause and error. The `cause` is a
 fixed name of the error's kind (`corrupt`, `integrity`, `io`, `format`,
