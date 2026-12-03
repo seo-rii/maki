@@ -79,7 +79,8 @@ LINK_LABEL = re.compile(r"\[((?:[^\\\[\]]|\\.){0,999})\]")
 # Container margins are consumed in nesting order before classifying a block.
 QUOTE_MARKER = re.compile(r" {0,3}>[ \t]?")
 BLOCK_LIST_MARKER = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
-FOOTNOTE_MARKER = re.compile(r" {0,3}\[\^[^\] \t\r\n\x00]+\]:[ \t]*")
+FOOTNOTE_LABEL = re.compile(r"\^[^\] \t\r\n\x00]+")
+FOOTNOTE_MARKER = re.compile(r" {0,3}\[" + FOOTNOTE_LABEL.pattern + r"\]:[ \t]*")
 FOOTNOTE_CONTAINER = object()
 THEMATIC_BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 
@@ -485,7 +486,7 @@ def parse_definition(content, lines, index):
     Returns (lines consumed, destination line, label key, destination) or None.
     """
     match = re.match(r"[ \t]*" + LINK_LABEL.pattern + ":", content)
-    if not match or not valid_label(match.group(1)) or match.group(1).startswith("^"):
+    if not match or not valid_label(match.group(1)) or FOOTNOTE_LABEL.fullmatch(match.group(1)):
         return None
     number = lines[index][0]
     rest = content[match.end():]
@@ -781,7 +782,7 @@ def undefined_references(line, masked, labels):
             label = line[index:close]
         else:
             continue
-        if not valid_label(label) or label.startswith("^"):
+        if not valid_label(label) or FOOTNOTE_LABEL.fullmatch(label):
             continue
         if label_key(label) not in labels:
             if masked[reference.end():reference.end() + 1] in ("[", "("):

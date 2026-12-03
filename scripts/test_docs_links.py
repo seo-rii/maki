@@ -1010,6 +1010,10 @@ class DocumentationReferenceLinks(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "add", "--", name], check=True)
         return path
 
+    def test_caret_label_with_spaces_is_a_link_reference(self):
+        self.write("README.md", "[click][^release note]\n\n[^release note]: missing.md\n")
+        self.assertEqual(broken_links(self.root), ["README.md:3: missing.md"])
+
     def test_definition_targets_must_exist(self):
         self.write("README.md", "See [present][ok] and [gone][].\n\n"
                                 "[ok]: docs/target.md\n"
