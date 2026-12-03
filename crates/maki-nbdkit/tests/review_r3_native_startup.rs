@@ -13,6 +13,9 @@ mod volume_config;
 #[path = "support/short_dir.rs"]
 mod short_dir;
 
+#[path = "support/private_dir.rs"]
+mod private_dir;
+
 use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
@@ -51,6 +54,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with("", "")
+    }
+
+    /// A volume whose `[backing]` table also holds `backing` and whose
+    /// configuration ends with `sections` (TOML tables).
+    fn with(backing: &str, sections: &str) -> Self {
         let dir = short_dir::tempdir().unwrap();
         let root = dir.path().join("volume");
         let control = dir.path().join("control.sock");
@@ -70,8 +79,10 @@ supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4104
 [backing]
 root = {root:?}
+{backing}
 [control]
 socket = {control:?}
+{sections}
 "#
         );
         volume_config::write(&config, &raw).unwrap();
@@ -351,7 +362,170 @@ fn malformed_and_unreachable_notify_destinations_fail_startup() {
             "{}",
             server.diagnostics()
         );
+        // The attach had bound the control socket. nbdkit exits as soon as
+        // after_fork fails, without calling unload, so the plugin must shut
+        // the adapter down itself, which removes the socket.
+        assert!(
+            !fixture.control.exists(),
+            "a failed readiness notification left the control socket"
+        );
     }
+}
+
+/// A remote rollback witness the test serves on a loopback listener it
+/// holds for its whole life (one authenticated RPC per connection).
+struct Witness {
+    address: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    writer: maki_witness::TlsFiles,
+    _state: tempfile::TempDir,
+    _tls: tempfile::TempDir,
+}
+
+impl Witness {
+    fn start() -> Self {
+        use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let state = private_dir::tempdir().unwrap();
+        let tls = tempfile::tempdir().unwrap();
+        let server_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
+        let server_files = tls_files(tls.path(), "server", &server_key, &writer_key.cert.pem());
+        let writer = tls_files(tls.path(), "writer", &writer_key, &server_key.cert.pem());
+        let server = Server::new(ServerOptions {
+            tls: server_files,
+            principals: vec![Principal {
+                certificate_sha256: certificate_fingerprint(writer_key.cert.der()),
+                role: Role::Writer,
+            }],
+            timeout_ms: 2000,
+            max_connections: 2,
+        })
+        .unwrap();
+        let store = Arc::new(Mutex::new(
+            maki_backing::remote_witness::StateStore::create(state.path(), [7; 16]).unwrap(),
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ending = stop.clone();
+        let worker = std::thread::spawn(move || {
+            let handler = move |role, value: &[u8]| {
+                let request = serde_json::from_slice(value).map_err(io::Error::other)?;
+                let result = store.lock().unwrap().handle(role, &request)?;
+                serde_json::to_value(result).map_err(io::Error::other)
+            };
+            for socket in listener.incoming() {
+                if ending.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(socket) = socket else { continue };
+                let _ = server.handle_connection(socket, &handler);
+            }
+        });
+        Self {
+            address,
+            stop,
+            worker: Some(worker),
+            writer,
+            _state: state,
+            _tls: tls,
+        }
+    }
+
+    /// `[backing]` keys that leave room for the rollback capacity below.
+    const BACKING: &'static str = r#"journal_segment_size = "64KiB"
+journal_max_bytes = "2MiB"
+checkpoint_reserve_bytes = "64KiB"
+journal_emergency_reserve_bytes = "64KiB"
+"#;
+
+    /// The configuration tables that protect a volume with this witness.
+    fn sections(&self) -> String {
+        format!(
+            r#"[backing.rollback_protection]
+capacity = "16MiB"
+[backing.rollback_protection.remote]
+address = "{}"
+server_name = "localhost"
+timeout_ms = 2000
+ca_file = {:?}
+client_cert_file = {:?}
+client_key_file = {:?}
+"#,
+            self.address,
+            self.writer.ca_file.display().to_string(),
+            self.writer.cert_file.display().to_string(),
+            self.writer.key_file.display().to_string()
+        )
+    }
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn tls_files(
+    root: &Path,
+    name: &str,
+    key: &rcgen::CertifiedKey,
+    ca: &str,
+) -> maki_witness::TlsFiles {
+    use std::os::unix::fs::PermissionsExt;
+    let ca_file = root.join(format!("{name}.ca.pem"));
+    let cert_file = root.join(format!("{name}.cert.pem"));
+    let key_file = root.join(format!("{name}.key.pem"));
+    std::fs::write(&ca_file, ca).unwrap();
+    std::fs::write(&cert_file, key.cert.pem()).unwrap();
+    std::fs::write(&key_file, key.key_pair.serialize_pem()).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    maki_witness::TlsFiles {
+        ca_file,
+        cert_file,
+        key_file,
+    }
+}
+
+/// The attach claims and activates a writer session at the remote witness
+/// before the readiness notification is sent. When that notification fails,
+/// nbdkit exits without calling unload and without running destructors, so
+/// the session stayed active and the next start's claim was refused until an
+/// administrator took it over. The plugin now shuts the adapter down itself,
+/// which releases the session.
+#[test]
+fn a_failed_readiness_notification_releases_the_remote_writer_session() {
+    if !native_available() {
+        return;
+    }
+    let witness = Witness::start();
+    let fixture = Fixture::with(Witness::BACKING, &witness.sections());
+    let (notify, _) = fixture.notify();
+    let absent = fixture.dir.path().join("absent.sock");
+    let mut server = Server::start(&fixture, Some(&absent));
+    server.wait_failure_without_ready(&notify);
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("readiness notification"),
+        "{diagnostics}"
+    );
+    let raw = std::fs::read_to_string(&fixture.config).unwrap();
+    let parsed = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
+    // Opening the backing claims a writer, which the witness refuses unless
+    // the previous session was released. Dropping it releases this claim.
+    let reopened = maki_nbdkit::daemon::build_backing(&parsed);
+    assert!(
+        reopened.is_ok(),
+        "the writer session of the failed start is still claimed: {:?}; {diagnostics}",
+        reopened.err()
+    );
 }
 
 #[test]

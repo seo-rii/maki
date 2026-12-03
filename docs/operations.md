@@ -749,9 +749,13 @@ the configured volume in nbdkit's `after_fork` callback, before the first NBD
 client, and sends `READY=1` after recovery, the configured provider checks, and
 control socket binding succeed. `maki-attach@` therefore waits for this initial
 data-plane readiness through its existing `BindsTo=` and `After=` ordering.
-An initialization or notification failure fails startup. The initial deadline
-is 180 seconds. During journal recovery, completed scan, repair and replay work
-can send `EXTEND_TIMEOUT_USEC=180000000`, at most once every 30 seconds. There
+An initialization or notification failure fails startup. After a
+notification failure the plugin first shuts the opened volume down as a detach
+does, which releases a remote witness session and removes the control socket,
+so the next start needs no takeover unless that release itself failed. The
+initial deadline is 180 seconds. During journal recovery, completed scan,
+repair and replay work can send `EXTEND_TIMEOUT_USEC=180000000`, at most once
+every 30 seconds. There
 is no timer sending extensions while an operation is blocked; without further
 progress the last granted deadline expires. Provider verification receives no
 unconditional heartbeat either. While a remote provider's endpoints are probed
