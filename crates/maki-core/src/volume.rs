@@ -156,8 +156,10 @@ impl Volume {
             ck_state: checkpoint_state,
             checkpoint_cleanup_pending: false,
         };
+        // Replayed records are durable already; the overlay learns the
+        // boundary once, after all of them are published.
         for record in replay {
-            volume.publish_record(record.unit_index, record.sequence, record.payload);
+            volume.publish_unchecked(record.unit_index, record.sequence, record.payload);
         }
         volume.overlay.promote(durable_sequence);
         volume.sanitize();
@@ -182,7 +184,36 @@ impl Volume {
         self.uncheckpointed_record_bytes - self.journal.pending_bytes()
     }
 
+    /// Append one record, then promote the overlay to whatever durable
+    /// boundary the journal now reports, whether the append succeeded or
+    /// not: an automatic roll inside it seals and syncs the previous
+    /// segment first. A version published before that promotion supersedes
+    /// a just-durable older version of its unit, and a checkpoint at the new
+    /// boundary then deletes the only copy of an acknowledged write (M-002).
+    /// Every journal append of the volume goes through here.
+    fn append_record(&mut self, unit: u64, payload: &[u8]) -> Result<u64, CoreError> {
+        let appended = self.journal.append(unit, payload);
+        self.overlay.promote(self.journal.durable_sequence());
+        appended
+    }
+
+    /// Publish a record the journal has just accepted. The overlay must
+    /// already have been promoted to the journal's durable boundary (see
+    /// [`Self::append_record`]); debug builds check it.
     fn publish_record(&mut self, unit: u64, sequence: u64, payload: Vec<u8>) {
+        debug_assert!(
+            self.overlay.durable_boundary() == self.journal.durable_sequence(),
+            "volume sanitizer: publishing over durable boundary {} with the overlay promoted \
+             only to {}",
+            self.journal.durable_sequence(),
+            self.overlay.durable_boundary()
+        );
+        self.publish_unchecked(unit, sequence, payload);
+    }
+
+    /// [`Self::publish_record`] without the boundary check, for recovery's
+    /// replay, which promotes once after publishing every durable record.
+    fn publish_unchecked(&mut self, unit: u64, sequence: u64, payload: Vec<u8>) {
         self.uncheckpointed_record_bytes += RECORD_HEADER_SIZE as u64 + payload.len() as u64;
         self.overlay.publish_after_barrier(unit, sequence, payload);
     }
@@ -374,13 +405,8 @@ impl Volume {
         // for slot data: an admitted record always has physical completion
         // space even if another filesystem user consumes every free byte.
         self.store.reserve_slot(unit)?;
-        let appended = self.journal.append(unit, &ciphertext);
-        // An automatic roll inside `append` may have advanced the durable
-        // boundary (even when the append itself failed). Promote *before*
-        // publishing, so a just-durable previous version of this unit is
-        // captured rather than superseded.
-        self.overlay.promote(self.journal.durable_sequence());
-        let sequence = appended?;
+        // Promotes before the publication below (M-002).
+        let sequence = self.append_record(unit, &ciphertext)?;
         // The record is in the journal now, so it must be visible: a later
         // barrier (or recovery) would surface it anyway. Publish before the
         // FUA sync so a sync failure never leaves the live view behind the
@@ -452,9 +478,7 @@ impl Volume {
         if self.journal.next_sequence() == u64::MAX {
             return Err(CoreError::Corrupt("journal sequence exhausted".into()));
         }
-        let appended = self.journal.append(unit, &[]);
-        self.overlay.promote(self.journal.durable_sequence());
-        let sequence = appended?;
+        let sequence = self.append_record(unit, &[])?;
         self.publish_record(unit, sequence, Vec::new());
         self.overlay.promote(self.journal.durable_sequence());
         if fua {
@@ -1116,5 +1140,88 @@ mod volume_tests {
             .reclaim_unwritten(0)
             .expect_err("a revoked session must not accept a zero-only TRIM");
         assert!(error.to_string().contains("test writer revoked"));
+    }
+}
+
+/// The overlay must learn every durable boundary the journal reaches before
+/// a version is published over it (M-002): an automatic roll inside `append`
+/// seals the previous segment, and a publication that has not promoted to
+/// it drops a now-durable older version of the unit from what a checkpoint
+/// would store. The debug sanitizer catches a caller that forgets.
+#[cfg(all(test, debug_assertions))]
+mod durable_boundary_tests {
+    use std::sync::Arc;
+
+    use maki_backing::MemBacking;
+    use maki_format::{geometry::Geometry, init, superblock::Superblock};
+
+    use super::{Volume, VolumeOptions};
+
+    const CT_LEN: usize = 540;
+    /// Records are 32 + CT_LEN bytes after a 48-byte header in a 4096-byte
+    /// segment; the next append after these rolls.
+    const RECORDS_PER_SEGMENT: u64 = (4096 - 48) / (32 + CT_LEN as u64);
+
+    fn volume() -> Volume {
+        let backing = Arc::new(MemBacking::default());
+        init::create_volume_with_discard(
+            backing.as_ref(),
+            Superblock {
+                generation: 0,
+                volume_uuid: uuid::Uuid::from_u128(0xB0B0),
+                provider_type: "fake".into(),
+                crypto_compatibility_id: "durable-boundary".into(),
+                key_identity: "key".into(),
+                geometry: Geometry::compute(512, 512, 512, 544, 512 * 1024, 512 * 64).unwrap(),
+                format_version: 1,
+                created_unix: 0,
+            },
+        )
+        .unwrap();
+        Volume::recover(
+            backing,
+            VolumeOptions {
+                journal_segment_size: 4096,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_write_that_rolls_keeps_the_overlay_at_the_durable_boundary() {
+        let mut volume = volume();
+        for stamp in 0..=RECORDS_PER_SEGMENT as u8 {
+            volume.write_ct(0, &[stamp; CT_LEN], false).unwrap();
+        }
+        assert_eq!(volume.journal_durable_sequence(), RECORDS_PER_SEGMENT);
+        assert_eq!(volume.overlay.durable_boundary(), RECORDS_PER_SEGMENT);
+    }
+
+    #[test]
+    fn a_discard_that_rolls_keeps_the_overlay_at_the_durable_boundary() {
+        let mut volume = volume();
+        for stamp in 1..RECORDS_PER_SEGMENT as u8 {
+            volume.write_ct(0, &[stamp; CT_LEN], false).unwrap();
+        }
+        volume.write_ct(1, &[0xEE; CT_LEN], false).unwrap();
+        // One 32-byte tombstone still fits; the next one rolls.
+        volume.discard_ct(1, false).unwrap();
+        assert_eq!(volume.journal_durable_sequence(), 0);
+        volume.discard_ct(0, false).unwrap();
+        assert_eq!(volume.journal_durable_sequence(), RECORDS_PER_SEGMENT + 1);
+        assert_eq!(volume.overlay.durable_boundary(), RECORDS_PER_SEGMENT + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "volume sanitizer: publishing over durable boundary")]
+    fn publishing_after_a_roll_without_promoting_panics() {
+        let mut volume = volume();
+        for stamp in 0..RECORDS_PER_SEGMENT as u8 {
+            volume.write_ct(0, &[stamp; CT_LEN], false).unwrap();
+        }
+        // A caller that appends directly and skips the promotion.
+        let sequence = volume.journal.append(0, &[0xEE; CT_LEN]).unwrap();
+        assert_eq!(volume.journal.durable_sequence(), RECORDS_PER_SEGMENT);
+        volume.publish_record(0, sequence, vec![0xEE; CT_LEN]);
     }
 }

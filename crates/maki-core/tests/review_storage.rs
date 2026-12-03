@@ -507,7 +507,9 @@ fn recovery_rejects_damage_inside_durable_mark_even_at_the_tail() {
 }
 
 /// The mark is a lower bound on the segment length: a shorter file lost
-/// bytes that fdatasync had already made durable.
+/// bytes that fdatasync had already made durable. The required durable
+/// proof names the same acknowledged prefix, and the refusal names it, the
+/// stronger evidence (a mark-only bound is in `review_recovery_reporting.rs`).
 #[test]
 fn recovery_rejects_segment_shorter_than_durable_mark() {
     let _guard = failpoints::test_lock();
@@ -521,7 +523,7 @@ fn recovery_rejects_segment_shorter_than_durable_mark() {
     f.set_len(48 + 100).unwrap();
     f.sync_data().unwrap();
     let msg = expect_corrupt(recover(&backing));
-    assert!(msg.contains("durable mark"), "{msg}");
+    assert!(msg.contains("required durable proof covers"), "{msg}");
 }
 
 /// Found by the phase 3 release gate (seed 172) after M-007: a checkpoint
