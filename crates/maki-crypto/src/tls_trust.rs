@@ -21,9 +21,25 @@
 //! The store is read when [`trusted_roots`] is called; each transport says
 //! when it calls it. The remote witness client is not a crypto transport and
 //! does not use this: it trusts only its configured CA (maki-witness).
+//!
+//! [`is_endpoint_tls_failure`] is the transports' one rule for which rustls
+//! errors are failures of the endpoint.
 
 use rustls::pki_types::{pem::PemObject as _, CertificateDer, TrustAnchor};
 use rustls::RootCertStore;
+
+/// Whether a rustls error that reached a transport is a failure of the
+/// endpoint, which the transport classifies as `EndpointFatal` (SPEC §18).
+///
+/// Every rustls error is, except `EncryptError`: rustls raises it on a write
+/// when this side's TLS 1.2 traffic keys have encrypted as many records as
+/// the cipher suite's confidentiality limit allows (2^24 for AES-GCM). That
+/// limit is local and ends only its connection, which rustls closes with a
+/// `close_notify`; the endpoint is as healthy as before, and a new
+/// connection has fresh keys. Nothing the peer sends raises it.
+pub fn is_endpoint_tls_failure(error: &rustls::Error) -> bool {
+    !matches!(error, rustls::Error::EncryptError)
+}
 
 /// The public roots compiled into the binary (webpki-roots).
 pub const COMPILED_IN_ROOTS: &[TrustAnchor<'static>] = webpki_roots::TLS_SERVER_ROOTS;

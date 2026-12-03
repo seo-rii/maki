@@ -891,7 +891,7 @@ library holds the request while it reconnects. No later call uses that gRPC
 channel, also one no call has completed on yet: the next call opens a new
 connection through Maki's own connection attempt, which sends no request
 before the connection is ready, and whose failure therefore counts as unsent.
-Three failures are classified otherwise:
+Four failures are classified otherwise:
 
 - A WebSocket upgrade reply that is not a valid upgrade (a 101 without the
   upgrade headers or with the wrong accept key, a status below 300 or above
@@ -925,6 +925,15 @@ Three failures are classified otherwise:
   read before the connection is lost. On any transport, a server that resets
   the connection before the client has read its alert leaves only a lost
   connection, which is retryable.
+- A TLS 1.2 connection whose traffic keys have encrypted as many records as
+  the cipher suite allows (2^24 for AES-GCM, rustls's limit) is closed by
+  rustls with `close_notify`. The write that would exceed the limit fails at
+  once, before any of it is sent, and the requests in flight on that
+  connection fail as a lost connection: retryable and counted as sent (over
+  gRPC, with the status the library derives). It is not an endpoint failure,
+  and the next request opens a new connection. Such a request of a provider
+  that is not `retry_safe` is not sent again, and its operation fails. TLS
+  1.3 connections update their keys instead and never reach the limit.
 
 Each error's message carries a fixed prefix, and the dispatcher handles each
 kind differently:
