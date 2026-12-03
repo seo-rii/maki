@@ -1109,7 +1109,7 @@ impl SlotStore {
                 // The catalog publishes every adopted shard together: each
                 // pair must be prepared, including shards this write skips.
                 self.commit_adopted_maps()?;
-                self.persist_allocations()?;
+                self.persist_allocations_with_progress(&|| {})?;
             }
             return Ok(());
         }
@@ -1332,6 +1332,9 @@ impl SlotStore {
         let offset = self.geometry.slot_offset(in_shard);
         shard.data.write_at(offset, &header.encode())?;
         shard.data.write_at(offset + 64, ciphertext)?;
+        if self.discard_enabled {
+            self.set_discarded(unit, false)?;
+        }
         Ok(())
     }
 
@@ -1362,6 +1365,11 @@ impl SlotStore {
     /// any step leaves every affected shard dirty so a retry redoes the
     /// whole step.
     pub fn persist_allocations(&mut self) -> Result<(), CoreError> {
+        // A direct slot rewrite can also make a previously discarded unit visible.
+        // Its data has been synced by the caller before this metadata commit.
+        if self.pending_discards != 0 {
+            self.persist_discards()?;
+        }
         self.persist_allocations_with_progress(&|| {})
     }
 

@@ -33,6 +33,29 @@ fn fixture() -> (Arc<CrashableBacking>, Volume, Geometry) {
 }
 
 #[test]
+fn direct_slot_rewrite_clears_the_durable_discard_marker() {
+    use maki_core::store::{SlotRead, SlotStore};
+
+    let (backing, mut volume, geometry) = fixture();
+    volume.write_ct(0, &[7; 1032], true).unwrap();
+    volume.checkpoint().unwrap();
+    volume.discard_ct(0, true).unwrap();
+    volume.checkpoint().unwrap();
+    drop(volume);
+
+    let mut slots = SlotStore::open(backing.clone(), geometry.clone()).unwrap();
+    slots.reserve_slot(0).unwrap();
+    slots.write_slot(0, 3, &[42; 1032]).unwrap();
+    slots.mark_allocated(0).unwrap();
+    slots.sync_shard_data(0).unwrap();
+    slots.persist_allocations().unwrap();
+    drop(slots);
+    let slots = SlotStore::open(backing, geometry).unwrap();
+    assert!(matches!(slots.read_slot(0).unwrap(),
+        SlotRead::Ciphertext { write_sequence: 3, data } if data == [42; 1032]));
+}
+
+#[test]
 fn failed_map_syncs_remain_recoverable_and_retryable_in_both_directions() {
     // Each AbStore::store first syncs its preserved side, then its target.
     // Two stores and the final caller dirsync make four data / three dir
