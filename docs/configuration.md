@@ -551,23 +551,9 @@ create` and `maki check` print and attach logs: "[crypto.http] timeout is
 the other family gets less than half of a timeout under 600 ms and is never
 tried at 300 ms or less, so such a host can fail every connect".
 
-Maki cannot shorten those 300 ms over HTTP. reqwest builds hyper-util's
-connector itself and never sets its other-family delay
-(`set_happy_eyeballs_timeout`); neither reqwest 0.12.28 nor 0.13.5 offers a
-way to. Its resolver hook decides only which addresses there are and in what
-order: the connector still splits them by family, and the first family's
-addresses together keep the whole connect timeout. A connect timeout shorter
-than `timeout` would end the first family, and so start the other, sooner,
-but it is also the bound over a host's only address and over the whole
-connect, TLS handshake included. A connector layer can read the URI only
-through the `Debug` output of the value it is handed (`Unnameable`), cannot
-build the connection type reqwest uses (`Conn`), and cannot copy that value,
-which is not `Clone`, so all it can do is call reqwest's own connect once and
-pass its result on.
-Two clients, one for each family, raced by Maki would keep a pool each and
-could both send a request that is not retry-safe. Shortening the delay needs
-a change to reqwest, or an HTTP client built on hyper-util with a connector of
-Maki's own, as the WebSocket transport dials the addresses itself. The gRPC
+Maki cannot shorten those 300 ms over HTTP: reqwest builds hyper-util's
+connector and offers no way to set its other-family delay
+([architecture](architecture.md#provider-boundary) says why). The gRPC
 transport builds hyper-util's connector itself and sets the delay (below).
 
 A server closes an idle connection when its keep-alive timeout runs out, and
@@ -659,6 +645,26 @@ the request that needs it, so with a `timeout` of 300 ms or less, a request
 whose first family does not answer can still be served by the other family,
 which has the second half of that `timeout`.
 
+The gRPC transport keeps a connection for the next request and sends nothing
+on it between requests, so every connection it opens has TCP keepalive on:
+the kernel probes a connection after 15 s without traffic and then every 5 s,
+and closes one that has left three probes unanswered (Windows keeps its own
+count), about 30 s after the peer's last answer. A connection whose peer lost
+power, or that a NAT gateway or load balancer dropped without a word, is so
+closed while it is idle, and the next request makes the gRPC library open a
+new one instead of waiting its whole `timeout` for an answer that cannot
+come. The probes are also traffic to such a device, far inside the idle
+timeout it applies to an established connection, which normally keeps the
+connection there in the first place. Two requests still wait their `timeout`
+and count as sent (below): one started in those 30 s on a connection that has
+just died, and one whose reconnect finds the endpoint unreachable, since the
+library holds the request while it reconnects. The request after either opens
+a connection through Maki's own attempt, whose failure counts as unsent. The
+probe times are fixed. A server neither sees nor can refuse TCP probes, and
+the transport sends no HTTP/2 PING frames, which a gRPC server's keepalive
+policy answers with `ENHANCE_YOUR_CALM` when they come more often than it
+allows ([provider error signals](#provider-error-signals)).
+
 A WebSocket request's `timeout` covers the connection it opens, including the
 time the request waited for the connection. The endpoint's host is resolved;
 the family of the first address goes first, and the other family starts 300 ms
@@ -680,8 +686,11 @@ the URL's host, never for the address it resolved to; their failure is not
 retried at another address. No proxy is used.
 
 Providers that do not declare `retry_safe` are sent every request at most
-once: the dispatcher performs no retry or failover after a request may have
-been sent, and the WebSocket transport does not resend over a fresh connection.
+once (`crypto.capabilities.retry_safe` defaults to `false`; declare
+`retry_safe = true` only for a provider whose operations may be repeated
+without harm): the dispatcher performs no retry or failover after a request
+may have been sent, and the WebSocket transport does not resend over a fresh
+connection.
 A request that provably never left Maki has not been sent, so it fails over to
 another endpoint and is retried under the availability policy like any request
 not yet sent. The transports claim this only where they can prove it: HTTP
@@ -884,7 +893,7 @@ library holds the request while it reconnects. No later call uses that gRPC
 channel, also one no call has completed on yet: the next call opens a new
 connection through Maki's own connection attempt, which sends no request
 before the connection is ready, and whose failure therefore counts as unsent.
-Three failures are classified otherwise:
+Four failures are classified otherwise:
 
 - A WebSocket upgrade reply that is not a valid upgrade (a 101 without the
   upgrade headers or with the wrong accept key, a status below 300 or above
@@ -918,6 +927,15 @@ Three failures are classified otherwise:
   read before the connection is lost. On any transport, a server that resets
   the connection before the client has read its alert leaves only a lost
   connection, which is retryable.
+- A TLS 1.2 connection whose traffic keys have encrypted as many records as
+  the cipher suite allows (2^24 for AES-GCM, rustls's limit) is closed by
+  rustls with `close_notify`. The write that would exceed the limit fails at
+  once, before any of it is sent, and the requests in flight on that
+  connection fail as a lost connection: retryable and counted as sent (over
+  gRPC, with the status the library derives). It is not an endpoint failure,
+  and the next request opens a new connection. Such a request of a provider
+  that is not `retry_safe` is not sent again, and its operation fails. TLS
+  1.3 connections update their keys instead and never reach the limit.
 
 Each error's message carries a fixed prefix, and the dispatcher handles each
 kind differently:
@@ -1081,7 +1099,7 @@ times; it does not refresh them.
 | Setting | Enforced as |
 |---|---|
 | `backing.journal_segment_size` | Size at which the journal writer starts a new segment (4096 bytes to 1 GiB). It may be changed between attaches, lowered included: recovery accepts segments of any size up to that maximum |
-| `backing.journal_max_bytes` | Hard limit on journal bytes on disk (at least twice the segment size). The worker checkpoints at half of it; a write that would exceed it checkpoints inline and fails with ENOSPC only if that cannot make room (see the inline reclaim paragraph below) |
+| `backing.journal_max_bytes` | Hard limit on journal bytes on disk (at least twice the segment size; under `backing.rollback_protection`, at most the capacity less both reserves, see [capacity and durability](rollback-protection.md#capacity-and-durability)). The worker checkpoints at half of it; a write that would exceed it checkpoints inline and fails with ENOSPC only if that cannot make room (see the inline reclaim paragraph below) |
 | `backing.journal_emergency_reserve_bytes` | Enables write-admission free-space checks; writes fail with ENOSPC unless a fresh sample covers this reserve, checkpoint headroom, and the projected record/segment-header footprint |
 | `backing.checkpoint_reserve_bytes` | Headroom preserved by write admission while the emergency reserve is enabled; the worker also checkpoints eagerly below this value |
 | `limits.max_journal_pending_bytes` | Appended-but-unsynced journal bytes; checked before every record, including inside one request. Must hold a maximum ciphertext plus its 32-byte record header |

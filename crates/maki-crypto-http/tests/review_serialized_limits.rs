@@ -50,6 +50,7 @@ crypto_compatibility_id = "http-boundary"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = {cipher_len}
+retry_safe = true
 [crypto.batch]
 max_items = 128
 max_bytes = "512KiB"

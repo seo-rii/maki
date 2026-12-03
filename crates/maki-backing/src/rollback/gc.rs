@@ -149,7 +149,16 @@ impl<'a> OperationGuard<'a> {
     pub fn acquire(disk: &'a FileBacking) -> io::Result<Self> {
         Ok(Self {
             disk,
-            _lock: disk.try_lock(OPERATION_LOCK)?,
+            _lock: disk.try_lock(OPERATION_LOCK).map_err(|error| {
+                crate::reword_held_lock(error, || {
+                    format!(
+                        "{OPERATION_LOCK} is held by another process: another operation that \
+                         changes this remote root is running (an attach while it opens the \
+                         backing, a creation, a takeover, a restore, a snapshot or GC); let \
+                         it finish, then run this one again"
+                    )
+                })
+            })?,
         })
     }
 

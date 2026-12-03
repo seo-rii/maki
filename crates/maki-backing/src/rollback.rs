@@ -355,7 +355,7 @@ impl RollbackBacking {
         witness: Arc<dyn Backing>,
         capacity_bytes: u64,
     ) -> io::Result<Self> {
-        let disk_lock = disk.try_lock(LOCK)?;
+        let disk_lock = crate::try_lock_volume(disk.as_ref(), LOCK)?;
         require_unpublished_local(disk.as_ref(), witness.as_ref())?;
         publish_marker(disk.as_ref(), MAGIC)?;
         let arena = disk.open(ARENA, true)?;
@@ -451,7 +451,7 @@ impl RollbackBacking {
         listing: impl FnOnce() -> io::Result<Vec<String>>,
         witness: impl FnOnce() -> io::Result<FileWitness>,
     ) -> io::Result<Self> {
-        let disk_lock = disk.try_lock(LOCK)?;
+        let disk_lock = crate::try_lock_volume(disk.as_ref(), LOCK)?;
         let marker = open_marker(disk.as_ref(), listing)?;
         let witness = witness()?;
         let (slot, manifest) = select_manifest(disk.as_ref(), witness.anchor())?;

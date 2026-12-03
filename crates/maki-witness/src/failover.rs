@@ -35,13 +35,13 @@ impl FailoverClient {
                 "failover requires 1..=8 unique endpoints and a nonzero authority identity",
             ));
         }
-        let mut configs = HashMap::new();
+        let mut configs: HashMap<crate::TlsFiles, crate::ClientTls> = HashMap::new();
         let endpoints = endpoints
             .into_iter()
             .map(|options| {
                 Client::with_tls(options, |files| {
                     if let Some(config) = configs.get(files) {
-                        return Ok(std::sync::Arc::clone(config));
+                        return Ok(config.clone());
                     }
                     let config = Client::tls_config(files)?;
                     configs.insert(files.clone(), config.clone());

@@ -205,6 +205,7 @@ max_operation_time = "800ms"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 [crypto.retry]
 initial_delay = "10ms"
 max_delay = "50ms"

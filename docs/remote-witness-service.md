@@ -29,7 +29,10 @@ runuser -u maki-witness -- maki-witness init /var/lib/maki-witness/volume 012345
 ```
 
 Initialization refuses existing state. Local `serve` holds the authority's
-exclusive process lock until exit. Copied local directories are separate
+exclusive process lock (`remote.lock` in the state directory) until exit; a
+second `serve` or an `init` on the same directory meanwhile is refused with
+"the remote witness state directory's remote.lock is held by another
+process". Copied local directories are separate
 histories; they cannot be used as failover replicas.
 
 `init` publishes the first record the way `serve` publishes every later one:
@@ -124,8 +127,16 @@ provisioning steps.
 A local authority answers a change only after writing and syncing
 `remote.next`, renaming it over `remote.state` and syncing the directory. A
 failure before the rename (EMFILE, ENOSPC or EIO while opening, writing or
-syncing `remote.next`) leaves `remote.state` unchanged: that request is
-answered as unavailable and later requests are served normally. After a
+syncing `remote.next`, or a refused open of it) leaves `remote.state`
+unchanged: that request is answered as unavailable and later requests are
+served normally. So is a failure to read `remote.state` again, which `serve`
+does before every request, that does not show the file changed: EMFILE or
+EIO, but also a refused open (EACCES or EPERM from a re-owned file or
+directory, or an SELinux denial) and a second hard link to the file, which a
+backup that hard-links the directory (`cp -al`, rsnapshot) adds and the store
+refuses. None of these is answered as a denial or a rejection, which a client
+would take as final; `serve` logs nothing about them, so look for such a
+cause on the server when clients report the witness unavailable. After a
 failed rename or directory sync either state may be the published one, so
 `serve` answers every request as unavailable until it is restarted; it keeps
 running and does not exit by itself. The restart serves and re-publishes the
@@ -407,6 +418,20 @@ the frontend has often closed the connection by then; the client then reads the
 alert the frontend sent before closing instead of reporting the broken pipe or
 reset. This relies on Linux keeping received data readable after a reset. A
 connection that closes without an alert remains a transport failure.
+
+Clients and frontends keep TLS session resumption, so a client that calls
+again does not repeat the certificate signatures of a full handshake. A
+resumed handshake carries no certificate, and TLS restores the chain the
+session started with without checking it again; both sides therefore verify
+that chain again at the current time against their CA bundle, the client also
+against its `server_name`. A writer or administrator certificate past its
+notAfter stops authenticating at its expiry, not at the next restart: a
+frontend answers a resumed connection with an expired certificate with a
+denial, reported as `PermissionDenied` like an unlisted certificate, and a
+client refuses a resumed session with a frontend whose certificate has expired
+with a TLS error (`InvalidData`), as a full handshake would. The frontend's
+etcd client does not resume sessions; each new backend connection verifies the
+backend certificate in a full handshake.
 
 Inspect through the configured client without claiming a session:
 

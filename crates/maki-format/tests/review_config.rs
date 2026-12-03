@@ -1068,6 +1068,8 @@ fn rollback_sockets_are_compared_to_the_physical_layout() {
     let mut config = parse(&source);
     config.backing.checkpoint_reserve_bytes.0 = 64 << 10;
     config.backing.journal_emergency_reserve_bytes.0 = 64 << 10;
+    config.backing.journal_segment_size.0 = 1 << 20;
+    config.backing.journal_max_bytes.0 = 8 << 20;
     config.backing.root = "/runtime-checks/volume".into();
     config.validate().unwrap();
     for file in [
@@ -1093,6 +1095,8 @@ fn local_witness_directory_and_anchor_files_cannot_be_socket_paths() {
     let mut config = parse(&format!("{}[backing.rollback_protection]\nwitness_root = \"/witness-store/volume\"\ncapacity = \"64MiB\"\n", local()));
     config.backing.checkpoint_reserve_bytes.0 = 64 << 10;
     config.backing.journal_emergency_reserve_bytes.0 = 64 << 10;
+    config.backing.journal_segment_size.0 = 1 << 20;
+    config.backing.journal_max_bytes.0 = 8 << 20;
     for path in [
         "/witness-store",
         "/witness-store/volume",
@@ -1161,6 +1165,8 @@ fn rollback_file_keys_use_the_physical_backing_and_witness_layouts() {
     let mut config = parse(&format!("{}[backing.rollback_protection]\nwitness_root = \"/runtime-witness/volume\"\ncapacity = \"64MiB\"\n", local()));
     config.backing.checkpoint_reserve_bytes.0 = 64 << 10;
     config.backing.journal_emergency_reserve_bytes.0 = 64 << 10;
+    config.backing.journal_segment_size.0 = 1 << 20;
+    config.backing.journal_max_bytes.0 = 8 << 20;
     config.crypto.key.as_mut().unwrap().source = "file".into();
     for path in [
         "/x/rollback.arena",

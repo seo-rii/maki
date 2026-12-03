@@ -1,6 +1,7 @@
 # Rollback protection proposal
 
-Status: extended design, updated 2026-10-11. Experimental bounded
+Status: extended design; [status](status.md#volume-formats) states what is
+supported today. Experimental bounded
 [local and remote witness backings](rollback-protection.md) implement an
 independent authenticated root, copy-on-write pages and fail-closed recovery.
 The remote V2 implementation uses TLS 1.3 mutual authentication, durable exact

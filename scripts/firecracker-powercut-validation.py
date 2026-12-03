@@ -21,11 +21,13 @@ import time
 import uuid
 
 try:
-    from campaign_io import (CURRENT_BLOCK_PATTERN, DiagnosticLog, block_digest, check_termination,
-                             handle_termination, ledger_block_pattern, save_json)
+    from campaign_io import (CURRENT_BLOCK_PATTERN, FramedChild, append_ledger_line, block_digest,
+                             check_termination, handle_termination, ledger_block_pattern,
+                             read_ledger_lines, save_json)
 except ModuleNotFoundError:
-    from scripts.campaign_io import (CURRENT_BLOCK_PATTERN, DiagnosticLog, block_digest, check_termination,
-                                     handle_termination, ledger_block_pattern, save_json)
+    from scripts.campaign_io import (CURRENT_BLOCK_PATTERN, FramedChild, append_ledger_line, block_digest,
+                                     check_termination, handle_termination, ledger_block_pattern,
+                                     read_ledger_lines, save_json)
 
 PREFIX = b"MAKI_FC_V1 "
 MAX_CYCLES = 64
@@ -81,27 +83,13 @@ def record_ack(ledger, event, cycle):
     validate_ack(event, cycle)
     record = {key: event[key] for key in ("event", "command", "cycle", "mode", "records")}
     record["block_pattern"] = CURRENT_BLOCK_PATTERN
-    fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    # Make first creation durable too; never sync the data image from the host.
-    parent = os.open(ledger.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(parent)
-    finally:
-        os.close(parent)
+    # Never sync the data image from the host.
+    append_ledger_line(ledger, json.dumps(record, sort_keys=True))
 
 
 def load_ledger(ledger, expected_cycles, *, require_current=False):
-    if ledger.stat().st_size > (1 << 20):
-        raise ValueError("oversized ledger")
-    raw = ledger.read_text(encoding="utf-8")
-    if not raw or not raw.endswith("\n"):
-        raise ValueError("empty or truncated ACK ledger")
+    lines = read_ledger_lines(ledger)
     latest = None
-    lines = raw.splitlines()
     if len(lines) != expected_cycles:
         raise ValueError(f"ACK count {len(lines)} does not match {expected_cycles} completed cycles")
     pattern = CURRENT_BLOCK_PATTERN if require_current else None
@@ -137,32 +125,21 @@ def make_config(args, boot, token):
     }
 
 
-class SerialProcess:
+class SerialProcess(FramedChild):
+    """Firecracker, whose stdout is the guest's serial console and control channel."""
+    channel = "serial"
+    max_frame = MAX_FRAME
+    max_output = MAX_OUTPUT
+
     def __init__(self, command, directory, token, boot):
-        directory.mkdir(mode=0o700)
         self.token, self.boot, self.directory = token, boot, directory
-        self.buffer, self.total = bytearray(), 0
-        self.serial = open(directory / "serial.log", "xb")
-        self.stderr = open(directory / "stderr.log", "xb")
-        os.chmod(directory / "serial.log", 0o600)
-        os.chmod(directory / "stderr.log", 0o600)
-        self.selector = selectors.DefaultSelector()
-        self.child = None
-        self.diagnostics_reader = None
-        try:
-            self.child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
-            self.diagnostics_reader = DiagnosticLog(self.child.stderr, self.stderr, MAX_OUTPUT)
-            self.selector.register(self.child.stdout, selectors.EVENT_READ)
-        except BaseException:
-            self.close()
-            raise
+        super().__init__(command, directory, "serial.log", stdin=subprocess.PIPE)
 
-    def __enter__(self):
-        return self
+    def decode_line(self, line):
+        return decode_frame(line, self.token, self.boot)
 
-    def __exit__(self, *_):
-        self.close()
+    def closed_error(self):
+        return RuntimeError("Firecracker exited or closed serial before expected event")
 
     def send(self, command):
         raw = json.dumps({"token": self.token, "boot": self.boot, **command}).encode() + b"\n"
@@ -190,36 +167,6 @@ class SerialProcess:
                     raise RuntimeError("guest serial input closed")
                 raw = raw[written:]
 
-    def event(self, timeout):
-        until = time.monotonic() + timeout
-        while True:
-            check_termination()
-            newline = self.buffer.find(b"\n")
-            if newline >= 0:
-                line = bytes(self.buffer[:newline]).rstrip(b"\r")
-                del self.buffer[:newline + 1]
-                frame = decode_frame(line, self.token, self.boot)
-                if frame is not None:
-                    if time.monotonic() >= until:
-                        raise TimeoutError("guest serial event deadline")
-                    return frame
-                continue
-            if len(self.buffer) > MAX_FRAME:
-                raise ValueError("unterminated oversized serial line")
-            left = until - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("guest serial event deadline")
-            if not self.selector.select(min(0.1, left)):
-                continue
-            chunk = os.read(self.child.stdout.fileno(), 4096)
-            if not chunk:
-                raise RuntimeError("Firecracker exited or closed serial before expected event")
-            self.total += len(chunk)
-            if self.total > MAX_OUTPUT:
-                raise ValueError("serial output limit exceeded")
-            self.serial.write(chunk)
-            self.buffer.extend(chunk)
-
     def expect(self, event, timeout, command=None):
         frame = self.event(timeout)
         if frame["event"] == "error":
@@ -237,40 +184,11 @@ class SerialProcess:
             raise RuntimeError(f"unexpected Firecracker termination: {status}")
         return {"pid": self.child.pid, "returncode": status, "signal": "SIGKILL"}
 
-    def poll(self):
-        if self.child.returncode is not None:
-            return self.child.returncode
-        # Do not release the leader's PID before its process group is cleaned.
-        status = os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if status is None:
-            return None
-        return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
-
-    def close(self):
-        if self.child is not None:
-            if self.child.returncode is None:
-                try:
-                    os.killpg(self.child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            self.child.wait(timeout=5)
-            self.child.stdin.close()
-            self.child.stdout.close()
-        self.selector.close()
-        self.serial.close()
-        try:
-            if self.diagnostics_reader is not None:
-                self.diagnostics_reader.finish()
-            elif self.child is not None:
-                self.child.stderr.close()
-        finally:
-            self.stderr.close()
-
     def diagnostics(self):
         if self.child is None or self.child.returncode is None:
             raise RuntimeError("diagnostics require reaped child")
-        self.serial.flush() if not self.serial.closed else None
-        self.stderr.flush() if not self.stderr.closed else None
+        self.stdout_log.flush() if not self.stdout_log.closed else None
+        self.stderr_log.flush() if not self.stderr_log.closed else None
         parts = []
         for name in ("stderr.log", "serial.log"):
             with open(self.directory / name, "rb") as stream:

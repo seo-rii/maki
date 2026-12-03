@@ -899,6 +899,33 @@ impl BackingFile for CrashFile {
         })
     }
 
+    /// Grow the file to the end of the range, never shrink it: the length
+    /// check and the growth happen under one lock, so a concurrent write
+    /// that extends the file further is never cut back, as `MemBacking`
+    /// and `posix_fallocate` guarantee too. The growth is a length change
+    /// for the fault hook (`SetLen` to the new end), as the trait's default
+    /// made it.
+    fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "allocation overflow"))?;
+        if len == 0 {
+            return Ok(());
+        }
+        self.with_inode(|io, inode| {
+            if inode.image.len() as u64 >= end {
+                return Ok(());
+            }
+            io.check(&FaultOp::SetLen {
+                path: &self.path,
+                len: end,
+            })?;
+            apply(&mut inode.image, &Pend::SetLen(end));
+            inode.pending.push(Pend::SetLen(end));
+            Ok(())
+        })
+    }
+
     fn len(&self) -> io::Result<u64> {
         self.with_inode(|_, inode| Ok(inode.image.len() as u64))
     }
@@ -1135,10 +1162,7 @@ impl Backing for CrashableBacking {
         inner.require_file_name(path)?;
         let inode = inner.open_or_create_inode(path);
         if !inner.locks.insert(inode) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "VOLUME_ALREADY_ATTACHED",
-            ));
+            return Err(maki_backing::lock_held(path));
         }
         Ok(Box::new(CrashLock {
             inner: self.inner.clone(),

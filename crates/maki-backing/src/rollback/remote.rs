@@ -257,6 +257,12 @@ impl Backing for Scope {
     fn list(&self, name: &str) -> io::Result<Vec<String>> {
         self.root.list(&self.path(name)?)
     }
+    // The root can hold names that are not UTF-8, so the lenient listing
+    // is forwarded with `list` (the trait's rule), not left to the
+    // default, which is `list`.
+    fn list_skipping_non_utf8(&self, name: &str) -> io::Result<Vec<String>> {
+        self.root.list_skipping_non_utf8(&self.path(name)?)
+    }
     fn sync_dir(&self, name: &str) -> io::Result<()> {
         self.root.sync_dir(&self.path(name)?)
     }
@@ -271,6 +277,9 @@ impl Backing for Scope {
     }
     fn free_bytes(&self) -> io::Result<Option<u64>> {
         self.root.free_bytes()
+    }
+    fn directory_owner(&self, name: &str) -> io::Result<Option<crate::FileOwner>> {
+        self.root.directory_owner(&self.path(name)?)
     }
 }
 
@@ -1020,7 +1029,7 @@ impl RollbackBacking {
         disk.create_dir_all(&name)?;
         disk.sync_dir("")?;
         let target = scope(disk.clone(), &name)?;
-        let disk_lock = target.try_lock(super::LOCK)?;
+        let disk_lock = crate::try_lock_volume(target.as_ref(), super::LOCK)?;
         let bytes = manifest.encode()?;
         let arena = copy_generation(source.as_deref(), target.as_ref(), &manifest, &bytes)?;
         disk.sync_dir("")?;
@@ -1190,3 +1199,7 @@ mod load_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "remote_creation_tests.rs"]
 mod creation_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "remote_scope_tests.rs"]
+mod scope_tests;

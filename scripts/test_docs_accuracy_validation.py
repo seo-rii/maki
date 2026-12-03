@@ -372,6 +372,37 @@ class ReleaseCandidates(DocumentTest):
                 self.has(prose(document).lower(), "no final release", document)
                 self.has(prose(document), f"`v{version}-rc.<n>`", document)
 
+    def test_every_changelog_subsection_marks_the_candidates_newest_first(self):
+        # NEWS.gz in both packages is the changelog: a reader of one
+        # candidate finds what a step from another changes between the lines
+        # that mark where each candidate's entries begin.
+        marker = re.compile(r"^\*First published in `v(\d+\.\d+\.\d+)-rc\.(\d+)`, "
+                            r"tagged (\d{4}-\d{2}-\d{2}) at `([0-9a-f]{7})`:\*$")
+        sections, current = {}, None
+        for line in (ROOT / "CHANGELOG.md").read_text().splitlines():
+            if line.startswith("### "):
+                current = sections.setdefault(line[4:], [])
+            elif line.startswith("## "):
+                current = None
+            elif line.startswith("*First published"):
+                self.assertIsNotNone(current, f"a candidate line outside a subsection: {line}")
+                match = marker.match(line.strip())
+                self.assertIsNotNone(match, f"not a candidate line: {line}")
+                current.append(match.groups())
+        self.assertTrue(sections)
+        tags = {}
+        for name, marks in sections.items():
+            with self.subTest(section=name):
+                self.assertTrue(marks, "no candidate line")
+                numbers = [int(candidate) for _, candidate, _, _ in marks]
+                self.assertEqual(numbers, sorted(numbers, reverse=True))
+                self.assertEqual(len(numbers), len(set(numbers)))
+                for version, candidate, date, commit in marks:
+                    tags.setdefault(candidate, (version, date, commit))
+                    self.assertEqual(tags[candidate], (version, date, commit),
+                                     "a candidate's tag date and commit differ between subsections")
+        self.assertIn("1", tags)
+
 
 class HelperAndWitnessStatements(DocumentTest):
     """What the helper's man page and the witness guide say its code does."""

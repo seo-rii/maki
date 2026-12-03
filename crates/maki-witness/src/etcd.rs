@@ -188,6 +188,13 @@ impl EtcdStore {
         .with_root_certificates(crate::roots(&options.tls.ca_file)?)
         .with_client_cert_resolver(crate::identity(&options.tls)?);
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // A resumed handshake restores the gateway's certificate chain
+        // without verifying it again, so an expired or no longer trusted
+        // gateway certificate would keep authenticating while a ticket
+        // lasted. Connections are pooled, so a full handshake per new
+        // connection costs little; reqwest gives no way to check the
+        // restored chain as the witness client does.
+        tls.resumption = rustls::client::Resumption::disabled();
         let mut addresses = BTreeSet::new();
         let mut endpoints = Vec::with_capacity(options.endpoints.len());
         for endpoint in options.endpoints {

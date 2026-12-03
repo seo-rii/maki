@@ -155,6 +155,7 @@ crypto_compatibility_id = "bench-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
+retry_safe = true
 [[crypto.{transport}.endpoint]]
 name = "test"
 url = "{url}"
