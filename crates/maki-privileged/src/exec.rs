@@ -74,11 +74,14 @@ impl Clock for RealClock {}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
-    #[error("step {step:?} failed {}: {stderr}", exit_status(*.status))]
+    /// An external command ended without success. `detail` is the end of
+    /// what it wrote to stderr, as one line of printable ASCII, or, for a
+    /// probe whose output is not shown, a fixed description.
+    #[error("step {step:?} failed {}: {detail}", exit_status(*.status))]
     StepFailed {
         step: String,
         status: Option<i32>,
-        stderr: String,
+        detail: String,
     },
     #[error("step {step:?} failed: {message}")]
     Step { step: String, message: String },
@@ -88,9 +91,12 @@ pub enum ExecError {
     DeviceBusy { step: String, message: String },
     #[error("{0}")]
     Verify(#[from] crate::verify::MountVerifyError),
+    /// Automatic allocation chooses among the devices the `nbd` module
+    /// created when it was loaded (`nbds_max`, 16 by default).
     #[error(
         "no free /dev/nbdN device (all connected, in use or named by an attach record, or module \
-         not loaded)"
+         not loaded); the nbd module creates nbds_max devices (16 by default) when it is loaded: \
+         load it with a higher nbds_max for more volumes"
     )]
     NoFreeDevice,
     #[error(transparent)]
@@ -190,10 +196,53 @@ fn run_command(step: &PlannedStep, mut command: std::process::Command) -> Result
         return Err(ExecError::StepFailed {
             step: step.to_string(),
             status: out.status.code(),
-            stderr: "external command output omitted".into(),
+            detail: stderr_excerpt(&out.stderr),
         });
     }
     Ok(())
+}
+
+/// The most of a failed command's stderr that its error carries.
+const STDERR_EXCERPT_BYTES: usize = 512;
+
+/// What a failed command wrote to stderr, for the operator: "target is
+/// busy", "Insufficient free space", "Module nbd not found", the LVM warning
+/// a preflight refused on. Without it the operator had to run the command
+/// again by hand, outside the attach lock and the helper's `--devices`
+/// scope, and a transient cause was gone by then.
+///
+/// LVM, XFS and mount can echo names they read from the volume (VG, LV and
+/// device names, which the administrator chose), never file contents, and
+/// the excerpt goes where the helper's other errors go: its stderr, the
+/// unit's journal. It is one line of printable ASCII: each line break of the
+/// output becomes ` | `, a tab a space, and every other byte that is not
+/// printable ASCII `?`, so the text can neither forge a log line nor send a
+/// terminal sequence. Only the last [`STDERR_EXCERPT_BYTES`] are kept, after
+/// `...`, because LVM prints its warnings first and its conclusion last.
+fn stderr_excerpt(stderr: &[u8]) -> String {
+    let lines: Vec<String> = stderr
+        .split(|&byte| byte == b'\n' || byte == b'\r')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.iter()
+                .map(|&byte| match byte {
+                    b'\t' => ' ',
+                    0x20..=0x7e => char::from(byte),
+                    _ => '?',
+                })
+                .collect()
+        })
+        .collect();
+    if lines.is_empty() {
+        return "the command wrote nothing to stderr".into();
+    }
+    let text = lines.join(" | ");
+    match text.len().checked_sub(STDERR_EXCERPT_BYTES) {
+        // Every character is ASCII, so any byte offset is a boundary.
+        Some(cut) if cut > 0 => format!("...{}", &text[cut..]),
+        _ => text,
+    }
 }
 
 /// Load the attach configuration for a verb that executes: only an existing,
@@ -345,7 +394,7 @@ fn verify_filesystem_probe(
         return Err(ExecError::StepFailed {
             step: "verify-filesystem-identity".into(),
             status: output.status.code(),
-            stderr: "filesystem probe failed or returned ambiguous evidence".into(),
+            detail: "filesystem probe failed or returned ambiguous evidence".into(),
         });
     }
     let invalid = || ExecError::Step {
@@ -580,14 +629,15 @@ fn write_sentinel_with_boundary(
     Ok(())
 }
 
-/// Write, fsync, read back and remove a probe file under the mountpoint.
+/// Write, fsync, read back and remove a probe file under the mountpoint,
+/// and say why when that fails.
 ///
 /// The mount root is the workload's: the probe is created with
 /// `O_CREAT|O_EXCL|O_NOFOLLOW` under an unpredictable name and read back
 /// through the same descriptor, so a planted symlink, FIFO or file of that
 /// name can neither be followed, truncated as root, nor block the helper
 /// (O-01).
-pub fn rw_probe(mountpoint: &str) -> bool {
+pub fn rw_probe(mountpoint: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let nonce = {
         let t = std::time::SystemTime::now()
@@ -597,7 +647,7 @@ pub fn rw_probe(mountpoint: &str) -> bool {
         format!("{:x}{:x}", std::process::id(), t)
     };
     let path = Path::new(mountpoint).join(format!(".maki-rw-probe.{nonce}"));
-    let result = (|| -> io::Result<bool> {
+    let result = (|| -> io::Result<()> {
         let payload = format!("maki-rw-probe {}", std::process::id());
         let mut file = OpenOptions::new()
             .read(true)
@@ -611,10 +661,33 @@ pub fn rw_probe(mountpoint: &str) -> bool {
         use std::io::Seek;
         file.seek(std::io::SeekFrom::Start(0))?;
         file.take(SENTINEL_MAX_BYTES).read_to_string(&mut back)?;
-        Ok(back == payload)
+        if back != payload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the probe file read back other bytes than were written",
+            ));
+        }
+        Ok(())
     })();
     let _ = std::fs::remove_file(&path);
-    result.unwrap_or(false)
+    result.map_err(rw_probe_failure)
+}
+
+/// A probe that found no space says so. XFS keeps no blocks back for root,
+/// so a filesystem the workload has filled refuses the probe file for root
+/// too, and the attach fails until the operator frees space by hand.
+fn rw_probe_failure(error: io::Error) -> io::Error {
+    if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; the filesystem has no room for the probe file, which XFS refuses \
+                 root too: see \"A full filesystem cannot be attached\" in the operations guide"
+            ),
+        )
+    } else {
+        error
+    }
 }
 
 /// The block devices a mounted device (`major:minor`) ultimately lives
@@ -645,6 +718,10 @@ fn sysfs_leaf_devices(major_minor: &str) -> Vec<String> {
         .collect()
 }
 
+/// Why an observation holds no probe result: [`observe`] writes nothing to a
+/// filesystem whose device it has not verified, or when nothing is mounted.
+const RW_PROBE_NOT_RUN: &str = "not run (nothing is mounted, or its device is not verified yet)";
+
 /// Gather every fact the verifier needs about a mounted volume. Only the
 /// topology facts are collected when `touch` is false: nothing is written
 /// to a filesystem whose device has not been verified yet (F02). A mount
@@ -668,7 +745,10 @@ fn observe(mountpoint: &str, nbd_device: &str, touch: bool) -> io::Result<MountO
             None
         },
         nbd_connected: nbd_connected(nbd_device),
-        rw_probe_ok: touch && entry.is_some() && rw_probe(mountpoint),
+        rw_probe: match entry {
+            Some(_) if touch => rw_probe(mountpoint).map_err(|error| error.to_string()),
+            _ => Err(RW_PROBE_NOT_RUN.into()),
+        },
         mount_options: entry.map(|e| e.mount_options).unwrap_or_default(),
         backing_devices,
     })
@@ -2215,22 +2295,23 @@ fn execute_with_options(
             // Roll back by re-observing live state and tearing down what is
             // actually present, top layer first, halting on any unknown or
             // still-live upper layer (R01 / FUP-001). Attach only: a failed
-            // detach is resumed on the next attempt, never rolled back.
+            // detach or grow is resumed on the next attempt, never rolled
+            // back, so its error is the step's own and never claims a
+            // rollback ("rolled back 0 step(s)").
+            if !connects {
+                return Err(error);
+            }
             let mut rolled_back = 0usize;
-            let clean = if connects {
-                attach_rollback(
-                    &plan,
-                    record.as_ref().unwrap(),
-                    system,
-                    &mut rolled_back,
-                    activation_identity
-                        .as_ref()
-                        .filter(|_| activation_attempted),
-                )
-            } else {
-                true
-            };
-            if connects && clean {
+            let clean = attach_rollback(
+                &plan,
+                record.as_ref().unwrap(),
+                system,
+                &mut rolled_back,
+                activation_identity
+                    .as_ref()
+                    .filter(|_| activation_attempted),
+            );
+            if clean {
                 let record = record.as_ref().unwrap();
                 if matches!(system.backend(&record.device), Ok(None)) {
                     if let Err(error) = state.unwrap().remove(&plan.volume) {

@@ -157,7 +157,7 @@ fn lvm_failed(step: &PlannedStep) -> ExecError {
     ExecError::StepFailed {
         step: step.to_string(),
         status: Some(5),
-        stderr: "external command output omitted".into(),
+        detail: "the command wrote nothing to stderr".into(),
     }
 }
 

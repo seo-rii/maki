@@ -887,7 +887,14 @@ Execution (Linux, root) then:
    in the helper's mount namespace, and devices that another volume's
    attachment record names. Unreadable or inconsistent observations
    refuse allocation; the helper checks the selected device again before
-   connecting it;
+   connecting it. It chooses among the devices the `nbd` module created when
+   it was loaded, `nbds_max` of them (16 unless set): when every one is
+   connected, in use or recorded, the attach fails with "no free /dev/nbdN
+   device", which names `nbds_max`. A host that attaches more volumes, or
+   shares its NBD devices with other users, sets the parameter (for example
+   `options nbd nbds_max=64` in `/etc/modprobe.d/nbd.conf`); it takes effect
+   when the module is next loaded, after a reboot or once no device is
+   connected;
 2. records the requested attachment and a random connection identifier before
    connecting NBD, then connects with the configured block size, waits until
    the device reports a size, and verifies its kernel backend identifier. An
@@ -907,11 +914,24 @@ Execution (Linux, root) then:
    state, the sentinel, and a read/write probe (the mount root belongs to the
    workload: the sentinel is opened without following symlinks and read to a
    4 KiB bound, the probe file is created exclusively under an unpredictable
-   name, so nothing planted there can make root overwrite or block);
+   name, so nothing planted there can make root overwrite or block). A
+   failed probe names its cause (`read/write probe failed: No space left on
+   device (os error 28)`); a filesystem without a free block cannot pass it,
+   see [a full filesystem](#a-full-filesystem-cannot-be-attached);
 5. on any failure rolls back the executed steps in reverse (umount, VG
    deactivate, NBD disconnect — a device that connected but never became
    ready is disconnected too, only if its recorded backend identity still
    matches) and exits non-zero, reporting rollback steps that themselves failed.
+
+Only an attach rolls back. A detach or grow whose step fails exits non-zero
+with that step's error and keeps the record; the next run observes the
+attachment again and resumes. A step whose command fails is reported with its
+exit status and what the command wrote to stderr (`step "umount /srv/pg"
+failed with status 32: umount: /srv/pg: target is busy.`), and so are the
+scoped LVM commands, the LVM report and label probes of the preflight, which
+refuse any warning, and the `dmsetup remove` of cleanup. The text is cut to
+its last 512 bytes and printed as one line of printable ASCII: line breaks
+become ` | `, and every other byte that is not printable ASCII becomes `?`.
 
 Attachment records live in `/run/maki-attach/<volume>.nbd`, under a
 `root:root` 0700 directory. Records are bounded, private, single-link regular
@@ -1448,6 +1468,80 @@ If a mapping is open, does not carry an LVM UUID, or depends on any other
 device, stop and preserve the host state for diagnosis. A reboot also ends
 this state: the mappings, the kernel connection and the record under `/run`
 do not survive it.
+
+### A full filesystem cannot be attached
+
+The last attach step writes, syncs and reads back a probe file in the root of
+the mounted filesystem (SPEC §39). XFS keeps no blocks back for root, so once
+the workload has filled the filesystem to its last block (or to a quota that
+covers its root directory) the probe cannot create its file, the attach rolls
+back, and every start of `maki-attach@pg.service` fails, up to its start
+limit, with an error that contains
+
+```text
+secure mount validation failed: read/write probe failed: No space left on device (os error 28); the filesystem has no room for the probe file, which XFS refuses root too: see "A full filesystem cannot be attached" in the operations guide
+```
+
+`maki-attach grow` needs a live attachment, so it cannot make room either. One
+free block is enough. Stop the lifecycle as in the maintenance procedure above
+and start only the daemon:
+
+```bash
+systemctl mask --runtime maki-recover@pg.service &&
+    systemctl stop maki-recover@pg.service &&
+    systemctl stop maki-workload@pg.target &&
+    systemctl start maki@pg.service
+```
+
+Then, in one interactive root shell that holds the helper's attach lock for
+the whole procedure, as [provisioning](getting-started/first-volume.md) does,
+connect the volume by hand and mount it on a private directory. Take the
+socket, block size, VG, LV and `[lvm_identity]` VG UUID from
+`/etc/maki/attach/pg.toml` (the values below are the defaults), choose a
+device that shows no connection (`maki-attach nbd-connect` refuses one that
+does, or that an attach record names), and stop at the first command that
+fails or check that does not hold:
+
+```bash
+dev=/dev/nbd0 socket=/run/maki/pg/nbd.sock block_size=4096
+vg=vg_maki_pg lv=data vg_uuid=<the vg_uuid of [lvm_identity]>
+id="maki-maintenance-$(cat /proc/sys/kernel/random/uuid)"
+export LVM_SUPPRESS_FD_WARNINGS=1
+exec 9>>/run/maki-attach/attach.lock
+flock -n 9      # fails while a maki-attach command runs; try again later
+maki-attach nbd-connect --nbd-device "$dev" --socket "$socket" \
+    --block-size "$block_size" --identifier "$id" 9>&-
+vgs --readonly --devices "$dev" --noheadings -o vg_uuid "$vg"  # must print $vg_uuid
+vgchange --devices "$dev" --activate y "$vg"
+lv_device=$(readlink -e "/dev/$vg/$lv")
+ls -A "/sys/class/block/${lv_device##*/}/slaves"  # must print only ${dev#/dev/}
+install -d -m 0700 -o root -g root /root/maki-pg-full
+mount -t xfs -o noatime,nosuid,nodev "$lv_device" /root/maki-pg-full
+```
+
+Make room: remove files the workload can do without, or, when the VG has free
+extents, extend the LV and the filesystem
+(`lvextend --devices "$dev" -L +1G "$vg/$lv"`, then
+`xfs_growfs /root/maki-pg-full`). Then undo the steps in reverse, release the
+lock, and restart the lifecycle:
+
+```bash
+umount /root/maki-pg-full
+vgchange --devices "$dev" --activate n "$vg"
+maki-attach nbd-disconnect --nbd-device "$dev" --identifier "$id" 9>&-
+exec 9>&-
+systemctl stop maki@pg.service &&
+    systemctl reset-failed maki-attach@pg.service &&
+    systemctl unmask --runtime maki-recover@pg.service &&
+    systemctl start maki-workload@pg.target
+```
+
+Naming the VG makes a deactivation that does not find it fail instead of
+succeeding without effect. If `nbd-disconnect` reports that something still
+holds the device open, run it again once nothing does, before you release the
+lock. Leave enough free space for the workload to start, or the next fill
+ends the same way. This procedure has not been qualified on the installed
+stack.
 
 ### Retry a failed planned stop
 

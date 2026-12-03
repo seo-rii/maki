@@ -14,7 +14,7 @@ use std::process::{Command, Output};
 
 use serde::{Deserialize, Serialize};
 
-use super::{command, identity_error, verify_connection, ExecError, LinuxSystem};
+use super::{command, identity_error, stderr_excerpt, verify_connection, ExecError, LinuxSystem};
 use crate::detach::device_number;
 use crate::plan::LvmIdentityPins;
 use crate::state::BoundDeviceRecord;
@@ -295,7 +295,13 @@ fn probe_label(output: &Output) -> io::Result<Option<String>> {
     // blkid status 2 conflates no signature with failures to gather data.
     // In particular, never treat that status as proof of an absent PV label.
     if !output.status.success() || !output.stderr.is_empty() || output.stdout.len() > MAX_REPORT {
-        return Err(invalid("LVM candidate label probe failed or was ambiguous"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "LVM candidate label probe failed or was ambiguous: {}",
+                stderr_excerpt(&output.stderr)
+            ),
+        ));
     }
     let text =
         std::str::from_utf8(&output.stdout).map_err(|_| invalid("invalid block label report"))?;
@@ -599,9 +605,10 @@ pub(super) fn prepare(record: &BoundDeviceRecord) -> Result<VerifiedLvm, ExecErr
     let labels = read_labels(&devices)?;
     let output = command::capture(&mut report_command(&devices), command::Policy::PROBE)?;
     if !output.status.success() || !output.stderr.is_empty() {
-        return Err(identity_error(
-            "LVM read-only report failed or reported warnings",
-        ));
+        return Err(identity_error(format!(
+            "LVM read-only report failed or reported warnings: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(validate(
         &output.stdout,
@@ -666,7 +673,10 @@ pub(super) fn activate(
     *attempted = true;
     let output = command::capture(&mut activation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM activation failed"));
+        return Err(identity_error(format!(
+            "scoped LVM activation failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }
@@ -854,7 +864,10 @@ pub(super) fn deactivate(
     verify_connection(record, &LinuxSystem)?;
     let output = command::capture(&mut deactivation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM rollback failed"));
+        return Err(identity_error(format!(
+            "scoped LVM rollback failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }
@@ -1015,7 +1028,10 @@ pub(super) fn deactivate_recovery(
     }
     let output = command::capture(&mut deactivation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM recovery deactivation failed"));
+        return Err(identity_error(format!(
+            "scoped LVM recovery deactivation failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }

@@ -425,7 +425,7 @@ fn verifier_rejects_wrong_device_and_missing_sentinel() {
         fs_uuid: Some(UUID.into()),
         sentinel_volume_uuid: Some(UUID.into()),
         nbd_connected: true,
-        rw_probe_ok: true,
+        rw_probe: Ok(()),
         backing_devices: vec!["/dev/nbd0".into()],
         mount_options: vec!["nosuid".into(), "nodev".into()],
     };
@@ -458,7 +458,7 @@ fn a_filesystem_not_stored_only_on_the_bound_nbd_device_is_refused_before_it_is_
         fs_uuid: None,
         sentinel_volume_uuid: None,
         nbd_connected: true,
-        rw_probe_ok: false,
+        rw_probe: Err("probe failed".into()),
         backing_devices: backing.into_iter().map(String::from).collect(),
         mount_options: vec!["nosuid".into(), "nodev".into()],
     };
@@ -552,7 +552,7 @@ fn an_over_deep_topology_resolves_to_no_leaves_not_a_partial_set() {
         fs_uuid: None,
         sentinel_volume_uuid: None,
         nbd_connected: true,
-        rw_probe_ok: false,
+        rw_probe: Err("probe failed".into()),
         backing_devices: leaves
             .into_iter()
             .map(|l| nbd_device_of(&l).unwrap_or_else(|| format!("/dev/{l}")))
@@ -672,6 +672,15 @@ mod mount_root_hygiene {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A probe that cannot write says why, keeping the error's kind.
+    #[test]
+    fn rw_probe_reports_why_it_failed() {
+        let dir = scratch("probe-cause");
+        let error = rw_probe(dir.join("absent").to_str().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The rw probe never truncates a planted file: it creates its own,
     /// unpredictably named file and fails closed on any collision.
     #[test]
@@ -682,7 +691,7 @@ mod mount_root_hygiene {
         // The legacy fixed name, and every name the probe could pick, point
         // at the victim: only an O_EXCL create with our own name is safe.
         symlink(&planted, dir.join(".maki-rw-probe")).unwrap();
-        assert!(rw_probe(dir.to_str().unwrap()), "healthy writable dir");
+        rw_probe(dir.to_str().unwrap()).expect("healthy writable dir");
         assert_eq!(std::fs::read_to_string(&planted).unwrap(), "precious");
         // Nothing of ours is left behind.
         let leftovers: Vec<_> = std::fs::read_dir(&dir)

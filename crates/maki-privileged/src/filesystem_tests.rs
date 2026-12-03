@@ -125,7 +125,7 @@ impl System for FilesystemSystem {
                         fs_uuid: self.filesystem_uuid.clone(),
                         sentinel_volume_uuid: read_sentinel(mountpoint),
                         nbd_connected: self.inner.backend(nbd_device)?.is_some(),
-                        rw_probe_ok: rw_probe(mountpoint),
+                        rw_probe: rw_probe(mountpoint).map_err(|error| error.to_string()),
                         backing_devices: vec![nbd_device.clone()],
                         mount_options: vec!["nosuid".into(), "nodev".into()],
                     },

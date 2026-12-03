@@ -2733,6 +2733,13 @@ read/write probe succeeds
 
 If the secure mount is unavailable, the container MUST NOT start.
 
+The probe creates, syncs and reads back a file in the filesystem's root. A
+filesystem with no free block for that file (XFS keeps none back for root)
+therefore fails it, and the attach fails closed like any other unverified
+mount; the refusal MUST carry the probe's error, so that a full filesystem is
+told apart from one that cannot take writes. Making room then needs the manual
+procedure of the operations guide.
+
 The attach helper probes the activated LV before mounting and requires XFS
 TYPE plus the configured `fs_uuid`, when present. It revalidates the NBD
 backend and recorded mapping before and after that bounded probe, then retains
