@@ -294,12 +294,14 @@ using the ID in the summary and coordinate with other publishers before
 removing it. If the create response was lost, inspect the releases for the
 requested tag to establish ownership first.
 
-```bash
-gh api 'repos/{owner}/{repo}/releases/<release-id>'                 # inspect the exact release
-gh api --method DELETE 'repos/{owner}/{repo}/releases/<release-id>' # remove that release
-gh release delete v0.1.0-rc.1 --cleanup-tag --yes                   # remove a published release and tag
-git push --delete origin v0.1.0-rc.1                                # remove a tag without a release
-```
+Inspect the release with `gh api 'repos/{owner}/{repo}/releases/<release-id>'`,
+substituting the ID from the failed run. Check its tag, target and draft state.
+
+- To remove that draft, coordinate with its owner and use the release ID with
+  `gh api --method DELETE` on the same endpoint.
+- To remove an intentionally withdrawn published release and its tag, use
+  `gh release delete <withdrawn-tag> --cleanup-tag` and review the prompt.
+- For a confirmed orphan tag, use `git push --delete origin <orphan-tag>`.
 
 A deleted tag stays in clones that fetched it. Do not publish different
 content under a deleted tag's name; publish the next release candidate
