@@ -50,6 +50,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -361,9 +362,8 @@ def prebuilt_from(root, prebuilt):
     """The runner's --prebuilt layout, from the package's files."""
     prebuilt.mkdir(mode=0o755)
     for source, name, mode in PACKAGED_BINARIES:
-        data = (root / source).read_bytes()
         target = prebuilt / name
-        target.write_bytes(data)
+        shutil.copyfile(root / source, target)
         target.chmod(mode)
         say(f"{target} from the package's /{source}")
     return prebuilt
