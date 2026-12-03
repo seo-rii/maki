@@ -515,6 +515,8 @@ impl CanonicalState {
 pub struct StateStore {
     backing: Arc<dyn Backing>,
     stored: Stored,
+    /// The exact bytes of `stored` as published: its canonical encoding.
+    published: Vec<u8>,
     poisoned: bool,
     _lock: Box<dyn VolumeLock>,
 }
@@ -575,10 +577,11 @@ impl StateStore {
         // placeholder is created under the state's name first: an empty
         // `remote.state` could not be told from an enrolled authority's
         // truncated state, so nothing could ever complete it.
-        publish(backing.as_ref(), &stored)?;
+        let published = publish(backing.as_ref(), &stored)?;
         Ok(Self {
             backing,
             stored,
+            published,
             poisoned: false,
             _lock: lock,
         })
@@ -598,10 +601,11 @@ impl StateStore {
                  it first",
             )
         })?;
-        publish(backing.as_ref(), &stored)?;
+        let published = publish(backing.as_ref(), &stored)?;
         Ok(Self {
             backing,
             stored,
+            published,
             poisoned: false,
             _lock: lock,
         })
@@ -624,14 +628,22 @@ impl StateStore {
                 "remote witness state uncertain; reopen required",
             ));
         }
-        let current = read(self.backing.as_ref());
+        // The published bytes are the canonical encoding of `stored`, and
+        // `decode` accepts only canonical bytes, so the file decodes to
+        // `stored` exactly when it holds these bytes: comparing them spares
+        // every request a JSON parse, a re-encode and a checksum. Bytes that
+        // differ are decoded only to tell damage from another record.
+        let current = read_bytes(self.backing.as_ref());
         match current {
-            Ok(current) if current == self.stored => {}
-            Ok(_) => {
+            Ok(current) if current == self.published => {}
+            Ok(current) => {
                 self.poisoned = true;
-                return Err(invalid("remote witness changed while locked"));
+                return Err(match decode(&current) {
+                    Ok(_) => invalid("remote witness changed while locked"),
+                    Err(error) => error,
+                });
             }
-            // Missing, short or undecodable bytes prove an external change.
+            // Missing bytes, or a length no state has, prove an external change.
             // Any other read failure (EMFILE, a transient EIO, EACCES from
             // a re-owned file or an SELinux denial, the refusal of a second
             // hard link a backup added) proves nothing: nothing was written,
@@ -670,6 +682,7 @@ impl StateStore {
             return Err(outage(error));
         }
         self.stored = stored;
+        self.published = bytes;
         Ok(self.stored.record.clone())
     }
 }
@@ -929,6 +942,11 @@ fn trusted_state(what: &str, metadata: &std::fs::Metadata) -> io::Result<()> {
 }
 
 fn read(backing: &dyn Backing) -> io::Result<Stored> {
+    decode(&read_bytes(backing)?)
+}
+
+/// The published state's bytes, refused when their length cannot be a state.
+fn read_bytes(backing: &dyn Backing) -> io::Result<Vec<u8>> {
     let file = backing.open(STATE_FILE, false)?;
     let len = file.len()?;
     if len == 0 {
@@ -939,12 +957,15 @@ fn read(backing: &dyn Backing) -> io::Result<Stored> {
     }
     let mut bytes = vec![0; len as usize];
     file.read_at(0, &mut bytes)?;
-    decode(&bytes)
+    Ok(bytes)
 }
 
-fn publish(backing: &dyn Backing, stored: &Stored) -> io::Result<()> {
-    stage(backing, &encode(stored)?)?;
-    commit(backing)
+/// Publish `stored` and return the bytes now published.
+fn publish(backing: &dyn Backing, stored: &Stored) -> io::Result<Vec<u8>> {
+    let bytes = encode(stored)?;
+    stage(backing, &bytes)?;
+    commit(backing)?;
+    Ok(bytes)
 }
 
 /// Write and sync the next state as `remote.next`, touching nothing else.
