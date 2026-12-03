@@ -1431,10 +1431,15 @@ for it (other volumes' attach, detach and cleanup), and its commands, with the
 wait for the device after its disconnect, have 30 seconds once it holds the
 lock. If the record or the control group cannot be read, the group does not
 settle, a bound expires, or the rollback is refused, the hook logs the reason
-and the coordinator proceeds as it would have without it. An attach of another
-volume can hold the attach lock for up to its 180-second start timeout, longer
-than any lock wait these timeouts leave room for: contention of that length is
-one way into
+and the coordinator proceeds as it would have without it. Before all of this,
+each of the hook's two `systemctl` calls (the look at the start job and the
+request to queue the coordinator) runs as the helper's other commands do, in a
+clean environment and its own process group, and is ended after 10 seconds;
+the hook then logs the error with the end of what `systemctl` wrote to
+standard error, and a start job it could not look at queues nothing. An attach
+of another volume can hold the attach lock for up to its 180-second start
+timeout, longer than any lock wait these timeouts leave room for: contention of
+that length is one way into
 [the state below](#interrupted-activation-after-the-daemon-stopped).
 
 The planned stop's `cleanup` (`ExecStop`) runs under the same
