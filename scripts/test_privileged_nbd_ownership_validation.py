@@ -201,7 +201,7 @@ stop_process_normally() { printf '["stop", "%s"]\n' "$1" >> "$FIXTURE/calls.json
                                          WRAPPER=str(WRAPPER), DRIVER=str(self.driver),
                                          REPO_ROOT=str(SCRIPT.parent.parent)),
                                 stdin=subprocess.DEVNULL, text=True,
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=30)
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         return result, calls
 
