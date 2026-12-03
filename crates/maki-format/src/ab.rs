@@ -185,7 +185,7 @@ impl AbStore {
             let equivalent = a.as_deref().zip(b.as_deref()).is_none_or(|(left, right)| {
                 // Every A/B header carries its generation at bytes 12..20.
                 // Differing generations never need a content comparison.
-                left.get(12..20) != right.get(12..20) || T::equivalent_frames(left, right)
+                left.get(12..20) == right.get(12..20) && T::equivalent_frames(left, right)
             });
             let decode_owned = |bytes: Vec<u8>| decode(&bytes).ok();
             (
