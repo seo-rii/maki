@@ -352,6 +352,32 @@ impl Volume {
         self.write_ciphertext(unit, Cow::Borrowed(ciphertext), fua)
     }
 
+    /// Reserve the checkpoint destinations of a request's writes, given as
+    /// `(unit, ciphertext length)` in append order, before the first of
+    /// them is appended: one allocation per run of new slots and one
+    /// barrier per touched shard file, where [`Self::write_ct`] alone takes
+    /// one barrier per first-touched slot. The checks that precede a
+    /// reservation in `write_ct` (freshness, the journal counters for every
+    /// append including the rolls they would take, the ciphertext bound)
+    /// run for the whole request first, so a request they refuse touches no
+    /// storage. Each append still checks and reserves its own slot, which
+    /// then finds it reserved; a failure here leaves nothing appended.
+    pub fn reserve_writes(&mut self, writes: &[(u64, usize)]) -> Result<(), CoreError> {
+        self.check_freshness()?;
+        self.journal
+            .check_appends(writes.iter().map(|&(_, len)| len))?;
+        let max = self.superblock.geometry.max_ciphertext_size;
+        if let Some(&(_, len)) = writes.iter().find(|&&(_, len)| len > max as usize) {
+            return Err(CoreError::Corrupt(format!(
+                "ciphertext {len} exceeds max {max}"
+            )));
+        }
+        let units: Vec<u64> = writes.iter().map(|&(unit, _)| unit).collect();
+        self.store.reserve_slots(&units)?;
+        self.sanitize();
+        Ok(())
+    }
+
     pub(crate) fn write_ciphertext(
         &mut self,
         unit: u64,
