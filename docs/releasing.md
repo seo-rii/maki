@@ -323,6 +323,7 @@ in the current directory, on the build distribution the manifest names:
 set -euo pipefail
 sha256sum --check --ignore-missing SHA256SUMS
 manifest="$PWD/maki-0.1.0-rc.1-debian12-amd64-manifest.json"
+mkdir -- maki-0.1.0
 tar -xzf maki-0.1.0-rc.1-source.tar.gz
 cd maki-0.1.0
 maki_version="$(python3 -c 'import json, sys
