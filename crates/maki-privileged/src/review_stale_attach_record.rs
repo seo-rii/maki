@@ -495,7 +495,7 @@ impl System for Host {
             "pv": [{"pv_name": record.device, "pv_uuid": export.pv_uuid,
                 "vg_uuid": export.vg_uuid, "pv_missing": "0", "pv_duplicate": "0"}],
             "lv": [{"lv_name": "data", "lv_uuid": export.lv_uuid,
-                "vg_uuid": export.vg_uuid, "lv_layout": "linear"}]
+                "vg_uuid": export.vg_uuid, "lv_layout": "linear", "lv_role": "public"}]
         }]});
         Ok(lvm_preflight::validate(
             &serde_json::to_vec(&report).unwrap(),

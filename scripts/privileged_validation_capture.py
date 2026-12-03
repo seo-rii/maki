@@ -51,7 +51,7 @@ def lvm_report(devices):
             "vg_name,vg_uuid,vg_seqno,pv_count,vg_missing_pv_count,vg_partial,vg_exported,"
             "vg_systemid,vg_lock_type",
             "--configreport", "pv", "--options", "pv_name,pv_uuid,vg_uuid,pv_missing,pv_duplicate",
-            "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout",
+            "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout,lv_role",
             "--configreport", "pvseg", "--options", "pv_uuid",
             "--configreport", "seg", "--options", "lv_uuid"]
 
