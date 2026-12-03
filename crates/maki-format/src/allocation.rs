@@ -161,6 +161,23 @@ impl AbRecord for AllocationMap {
     fn decode(data: &[u8]) -> Result<Self, FormatError> {
         AllocationMap::decode(data)
     }
+    fn equivalent_frames(left: &[u8], right: &[u8]) -> bool {
+        if left == right {
+            return true;
+        }
+        let (Ok((lg, lu, lb)), Ok((rg, ru, rb))) =
+            (Self::decode_parts(left), Self::decode_parts(right))
+        else {
+            return false;
+        };
+        if lg != rg || lu != ru || lu.is_multiple_of(8) {
+            return false;
+        }
+        let mask = (1u8 << (lu % 8)) - 1;
+        let last = lb.len() - 1;
+        lb[..last] == rb[..last] && lb[last] & mask == rb[last] & mask
+    }
+
     fn decode_generation(data: &[u8]) -> Result<u64, FormatError> {
         Self::decode_geometry(data).map(|(generation, _)| generation)
     }

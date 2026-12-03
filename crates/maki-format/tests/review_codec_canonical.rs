@@ -20,7 +20,8 @@
 
 use uuid::Uuid;
 
-use maki_format::ab::AbRecord;
+use maki_backing::{Backing, MemBacking};
+use maki_format::ab::{AbRecord, AbStore};
 use maki_format::allocation::AllocationMap;
 use maki_format::canary::{KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::slot::SlotHeader;
@@ -89,6 +90,28 @@ fn padding_bits_are_not_allocated_units() {
             "{units} units: re-storing a decoded map writes its padding clear"
         );
     }
+}
+
+#[test]
+fn strict_replica_selection_ignores_only_unused_bitmap_bits() {
+    let store = AbStore::new("a", "b").require_matching_ties();
+    let backing = MemBacking::new();
+    let expected = map(3, &[1]);
+    backing
+        .open("a", true)
+        .unwrap()
+        .write_at(0, &expected.encode())
+        .unwrap();
+    let b = backing.open("b", true).unwrap();
+    b.write_at(0, &with_padding_set(&expected)).unwrap();
+    assert_eq!(
+        store
+            .load_with_copy_count::<AllocationMap>(&backing)
+            .unwrap(),
+        (Some(expected), 2)
+    );
+    b.write_at(0, &with_padding_set(&map(3, &[2]))).unwrap();
+    assert!(store.load::<AllocationMap>(&backing).is_err());
 }
 
 #[test]
