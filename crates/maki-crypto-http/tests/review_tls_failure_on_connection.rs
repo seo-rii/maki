@@ -144,7 +144,10 @@ async fn error_after_the_request(alert: bool) -> CryptoError {
 async fn an_undecryptable_record_on_an_established_connection_is_an_endpoint_failure() {
     let error = error_after_the_request(false).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error}");
-    assert_eq!(error.to_string(), TLS_FAILURE);
+    assert_eq!(
+        error.to_string(),
+        format!("{TLS_FAILURE}: cannot decrypt the peer's message")
+    );
     assert!(!error.is_not_sent(), "the request was written: {error:?}");
 }
 
@@ -152,6 +155,9 @@ async fn an_undecryptable_record_on_an_established_connection_is_an_endpoint_fai
 async fn a_fatal_alert_on_an_established_connection_is_an_endpoint_failure() {
     let error = error_after_the_request(true).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error}");
-    assert_eq!(error.to_string(), TLS_FAILURE);
+    assert_eq!(
+        error.to_string(),
+        format!("{TLS_FAILURE}: received fatal alert: BadRecordMac")
+    );
     assert!(!error.is_not_sent(), "the request was written: {error:?}");
 }

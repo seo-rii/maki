@@ -530,7 +530,12 @@ JSON responses are parsed against the response mapping: values that no
 configured pointer reaches are validated but not kept, so the size limit also
 bounds the memory a response takes, not only its wire bytes.
 Transport error messages omit the request URL, including its query values,
-for connection failures, timeouts, and response-body failures.
+for connection failures, timeouts, and response-body failures. They end with
+the cause where the transport reports one: the operating system's error for a
+connection that failed (a refused connection, a name that does not resolve),
+or the HTTP library's description (a connection closed before the response,
+a body cut short), as in "transport error: error sending request: connection
+closed before message completed".
 How each response status is classified, and the `maki-crypto-error` header
 that reports an integrity failure or a context refusal, is listed under
 [provider error signals](#provider-error-signals).
@@ -906,6 +911,11 @@ library holds the request while it reconnects. No later call uses that gRPC
 channel, also one no call has completed on yet: the next call opens a new
 connection through Maki's own connection attempt, which sends no request
 before the connection is ready, and whose failure therefore counts as unsent.
+Over HTTP the endpoint failure names what failed, from the TLS library's typed
+error, as in "TLS authentication or protocol failure: invalid peer
+certificate: expired" (or "unknown issuer", "not valid for the endpoint's
+name", "received fatal alert: BadCertificate"); the names a certificate
+presents are never shown.
 Four failures are classified otherwise:
 
 - A WebSocket upgrade reply that is not a valid upgrade (a 101 without the
