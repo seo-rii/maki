@@ -20,7 +20,7 @@ executables run as root, directly when the caller is root and through
 run fails before anything is compiled.
 
 Each executable starts in its package directory with a minimal environment
-(PATH, the test harness settings and the MAKI_TEST_REQUIRE_* switches that
+(PATH, the Rust runtime library directories, the harness settings and the MAKI_TEST_REQUIRE_* switches that
 turn a missing second filesystem, nbdkit, NBD headers, kernel NBD or IPv6
 loopback address from a skip into a failure) and a scratch TMPDIR under /tmp that other users can
 search (the fixtures hand files to uid 65534) and that is removed as root
@@ -141,6 +141,33 @@ def compiled(lines):
         elif "bin" in target.get("kind", []):
             binaries.append(Path(executable))
     return tests, binaries
+
+
+def target_libdirs(cargo, arguments, scratch):
+    """Ask Cargo's configured compiler for the standard libraries of its build target."""
+    # Keep the probe independent of workspace packages and build outputs.
+    # Running Cargo in ROOT preserves its config discovery and rustup overrides.
+    probe = scratch / "toolchain"
+    probe.mkdir(mode=0o700)
+    manifest = probe / "Cargo.toml"
+    manifest.write_text('[workspace]\n[package]\nname = "maki-root-libdir"\n'
+                        'version = "0.0.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\n')
+    (probe / "lib.rs").touch()
+    options = []
+    for index, value in enumerate(arguments):
+        if value in ("--target", "--config"):
+            options.extend((value, arguments[index + 1]))
+        elif value.startswith(("--target=", "--config=")):
+            options.append(value)
+    result = subprocess.run([cargo, "rustc", "--offline", "--quiet", "--lib", "--manifest-path",
+                             str(manifest), *options, "--", "--print", "target-libdir"],
+                            cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True,
+                            env=dict(os.environ, CARGO_TARGET_DIR=str(probe / "target"),
+                                     CARGO_BUILD_BUILD_DIR=str(probe / "build")))
+    directories = [Path(line) for line in result.stdout.splitlines() if line]
+    if not directories or not all(path.is_absolute() and path.is_dir() for path in directories):
+        raise ValueError("Cargo did not report a target library directory")
+    return directories
 
 
 def root_command():
@@ -277,12 +304,17 @@ def run(arguments):
                                      "MAKI_TEST_REQUIRE_NBD", "MAKI_TEST_REQUIRE_NBDKIT",
                                      "MAKI_TEST_REQUIRE_NBD_HEADERS", "MAKI_TEST_REQUIRE_IPV6")
                         if name in os.environ]
+        try:
+            libdirs = target_libdirs(compile_command[0], cargo_arguments, scratch)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            return fail(f"cannot resolve the Rust runtime libraries: {error}")
         for target in ROOT_TARGETS:
             executable, package = tests[target]
+            library_path = os.pathsep.join(map(str, [executable.parent, executable.parent.parent, *libdirs]))
             print(f"\nroot: {target}", flush=True)
             status, notices = run_target(
                 [*sudo, "env", "-i", *environment, f"CARGO_MANIFEST_DIR={package}",
-                 str(executable), "--show-output", *harness_arguments], package)
+                 f"LD_LIBRARY_PATH={library_path}", str(executable), "--show-output", *harness_arguments], package)
             if status:
                 failed.append(target)
             skipped += [f"{target}: {notice}" for notice in notices]
