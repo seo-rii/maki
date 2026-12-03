@@ -114,7 +114,8 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
 
     let superblock = &envelope.superblock;
 
-    // Checkpoint state: both copies inspected, at least one required.
+    // Checkpoint state: both copies inspected, at least one required. The
+    // fast check above already warned about a copy that does not decode.
     let ck_ab = AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B);
     match ck_ab.side_generations::<CheckpointState>(backing.as_ref()) {
         Ok((a, b)) => {
@@ -123,11 +124,6 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                 describe_side(a),
                 describe_side(b)
             ));
-            if a.is_none() && b.is_some() || b.is_none() && a.is_some() {
-                report.warnings.push(
-                    "checkpoint state: one copy is invalid (A/B fallback in use)".to_string(),
-                );
-            }
         }
         Err(FormatError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => report.errors.push(format!("checkpoint state: {e}")),

@@ -4,12 +4,12 @@
 
 use std::io::ErrorKind;
 
-use maki_backing::Backing;
+use maki_backing::{Backing, BackingFile};
 
-use crate::ab::{AbRecord, AbStore};
+use crate::ab::{read_copy, AbRecord, AbStore};
 use crate::allocation::AllocationMap;
 use crate::catalog::ShardCatalog;
-use crate::checkpoint::{CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
+use crate::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use crate::durable_proof::DurableProofStore;
 use crate::error::FormatError;
 use crate::layout;
@@ -115,12 +115,20 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         superblock.volume_uuid, superblock.generation, superblock.geometry.slot_size
     ));
 
-    // Recovery requires at least one checkpoint state file. The deep check
-    // handles decoding and comparing its contents.
+    // Recovery loads the newest valid checkpoint state copy and refuses to
+    // attach without one, so each copy is decoded here as `AbStore::load`
+    // reads it (32 bytes at most). The deep check reports the selected
+    // checkpoint sequence and compares it with the journal.
     let mut has_checkpoint_file = false;
+    let mut valid_checkpoint_copies = 0;
     for path in [CHECKPOINT_STATE_A, CHECKPOINT_STATE_B] {
         match backing.open(path, false) {
-            Ok(_) => has_checkpoint_file = true,
+            Ok(file) => {
+                has_checkpoint_file = true;
+                if checkpoint_copy_is_valid(file.as_ref())? {
+                    valid_checkpoint_copies += 1;
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) if matches!(e.kind(), ErrorKind::IsADirectory | ErrorKind::InvalidInput) => {
                 report
@@ -134,6 +142,16 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         report
             .errors
             .push("no checkpoint state file is present".into());
+    } else if valid_checkpoint_copies == 0 {
+        report.errors.push(
+            "no valid checkpoint state copy: no checkpoint state file decodes, and attach \
+             refuses the volume"
+                .into(),
+        );
+    } else if valid_checkpoint_copies == 1 {
+        report
+            .warnings
+            .push("checkpoint state: one copy is invalid (A/B fallback in use)".into());
     }
 
     // Valid sizes follow from the geometry; longer copies are never read
@@ -327,6 +345,14 @@ fn check_allocation_map(
         _ => return Ok(true),
     }
     Ok(false)
+}
+
+/// Whether one checkpoint state copy decodes, read as `AbStore::load` reads
+/// it: an empty, over-long or torn copy is invalid; any other read failure
+/// is an I/O error, which leaves the check inconclusive.
+fn checkpoint_copy_is_valid(file: &dyn BackingFile) -> Result<bool, FormatError> {
+    Ok(read_copy(file, CheckpointState::MAX_ENCODED_LEN)?
+        .is_some_and(|bytes| CheckpointState::decode(&bytes).is_ok()))
 }
 
 /// Recovery opens each cataloged or adoptable shard as a data file.

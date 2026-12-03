@@ -15,7 +15,7 @@
 //! error: it says nothing about the copy's validity, and treating it as
 //! "invalid" could silently select an older generation.
 
-use maki_backing::Backing;
+use maki_backing::{Backing, BackingFile};
 
 use crate::error::FormatError;
 
@@ -124,21 +124,7 @@ impl AbStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(FormatError::Io(e)),
         };
-        let len = file.len()?;
-        // Reject an over-long copy by its size before allocating for it: a
-        // valid encoding never exceeds the record type's bound (MAKI-026).
-        if len == 0 || len > self.bound::<T>() {
-            return Ok(None);
-        }
-        let mut buf = vec![0u8; len as usize];
-        match file.read_at(0, &mut buf) {
-            Ok(()) => {}
-            // The file shrank under us or is shorter than its size claims:
-            // a torn copy, not an I/O fault.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(FormatError::Io(e)),
-        }
-        Ok(Some(buf))
+        read_copy(file.as_ref(), self.bound::<T>())
     }
 
     fn read_side<T: AbRecord, V>(
@@ -271,8 +257,7 @@ impl AbStore {
             Ok(self
                 .read_bytes::<T>(backing, path)?
                 .as_deref()
-                .and_then(|bytes| RawGeneration::decode(bytes).ok())
-                .map(|raw| raw.generation))
+                .and_then(raw_generation))
         };
         self.read_pair(generation)
     }
@@ -293,9 +278,11 @@ impl AbStore {
         Ok(self.target_for(ga, gb))
     }
 
-    /// Bump the record's generation past both sides (raw generations, so a
-    /// foreign or newer-version record never outranks the new one), write it
-    /// to the side `next_target_path` names, and fdatasync it. Before touching
+    /// Encode the record at a generation past both sides (raw generations, so
+    /// a foreign or newer-version record never outranks the new one), write
+    /// it to the side `next_target_path` names, and fdatasync it; the record
+    /// takes that generation only then, and an error at any step leaves it
+    /// unchanged (a retry still ranks above the sides). Before touching
     /// that target, rewrite and sync the other typed-valid copy and sync its
     /// parent directory: either may still be volatile after a failed store
     /// or caller dirsync. Rewriting is required because writeback errors can
@@ -339,8 +326,7 @@ impl AbStore {
         let max_existing = [a, b]
             .into_iter()
             .flatten()
-            .filter_map(|bytes| RawGeneration::decode(bytes).ok())
-            .map(|raw| raw.generation)
+            .filter_map(raw_generation)
             .max()
             .unwrap_or(0);
         let typed_generation = |bytes: &[u8]| T::decode_generation(bytes).ok();
@@ -366,10 +352,12 @@ impl AbStore {
                         .to_string(),
                 )
             })?;
+        // The record takes `next` only once the target holds it durably:
+        // a store that fails at any step leaves the caller's record as it
+        // was. The encoded bytes carry `next` already.
         let original_generation = record.generation();
         record.set_generation(next);
         let encoded = record.try_encode();
-        // Preserve the caller's generation on validation or preservation failure.
         record.set_generation(original_generation);
         let bytes = encoded?;
         if bytes.is_empty() || bytes.len() as u64 > self.bound::<T>() {
@@ -427,7 +415,6 @@ impl AbStore {
                 Err(e) => return Err(FormatError::Io(e)),
             }
         };
-        record.set_generation(next);
         file.set_len(bytes.len() as u64)?;
         file.write_at(0, &bytes)?;
         // A failed sync here leaves the new record visible in the page cache
@@ -438,36 +425,41 @@ impl AbStore {
         // turn rather than discarding a potentially newer generation
         // (N-09 is subsumed by the BUG-001 preserve-first rule).
         file.sync_data()?;
+        record.set_generation(next);
         Ok(target)
     }
 }
 
-/// Minimal decoder used to compare generations without knowing the record
-/// type: every A/B record encodes `magic[8] version[4] generation[8] ...`
-/// with a trailing CRC.
-struct RawGeneration {
-    generation: u64,
+/// One copy's bytes from an open file, classified as [`AbStore::load`]
+/// classifies them: an empty, over-long (beyond `bound`) or torn copy is
+/// `None`; any other read failure is an I/O error.
+pub(crate) fn read_copy(
+    file: &dyn BackingFile,
+    bound: u64,
+) -> Result<Option<Vec<u8>>, FormatError> {
+    let len = file.len()?;
+    // Reject an over-long copy by its size before allocating for it: a
+    // valid encoding never exceeds the record type's bound (MAKI-026).
+    if len == 0 || len > bound {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; len as usize];
+    match file.read_at(0, &mut buf) {
+        Ok(()) => Ok(Some(buf)),
+        // The file shrank under us or is shorter than its size claims:
+        // a torn copy, not an I/O fault.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(FormatError::Io(e)),
+    }
 }
 
-impl AbRecord for RawGeneration {
-    fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        unreachable!("RawGeneration is read-only")
-    }
-
-    fn decode(data: &[u8]) -> Result<Self, FormatError> {
-        let payload = crate::codec::strip_verify_crc(data, "ab record")?;
-        let mut r = crate::codec::Reader::new(payload);
-        let _magic = r.take(8)?;
-        let _version = r.u32()?;
-        let generation = r.u64()?;
-        Ok(Self { generation })
-    }
+/// The generation of any A/B record image, without knowing its type: every
+/// A/B record encodes `magic[8] version[4] generation[8] ...` with a trailing
+/// CRC. `None` when the CRC or the header does not check out.
+fn raw_generation(data: &[u8]) -> Option<u64> {
+    let payload = crate::codec::strip_verify_crc(data, "ab record").ok()?;
+    let mut r = crate::codec::Reader::new(payload);
+    r.take(8).ok()?;
+    r.u32().ok()?;
+    r.u64().ok()
 }

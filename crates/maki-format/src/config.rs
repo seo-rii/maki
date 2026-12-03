@@ -44,13 +44,39 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// The top-level items of [`VolumeConfig`] without a default, and how a
+/// parse error names a missing one.
+const REQUIRED_TOP_LEVEL: [(&str, &str); 4] = [
+    ("config_schema_version", "key config_schema_version"),
+    ("volume", "section [volume]"),
+    ("crypto", "section [crypto]"),
+    ("backing", "section [backing]"),
+];
+
 /// Parse a volume configuration.
 ///
-/// TOML and schema failures expose only a fixed classification and location.
+/// TOML and schema failures expose only a fixed classification and location,
+/// or the schema name of a missing required top-level section or key.
 /// Both values and unknown field names are untrusted input. Neither Display
 /// nor Debug retains the TOML error, its free-form message, or source text.
 pub fn parse_config(input: &str) -> Result<VolumeConfig, ConfigError> {
     toml::from_str(input).map_err(|error| {
+        // serde reports a missing field without a location, and the TOML
+        // layer then gives the span of the table being read: for the
+        // document root that is line 1, column 1, whatever is written there.
+        // An error located there names a missing top-level item instead; the
+        // names come from the schema, never from the input. An error located
+        // elsewhere keeps its location, also when an item is missing too.
+        if error.span().is_some_and(|span| span.start == 0) {
+            if let Ok(document) = input.parse::<toml::Table>() {
+                if let Some(missing) = REQUIRED_TOP_LEVEL
+                    .iter()
+                    .find(|(name, _)| !document.contains_key(*name))
+                {
+                    return ConfigError::Parse(format!("missing required {}", missing.1));
+                }
+            }
+        }
         let location = error
             .span()
             .and_then(|span| input.get(..span.start))
@@ -931,9 +957,9 @@ pub fn is_sensitive_header(name: &str) -> bool {
 pub const HTTP_SHORT_TIMEOUT: Duration = Duration::from_millis(600);
 
 impl VolumeConfig {
-    /// Settings that are valid but serve badly, one sentence each, which
-    /// `maki volume create`, `maki check` and attach report as warnings. None
-    /// of them refuses the configuration.
+    /// Settings that are valid but serve badly or do nothing, one sentence
+    /// each, which `maki volume create`, `maki check` and attach report as
+    /// warnings. None of them refuses the configuration.
     ///
     /// An HTTP `timeout` under [`HTTP_SHORT_TIMEOUT`]: the HTTP transport
     /// starts the other address family of an endpoint's host 300 ms after the
@@ -942,12 +968,24 @@ impl VolumeConfig {
     /// first family does not answer, the other gets less than half of the
     /// `timeout`, and none of one of 300 ms or less. The WebSocket and gRPC
     /// transports start it halfway through a short timeout instead.
+    ///
+    /// `crypto.capabilities.stateless = false`: nothing reads the
+    /// declaration, so a provider declared stateful is retried, failed over
+    /// and decrypted after a restart like a stateless one.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         let http_timeout = match (&self.crypto.provider[..], &self.crypto.http) {
             ("remote-http", Some(http)) => http.timeout,
             _ => None,
         };
+        if !self.crypto.capabilities.stateless {
+            warnings.push(
+                "[crypto.capabilities] stateless = false has no effect: every endpoint is still \
+                 treated as able to decrypt what any endpoint encrypted, across retries, \
+                 failovers and restarts"
+                    .to_string(),
+            );
+        }
         if let Some(MakiDuration(timeout)) = http_timeout {
             if timeout < HTTP_SHORT_TIMEOUT {
                 warnings.push(format!(

@@ -1204,3 +1204,104 @@ fn websocket_endpoint_requires_an_encodable_handshake_path() {
         ok(&make("team%20a"));
     }
 }
+
+/// serde reports a missing field without a location, and the TOML layer
+/// then points at the table being read: for a top-level section or key that
+/// is the document root, line 1, column 1, whatever is written there. The
+/// error names the missing item instead, from the schema, never the input.
+#[test]
+fn a_missing_top_level_section_or_key_is_named() {
+    let document = "# volume configuration\nconfig_schema_version = 1\n";
+    for (item, missing) in [
+        ("config_schema_version", "key config_schema_version"),
+        ("volume", "section [volume]"),
+        ("crypto", "section [crypto]"),
+        ("backing", "section [backing]"),
+    ] {
+        let raw = base();
+        let start = raw
+            .find(&format!("\n[{item}]\n"))
+            .unwrap_or_else(|| raw.find(&format!("\n{item} =")).unwrap());
+        // Up to the next top-level section, keeping its sub-tables only
+        // where they belong to the removed one.
+        let rest = &raw[start + 1..];
+        let end = rest
+            .match_indices("\n[")
+            .map(|(at, _)| at)
+            .find(|&at| {
+                let header = &rest[at + 1..];
+                !header.starts_with(&format!("[{item}."))
+                    && !header.starts_with(&format!("[[{item}."))
+            })
+            .map_or(raw.len(), |at| start + 1 + at);
+        let without = format!("{}{}", &raw[..start], &raw[end..]);
+        assert_eq!(
+            err(&without),
+            format!("config parse error: missing required {missing}"),
+            "{without}"
+        );
+    }
+    // An error the parser locates elsewhere keeps its location.
+    let raw = base().replace("[backing]\nroot = \"/x\"\n", "");
+    let unknown = format!("{raw}[backing]\nroot = \"/x\"\nunknown = 1\n")
+        .replace("[volume]\nname = \"t\"\nmax_virtual_size = \"1GiB\"\n", "");
+    let line = unknown
+        .lines()
+        .position(|line| line == "unknown = 1")
+        .unwrap()
+        + 1;
+    assert_eq!(
+        err(&unknown),
+        format!(
+            "config parse error: invalid TOML or configuration schema at line {line}, column 1"
+        )
+    );
+    // A document that is not even TOML still reports where it breaks.
+    assert!(err(&format!("{document}[volume\n"))
+        .starts_with("config parse error: invalid TOML or configuration schema at line 3"));
+}
+
+/// Inside a section the location is the section's header, which names the
+/// table to look at.
+#[test]
+fn a_missing_key_inside_a_section_points_at_its_header() {
+    let raw = base().replace("name = \"t\"\n", "");
+    let line = raw.lines().position(|line| line == "[volume]").unwrap() + 1;
+    assert_eq!(
+        err(&raw),
+        format!(
+            "config parse error: invalid TOML or configuration schema at line {line}, column 1"
+        )
+    );
+}
+
+/// `crypto.capabilities.stateless` is carried with the capabilities but
+/// nothing reads it: a provider declared stateful is retried, failed over and
+/// decrypted after a restart exactly like a stateless one. Declaring it is
+/// accepted with a warning that says so.
+#[test]
+fn a_stateful_capability_declaration_draws_a_warning() {
+    let stateful = base().replace(
+        "max_ciphertext_size = 4384\n",
+        "max_ciphertext_size = 4384\nstateless = false\n",
+    );
+    let config = parse(&stateful);
+    config.validate().unwrap();
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("[crypto.capabilities] stateless = false has no effect"),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains('\n'), "{warnings:?}");
+
+    for raw in [
+        base(),
+        base().replace(
+            "max_ciphertext_size = 4384\n",
+            "max_ciphertext_size = 4384\nstateless = true\n",
+        ),
+    ] {
+        assert!(parse(&raw).warnings().is_empty());
+    }
+}
