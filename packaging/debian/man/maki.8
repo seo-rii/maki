@@ -60,6 +60,10 @@ prints too: an HTTP provider
 under 600 ms: while the first address family of an endpoint's host does not
 answer, that leaves the other family less than half of the timeout and, at
 300 ms or less, none.
+It also names HTTP mapping keys that an operation's type or layout never
+reads, such as an
+.B item_index_path
+on a raw response, whose unit echo is then not checked.
 .PP
 .BR "volume inspect" " and " check
 first ask, on Linux, whether the user running them may write the backing

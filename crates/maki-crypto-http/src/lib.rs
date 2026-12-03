@@ -1142,6 +1142,11 @@ impl HttpCryptoProvider {
                     "header {name:?} has an invalid HTTP header value (control character?)"
                 )));
             }
+            // The rule of configuration validation: a path the URL parser
+            // would change (a dot segment, a space, a backslash) is refused
+            // rather than sent elsewhere. Never quote it.
+            maki_format::config::check_http_operation_path(&op.path)
+                .map_err(|reason| fatal(format!("HTTP operation path {reason}")))?;
             let (_, url) = request_target(&spec.base_url, op)?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));
