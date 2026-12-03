@@ -16,7 +16,12 @@ fn shrinking_keeps_the_newest_logical_units_that_fit() {
     for unit in 0..3 {
         let mut data = Vec::with_capacity(6000);
         data.resize(4096, unit as u8);
-        cache.put_read_unit(unit, 1, SecretBuffer::from_vec(data));
+        cache.put_read_unit(
+            unit,
+            1,
+            SecretBuffer::from_vec(data),
+            cache.invalidation_mark(),
+        );
     }
     let held = cache.get(1, 1).unwrap();
     cache.set_max_bytes(8192);

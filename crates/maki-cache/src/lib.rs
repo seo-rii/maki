@@ -14,12 +14,20 @@
 //! eviction is O(log n) rather than a scan of every entry: a full cache of
 //! tens of thousands of units evicts on every insert, and a linear scan
 //! there would turn the hot read path quadratic.
+//!
+//! A reader snapshots a unit's sequence, decrypts without any lock and
+//! caches the result afterwards. A write of the unit in between removes the
+//! unit's entry, so the late insertion finds nothing newer to defer to.
+//! The reader therefore takes an [`InvalidationMark`] with its snapshot and
+//! passes it to [`VersionedLruCache::put_read_unit`], which refuses a unit
+//! invalidated since. Otherwise the dead version's plaintext stayed cached,
+//! where no lookup can hit it, until LRU pressure removed it.
 
 // Diagnostics go through `tracing`: the `print!` family panics when the
 // write fails (a closed pipe, a full disk). Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +47,16 @@ pub struct CacheConfig {
     /// does not zeroize buffers still held by callers.
     pub zeroize_on_evict: bool,
 }
+
+/// Invalidations remembered by unit. A reader whose decryption took
+/// longer than this many unit invalidations is refused conservatively.
+const INVALIDATION_LOG: usize = 4096;
+
+/// The cache's invalidations up to some moment ([`VersionedLruCache::invalidation_mark`]).
+/// A reader takes it together with its sequence snapshot, under the same
+/// exclusion that orders its writers' invalidations after that snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidationMark(u64);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
@@ -66,9 +84,43 @@ struct Inner {
     bytes: u64,
     max_bytes: u64,
     tick: u64,
+    /// Invalidations so far; an [`InvalidationMark`] holds a value of it.
+    invalidations: u64,
+    /// The most recent invalidations, oldest first: (count, unit).
+    recent_invalidations: VecDeque<(u64, u64)>,
+    /// Each unit in `recent_invalidations` with its latest count.
+    last_invalidated: HashMap<u64, u64>,
+    /// Every invalidation up to this count has left the log.
+    forgotten: u64,
 }
 
 impl Inner {
+    fn note_invalidation(&mut self, unit: u64) {
+        self.invalidations += 1;
+        let count = self.invalidations;
+        self.recent_invalidations.push_back((count, unit));
+        self.last_invalidated.insert(unit, count);
+        if self.recent_invalidations.len() > INVALIDATION_LOG {
+            let (count, unit) = self
+                .recent_invalidations
+                .pop_front()
+                .expect("the log is not empty");
+            self.forgotten = count;
+            if self.last_invalidated.get(&unit) == Some(&count) {
+                self.last_invalidated.remove(&unit);
+            }
+        }
+    }
+
+    /// Whether `unit` may have been invalidated after `mark`.
+    fn invalidated_since(&self, unit: u64, mark: InvalidationMark) -> bool {
+        mark.0 < self.forgotten
+            || self
+                .last_invalidated
+                .get(&unit)
+                .is_some_and(|&count| count > mark.0)
+    }
+
     fn remove(&mut self, unit: u64) {
         if let Some(entry) = self.map.remove(&unit) {
             self.recency.remove(&entry.last_used);
@@ -206,6 +258,10 @@ impl VersionedLruCache {
                 bytes: 0,
                 max_bytes: config.max_bytes,
                 tick: 0,
+                invalidations: 0,
+                recent_invalidations: VecDeque::new(),
+                last_invalidated: HashMap::new(),
+                forgotten: 0,
             }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -218,21 +274,40 @@ impl VersionedLruCache {
     /// cached the current one (R5-020). Empty and oversized entries are not
     /// cached; a rejected current/newer version invalidates the old entry.
     pub fn put(&self, unit: u64, write_sequence: u64, data: SecretBuffer) {
-        self.insert(unit, write_sequence, data, false);
+        self.insert(unit, write_sequence, data, None);
     }
 
-    /// Cache one fixed-size volume unit. Spare capacity in provider buffers
-    /// may be released to preserve the number of logical units that fit.
-    pub fn put_read_unit(&self, unit: u64, write_sequence: u64, data: SecretBuffer) {
-        self.insert(unit, write_sequence, data, true);
+    /// Cache one fixed-size volume unit that a reader decrypted from the
+    /// version it saw at `observed`. Nothing is cached when the unit was
+    /// invalidated since (its version is dead, and an entry for it could
+    /// never hit), or when more invalidations than the cache remembers
+    /// happened since. Spare capacity in provider buffers may be released to
+    /// preserve the number of logical units that fit.
+    pub fn put_read_unit(
+        &self,
+        unit: u64,
+        write_sequence: u64,
+        data: SecretBuffer,
+        observed: InvalidationMark,
+    ) {
+        self.insert(unit, write_sequence, data, Some(observed));
     }
 
-    fn insert(&self, unit: u64, write_sequence: u64, data: SecretBuffer, read_unit: bool) {
+    /// `observed` is set for a fixed-size read unit.
+    fn insert(
+        &self,
+        unit: u64,
+        write_sequence: u64,
+        data: SecretBuffer,
+        observed: Option<InvalidationMark>,
+    ) {
+        let read_unit = observed.is_some();
         let mut inner = self.inner.lock();
         if inner
             .map
             .get(&unit)
             .is_some_and(|entry| entry.write_sequence > write_sequence)
+            || observed.is_some_and(|mark| inner.invalidated_since(unit, mark))
         {
             return; // dropped => zeroized
         }
@@ -314,9 +389,17 @@ impl VersionedLruCache {
         }
     }
 
-    /// Remove a unit (write path invalidation).
+    /// Remove a unit (write path invalidation), and refuse a read of an
+    /// earlier version that finishes later ([`Self::put_read_unit`]).
     pub fn invalidate(&self, unit: u64) {
-        self.inner.lock().remove(unit);
+        let mut inner = self.inner.lock();
+        inner.remove(unit);
+        inner.note_invalidation(unit);
+    }
+
+    /// The invalidations so far, for a later [`Self::put_read_unit`].
+    pub fn invalidation_mark(&self) -> InvalidationMark {
+        InvalidationMark(self.inner.lock().invalidations)
     }
 
     pub fn clear(&self) {
