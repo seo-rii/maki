@@ -1364,8 +1364,8 @@ dispatch beyond that deadline; available capacity does not start a new window,
 but compatible requests that have already arrived then join the batch, up to
 the targets, instead of each becoming a provider call of its own.
 The daemon waits a window shorter than a millisecond, such as the default
-150 µs, on a timer thread of its own that ends it within the kernel's timer
-slack (50 µs by default on Linux), because tokio's timer rounds every
+150 µs, on a dedicated timer thread. The kernel's timer slack (50 µs by
+default on Linux) and scheduling delays can postpone its wakeup. Tokio rounds every
 deadline up to a whole millisecond; a `max_wait` of a millisecond or more
 stays on tokio's timer and can end up to about a millisecond late.
 A request's items are never split and keep
