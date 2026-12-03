@@ -46,6 +46,8 @@ struct Inner {
     half_open_inflight: u32,
     half_open_successes: u32,
     legacy_admission: Option<u64>,
+    /// How many times the circuit has opened.
+    opened: u64,
 }
 
 pub struct CircuitBreaker {
@@ -65,6 +67,18 @@ enum Verdict {
     EndpointFatal,
 }
 
+/// A change of state that an admission's verdict caused, for the caller to
+/// report: the breaker does not know the endpoint or the error behind it.
+/// Opening is rate-limited by the open interval, so each one can be logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitTransition {
+    /// The circuit opened and refuses requests for `open_for`. `reopened`
+    /// is a failed half-open probe; otherwise the circuit was closed.
+    Opened { open_for: Duration, reopened: bool },
+    /// Enough half-open probes succeeded: the circuit closed.
+    Closed,
+}
+
 /// Owns an admission until its outcome is known or its operation is dropped.
 /// A stale admission must never release a newer half-open window's slot.
 /// Dropping an unfinished permit cancels it and releases its probe slot.
@@ -72,29 +86,38 @@ enum Verdict {
 pub struct BreakerPermit<'a> {
     breaker: &'a CircuitBreaker,
     generation: u64,
-    outcome: Option<Verdict>,
+    finished: bool,
 }
 
 impl BreakerPermit<'_> {
-    /// Record success for the window that admitted this request.
-    pub fn on_success(mut self) {
-        self.outcome = Some(Verdict::Success);
+    /// Record success for the window that admitted this request; returns
+    /// the transition it caused, if any.
+    pub fn on_success(self) -> Option<CircuitTransition> {
+        self.complete(Verdict::Success)
     }
 
-    /// Record failure for the window that admitted this request.
-    pub fn on_failure(mut self) {
-        self.outcome = Some(Verdict::Failure);
+    /// Record failure for the window that admitted this request; returns
+    /// the transition it caused, if any.
+    pub fn on_failure(self) -> Option<CircuitTransition> {
+        self.complete(Verdict::Failure)
     }
 
     /// The endpoint answered that it cannot serve at all (BUG-094).
-    pub(crate) fn on_endpoint_fatal(mut self) {
-        self.outcome = Some(Verdict::EndpointFatal);
+    pub(crate) fn on_endpoint_fatal(self) -> Option<CircuitTransition> {
+        self.complete(Verdict::EndpointFatal)
+    }
+
+    fn complete(mut self, verdict: Verdict) -> Option<CircuitTransition> {
+        self.finished = true;
+        self.breaker.finish(self.generation, Some(verdict))
     }
 }
 
 impl Drop for BreakerPermit<'_> {
     fn drop(&mut self) {
-        self.breaker.finish(self.generation, self.outcome);
+        if !self.finished {
+            self.breaker.finish(self.generation, None);
+        }
     }
 }
 
@@ -115,12 +138,18 @@ impl CircuitBreaker {
                 half_open_inflight: 0,
                 half_open_successes: 0,
                 legacy_admission: None,
+                opened: 0,
             }),
         }
     }
 
     pub fn state(&self) -> CircuitState {
         self.inner.lock().state
+    }
+
+    /// How many times the circuit has opened since it was created.
+    pub(crate) fn times_opened(&self) -> u64 {
+        self.inner.lock().opened
     }
 
     /// Would a request be admitted, without consuming a half-open slot?
@@ -186,7 +215,7 @@ impl CircuitBreaker {
             Some(BreakerPermit {
                 breaker: self,
                 generation: inner.generation,
-                outcome: None,
+                finished: false,
             })
         } else {
             None
@@ -218,10 +247,10 @@ impl CircuitBreaker {
         }
     }
 
-    fn finish(&self, generation: u64, outcome: Option<Verdict>) {
+    fn finish(&self, generation: u64, outcome: Option<Verdict>) -> Option<CircuitTransition> {
         let mut inner = self.inner.lock();
         if generation != inner.generation {
-            return;
+            return None;
         }
         if inner.state == CircuitState::HalfOpen {
             inner.half_open_inflight = inner.half_open_inflight.saturating_sub(1);
@@ -236,6 +265,7 @@ impl CircuitBreaker {
                     inner.generation += 1;
                     inner.consecutive_failures = 0;
                     inner.open_duration = self.config.open_initial;
+                    return Some(CircuitTransition::Closed);
                 }
             }
             (CircuitState::Closed, Some(failure)) => {
@@ -245,9 +275,14 @@ impl CircuitBreaker {
                 {
                     inner.state = CircuitState::Open;
                     inner.generation += 1;
+                    inner.opened += 1;
                     // Configured durations have no upper bound: saturate
                     // rather than panic (R5-013).
                     inner.open_until = now.saturating_add(inner.open_duration);
+                    return Some(CircuitTransition::Opened {
+                        open_for: inner.open_duration,
+                        reopened: false,
+                    });
                 }
             }
             (CircuitState::HalfOpen, Some(Verdict::Failure | Verdict::EndpointFatal)) => {
@@ -257,10 +292,16 @@ impl CircuitBreaker {
                     .min(self.config.open_max);
                 inner.state = CircuitState::Open;
                 inner.generation += 1;
+                inner.opened += 1;
                 inner.open_until = now.saturating_add(inner.open_duration);
                 inner.half_open_inflight = 0;
+                return Some(CircuitTransition::Opened {
+                    open_for: inner.open_duration,
+                    reopened: true,
+                });
             }
             (_, None) | (CircuitState::Open, _) => {}
         }
+        None
     }
 }

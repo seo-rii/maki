@@ -104,7 +104,13 @@ in `journalctl -u maki@<volume>.service` with their level and target. A
 `state: degraded` in `maki status` therefore has a matching `WARN` line
 with the underlying error class (an `ERROR` line for a stopped engine). A
 failed drain's line also says that I/O admission stays closed until a drain
-succeeds. A failed NBD request
+succeeds. Each circuit-breaker transition of a remote crypto endpoint is
+logged once: a `WARN` line when its circuit opens (the endpoint's name, how
+long it stays open and the error that opened it, also when a half-open probe
+fails and opens it again) and an `INFO` line when it closes. Under the `stall`
+policy an operation retries for as long as its endpoints fail and never
+returns their errors, so these lines, and each endpoint's `last_failure` in
+`maki status`, are where such an outage shows its cause. A failed NBD request
 (read, write, flush, trim or zero) is logged as a `WARN` `request failed` line
 with the operation, offset, length, errno and error, at most once per second;
 the next line counts the ones suppressed in between. Payload bytes are never

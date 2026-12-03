@@ -1611,13 +1611,20 @@ fields must not be interpreted as current readiness or zero counters; see
 (`maki_active_callbacks`, `maki_plaintext_bytes`), ciphertext held in memory,
 the crypto submission queue and inflight batches and bytes, per-endpoint
 inflight work, crypto latency (`_sum`/`_count`), retries, retry-budget tokens,
-circuit state (0 closed, 1 open, 2 half-open), failover count, journal size and
+circuit state (0 closed, 1 open, 2 half-open) and how often each circuit
+opened (`maki_circuit_opened_total`, which also counts a circuit that opened
+and closed again between two scrapes), failover count, journal size and
 sequences, journal sync failures (`maki_journal_sync_failures_total`,
 `maki_journal_writeback_uncertain`), checkpoint lag, FLUSH and FUA latency
 (`_sum`/`_count`/`_max`), cache hits and misses, backing free space, and volume
 state. Per-endpoint values are objects keyed by endpoint name (empty for local
-providers). Actual Engine requests and retained admission slots are separate:
-`maki_active_requests` counts public calls, while `maki_admission_slots` and its
+providers). `maki status` lists each endpoint under `crypto.endpoints` with its
+circuit, `circuit_opened_total`, validation, inflight RPCs, retry-budget tokens
+and `last_failure`: the class, text (cut to 96 bytes of JSON) and age in
+milliseconds of the last error that counted against its circuit, kept after the
+endpoint recovers, or `null` when it has none. Actual Engine requests and
+retained admission slots are separate: `maki_active_requests` counts public
+calls, while `maki_admission_slots` and its
 legacy alias `maki_active_callbacks` count resource permits. Complete request
 latencies and success/error/cancellation totals include resource waits and
 unsuccessful outcomes; explicit journal-sync time is separate. See
