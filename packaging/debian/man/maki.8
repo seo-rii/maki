@@ -138,8 +138,11 @@ reads the
 line. A deep check that stops before its verdict (the volume lock is held,
 no checkpoint state copy is valid, the backing cannot be read) prints no
 such line and returns 1. Invalid command usage, including a malformed option value
-or approval and an option given where a configuration, a directory or a
-reload section belongs, returns 2 before anything is read. Name a file
+or approval, an option given where a configuration, a directory or a
+reload section belongs, and a reload section other than
+.BR cache ", " retry ", " circuit\-breaker ", " batch ", " limits ,
+.BR timeouts ", " semaphores ", " endpoints " and " credentials ,
+returns 2 before anything is read. Name a file
 whose name starts with a dash as
 .IR ./\-name .
 .BR attach ", " detach " and " grow

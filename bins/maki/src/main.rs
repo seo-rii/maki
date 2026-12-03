@@ -32,7 +32,8 @@ const USAGE: &str = "usage:
   maki checkpoint <config.toml>        graceful checkpoint (control socket)
   maki drain <config.toml>             close I/O admission, flush and checkpoint
   maki reload <config.toml> cache --max-bytes <bytes> [--ttl <duration>]
-  maki reload <config.toml> <section>  hot config reload (control socket)
+  maki reload <config.toml> <section>  hot config reload (control socket); sections:
+    cache, retry, circuit-breaker, batch, limits, timeouts, semaphores, endpoints, credentials
     control commands take --socket <path> in place of <config.toml>, e.g.
     --socket /run/maki-control/<volume>/control.sock for maki-admin members,
     and --timeout <seconds> (default 60; 600 for checkpoint and drain)
@@ -207,6 +208,23 @@ const CONTROL_COMMANDS: [(&str, Duration); 5] = [
     ("checkpoint", CHECKPOINT_TIMEOUT),
     ("drain", CHECKPOINT_TIMEOUT),
     ("reload", CONTROL_TIMEOUT),
+];
+
+/// The sections `reload` names: those SPEC 20 lists as reloadable, which
+/// the daemon's control backend (`maki-nbdkit` `control.rs`) answers. Any
+/// other word is refused here before anything is read or contacted: with
+/// `--socket`, a forgotten section leaves the configuration's path in its
+/// place, which was sent to the daemon as the section.
+const RELOAD_SECTIONS: [&str; 9] = [
+    "cache",
+    "retry",
+    "circuit-breaker",
+    "batch",
+    "limits",
+    "timeouts",
+    "semaphores",
+    "endpoints",
+    "credentials",
 ];
 
 /// The default round-trip bound of a control command; `None` for any other
@@ -498,6 +516,10 @@ fn run_control(
     let null = serde_json::Value::Null;
     Some(match (*command, operands) {
         ("reload", ["cache", flags @ ..]) => reload_cache(target, flags, timeout),
+        ("reload", [section]) if !RELOAD_SECTIONS.contains(section) => misuse(format!(
+            "reload: unknown section {section:?}; the sections are {}",
+            RELOAD_SECTIONS.join(", ")
+        )),
         ("reload", [section]) => control(target, "reload", Some(section), null, timeout),
         ("reload", _) | (_, [_, ..]) => return None,
         (command, []) => control(target, command, None, null, timeout),
@@ -1102,10 +1124,13 @@ fn control(
         Ok(socket) => socket,
         Err(e) => return fail(e),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(format!("cannot start the control client: {error}")),
+    };
     let round_trip = async {
         let stream = tokio::net::UnixStream::connect(&socket)
             .await
