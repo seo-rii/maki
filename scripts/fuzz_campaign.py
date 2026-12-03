@@ -597,6 +597,18 @@ def shard_failures(record, cpu_share):
                            f"in {record.get('wall_seconds'):g} s")
         elif type(worker.get("executions")) is not int or worker["executions"] <= 0:
             reasons.append(f"process {worker['worker']} has no executed inputs")
+        if worker.get("exit") == 0 and not worker.get("stopped"):
+            rounds = worker.get("rounds")
+            if (not isinstance(rounds, list) or not rounds or type(worker.get("rounds_run")) is not int
+                    or len(rounds) != worker["rounds_run"]):
+                reasons.append(f"process {worker['worker']} has incomplete round evidence")
+            else:
+                for index, entry in enumerate(rounds, 1):
+                    if (not isinstance(entry, dict) or type(entry.get("round")) is not int
+                            or entry["round"] != index or type(entry.get("exit")) is not int
+                            or entry["exit"] != 0 or "signal" not in entry or entry["signal"] is not None
+                            or entry.get("stopped") is not False):
+                        reasons.append(f"process {worker['worker']} round {index} did not complete normally")
     for artifact in record["artifacts"]:
         if artifact["kind"] in FAILING_ARTIFACTS:
             reasons.append(f"{artifact['kind']} input {artifact['name']}")
