@@ -823,8 +823,12 @@ journal size, storage and provider, including a single slow operation that
 cannot report progress within the deadline.
 
 The packaged foreground process is the notification sender. A failed progress
-notification prevents `READY=1`, even if subsequent recovery completes. These
-messages do not persist a replay checkpoint across process termination or OOM;
+notification prevents `READY=1`, even if subsequent recovery completes, and no
+later extension is sent. It is logged when it happens, as "startup progress
+notification failed Ns into startup:" followed by the operating-system error
+(a full receiver queue, a refused connection and a missing socket read
+differently), and the refused readiness repeats that text. The
+notifications do not persist a replay checkpoint across process termination or OOM;
 repeated interrupted recovery still needs the target-profile campaign. Manual
 runs without `NOTIFY_SOCKET` initialize before accepting clients without sending
 service notifications.

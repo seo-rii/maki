@@ -1448,10 +1448,16 @@ required_memlock_bytes = "32MiB"
 requires at least that much remaining charged memory in the leaf and every
 visible finite ancestor, before hardening/recovery and again before returning
 the recovered engine. A smaller ancestor ceiling is rejected because it changes
-the configured envelope. Missing, malformed, unreadable or unlimited leaf
-limits fail attach. Ancestors may be unlimited; the real hierarchy root has no
-`memory.max`. Paths come from `/proc/self/cgroup` and `/proc/self/mountinfo`,
-including mountinfo escaping. Other mounts are compared with the cgroup-v2 mount
+the configured envelope. The kernel throttles and reclaims a group above its
+`memory.high` before `memory.max` is reached, so admission reads `memory.high`
+at the same levels: a finite `memory.high` below `max_bytes` in the leaf or a
+visible ancestor is rejected for the same reason, and the remaining memory of
+a level is measured to the lower of its finite `memory.max` and `memory.high`
+(leave `MemoryHigh=` unset, or at least `max_bytes`). Missing, malformed,
+unreadable or unlimited leaf `memory.max` limits fail attach, and so does a
+missing, malformed or unreadable `memory.high`. Ancestors may be unlimited; the
+real hierarchy root has neither file. Paths come from `/proc/self/cgroup` and
+`/proc/self/mountinfo`, including mountinfo escaping. Other mounts are compared with the cgroup-v2 mount
 by their exact path bytes, so one elsewhere whose path is not UTF-8, contains a
 newline or is deeply nested does not affect admission. Records are split by the
 kernel's field layout, so a mount whose source is empty (printed as an empty
