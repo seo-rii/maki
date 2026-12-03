@@ -47,6 +47,11 @@ bare number (`4096`, never `"4KiB"`): `volume.device_block_size`,
 there is a schema error, reported with its line and column only.
 Durations use values such as `150us`, `50ms`, `5s`, or `2m` (minutes), always
 as a quoted string with a unit. Unlike byte sizes, a bare integer is rejected.
+No duration has an upper bound, so a slipped unit (`10m` for `10ms`)
+validates; a remote transport `timeout` above 60 s and a remote provider's
+`crypto.batch.max_wait` above 1 s are accepted with a warning that names the
+key and the value, which `maki volume create` and `maki check` print and attach
+logs.
 (The remote witness `timeout_ms` is not such a duration: it is an integer
 number of milliseconds.)
 Rates (`crypto.retry_budget.minimum_probe_rate`) are events per second,
@@ -730,7 +735,9 @@ progress (one batch of items with its retries and failovers; a call sent as
 several RPC batches reports only the current one), with that error's class, or
 `operation deadline exceeded` when no endpoint failed that batch; either way
 it counts once in `maki_crypto_deadline_exceeded_total`. A shared RPC
-remains active while it still has a live caller.
+remains active while it still has a live caller. Under `stall`, the default,
+`max_operation_time` is not applied: provider calls are retried without a
+deadline, and a configuration that sets it draws a warning that says so.
 Endpoints that could not be cross-validated at attach
 (unreachable at the time) are quarantined and start serving only after the
 cross-endpoint check succeeds against a validated endpoint. Each endpoint, a
@@ -1511,7 +1518,7 @@ described at the top of this guide.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `config_schema_version` | integer | required | Must be `1` |
+| `config_schema_version` | integer | required | Must be `1`. Read before the rest of the document, so a configuration written for another schema version is refused as `unsupported config_schema_version <N>`, not at its first key this release does not know |
 | `volume` | table | required | |
 | `crypto` | table | required | |
 | `limits` | table | every key's default | |
@@ -1539,7 +1546,7 @@ described at the top of this guide.
 | `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
 | `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
 | `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |
-| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error` |
+| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning |
 | `key` | credential reference | unset | The local providers' key, required by them ([credentials](#credentials-and-secrets)); its `name` is fixed at creation |
 | `capabilities` | table | required | |
 | `http` | table | unset | Required by `remote-http` |
@@ -1561,7 +1568,7 @@ described at the top of this guide.
 | `retry_safe` | boolean | `false` | Whether a request that may have been sent can be sent again: by a retry, a failover or a WebSocket resend ([WebSocket and gRPC contracts](#websocket-and-grpc-contracts)) |
 | `integrity` | string | `"none"` | `none`, `contractual`, or the legacy `verified`, which counts as `contractual` |
 | `context_binding` | string | `"none"` | Same values; a declaration requires the context on the wire ([validation rules](#validation-rules)) |
-| `replay_protection` | string | `"none"` | Same values |
+| `replay_protection` | string | `"none"` | Same values. Reported with the provider's capabilities; nothing in this release depends on it |
 
 ### `[crypto.batch]`
 
@@ -1571,7 +1578,7 @@ described at the top of this guide.
 | `target_bytes` | byte size | `"256KiB"` | Or this many bytes; at most `max_bytes` |
 | `max_items` | integer | `128` | Items per provider call |
 | `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit |
-| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)) |
+| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)); above 1 s draws a warning with a remote provider |
 
 ### `[crypto.retry]`
 
@@ -1607,7 +1614,7 @@ described at the top of this guide.
 | `encrypt` | table | unset | Required by `remote-http`, as is `decrypt` ([remote HTTP mapping](#remote-http-mapping)) |
 | `decrypt` | table | unset | |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero; under 600 ms draws a warning |
+| `timeout` | duration | unset: 10 s | Not zero; under 600 ms or above 60 s draws a warning |
 | `max_response_bytes` | byte size | unset: 8 MiB | Must hold the response to a full batch |
 
 ### `[crypto.http.<operation>]`
@@ -1658,7 +1665,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `endpoint` | array of tables | `[]` | `remote-websocket` needs at least one |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens |
+| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens; above 60 s draws a warning |
 | `max_frame_bytes` | byte size | unset: 8 MiB | Must hold a full batch |
 
 ### `[crypto.grpc]`
@@ -1667,7 +1674,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `endpoint` | array of tables | `[]` | `remote-grpc` needs at least one |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero |
+| `timeout` | duration | unset: 10 s | Not zero; above 60 s draws a warning |
 | `max_message_bytes` | byte size | unset: 4 MiB | Must hold a full batch |
 | `encrypt_path` | string | unset: `/maki.CryptoService/EncryptBatch` | Method path ([validation rules](#validation-rules)) |
 | `decrypt_path` | string | unset: `/maki.CryptoService/DecryptBatch` | |

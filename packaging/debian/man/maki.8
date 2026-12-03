@@ -59,7 +59,15 @@ prints too: an HTTP provider
 .B timeout
 under 600 ms: while the first address family of an endpoint's host does not
 answer, that leaves the other family less than half of the timeout and, at
-300 ms or less, none.
+300 ms or less, none; a remote transport
+.B timeout
+above 60 s or a remote provider's
+.B crypto.batch.max_wait
+above 1 s, more likely a slipped unit than a choice; and a
+.B crypto.max_operation_time
+that the
+.B stall
+availability policy does not apply.
 .PP
 .BR "volume inspect" " and " check
 first ask, on Linux, whether the user running them may write the backing

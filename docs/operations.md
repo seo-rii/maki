@@ -259,8 +259,11 @@ canary), a credential that is unavailable or does not fit the provider, a
 provider that fails its self-test, endpoints that are unreachable or not
 interchangeable, and the memory and swap checks. A valid configuration that
 serves badly passes with a `warning:` line, which `maki volume create` prints
-too and attach logs: an HTTP provider `timeout` under 600 ms, named in the line
-([remote HTTP mapping](configuration.md#remote-http-mapping)).
+too and attach logs, each naming its key: an HTTP provider `timeout` under
+600 ms ([remote HTTP mapping](configuration.md#remote-http-mapping)), a remote
+transport `timeout` above 60 s, a remote provider's `crypto.batch.max_wait`
+above 1 s, and a `crypto.max_operation_time` that the `stall` policy does not
+apply ([configuration](configuration.md#crypto)).
 `maki-check <root>` reads no configuration and compares none. `maki volume
 inspect` reports what the volume stores and does not compare the geometry or crypto identity with the
 configuration; like the check, it stops on a protected backing whose
