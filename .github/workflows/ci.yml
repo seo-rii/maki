@@ -1,7 +1,16 @@
-# CI strategy per SPEC §55.
-# PR: fast, deterministic suites. Nightly: full property/crash/saturation
-# gates. Weekly & release tiers (DB qualification, TLS suite, soak, QEMU
-# power loss) require dedicated runners — see docs/testing.md.
+# CI strategy per SPEC §55; docs/testing.md's "Automated CI" table describes
+# every tier.
+# Every pull request and push: the workspace suites on Ubuntu and Windows
+# (Rust 1.94.0 and latest stable), the dependency audit, the systemd
+# lifecycle, the CentOS Stream 9 userspace, a kernel NBD/LVM/XFS lifecycle on
+# the runner VM, the Debian 12 and EL9 package builds, booted Debian 12 and
+# Rocky Linux 9 KVM guests and the big-endian seed replay. The kernel,
+# package and guest jobs have time limits of 100 to 210 minutes.
+# Scheduled runs, manual dispatch and this repository's review/integration-*
+# pull requests add the ignored release gates, fuzzing and the etcd quorum.
+# The fuzz qualification is fuzz-qualification.yml, dispatched by hand;
+# real-database, soak and hardware power-loss qualification run on no hosted
+# runner.
 
 name: ci
 
