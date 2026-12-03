@@ -500,6 +500,14 @@ impl std::fmt::Debug for TlsSpec {
     }
 }
 
+/// How long a retry-safe provider keeps a connection idle for reuse; one
+/// that is not retry-safe never reuses one. A server closes an idle
+/// connection when its keep-alive timeout runs out, and a request written
+/// into that close fails after it may have been sent. reqwest's own 90 s
+/// outlast most servers' timeouts (Node.js and uvicorn 5 s, gunicorn 2 s);
+/// this one stays below them by more than a round trip.
+pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct HttpProviderSpec {
     pub base_url: String,
@@ -1016,6 +1024,14 @@ impl HttpCryptoProvider {
         // shorter connect timeout would, but would also cut a host's only
         // address and the TLS handshake (docs/architecture.md, provider
         // boundary).
+        // A connection is reused only while it is unlikely that the server
+        // has closed it meanwhile (`IDLE_CONNECTION_TIMEOUT`). hyper-util
+        // resends a request only when a reused connection handed it back
+        // unwritten; one written while the server's close is on its way
+        // fails as possibly sent. A provider that is not retry-safe would
+        // return that as an error although the endpoint is healthy, so it
+        // keeps no idle connection at all: each request opens its own, and
+        // a failure on it is the endpoint's.
         let tls = client_tls_config(spec.tls.as_ref())?;
         let client = reqwest::Client::builder()
             .timeout(spec.timeout)
@@ -1023,7 +1039,13 @@ impl HttpCryptoProvider {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            .pool_idle_timeout(IDLE_CONNECTION_TIMEOUT)
             .use_preconfigured_tls(tls);
+        let client = if spec.capabilities.retry_safe {
+            client
+        } else {
+            client.pool_max_idle_per_host(0)
+        };
         let client = adjust(client)
             .build()
             .map_err(|e| fatal(format!("http client build failed: {e}")))?;
