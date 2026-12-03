@@ -1878,7 +1878,12 @@ calls.
   reclaim. Other outstanding failure states can still prevent `ready`.
 - `maki reload` returns an error naming the section for any change the running
   daemon cannot apply; only `cache` is applied at runtime today. An error means
-  the change was not applied: restart the daemon.
+  the change was not applied: restart the daemon. A section other than
+  `cache`, `retry`, `circuit-breaker`, `batch`, `limits`, `timeouts`,
+  `semaphores`, `endpoints` and `credentials` is misuse: `maki` refuses it
+  with exit status 2 before it reads the configuration or contacts the
+  daemon. With `--socket`, that includes a forgotten section, which leaves
+  the configuration's path in its place.
 - `maki status`, `metrics`, `checkpoint`, `drain` and `reload` give up when the
   daemon does not answer within 60 s (600 s for `checkpoint` and `drain`); pass
   `--timeout <seconds>` to wait longer. A timeout means the daemon is stalled
