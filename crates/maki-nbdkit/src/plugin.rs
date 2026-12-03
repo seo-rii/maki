@@ -670,6 +670,128 @@ mod tests {
         }
     }
 
+    /// A discard volume on a crash-model backing, served by an adapter whose
+    /// maximum request is two units.
+    #[cfg(feature = "fake-provider")]
+    fn crash_model_adapter(
+        backing: &Arc<maki_test_support::CrashableBacking>,
+        create: bool,
+    ) -> NbdAdapter {
+        const UNIT: u32 = 4096;
+        if create {
+            let superblock = maki_format::superblock::Superblock {
+                generation: 0,
+                volume_uuid: uuid::Uuid::from_u128(0xf1a9),
+                provider_type: "fake".into(),
+                crypto_compatibility_id: "test-profile-v1".into(),
+                key_identity: "k".into(),
+                geometry: maki_format::geometry::Geometry::compute(
+                    512,
+                    UNIT,
+                    512,
+                    UNIT + 8,
+                    512 * u64::from(UNIT),
+                    64 * u64::from(UNIT),
+                )
+                .unwrap(),
+                format_version: 1,
+                created_unix: 0,
+            };
+            maki_format::init::create_volume_with_discard(backing.as_ref(), superblock).unwrap();
+        }
+        let mut options = maki_core::engine::EngineOptions {
+            checkpoint: maki_core::engine::CheckpointPolicy {
+                emergency_reserve_bytes: 0,
+                // No background checkpoint before the crash.
+                interval: Duration::from_secs(24 * 60 * 60),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        options.limits.max_request_bytes = 2 * u64::from(UNIT);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = runtime
+            .block_on(maki_core::engine::Engine::attach(
+                backing.process(),
+                Arc::new(maki_test_support::FakeCryptoProvider::new(UNIT)),
+                options,
+            ))
+            .unwrap();
+        NbdAdapter::from_engine(engine, runtime)
+    }
+
+    /// The FUA flag nbdkit passes to `pwrite_v2`, `trim_v2` and `zero_v2`
+    /// must reach the engine as FUA: after a power loss right after the
+    /// request is acknowledged, all of it is there. Each request runs alone
+    /// on a volume of its own, since one request's journal sync also makes
+    /// the records before it durable. Without the flag each is lost whole,
+    /// so nothing else made it durable.
+    #[cfg(feature = "fake-provider")]
+    #[test]
+    fn the_fua_flag_of_each_request_survives_power_loss() {
+        const SPAN: usize = 16 * 4096;
+        let before: Vec<u8> = (0..SPAN).map(|i| (i % 251) as u8 + 1).collect();
+        let payload = vec![0x3C_u8; 3 * 4096];
+        // A write longer than the maximum, a trim of three units, and a
+        // zero that may trim, over two partial units and two whole ones.
+        let write = 4096 + 512..4096 + 512 + payload.len();
+        let trim = 6 * 4096..9 * 4096;
+        let zero = 10 * 4096 + 1024..13 * 4096 + 1024;
+        for request in ["pwrite", "trim", "zero"] {
+            let range = match request {
+                "pwrite" => write.clone(),
+                "trim" => trim.clone(),
+                _ => zero.clone(),
+            };
+            let mut expected = before.clone();
+            if request == "pwrite" {
+                expected[range.clone()].copy_from_slice(&payload);
+            } else {
+                expected[range.clone()].fill(0);
+            }
+            for (flags, want) in [(NBDKIT_FLAG_FUA, &expected), (0, &before)] {
+                let backing =
+                    Arc::new(maki_test_support::CrashableBacking::new().with_tearing(512));
+                let adapter = crash_model_adapter(&backing, true);
+                for (index, chunk) in before.chunks(8192).enumerate() {
+                    adapter.pwrite(chunk, (index * 8192) as u64, false).unwrap();
+                }
+                adapter.flush().unwrap();
+                let handle = &adapter as *const NbdAdapter as *mut c_void;
+                let (count, offset) = (range.len() as u32, range.start as u64);
+                // SAFETY: `handle` is a live adapter and `payload` outlives
+                // the call, as nbdkit guarantees for its handle and buffer.
+                let status = unsafe {
+                    match request {
+                        "pwrite" => {
+                            pwrite_v2(handle, payload.as_ptr().cast(), count, offset, flags)
+                        }
+                        "trim" => trim_v2(handle, count, offset, flags),
+                        _ => zero_v2(handle, count, offset, flags | NBDKIT_FLAG_MAY_TRIM),
+                    }
+                };
+                assert_eq!(status, 0, "{request}, flags {flags:#x}");
+                drop(adapter);
+                backing.crash_all_lost();
+
+                let adapter = crash_model_adapter(&backing, false);
+                let mut recovered = vec![0xEE; SPAN];
+                for (index, chunk) in recovered.chunks_mut(8192).enumerate() {
+                    adapter.pread(chunk, (index * 8192) as u64).unwrap();
+                }
+                let differs = (0..SPAN).find(|&i| recovered[i] != want[i]);
+                assert_eq!(
+                    differs, None,
+                    "{request}, flags {flags:#x}: first byte that differs"
+                );
+            }
+        }
+    }
+
     /// The published prefix ends right after `block_size` (nbdkit >= 1.30),
     /// the last callback the shim populates: 384 bytes on LP64, with
     /// `block_size` at offset 376 (BUG-011; the C probe in

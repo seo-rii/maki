@@ -1226,21 +1226,43 @@ mod tests {
         assert_eq!(memlock_limit().unwrap(), before);
     }
 
+    /// Set by the CI jobs that run on a systemd-booted runner VM, where the
+    /// test process has a cgroup-v2 group of its own: there the view below
+    /// must resolve, or the leaf comparison this test is about is never
+    /// reached.
+    const REQUIRE_CGROUP_V2_LEAF: &str = "MAKI_TEST_REQUIRE_CGROUP_V2_LEAF";
+
     #[test]
     fn actual_kernel_membership_and_unlimited_limit_are_not_substituted() {
         let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         let mounts = std::fs::read("/proc/self/mountinfo").unwrap();
         let result = layout(&membership, &mounts);
-        let Ok(view) = result else {
-            // Restricted container views are a deliberate fail-closed result.
-            let error = linux::verify(&MemoryBudgetSection {
-                max_bytes: ByteSize(4096),
-                startup_headroom_bytes: ByteSize(1),
-                required_memlock_bytes: ByteSize(0),
-            })
-            .unwrap_err();
-            assert!(!error.is_empty());
-            return;
+        let view = match result {
+            Ok(view) => view,
+            Err(refusal) => {
+                // A restricted view (the namespace root of a container, a
+                // v1 or hybrid hierarchy) refuses admission, and it must be
+                // that refusal: any other failure of `verify` (an unreadable
+                // procfs file) would otherwise pass for it.
+                let error = linux::verify(&MemoryBudgetSection {
+                    max_bytes: ByteSize(4096),
+                    startup_headroom_bytes: ByteSize(1),
+                    required_memlock_bytes: ByteSize(0),
+                })
+                .unwrap_err();
+                assert_eq!(error, refusal, "membership {membership:?}");
+                assert!(
+                    std::env::var(REQUIRE_CGROUP_V2_LEAF).as_deref() != Ok("1"),
+                    "{REQUIRE_CGROUP_V2_LEAF}=1, but this process's cgroup view \
+                     resolves no leaf ({refusal}); membership {membership:?}"
+                );
+                println!(
+                    "skipped: the leaf memory.max comparison needs a cgroup-v2 group of \
+                     this process's own in one mounted hierarchy; this view is refused \
+                     ({refusal}), which is checked instead"
+                );
+                return;
+            }
         };
         let actual = std::fs::read_to_string(view.leaf.join("memory.max")).unwrap();
         // Deliberately mismatch a finite leaf, or reject the host's unlimited leaf.

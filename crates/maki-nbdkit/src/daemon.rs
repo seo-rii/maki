@@ -2419,6 +2419,147 @@ mod startup_reference_tests {
         assert!(!flags["a"]);
         assert!(flags["b"] && flags["c"]);
     }
+
+    /// Serves like a `FakeCryptoProvider` until it is taken offline, then
+    /// fails every request as unreachable. Its first contact (the
+    /// `capabilities` call that opens every cross-check) takes the
+    /// endpoints in `trips` offline, so an endpoint can pass one
+    /// cross-check and fail the next.
+    struct Tripwire {
+        inner: FakeCryptoProvider,
+        offline: std::sync::atomic::AtomicBool,
+        trips: Vec<Arc<Tripwire>>,
+        contacts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Tripwire {
+        fn new(trips: Vec<Arc<Tripwire>>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: FakeCryptoProvider::new(512),
+                offline: Default::default(),
+                trips,
+                contacts: Default::default(),
+            })
+        }
+
+        fn contacts(&self) -> usize {
+            self.contacts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn reachable(&self) -> Result<(), maki_crypto::CryptoError> {
+            if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(maki_crypto::CryptoError::Retryable("offline".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CryptoProvider for Tripwire {
+        async fn capabilities(
+            &self,
+        ) -> Result<maki_crypto::CryptoCapabilities, maki_crypto::CryptoError> {
+            self.contacts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for endpoint in &self.trips {
+                endpoint
+                    .offline
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.reachable()?;
+            self.inner.capabilities().await
+        }
+
+        async fn encrypt_batch(
+            &self,
+            context: &maki_crypto::CryptoContext,
+            items: &[maki_crypto::PlaintextUnit],
+        ) -> Result<Vec<maki_crypto::CiphertextUnit>, maki_crypto::CryptoError> {
+            self.reachable()?;
+            self.inner.encrypt_batch(context, items).await
+        }
+
+        async fn decrypt_batch(
+            &self,
+            context: &maki_crypto::CryptoContext,
+            items: &[maki_crypto::CiphertextUnit],
+        ) -> Result<Vec<maki_crypto::PlaintextUnit>, maki_crypto::CryptoError> {
+            self.reachable()?;
+            self.inner.decrypt_batch(context, items).await
+        }
+    }
+
+    /// Cross-validate `peers` in order; the reference's name first, then
+    /// each endpoint's flag.
+    async fn cross_validate(
+        peers: &[(&str, &Arc<Tripwire>)],
+    ) -> (String, std::collections::BTreeMap<String, bool>) {
+        let context = maki_crypto::CryptoContext {
+            volume_uuid: uuid::Uuid::nil(),
+            format_version: 1,
+            crypto_compatibility_id: "test-profile-v1".into(),
+        };
+        let peers: Vec<NamedEndpoint> = peers
+            .iter()
+            .map(|(name, provider)| {
+                (
+                    name.to_string(),
+                    Arc::clone(provider) as Arc<dyn CryptoProvider>,
+                )
+            })
+            .collect();
+        let progress: Arc<ProbeProgress> = Arc::new(|| {});
+        let checked = cross_validate_reachable(peers, &context, 512, 0, &progress)
+            .await
+            .unwrap();
+        let reference = checked[0].0.clone();
+        assert_eq!(checked.len(), 4, "every endpoint is kept, flagged");
+        let flags = checked
+            .into_iter()
+            .map(|(name, _, accepted)| (name, accepted))
+            .collect();
+        (reference, flags)
+    }
+
+    /// The reference passes its check against `b` and goes offline at the
+    /// start of the check against `c`: the verified `b` becomes the
+    /// reference, and `c`, whose check proved nothing, is checked again,
+    /// against `b`, before `d` is.
+    #[tokio::test]
+    async fn a_verified_peer_replaces_a_reference_that_fails_after_it() {
+        let a = Tripwire::new(Vec::new());
+        let b = Tripwire::new(Vec::new());
+        let c = Tripwire::new(vec![a.clone()]);
+        let d = Tripwire::new(Vec::new());
+        let (reference, flags) =
+            cross_validate(&[("a", &a), ("b", &b), ("c", &c), ("d", &d)]).await;
+        assert_eq!(reference, "b");
+        assert!(!flags["a"], "the failed reference is quarantined");
+        assert!(flags["b"] && flags["c"] && flags["d"], "{flags:?}");
+        // a: against b, then against c; b: against a, as the reference
+        // against c and against d; c: against a, then again against b.
+        assert_eq!((a.contacts(), b.contacts()), (2, 3));
+        assert_eq!((c.contacts(), d.contacts()), (2, 1));
+    }
+
+    /// As above, but the new reference `b` goes offline too, at the same
+    /// moment: with no verified peer left, the candidate `c`, which passed
+    /// its own probe, starts a new reference and `d` is checked against it.
+    #[tokio::test]
+    async fn the_candidate_becomes_the_reference_when_the_replacement_fails_too() {
+        let a = Tripwire::new(Vec::new());
+        let b = Tripwire::new(Vec::new());
+        let c = Tripwire::new(vec![a.clone(), b.clone()]);
+        let d = Tripwire::new(Vec::new());
+        let (reference, flags) =
+            cross_validate(&[("a", &a), ("b", &b), ("c", &c), ("d", &d)]).await;
+        assert_eq!(reference, "c");
+        assert!(!flags["a"] && !flags["b"], "{flags:?}");
+        assert!(flags["c"] && flags["d"], "{flags:?}");
+        // b failed at its first call as the reference, before c was asked.
+        assert_eq!((c.contacts(), d.contacts()), (2, 1));
+    }
 }
 
 #[cfg(test)]

@@ -581,6 +581,33 @@ elif name == "systemctl":
 """
 
 
+class CgroupLeafRequirement(unittest.TestCase):
+    """The memory-budget test of the live leaf `memory.max` passes with a
+    notice where the process has no cgroup-v2 group of its own (a container's
+    namespace root): the runner VMs have one, so their workspace tests require
+    it, and the container jobs, which run the same suites, must not."""
+
+    VARIABLE = "MAKI_TEST_REQUIRE_CGROUP_V2_LEAF"
+
+    def test_the_host_jobs_workspace_tests_require_a_cgroup_v2_leaf(self):
+        for job in ("pr", "latest-stable"):
+            step = dict(steps(jobs()[job]))["workspace tests"]
+            self.assertIn(f'          {self.VARIABLE}: "1"\n', step, job)
+
+    def test_no_container_job_requires_it(self):
+        workflow = WORKFLOW.read_text()
+        environment = workflow[workflow.index("\nenv:\n"):workflow.index("\njobs:\n")]
+        self.assertNotIn(self.VARIABLE, environment)
+        for name, body in jobs().items():
+            if "\n    container:" in "\n" + body:
+                self.assertNotIn(self.VARIABLE, body, name)
+        self.assertEqual(workflow.count(f"{self.VARIABLE}:"), 2)
+
+    def test_the_test_reads_the_variable(self):
+        source = (ROOT / "crates" / "maki-nbdkit" / "src" / "security" / "memory.rs").read_text()
+        self.assertIn(f'const REQUIRE_CGROUP_V2_LEAF: &str = "{self.VARIABLE}";', source)
+
+
 class KernelLifecycleJob(unittest.TestCase):
     """A whole attachment on the runner's own kernel on every change: the
     privileged runner's lifecycle, then the package built from the commit
