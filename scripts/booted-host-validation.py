@@ -383,9 +383,16 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
                          "(only a local trial may pass --accel tcg)")
     work.mkdir(parents=True)
     deadline = clock() + timeout
+
+    def remaining():
+        left = deadline - clock()
+        if left <= 0:
+            raise SystemExit("guest preparation exceeded its boot deadline")
+        return left
+
     for name in ("id_ed25519", "host_ed25519"):
         checked(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"maki-ci-{name}",
-                 "-f", work / name])
+                 "-f", work / name], timeout=remaining())
     user_key = (work / "id_ed25519.pub").read_text(encoding="ascii").strip()
     host_public = (work / "host_ed25519.pub").read_text(encoding="ascii").strip()
     host_private = (work / "host_ed25519").read_text(encoding="ascii")
@@ -396,24 +403,29 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     (seed / "user-data").write_text(user_data(user_key, host_private, host_public), encoding="utf-8")
     (seed / "meta-data").write_text(meta_data(guest), encoding="utf-8")
     checked(["genisoimage", "-quiet", "-output", work / "seed.iso", "-volid", "cidata",
-             "-joliet", "-rock", seed / "user-data", seed / "meta-data"])
+             "-joliet", "-rock", seed / "user-data", seed / "meta-data"], timeout=remaining())
     # Pin the private backing file used throughout the run. The shared cache
     # entry can be replaced between fetch and boot, or while the VM is alive.
     base = work / "base.qcow2"
-    shutil.copyfile(image, base)
-    if file_digest(base, guest.algorithm) != guest.digest:
+    digest = hashlib.new(guest.algorithm)
+    with image.open("rb") as source, base.open("wb") as destination:
+        while chunk := source.read(1024 * 1024):
+            remaining()
+            destination.write(chunk)
+            digest.update(chunk)
+    if digest.hexdigest() != guest.digest:
         base.unlink()
         raise SystemExit(f"{image} differs from its pinned digest")
     # A copy-on-write layer: the verified base is never written.
     checked(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base.resolve(),
-             work / "disk.qcow2", disk_size])
+             work / "disk.qcow2", disk_size], timeout=remaining())
     state = {"guest": guest.name, "image": guest.image, "port": port, "accel": accel,
              "cpus": cpus, "memory_mib": memory, "disk": disk_size}
     (work / STATE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     argv = qemu_command(work, port, accel, cpus, memory)
     command_line(argv)
     with open(work / "qemu.log", "w", encoding="utf-8") as log:
-        started = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT)
+        started = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, timeout=remaining())
     if started.returncode != 0:
         raise SystemExit(f"QEMU did not start (status {started.returncode}):\n"
                          + (work / "qemu.log").read_text(encoding="utf-8", errors="replace"))
@@ -442,7 +454,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     # deadline. 0 is done; 2 is done with recoverable errors (cloud-init 23.4
     # and later), which the long status names.
     while True:
-        remaining = int(deadline - clock())
+        remaining = deadline - clock()
         if remaining <= 0:
             raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
                              "last lines:\n" + console_tail(work))
@@ -456,7 +468,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
         if not alive(qemu_pid(work)):
             raise SystemExit("QEMU exited while cloud-init ran; the console's last lines:\n"
                              + console_tail(work))
-        sleep(interval)
+        sleep(max(0, min(interval, deadline - clock())))
     if waited not in (0, 2):
         raise SystemExit(f"cloud-init did not finish cleanly (status {waited})")
     say(f"the guest is up after {clock() - began:.0f} s")
@@ -469,7 +481,7 @@ def run(work, command, timeout=600, root=False, *, host_timeout=None):
     there `timeout` signals the command's whole process group, root children
     included, where as the CI user it could not signal the phase's root
     processes."""
-    limit = ["timeout", "--kill-after=30", str(int(timeout))]
+    limit = ["timeout", "--kill-after=30", str(timeout)]
     remote = shlex.join(["sudo", *limit, *command] if root else [*limit, *command])
     argv = ssh_command(work, remote)
     say("guest$ " + shlex.join(command))
@@ -631,8 +643,7 @@ def finish(work, output):
     else:
         failed.append("the guest's logs (the guest is not running)")
     for name in HOST_LOGS:
-        if (work / name).exists():
-            attempt(f"copying {name}", lambda: shutil.copy2(work / name, output / name))
+        attempt(f"copying {name}", lambda: shutil.copy2(work / name, output / name))
     say("::group::guest console (last 200 lines)")
     say(console_tail(work, 200))
     say("::endgroup::")

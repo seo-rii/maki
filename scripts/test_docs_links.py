@@ -1010,12 +1010,23 @@ class DocumentationReferenceLinks(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "add", "--", name], check=True)
         return path
 
+    def test_caret_label_with_spaces_is_a_link_reference(self):
+        self.write("README.md", "[click][^release note]\n\n[^release note]: missing.md\n")
+        self.assertEqual(broken_links(self.root), ["README.md:3: missing.md"])
+
     def test_definition_targets_must_exist(self):
         self.write("README.md", "See [present][ok] and [gone][].\n\n"
                                 "[ok]: docs/target.md\n"
                                 "[gone]: docs/missing.md\n"
                                 "[dir]: docs/\n")
         self.assertEqual(broken_links(self.root), ["README.md:4: docs/missing.md"])
+
+    def test_reference_limit_counts_utf8_bytes(self):
+        for label, active in (("a" * 1000, True), ("a" * 1001, False),
+                              ("가" * 333, True), ("가" * 334, False)):
+            with self.subTest(size=len(label.encode())):
+                self.write("README.md", f"[go][{label}]\n\n[{label}]: missing.md\n")
+                self.assertEqual(broken_links(self.root), ["README.md:3: missing.md"] if active else [])
 
     def test_definition_anchors_must_name_a_heading(self):
         self.write("README.md", "# Title\n\n[a] [b] [c] [d]\n\n"
@@ -1027,6 +1038,12 @@ class DocumentationReferenceLinks(unittest.TestCase):
             "README.md:6: docs/target.md#absent (missing anchor)",
             "README.md:8: #nope (missing anchor)",
         ])
+
+    def test_indented_link_after_reference_only_setext_line(self):
+        self.write("README.md", "[home]:\n  docs/target.md\n---\n    [go](missing.md)\n")
+        self.assertEqual(broken_links(self.root), ["README.md:4: missing.md"])
+        self.write("README.md", "Real heading\n---\n    [go](missing.md)\n")
+        self.assertEqual(broken_links(self.root), [])
 
     def test_definition_syntax_variants_are_recognized(self):
         self.write("README.md", "\n".join([

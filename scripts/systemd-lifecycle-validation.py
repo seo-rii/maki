@@ -391,7 +391,10 @@ class Fixture:
             time.sleep(0.5)
             require(self.count("attach-start") == 1, "failed cleanup allowed a new attach")
             require(self.count("workload-start") == 0, "failed cleanup started the workload")
-            require((self.directory / "resource").exists(), "refused resource was discarded")
+            resource = self.directory / "resource"
+            require(resource.exists(), "refused resource was discarded")
+            expected = "foreign" if mode == "foreign-resource" else "owned"
+            require(resource.read_text() == expected, "refused resource was replaced")
             require(self.state("target") != "active", "refused cleanup activated target")
         elif mode == "repeated-failure":
             self.wait(lambda: self.count("attach-start") >= 3, "bounded retry attempts")
@@ -402,6 +405,7 @@ class Fixture:
             require(recoveries <= 3, "coordinator start limit failed")
             time.sleep(0.5)
             require(self.count("cleanup-recover") == recoveries, "recovery loop did not settle")
+            require(self.count("attach-start") == 3, "attachment retry loop did not settle")
             require(self.count("workload-start") == 0, "failed attach started the workload")
             require(self.state("target") != "active", "failed attach activated target")
         else:

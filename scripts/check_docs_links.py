@@ -74,12 +74,13 @@ BARE_LINK_TAIL = re.compile(r"[^ \t\r\n\v\f<]*")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 BACKTICKS = re.compile(r"`+")
 ASCII_PUNCTUATION = frozenset(string.punctuation)
-# A link label: at most 999 characters, no unescaped brackets.
-LINK_LABEL = re.compile(r"\[((?:[^\\\[\]]|\\.){0,999})\]")
+# cmark-gfm accepts up to 1000 UTF-8 bytes. valid_label checks the byte length.
+LINK_LABEL = re.compile(r"\[((?:[^\\\[\]]|\\.){0,1000})\]")
 # Container margins are consumed in nesting order before classifying a block.
 QUOTE_MARKER = re.compile(r" {0,3}>[ \t]?")
 BLOCK_LIST_MARKER = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])( +|$)")
-FOOTNOTE_MARKER = re.compile(r" {0,3}\[\^[^\] \t\r\n\x00]+\]:[ \t]*")
+FOOTNOTE_LABEL = re.compile(r"\^[^\] \t\r\n\x00]+")
+FOOTNOTE_MARKER = re.compile(r" {0,3}\[" + FOOTNOTE_LABEL.pattern + r"\]:[ \t]*")
 FOOTNOTE_CONTAINER = object()
 THEMATIC_BREAK = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 
@@ -147,6 +148,7 @@ def document_lines(text):
     block = None
     html_end = None
     in_paragraph = False
+    definition_prefix = []
     for number, line in enumerate(re.split(r"\r\n|[\r\n]", text.removeprefix("\ufeff")), start=1):
         columns = line.expandtabs(4)
         pos = 0
@@ -260,7 +262,24 @@ def document_lines(text):
         # interrupt an open paragraph, including one inside a container.
         if not in_paragraph and CODE_INDENT.match(content):
             continue
-        yield SourceLine(number, content, changed, False, lazy)
+        source = SourceLine(number, content, changed, False, lazy)
+        yield source
+        if not in_paragraph:
+            definition_prefix = [] if content.lstrip().startswith("[") else None
+        if definition_prefix is not None:
+            if in_paragraph and not lazy and SETEXT_UNDERLINE.fullmatch(content):
+                # A setext underline with only link definitions above it has
+                # no heading text. It starts a paragraph of its own.
+                cursor = 0
+                while cursor < len(definition_prefix):
+                    parsed = parse_definition(definition_prefix[cursor].content, definition_prefix, cursor)
+                    if parsed is None:
+                        break
+                    cursor += parsed[0]
+                if definition_prefix and cursor == len(definition_prefix):
+                    definition_prefix = None
+                    continue
+            definition_prefix.append(source)
         in_paragraph = bool(content.strip(" \t") and not ATX_HEADING.match(content)
                             and not THEMATIC_BREAK.match(content)
                             and not (in_paragraph and not lazy and SETEXT_UNDERLINE.match(content)))
@@ -341,7 +360,7 @@ def label_key(label):
 
 
 def valid_label(label):
-    return bool(label.strip(" \t\r\n"))
+    return len(label.encode("utf-8")) <= 1000 and bool(label.strip(" \t\r\n"))
 
 
 def markdown_entities(text):
@@ -485,7 +504,7 @@ def parse_definition(content, lines, index):
     Returns (lines consumed, destination line, label key, destination) or None.
     """
     match = re.match(r"[ \t]*" + LINK_LABEL.pattern + ":", content)
-    if not match or not valid_label(match.group(1)) or match.group(1).startswith("^"):
+    if not match or not valid_label(match.group(1)) or FOOTNOTE_LABEL.fullmatch(match.group(1)):
         return None
     number = lines[index][0]
     rest = content[match.end():]
@@ -781,7 +800,7 @@ def undefined_references(line, masked, labels):
             label = line[index:close]
         else:
             continue
-        if not valid_label(label) or label.startswith("^"):
+        if not valid_label(label) or FOOTNOTE_LABEL.fullmatch(label):
             continue
         if label_key(label) not in labels:
             if masked[reference.end():reference.end() + 1] in ("[", "("):
