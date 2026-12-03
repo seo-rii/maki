@@ -129,7 +129,7 @@ impl End {
         let failed = |status| ExecError::StepFailed {
             step: command.into(),
             status,
-            stderr: "external command output omitted".into(),
+            detail: "the command wrote nothing to stderr".into(),
         };
         match self {
             End::Nonzero => failed(Some(5)),
