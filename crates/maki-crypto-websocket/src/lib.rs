@@ -251,20 +251,30 @@ impl ConnectionCancellation {
     }
 }
 
-struct PendingRequest {
+struct PendingRequest<'a> {
     id: u64,
     cancellation: ConnectionCancellation,
     queued: QueuedMessage,
+    /// The attempt's `handed_over`, cleared again when the request ends
+    /// with its frame still in `queued`.
+    handed_over: &'a AtomicBool,
     // Keep the writer alive when a replacement evicts a draining connection
     // from the provider's cache while this request still awaits a response.
     _sender: mpsc::Sender<QueuedMessage>,
     completed: bool,
 }
 
-impl Drop for PendingRequest {
+impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
         self.cancellation.pending.lock().remove(self.id);
-        self.queued.lock().take();
+        // The writer takes a frame from its slot, under this mutex, before
+        // it writes a byte of it. A frame still here was never written,
+        // only queued (behind a write that has not finished, or on a
+        // connection that was lost first), and erasing it makes sure it
+        // never will be: the request was not sent.
+        if self.queued.lock().take().is_some() {
+            self.handed_over.store(false, Ordering::SeqCst);
+        }
         self.cancellation.finish_request(self.completed);
     }
 }
@@ -918,9 +928,13 @@ impl WsCryptoProvider {
         })
     }
 
-    /// `handed_over` becomes true in the same poll that hands the request
-    /// frame to the connection's writer. Until then no byte of the request
+    /// `handed_over` becomes true in the same poll that queues the request
+    /// frame for the connection's writer. Until then no byte of the request
     /// can have been written: TCP, TLS and the upgrade carry none of it.
+    /// When the attempt ends, by its result or by being dropped, a frame the
+    /// writer has not taken from its slot is erased and `handed_over` is
+    /// cleared again (`PendingRequest::drop`): it waited in the send queue
+    /// and no byte of it was written.
     async fn request_once(
         &self,
         id: u64,
@@ -975,6 +989,7 @@ impl WsCryptoProvider {
                 id,
                 cancellation: conn.cancellation.clone(),
                 queued: queued.clone(),
+                handed_over,
                 _sender: conn.sender.clone(),
                 completed: false,
             };
@@ -1012,10 +1027,11 @@ impl WsCryptoProvider {
     /// One logical request with a single transparent reconnect attempt on
     /// transport failure. A provider that is not `retry_safe` is never sent
     /// the same request twice (review M-010): the transport failure is
-    /// surfaced as-is. A failure before any attempt handed its frame to a
-    /// connection (connect, TLS, upgrade, send queue, or the attempt timeout
-    /// expiring first) is marked [`CryptoError::not_sent`], so the
-    /// dispatcher may send the request to a peer.
+    /// surfaced as-is. A failure before the connection's writer took the
+    /// frame of any attempt (connect, TLS, upgrade, the send queue, or the
+    /// attempt timeout or a lost connection while the frame still waited in
+    /// that queue) is marked [`CryptoError::not_sent`], so the dispatcher
+    /// may send the request to a peer.
     async fn request(
         &self,
         op: &str,
@@ -1250,6 +1266,9 @@ mod connect_address_tests;
 
 #[cfg(test)]
 mod cancellation_tests;
+
+#[cfg(test)]
+mod queued_frame_tests;
 
 #[cfg(test)]
 mod trust_tests;
