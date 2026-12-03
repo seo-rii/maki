@@ -8,6 +8,12 @@ reference package-internal paths omitted from the published archive. Missing
 published files/directories and links in edited or project documents still fail.
 External URLs and mail links are not checked.
 
+A maintained page under `docs/` must not cite a run's private evidence, a
+home-directory path or a dated `~/logs` run directory: nobody else can
+inspect it, and it dates the page. Such evidence belongs in a dated record,
+under `docs/qualification/`, in the remediation log or in a dated review
+record (`docs/review-<topic>-<YYYY-MM-DD>.md`).
+
 Reference-style links are checked too. Every link reference definition
 (`[label]: path#anchor "title"`) that GitHub recognizes (CommonMark: it starts
 a paragraph, inside a block quote or list item too, and is not a `[^footnote]`
@@ -1238,13 +1244,43 @@ def broken_links(root):
     return broken + [encoding_errors[path] for path in sorted(encoding_errors)]
 
 
+# A home directory, or a `~/logs` entry named with a run's date.
+PRIVATE_EVIDENCE = re.compile(r"/home/[A-Za-z0-9_.-]+/|~/logs/[^\s`*]*[0-9]{8}")
+DATED_RECORD = re.compile(r"docs/(?:qualification/.+|review-remediation\.md|"
+                          r"review-[a-z0-9-]+-[0-9]{4}-[0-9]{2}-[0-9]{2}\.md)")
+
+
+def private_evidence(root):
+    """Lines of maintained pages under docs/ that cite one host's run evidence."""
+    root = root.resolve()
+    candidates, _ = candidate_files(root)
+    found = []
+    for path in sorted(candidates):
+        name = path.relative_to(root).as_posix()
+        if (not name.startswith("docs/") or not name.endswith(".md") or DATED_RECORD.fullmatch(name)
+                or path.is_symlink() or not path.is_file()):
+            continue
+        # A page that is not UTF-8 is reported by broken_links already.
+        text = path.read_bytes().decode("utf-8", errors="replace")
+        for number, line in enumerate(text.splitlines(), 1):
+            if PRIVATE_EVIDENCE.search(line):
+                found.append(f"{name}:{number}: a private evidence path belongs in a dated record")
+    return found
+
+
 def main(argv):
     root = pathlib.Path(argv[1] if len(argv) > 1 else ".").resolve()
     broken = broken_links(root)
     for entry in broken:
         print(f"broken link: {entry}")
-    if broken:
-        print(f"{len(broken)} broken Markdown link(s)")
+    private = private_evidence(root)
+    for entry in private:
+        print(f"private evidence: {entry}")
+    if broken or private:
+        if broken:
+            print(f"{len(broken)} broken Markdown link(s)")
+        if private:
+            print(f"{len(private)} private evidence path(s) outside dated records")
         return 1
     print("all checked Markdown links and anchors are valid "
           "(original archive omissions permitted)")

@@ -236,6 +236,15 @@ fn proves_another_contract(error: &CryptoError) -> bool {
     )
 }
 
+/// Order admission candidates by their inflight count, least first, ties in
+/// configuration order. RPCs start and finish on other tasks meanwhile, so
+/// each count is read once and the sort compares that snapshot: a key read
+/// again on every comparison is no total order, and the standard sort
+/// panics on detecting that in a slice of more than 20 endpoints.
+fn least_inflight_first(candidates: &mut [Arc<Endpoint>]) {
+    candidates.sort_by_cached_key(|e| e.inflight.load(Ordering::SeqCst));
+}
+
 /// Decrements the endpoint's inflight count when dropped, so an RPC future
 /// abandoned at the deadline still returns its slot (C-06).
 struct InflightGuard<'a>(&'a AtomicU32);
@@ -1114,6 +1123,12 @@ impl EndpointSet {
     /// after releases, promotion and the next open-circuit probe deadline.
     /// Tokio's FIFO mutex prevents new callers bypassing
     /// the oldest capacity waiter; cancellation releases its place.
+    ///
+    /// A caller whose candidates exclude a validated endpoint (a failover
+    /// within a pass, or one leaving a peer that broke the contract) waits
+    /// for capacity without its turn and queues again when capacity changes:
+    /// holding the turn would stall every caller behind it that the excluded
+    /// endpoint could serve, while that endpoint is idle.
     async fn admit_endpoint(
         &self,
         excluded: &[Arc<Endpoint>],
@@ -1122,8 +1137,11 @@ impl EndpointSet {
         first_rpc: bool,
     ) -> Result<Option<EndpointAdmission>, Expired> {
         let admit = async {
-            let _turn = self.admission_gate.lock().await;
+            let mut turn = None;
             loop {
+                if turn.is_none() {
+                    turn = Some(self.admission_gate.lock().await);
+                }
                 let changed = self.capacity_changed.notified();
                 tokio::pin!(changed);
                 // Register before inspecting permits to avoid a release
@@ -1132,13 +1150,16 @@ impl EndpointSet {
                 let now = self.clock.now();
                 let mut next_ready: Option<Duration> = None;
                 let mut has_eligible_endpoint = false;
+                let mut narrowed = false;
                 let mut candidates: Vec<_> = self
                     .endpoints
                     .iter()
                     .filter_map(|endpoint| {
-                        if !endpoint.validated.load(Ordering::SeqCst)
-                            || excluded.iter().any(|e| Arc::ptr_eq(e, endpoint))
-                        {
+                        if !endpoint.validated.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        if excluded.iter().any(|e| Arc::ptr_eq(e, endpoint)) {
+                            narrowed = true;
                             return None;
                         }
                         has_eligible_endpoint = true;
@@ -1152,7 +1173,7 @@ impl EndpointSet {
                         }
                     })
                     .collect();
-                candidates.sort_by_key(|e| e.inflight.load(Ordering::SeqCst));
+                least_inflight_first(&mut candidates);
                 if candidates.is_empty() && (!first_rpc || !has_eligible_endpoint) {
                     return None;
                 }
@@ -1180,6 +1201,14 @@ impl EndpointSet {
                 // Stay in the FIFO and wake at readiness or capacity return.
                 // After an actual failed RPC, an exhausted pass still returns
                 // above and follows the configured retry backoff.
+                //
+                // A caller that excludes a validated endpoint cannot use
+                // capacity that callers behind it can: wait without the turn
+                // (the notification is already registered, so no release is
+                // missed) and queue again at the tail.
+                if narrowed {
+                    turn = None;
+                }
                 match next_ready {
                     Some(ready) => {
                         tokio::select! {
@@ -1685,5 +1714,136 @@ impl CryptoProvider for EndpointSet {
             start = end;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod admission_order_tests {
+    use super::*;
+    use crate::clock::SystemClock;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::AtomicUsize;
+
+    struct Unused;
+
+    #[async_trait]
+    impl CryptoProvider for Unused {
+        async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+            Err(CryptoError::ProviderFatal("unused".into()))
+        }
+
+        async fn encrypt_batch(
+            &self,
+            _: &CryptoContext,
+            _: &[PlaintextUnit],
+        ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+            Err(CryptoError::ProviderFatal("unused".into()))
+        }
+
+        async fn decrypt_batch(
+            &self,
+            _: &CryptoContext,
+            _: &[CiphertextUnit],
+        ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+            Err(CryptoError::ProviderFatal("unused".into()))
+        }
+    }
+
+    fn set_of(count: usize) -> EndpointSet {
+        let endpoints = (0..count)
+            .map(|i| {
+                let provider: Arc<dyn CryptoProvider> = Arc::new(Unused);
+                (format!("e{i}"), provider)
+            })
+            .collect();
+        let config = DispatchConfig {
+            retry: RetryPolicy {
+                initial_delay: Duration::from_millis(50),
+                max_delay: Duration::from_secs(1),
+            },
+            budget: RetryBudgetConfig {
+                retry_ratio: 1.0,
+                burst: 16,
+                min_probe_per_sec: 1.0,
+            },
+            breaker: BreakerConfig {
+                failure_threshold: 3,
+                open_initial: Duration::from_secs(1),
+                open_max: Duration::from_secs(30),
+                half_open_max_requests: 2,
+                success_threshold: 2,
+            },
+            global_max_inflight_batches: 64,
+            global_max_inflight_bytes: 1 << 20,
+            per_endpoint_max_inflight: 8,
+            per_endpoint_max_bytes: 1 << 20,
+            max_attempts: None,
+            max_operation_time: None,
+            retry_safe: true,
+            validation_interval: Duration::from_secs(1),
+        };
+        EndpointSet::new(endpoints, config, Arc::new(SystemClock::new()))
+    }
+
+    fn names(candidates: &[Arc<Endpoint>]) -> Vec<&str> {
+        candidates.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn candidates_are_ordered_least_inflight_first_ties_in_configuration_order() {
+        let set = set_of(5);
+        for (endpoint, inflight) in set.endpoints.iter().zip([2, 0, 1, 0, 2]) {
+            endpoint.inflight.store(inflight, Ordering::SeqCst);
+        }
+        let mut candidates = set.endpoints.clone();
+        least_inflight_first(&mut candidates);
+        assert_eq!(names(&candidates), ["e1", "e3", "e2", "e0", "e4"]);
+    }
+
+    /// RPCs start and finish on other tasks while admission orders the
+    /// candidates: the comparisons of one sort must not see the counts
+    /// change, or the standard sort (which checks for a total order on
+    /// slices longer than 20) panics and fails the whole batch.
+    #[test]
+    fn ordering_survives_inflight_counts_changing_during_the_sort() {
+        const ENDPOINTS: usize = 32;
+        const TOGGLES_PER_THREAD: usize = 2_000_000;
+        let set = set_of(ENDPOINTS);
+        let running = AtomicUsize::new(3);
+        let mut sorts = 0u64;
+        let outcome = std::thread::scope(|scope| {
+            for thread in 0..3usize {
+                let endpoints = &set.endpoints;
+                let running = &running;
+                scope.spawn(move || {
+                    for i in 0..TOGGLES_PER_THREAD {
+                        let endpoint = &endpoints[(i * 7 + thread * 11) % ENDPOINTS];
+                        endpoint.inflight.fetch_add(1, Ordering::SeqCst);
+                        endpoint.inflight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            while running.load(Ordering::SeqCst) > 0 {
+                let mut candidates = set.endpoints.clone();
+                let sorted = catch_unwind(AssertUnwindSafe(|| {
+                    least_inflight_first(&mut candidates);
+                }));
+                sorts += 1;
+                if sorted.is_err() {
+                    return Err(sorts);
+                }
+                let mut seen = names(&candidates);
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen.len(), ENDPOINTS, "the order lost an endpoint");
+            }
+            Ok(sorts)
+        });
+        assert!(
+            outcome.is_ok(),
+            "sort {} of the candidates panicked while counts changed",
+            outcome.unwrap_err()
+        );
     }
 }

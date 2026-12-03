@@ -1201,7 +1201,9 @@ certificate or host-name verification. The remote witness (§21) is not a crypto
 transport: it trusts only its configured CA.
 
 Retry safety: a provider whose capabilities do not declare `retry_safe` is
-sent each request at most once. No retry, failover, or transport-level resend
+sent each request at most once. A configuration that leaves
+`crypto.capabilities.retry_safe` out declares a provider that is not
+retry-safe. No retry, failover, or transport-level resend
 happens after the request may have been sent. A request that the transport
 proves was never sent has not been sent: its TCP connection, TLS handshake or
 WebSocket upgrade failed, or the attempt failed or timed out before the
@@ -1374,6 +1376,17 @@ its text, so the call is classified by the gRPC status that library derives
 and counts as sent. A TLS 1.3 server's refusal of the client certificate,
 which arrives after the client has finished its side of the handshake,
 reaches a gRPC call this way.
+
+A write that rustls refuses because this side's traffic keys of a TLS 1.2
+connection have encrypted as many records as the cipher suite's
+confidentiality limit allows (2^24 for AES-GCM; rustls `EncryptError`) is not
+a TLS failure of the endpoint: it is a local limit that ends only that
+connection, which rustls closes with `close_notify`. The transport MUST NOT
+report such a write as written, MUST fail the requests in flight on that
+connection as lost with it (`Retryable`, counted as sent; over gRPC, by the
+status the gRPC library derives, as for a TLS failure on an established gRPC
+connection above) and MUST NOT use the connection again. TLS 1.3 connections
+update their keys instead and never reach this limit.
 
 ---
 
@@ -2355,7 +2368,12 @@ capacity is returned, a quarantined endpoint is promoted, or the earliest
 OPEN circuit becomes eligible for its next probe. Waiting for those events
 MUST use capacity/validation notifications and the injectable monotonic clock,
 without consuming a half-open probe or holding RPC permits. The oldest capacity waiter is served first; cancellation
-releases its queue position. Both count and byte budgets are held only for the
+releases its queue position. A waiter whose candidates exclude a validated
+endpoint (a failover after a failed RPC, or an operation leaving an endpoint
+that broke the contract for it) MUST NOT keep its queue position while no
+candidate can admit it: it waits for the next capacity, validation or
+readiness event outside the queue and then queues again, so waiters that the
+excluded endpoint can serve are not held behind it. Both count and byte budgets are held only for the
 actual RPC, and the breaker is rechecked immediately before dispatch.
 
 # 31. Retry Policy

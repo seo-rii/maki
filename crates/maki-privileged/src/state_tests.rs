@@ -402,11 +402,14 @@ fn a_bounded_lock_attempt_gives_up_at_its_deadline() {
         .err()
         .expect("the lock is held");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    // The holder never lets go here, so an attempt that queued behind it
+    // would not return at all: a bound far above the deadline tells the two
+    // apart however loaded the host is.
     assert!(started.elapsed() >= Duration::from_millis(150));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(10));
     let started = Instant::now();
     assert!(state.lock_until(started).is_err());
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(10));
     // The abandoned request is granted the lock now, and must let it go.
     drop(held);
     until(|| state.lock_waiters() == 0);

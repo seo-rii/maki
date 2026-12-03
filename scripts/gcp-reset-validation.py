@@ -23,11 +23,13 @@ import time
 import uuid
 
 try:
-    from campaign_io import (CURRENT_BLOCK_PATTERN, DiagnosticLog, block_digest, check_termination,
-                             handle_termination, ledger_block_pattern, save_json)
+    from campaign_io import (CURRENT_BLOCK_PATTERN, FramedChild, append_ledger_line, block_digest,
+                             check_termination, handle_termination, ledger_block_pattern,
+                             read_ledger_lines, save_json)
 except ModuleNotFoundError:
-    from scripts.campaign_io import (CURRENT_BLOCK_PATTERN, DiagnosticLog, block_digest, check_termination,
-                                     handle_termination, ledger_block_pattern, save_json)
+    from scripts.campaign_io import (CURRENT_BLOCK_PATTERN, FramedChild, append_ledger_line, block_digest,
+                                     check_termination, handle_termination, ledger_block_pattern,
+                                     read_ledger_lines, save_json)
 
 
 PREFIX = b"MAKI_GCP_RESET_V1 "
@@ -165,28 +167,15 @@ def record_ack(ledger, event, cycle, profile="v2", *, token):
         if profile == "v3-discard" else ("event", "command", "cycle", "mode", "boot_id", "records")
     record = {key: event[key] for key in (*keys, "token")}
     record["block_pattern"] = CURRENT_BLOCK_PATTERN
-    descriptor = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    parent = os.open(ledger.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(parent)
-    finally:
-        os.close(parent)
+    append_ledger_line(ledger, json.dumps(record, sort_keys=True, separators=(",", ":")))
 
 
 def load_ledger(ledger, profile="v2", *, token=None, require_current=False):
-    if ledger.stat().st_size > (1 << 20):
-        raise ValueError("oversized ACK ledger")
-    raw = ledger.read_text(encoding="utf-8")
-    if not raw or not raw.endswith("\n"):
-        raise ValueError("empty or truncated ACK ledger")
+    lines = read_ledger_lines(ledger)
     latest = None
     seen_boots = set()
     pattern = CURRENT_BLOCK_PATTERN if require_current else None
-    for cycle, line in enumerate(raw.splitlines()):
+    for cycle, line in enumerate(lines):
         try:
             event = json.loads(line)
         except json.JSONDecodeError as error:
@@ -441,71 +430,22 @@ class SSHClosedError(RuntimeError):
     """The transport ended before the guest produced a complete event."""
 
 
-class RemoteProcess:
+class RemoteProcess(FramedChild):
+    """The guest program over SSH; its stdout carries the guest's frames."""
+    channel = "SSH"
+    max_frame = MAX_FRAME
+    max_output = MAX_OUTPUT
+
     def __init__(self, command, directory, token, cycle):
-        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.token, self.cycle = token, cycle
         self.ready_boot_id = None
-        self.buffer, self.total = bytearray(), 0
-        self.stdout_log = open(directory / "stdout.log", "xb")
-        self.stderr_log = open(directory / "stderr.log", "xb")
-        os.chmod(directory / "stdout.log", 0o600)
-        os.chmod(directory / "stderr.log", 0o600)
-        self.selector = selectors.DefaultSelector()
-        self.child = None
-        self.diagnostics_reader = None
-        try:
-            self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                          start_new_session=True, bufsize=0)
-            self.diagnostics_reader = DiagnosticLog(self.child.stderr, self.stderr_log, MAX_OUTPUT)
-            self.selector.register(self.child.stdout, selectors.EVENT_READ)
-        except BaseException:
-            self.close()
-            raise
+        super().__init__(command, directory, "stdout.log", parents=True)
 
-    def __enter__(self):
-        return self
+    def decode_line(self, line):
+        return decode_frame(line, self.token, self.cycle)
 
-    def __exit__(self, *_):
-        self.close()
-
-    def event(self, timeout):
-        until = time.monotonic() + timeout
-        while True:
-            check_termination()
-            newline = self.buffer.find(b"\n")
-            if newline >= 0:
-                line = bytes(self.buffer[:newline]).rstrip(b"\r")
-                del self.buffer[:newline + 1]
-                frame = decode_frame(line, self.token, self.cycle)
-                if frame is not None:
-                    if time.monotonic() >= until:
-                        raise TimeoutError("guest SSH event deadline")
-                    return frame
-                continue
-            if len(self.buffer) > MAX_FRAME:
-                raise ValueError("unterminated oversized SSH control line")
-            remaining = until - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("guest SSH event deadline")
-            if not self.selector.select(min(0.1, remaining)):
-                continue
-            chunk = self._read_stdout()
-            if not chunk:
-                status = self.poll()
-                raise SSHClosedError(f"guest SSH closed before expected event: {status}")
-            self.buffer.extend(chunk)
-
-    def _read_stdout(self):
-        chunk = os.read(self.child.stdout.fileno(), 4096)
-        if chunk:
-            self.total += len(chunk)
-            if self.total > MAX_OUTPUT:
-                raise ValueError("SSH output limit exceeded")
-            self.stdout_log.write(chunk)
-            self.stdout_log.flush()
-        return chunk
+    def closed_error(self):
+        return SSHClosedError(f"guest SSH closed before expected event: {self.poll()}")
 
     def expect(self, event, timeout):
         frame = self.event(timeout)
@@ -536,16 +476,6 @@ class RemoteProcess:
         if status != 0:
             raise RuntimeError(f"verification SSH exited {status}")
 
-    def poll(self):
-        if self.child.returncode is not None:
-            return self.child.returncode
-        # Retain the leader, including a zombie, until group cleanup. Reaping
-        # it here could let the PID/PGID be reused before close().
-        status = os.waitid(os.P_PID, self.child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if status is None:
-            return None
-        return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
-
     def _wait_owned(self, timeout):
         stdout_open = True
         until = time.monotonic() + timeout
@@ -568,29 +498,6 @@ class RemoteProcess:
                 time.sleep(min(.05, remaining))
             if status is not None:
                 return self.child.returncode
-
-    def _kill_owned(self):
-        if self.child is not None and self.child.returncode is None:
-            # The leader is still ours even if it exited before its children.
-            try:
-                os.killpg(self.child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.child.wait(timeout=5)
-
-    def close(self):
-        self._kill_owned()
-        if self.child is not None and self.child.stdout is not None:
-            self.child.stdout.close()
-        self.selector.close()
-        self.stdout_log.close()
-        try:
-            if self.diagnostics_reader is not None:
-                self.diagnostics_reader.finish()
-            elif self.child is not None:
-                self.child.stderr.close()
-        finally:
-            self.stderr_log.close()
 
 
 def cut_instance(args, process, baseline=None):

@@ -1,4 +1,5 @@
-"""CI must reject vulnerable or informationally unsafe Rust dependencies."""
+"""CI must reject vulnerable or informationally unsafe Rust dependencies, and
+run only the action code its workflows name by commit."""
 
 import json
 import os
@@ -10,6 +11,10 @@ import unittest
 
 
 WORKFLOW = Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml"
+WORKFLOWS = sorted(WORKFLOW.parent.glob("*.yml"))
+DEPENDABOT = WORKFLOW.parents[1] / "dependabot.yml"
+# owner/repo[/path]@<full commit> # <the tag or branch it was taken from>
+PINNED = re.compile(r"(?P<action>[\w.-]+/[\w.-]+(?:/[\w.-]+)*)@(?P<commit>[0-9a-f]{40}) # (?P<ref>[\w.-]+)")
 
 
 class DependencyAuditContract(unittest.TestCase):
@@ -91,6 +96,106 @@ if args[4] == os.environ["AUDIT_FAIL_ON"]:
         result, calls, _ = self.run_audit_step(fail_on="vendor/bytes/Cargo.lock")
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertEqual(calls, ["Cargo.lock", "vendor/bytes/Cargo.lock"])
+
+
+def uses():
+    """(workflow, step, `uses:` value) of every `uses:` key, wherever it is: a
+    step's first key or a later one, or a job's (a reusable workflow). The step
+    is the whole list entry that holds the key."""
+    found = []
+    for workflow in WORKFLOWS:
+        text = "".join(line for line in workflow.read_text().splitlines(keepends=True)
+                       if not line.lstrip().startswith("#"))
+        keys = re.findall(r"(?m)^ *(?:- )?uses:", text)
+        entries = re.findall(r"(?ms)^( *)- (.*?)(?=^\1- |^(?!\1  )(?! *$)|\Z)", text)
+        for _, entry in entries:
+            for value in re.findall(r"(?m)^ *uses: *([^\n]*)$", entry):
+                found.append((workflow.name, entry, value.strip()))
+        for value in re.findall(r"(?m)^ {4}uses: *([^\n]*)$", text):
+            found.append((workflow.name, "", value.strip()))
+        if len(keys) != sum(1 for name, _, _ in found if name == workflow.name):
+            raise AssertionError(f"{workflow.name}: a `uses:` key outside a step or a job")
+    return found
+
+
+class ActionPinning(unittest.TestCase):
+    """A tag or branch can be moved by whoever controls the action's repository,
+    and the release jobs build the published packages after running it: every
+    action is named by a full commit, with the tag or branch it was taken from
+    in a comment, which Dependabot moves along with the commit."""
+
+    def test_every_action_is_pinned_to_a_full_commit(self):
+        found = uses()
+        self.assertGreater(len(found), 50)
+        for workflow, _, value in found:
+            with self.subTest(workflow=workflow, uses=value):
+                self.assertRegex(value, r"\A" + PINNED.pattern + r"\Z")
+
+    def test_each_action_is_pinned_to_one_commit_in_every_workflow(self):
+        commits = {}
+        for workflow, _, value in uses():
+            match = PINNED.fullmatch(value)
+            self.assertIsNotNone(match, value)
+            commits.setdefault(match["action"], set()).add((match["commit"], match["ref"]))
+        for action, pins in commits.items():
+            with self.subTest(action=action):
+                self.assertEqual(len(pins), 1, pins)
+
+    def test_the_rust_toolchain_action_is_given_its_toolchain(self):
+        # Pinned to a commit of its default branch, the action has no default
+        # toolchain (each of its version branches only sets one) and fails
+        # without the input.
+        steps = [(workflow, rest) for workflow, rest, value in uses()
+                 if value.startswith("dtolnay/rust-toolchain@")]
+        self.assertGreater(len(steps), 10)
+        for workflow, rest in steps:
+            with self.subTest(workflow=workflow, step=rest):
+                self.assertRegex(rest, r"(?m)^ +with:\n(?: {10}\S.*\n)*? {10}toolchain: "
+                                       r"(?:1\.94\.0|stable|nightly-\d{4}-\d{2}-\d{2})\n")
+
+    def test_dependabot_moves_the_pins(self):
+        self.assertEqual(DEPENDABOT.read_text(), """version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+""")
+
+
+class WorkflowToken(unittest.TestCase):
+    """The scope of the jobs' GITHUB_TOKEN is set by the file, not by a
+    repository setting that a transfer or a fork can change: every job may only
+    read the repository, and no checkout leaves the token in the workspace's git
+    configuration, where the build scripts, tests and actions after it run."""
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+
+    def test_the_workflow_reads_the_repository_and_no_job_writes(self):
+        self.assertIn("\npermissions:\n  contents: read\n\n", self.text)
+        self.assertLess(self.text.index("\npermissions:\n"), self.text.index("\njobs:\n"))
+        blocks = re.findall(r"(?m)^( *)permissions:([^\n]*)\n((?:\1  [^\n]*\n)*)", self.text)
+        self.assertGreaterEqual(len(blocks), 1)
+        for _, inline, granted in blocks:
+            with self.subTest(granted=granted):
+                self.assertEqual(inline.strip(), "")
+                for line in granted.splitlines():
+                    self.assertRegex(line.strip(), r"\A[\w-]+: (?:read|none)\Z")
+        self.assertNotRegex(self.text, r"(?m)^[^#\n]*\b(?:write-all|read-all)\b")
+        self.assertNotRegex(self.text, r"(?m)^[^#\n]*: *write\b")
+
+    def test_no_checkout_keeps_the_token(self):
+        code = "".join(line for line in self.text.splitlines(keepends=True)
+                       if not line.lstrip().startswith("#"))
+        checkouts = [step for step in re.findall(r"(?ms)^      - (.*?)(?=^      - |^ {0,6}[^ \n]|\Z)", code)
+                     if re.search(r"(?m)^(?:        )?uses: actions/checkout@", step)]
+        self.assertEqual(len(checkouts), code.count("actions/checkout@"))
+        self.assertGreaterEqual(len(checkouts), 14)
+        for step in checkouts:
+            with self.subTest(step=step):
+                self.assertRegex(step, r"(?m)^        with:\n(?:          [^\n]*\n)*?"
+                                       r"          persist-credentials: false$")
 
 
 if __name__ == "__main__":

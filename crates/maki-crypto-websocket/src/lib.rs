@@ -549,14 +549,19 @@ fn tls_failure() -> CryptoError {
     CryptoError::EndpointFatal("websocket TLS authentication or protocol failure".into())
 }
 
-/// Whether a rustls error is in `error`'s chain. The TLS stream reports one
+/// Whether a rustls error that fails the endpoint is in `error`'s chain
+/// (`tls_trust::is_endpoint_tls_failure`: not a write refused at the TLS 1.2
+/// record limit, which ends only its connection). The TLS stream reports one
 /// inside an `io::Error`, whose `source()` skips it (it forwards to the
 /// inner error's own source), so each I/O error's inner error is inspected
 /// too. An error's text never decides.
 fn holds_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut cause = Some(error);
     while let Some(error) = cause {
-        if error.is::<rustls::Error>() {
+        if error
+            .downcast_ref::<rustls::Error>()
+            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure)
+        {
             return true;
         }
         cause = error
@@ -1242,6 +1247,23 @@ mod cancellation_tests;
 
 #[cfg(test)]
 mod trust_tests;
+
+#[cfg(test)]
+mod tls_error_tests {
+    use super::holds_tls_error;
+
+    /// rustls refuses a write once this side's TLS 1.2 keys reach their
+    /// record limit: that ends the connection, not the endpoint.
+    #[test]
+    fn a_write_refused_at_the_tls12_record_limit_is_not_a_tls_failure() {
+        let refused =
+            std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::EncryptError);
+        assert!(!holds_tls_error(&refused));
+        let broken =
+            std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::DecryptError);
+        assert!(holds_tls_error(&broken));
+    }
+}
 
 #[cfg(test)]
 mod pending_reply_tests {

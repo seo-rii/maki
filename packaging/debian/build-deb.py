@@ -454,7 +454,10 @@ def create_tree(package_root, args, epoch):
         page = ROOT / "packaging/debian/man" / f"{name}.8"
         install_gzip(page.read_bytes(), package_root / "usr/share/man/man8" / f"{name}.8.gz")
 
-    depends = ["nbdkit", "lvm2", "xfsprogs", "util-linux", "systemd (>= 249)", "kmod"]
+    # nbdkit 1.32.5 (Debian 12) is the oldest server the helper's handshake
+    # and the plugin's capability answers were checked against; the plugin
+    # also registers the `block_size` callback, which nbdkit has from 1.30.
+    depends = ["nbdkit (>= 1.32.5)", "lvm2", "xfsprogs", "util-linux", "systemd (>= 249)", "kmod"]
     if args.shlibdeps:
         for entry in shared_library_dependencies(package_root):
             if entry not in depends:
@@ -488,18 +491,16 @@ exit 0
 set -e
 case "$1" in
     remove|deconfigure)
-        state_dir="${MAKI_ATTACH_STATE_DIR:-/run/maki-attach}"
-        systemctl_bin="${MAKI_SYSTEMCTL:-systemctl}"
         busy=""
-        for record in "$state_dir"/*.nbd; do
+        for record in /run/maki-attach/*.nbd; do
             if [ -e "$record" ]; then
                 busy="$busy attachment-record:$(basename "$record" .nbd)"
             fi
         done
-        if [ -n "${MAKI_SYSTEMCTL:-}" ] || [ -d /run/systemd/system ]; then
+        if [ -d /run/systemd/system ]; then
             # A failed query proves nothing about the units: refuse rather
             # than read its empty output as "idle".
-            if listed=$("$systemctl_bin" list-units --plain --no-legend \\
+            if listed=$(systemctl list-units --plain --no-legend \\
                 --state=active,activating,reloading,deactivating \\
                 'maki@*.service' 'maki-attach@*.service' 'maki-recover@*.service' \\
                 'maki-workload@*.target' 2>/dev/null); then

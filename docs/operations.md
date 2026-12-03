@@ -334,7 +334,7 @@ too), for a directory without write permission for that user, and for an
 immutable directory. Where it may, they open the backing as they always did.
 Where it may not, a plain backing is opened read-only, and nothing below the
 root is created, written, synced or removed. Other platforms, which serve
-development only, do not ask and open every root as before. `maki` asks
+development only, do not ask and open every root writable. `maki` asks
 about `backing.root`, and `maki-check` about the root it is given.
 
 For a plain backing only the root decides, in both directions (a local
@@ -344,11 +344,9 @@ user may not write still fails ("Permission denied", or "Operation not
 permitted" for an immutable file), so make the root unwritable too (or mount
 the backing read-only) to check such a copy. Conversely, a root the user may
 not write is checked read-only even when its files are writable (a `0500`
-volume directory holding `0600` files, which was checked as a writable backing
-before): its deep verdict is now `unproven` where it was `clean`, and a
+volume directory holding `0600` files): its deep verdict is `unproven`, and a
 missing `volume.lock` is not recreated there. The deep check stops with
-`volume lock: volume.lock is missing` (before, creating the file in such a
-directory failed with "Permission denied").
+`volume lock: volume.lock is missing`.
 
 A read-only check reads exactly what a writable one reads and finds the same
 damage, but it proves less, and its report says so in a `warning: read-only
@@ -412,9 +410,11 @@ namespace, no operation guard. It takes the locks that keep a writer out
 shared, and never creates them: `rollback.lock` and the witness directory's
 `witness.lock`, which a writer holds while the volume is attached, or with a
 remote witness the root's `remote.operation.lock`, which attach (while it
-opens the backing), takeover, restore, snapshot and GC hold, and the current
-namespace's `rollback.lock`, which its writer holds. It holds them before it
-reads anything in either directory, apart from a remote root's format marker.
+opens the backing), takeover, restore and GC hold, and the current
+namespace's `rollback.lock`, which its writer holds (`maki volume snapshot`
+reads the volume it copies through this view too, and takes both shared). It
+holds them before it reads anything in either directory, apart from a remote
+root's format marker.
 So, unlike on a plain backing, the fast check and `volume inspect` take a lock
 too:
 
@@ -446,13 +446,14 @@ too:
   names the namespace the snapshot copied, the refusal is `… is missing, and
   a read-only open cannot create it`, with the warning above: the snapshot
   copies the current generation into a namespace of the same name without
-  the `rollback.lock` that a writer's namespace holds. Do not attach that
-  configuration or run `maki volume snapshot` with it: either opens the
-  destination to write, which claims a writer at the authority and forks the
-  current generation inside the snapshot directory, which then holds the
-  volume. Attach, `check`, `volume inspect`, `volume snapshot`, `volume
-  takeover` and `volume gc` with the volume's own configuration then refuse
-  its own root as one that does not hold the authority's current generation;
+  the `rollback.lock` that a writer's namespace holds, and `maki volume
+  snapshot` with that configuration is refused the same way. Do not attach
+  that configuration: attach opens the destination to write, which claims a
+  writer at the authority and forks the current generation inside the
+  snapshot directory, which then holds the volume. Attach, `check`, `volume
+  inspect`, `volume snapshot`, `volume takeover` and `volume gc` with the
+  volume's own configuration then refuse its own root as one that does not
+  hold the authority's current generation;
   `maki volume restore` does not, since the root's `remote.enrollment`
   identifies it (a root without that binding, such as an activated root an
   older release wrote, is refused by restore too, and this way back is
@@ -491,14 +492,12 @@ is dropped, including any warning about the connections to the authority, and
 how many before the error. A command that panics drops them too, and logs
 how many. A command that succeeds writes every line it held, up to 16 MiB of
 log text: lines beyond that are counted and not kept, and a warning says how
-many. That keeps what asking before every operation
-proved: the view's locks keep every operation that changes the root out
+many. Asking at those points proves what asking before every operation
+would: the view's locks keep every operation that changes the root out
 while it reads, each read is authenticated, and the authority's record
 never takes an earlier value again, so a record that is the same at the end
-was the same throughout. (Before, the view asked before every backing
-operation, each time over a TLS connection of its own, so the count grew with
-the volume.) The deep verdict is `unproven`, as for a plain backing read
-read-only.
+was the same throughout. The deep verdict is `unproven`, as for a plain
+backing read read-only.
 
 ## Swap dependency checks
 
@@ -581,16 +580,15 @@ offline check shows the repairs the store made at open. The privileged
 helper `maki-attach` installs an equivalent one (from `maki-privileged`, which
 links no crypto crate): every executed step is logged at `INFO` and every
 halted rollback at `ERROR`/`WARN` ("rollback halted…", "keeping the attach
-record"), and it reaches `journalctl -u maki-attach@<volume>.service`. Before
-this, the helper dropped those reasons and showed only its exit status.
+record"), and it reaches `journalctl -u maki-attach@<volume>.service`.
 
 Events that matter operationally:
 
 | Level | Event |
 |---|---|
 | `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary; `maki-attach` rollback halted (attach record kept) |
-| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); rollback session stopped; endpoint quarantined at attach; allocation map repaired from slot headers; adopted or truncated shard data file; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
-| `INFO` | default threshold; lifecycle milestones |
+| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); rollback session stopped; endpoint quarantined at attach; allocation map repaired from slot headers; adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
+| `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
 | `DEBUG` | free-space query failures, control session lifecycle |
 
 `MAKI_LOG` selects the threshold with comma-separated
@@ -994,9 +992,8 @@ ended the wait; do not run `cleanup` then, which would detach the new
 attachment. Only a helper of the same volume can replace or retire the record
 meanwhile; until then it still names the device, so no other volume's attach
 takes it: an attach pinned to that device (`nbd_device`) is refused at once,
-where it waited for the lock before and could then take the device once the
-detach had retired the record, and an automatic attach for which that device
-was the last free one fails with no free device. Run it again once the
+and an automatic attach for which that device was the last free one fails
+with no free device. Run it again once the
 detach has finished. The failed-start hook's rollback keeps the lock through
 its wait, within its time for commands.
 

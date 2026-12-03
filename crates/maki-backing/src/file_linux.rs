@@ -1043,12 +1043,19 @@ impl Directory {
 }
 
 impl Backing for FileBacking {
+    /// The freshness check is the default `Ok(())`: there is no authority
+    /// to ask.
+    fn has_freshness_authority(&self) -> bool {
+        false
+    }
+
     fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
         if create {
             self.writable()?;
         }
         Ok(Arc::new(RealFile {
             file: self.directory.open_file(path, create, self.read_only)?,
+            read_only: self.read_only,
         }))
     }
 
@@ -1118,10 +1125,7 @@ impl Backing for FileBacking {
         let file = self.directory.open_file(path, true, false)?;
         match file.try_lock() {
             Ok(()) => Ok(Box::new(FileLock { file })),
-            Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "VOLUME_ALREADY_ATTACHED",
-            )),
+            Err(std::fs::TryLockError::WouldBlock) => Err(crate::lock_held(path)),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
     }

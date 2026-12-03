@@ -41,7 +41,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
@@ -83,6 +82,7 @@ def load(name):
 
 
 QUICKSTART = load("documented_quickstart")
+NBD = load("privileged_validation_nbd")
 
 
 def names(count):
@@ -138,7 +138,7 @@ def run_block(name, label, block, directory, run):
 def device_of(name, state=STATE):
     """The device the attach record of `name` names."""
     device = json.loads((state / f"{name}.nbd").read_text()).get("device", "")
-    if not re.fullmatch(r"/dev/nbd(?:0|[1-9][0-9]{0,2})", str(device)):
+    if NBD.device_index(device) is None:
         raise RuntimeError(f"the attach record of {name} names no NBD device ({device!r})")
     return device
 
@@ -245,9 +245,11 @@ def leftovers(name, device, run, sleep, state=STATE, sysfs=SYSFS):
         found.append(f"{name}: /srv/{name} is still mounted")
     elif probe.returncode != 1 or probe.stderr:
         found.append(f"{name}: could not check /srv/{name} (findmnt exited {probe.returncode})")
-    backend = sysfs / device.removeprefix("/dev/") / "backend"
-    if backend.exists() and backend.read_text().strip():
-        found.append(f"{name}: {device} still shows the connection {backend.read_text().strip()}")
+    backend, pid = NBD.connection(device.removeprefix("/dev/"), sysfs)
+    if backend is not None:
+        found.append(f"{name}: {device} still shows the connection {backend}")
+    elif pid:
+        found.append(f"{name}: {device} still shows a connection's pid without a backend")
     return found
 
 
