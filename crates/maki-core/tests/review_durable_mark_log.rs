@@ -114,6 +114,7 @@ fn check(open: bool) {
     assert_eq!(lines.len(), expected, "open fault: {open}\n{text}");
     assert!(lines[0].contains("WARN"), "{}", lines[0]);
     assert!(lines[0].contains("segment="), "{}", lines[0]);
+    assert!(lines[0].contains("older mark or no mark"), "{}", lines[0]);
     assert!(lines[1].contains("INFO"), "{}", lines[1]);
     if !open {
         assert!(lines[2].contains("WARN"), "{}", lines[2]);

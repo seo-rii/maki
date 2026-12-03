@@ -374,9 +374,8 @@ impl JournalWriter {
                 self.mark_failing = true;
                 tracing::warn!(
                     segment = mark.segment_index,
-                    "journal durable mark {what}: {error}; the next recovery classifies the \
-                     final segment without it until it is written again (not repeated while \
-                     it keeps failing)"
+                    "journal durable mark {what}: {error}; recovery may have an older mark \
+                     or no mark for this segment"
                 );
             }
             Ok(()) if self.mark_failing => {
