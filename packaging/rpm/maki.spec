@@ -109,9 +109,9 @@ if [ "$1" -eq 0 ]; then
             --state=active,activating,reloading,deactivating \
             'maki@*.service' 'maki-attach@*.service' 'maki-recover@*.service' \
             'maki-workload@*.target' 2>/dev/null); then
-            for unit in $(printf '%%s\n' "$listed" | awk '{print $1}'); do
-                busy="$busy unit:$unit"
-            done
+            if [ -n "$listed" ]; then
+                busy="$busy active systemd units: $listed"
+            fi
         else
             busy="$busy systemd-unit-query-failed"
         fi
