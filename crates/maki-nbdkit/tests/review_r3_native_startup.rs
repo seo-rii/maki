@@ -419,7 +419,7 @@ impl Witness {
         let stop = Arc::new(AtomicBool::new(false));
         let ending = stop.clone();
         let worker = std::thread::spawn(move || {
-            let handler = move |role, value: &[u8]| {
+            let handler = move |role, value: &[u8], _| {
                 let request = serde_json::from_slice(value).map_err(io::Error::other)?;
                 let result = store.lock().unwrap().handle(role, &request)?;
                 serde_json::to_value(result).map_err(io::Error::other)

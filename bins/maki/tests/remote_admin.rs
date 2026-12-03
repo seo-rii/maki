@@ -177,7 +177,7 @@ impl Fixture {
         let outage = unavailable_at.clone();
         let release_outage = Arc::new(AtomicBool::new(false));
         let unreleased = release_outage.clone();
-        let handler: Arc<maki_witness::Handler> = Arc::new(move |role, request: &[u8]| {
+        let handler: Arc<maki_witness::Handler> = Arc::new(move |role, request: &[u8], until| {
             let parsed = serde_json::from_slice::<Request>(request).ok();
             if let Some(request) = &parsed {
                 sent.lock().unwrap().push(action_name(&request.action));
@@ -204,7 +204,7 @@ impl Fixture {
             {
                 return Err(std::io::Error::other("unavailable for the test"));
             }
-            let answer = state(role, request)?;
+            let answer = state(role, request, until)?;
             if parsed.is_some_and(|request| request.action == Action::Inspect) {
                 let mut countdown = countdown.lock().unwrap();
                 if let Some(remaining) = countdown.as_mut() {
@@ -217,7 +217,8 @@ impl Fixture {
                             action: Action::Takeover,
                             authorization: Some(SessionAuthorization::generate().unwrap()),
                         };
-                        state(Role::Admin, &serde_json::to_vec(&takeover).unwrap())?;
+                        let takeover = serde_json::to_vec(&takeover).unwrap();
+                        state(Role::Admin, &takeover, until)?;
                     }
                 }
             }

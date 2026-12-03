@@ -233,6 +233,22 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 )
                 .into());
             }
+            // An etcd operation ends by the connection's deadline, which
+            // starts at accept and also pays for admission, TLS and the wait
+            // for a worker. An etcd budget not below it is cut short there,
+            // and the client sees its connection closed without an answer.
+            if let Some(etcd) = &config.etcd {
+                if etcd.timeout_ms >= config.server.timeout_ms {
+                    diagnostic!(
+                        "maki-witness: warning: [etcd] timeout_ms ({}) is not below [server] \
+                         timeout_ms ({}): an operation that needs its whole etcd budget ends \
+                         at the connection deadline and its client gets no answer; keep the \
+                         etcd timeout below the server's",
+                        etcd.timeout_ms,
+                        config.server.timeout_ms
+                    );
+                }
+            }
             // Each pending handshake and worker holds descriptors; systemd's
             // default soft limit of 1024 is reachable at max_connections =
             // 256 (BUG-124 raised it for the other binaries).

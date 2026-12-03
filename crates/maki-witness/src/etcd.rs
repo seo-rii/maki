@@ -304,7 +304,19 @@ impl EtcdStore {
     /// client for nothing, and the frontend checks its connection's own
     /// deadline before it answers.
     pub fn handle(&self, role: Role, request: &Request) -> io::Result<Record> {
-        let deadline = Instant::now() + self.timeout;
+        self.handle_by(role, request, Instant::now() + self.timeout)
+    }
+
+    /// [`EtcdStore::handle`], ending by `deadline` if that comes before the
+    /// store's own `timeout_ms`: a frontend passes the connection's deadline,
+    /// after which its answer would never be sent.
+    pub fn handle_by(
+        &self,
+        role: Role,
+        request: &Request,
+        deadline: Instant,
+    ) -> io::Result<Record> {
+        let deadline = deadline.min(Instant::now() + self.timeout);
         let attempts = self.endpoints.len() * 2 + 2;
         let mut uncertain = None;
         for attempt in 0..attempts {
@@ -557,16 +569,19 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
 
 pub fn state_handler(store: EtcdStore) -> Arc<Handler> {
     let handler = record_handler(store);
-    Arc::new(move |role, bytes| {
-        serde_json::to_value(handler(role, bytes)?).map_err(|_| corrupt("invalid witness state"))
+    Arc::new(move |role, bytes, deadline| {
+        serde_json::to_value(handler(role, bytes, deadline)?)
+            .map_err(|_| corrupt("invalid witness state"))
     })
 }
 
-/// Return native records for direct serialization by the server.
+/// Return native records for direct serialization by the server. Each
+/// operation ends by the connection's deadline or the store's `timeout_ms`,
+/// whichever comes first.
 pub fn record_handler(store: EtcdStore) -> Arc<Handler<Record>> {
-    Arc::new(move |role, value| {
+    Arc::new(move |role, value, deadline| {
         let request = crate::operation(value)?;
-        store.handle(role, &request)
+        store.handle_by(role, &request, deadline)
     })
 }
 

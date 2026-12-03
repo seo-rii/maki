@@ -85,7 +85,7 @@ fn serve_once(server: Server) -> (SocketAddr, std::thread::JoinHandle<io::Result
     let address = listener.local_addr().unwrap();
     let thread = std::thread::spawn(move || {
         let (stream, _) = listener.accept()?;
-        server.handle_connection(stream, &|role, request: &[u8]| {
+        server.handle_connection(stream, &|role, request: &[u8], _| {
             assert_eq!(role, Role::Writer);
             serde_json::from_slice(request).map_err(io::Error::other)
         })
@@ -420,7 +420,7 @@ fn role_denial_is_preserved_and_remote_error_text_is_redacted() {
     let worker = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         server
-            .handle_connection(stream, &|role, _| {
+            .handle_connection(stream, &|role, _, _| {
                 assert_eq!(role, Role::Writer);
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -450,7 +450,7 @@ fn response_stall_uses_total_deadline_and_does_not_retry() {
         let (stream, _) = listener.accept().unwrap();
         // Receiver is not Sync; the service serializes this deliberately stalled handler.
         let wait = std::sync::Mutex::new(wait);
-        let result = server.handle_connection(stream, &move |_, request| {
+        let result = server.handle_connection(stream, &move |_, request, _| {
             entered.send(()).unwrap();
             wait.lock().unwrap().recv().unwrap();
             serde_json::from_slice(request).map_err(io::Error::other)
@@ -489,7 +489,7 @@ fn lost_reply_after_mutation_is_not_retried() {
     let worker = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         let disconnect = stream.try_clone().unwrap();
-        let result = server.handle_connection(stream, &move |_, request| {
+        let result = server.handle_connection(stream, &move |_, request, _| {
             seen.fetch_add(1, Ordering::SeqCst);
             disconnect.shutdown(std::net::Shutdown::Both).unwrap();
             serde_json::from_slice(request).map_err(io::Error::other)
@@ -550,7 +550,7 @@ fn oversized_response_is_refused_and_permits_release_on_unwind() {
     drop(first);
     let worker = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        server.handle_connection(stream, &|_, _| Ok(Value::String("x".repeat(65_537))))
+        server.handle_connection(stream, &|_, _, _| Ok(Value::String("x".repeat(65_537))))
     });
     assert!(Client::new(fixture.client(address))
         .unwrap()
@@ -772,8 +772,8 @@ fn exact_state_operation_can_be_resolved_after_lost_tls_reply() {
             let close = stream.try_clone().unwrap();
             let handler = server_handler.clone();
             let calls = calls.clone();
-            let result = server.handle_connection(stream, &move |role, request| {
-                let response = handler(role, request)?;
+            let result = server.handle_connection(stream, &move |role, request, deadline| {
+                let response = handler(role, request, deadline)?;
                 calls.fetch_add(1, Ordering::SeqCst);
                 if index == 0 {
                     close.shutdown(std::net::Shutdown::Both).unwrap();
@@ -990,7 +990,7 @@ fn idle_unauthenticated_sockets_cannot_lock_out_an_authenticated_client() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let handler: Arc<maki_witness::Handler> =
-        Arc::new(|_, request: &[u8]| serde_json::from_slice(request).map_err(io::Error::other));
+        Arc::new(|_, request: &[u8], _| serde_json::from_slice(request).map_err(io::Error::other));
     std::thread::spawn(move || server.serve(listener, handler));
 
     // Twice as many idle sockets as worker slots, all accepted by the

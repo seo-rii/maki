@@ -253,7 +253,7 @@ fn failed_thread_spawn_releases_connection_and_serves_next_client() {
     let handshakes = table.clone();
     let handled = Arc::new(AtomicUsize::new(0));
     let calls = handled.clone();
-    let handler: Arc<Handler> = Arc::new(move |_, request| {
+    let handler: Arc<Handler> = Arc::new(move |_, request, _| {
         calls.fetch_add(1, Ordering::AcqRel);
         serde_json::from_slice(request).map_err(io::Error::other)
     });
@@ -372,7 +372,7 @@ fn a_request_answered_as_unavailable_is_logged_with_its_role_action_and_cause() 
     let fixture = Fixture::new();
     let fingerprint = fixture.client_fingerprint();
     let handler: Arc<Handler> =
-        Arc::new(|_, _| Err(io::Error::other("the state directory cannot be read")));
+        Arc::new(|_, _, _| Err(io::Error::other("the state directory cannot be read")));
     let (answer, text) = serve_inline(fixture, 1, handler, |client| {
         client.call::<_, serde_json::Value>(&inspect_request())
     });
@@ -392,7 +392,7 @@ fn a_request_answered_as_unavailable_is_logged_with_its_role_action_and_cause() 
 fn a_denied_request_is_logged_with_its_certificate_role_and_action() {
     let fixture = Fixture::new();
     let fingerprint = fixture.client_fingerprint();
-    let handler: Arc<Handler> = Arc::new(|_, _| {
+    let handler: Arc<Handler> = Arc::new(|_, _, _| {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "role may not perform this action",
@@ -416,7 +416,7 @@ fn a_denied_request_is_logged_with_its_certificate_role_and_action() {
 fn an_unlisted_certificate_is_logged_with_its_fingerprint() {
     let fixture = Fixture::listing(false);
     let fingerprint = fixture.client_fingerprint();
-    let handler: Arc<Handler> = Arc::new(|_, _| unreachable!("an unlisted client has no role"));
+    let handler: Arc<Handler> = Arc::new(|_, _, _| unreachable!("an unlisted client has no role"));
     let (answer, text) = serve_inline(fixture, 1, handler, |client| {
         client.call::<_, serde_json::Value>(&inspect_request())
     });
@@ -434,7 +434,7 @@ fn an_unlisted_certificate_is_logged_with_its_fingerprint() {
 fn failed_connections_are_logged_once_per_interval() {
     let fixture = Fixture::new();
     let address = fixture.client.address;
-    let handler: Arc<Handler> = Arc::new(|_, _| unreachable!("no request is sent"));
+    let handler: Arc<Handler> = Arc::new(|_, _, _| unreachable!("no request is sent"));
     let ((), text) = serve_inline(fixture, 2, handler, move |_| {
         for _ in 0..2 {
             drop(TcpStream::connect(address).unwrap());
@@ -468,7 +468,7 @@ fn accept_failures_are_logged_with_the_os_error_once_per_interval() {
     assert!(text.contains("accept"), "{text}");
 }
 
-fn never(_: Role, _: &[u8]) -> io::Result<serde_json::Value> {
+fn never(_: Role, _: &[u8], _: Instant) -> io::Result<serde_json::Value> {
     unreachable!("no connection reaches the handler")
 }
 
@@ -519,11 +519,12 @@ fn a_poisoned_state_store_is_reported_once() {
     }
     let handler = record_handler(StateStore::create(&path, [5; 16]).unwrap());
     let request = serde_json::to_vec(&inspect_request()).unwrap();
-    handler(Role::Writer, &request).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    handler(Role::Writer, &request, deadline).unwrap();
     std::fs::write(path.join("remote.state"), b"").unwrap();
     let (results, text) = logged(|| {
         (0..3)
-            .map(|_| handler(Role::Writer, &request).is_err())
+            .map(|_| handler(Role::Writer, &request, deadline).is_err())
             .collect::<Vec<_>>()
     });
     assert_eq!(results, [true, true, true]);
@@ -548,4 +549,62 @@ fn a_throttle_lets_one_line_through_per_interval_and_counts_the_rest() {
     assert_eq!(throttle.admit(start + DIAGNOSTIC_INTERVAL), Some(2));
     assert_eq!(throttle.admit(start + DIAGNOSTIC_INTERVAL), None);
     assert_eq!(throttle.admit(start + DIAGNOSTIC_INTERVAL * 3), Some(1));
+}
+
+/// The handler is told the connection's deadline, which began when the
+/// connection was accepted: the server drops an answer produced after it,
+/// so a handler working to a budget of its own held a worker for nothing.
+#[test]
+fn the_handler_receives_the_connection_deadline() {
+    let fixture = Fixture::new();
+    let timeout = fixture.server.timeout;
+    let seen = Arc::new(Mutex::new(None));
+    let record = seen.clone();
+    let handler: Arc<Handler> = Arc::new(move |_, _, deadline| {
+        *record.lock().unwrap() = Some((Instant::now(), deadline));
+        Ok(serde_json::Value::from("answer"))
+    });
+    let started = Instant::now();
+    let (answer, _) = serve_inline(fixture, 1, handler, |client| {
+        client.call::<_, serde_json::Value>(&inspect_request())
+    });
+    answer.unwrap();
+    let (called, deadline) = seen.lock().unwrap().take().expect("handler was called");
+    // Accepted after the client started and before the handler ran.
+    assert!(deadline >= started + timeout);
+    assert!(deadline <= called + timeout);
+}
+
+/// The local authority waits for its state lock without a deadline (a
+/// blocked filesystem operation cannot be cancelled), but once it holds the
+/// lock it does not apply an operation whose connection deadline has
+/// passed: the answer would never be sent.
+#[test]
+fn the_local_authority_does_not_apply_an_operation_past_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    std::fs::create_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let handler = record_handler(StateStore::create(&path, [5; 16]).unwrap());
+    let inspect = serde_json::to_vec(&inspect_request()).unwrap();
+    let later = Instant::now() + Duration::from_secs(60);
+    let initial = handler(Role::Writer, &inspect, later).unwrap();
+    let claim = serde_json::to_vec(&Request {
+        operation_id: [4; 16],
+        expected: Some(initial.clone()),
+        action: maki_backing::remote_witness::Action::Claim,
+        authorization: Some(
+            maki_backing::remote_witness::SessionAuthorization::generate().unwrap(),
+        ),
+    })
+    .unwrap();
+    let error = handler(Role::Writer, &claim, Instant::now()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(handler(Role::Writer, &inspect, later).unwrap(), initial);
+    // The same claim within its deadline is applied.
+    assert_ne!(handler(Role::Writer, &claim, later).unwrap(), initial);
 }
