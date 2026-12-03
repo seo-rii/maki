@@ -3,7 +3,9 @@
 //! A normal A/B update leaves an older horizon on one side. Losing its newest
 //! side could then hide acknowledged journal corruption. Every successful
 //! advance here stores the same horizon on BOTH sides, preserving the highest
-//! valid side before replacing its alternative. The caller must serialize
+//! valid side before replacing its alternative; a writer whose own last
+//! advance wrote and synced both copies knows them durable and replaces each
+//! side with one write and sync (`DurableProofSession`). The caller must serialize
 //! updates under the volume lock and make the described journal data durable
 //! before advancing this proof. CRC detects corruption; it is not authenticity
 //! or protection against coordinated rollback of both copies.
@@ -164,6 +166,17 @@ struct ProofCopy {
     bytes: [u8; DURABLE_PROOF_SIZE],
 }
 
+/// What one writer process knows about both proof copies: the exact bytes
+/// its last [`DurableProofStore::advance_in`] wrote to each side, each write
+/// followed by a successful data sync, and the journal directory synced
+/// since both names existed. It lives only in memory: a new process, or a
+/// writer resumed by recovery, starts without it, and an advance that fails
+/// clears it. It never stands in for reading the copies.
+#[derive(Debug, Default)]
+pub struct DurableProofSession {
+    synced: Option<[[u8; DURABLE_PROOF_SIZE]; 2]>,
+}
+
 impl DurableProofStore {
     /// Select the highest valid horizon without modifying storage. A single
     /// invalid/absent side is recoverable; hard I/O, an unsupported version,
@@ -239,11 +252,40 @@ impl DurableProofStore {
     /// exist, so retries revalidate storage and preserve it before overwriting
     /// the other side. Call only after the candidate's data is durable.
     pub fn advance(backing: &dyn Backing, proof: &mut DurableProof) -> Result<(), FormatError> {
+        Self::advance_in(backing, proof, &mut DurableProofSession::default())
+    }
+
+    /// [`Self::advance`] for a writer that publishes again and again under
+    /// one volume lock. While both copies read back exactly as the bytes
+    /// this session's last advance wrote and synced, each one is already
+    /// durable under a durable name: the newer side needs no preserving
+    /// rewrite and no name changes, so each store writes and syncs only the
+    /// side it replaces, and the journal directory is not synced. Anything
+    /// else (a new session, a failed or interrupted advance, a copy that
+    /// reads differently) takes the full preserve-first path of `advance`,
+    /// which is what makes the copies known again.
+    pub fn advance_in(
+        backing: &dyn Backing,
+        proof: &mut DurableProof,
+        session: &mut DurableProofSession,
+    ) -> Result<(), FormatError> {
+        // Spent whatever happens: after an error the copies are unknown.
+        let known = session.synced.take();
         proof.validate()?;
         let mut candidate = proof.clone();
         let store = AbStore::new(DURABLE_PROOF_A, DURABLE_PROOF_B);
-        for remaining in [2, 1] {
-            let copies = Self::read_copies(backing, proof.volume_uuid)?;
+        let mut copies = Self::read_copies(backing, proof.volume_uuid)?;
+        let reuse = matches!(
+            (&known, &copies),
+            (Some([known_a, known_b]), [Some(a), Some(b)])
+                if a.bytes == *known_a && b.bytes == *known_b
+        );
+        // What each side holds once this advance has written and synced it.
+        let mut written: [Option<[u8; DURABLE_PROOF_SIZE]>; 2] = [None, None];
+        for (pass, remaining) in [2, 1].into_iter().enumerate() {
+            if pass > 0 && !reuse {
+                copies = Self::read_copies(backing, proof.volume_uuid)?;
+            }
             let current = Self::current(&copies)?;
             candidate.follows(current)?;
             if candidate.generation > current.generation {
@@ -254,17 +296,81 @@ impl DurableProofStore {
             current.generation.checked_add(remaining).ok_or_else(|| {
                 FormatError::Overflow("durable proof generation exhausted".into())
             })?;
-            if let [Some(a), Some(b)] = &copies {
-                store.store_with_images(backing, &mut candidate, Some(&a.bytes), Some(&b.bytes))?;
+            let side = if reuse {
+                Self::replace_known(backing, &mut candidate, &copies)?
             } else {
-                // An invalid copy can still have a CRC-valid raw generation.
-                // Preserve ordinary A/B ranking when repairing that side.
-                store.store(backing, &mut candidate)?;
+                let target = if let [Some(a), Some(b)] = &copies {
+                    store.store_with_images(
+                        backing,
+                        &mut candidate,
+                        Some(&a.bytes),
+                        Some(&b.bytes),
+                    )?
+                } else {
+                    // An invalid copy can still have a CRC-valid raw generation.
+                    // Preserve ordinary A/B ranking when repairing that side.
+                    store.store_to(backing, &mut candidate)?
+                };
+                backing.sync_dir(layout::JOURNAL_DIR)?;
+                usize::from(target != DURABLE_PROOF_A)
+            };
+            let bytes: [u8; DURABLE_PROOF_SIZE] = candidate
+                .encode()
+                .try_into()
+                .map_err(|_| FormatError::Invalid("durable proof encoding size".into()))?;
+            written[side] = Some(bytes);
+            if reuse {
+                copies[side] = Some(ProofCopy {
+                    proof: candidate.clone(),
+                    bytes,
+                });
             }
-            backing.sync_dir(layout::JOURNAL_DIR)?;
         }
         *proof = candidate;
+        // Two distinct sides written and synced, each name synced since it
+        // was created (the full path syncs the directory after each store).
+        if let [Some(a), Some(b)] = written {
+            session.synced = Some([a, b]);
+        }
         Ok(())
+    }
+
+    /// Write `candidate` over the older of two copies known durable, with
+    /// the next generation, and sync it. Returns the side written (0 = A).
+    /// The newer copy needs no preserving rewrite, and the older one decodes,
+    /// so it is not emptied first (see `AbStore::store`).
+    fn replace_known(
+        backing: &dyn Backing,
+        candidate: &mut DurableProof,
+        copies: &[Option<ProofCopy>; 2],
+    ) -> Result<usize, FormatError> {
+        let [Some(a), Some(b)] = copies else {
+            return Err(FormatError::Invalid(
+                "durable proof copies are not both known".into(),
+            ));
+        };
+        let (side, path) = if a.proof.generation <= b.proof.generation {
+            (0, DURABLE_PROOF_A)
+        } else {
+            (1, DURABLE_PROOF_B)
+        };
+        let next = a
+            .proof
+            .generation
+            .max(b.proof.generation)
+            .max(candidate.generation)
+            .checked_add(1)
+            .ok_or_else(|| FormatError::Overflow("durable proof generation exhausted".into()))?;
+        let mut record = candidate.clone();
+        record.generation = next;
+        let bytes = record.encode();
+        // Both copies are exactly the 64 bytes this session synced, so the
+        // length needs no reasserting and the name no directory sync.
+        let file = backing.open(path, false)?;
+        file.write_at(0, &bytes)?;
+        file.sync_data()?;
+        *candidate = record;
+        Ok(side)
     }
 
     /// Bounded prevalidation is necessary because generic AbStore considers

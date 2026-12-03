@@ -173,43 +173,65 @@ fn initialize(backing: &dyn Backing) -> VolumeOptions {
     }
 }
 
+/// `fresh_writer`: the faulted barrier is the first publication of a writer
+/// that recovery resumed, which preserves each newest side and syncs the
+/// journal directory (fault point 3). Otherwise it is a later one, which
+/// writes and syncs each side once and syncs no directory.
+fn proof_failure_blocks_fua_checkpoint_and_retry(point: u8, fresh_writer: bool) {
+    let backing = Arc::new(ProofFaultBacking::default());
+    let options = initialize(backing.as_ref());
+    let mut volume = Volume::recover(backing.clone(), options.clone()).unwrap();
+    volume.write_ct(0, &[1; 540], true).unwrap();
+    let mut last = 2;
+    if fresh_writer {
+        drop(volume);
+        volume = Volume::recover(backing.clone(), options.clone()).unwrap();
+        // Create the new writer's segment before the fault is armed.
+        volume.write_ct(2, &[3; 540], false).unwrap();
+        last = 3;
+    }
+    backing.fault.store(point, Ordering::SeqCst);
+    assert!(
+        matches!(
+            volume.write_ct(1, &[2; 540], true),
+            Err(maki_core::CoreError::Io(_))
+        ),
+        "proof fault {point} must prevent FUA ACK and remain an I/O error"
+    );
+    assert_eq!(backing.fault.load(Ordering::SeqCst), 0, "fault must fire");
+    assert_eq!(
+        volume.journal_durable_sequence(),
+        1,
+        "data sync alone is not the public durability boundary"
+    );
+    assert_eq!(
+        volume.checkpoint().unwrap(),
+        1,
+        "unproved data must not enter a checkpoint"
+    );
+    volume.flush().unwrap();
+    assert_eq!(
+        volume.journal_durable_sequence(),
+        last,
+        "flush without another append must retry the proof"
+    );
+    drop(volume);
+    backing.inner.crash_all_lost();
+    let volume = Volume::recover(backing, options).unwrap();
+    assert_eq!(volume.read_ct(0).unwrap().unwrap().1, vec![1; 540]);
+    assert_eq!(volume.read_ct(1).unwrap().unwrap().1, vec![2; 540]);
+    if fresh_writer {
+        assert_eq!(volume.read_ct(2).unwrap().unwrap().1, vec![3; 540]);
+    }
+}
+
 #[test]
 fn proof_failure_blocks_fua_checkpoint_and_retries_without_new_records() {
     for point in 1..=3 {
-        let backing = Arc::new(ProofFaultBacking::default());
-        let options = initialize(backing.as_ref());
-        let mut volume = Volume::recover(backing.clone(), options.clone()).unwrap();
-        volume.write_ct(0, &[1; 540], true).unwrap();
-        backing.fault.store(point, Ordering::SeqCst);
-        assert!(
-            matches!(
-                volume.write_ct(1, &[2; 540], true),
-                Err(maki_core::CoreError::Io(_))
-            ),
-            "proof fault {point} must prevent FUA ACK and remain an I/O error"
-        );
-        assert_eq!(backing.fault.load(Ordering::SeqCst), 0, "fault must fire");
-        assert_eq!(
-            volume.journal_durable_sequence(),
-            1,
-            "data sync alone is not the public durability boundary"
-        );
-        assert_eq!(
-            volume.checkpoint().unwrap(),
-            1,
-            "unproved data must not enter a checkpoint"
-        );
-        volume.flush().unwrap();
-        assert_eq!(
-            volume.journal_durable_sequence(),
-            2,
-            "flush without another append must retry the proof"
-        );
-        drop(volume);
-        backing.inner.crash_all_lost();
-        let volume = Volume::recover(backing, options).unwrap();
-        assert_eq!(volume.read_ct(0).unwrap().unwrap().1, vec![1; 540]);
-        assert_eq!(volume.read_ct(1).unwrap().unwrap().1, vec![2; 540]);
+        proof_failure_blocks_fua_checkpoint_and_retry(point, true);
+    }
+    for point in 1..=2 {
+        proof_failure_blocks_fua_checkpoint_and_retry(point, false);
     }
 }
 

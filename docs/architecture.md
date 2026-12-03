@@ -158,11 +158,14 @@ and refuses attach rather than silently selecting the other side.
 
 The required durable-proof store prevalidates future versions and semantic
 consistency before using A/B storage. It performs two publications of the same
-horizon, including directory syncs, so both copies attest every successfully
-acknowledged boundary. One ordinary A/B update would leave the fallback horizon
-behind an ACK. Unsupported proof versions, contradictory generations and
-regressing horizons therefore fail explicitly rather than selecting or
-overwriting a convenient older side.
+horizon, so both copies attest every successfully acknowledged boundary. The
+first publication of a writer preserves each newest side and syncs the journal
+directory; while both copies still read back exactly as that writer's last
+publication wrote and synced them, later ones write and sync each side once.
+One ordinary A/B update would leave the fallback horizon behind an ACK.
+Unsupported proof versions, contradictory generations and regressing horizons
+therefore fail explicitly rather than selecting or overwriting a convenient
+older side.
 
 Envelope v2 is distinct from the crypto AAD's `format_version`. Old binaries
 reject v2; the current writable recovery path refuses legacy v1. Read-only
@@ -294,8 +297,9 @@ Attach-time key-canary metadata I/O remains synchronous.
 
 Proof replicas share the backing filesystem. Their CRCs do not provide
 authenticity or an external freshness anchor against coordinated valid rollback.
-Additional proof-file and directory syncs need target-system latency measurement;
-the current protocol prioritizes durable evidence over reducing barrier calls.
+Additional proof-file syncs (and, on a writer's first barrier or after a failed
+publication, directory syncs) need target-system latency measurement; the
+current protocol prioritizes durable evidence over reducing barrier calls.
 
 Slot headers are authoritative; the shard catalog and the allocation maps are
 accelerators that an A/B fallback can leave one generation behind. Opening the

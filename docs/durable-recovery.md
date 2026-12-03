@@ -139,7 +139,13 @@ the volume otherwise appears empty.
 A barrier first synchronizes its journal data. The proof store then performs
 two A/B publications of the same horizon. Each publication rewrites and syncs
 the highest valid preserved copy before replacing the lower/invalid side;
-directory entries are synchronized as part of publication. Only after both
+directory entries are synchronized as part of publication. A writer that has
+published once keeps the exact bytes it wrote and synced to each copy; while
+both copies still read back as those bytes, each is already durable under a
+durable name, so a later barrier writes and syncs each side once and syncs no
+directory: three flushes per barrier (journal, proof A, proof B) instead of
+nine. The first barrier after attach, recovery's own publication and every
+publication after a failed one take the preserving path. Only after both
 copies are durable may the writer advance its public `durable_sequence` and
 complete FLUSH/FUA. That public boundary also gates checkpoint eligibility.
 The copies may have different generations but attest the same horizon after
@@ -230,10 +236,13 @@ recovery refuses the exhausted volume. Read-only inspection of a legacy v1
 volume keeps the last representable sequence/index (`u64::MAX - 1`) readable.
 This is an error-handling bound, not a change to the on-disk encoding.
 
-Proof publication adds preserved/replacement metadata-file syncs and directory
-syncs to journal barriers. The current store uses two complete A/B stores;
-measure FUA/FLUSH tail latency and recovery time on the intended backing before
-choosing a production configuration.
+Proof publication adds metadata-file syncs to journal barriers: two complete
+preserving A/B stores (four file syncs and four directory syncs) on a writer's
+first barrier and after a failed publication, one write and sync of each copy
+on every other barrier. Barriers are not shared: concurrent FUA writes each
+pay their own under the exclusive volume lock. Measure FUA/FLUSH tail latency
+and recovery time on the intended backing before choosing a production
+configuration.
 
 Journal scanning streams segment contents. Volume attach first validates the
 complete accepted journal while discarding replay payloads. After durable
