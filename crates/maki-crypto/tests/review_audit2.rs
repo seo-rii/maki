@@ -668,7 +668,9 @@ async fn a_transport_error_on_the_tamper_probe_alone_leaves_integrity_unproven()
     provider_self_test(&provider, &ctx(), UNIT, "test-profile-v1")
         .await
         .expect("an integrity rejection of the tampered ciphertext proves the claim");
-    assert_eq!(provider.tamper_probes(), 1);
+    // A flipped bit in the middle and a changed last byte; the fake's
+    // ciphertext is at its bound, so no byte is appended.
+    assert_eq!(provider.tamper_probes(), 2);
 }
 
 /// A provider that returns an empty success for the moved-ciphertext probe.

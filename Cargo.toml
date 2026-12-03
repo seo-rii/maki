@@ -29,6 +29,8 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Maki Developers"]
+# The baseline toolchain CI and the release workflow pin.
+rust-version = "1.94.0"
 
 [workspace.dependencies]
 maki-core = { path = "crates/maki-core" }

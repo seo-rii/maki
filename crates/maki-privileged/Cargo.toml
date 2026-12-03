@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 # NOTE: this crate must never depend on maki-crypto / maki-crypto-local —
 # the privileged helper is a storage control-plane component with zero

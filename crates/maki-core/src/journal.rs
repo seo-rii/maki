@@ -31,8 +31,11 @@
 //! - A failed `write_at` may have persisted a prefix, leaving the file
 //!   longer than the writer's logical end. The tail is truncated back to
 //!   the logical end before anything is appended or the segment is sealed,
-//!   and the cleanup stays pending until the truncation itself has been
-//!   synced; until it succeeds, appends and seals fail (F03, BUG-020).
+//!   and a seal waits for an fdatasync that covers the truncation. Until a
+//!   complete record replaces the torn tail, `needs_tail_cleanup` tracks
+//!   it; after that, the record's own pending sync does (`unsynced`, and
+//!   `needs_redirty`, which reasserts the length, if that sync fails). While
+//!   the truncation fails, appends and seals fail (F03, BUG-020).
 //!
 //! V2 volumes require two synced durable-proof copies before ACK or
 //! checkpoint eligibility. Failure keeps the journal range pending for a
@@ -55,7 +58,8 @@ use uuid::Uuid;
 use maki_backing::{Backing, BackingFile};
 use maki_format::durable_proof::{DurableProof, DurableProofSession, DurableProofStore};
 use maki_format::journal::{
-    checked_append_footprint, encode_record_parts, DurableMark, SegmentHeader, SEGMENT_HEADER_SIZE,
+    checked_append_footprint, encode_record_parts, DurableMark, SegmentHeader, RECORD_HEADER_SIZE,
+    SEGMENT_HEADER_SIZE,
 };
 use maki_format::layout;
 
@@ -449,14 +453,26 @@ impl JournalWriter {
             .checked_add(1)
             .ok_or_else(|| CoreError::Corrupt("journal segment index exhausted".into()))?;
         self.cleanup_failed_creation()?;
-        self.seal_active()?;
         let path = layout::journal_segment(index);
+        // Indexes are never reused (S-03), and a failed creation's file is
+        // gone once its cleanup above completed, so nothing this writer
+        // made can be under the new name. Whatever is there (a numbering
+        // fault, a copied segment) may hold acknowledged records: refuse
+        // before anything changes instead of truncating it. The volume lock
+        // keeps every other writer out between this check and the open.
+        if self.backing.exists(&path)? {
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            return Err(CoreError::Corrupt(format!(
+                "journal segment {name} already exists although the writer's next segment \
+                 index is {index}; refusing to overwrite it"
+            )));
+        }
+        self.seal_active()?;
         let base_sequence = self.next_sequence;
 
         let result: Result<Arc<dyn BackingFile>, CoreError> = (|| {
             fp("journal.segment.create")?;
             let file = self.backing.open(&path, true)?;
-            file.set_len(0)?;
             // Never extend the file before its header is written. A header
             // write that persists only a prefix must leave a file shorter
             // than a header, which recovery discards as an unfinished
@@ -569,7 +585,8 @@ impl JournalWriter {
             }
             let (record_count, write_offset) = active.as_mut().expect("active after roll");
             *record_count += 1;
-            *write_offset = write_offset.saturating_add(32 + payload_len as u64);
+            *write_offset =
+                write_offset.saturating_add(RECORD_HEADER_SIZE as u64 + payload_len as u64);
         }
         Ok(())
     }
@@ -577,7 +594,7 @@ impl JournalWriter {
     /// Whether an append of `payload_len` to a segment holding
     /// `(record_count, write_offset)`, or to none, must roll first.
     fn needs_roll(&self, active: Option<(u64, u64)>, payload_len: usize) -> bool {
-        let record_len = 32 + payload_len as u64;
+        let record_len = RECORD_HEADER_SIZE as u64 + payload_len as u64;
         match active {
             None => true,
             Some((record_count, write_offset)) => {
@@ -651,8 +668,10 @@ impl JournalWriter {
     /// * `durable_sequence <= appended_sequence < next_sequence` and the
     ///   two differ by exactly one.
     /// * Sealed segments carry strictly increasing indexes and contiguous
-    ///   base sequences; the active segment (if any) follows them and its
-    ///   records end exactly at `appended_sequence`.
+    ///   base sequences of at least 1 (a checkpoint-covered prefix may skip
+    ///   sequences where deletions were lost, never repeat them); the
+    ///   active segment (if any) follows them and its records end exactly
+    ///   at `appended_sequence`.
     /// * The active segment's synced prefix never exceeds its size, an
     ///   unsynced segment has bytes past the synced prefix, and a synced one
     ///   has none.
@@ -706,8 +725,15 @@ impl JournalWriter {
                 seg.index,
                 self.next_segment_index
             );
+            assert!(
+                seg.base_sequence >= 1,
+                "journal sanitizer: segment {} has base sequence 0",
+                seg.index
+            );
             if let Some(base) = expected_base {
+                // A covered hole skips sequences; it never repeats them.
                 let hole_is_covered = base <= self.holes_allowed_below + 1
+                    && seg.base_sequence > base
                     && seg.base_sequence <= self.holes_allowed_below + 1;
                 assert!(
                     seg.base_sequence == base || hole_is_covered,
@@ -803,8 +829,22 @@ impl JournalWriter {
             if covered && error.is_none() {
                 let step: Result<(), CoreError> = (|| {
                     fp("checkpoint.segment_delete")?;
-                    self.backing.remove(&layout::journal_segment(seg.index))?;
-                    Ok(())
+                    // A covered segment already gone (removed by hand, an
+                    // unlink whose reply was lost) is the state this step
+                    // wants; failing at it on every checkpoint would keep
+                    // the later covered segments and the overlay forever.
+                    // The caller's directory sync still follows.
+                    match self.backing.remove(&layout::journal_segment(seg.index)) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            tracing::warn!(
+                                segment = seg.index,
+                                "journal checkpoint: covered segment was already gone"
+                            );
+                            Ok(())
+                        }
+                        Err(error) => Err(error.into()),
+                    }
                 })();
                 match step {
                     Ok(()) => {

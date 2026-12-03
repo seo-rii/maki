@@ -8,8 +8,7 @@ use crate::error::FormatError;
 pub const CHECKPOINT_MAGIC: &[u8; 8] = b"MAKICKP1";
 pub const CHECKPOINT_VERSION: u32 = 1;
 
-pub const CHECKPOINT_STATE_A: &str = "checkpoint/state.a";
-pub const CHECKPOINT_STATE_B: &str = "checkpoint/state.b";
+pub use crate::layout::{CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckpointState {

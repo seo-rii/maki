@@ -286,6 +286,71 @@ async fn canary_probe_uses_readable_ciphertext_missing_from_both_allocation_maps
     assert!(canary_present(&backing));
 }
 
+/// Without a canary, attach proves the key by decrypting stored ciphertext.
+/// A damaged slot sorting before an intact one is not a probe unit: the
+/// search goes on to the intact one instead of refusing the attach, and
+/// the damaged unit still reads EIO afterwards. A wrong key is still
+/// refused, since only an authenticated decrypt proves the key.
+#[tokio::test]
+async fn canary_probe_skips_a_damaged_slot_for_a_later_intact_one() {
+    use maki_backing::Backing;
+    let backing = fresh();
+    let provider = key(KEY_A);
+    let mut units = Vec::new();
+    for unit in 0..2u64 {
+        let ct = provider
+            .encrypt_batch(
+                &context(),
+                &[PlaintextUnit {
+                    unit_index: unit,
+                    data: SecretBuffer::from_vec(data(0x40 + unit as u8)),
+                }],
+            )
+            .await
+            .unwrap();
+        units.push(ct.into_iter().next().unwrap().data);
+    }
+    let mut vol = Volume::recover(
+        backing.process(),
+        VolumeOptions {
+            journal_segment_size: 1 << 20,
+        },
+    )
+    .unwrap();
+    for (unit, ct) in units.iter().enumerate() {
+        vol.write_ct(unit as u64, ct, true).unwrap();
+    }
+    vol.checkpoint().unwrap();
+    drop(vol);
+    assert!(!canary_present(&backing));
+    // Flip a ciphertext byte of unit 0's slot: its header still matches
+    // the journal record, its CRC no longer matches the body.
+    let shard = backing.open(&layout::shard_data(0), false).unwrap();
+    let offset = geometry().slot_offset(0) + 64 + 7;
+    let mut byte = [0u8; 1];
+    shard.read_at(offset, &mut byte).unwrap();
+    shard.write_at(offset, &[byte[0] ^ 0xFF]).unwrap();
+    drop(shard);
+
+    match attach(&backing, key(KEY_B)).await {
+        Err(AttachError::KeyMismatch(_)) => {}
+        other => panic!("wrong key must fail the probe, got {:?}", other.map(|_| ())),
+    }
+    assert!(!canary_present(&backing), "a failed probe must not bind");
+    let engine = attach(&backing, key(KEY_A))
+        .await
+        .expect("the intact unit proves the key");
+    assert!(canary_present(&backing));
+    assert_eq!(
+        engine.read(UNIT as u64, UNIT as usize).await.unwrap(),
+        data(0x41)
+    );
+    assert!(
+        engine.read(0, UNIT as usize).await.is_err(),
+        "the damaged unit reads EIO, never data"
+    );
+}
+
 #[tokio::test]
 async fn legacy_volume_without_integrity_is_refused() {
     let backing = fresh();

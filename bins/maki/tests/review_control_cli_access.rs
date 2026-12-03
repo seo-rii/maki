@@ -163,12 +163,17 @@ fn socket_option_is_refused_outside_control_commands() {
 }
 
 fn checkpoint_output(ok: bool, stdout: std::process::Stdio) -> Output {
+    checkpoint_response(&format!("{{\"ok\":{ok}}}"), stdout)
+}
+
+fn checkpoint_response(response: &str, stdout: std::process::Stdio) -> Output {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
     let dir = short_dir::tempdir().unwrap();
     let socket = dir.path().join("control.sock");
     let listener = UnixListener::bind(&socket).unwrap();
+    let response = response.to_owned();
     let daemon = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = String::new();
@@ -177,7 +182,7 @@ fn checkpoint_output(ok: bool, stdout: std::process::Stdio) -> Output {
             serde_json::from_str::<Value>(&request).unwrap()["command"],
             "checkpoint"
         );
-        writeln!(stream, "{{\"ok\":{ok}}}").unwrap();
+        writeln!(stream, "{response}").unwrap();
     });
     let result = Command::new(env!("CARGO_BIN_EXE_maki"))
         .args(["checkpoint", "--socket"])
@@ -196,12 +201,41 @@ fn closed_output_pipe_preserves_the_daemons_verdict() {
         drop(reader);
         let result = checkpoint_output(ok, writer.into());
         assert_eq!(result.status.code(), Some(if ok { 0 } else { 1 }));
-        assert!(
-            result.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        // A closed reader adds no diagnostic; a refusal says why on stderr
+        // whether or not anyone reads the JSON.
+        let expected = if ok {
+            ""
+        } else {
+            "error: checkpoint: daemon refused: {\"ok\":false}\n"
+        };
+        assert_eq!(String::from_utf8_lossy(&result.stderr), expected);
     }
+}
+
+/// A refusal's reason reaches stderr as well as the JSON on stdout, so a
+/// caller that discards stdout, or a journal that keeps only stderr, still
+/// learns why the daemon refused.
+#[test]
+fn a_refused_request_names_the_daemons_reason_on_stderr() {
+    let result = checkpoint_response(
+        r#"{"ok":false,"error":"admission is closed"}"#,
+        std::process::Stdio::piped(),
+    );
+    assert_eq!(result.status.code(), Some(1));
+    let stdout: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(stdout["error"], "admission is closed");
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr),
+        "error: checkpoint: daemon refused: admission is closed\n"
+    );
+
+    let result = checkpoint_output(true, std::process::Stdio::piped());
+    assert_eq!(result.status.code(), Some(0));
+    assert!(
+        result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[cfg(target_os = "linux")]

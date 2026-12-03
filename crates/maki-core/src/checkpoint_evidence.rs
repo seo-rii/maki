@@ -37,7 +37,7 @@ impl CheckpointEvidence {
         if record.sequence > self.checkpoint {
             // Preserve the key so a replacement doesn't move this window
             // or skip the first unit of the next one.
-            if let Some(covered) = self.records.get_mut(&record.unit) {
+            if let Some(covered) = self.records.get_mut(&record.unit_index) {
                 *covered = None;
             }
             return;
@@ -52,22 +52,22 @@ impl CheckpointEvidence {
         }
         self.last_covered = Some(record.sequence);
 
-        if record.unit < self.first_unit {
+        if record.unit_index < self.first_unit {
             return;
         }
-        if let Some(covered) = self.records.get_mut(&record.unit) {
+        if let Some(covered) = self.records.get_mut(&record.unit_index) {
             *covered = Some(record);
             return;
         }
         if self.records.len() == self.limit {
             self.more = true;
             let (&last_unit, _) = self.records.last_key_value().expect("full evidence window");
-            if record.unit > last_unit {
+            if record.unit_index > last_unit {
                 return;
             }
             self.records.pop_last();
         }
-        self.records.insert(record.unit, Some(record));
+        self.records.insert(record.unit_index, Some(record));
     }
 
     fn covers_checkpoint(&self) -> bool {
@@ -94,7 +94,7 @@ impl CheckpointEvidence {
         if self.covers_checkpoint() {
             for record in self.records.into_values().flatten() {
                 store.verify_covered_slot(
-                    record.unit,
+                    record.unit_index,
                     record.sequence,
                     record.payload_len,
                     record.payload_crc,
@@ -113,7 +113,7 @@ mod tests {
     fn record(sequence: u64, unit: u64) -> RecordHeader {
         RecordHeader {
             sequence,
-            unit,
+            unit_index: unit,
             payload_len: 512,
             payload_crc: 1,
         }
@@ -129,7 +129,7 @@ mod tests {
             .records
             .values()
             .flatten()
-            .map(|r| (r.unit, r.sequence))
+            .map(|r| (r.unit_index, r.sequence))
             .collect();
         assert_eq!(obligations, [(1, 6), (3, 7)]);
     }
@@ -150,7 +150,7 @@ mod tests {
                     .records
                     .values()
                     .flatten()
-                    .map(|r| (r.unit, r.sequence)),
+                    .map(|r| (r.unit_index, r.sequence)),
             );
             let Some(next) = evidence.next_window() else {
                 break;

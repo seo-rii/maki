@@ -358,7 +358,14 @@ impl Volume {
         // Keep searching without checkpointing or changing the volume.
         // If both valid allocation maps lag behind the slot data, the normal
         // read path can still serve an unlisted slot. Probe those last.
+        // A damaged slot (`Corrupt`: an invalid or foreign header, a CRC
+        // mismatch, a slot beyond the end of a truncated file) is no probe
+        // unit: it reads EIO either way, and any authenticated decrypt of
+        // another unit proves the key just as well. I/O and freshness
+        // errors still end the search.
         let mut previous_shard = None;
+        let mut skipped = 0u64;
+        let mut found = None;
         for unit in self
             .store
             .allocated_units()
@@ -369,11 +376,32 @@ impl Volume {
             if self.overlay.get(unit).is_some() {
                 continue;
             }
-            if let Some(header) = self.store.scan_slot_header(unit, &mut previous_shard)? {
-                return Ok(Some((unit, self.store.read_ciphertext(&header)?)));
+            let read = self
+                .store
+                .scan_slot_header(unit, &mut previous_shard)
+                .and_then(|header| {
+                    header
+                        .map(|header| self.store.read_ciphertext(&header))
+                        .transpose()
+                });
+            match read {
+                Ok(Some(data)) => {
+                    found = Some((unit, data));
+                    break;
+                }
+                Ok(None) => {}
+                Err(CoreError::Corrupt(_)) => skipped += 1,
+                Err(error) => return Err(error),
             }
         }
-        Ok(None)
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                probe_unit = found.as_ref().map(|(unit, _)| *unit),
+                "key probe skipped damaged slots while searching for stored ciphertext"
+            );
+        }
+        Ok(found)
     }
 
     /// Journal a ciphertext write; publish to the overlay on success.
@@ -395,6 +423,9 @@ impl Volume {
     /// then finds it reserved; a failure here leaves nothing appended.
     pub fn reserve_writes(&mut self, writes: &[(u64, usize)]) -> Result<(), CoreError> {
         self.check_freshness()?;
+        if writes.iter().any(|&(_, len)| len == 0) {
+            self.refuse_empty_ciphertext()?;
+        }
         let max = self.superblock.geometry.max_ciphertext_size;
         if let Some(&(_, len)) = writes.iter().find(|&&(_, len)| len > max as usize) {
             return Err(CoreError::Corrupt(format!(
@@ -416,6 +447,9 @@ impl Volume {
         fua: bool,
     ) -> Result<u64, CoreError> {
         self.check_freshness()?;
+        if ciphertext.is_empty() {
+            self.refuse_empty_ciphertext()?;
+        }
         // Counter refusal must precede physical reservation and its barrier,
         // including an exhausted segment index when this append would roll.
         self.journal.check_append(ciphertext.len())?;
@@ -454,6 +488,21 @@ impl Volume {
         }
         self.sanitize();
         Ok(sequence)
+    }
+
+    /// On a discard-enabled volume every reader takes a zero-length record
+    /// for a discard, so a write of one would reserve a slot (creating its
+    /// shard) only to journal what [`Self::discard_ct`] journals without
+    /// either. Refuse it there; a v2 volume keeps its empty slot (AUD-062).
+    fn refuse_empty_ciphertext(&self) -> Result<(), CoreError> {
+        if self.supports_discard() {
+            return Err(CoreError::Invalid(
+                "an empty ciphertext on a discard-enabled volume is a discard: \
+                 use discard_ct"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Journal a v3 logical discard without creating or reserving storage for
@@ -573,6 +622,17 @@ impl Volume {
     /// a known hole. Materialized shards still need their normal slot checks.
     pub(crate) fn is_unmaterialized(&self, unit: u64) -> bool {
         !self.store.has_shard_for_unit(unit) && self.overlay.get(unit).is_none()
+    }
+
+    /// [`Self::is_unmaterialized`] for every unit of `first..end`, which lie
+    /// in one shard: one shard lookup and one overlay range query.
+    pub(crate) fn is_unmaterialized_span(&self, first: u64, end: u64) -> bool {
+        debug_assert!(first < end);
+        debug_assert_eq!(
+            self.superblock.geometry.shard_of_unit(first).0,
+            self.superblock.geometry.shard_of_unit(end - 1).0
+        );
+        !self.store.has_shard_for_unit(first) && !self.overlay.holds_any(first..end)
     }
 
     /// Read one unit's ciphertext: overlay first, then slots.

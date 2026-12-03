@@ -4,9 +4,12 @@
 Run under a background supervisor with stdout/stderr redirected from launch.
 An existing local image built with cgroup-validation.Dockerfile is required.
 The host needs Docker, libnbd.so.0, and Python 3. No Python packages are needed.
+results.json names the image's nbdkit, C library and Debian base release and
+the host's libnbd, asked of the software itself before the first case.
 """
 import argparse
 from contextlib import contextmanager
+import ctypes
 from fractions import Fraction
 import hashlib
 import json
@@ -28,6 +31,9 @@ except ModuleNotFoundError:
 
 
 PIDS_LIMIT = "64"
+# The Dockerfile's base tag and its apt packages float: an image ID names a
+# local build that is not kept, so each run records these packages' versions.
+IMAGE_PACKAGES = ("base-files", "libc6", "nbdkit")
 
 
 def ensure(condition, message):
@@ -246,7 +252,7 @@ def remove_after(target):
 
 
 class Target:
-    def __init__(self, image, directory):
+    def __init__(self, image, directory, volume=True):
         self.image = image
         self.directory = directory
         self.case = directory / "backing-case"
@@ -257,6 +263,10 @@ class Target:
         self.serial = 0
         self.token = uuid.uuid4().hex
         self.notify = None
+        if volume:
+            self.create_volume()
+
+    def create_volume(self):
         (self.case / "key").write_bytes(os.urandom(32))
         (self.case / "key").chmod(0o600)
         (self.case / "config.toml").write_text('''config_schema_version = 1
@@ -531,6 +541,42 @@ def constrained_recovery(target, memory_mib=32, rounds=1):
                     "verification": verification, "resources": resources}
 
 
+def image_software(image, directory):
+    """Ask the image which nbdkit, C library and Debian base it runs, in owned containers."""
+    directory.mkdir(mode=0o700)
+    probe = Target(image, directory, volume=False)
+    version = probe.one_shot(["nbdkit", "--version"]).stdout.strip()
+    ensure(version.startswith("nbdkit "), f"unexpected nbdkit --version output {version!r}")
+    listed = probe.one_shot(["dpkg-query", "--show", "--showformat", "${Package} ${Version}\\n",
+                             *IMAGE_PACKAGES]).stdout
+    packages = {}
+    for line in listed.splitlines():
+        name, _, package_version = line.strip().partition(" ")
+        ensure(name in IMAGE_PACKAGES and package_version and name not in packages,
+               f"unexpected dpkg-query line {line!r}")
+        packages[name] = package_version
+    missing = sorted(set(IMAGE_PACKAGES) - set(packages))
+    ensure(not missing, f"dpkg-query did not report {', '.join(missing)}")
+    return {"nbdkit_version": version, "packages": packages}
+
+
+def libnbd_version():
+    """The version of the libnbd the host's client loads (libnbd's nbd_get_version)."""
+    library = ctypes.CDLL("libnbd.so.0")
+    library.nbd_create.restype, library.nbd_create.argtypes = ctypes.c_void_p, []
+    library.nbd_get_version.restype = ctypes.c_char_p
+    library.nbd_get_version.argtypes = [ctypes.c_void_p]
+    library.nbd_close.restype, library.nbd_close.argtypes = None, [ctypes.c_void_p]
+    handle = library.nbd_create()
+    ensure(handle, "libnbd handle allocation failed")
+    try:
+        version = library.nbd_get_version(handle)
+        ensure(version, "libnbd did not report its version")
+        return version.decode(errors="replace")
+    finally:
+        library.nbd_close(handle)
+
+
 def campaign(args):
     os.umask(0o077)
     args.output.mkdir(mode=0o700, parents=False, exist_ok=False)
@@ -543,6 +589,8 @@ def campaign(args):
         report.update(kernel=os.uname().release, docker=details["ServerVersion"], cgroup=2)
         image_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", args.image]).stdout.strip()
         report["image"] = image_id
+        report["image_software"] = image_software(image_id, args.output / "software")
+        report["host_libnbd"] = libnbd_version()
         for scenario in ("cpu-memory-kill", "freeze-resume", "memory-oom"):
             record = {"scenario": scenario, "passed": False}
             report["cases"].append(record)
