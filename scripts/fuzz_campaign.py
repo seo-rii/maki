@@ -368,8 +368,11 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         fail(f"{seeds} holds no seeds")
     out = Path(out)
     corpus, artifacts, logs = out / "corpus", out / "artifacts", out / "logs"
-    for directory in (corpus, artifacts, logs):
-        directory.mkdir(parents=True, exist_ok=True)
+    if any(path.exists() for path in (corpus, artifacts, logs, out / "shard.json")):
+        fail(f"{out} already holds shard output; choose a fresh output directory")
+    logs.mkdir(parents=True, exist_ok=False)
+    corpus.mkdir()
+    artifacts.mkdir()
     length = max_len(target)
     options = [f"-max_len={length}", f"-timeout={TIMEOUT_SECONDS}",
                f"-rss_limit_mb={RSS_LIMIT_MB}", "-print_final_stats=1",
