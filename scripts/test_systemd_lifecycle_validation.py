@@ -22,7 +22,7 @@ class SystemdLifecycleFixtureTests(unittest.TestCase):
             case = fixture.Fixture(Path(temporary), Path("/tmp/helper"), mode)
             records = [{"event": name} for name in events]
             if resource:
-                (case.directory / "resource").write_text("owned")
+                (case.directory / "resource").write_text("foreign" if mode == "foreign-resource" else "owned")
             with (patch.object(case, "ctl", return_value=subprocess.CompletedProcess([], 0, "", "")),
                   patch.object(case, "events", return_value=records),
                   patch.object(case, "state", side_effect=lambda which: (states or {}).get(which, target_state)),
