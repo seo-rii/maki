@@ -2688,7 +2688,9 @@ The daemon enforces this at attach only with
 enables it); without it no swap check runs. When enforcing, it decides by what
 a swap device *is* (`/dev/zramN` and its `backing_dev`, the device-mapper
 UUID), never by its name, and refuses to attach when `/proc/swaps` cannot be
-read or parsed.
+read or parsed. Encrypted swap means that the swap device itself is the
+dm-crypt mapping: a device above one, such as an LVM logical volume on a LUKS
+physical volume, is refused.
 
 ---
 

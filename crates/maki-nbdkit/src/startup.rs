@@ -46,6 +46,11 @@ impl Startup {
     pub(super) fn ready(&self) -> bool {
         matches!(self.result.get(), Some(Ok(())))
     }
+
+    /// How startup ended, or `None` while it has not run.
+    pub(super) fn outcome(&self) -> Option<&Result<(), String>> {
+        self.result.get()
+    }
 }
 
 // The packaged initial timeout is 180s. Refresh that finite window at most

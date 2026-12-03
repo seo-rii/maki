@@ -315,6 +315,7 @@ impl ControlBackend for EngineControlBackend {
             "maki_crypto_pending_bytes": pending_bytes,
             "maki_crypto_batches_total": self.crypto_stats.as_ref().map(|s| s.batches_total()).unwrap_or(0),
             "maki_crypto_coalesced_batches_total": self.crypto_stats.as_ref().map(|s| s.coalesced_batches_total()).unwrap_or(0),
+            "maki_secret_buffer_lock_failures_total": maki_crypto::secret::page_lock_failures(),
         });
         if let (Some(into), Value::Object(from)) = (doc.as_object_mut(), spec) {
             into.extend(from);

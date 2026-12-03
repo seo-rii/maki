@@ -506,7 +506,14 @@ With `security.require_secure_swap_policy`, Linux attach accepts no swap,
 RAM-only zram, or dm-crypt whose complete kernel dependency graph terminates
 at independent physical devices. The same check applies to zram writeback.
 Encrypted swap above NBD, including through partitions, LVM, or MD, is refused:
-paging out Maki must not require Maki to serve that paging I/O. Missing or
+paging out Maki must not require Maki to serve that paging I/O.
+The swap device must itself be the dm-crypt mapping. Swap on an LVM logical
+volume above a LUKS physical volume, the "encrypted LVM" layout of the
+Debian, Ubuntu and RHEL installers, is refused although everything below it
+is encrypted, and so is any other device above dm-crypt. On such a host,
+put swap on a dm-crypt mapping of its own (for example a separate partition
+or logical volume opened with a random key in `/etc/crypttab`), use RAM-only
+zram, or disable swap. Missing or
 inconsistent sysfs metadata, cycles, and unproven virtual backing are refused.
 "dm-crypt" means a cryptsetup mapping of an encrypting type (LUKS1, LUKS2,
 plain, loop-AES, TrueCrypt/VeraCrypt, BitLocker, FileVault2): cryptsetup also

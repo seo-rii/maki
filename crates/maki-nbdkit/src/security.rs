@@ -8,7 +8,7 @@
 //! | `madv_dontdump` | Honoured through `disable_core_dump` (a non-dumpable process writes no core); validation refuses it without that flag |
 //! | `memory_lock_mode = "all"` | `mlockall(MCL_CURRENT \| MCL_FUTURE)`; failure refuses attach |
 //! | `memory_lock_mode = "secure-buffers"` | Every `SecretBuffer` is `mlock`ed for its lifetime (best effort, failures counted) |
-//! | `require_secure_swap_policy` | `/proc/swaps` must be readable and list only RAM-only zram devices (`/dev/zramN` with no `backing_dev`) or dm-crypt devices with independent physical backing (the same rule applies to zram writeback); anything else, an unreadable file, or an unparseable one refuses attach |
+//! | `require_secure_swap_policy` | `/proc/swaps` must be readable and list only RAM-only zram devices (`/dev/zramN` with no `backing_dev`) or dm-crypt devices with independent physical backing (the same rule applies to zram writeback); anything else, including an LVM volume above dm-crypt, an unreadable file, or an unparseable one refuses attach |
 //! | `cache.lock_memory` | Cache plaintext lives in `SecretBuffer`s, so it follows `memory_lock_mode` (validation refuses it with `off`) |
 //! | `memory_budget` | Requires matching finite cgroup-v2 ceiling, visible ancestor headroom and sufficient `RLIMIT_MEMLOCK`, before recovery and readiness |
 //!
@@ -438,6 +438,20 @@ mod linux {
         }
     }
 
+    /// The refusal for swap devices the policy does not accept. The device
+    /// itself is classified, so a mapping above dm-crypt (an installer's
+    /// encrypted LVM puts swap on an LV above a LUKS PV) is refused although
+    /// all of its storage is encrypted; the message says so.
+    pub(super) fn unsafe_swap_refusal(entries: &[String]) -> String {
+        format!(
+            "security.require_secure_swap_policy: swap {entries:?} is neither RAM-only zram \
+             nor dm-crypt with proven independent backing. A swap device must itself be the \
+             dm-crypt mapping: an LVM volume above dm-crypt (the installers' encrypted LVM \
+             layout) or another device above it is refused. Disable it, or put swap directly \
+             on a dm-crypt mapping of an independent physical device (SPEC 37)"
+        )
+    }
+
     pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
         let security = &config.security;
         let mut core_dump_disabled = false;
@@ -513,11 +527,8 @@ mod linux {
                 .map(|entry| entry.name.clone())
                 .collect();
             if !unsafe_entries.is_empty() {
-                return Err(DaemonError::Unsupported(format!(
-                    "security.require_secure_swap_policy: swap {:?} is neither RAM-only zram \
-                     nor dm-crypt with proven independent backing; disable it or use encrypted \
-                     swap on an independent physical device (SPEC 37)",
-                    unsafe_entries
+                return Err(DaemonError::Unsupported(unsafe_swap_refusal(
+                    &unsafe_entries,
                 )));
             }
             if entries.is_empty() {
