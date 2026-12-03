@@ -1134,6 +1134,13 @@ class DocumentationReferenceLinks(unittest.TestCase):
             "README.md:1: [d][other] (undefined reference)",
         ])
 
+    def test_rejected_delimiter_stays_in_its_paragraph(self):
+        rows = "| --- | --- |\n| --- | --- |\n| A | B | [go](missing.md) |\n"
+        self.write("README.md", "Summary\n" + rows)
+        self.assertEqual(broken_links(self.root), ["README.md:4: missing.md"])
+        self.write("README.md", "Summary\n\n" + rows)
+        self.assertEqual(broken_links(self.root), [])
+
     def test_definitions_are_scoped_to_their_document(self):
         self.write("docs/other.md", "[elsewhere]: target.md\n")
         self.write("README.md", "[text][elsewhere]\n")

@@ -299,6 +299,7 @@ def block_lines(text):
     lines = list(document_lines(text))
     width = 0
     after_table = False
+    rejected_divider = None
     for index, line in enumerate(lines):
         value = line.content
         if line.container_changed or not index or line.number != lines[index - 1].number + 1:
@@ -317,7 +318,7 @@ def block_lines(text):
         if width:
             yield line, table_cells(value)[:width]
             continue
-        if (not line.raw_html and value.strip(" \t") and not indented
+        if (line.number != rejected_divider and not line.raw_html and value.strip(" \t") and not indented
                 and not ATX_HEADING.match(value) and not THEMATIC_BREAK.fullmatch(value)
                 and index + 1 < len(lines)):
             divider = lines[index + 1]
@@ -331,6 +332,10 @@ def block_lines(text):
                     width = len(cells)
                     yield line, cells
                     continue
+                if markers and all(re.fullmatch(r":?-+:?", marker) for marker in markers):
+                    # The table extension already consumed this delimiter
+                    # candidate as part of the current paragraph.
+                    rejected_divider = divider.number
         yield line, None
 
 
