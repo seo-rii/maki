@@ -1002,6 +1002,40 @@ fn lvm_preflight_rejects_a_forged_unbound_activation_plan() {
     );
 }
 
+/// Each verb has a run of its own: a plan whose steps belong to two of
+/// attach, detach and grow is none of them, and nothing of it runs. No
+/// plan builder makes one.
+#[test]
+fn a_plan_that_mixes_verbs_runs_no_step() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    let mut attach_and_detach = plan_attach(&request());
+    attach_and_detach
+        .steps
+        .extend(plan_detach(&request()).steps);
+    let error = execute_with(&attach_and_detach, Some(&state), &mut system).unwrap_err();
+    assert!(error.to_string().contains("mixes the steps of"), "{error}");
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+    assert!(system.backends.is_empty());
+    assert!(state.read("pg").unwrap().is_none());
+
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    let attached = state.read("pg").unwrap();
+    system.steps.clear();
+    for mixed in [
+        [plan_detach(&request()), plan_grow(&grow_request())],
+        [plan_grow(&grow_request()), plan_attach(&request())],
+    ] {
+        let [mut plan, other] = mixed;
+        plan.steps.extend(other.steps);
+        let error = execute_with(&plan, Some(&state), &mut system).unwrap_err();
+        assert!(error.to_string().contains("mixes the steps of"), "{error}");
+        assert!(system.steps.is_empty(), "{:?}", system.steps);
+        assert_eq!(state.read("pg").unwrap(), attached);
+    }
+}
+
 #[test]
 fn lvm_preflight_failure_does_not_adopt_a_new_external_mapping_for_rollback() {
     for appeared in [false, true] {
