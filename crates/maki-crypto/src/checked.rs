@@ -301,6 +301,12 @@ impl CryptoProvider for CheckedProvider {
     }
 }
 
+/// Bytes of the needle the prefilter compares at each alignment.
+const PREFILTER_LENGTH: usize = 16;
+/// The prefilter runs when the haystack is at most this much longer than the
+/// needle.
+const PREFILTER_MAX_EXTRA: usize = 256;
+
 // Search for the plaintext without deriving any table from it. A failure
 // table (KMP) or a shift table is a function of the unit's bytes that would
 // sit in ordinary heap memory, neither page-locked under `secure-buffers` nor
@@ -311,6 +317,16 @@ impl CryptoProvider for CheckedProvider {
 // linear in the worst case (at most 2n + 5m comparisons for an n-byte
 // haystack and an m-byte needle), so a provider cannot make the check
 // quadratic with a periodic answer.
+//
+// Its preprocessing alone reads the whole needle twice, while the answers a
+// cipher gives leave only a few alignments: one for a unit-sized ciphertext,
+// a few dozen for a nonce and a tag around it. When there are at most
+// `PREFILTER_MAX_EXTRA + 1`, the needle's first `PREFILTER_LENGTH` bytes are
+// compared at each of them first, and the two-way search runs only if one
+// matches: an occurrence starts with that prefix, so none is missed. For a
+// real ciphertext the first byte usually differs already. The prefilter keeps
+// no state either and adds at most `PREFILTER_LENGTH` comparisons per
+// alignment to the linear bound.
 //
 // Byte comparisons are injectable so adversarial-work regressions measure
 // the algorithm's actual work without depending on clocks or CPU speed.
@@ -324,6 +340,20 @@ fn contains_plaintext(
     }
     if needle.len() > haystack.len() {
         return false;
+    }
+    if haystack.len() - needle.len() <= PREFILTER_MAX_EXTRA {
+        let prefix = &needle[..needle.len().min(PREFILTER_LENGTH)];
+        let first = (0..=haystack.len() - needle.len()).find(|&position| {
+            prefix
+                .iter()
+                .zip(&haystack[position..])
+                .all(|(&a, &b)| compare(a, b) == Ordering::Equal)
+        });
+        match first {
+            None => return false,
+            Some(_) if prefix.len() == needle.len() => return true,
+            Some(_) => {}
+        }
     }
     // The later of the maximal suffixes under the two byte orders splits
     // needle = u v at a critical position (Crochemore and Rytter, "Text
@@ -406,7 +436,7 @@ fn maximal_suffix(
 
 #[cfg(test)]
 mod substring_tests {
-    use super::contains_plaintext;
+    use super::{contains_plaintext, PREFILTER_LENGTH, PREFILTER_MAX_EXTRA};
 
     fn search(haystack: &[u8], needle: &[u8]) -> bool {
         contains_plaintext(haystack, needle, |a, b| a.cmp(&b))
@@ -423,9 +453,20 @@ mod substring_tests {
     }
 
     /// Linear work: two comparisons per haystack byte and five per needle
-    /// byte cover preprocessing and every near match.
+    /// byte cover preprocessing and every near match, plus the prefilter's
+    /// at most `PREFILTER_LENGTH` comparisons per alignment where there are
+    /// few alignments.
     fn bound(haystack: &[u8], needle: &[u8]) -> usize {
-        2 * haystack.len() + 5 * needle.len()
+        2 * haystack.len() + 5 * needle.len() + prefilter_bound(haystack, needle)
+    }
+
+    fn prefilter_bound(haystack: &[u8], needle: &[u8]) -> usize {
+        match haystack.len().checked_sub(needle.len()) {
+            Some(extra) if extra <= PREFILTER_MAX_EXTRA => {
+                needle.len().min(PREFILTER_LENGTH) * (extra + 1)
+            }
+            _ => 0,
+        }
     }
 
     fn expected(haystack: &[u8], needle: &[u8]) -> bool {
@@ -644,6 +685,61 @@ mod substring_tests {
             ];
             for (case, needle, haystack) in &cases {
                 assert_linear(haystack, needle, case);
+            }
+        }
+    }
+
+    /// The shapes local and remote ciphers produce: a unit-sized ciphertext
+    /// (XTS) or one framed by a nonce and a tag, so only a few alignments
+    /// are possible. Their check must cost a few comparisons per alignment,
+    /// not a preprocessing pass over the whole unit.
+    #[test]
+    fn a_ciphertext_with_few_alignments_is_checked_in_a_few_comparisons_per_alignment() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let random = |rng: &mut Rng, length: usize| -> Vec<u8> {
+            (0..length).map(|_| rng.below(256) as u8).collect()
+        };
+        for overhead in [0, 16, 28, 60, PREFILTER_MAX_EXTRA] {
+            let needles = [
+                ("random", random(&mut rng, 4096)),
+                ("all-zero", vec![0; 4096]),
+                ("all-ones", vec![0xFF; 4096]),
+            ];
+            for (case, needle) in &needles {
+                let haystack = random(&mut rng, 4096 + overhead);
+                let (found, count) = comparisons(&haystack, needle);
+                assert!(!found, "{case} unit found in a random ciphertext");
+                assert!(
+                    count <= PREFILTER_LENGTH * (overhead + 1),
+                    "{case} unit, {overhead} bytes of framing: {count} comparisons"
+                );
+            }
+        }
+    }
+
+    /// An echo is still found when the prefilter matches, wherever the
+    /// framing puts it, and a prefix match alone is not an echo.
+    #[test]
+    fn a_framed_echo_is_found_and_a_matching_prefix_alone_is_not() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let needle: Vec<u8> = (0..4096).map(|_| rng.below(256) as u8).collect();
+        for overhead in [
+            0,
+            1,
+            12,
+            28,
+            60,
+            PREFILTER_MAX_EXTRA,
+            PREFILTER_MAX_EXTRA + 1,
+        ] {
+            for at in [0, overhead / 2, overhead] {
+                let mut haystack: Vec<u8> =
+                    (0..4096 + overhead).map(|_| rng.below(256) as u8).collect();
+                haystack[at..at + 4096].copy_from_slice(&needle);
+                assert_linear(&haystack, &needle, "framed echo");
+                let last = at + 4095;
+                haystack[last] ^= 1;
+                assert_linear(&haystack, &needle, "echo with its last byte changed");
             }
         }
     }
