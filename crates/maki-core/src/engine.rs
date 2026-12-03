@@ -42,10 +42,9 @@ use maki_crypto::{
     CiphertextUnit, Clock, CryptoContext, CryptoError, CryptoProvider, ErrorClass, PlaintextUnit,
     SecretBuffer, SystemClock,
 };
-use maki_format::ab::AbStore;
-use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::canary::{canary_plaintext, key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::geometry::Geometry;
-use maki_format::{layout, FormatError};
+use maki_format::FormatError;
 
 use crate::error::CoreError;
 use crate::recovery::RecoveryError;
@@ -2435,10 +2434,10 @@ pub async fn verify_key_canary(
     let superblock = volume.superblock().clone();
     let unit_size = superblock.geometry.crypto_unit_size as usize;
     let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
-    let loading = volume.clone();
-    let existing = storage_task(move || {
-        AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B)
-            .load::<KeyCanary>(loading.backing().as_ref())
+    let canary_ab = key_canary_store(&superblock.geometry);
+    let existing = storage_task({
+        let loading = volume.clone();
+        move || canary_ab.load::<KeyCanary>(loading.backing().as_ref())
     })
     .await??;
 
@@ -2559,7 +2558,7 @@ pub async fn verify_key_canary(
 async fn persist_key_canary(volume: Arc<Volume>, mut record: KeyCanary) -> Result<(), AttachError> {
     storage_task(move || {
         let backing = volume.backing();
-        let ab = AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B);
+        let ab = key_canary_store(&volume.superblock().geometry);
         ab.store(backing.as_ref(), &mut record)?;
         ab.store(backing.as_ref(), &mut record)?;
         backing.sync_dir("")?;

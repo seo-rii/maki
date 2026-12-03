@@ -914,16 +914,44 @@ const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "api_key",
     "-key",
     "_key",
+    "jwt",
+    "bearer",
+    "passcode",
 ];
 
+/// Words that mark a credential header only as a whole `-` or `_`
+/// separated part of its name: `X-Otp`, not `X-Footprint`.
+const SENSITIVE_HEADER_WORDS: &[&str] = &["otp"];
+
 /// Whether a header or gRPC metadata value must come from a credential
-/// reference rather than a literal (SPEC §9).
+/// reference rather than a literal (SPEC §9). A name ending in `key`
+/// counts too (`X-AccessKey`, `X-SubscriptionKey`).
 pub fn is_sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&name.as_str())
+        || name.ends_with("key")
         || SENSITIVE_HEADER_FRAGMENTS
             .iter()
             .any(|fragment| name.contains(fragment))
+        || name
+            .split(['-', '_'])
+            .any(|word| SENSITIVE_HEADER_WORDS.contains(&word))
+}
+
+/// HTTP authorization schemes whose literal value is a credential whatever
+/// header carries it (`X-Upstream = "Bearer eyJ..."`).
+const CREDENTIAL_VALUE_SCHEMES: &[&str] = &["bearer", "basic", "token"];
+
+/// Whether a literal header or metadata value starts with an authorization
+/// scheme followed by whitespace, and so carries a credential.
+fn is_credential_value(value: &str) -> bool {
+    let value = value.trim_start();
+    CREDENTIAL_VALUE_SCHEMES.iter().any(|scheme| {
+        value
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            && value[scheme.len()..].starts_with(|c: char| c.is_ascii_whitespace())
+    })
 }
 
 /// An HTTP provider `timeout` under this is accepted with a warning
@@ -1376,6 +1404,14 @@ impl VolumeConfig {
 }
 
 fn validate_header_value(value: &str) -> Result<(), ConfigError> {
+    // Never quote the value: it may be the secret this check refuses.
+    if is_credential_value(value) {
+        return Err(invalid(
+            "a literal HTTP header or gRPC metadata value starting with an authorization \
+             scheme (Bearer, Basic, Token) is a credential; use a credential reference with \
+             `format` (SPEC §9)",
+        ));
+    }
     http::HeaderValue::from_str(value)
         .map(|_| ())
         .map_err(|_| invalid("invalid HTTP header or gRPC metadata value"))

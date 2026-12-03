@@ -1358,7 +1358,7 @@ pub(crate) fn check_metadata_generations(
     )?;
     check_generation_pair(
         format_args!("key canary"),
-        AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B)
+        maki_format::canary::key_canary_store(store.geometry())
             .raw_generations::<KeyCanary>(backing)?,
     )?;
     store.check_metadata_generations()
