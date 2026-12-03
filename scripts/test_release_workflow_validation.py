@@ -988,8 +988,9 @@ class RpmManifest(unittest.TestCase):
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_an_error_publishing_checksums_leaves_the_bundle_retryable(self):
+        import runpy
         from unittest.mock import patch
-        from scripts import release_assets
+        rpm_manifest = runpy.run_path(str(HELPER))["rpm_manifest"]
 
         original = pathlib.Path.open
 
@@ -1000,7 +1001,7 @@ class RpmManifest(unittest.TestCase):
 
         with patch.dict(os.environ, self.environment), patch.object(pathlib.Path, "open", opening):
             with self.assertRaisesRegex(OSError, "disk full"):
-                release_assets.rpm_manifest(self.package, VERSION, COMMIT)
+                rpm_manifest(self.package, VERSION, COMMIT)
         self.assertEqual(list(self.bundle.iterdir()), [self.package])
         self.assertEqual(self.manifest().returncode, 0)
 
