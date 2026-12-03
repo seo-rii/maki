@@ -211,6 +211,61 @@ fn sequential_inspects_reuse_a_gateway_connection() {
     assert_eq!(requests.into_iter().count(), 3);
 }
 
+/// A gateway's session cache that counts the sessions a client resumed.
+#[derive(Debug)]
+struct CountedResumptions {
+    cache: Arc<rustls::server::ServerSessionMemoryCache>,
+    resumed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rustls::server::StoresServerSessions for CountedResumptions {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.cache.put(key, value)
+    }
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.cache.get(key)
+    }
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let value = self.cache.take(key);
+        if value.is_some() {
+            self.resumed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        value
+    }
+    fn can_cache(&self) -> bool {
+        true
+    }
+}
+
+/// A resumed handshake restores the gateway's certificate chain without
+/// verifying it again, so a gateway certificate past its notAfter would keep
+/// authenticating for as long as the store kept a ticket. The store's
+/// connections are pooled, so it verifies the chain on each new one instead.
+#[test]
+fn a_new_gateway_connection_verifies_the_certificate_again() {
+    let mut credentials = Credentials::new();
+    let resumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gateway_config = Arc::get_mut(&mut credentials.server).unwrap();
+    gateway_config.session_storage = Arc::new(CountedResumptions {
+        cache: rustls::server::ServerSessionMemoryCache::new(16),
+        resumed: resumed.clone(),
+    });
+    let state = CanonicalState::initial(IDENTITY).unwrap();
+    // Each reply closes its connection, so every request connects again.
+    let (address, requests, worker) = gateway(&credentials, vec![Some(range(&state, 1)); 3]);
+    let store = EtcdStore::open(credentials.options(address)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.handle(Role::Writer, &inspect()).unwrap(),
+            *state.record()
+        );
+    }
+    worker.join().unwrap();
+    assert_eq!(requests.into_iter().count(), 3);
+    assert_eq!(resumed.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[test]
 fn inspect_checks_preconditions_on_the_linearizable_record() {
     let credentials = Credentials::new();
