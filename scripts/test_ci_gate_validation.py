@@ -1699,7 +1699,9 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             shutil.copy(CAMPAIGN, root / "scripts" / "fuzz_campaign.py")
             temp = root / "temp"
             digest = "ab" * 32
+            revision = "f" * 40
             (temp / "build").mkdir(parents=True)
+            (temp / "build" / "versions.txt").write_text(f"revision {revision}\n")
             (temp / "build" / "SHA256SUMS").write_text(f"{digest}  journal_scan\n")
             (temp / "stats" / "fuzz-stats-journal_scan-1").mkdir(parents=True)
             (temp / "coverage" / "fuzz-coverage-journal_scan").mkdir(parents=True)
@@ -1716,13 +1718,14 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                     (temp / "stats" / "fuzz-stats-journal_scan-1" / "shard.json").write_text(json.dumps({
                         "target": "journal_scan", "shard": 1, "binary_sha256": digest, "artifacts": [],
                         "max_len": plan["matrix"][0]["max_len"],
-                        "corpus": {"inputs": 4, "bytes": 400},
+                        "corpus": {"inputs": 4, "bytes": 400}, "seeds": {"inputs": 1, "bytes": 3},
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,
-                                     "wall_seconds": cpu, "executions": 10} for worker in range(1, 5)]}))
+                                     "wall_seconds": cpu, "executions": 10, "rounds_run": 1,
+                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]} for worker in range(1, 5)]}))
                     step_summary.write_text("")
                     result = run_bash(job_step_script(summary, "summarize the campaign"), root, {
-                        "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp),
+                        "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp), "GITHUB_SHA": revision,
                         "GITHUB_STEP_SUMMARY": str(step_summary)})
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                     self.assertIn("| `journal_scan` | 4,096 |", step_summary.read_text())

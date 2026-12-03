@@ -87,6 +87,11 @@ weekly; `scripts/test_ci_security_validation.py` refuses an unpinned action.
 The `debian:12` and `quay.io/centos/centos:stream9` containers are still named
 by tag.
 
+
+Every job of `ci.yml` gets a token that may only read the repository, set in
+the workflow rather than left to the repository's default, and no checkout
+keeps the token in the workspace's git configuration.
+
 The baseline workspace suite includes unit tests, parser mutation smokes,
 the replay of every committed [fuzz seed](#fuzzing), golden format vectors,
 provider conformance, transport chaos, failpoints, manual-clock retry tests,
