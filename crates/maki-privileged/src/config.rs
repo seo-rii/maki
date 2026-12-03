@@ -119,6 +119,17 @@ impl AttachConfig {
                 "nbd_socket must end with a socket filename".into(),
             ));
         }
+        let reserved_state_file = request
+            .nbd_socket
+            .strip_prefix(BOUND_DEVICE_RECORD_DIR)
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .and_then(|relative| relative.split('/').next())
+            .is_some_and(|name| name == "attach.lock" || name.ends_with(".nbd"));
+        if path_at_or_below(BOUND_DEVICE_RECORD_DIR, &request.nbd_socket) || reserved_state_file {
+            return Err(ConfigError::Invalid(
+                "nbd_socket conflicts with attachment state".into(),
+            ));
+        }
         // These paths describe the Linux host even when rendering a plan elsewhere.
         if path_at_or_below(&request.mountpoint, &request.nbd_socket) {
             return Err(ConfigError::Invalid(
