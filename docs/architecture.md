@@ -319,7 +319,8 @@ projected record bytes, and all segment headers created by that write, or when
 the journal or overlay cannot be
 reclaimed. A
 failed reclaim marks the engine degraded until a later checkpoint succeeds; the
-[remediation log](review-remediation.md#bounded-journal) lists the exact rules.
+[journal bounds](configuration.md#journal-bounds) list the exact rules (SPEC
+§26).
 
 ## Provider boundary
 
@@ -435,6 +436,24 @@ owns both reader and writer futures in one task. Timeout, request cancellation,
 connection replacement, and provider drop retire that generation, cancel its
 task, release its socket, and fail its pending requests without disturbing a
 successor connection.
+
+The HTTP transport keeps hyper-util's 300 ms because reqwest builds that
+connector itself and never sets its other-family delay
+(`set_happy_eyeballs_timeout`); reqwest 0.12.28, the version `Cargo.lock`
+pins, offers no way to, and neither does 0.13.5. Its resolver hook decides
+only which addresses there are and in what order: the connector still splits
+them by family, and the first family's addresses together keep the whole
+connect timeout. A connect timeout shorter than `timeout` would end the first
+family, and so start the other, sooner, but it is also the bound over a
+host's only address and over the whole connect, TLS handshake included. A
+connector layer can read the URI only through the `Debug` output of the
+value it is handed (`Unnameable`), cannot build the connection type reqwest
+uses (`Conn`), and cannot copy that value, which is not `Clone`, so all it
+can do is call reqwest's own connect once and pass its result on. Two
+clients, one for each family, raced by Maki would keep a pool each and could
+both send a request that is not retry-safe. Shortening the delay needs a
+change to reqwest, or an HTTP client built on hyper-util with a connector of
+Maki's own, as the WebSocket transport dials the addresses itself.
 
 All remote transports support verified TLS and optional client certificate
 authentication. They trust one set of roots, built by `maki_crypto::tls_trust`:
