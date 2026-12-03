@@ -216,7 +216,12 @@ fn raw_connection(args: &[OsString], connect: bool) -> Result<RawConnection, Ref
     }
     config::check_raw_identifier(&identifier).map_err(invalid)?;
     if let Some(socket) = &socket {
-        config::check_abs_path("--socket", socket).map_err(invalid)?;
+        config::check_socket_path("--socket", socket).map_err(invalid)?;
+        if socket == "/" {
+            return Err(Refusal::Invalid(
+                "--socket must end with a socket filename".into(),
+            ));
+        }
     }
     let block_size = match values.remove("--block-size") {
         None => 4096,

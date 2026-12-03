@@ -230,13 +230,7 @@ impl AttachConfig {
             .nbd_socket
             .or(self.nbd_socket)
             .unwrap_or_else(|| format!("/run/maki/{volume}/nbd.sock"));
-        check_abs_path("nbd_socket", &nbd_socket)?;
-        #[cfg(unix)]
-        if std::os::unix::net::SocketAddr::from_pathname(&nbd_socket).is_err() {
-            return Err(ConfigError::Invalid(
-                "nbd_socket is not a usable Unix socket pathname".into(),
-            ));
-        }
+        check_socket_path("nbd_socket", &nbd_socket)?;
         let vg_name = overrides
             .vg_name
             .or(self.vg_name)
@@ -492,6 +486,18 @@ fn check_mountpoint_path(mountpoint: &str) -> Result<(), ConfigError> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// Validate the address used for a filesystem Unix stream socket.
+pub fn check_socket_path(name: &str, value: &str) -> Result<(), ConfigError> {
+    check_abs_path(name, value)?;
+    #[cfg(unix)]
+    if std::os::unix::net::SocketAddr::from_pathname(value).is_err() {
+        return Err(ConfigError::Invalid(format!(
+            "{name} is not a usable Unix socket pathname"
+        )));
     }
     Ok(())
 }
