@@ -1120,20 +1120,28 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
     reading.still_current(backing.as_ref())?;
     let sb = envelope.superblock;
+    // The superblock stores no name: the one value taken from the
+    // configuration says so, since inspect does not compare the two.
     let mut text = format!(
-        "volume:        {}\n\
-         uuid:          {}\n\
-         provider:      {}\n\
-         compatibility: {}\n\
-         virtual size:  {}\n\
-         unit size:     {}\n\
-         slot size:     {}\n\
-         generation:    {}\n\
+        "configured name:   {}\n\
+         uuid:              {}\n\
+         provider:          {}\n\
+         compatibility:     {}\n\
+         key identity:      {}\n\
+         crypto format:     {}\n\
+         created:           {}\n\
+         virtual size:      {}\n\
+         unit size:         {}\n\
+         slot size:         {}\n\
+         generation:        {}\n\
          metadata envelope: {}\n",
         cfg.volume.name,
         sb.volume_uuid,
         sb.provider_type,
         sb.crypto_compatibility_id,
+        stored_key_identity(&sb.key_identity),
+        sb.format_version,
+        creation_time(sb.created_unix),
         sb.geometry.max_virtual_size,
         sb.geometry.crypto_unit_size,
         sb.geometry.slot_size,
@@ -1167,6 +1175,43 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         plan.catalog_ab_bytes,
     );
     print_result(&text)
+}
+
+/// The key identity a volume stores, quoted as the configuration mismatch
+/// line quotes it; a volume a remote provider created stores none.
+fn stored_key_identity(identity: &str) -> String {
+    match identity {
+        "" => "none".to_owned(),
+        identity => format!("{identity:?}"),
+    }
+}
+
+/// A superblock's creation time: UTC calendar time and the stored seconds.
+fn creation_time(unix_seconds: u64) -> String {
+    let days = unix_seconds / 86_400;
+    let seconds = unix_seconds % 86_400;
+    // Days to a proleptic Gregorian date (Howard Hinnant's civil_from_days),
+    // in unsigned arithmetic: the epoch lies after the 0000-03-01 origin.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z (unix {unix_seconds})",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
 }
 
 fn check(config: &Path, deep: bool) -> Result<bool, String> {
@@ -1261,6 +1306,17 @@ fn control(
                 .map_err(io::Error::from)
                 .and_then(|()| writeln!(out))
                 .and_then(|()| out.flush());
+            drop(out);
+            // The JSON on stdout is for parsers; a refusal also says why on
+            // stderr, where a caller discarding stdout or a journal keeping
+            // only stderr still finds it.
+            if !ok {
+                let reason = match &v["error"] {
+                    serde_json::Value::String(error) => error.clone(),
+                    _ => v.to_string(),
+                };
+                diagnostic!("error: {command}: daemon refused: {reason}");
+            }
             if let Err(error) = written {
                 if error.kind() != io::ErrorKind::BrokenPipe {
                     let verdict = if ok { "success" } else { "failure" };
@@ -1288,6 +1344,35 @@ fn control(
     _timeout: Duration,
 ) -> ExitCode {
     fail("control socket commands require a Unix host".to_string())
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_without_a_key_identity_says_none() {
+        assert_eq!(stored_key_identity(""), "none");
+        assert_eq!(stored_key_identity("crypto-token"), "\"crypto-token\"");
+    }
+
+    #[test]
+    fn creation_time_is_utc_calendar_time() {
+        assert_eq!(creation_time(0), "1970-01-01T00:00:00Z (unix 0)");
+        // 2000-02-29, a leap day of a century leap year.
+        assert_eq!(
+            creation_time(951_782_400),
+            "2000-02-29T00:00:00Z (unix 951782400)"
+        );
+        assert_eq!(
+            creation_time(1_798_761_599),
+            "2026-12-31T23:59:59Z (unix 1798761599)"
+        );
+        assert_eq!(
+            creation_time(u64::MAX),
+            "584554051223-11-09T07:00:15Z (unix 18446744073709551615)"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
