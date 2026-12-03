@@ -1138,3 +1138,71 @@ fn an_interrupted_64_lv_activation_is_recovered_from_its_intent() {
     assert!(!system.inner.sysfs.join("dm-63").exists());
     assert!(state.read("pg").unwrap().is_none());
 }
+
+/// Runs a case once to count the uses its walks make of the inventory entry
+/// `name`, then once more for each of those uses with the entry removed just
+/// before it: listed by a walk, and gone when that walk uses it. `prepare`
+/// returns the simulated sysfs and what `run` needs.
+fn remove_at_every_use<T>(
+    name: &str,
+    mut prepare: impl FnMut() -> (PathBuf, T),
+    mut run: impl FnMut(T, &str),
+) {
+    let (sysfs, prepared) = prepare();
+    let (guard, uses) = crate::sysfs::remove_at_use(&sysfs, name, 0);
+    run(prepared, "not removed");
+    drop(guard);
+    assert!(uses.get() > 0, "no walk used {name}");
+    for at in 1..=uses.get() {
+        let (sysfs, prepared) = prepare();
+        let _guard = crate::sysfs::remove_at_use(&sysfs, name, at).0;
+        run(prepared, &format!("removed at use {at}"));
+    }
+}
+
+/// After a disconnect the kernel drops the device's partitions when the next
+/// opener rescans the empty disk, which is when cleanup observes it.
+#[test]
+fn cleanup_retires_the_record_when_a_partition_goes_during_its_observations() {
+    remove_at_every_use(
+        "nbd3p1",
+        || {
+            let prepared = activation_interrupted(true);
+            record_intent_partition(&prepared.1);
+            add_intent_partition(&prepared.3, "nbd3p1");
+            std::fs::write(prepared.3.sysfs.join("nbd3/size"), "0\n").unwrap();
+            (prepared.3.sysfs.clone(), prepared)
+        },
+        |(_fixture, state, req, mut system), case| {
+            cleanup_with(&plan_detach(&req), &state, &mut system)
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert!(system.fake.steps.is_empty(), "{case}");
+            assert!(state.read("pg").unwrap().is_none(), "{case}");
+        },
+    );
+}
+
+/// Any device-mapper device on the host can go while a verb observes it.
+#[test]
+fn recovery_completes_when_an_unrelated_mapping_goes_during_its_observations() {
+    remove_at_every_use(
+        "dm-9",
+        || {
+            let prepared = attached();
+            let other = prepared.3.sysfs.join("dm-9");
+            for directory in ["dm", "slaves", "holders"] {
+                std::fs::create_dir_all(other.join(directory)).unwrap();
+            }
+            std::fs::write(other.join("dm/name"), "root\n").unwrap();
+            std::fs::write(other.join("dm/uuid"), "LVM-root\n").unwrap();
+            std::fs::write(other.join("dev"), "253:9\n").unwrap();
+            (prepared.3.sysfs.clone(), prepared)
+        },
+        |(_fixture, state, req, mut system), case| {
+            recover_with(&plan_detach(&req), &state, &mut system)
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(system.fake.steps, ["umount", "lvm-deactivate"], "{case}");
+            assert!(state.read("pg").unwrap().is_none(), "{case}");
+        },
+    );
+}

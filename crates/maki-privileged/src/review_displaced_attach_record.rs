@@ -654,3 +654,45 @@ fn a_change_while_the_host_is_observed_keeps_the_record() {
         }
     }
 }
+
+/// Any device-mapper device on the host can go while a verb looks for what
+/// remains of the recorded attachment: one listed and gone when read is a
+/// listing that changed, not a host that cannot be read.
+#[test]
+fn a_mapping_that_goes_while_the_host_is_read_still_retires_the_record() {
+    for verb in ["cleanup", "recover", "detach"] {
+        let prepare = || {
+            let (host, state, stale, pg) = displaced(Holds::Proof, By::Volume);
+            let other = host.sysfs.join("dm-9");
+            for directory in ["dm", "slaves", "holders"] {
+                std::fs::create_dir_all(other.join(directory)).unwrap();
+            }
+            std::fs::write(other.join("dm/name"), "root\n").unwrap();
+            std::fs::write(other.join("dm/uuid"), "LVM-root\n").unwrap();
+            std::fs::write(other.join("dev"), "253:9\n").unwrap();
+            (host, state, stale, pg)
+        };
+        let run = |(mut host, state, _stale, pg): (
+            Host,
+            TrustedState,
+            BoundDeviceRecord,
+            AttachRequest,
+        ),
+                   case: &str| {
+            run_verb(verb, &pg, &state, &mut host)
+                .unwrap_or_else(|error| panic!("{verb}, {case}: {error}"));
+            assert!(host.commands.is_empty(), "{verb}, {case}");
+            assert!(state.read("pg").unwrap().is_none(), "{verb}, {case}");
+        };
+        let prepared = prepare();
+        let (guard, uses) = crate::sysfs::remove_at_use(&prepared.0.sysfs, "dm-9", 0);
+        run(prepared, "not removed");
+        drop(guard);
+        assert!(uses.get() > 0, "{verb}: dm-9 was never read");
+        for at in 1..=uses.get() {
+            let prepared = prepare();
+            let _guard = crate::sysfs::remove_at_use(&prepared.0.sysfs, "dm-9", at).0;
+            run(prepared, &format!("removed at use {at}"));
+        }
+    }
+}

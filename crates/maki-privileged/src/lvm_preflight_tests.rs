@@ -640,3 +640,64 @@ fn discovery_counts_the_nbd_parent_separately_from_pv_partitions() {
         }
     }
 }
+
+/// A partition listed for preflight and gone when read (the kernel rescans a
+/// device's partition table when it is opened) is not a candidate, and its
+/// absence is not a failed observation.
+#[test]
+fn a_partition_that_goes_during_discovery_is_not_a_candidate() {
+    // The kernel removes the inventory link and the object behind it
+    // together. The walk uses the link twice and the object four times.
+    for (link, uses_of_it) in [(true, 2), (false, 4)] {
+        for at in 1..=uses_of_it {
+            let case = format!("{} use {at}", if link { "link" } else { "object" });
+            let tree = Tree::new();
+            let class = tree.0.join("class");
+            let root = tree.0.join("block/nbd3");
+            let partition = root.join("nbd3p1");
+            std::fs::create_dir_all(root.join("holders")).unwrap();
+            std::fs::create_dir_all(partition.join("holders")).unwrap();
+            std::fs::create_dir(&class).unwrap();
+            std::fs::write(root.join("dev"), "43:3").unwrap();
+            std::fs::write(root.join("size"), "4096").unwrap();
+            std::fs::write(partition.join("dev"), "43:4").unwrap();
+            std::fs::write(partition.join("partition"), "1").unwrap();
+            std::fs::write(partition.join("start"), "128").unwrap();
+            std::fs::write(partition.join("size"), "512").unwrap();
+            std::os::unix::fs::symlink(&root, class.join("nbd3")).unwrap();
+            std::os::unix::fs::symlink(&partition, class.join("nbd3p1")).unwrap();
+            let uses = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counted = uses.clone();
+            let (watched, link_path) = (
+                if link {
+                    class.join("nbd3p1")
+                } else {
+                    partition.clone()
+                },
+                class.join("nbd3p1"),
+            );
+            let object = partition.clone();
+            let _guard = crate::sysfs::before_each_access(move |path| {
+                if path.starts_with(&watched) && object.exists() {
+                    counted.set(counted.get() + 1);
+                    if counted.get() == at {
+                        std::fs::remove_file(&link_path).unwrap();
+                        std::fs::remove_dir_all(&object).unwrap();
+                    }
+                }
+            });
+            let found = discover_at(&class, "/dev/nbd3", |path| match path.to_str() {
+                Some("/dev/nbd3") => Ok((43, 3)),
+                Some("/dev/nbd3p1") => Ok((43, 4)),
+                _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert!(uses.get() >= at, "{case}: never used {at} times");
+            assert_eq!(
+                found.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+                ["/dev/nbd3"],
+                "{case}"
+            );
+        }
+    }
+}

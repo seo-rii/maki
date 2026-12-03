@@ -1101,7 +1101,12 @@ root, so deleting or rewriting it must not be able to block cleanup (attach and
 `verify` still require it). A different mount or backend,
 unreadable observations, remaining device holders (including partition
 holders), and direct mounts of the NBD device or its partitions block unsafe
-deactivation or disconnect.
+deactivation or disconnect. A block device that goes, or is not complete yet,
+while an observation walks `/sys/class/block` (a partition the kernel drops
+once the disk is disconnected, any device-mapper device created or removed on
+the host) only means the listing changed: the helper makes the observation again,
+three times in all, and only an attribute still missing at the third is an
+unreadable observation. Its error names the path it could not read.
 
 If attach stopped after verified activation but before publishing the complete
 mapping proof, normal detach may use the saved recovery intent only while its
