@@ -305,7 +305,9 @@ Slot headers are authoritative; the shard catalog and the allocation maps are
 accelerators that an A/B fallback can leave one generation behind. Opening the
 store adopts data files the catalog copy does not list and, for a shard with an
 invalid or absent allocation copy, audits its slot headers and repairs the map
-in memory (the next checkpoint persists it; the deep check reports it). Reading
+in memory (the next checkpoint persists it; the deep check reports it). A slot
+the read path serves although both valid copies leave its bit clear is logged
+once and listed by the next checkpoint the same way. Reading
 a cleared slot probes it before answering zeros: only a slot whose header and
 ciphertext area are all zero is a hole, since a header can read back as zeros
 over ciphertext that survives it. A cataloged shard with
