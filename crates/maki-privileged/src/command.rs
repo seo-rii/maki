@@ -80,8 +80,13 @@ pub(super) fn finish_by_limit() -> Option<Instant> {
 }
 
 /// A command with a controlled environment: nothing inherited from the
-/// caller (no `LD_*`, no hostile `PATH`), a fixed system `PATH`, and
-/// `LC_ALL=C` so parsed output never depends on the caller's locale.
+/// caller (no `LD_*`, no hostile `PATH`), a fixed system `PATH`,
+/// `LC_ALL=C` so parsed output never depends on the caller's locale, and
+/// `LVM_SUPPRESS_FD_WARNINGS=1`. The helper's own descriptors are
+/// close-on-exec, but one it inherited without that flag (a wrapper's
+/// `exec 9>lock; flock 9`, a root shell rather than sudo) reaches every
+/// command; LVM closes it and, without the variable, says so on standard
+/// error, which the LVM preflight must refuse as a warning about the report.
 pub(crate) fn controlled(program: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -91,7 +96,8 @@ pub(crate) fn controlled(program: &str) -> Command {
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .env("LVM_SUPPRESS_FD_WARNINGS", "1");
     command
 }
 

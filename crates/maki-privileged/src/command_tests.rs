@@ -245,3 +245,44 @@ fn an_nbd_steps_deadline_is_the_step_limit_or_an_earlier_finish_by() {
         assert_eq!(step_deadline().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }
+
+/// A descriptor the helper inherited without close-on-exec reaches every
+/// command it runs (a wrapper's `exec 9>lock; flock 9`, a shell started as
+/// root without sudo). LVM closes such a descriptor and, unless
+/// `LVM_SUPPRESS_FD_WARNINGS` is set, prints "File descriptor N (...) leaked
+/// on lvm invocation" on standard error, which the LVM preflight takes for a
+/// failed report: every attach from such a context was refused. The script
+/// stands in for LVM's check (`_close_stray_fds` in `tools/lvmcmdline.c`,
+/// which tests only that the variable is set) on a descriptor given to this
+/// child alone.
+#[test]
+fn lvm_is_told_not_to_warn_about_a_descriptor_the_helper_inherited() {
+    let mut command = super::command::controlled("sh");
+    command.args([
+        "-c",
+        "[ -e /proc/self/fd/9 ] || exit 3; \
+         [ -n \"${LVM_SUPPRESS_FD_WARNINGS+set}\" ] || \
+         echo 'File descriptor 9 (/dev/null) leaked on lvm invocation.' >&2",
+    ]);
+    // In the child only, after its standard streams are set up: dup2 leaves
+    // the new descriptor without close-on-exec, as an inherited one is.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::dup2(0, 9) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = capture(&mut command, Policy::PROBE).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the descriptor was not inherited"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "",
+        "the LVM preflight refuses a report with anything on standard error"
+    );
+}
