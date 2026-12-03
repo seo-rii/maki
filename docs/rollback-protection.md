@@ -448,6 +448,20 @@ shard, request and volume sizes that leave room for their actual metadata and
 checkpoint workload. The normal multi-GiB default reserves are inappropriate
 for this bounded mode and are rejected.
 
+The journal lives inside the capacity too, and `backing.journal_max_bytes`
+must be at most the capacity less both reserves; validation refuses a larger
+bound with the figure it allows. The default journal sizes (256 MiB segments,
+a 4 GiB bound) are therefore refused under every capacity, so set both.
+Attach validates the same way; both settings may change between attaches, so
+an existing volume configured beyond the bound attaches again once they are
+lowered. A checkpoint deletes only sealed segments, and the active segment is
+sealed only once it fills to `journal_segment_size`: a segment that cannot
+fill in the capacity the slots and metadata leave is never reclaimed, and
+writes fail with ENOSPC until a restart seals it. Keep `journal_segment_size`
+a small fraction of the capacity, as the
+[local example](#local-configuration-and-creation) does (1 MiB segments and
+an 8 MiB bound in 128 MiB).
+
 On attach, the configured capacity must equal the authenticated manifest's
 stored capacity, in both local and remote modes. Changing the configuration
 does not resize an existing backing; a different capacity requires migration.
