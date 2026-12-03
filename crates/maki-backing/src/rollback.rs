@@ -274,6 +274,9 @@ fn slots_of<'a>(nodes: impl Iterator<Item = &'a Node>) -> BTreeSet<u64> {
         .collect()
 }
 
+const NOT_INDEPENDENT: &str =
+    "rollback witness must be outside the backing tree on a different filesystem";
+
 fn independent_paths(root: &Path, witness: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -284,9 +287,7 @@ fn independent_paths(root: &Path, witness: &Path) -> io::Result<()> {
             || b.starts_with(&a)
             || std::fs::metadata(&a)?.dev() == std::fs::metadata(&b)?.dev()
         {
-            return Err(input(
-                "rollback witness must be outside the backing tree on a different filesystem",
-            ));
+            return Err(input(NOT_INDEPENDENT));
         }
         Ok(())
     }
@@ -298,6 +299,75 @@ fn independent_paths(root: &Path, witness: &Path) -> io::Result<()> {
             "rollback backing requires Linux",
         ))
     }
+}
+
+/// [`independent_paths`] before either directory is created, so that a
+/// refused creation leaves none behind: each path as it will resolve once
+/// its missing directories are created, the canonical form of its nearest
+/// existing ancestor followed by the missing names, on that ancestor's
+/// filesystem. A path this cannot tell (a missing part that is not a plain
+/// name, an ancestor that cannot be examined) is left to `independent_paths`,
+/// which runs on the created directories and stays the authoritative check.
+fn independent_planned_paths(root: &Path, witness: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::{Component, PathBuf};
+        fn planned(path: &Path) -> Option<(PathBuf, u64)> {
+            let absolute = std::path::absolute(path).ok()?;
+            let components: Vec<Component> = absolute.components().collect();
+            for existing in (1..=components.len()).rev() {
+                let ancestor: PathBuf = components[..existing].iter().collect();
+                match std::fs::canonicalize(&ancestor) {
+                    Ok(mut found) => {
+                        let device = std::fs::metadata(&found).ok()?.dev();
+                        for part in &components[existing..] {
+                            match part {
+                                Component::Normal(name) => found.push(name),
+                                _ => return None,
+                            }
+                        }
+                        return Some((found, device));
+                    }
+                    // Missing, and not a link that leads nowhere.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && std::fs::symlink_metadata(&ancestor)
+                                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        if let (Some((a, a_device)), Some((b, b_device))) = (planned(root), planned(witness)) {
+            if a.starts_with(&b) || b.starts_with(&a) || a_device == b_device {
+                return Err(input(NOT_INDEPENDENT));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, witness);
+        Ok(())
+    }
+}
+
+/// [`require_unpublished_local`] before anything is created or locked, so
+/// that a refused creation leaves both directories as it found them: an
+/// existing directory is examined through a read-only view, which creates
+/// nothing, and a missing one holds nothing to refuse. A directory that
+/// cannot be opened so is left to the creation, whose examination under the
+/// backing's lock stays the authoritative one: this only refuses earlier
+/// what that examination would refuse.
+fn preflight_unpublished_local(root: &Path, witness: &Path) -> io::Result<()> {
+    if let Ok(disk) = FileBacking::read_only(root) {
+        require_unpublished_disk(&disk)?;
+    }
+    if let Ok(witness) = FileBacking::read_only(witness) {
+        require_unused_witness(&witness)?;
+    }
+    Ok(())
 }
 
 impl RollbackBacking {
@@ -342,6 +412,10 @@ impl RollbackBacking {
                 "rollback backing requires Linux",
             ));
         }
+        // Refuse what can be refused before anything is created: a refused
+        // creation leaves the directories it names as it found them.
+        independent_planned_paths(root, witness)?;
+        preflight_unpublished_local(root, witness)?;
         let disk = FileBacking::new(root)?;
         // Creation of directories is authorized only on this explicit path.
         let witness_dir = FileBacking::new(witness)?;
@@ -794,16 +868,23 @@ fn unwritten_marker(disk: &dyn Backing, magic: &[u8]) -> io::Result<bool> {
 /// this user may not open is removed before the marker is staged anew, and
 /// an arena or slot this user may not open is refused with the way out.
 fn require_unpublished_local(disk: &dyn Backing, witness: &dyn Backing) -> io::Result<()> {
-    let refused = || {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "rollback enrollment requires empty backing and witness directories",
-        )
-    };
+    require_unpublished_disk(disk)?;
+    require_unused_witness(witness)
+}
+
+fn not_empty_local() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "rollback enrollment requires empty backing and witness directories",
+    )
+}
+
+/// The backing's half of [`require_unpublished_local`].
+fn require_unpublished_disk(disk: &dyn Backing) -> io::Result<()> {
     for name in disk.list("")? {
         match leftover(disk, &name)? {
             Leftover::Unpublished => {}
-            Leftover::Other => return Err(refused()),
+            Leftover::Other => return Err(not_empty_local()),
             Leftover::Unopenable(error) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -816,12 +897,17 @@ fn require_unpublished_local(disk: &dyn Backing, witness: &dyn Backing) -> io::R
             }
         }
     }
+    Ok(())
+}
+
+/// The witness directory's half of [`require_unpublished_local`].
+fn require_unused_witness(witness: &dyn Backing) -> io::Result<()> {
     if witness
         .list("")?
         .iter()
         .any(|name| !FileWitness::left_by_an_unpublished_creation(name))
     {
-        return Err(refused());
+        return Err(not_empty_local());
     }
     Ok(())
 }
@@ -853,7 +939,9 @@ fn leftover(disk: &dyn Backing, name: &str) -> io::Result<Leftover> {
     // fails the check of the slot's contents (`unpublished_slot`) with the
     // bare error of that open (the system's for a link or a directory,
     // `FileBacking`'s own for a FIFO or a second name). The lock is taken
-    // before this, by both commands.
+    // before the examination that decides, by both commands; `create` also
+    // runs it earlier, unlocked through a read-only view, only to refuse
+    // before it creates anything.
     // The staged marker is never read, and `publish_marker` removes the
     // file under its name before it stages the marker, so one this user
     // may not open (what a root-run creation leaves when it is killed
@@ -1169,6 +1257,13 @@ impl State {
             }
         }
         candidate.files.retain(|id, _| retain.contains(id));
+        // Creation bounds the working names, but a directory sync publishes
+        // them beside the committed names of every other directory, removed
+        // ones that are not synced yet included: a manifest past the limit is
+        // out of space, as a creation past it is, not damage.
+        if candidate.entries.len() > MAX_ENTRIES {
+            return Err(no_space());
+        }
         candidate.validate()?;
         let bytes = candidate.encode()?;
         let slot = 1 - self.manifest_slot;

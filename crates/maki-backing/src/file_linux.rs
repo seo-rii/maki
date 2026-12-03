@@ -482,28 +482,50 @@ impl Directory {
         } else {
             libc::O_RDWR
         } | libc::O_NONBLOCK;
-        let file = if create {
-            create_or_open(&parent, &child, access)?
-        } else {
-            open_at(&parent, &child, access)?
-        };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "backing entry is not a regular file",
-            ));
+        // An inode with no name was removed, or replaced by a rename, after
+        // the open: the name is gone or names another file, which the next
+        // open finds (a name that is gone fails that open with `NotFound`).
+        // One more look is enough for one race. An inode that has lost its
+        // name again by then cannot tell a removal from another replacement,
+        // so the open fails, never as a second link and never as `NotFound`,
+        // which callers take for a name that does not exist.
+        for _ in 0..2 {
+            let file = if create {
+                create_or_open(&parent, &child, access)?
+            } else {
+                open_at(&parent, &child, access)?
+            };
+            #[cfg(test)]
+            AFTER_OPEN.with(|hook| {
+                if let Some(race) = hook.borrow_mut().as_mut() {
+                    race();
+                }
+            });
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "backing entry is not a regular file",
+                ));
+            }
+            // O_NOFOLLOW does not reject hardlinks. Inspect the opened inode,
+            // including existing files opened with O_CREAT and volume locks.
+            // This cannot prevent another link from being added after the
+            // check.
+            match metadata.nlink() {
+                0 => continue,
+                1 => return Ok(file),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "backing entry must have exactly one hard link",
+                    ))
+                }
+            }
         }
-        // O_NOFOLLOW does not reject hardlinks. Inspect the opened inode,
-        // including existing files opened with O_CREAT and volume locks.
-        // This cannot prevent another link from being added after the check.
-        if metadata.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "backing entry must have exactly one hard link",
-            ));
-        }
-        Ok(file)
+        Err(io::Error::other(
+            "backing entry was removed or replaced again while it was opened",
+        ))
     }
 
     /// A lock file opened read-only, created first only if it is missing.
@@ -520,6 +542,17 @@ impl Directory {
 #[cfg(test)]
 #[path = "root_directory_tests.rs"]
 mod root_directory_tests;
+
+#[cfg(test)]
+thread_local! {
+    /// What a test runs between an open and the inspection of what it opened.
+    static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[path = "open_race_tests.rs"]
+mod open_race_tests;
 
 #[cfg(test)]
 #[path = "creation_owner_tests.rs"]

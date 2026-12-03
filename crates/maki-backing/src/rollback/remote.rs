@@ -958,13 +958,21 @@ impl RollbackBacking {
         if expected.current.is_some() || expected.phase != Phase::Released {
             return Err(input("remote witness already enrolled or occupied"));
         }
-        let disk = remote_root(root, true)?;
-        let guard = OperationGuard::acquire(disk.as_ref())?;
-        let _enrollment = disk.try_lock(super::ENROLL_LOCK)?;
         let creation = Enrollment {
             identity: expected.identity,
             capacity,
         };
+        // Refuse an occupied root before anything is created in it: an
+        // existing root is examined through a read-only view, which creates
+        // nothing, as a snapshot destination is. A root that cannot be opened
+        // so is left to `remote_root`, and the examination under both root
+        // locks (`initialize_remote_root`) stays the one that decides.
+        if let Ok(existing) = FileBacking::read_only(root) {
+            require_empty_remote_root(&existing, Some(&creation))?;
+        }
+        let disk = remote_root(root, true)?;
+        let guard = OperationGuard::acquire(disk.as_ref())?;
+        let _enrollment = disk.try_lock(super::ENROLL_LOCK)?;
         initialize_remote_root(disk.as_ref(), Some(&creation))?;
         Enrollment::load_or_create(disk.as_ref(), expected.identity, capacity)?;
         let authorization = SessionAuthorization::generate()?;

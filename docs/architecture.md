@@ -54,7 +54,11 @@ following symlinks. Each file open checks the opened descriptor for a regular
 file with exactly one hard link, including existing files opened with creation
 enabled and volume lock files. This rejects existing aliases to another backing
 file or a file outside the root before returning a writable handle, using the
-same single-link policy as remote namespace garbage collection. Hardlink-based
+same single-link policy as remote namespace garbage collection. An opened file
+that shows no link at all was removed, or replaced by a rename, after the open;
+the open looks the name up once more, which finds the replacement or reports
+the name as `NotFound`, never as an alias. An inode that has lost its name
+again by then fails the open with an error that claims neither. Hardlink-based
 backing copies are unsupported while the extra links exist; see the
 [backing support requirements](deployment/support-matrix.md#backing-store-below-maki).
 
