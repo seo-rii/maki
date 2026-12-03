@@ -521,6 +521,16 @@ endpoints were tried in: under `stall` it stays pending, and under
 breakers, endpoint limits, and global byte and request semaphores prevent a
 failing provider from causing unbounded work.
 
+An endpoint's retry budget is earned by first attempts and spent by repeat
+attempts on that endpoint, with the minimum probe rate as the floor. A long
+outage empties it, since the half-open probes are repeats, and operations
+stalled through the outage have no first attempt left to earn with: they would
+resume one per probe interval after the endpoint recovered. When the endpoint's
+circuit closes, its bucket is therefore filled to `burst`, and until the next
+failure charged to it, a retry that spent a token and succeeded returns it, so
+the budget limits only retries that fail. A `retry_ratio` of 0 earns no tokens
+and is not filled: its retries stay at the minimum probe rate.
+
 A provider that is not retry-safe is sent each request at most once: after an
 attempt that may have reached the endpoint fails, the dispatcher neither
 retries nor fails over, under either availability policy. An attempt that

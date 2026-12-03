@@ -86,10 +86,23 @@ fn lock_pages(address: *const u8, length: usize) -> Option<PageLock> {
     let last = address.checked_add(length - 1)? / page_size * page_size;
     let mut references = locked_pages().lock();
     // mlock/munlock do not stack: serialize them with the ownership counts.
-    // A failed mlock changes no locks and earns no references.
     // SAFETY: every page intersects this buffer's live allocation. The
     // aligned range also works on Unix hosts requiring page alignment.
     if unsafe { libc::mlock(start as *const libc::c_void, last - start + page_size) } != 0 {
+        // A failed mlock earns no references, but it can leave pages
+        // locked: Linux checks RLIMIT_MEMLOCK before it changes anything,
+        // but past that check it locks the range mapping by mapping and
+        // keeps what it locked when a later mapping fails (a split refused
+        // at vm.max_map_count), and a failure to fault the pages in leaves
+        // the whole range locked. Unlock the pages no buffer owns, or they
+        // stay charged to the limit with nobody to release them; pages
+        // another buffer owns were locked before and stay so. A failed
+        // munlock is ignored, as at release.
+        unowned_runs(&references, start..=last, page_size, |start, length| {
+            // SAFETY: as above; no buffer owns these pages, under the
+            // process-wide registry lock.
+            unsafe { libc::munlock(start as *const libc::c_void, length) };
+        });
         return None;
     }
     for page in (start..=last).step_by(page_size) {
@@ -102,9 +115,11 @@ fn lock_pages(address: *const u8, length: usize) -> Option<PageLock> {
     })
 }
 
+/// Call `unlock` with each maximal run of `pages` that no buffer owns in
+/// `references`, as (start, length in bytes).
 #[cfg(unix)]
-fn release_pages(
-    references: &mut HashMap<usize, usize>,
+fn unowned_runs(
+    references: &HashMap<usize, usize>,
     pages: std::ops::RangeInclusive<usize>,
     page_size: usize,
     mut unlock: impl FnMut(usize, usize),
@@ -112,10 +127,7 @@ fn release_pages(
     let last_page = *pages.end();
     let mut run_start = None;
     for page in pages.step_by(page_size) {
-        let owners = references.get_mut(&page).expect("page lock is registered");
-        *owners -= 1;
-        if *owners == 0 {
-            references.remove(&page);
+        if !references.contains_key(&page) {
             run_start.get_or_insert(page);
         } else if let Some(start) = run_start.take() {
             unlock(start, page - start);
@@ -124,6 +136,23 @@ fn release_pages(
     if let Some(start) = run_start {
         unlock(start, last_page - start + page_size);
     }
+}
+
+#[cfg(unix)]
+fn release_pages(
+    references: &mut HashMap<usize, usize>,
+    pages: std::ops::RangeInclusive<usize>,
+    page_size: usize,
+    unlock: impl FnMut(usize, usize),
+) {
+    for page in pages.clone().step_by(page_size) {
+        let owners = references.get_mut(&page).expect("page lock is registered");
+        *owners -= 1;
+        if *owners == 0 {
+            references.remove(&page);
+        }
+    }
+    unowned_runs(references, pages, page_size, unlock);
 }
 
 #[cfg(unix)]
@@ -498,16 +527,14 @@ impl<T> SecretBox<T> {
         let page_lock = guard(slot.as_ptr().cast(), std::mem::size_of::<T>());
         let mut staged = std::mem::MaybeUninit::new(value);
         // SAFETY: both pointers are valid, aligned and distinct; the staged
-        // value is moved (not dropped) and its bytes are then erased as
-        // plain bytes, which MaybeUninit permits.
-        unsafe {
-            std::ptr::copy_nonoverlapping(staged.as_ptr(), slot.as_mut_ptr(), 1);
-            std::slice::from_raw_parts_mut(
-                staged.as_mut_ptr().cast::<u8>(),
-                std::mem::size_of::<T>(),
-            )
-            .zeroize();
-        }
+        // value is moved (not dropped) out of the MaybeUninit.
+        unsafe { std::ptr::copy_nonoverlapping(staged.as_ptr(), slot.as_mut_ptr(), 1) };
+        // Erase the staging copy as a whole MaybeUninit<T>, with a volatile
+        // write of zeros. Not through a `&mut [u8]` over its bytes: padding
+        // or a union's inactive variant (the `aes` crate's autodetecting
+        // cipher is one) leaves some of them uninitialized, and a reference
+        // to uninitialized `u8`s is not valid even if it is only written.
+        staged.zeroize();
         // SAFETY: the slot was initialized by the copy above.
         let value = Box::into_raw(unsafe { slot.assume_init() });
         Self {
@@ -587,6 +614,94 @@ mod tests {
         });
         assert_eq!(ranges, [(4096, 3 * 4096), (5 * 4096, 2 * 4096)]);
         assert_eq!(references, HashMap::from([(4 * 4096, 1)]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_lock_unlocks_only_the_pages_nobody_owns() {
+        let references = HashMap::from([(2 * 4096, 1), (5 * 4096, 3)]);
+        let mut ranges = Vec::new();
+        unowned_runs(&references, 4096..=6 * 4096, 4096, |start, len| {
+            ranges.push((start, len))
+        });
+        assert_eq!(
+            ranges,
+            [(4096, 4096), (3 * 4096, 2 * 4096), (6 * 4096, 4096)]
+        );
+    }
+
+    /// `VmFlags` of the mapping holding `address` includes `lo`
+    /// (VM_LOCKED).
+    #[cfg(target_os = "linux")]
+    fn kernel_page_locked(address: usize) -> bool {
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut contains_address = false;
+        for line in maps.lines() {
+            if let Some((start, end)) = line
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.split_once('-'))
+                .and_then(|(start, end)| {
+                    Some((
+                        usize::from_str_radix(start, 16).ok()?,
+                        usize::from_str_radix(end, 16).ok()?,
+                    ))
+                })
+            {
+                contains_address = (start..end).contains(&address);
+            } else if contains_address && line.starts_with("VmFlags:") {
+                return line.split_whitespace().any(|flag| flag == "lo");
+            }
+        }
+        false
+    }
+
+    /// Linux checks `RLIMIT_MEMLOCK` before an `mlock` changes anything,
+    /// but past that check it flags the range mapping by mapping and keeps
+    /// what it flagged when a later part fails. A range that ends in an
+    /// unmapped page fails with ENOMEM and left the mapped pages before it
+    /// locked, charged to the limit with no owner to release them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_lock_leaves_no_page_locked() {
+        // SAFETY: sysconf has no pointer arguments.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // SAFETY: a fresh anonymous private mapping; its last page is
+        // unmapped again, and only the two mapped pages are touched.
+        let base = unsafe {
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                3 * page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            assert_eq!(
+                libc::munmap(base.cast::<u8>().add(2 * page_size).cast(), page_size),
+                0
+            );
+            base.cast::<u8>()
+        };
+        let address = base as usize;
+        let mapped = lock_pages(base, 2 * page_size);
+        assert!(mapped.is_some(), "this Linux regression requires mlock");
+        assert!(kernel_page_locked(address));
+        drop(mapped);
+        assert!(!kernel_page_locked(address));
+
+        assert!(
+            lock_pages(base, 3 * page_size).is_none(),
+            "a range with an unmapped page cannot be locked"
+        );
+        assert!(
+            !kernel_page_locked(address),
+            "a failed lock left a page locked with no owner"
+        );
+        assert!(!locked_pages().lock().contains_key(&address));
+        // SAFETY: the two pages mapped above, unused from here on.
+        assert_eq!(unsafe { libc::munmap(base.cast(), 2 * page_size) }, 0);
     }
 
     #[test]
