@@ -12,6 +12,11 @@
 //! against the `ReferenceBlockModel` oracle after every cycle, and
 //! `checkpoint_sequence ≤ durable_sequence` after every recovery.
 //!
+//! After a plain restart with no injected fault every unit must read its
+//! newest acknowledged value, flushed or not: a behavioural pin, not a
+//! SPEC §12 requirement, which guarantees only FLUSH/FUA-acknowledged data
+//! (see `check_all`).
+//!
 //! A second sweep injects random `fdatasync` failures (Linux semantics: the
 //! dirty writes are lost) during the workload; acknowledged data must still
 //! obey the oracle and a failed write may surface but never a foreign value.
@@ -341,10 +346,19 @@ impl Maybe {
 
 /// Compare every unit after a recovery against the oracle and adopt what
 /// was observed as the new durable state.
+///
+/// With `exact` (a plain restart with no injected fault) every unit must read
+/// its newest acknowledged value, flushed or not: the page cache keeps the
+/// unsynced journal records and recovery accepts them (K-01). This pins
+/// today's behaviour; it is not a SPEC §12 requirement, which guarantees only
+/// FLUSH/FUA-acknowledged data, so a deliberate change may relax it. After a
+/// power loss, or with injected faults, any value the oracle allows is
+/// accepted.
 async fn check_all(
     engine: &Engine,
     model: &mut ReferenceBlockModel,
     maybe: &mut Maybe,
+    exact: bool,
     what: &str,
     history: &str,
 ) {
@@ -361,6 +375,11 @@ async fn check_all(
             Ok(actual) => actual,
             Err(e) => panic!("{what}: unit {unit}: read failed: {e}\n{history}"),
         };
+        assert!(
+            !exact || actual == model.read(unit),
+            "{what}: unit {unit} does not read its newest acknowledged write after a plain \
+             restart\n{history}"
+        );
         if let Err(violation) = model.crash_adopt(unit, &actual) {
             // An unacknowledged write may or may not have landed; anything
             // else is a durability violation.
@@ -601,7 +620,16 @@ async fn sweep_verbose(
                 trace.report()
             ),
         };
-        check_all(&engine, &mut model, &mut maybe, &what, &trace.report()).await;
+        let exact = !cycle.power_loss && sync_fault_permille == 0;
+        check_all(
+            &engine,
+            &mut model,
+            &mut maybe,
+            exact,
+            &what,
+            &trace.report(),
+        )
+        .await;
 
         if sync_fault_permille > 0 || verbose.is_some() {
             backing.set_fault_hook(Some(sync_fault_hook(
@@ -697,6 +725,7 @@ async fn restart_followed_by_power_loss_keeps_recovered_state() {
             &engine,
             &mut model,
             &mut maybe,
+            true,
             &format!("seed {seed} restart"),
             "",
         )
@@ -709,6 +738,7 @@ async fn restart_followed_by_power_loss_keeps_recovered_state() {
             &engine,
             &mut model,
             &mut maybe,
+            false,
             &format!("seed {seed} power loss"),
             "",
         )
@@ -1145,6 +1175,11 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
                 .read(unit * BIG_UNIT as u64, BIG_UNIT as usize)
                 .await
                 .unwrap();
+            // A plain restart keeps every acknowledged write (see `check_all`).
+            assert!(
+                power_loss || actual == model.read(unit),
+                "{what}: unit {unit} does not read its newest acknowledged write"
+            );
             if let Err(violation) = model.crash_adopt(unit, &actual) {
                 panic!("{what}: {violation}");
             }
@@ -1923,4 +1958,194 @@ async fn adopted_orphan_is_sized_before_a_repair_checkpoint_catalogs_it() {
         vec![0u8; UNIT as usize],
         "a neighbouring never-written unit still reads as zeros"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Failpoints at the adopted- and truncated-shard boundaries.
+//
+// The engine sweep of `review_stress.rs` runs on a fresh volume, where no
+// shard is adopted or truncated at open, so it never reaches these sites.
+
+/// Fail the first `n` hits of failpoint `name`; the counter reports how many
+/// failures it injected, so a test can prove it reached the site.
+fn fail_counting(
+    name: &str,
+    n: usize,
+) -> (
+    maki_test_support::failpoints::FailpointGuard,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use maki_test_support::failpoints::{set, FailpointAction};
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = fired.clone();
+    let remaining = Mutex::new(n);
+    let guard = set(
+        name,
+        FailpointAction::Callback(Arc::new(move || {
+            let mut remaining = remaining.lock();
+            if *remaining == 0 {
+                return None;
+            }
+            *remaining -= 1;
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(io::Error::other("injected"))
+        })),
+    );
+    (guard, fired)
+}
+
+/// Two writes into a shard whose open-time repair must persist first fail at
+/// `failpoint`; the third is acknowledged with FUA and survives a power loss
+/// as the unit's only value.
+async fn writes_fail_at_then_recover(engine: &Engine, failpoint: &str, unit: u64) {
+    let (guard, fired) = fail_counting(failpoint, 2);
+    for stamp in 1..=2 {
+        match engine.write(off(unit), &image(unit, stamp), true).await {
+            Err(CoreError::Io(_)) => {}
+            other => panic!("{failpoint}: write {stamp} returned {other:?}"),
+        }
+    }
+    engine
+        .write(off(unit), &image(unit, 3), true)
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "{failpoint}: the writes never reached the failpoint"
+    );
+}
+
+/// An adopted orphan's data file is sized and its maps are stored before
+/// the first write into it is accepted. A failure at either step fails that
+/// write, a retry repeats the step, and what the retry acknowledges survives
+/// a power loss, with the shard's never-written units still holes.
+#[tokio::test]
+async fn an_adopted_orphans_failed_size_proof_or_map_store_fails_the_write_and_is_retried() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    let geometry = superblock().geometry;
+    let physical = geometry.units_per_shard() * geometry.slot_size;
+    for failpoint in ["store.data_size_sync", "store.adopted_alloc_store"] {
+        let backing = Arc::new(CrashableBacking::new());
+        drop(attach(&backing).await);
+        let path = layout::shard_data(0);
+        drop(backing.open(&path, true).unwrap());
+        backing.sync_dir(layout::DATA_DIR).unwrap();
+
+        let engine = attach(&backing).await;
+        writes_fail_at_then_recover(&engine, failpoint, 3).await;
+        drop(engine);
+        backing.crash_all_lost();
+
+        let engine = attach(&backing).await;
+        assert_eq!(
+            engine.read(off(3), UNIT as usize).await.unwrap(),
+            image(3, 3),
+            "{failpoint}: the acknowledged write"
+        );
+        engine.checkpoint().await.unwrap();
+        assert_eq!(
+            backing.open(&path, false).unwrap().len().unwrap(),
+            physical,
+            "{failpoint}"
+        );
+        drop(engine);
+        backing.crash_all_lost();
+
+        let engine = attach(&backing).await;
+        assert_eq!(
+            engine.read(off(3), UNIT as usize).await.unwrap(),
+            image(3, 3),
+            "{failpoint}: the checkpointed write"
+        );
+        assert_eq!(
+            engine.read(off(5), UNIT as usize).await.unwrap(),
+            vec![0u8; UNIT as usize],
+            "{failpoint}: a never-written unit of the adopted shard is a hole"
+        );
+    }
+}
+
+/// The damage marks of a truncated data file are stored before the file is
+/// grown back: the growth zero-fills the slots they stand for. A failure
+/// there fails the write that needs the growth, and a retry stores them
+/// first, so a power loss right after the growth still finds the slots past
+/// the old end damaged, not holes.
+#[tokio::test]
+async fn a_truncated_shards_failed_damage_mark_store_fails_the_write_and_is_retried() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    let engine = attach(&backing).await;
+    let geometry = superblock().geometry;
+    let physical = geometry.units_per_shard() * geometry.slot_size;
+    engine.write(off(1), &image(1, 1), true).await.unwrap();
+    engine.write(off(6), &image(6, 1), true).await.unwrap();
+    engine.checkpoint().await.unwrap();
+    drop(engine);
+    let (shard_idx, in_shard) = geometry.shard_of_unit(6);
+    assert_eq!(geometry.shard_of_unit(7), (shard_idx, in_shard + 1));
+    let path = layout::shard_data(shard_idx);
+    let data = backing.open(&path, false).unwrap();
+    data.set_len(geometry.slot_offset(in_shard) - 7).unwrap();
+    data.sync_data().unwrap();
+    drop(data);
+
+    let mut engine = attach(&backing).await;
+    let (guard, fired) = fail_counting("store.damage_marks_store", 2);
+    for stamp in 1..=2 {
+        match engine.write(off(2), &image(2, stamp), true).await {
+            Err(CoreError::Io(_)) => {}
+            other => panic!("write {stamp} returned {other:?}"),
+        }
+    }
+    drop(guard);
+    assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The retry stores the marks and grows the file back; the map store
+    // after that fails, and power is lost with nothing else run, a
+    // checkpoint above all (it would store the marks too).
+    {
+        let (_guard, fired) = fail_counting("store.adopted_alloc_store", 1);
+        match engine.write(off(2), &image(2, 3), true).await {
+            Err(CoreError::Io(_)) => {}
+            other => panic!("write 3 returned {other:?}"),
+        }
+        assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    assert_eq!(backing.open(&path, false).unwrap().len().unwrap(), physical);
+    drop(engine);
+    backing.crash_all_lost();
+
+    engine = attach(&backing).await;
+    let failed: Vec<Vec<u8>> = (1..=3).map(|stamp| image(2, stamp)).collect();
+    let unit_2 = engine.read(off(2), UNIT as usize).await.unwrap();
+    assert!(
+        unit_2 == vec![0u8; UNIT as usize] || failed.contains(&unit_2),
+        "unit 2 shows a value no write gave it"
+    );
+    engine.write(off(2), &image(2, 4), true).await.unwrap();
+    for checkpoint in [false, true] {
+        if checkpoint {
+            engine.checkpoint().await.unwrap();
+        }
+        drop(engine);
+        backing.crash_all_lost();
+        engine = attach(&backing).await;
+        for (unit, stamp) in [(1u64, 1u32), (2, 4)] {
+            assert_eq!(
+                engine.read(off(unit), UNIT as usize).await.unwrap(),
+                image(unit, stamp),
+                "checkpoint={checkpoint}: unit {unit}"
+            );
+        }
+        for unit in [6u64, 7] {
+            match engine.read(off(unit), UNIT as usize).await {
+                Err(CoreError::Corrupt(_)) | Err(CoreError::Io(_)) => {}
+                other => panic!(
+                    "checkpoint={checkpoint}: unit {unit} past the truncation read {:?}",
+                    other.map(|_| "data")
+                ),
+            }
+        }
+    }
 }
