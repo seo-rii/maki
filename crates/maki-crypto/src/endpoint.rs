@@ -370,6 +370,17 @@ struct ValidationProvider {
 }
 
 impl ValidationProvider {
+    async fn raw_capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+        let _admission = self.admit(0).await?;
+        self.endpoint.inflight.fetch_add(1, Ordering::SeqCst);
+        let _inflight = InflightGuard(&self.endpoint.inflight);
+        self.endpoint
+            .provider
+            .capabilities()
+            .await
+            .map_err(|error| self.failure("capabilities", error))
+    }
+
     /// What a failed validation RPC is evidence of. The self-test and the
     /// cross-endpoint check serve attach, where an endpoint that answers a
     /// negative probe, or the decrypt of its peer's ciphertext, with
@@ -460,15 +471,7 @@ impl CryptoProvider for ValidationProvider {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        let _admission = self.admit(0).await?;
-        self.endpoint.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightGuard(&self.endpoint.inflight);
-        let mut caps = self
-            .endpoint
-            .provider
-            .capabilities()
-            .await
-            .map_err(|error| self.failure("capabilities", error))?;
+        let mut caps = self.raw_capabilities().await?;
         // Split self-test probes to fit both logical batch limits and the
         // worst-case resident ciphertext budget of this validation endpoint.
         let byte_budget = self
@@ -1007,7 +1010,7 @@ impl EndpointSet {
             // The validator is *invoked* here (its attempt is accounted
             // synchronously); only the resulting future runs in the
             // background.
-            let bounded = |endpoint, reference| -> Arc<dyn CryptoProvider> {
+            let bounded = |endpoint, reference| {
                 Arc::new(ValidationProvider {
                     endpoint,
                     global: self.global.clone(),
@@ -1015,11 +1018,8 @@ impl EndpointSet {
                     reference,
                 })
             };
-            let attempt = validator(
-                bounded(reference, true),
-                bounded(endpoint.clone(), false),
-                context.clone(),
-            );
+            let candidate = bounded(endpoint.clone(), false);
+            let attempt = validator(bounded(reference, true), candidate.clone(), context.clone());
             let changed = self.capacity_changed.clone();
             let clock = self.clock.clone();
             let cap = self
@@ -1037,16 +1037,19 @@ impl EndpointSet {
                 .contract_deferred
                 .load(Ordering::SeqCst)
                 .then(|| contract.clone());
+            let deadline = self
+                .config
+                .max_operation_time
+                .map(|limit| clock.now().saturating_add(limit));
             let task = tokio::spawn(async move {
                 let _guard = guard;
-                let result = async {
+                let validate = async {
                     if let Some(frozen) = frozen {
-                        let advertised =
-                            endpoint.provider.capabilities().await.map_err(|error| {
-                                CryptoError::Retryable(format!(
-                                    "quarantined endpoint contract is unavailable: {error}"
-                                ))
-                            })?;
+                        let advertised = candidate.raw_capabilities().await.map_err(|error| {
+                            CryptoError::Retryable(format!(
+                                "quarantined endpoint contract is unavailable: {error}"
+                            ))
+                        })?;
                         if frozen.crypto_compatibility_id != advertised.crypto_compatibility_id
                             || advertised.max_ciphertext_size == 0
                             || advertised.supported_plaintext_sizes.contains(&0)
@@ -1058,8 +1061,18 @@ impl EndpointSet {
                         }
                     }
                     attempt.await
-                }
-                .await;
+                };
+                let result = if let Some(deadline) = deadline {
+                    let timed_out =
+                        || CryptoError::Retryable("endpoint revalidation timed out".into());
+                    tokio::select! {
+                        biased;
+                        _ = clock.sleep(deadline.saturating_sub(clock.now())) => Err(timed_out()),
+                        outcome = validate => if clock.now() >= deadline { Err(timed_out()) } else { outcome },
+                    }
+                } else {
+                    validate.await
+                };
                 match result {
                     Ok(()) => {
                         endpoint.validated.store(true, Ordering::SeqCst);
