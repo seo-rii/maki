@@ -511,7 +511,8 @@ pub struct CredentialRef {
     pub source: String,
     pub name: String,
     /// Optional template for header and metadata values, e.g.
-    /// `"Bearer {}"`: exactly one `{}`, replaced by the credential.
+    /// `"Bearer {}"`: exactly one `{}`, replaced by the credential, and
+    /// otherwise a valid header value.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -942,6 +943,11 @@ impl VolumeConfig {
     /// first family does not answer, the other gets less than half of the
     /// `timeout`, and none of one of 300 ms or less. The WebSocket and gRPC
     /// transports start it halfway through a short timeout instead.
+    ///
+    /// Two endpoints of the active transport whose URLs name the same server
+    /// (scheme, host, effective port, path and query): they are one server
+    /// listed twice, not a failover set. A URL listed twice on purpose (a
+    /// load balancer's) stays valid, and aliases are not seen.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         let http_timeout = match (&self.crypto.provider[..], &self.crypto.http) {
@@ -957,6 +963,19 @@ impl VolumeConfig {
                      can fail every connect"
                 ));
             }
+        }
+        let crypto = &self.crypto;
+        let endpoints = match &crypto.provider[..] {
+            "remote-http" => crypto.http.as_ref().map(|s| ("http", &s.endpoint)),
+            "remote-websocket" => crypto
+                .websocket
+                .as_ref()
+                .map(|s| ("websocket", &s.endpoint)),
+            "remote-grpc" => crypto.grpc.as_ref().map(|s| ("grpc", &s.endpoint)),
+            _ => None,
+        };
+        if let Some((transport, endpoints)) = endpoints {
+            warnings.extend(duplicate_endpoint_warnings(transport, endpoints));
         }
         warnings
     }
@@ -1459,7 +1478,31 @@ fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
              replaced by the credential",
         ));
     }
+    // The rest of the template is sent as written. The provider applies the
+    // header value rule to the value it builds; a template that breaks it
+    // (a pasted line end) would otherwise be refused only at attach.
+    if c.format
+        .as_ref()
+        .is_some_and(|template| !is_valid_http_header_value(template))
+    {
+        return Err(invalid(
+            "credential format is not a valid header value: it must not contain control \
+             characters other than tab",
+        ));
+    }
     Ok(())
+}
+
+/// The HTTP field value rule (visible ASCII, obs-text, SP and HTAB) that the
+/// HTTP provider applies to every header value it sends, credentials
+/// included, and that validation applies to a credential `format`
+/// template. It is also `http::HeaderValue::from_str`'s rule, which the gRPC
+/// provider's metadata values go through. It reads the value in place: `http::HeaderValue::from_str`
+/// would copy a credential into an allocation that is never wiped.
+pub fn is_valid_http_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
 /// The name rule of the credential loaders (`valid_credential_name` in
@@ -1854,6 +1897,44 @@ pub fn check_grpc_metadata_keys<'a>(
 pub const DEFAULT_GRPC_ENCRYPT_PATH: &str = "/maki.CryptoService/EncryptBatch";
 pub const DEFAULT_GRPC_DECRYPT_PATH: &str = "/maki.CryptoService/DecryptBatch";
 
+/// One warning for each endpoint whose URL names the same server as an
+/// earlier endpoint's. Never quotes the URL: it can carry tokens.
+fn duplicate_endpoint_warnings(transport: &str, endpoints: &[EndpointConfig]) -> Vec<String> {
+    // The transports drop the fragment and a trailing slash of the path.
+    let server = |endpoint: &EndpointConfig| {
+        url::Url::parse(&endpoint.url).ok().map(|url| {
+            (
+                url.scheme().to_string(),
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+                url.path().trim_end_matches('/').to_string(),
+                url.query()
+                    .filter(|query| !query.is_empty())
+                    .map(str::to_string),
+            )
+        })
+    };
+    let servers: Vec<_> = endpoints.iter().map(server).collect();
+    let mut warnings = Vec::new();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let Some(this) = &servers[index] else {
+            continue;
+        };
+        if let Some(earlier) = servers[..index]
+            .iter()
+            .position(|other| other.as_ref() == Some(this))
+        {
+            warnings.push(format!(
+                "[crypto.{transport}] endpoints {:?} and {:?} have the same URL: they are one \
+                 server, not a failover set, and the cross-endpoint check compares it with \
+                 itself",
+                endpoints[earlier].name, endpoint.name
+            ));
+        }
+    }
+    warnings
+}
+
 fn validate_endpoints(
     transport: &str,
     endpoints: &[EndpointConfig],
@@ -1926,6 +2007,11 @@ fn validate_endpoints(
     Ok(())
 }
 
+/// The largest TLS file (a CA bundle, a certificate or HTTP's combined
+/// identity PEM) the transports read (`maki_crypto_http::read_tls_file`),
+/// and validation admits.
+pub const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
+
 fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
     if tls.server_name.is_some() {
         return Err(invalid(format!(
@@ -1946,9 +2032,16 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
                 )));
             }
             // Check the type before opening: opening a FIFO would block.
-            if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            let Some(meta) = std::fs::metadata(path).ok().filter(|meta| meta.is_file()) else {
                 return Err(invalid(format!(
                     "[crypto.{section}.tls] {field} {path:?} is not readable (missing, or not a regular file)"
+                )));
+            };
+            // The transports refuse a larger file at every attach. Advisory:
+            // the file can still change before then.
+            if meta.len() > MAX_TLS_FILE_BYTES {
+                return Err(invalid(format!(
+                    "[crypto.{section}.tls] {field} {path:?} exceeds 1 MiB"
                 )));
             }
             std::fs::File::open(path).map_err(|e| {
