@@ -198,6 +198,7 @@ def owned_by(uid, trees):
 def run_target(command, directory):
     """Run one test executable, forward its output, return (status, skip notices)."""
     notices, test = [], None
+    live_output = any(arg in ("--nocapture", "--no-capture") for arg in command)
     with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace") as process:
@@ -210,6 +211,12 @@ def run_target(command, directory):
                 test = None  # the list of test names that follows is not output
             elif test and (SKIP_NOTICE.search(line) or NEEDS_ROOT.search(line)):
                 notices.append(f"{test}: {line.strip()}")
+            elif live_output:
+                # Uncaptured output can share a line with libtest's status prefix.
+                message = re.sub(r"^test \S+ \.\.\. ", "", line).strip()
+                if not re.match(r"^test result:|^test \S+ \.\.\.", message) and (
+                        SKIP_NOTICE.search(message) or NEEDS_ROOT.search(message)):
+                    notices.append(message)
         return process.wait(), notices
 
 
