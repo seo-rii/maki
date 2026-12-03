@@ -3171,13 +3171,22 @@ secret leakage                 0
 
 ---
 
-# 57. Default Configuration Example
+# 57. Example Configuration
 
 `volume.name` MUST contain 1–64 ASCII bytes from `[A-Za-z0-9_-]` and MUST NOT
 start with `-`, matching the privileged helper's argument contract.
 Configuration validation MUST reject an invalid name before creating or
 opening its backing; the operational identifier must fit the default control
 socket pathname and its bounded status response.
+
+The example below is one complete `remote-http` configuration, not the
+schema: the key reference of `docs/configuration.md` lists every key and its
+default. Most values shown are the defaults. The exceptions are `integrity`
+and `context_binding` (default `none`), `require_secure_swap_policy`
+(default `false`, see §36) and the deployment's own choices: the name, sizes,
+compatibility id, endpoints, HTTP mappings, paths and `control.group`. The
+example has no `crypto.key` (local providers), WebSocket or gRPC section,
+`[backing.rollback_protection]` or `[security.memory_budget]`.
 
 ```toml
 config_schema_version = 1
