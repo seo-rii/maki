@@ -257,7 +257,7 @@ restored from a cache.
   release names, writes one `SHA256SUMS` over them and renders the notes from
   [`.github/release-notes.md`](../.github/release-notes.md). It then creates a
   draft pre-release and records the release ID returned by GitHub. It uploads
-  the assets to that release, checks their names and sizes, and publishes it.
+  the assets to that release, checks their names, sizes and SHA-256 digests, and publishes it.
   GitHub creates the tag at the dispatched commit when the draft is published.
 
 For `v0.1.0-rc.1` the release holds:
