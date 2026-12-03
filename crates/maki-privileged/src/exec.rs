@@ -202,6 +202,40 @@ fn run_command(step: &PlannedStep, mut command: std::process::Command) -> Result
     Ok(())
 }
 
+/// Run `program` with `arguments` as the helper runs its own commands: in
+/// the clean environment of [`command::controlled`], in a process group of
+/// its own that is ended with it, within `timeout` (output included) and
+/// with output bounded as a probe's. Returns what it wrote to stdout. A
+/// command that does not succeed fails as `step` with the end of its stderr;
+/// one that overruns `timeout` or its output limit fails as an I/O error.
+/// This is for a caller that runs commands outside the executor's steps, the
+/// failed-start hook's `systemctl` calls, so that every command of the
+/// helper runs one way.
+pub fn run_bounded(
+    step: &str,
+    program: &str,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, ExecError> {
+    let mut command = command::controlled(program);
+    command.args(arguments);
+    let out = command::capture(
+        &mut command,
+        command::Policy {
+            timeout,
+            ..command::Policy::PROBE
+        },
+    )?;
+    if !out.status.success() {
+        return Err(ExecError::StepFailed {
+            step: step.to_owned(),
+            status: out.status.code(),
+            detail: stderr_excerpt(&out.stderr),
+        });
+    }
+    Ok(out.stdout)
+}
+
 /// The most of a failed command's stderr that its error carries.
 const STDERR_EXCERPT_BYTES: usize = 512;
 

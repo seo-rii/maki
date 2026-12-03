@@ -337,3 +337,54 @@ fn lvm_is_told_not_to_warn_about_a_descriptor_the_helper_inherited() {
         "the LVM preflight refuses a report with anything on standard error"
     );
 }
+
+/// A caller outside the executor (the failed-start hook's `systemctl`
+/// calls) runs its commands as the executor runs its own: in the clean
+/// environment, within the limit it names and with bounded output, and a
+/// refusal carries the end of what the command wrote to stderr.
+#[test]
+fn a_bounded_command_runs_as_the_executors_own_commands_do() {
+    let environment =
+        super::run_bounded("environment", "env", &[], Duration::from_secs(15)).unwrap();
+    let mut names: Vec<_> = String::from_utf8(environment)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["LC_ALL", "LVM_SUPPRESS_FD_WARNINGS", "PATH"]);
+
+    let refusal = super::run_bounded(
+        "refusal",
+        "sh",
+        &["-c", "echo 'Unit is masked.' >&2; exit 1"],
+        Duration::from_secs(15),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&refusal, super::ExecError::StepFailed { step, status: Some(1), detail }
+            if step == "refusal" && detail == "Unit is masked."),
+        "{refusal}"
+    );
+
+    let flood = super::run_bounded(
+        "flood",
+        "sh",
+        &["-c", "head -c 1000000 /dev/zero"],
+        Duration::from_secs(15),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&flood, super::ExecError::Io(error) if error.kind() == io::ErrorKind::InvalidData),
+        "{flood}"
+    );
+
+    let started = Instant::now();
+    let stalled =
+        super::run_bounded("stalled", "sleep", &["30"], Duration::from_millis(150)).unwrap_err();
+    assert!(
+        matches!(&stalled, super::ExecError::Io(error) if error.kind() == io::ErrorKind::TimedOut),
+        "{stalled}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
