@@ -2434,6 +2434,13 @@ random(
 
 RPC semaphores MUST NOT remain acquired while a request is waiting in backoff.
 
+Retries go through the dispatcher, which spaces each by this backoff and
+charges it to the endpoint's retry budget (§32). The WebSocket transport
+resends on its own, at once, only a request of a retry-safe provider whose
+connection, opened by an earlier request, was lost under it, once, on a new
+connection; every other transport failure, a refused upgrade or a timeout
+included, is returned to the dispatcher.
+
 ---
 
 # 32. Retry Budget

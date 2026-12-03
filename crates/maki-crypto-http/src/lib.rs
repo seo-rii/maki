@@ -1080,6 +1080,16 @@ fn request_target(
     Ok((method, url))
 }
 
+/// `localhost` or a loopback address, the only hosts configuration
+/// validation allows plaintext to; an IPv6 literal comes in brackets.
+fn is_loopback_host(host: &str) -> bool {
+    maki_format::config::is_loopback_host(
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host),
+    )
+}
+
 /// The HeaderValue rule (visible ASCII, obs-text, SP, HTAB), checked in
 /// place: `HeaderValue::from_str` would copy a credential into an
 /// allocation that is never wiped.
@@ -1145,6 +1155,15 @@ impl HttpCryptoProvider {
             let (_, url) = request_target(&spec.base_url, op)?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));
+            }
+            // Block plaintext never crosses the network in clear, whoever
+            // built this provider: configuration validation refuses such an
+            // endpoint too, as the gRPC provider does itself.
+            let loopback = url.host_str().is_some_and(is_loopback_host);
+            if url.scheme() == "http" && !loopback {
+                return Err(fatal(
+                    "plaintext http:// endpoints are permitted only on loopback",
+                ));
             }
         }
         // Never follow redirects: reqwest would replay the body (plaintext

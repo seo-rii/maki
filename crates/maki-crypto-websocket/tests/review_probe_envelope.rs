@@ -196,8 +196,9 @@ impl Server {
                 supported_plaintext_sizes: vec![UNIT as u32],
                 max_ciphertext_size: UNIT as u32,
                 stateless: true,
-                // A retry-safe provider reconnects once after a retryable
-                // failure: a contract violation must not use that resend.
+                // A retry-safe provider reconnects once after a connection
+                // an earlier request opened was lost: a contract violation
+                // must not use that resend.
                 retry_safe: true,
                 batch: BatchCapability {
                     supported: true,

@@ -182,14 +182,17 @@ async fn queued_requests_must_not_renew_timeout_after_each_predecessor() {
         "each caller should time out from its own invocation, not after all earlier connection attempts: {elapsed:?}");
 }
 
+/// A retry-safe provider does not try a connection again on its own after
+/// a timeout: the dispatcher retries it, with backoff and under the retry
+/// budget (`review_transparent_resend.rs`).
 #[tokio::test(start_paused = true)]
-async fn retry_safe_requests_remain_bounded_by_two_attempts() {
+async fn retry_safe_requests_remain_bounded_by_one_attempt() {
     let elapsed = silent_peer_elapsed(4, None, true).await;
     assert!(
         elapsed
             .iter()
-            .all(|d| *d >= TIMEOUT * 2 && *d <= (TIMEOUT + Duration::from_millis(1)) * 2),
-        "a reconnect must not multiply its budget by the number of waiters: {elapsed:?}"
+            .all(|d| *d >= TIMEOUT && *d <= TIMEOUT + Duration::from_millis(1)),
+        "a connection attempt must not multiply its budget by the number of waiters: {elapsed:?}"
     );
 }
 
