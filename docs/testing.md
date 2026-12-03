@@ -19,9 +19,19 @@ that summary, and the dated reports it cites live under
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings
 python3 -B scripts/run_cargo_tests.py --workspace --locked
 cargo test --workspace --release --locked -- --ignored
 ```
+
+The second Clippy command lints the release builds of what the packages ship
+(`maki`, `maki-attach`, `maki-check` and the nbdkit plugin) and of the witness
+CLI, alone and without their tests. The workspace command cannot: the fuzz
+harness, a workspace member, turns on the `fuzzing` feature of the crates it
+fuzzes, and the tests' dev-dependencies turn on `failpoints` and
+`fake-provider`, so with `--workspace` every crate is compiled with all three,
+and a warning that only the shipped code raises (an item that only a fuzzing
+module uses) never shows.
 
 CI checks formatting on Linux only: on Windows `cargo fmt --all` hands every
 target's root file to a single rustfmt command line, which the workspace has
@@ -58,8 +68,8 @@ which runs only when dispatched by hand ([Fuzz qualification](#fuzz-qualificatio
 
 | Tier | Trigger | Platform | Enforcement |
 |---|---|---|---|
-| Baseline | Pull requests and pushes | Ubuntu and Windows, Rust 1.94.0 | Strict Clippy and workspace tests block, and formatting on Ubuntu; on Ubuntu the root-only test targets also run as root |
-| Compatibility | Pull requests and pushes | Ubuntu and Windows, latest stable | Strict Clippy and workspace tests block independently, and formatting on Ubuntu |
+| Baseline | Pull requests and pushes | Ubuntu and Windows, Rust 1.94.0 | Strict Clippy (the workspace, and the shipped packages' release build) and workspace tests block, and formatting on Ubuntu; on Ubuntu the root-only test targets also run as root |
+| Compatibility | Pull requests and pushes | Ubuntu and Windows, latest stable | Strict Clippy (the workspace, and the shipped packages' release build) and workspace tests block independently, and formatting on Ubuntu |
 | Service lifecycle | Pull requests and pushes | Disposable Ubuntu systemd host, Rust 1.94.0 | Real failed-start hook and private simulated-resource unit graph block independently |
 | Kernel lifecycle | Pull requests and pushes | Disposable Ubuntu runner VM: its kernel, udev and systemd, Rust 1.94.0 | A whole attachment through kernel NBD, LVM, device-mapper and XFS with the privileged runner (attach, a capture of what the helper's readers parse, a detach held open by another process, a second attach, a cleanup after nbdkit is killed, a third attach, a second kill with the device disconnected and released by hand and cleanup's disconnected recovery, a fourth attach, a final detach), then the Debian install steps, quick start and first-volume bootstrap on the package built from the commit, the same with the bootstrap stopped once at `mkfs.xfs` and once at `vgchange` and continued from its record, and three volumes stopping together with every device held open, block independently |
 | RHEL 9 userspace | Pull requests and pushes | CentOS Stream 9 container on Ubuntu, Rust 1.94.0 | Packaged build, nbdkit ABI against EL9's header, the `maki-privileged`, `maki-attach` and `maki-nbdkit` suites with EL9's nbdkit, the RPM contract, and install, check and removal of the built RPM block independently |
@@ -71,9 +81,17 @@ which runs only when dispatched by hand ([Fuzz qualification](#fuzz-qualificatio
 | Fuzz qualification | Manual dispatch of `fuzz-qualification.yml` | Ubuntu hosted runners (4 vCPUs), the fuzzing tier's nightly and `cargo-fuzz` | Every [fuzz target](#fuzz-qualification), or a chosen list, for a given number of CPU-hours (24 by default) over several jobs; the summary fails unless every target qualified |
 
 Both platform matrices set `fail-fast: false`, so a Linux failure cannot
-cancel the Windows evidence. The pinned baseline is reproducible; latest stable
-checks compiler changes separately. A local pass on one compiler or a successful
-push does not establish the final commit's remote CI result. Use
+cancel the Windows evidence. Within the baseline and compatibility jobs every
+step after formatting runs whatever failed before it
+(`if: ${{ !cancelled() }}`), and the workspace tests run with
+`--no-fail-fast`: a lint does not hide the tests, and one failing test
+binary does not hide the others. Every job of `ci.yml` has a time limit below
+GitHub's six hours, so a hung test fails its job within that limit. A newer
+push to a pull request cancels the run of the older one; a push to `main`,
+the scheduled run and a dispatched run each have a concurrency group of their
+own and are never cancelled. The pinned baseline is reproducible; latest
+stable checks compiler changes separately. A local pass on one compiler or a
+successful push does not establish the final commit's remote CI result. Use
 `cargo +1.94.0` for baseline checks and an updated stable toolchain for
 compatibility checks.
 
