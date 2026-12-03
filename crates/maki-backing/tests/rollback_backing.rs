@@ -14,6 +14,17 @@ fn dirs() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
     Some((root, witness))
 }
 
+/// `result` failed with an error of `kind` whose text contains `cause`.
+fn refused<T>(result: io::Result<T>, kind: io::ErrorKind, cause: &str) {
+    match result {
+        Ok(_) => panic!("opened; expected {kind:?} ({cause})"),
+        Err(error) => {
+            assert_eq!(error.kind(), kind, "{error}");
+            assert!(error.to_string().contains(cause), "{error}");
+        }
+    }
+}
+
 #[test]
 fn partial_overwrite_preserves_mapped_edges_and_zeroes_sparse_edges() {
     const PAGE: usize = 4096;
@@ -96,7 +107,12 @@ fn old_whole_backing_cannot_replace_witnessed_generation() {
         let entry = entry.unwrap();
         std::fs::copy(entry.path(), root.path().join(entry.file_name())).unwrap();
     }
-    assert!(RollbackBacking::open(root.path(), witness.path()).is_err());
+    // Refused by the witness comparison, not by anything the copy broke.
+    refused(
+        RollbackBacking::open(root.path(), witness.path()),
+        io::ErrorKind::InvalidData,
+        "no exact witnessed manifest",
+    );
 }
 
 #[test]
@@ -157,7 +173,12 @@ fn corrupt_committed_data_and_conflicting_writers_are_refused() {
         return;
     };
     let b = RollbackBacking::create(root.path(), witness.path(), 64 * 4096).unwrap();
-    assert!(RollbackBacking::open(root.path(), witness.path()).is_err());
+    // The volume lock is held.
+    refused(
+        RollbackBacking::open(root.path(), witness.path()),
+        io::ErrorKind::WouldBlock,
+        "",
+    );
     let f = b.open("a", true).unwrap();
     f.write_at(0, &[0x42; 4096]).unwrap();
     f.sync_data().unwrap();
@@ -172,7 +193,11 @@ fn corrupt_committed_data_and_conflicting_writers_are_refused() {
     }
     assert!(f.read_at(0, &mut [0; 4096]).is_err());
     drop((f, b));
-    assert!(RollbackBacking::open(root.path(), witness.path()).is_err());
+    refused(
+        RollbackBacking::open(root.path(), witness.path()),
+        io::ErrorKind::InvalidData,
+        "rollback arena page authentication failed",
+    );
 }
 
 #[test]

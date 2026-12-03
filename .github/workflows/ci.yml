@@ -23,11 +23,17 @@ on:
 # kernel-headers on EL9) and a C compiler. The Linux tests of the HTTP and
 # gRPC transports' connect across address families need the IPv6 loopback
 # address, which the runner VMs have; without it they would pass unseen.
+# Likewise the interrupted-command tests, whose child a seccomp filter kills
+# or fails at one system call, and the hole-punch tests: the runners and
+# Docker's default profile allow the filters, and their filesystems punch
+# holes, so a test that cannot arrange either fails here.
 env:
   MAKI_TEST_REQUIRE_OTHER_FILESYSTEM: "1"
   MAKI_TEST_REQUIRE_NBDKIT: "1"
   MAKI_TEST_REQUIRE_NBD_HEADERS: "1"
   MAKI_TEST_REQUIRE_IPV6: "1"
+  MAKI_TEST_REQUIRE_SECCOMP: "1"
+  MAKI_TEST_REQUIRE_PUNCH_HOLE: "1"
 
 jobs:
   dependency-audit:

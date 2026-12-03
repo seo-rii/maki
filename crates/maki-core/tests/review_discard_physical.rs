@@ -9,6 +9,27 @@ use maki_backing::{Backing, FileBacking};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 
+/// Set to `1`, a filesystem that cannot punch holes fails the test.
+const REQUIRE_PUNCH_HOLE: &str = "MAKI_TEST_REQUIRE_PUNCH_HOLE";
+
+/// Whether the probe's `error` says the filesystem cannot punch holes. The
+/// test is then skipped: it prints why and passes, unless
+/// [`REQUIRE_PUNCH_HOLE`] is `1`, which makes it fail (a skip notice of a
+/// passing test is not shown).
+fn unsupported(error: &std::io::Error) -> bool {
+    if error.kind() != std::io::ErrorKind::Unsupported {
+        return false;
+    }
+    if std::env::var_os(REQUIRE_PUNCH_HOLE).is_some_and(|value| value == "1") {
+        panic!(
+            "filesystem does not support hole punching: {error}, and {REQUIRE_PUNCH_HOLE}=1 \
+             requires it"
+        );
+    }
+    eprintln!("skipped: filesystem does not support hole punching: {error}");
+    true
+}
+
 #[test]
 fn contiguous_discard_reclaims_shared_blocks_and_preserves_neighbors() {
     let directory = tempfile::tempdir().unwrap();
@@ -16,8 +37,7 @@ fn contiguous_discard_reclaims_shared_blocks_and_preserves_neighbors() {
     let probe = backing.open("punch-probe", true).unwrap();
     probe.write_at(0, &[0x11; 8192]).unwrap();
     if let Err(error) = probe.punch_hole(0, 8192) {
-        if error.kind() == std::io::ErrorKind::Unsupported {
-            eprintln!("filesystem does not support hole punching: {error}");
+        if unsupported(&error) {
             return;
         }
         panic!("hole-punch probe failed: {error}");
@@ -87,8 +107,7 @@ fn recovered_fua_discard_is_physically_reclaimed_by_an_idle_checkpoint() {
     let probe = backing.open("recovery-punch-probe", true).unwrap();
     probe.write_at(0, &[0x11; 8192]).unwrap();
     if let Err(error) = probe.punch_hole(0, 8192) {
-        if error.kind() == std::io::ErrorKind::Unsupported {
-            eprintln!("filesystem does not support hole punching: {error}");
+        if unsupported(&error) {
             return;
         }
         panic!("hole-punch probe failed: {error}");

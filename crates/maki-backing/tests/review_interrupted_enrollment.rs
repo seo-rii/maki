@@ -209,7 +209,8 @@ fn step(step: &str, path: &Path) -> ! {
 }
 
 /// Run `step` on `path` in a child process that re-enters `test`. `None`,
-/// with the reason printed, where the interruption cannot be arranged.
+/// with the reason printed, where the interruption cannot be arranged (a
+/// failure under `MAKI_TEST_REQUIRE_SECCOMP=1`).
 fn interrupted(test: &str, step: &str, path: &Path) -> Option<std::process::Output> {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
@@ -218,7 +219,7 @@ fn interrupted(test: &str, step: &str, path: &Path) -> Option<std::process::Outp
         .output()
         .unwrap();
     if output.status.code() == Some(UNAVAILABLE) {
-        eprintln!("{test}: skipped: cannot arrange `{step}` in a child process");
+        seccomp::unavailable(test, step);
         return None;
     }
     Some(output)
