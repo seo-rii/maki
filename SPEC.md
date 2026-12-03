@@ -242,6 +242,42 @@ crypto request bodies
 
 The privileged helper is therefore strictly a **storage connection and control-plane component**.
 
+## Helper units and the failed-start hook
+
+Besides `maki@<volume>` and `maki-attach@<volume>` (§4), the lifecycle uses two
+more systemd templates:
+
+- `maki-workload@<volume>.target` requires and is ordered after
+  `maki-attach@<volume>`; it is what an operator enables, starts and stops,
+  and a workload that uses the mount is registered with it (`PartOf=` and
+  `RequiredBy=`, see [operations](docs/operations.md#privileged-helper));
+- `maki-recover@<volume>.service`, the recovery coordinator, is started by
+  `maki@`'s `OnFailure=`. It conflicts with the three other units, so starting
+  it stops them, runs `maki-attach cleanup` and, only when that succeeds,
+  starts the workload target again (`OnSuccess=`, systemd 249 or later). Its
+  `JobTimeoutSec=360` bounds the whole job: the wait for the workloads' and
+  the attach unit's stops, the daemon's stop and its own cleanup
+  (`TimeoutStartSec=180`).
+
+The **failed-start hook** is `maki-attach recover-failed-start`, the attach
+unit's `ExecStopPost=`. It runs on every stop of that unit and does anything
+only when systemd reports both a failed service result and a failed main
+(`ExecStart`) process while the unit still has a running start job. It then
+asks systemd to queue the recovery coordinator and, whether or not systemd
+accepts, rolls back what the dead helper left: when the trusted record holds
+the activation intent published before the LVM activation, with no mapping
+recorded after it, and the device still carries the recorded backend
+identifier, it runs that attach's rollback (the scoped VG deactivation, then
+detach's NBD disconnect steps) and retires the record. It never unmounts and
+leaves every other record to the coordinator. It MUST stay inside the attach
+unit's `TimeoutStopSec=120` and inside what the coordinator's job timeout
+leaves after the daemon's stop and the coordinator's cleanup, and therefore
+has three time bounds: up to 15 s for the processes the failed start left in
+the unit's control group to end, up to 40 s for its turn on the global attach
+lock, and a **command budget** of 30 s, counted from the moment it holds the
+lock, for all of its commands, the waits of the NBD disconnect included. A
+bound that expires leaves the rollback to the coordinator and is logged.
+
 ## NBD connection
 
 The helper connects and disconnects the kernel NBD device itself and runs no
@@ -533,7 +569,12 @@ Recommended layout:
 ├── volumes/
 │   ├── postgres.toml
 │   └── minio.toml
-└── policy/
+├── attach/
+│   ├── postgres.toml
+│   └── minio.toml
+└── secrets/
+    ├── postgres.token
+    └── minio.token
 
 /var/lib/maki/
 ├── postgres/
@@ -562,6 +603,12 @@ root:maki                 0750
 
 /etc/maki/volumes/*.toml
 root:maki                 0640
+
+/etc/maki/attach and /etc/maki/secrets
+root:root                 0700
+
+/etc/maki/attach/*.toml and /etc/maki/secrets/*
+root:root                 0600
 
 /var/lib/maki
 root:maki                 0750
@@ -603,6 +650,17 @@ it SHOULD be root-owned and not writable by others. This is the witness
 configuration's owner and mode rule plus the single link; secret files (§9)
 have the same owner rule and a stricter mode rule. Non-Unix hosts check only
 that it is a regular file of at most 1 MiB.
+
+The helper's attach configuration `/etc/maki/attach/<volume>.toml` decides
+what the helper does as root: the NBD socket it connects, the LVM identity it
+activates and the mountpoint. Every executing verb of the helper (§6) MUST
+refuse it, before parsing it, unless it is a root-owned regular file with
+exactly one link and no group or other write permission, below root-owned
+directories with the same restriction, checked on the descriptors it is read
+through; only a plan MAY be rendered from any file. `/etc/maki/attach` is
+closed to the daemon user, which must never be able to write that file.
+`/etc/maki/secrets` holds the secret files systemd loads as the daemon's
+credentials (§9) and is closed to the daemon user too.
 
 The NBD Unix Domain Socket:
 
@@ -1235,8 +1293,10 @@ for gRPC the `volume_id`, `compatibility_id` and `format_version` fields of
 `CryptoBatchRequest`. A provider that declares context binding MUST tie
 ciphertext to all of them. Maki's attach self-test probes each field
 separately (plus the unit index) and refuses attach when a foreign value
-decrypts to the original plaintext. The probes run on the provider stack the
-volume is served through and MUST reach the provider: with random prefixes
+decrypts to the original plaintext. The foreign volume UUID differs from the
+volume's in its 48 node bits only, so it is a well-formed UUID of the same
+version and variant. The probes run on the provider stack the volume is
+served through and MUST reach the provider: with random prefixes
 (§17) the compatibility-ID probe is forwarded through the wrapper, so the
 provider is asked to decrypt under the same foreign base ID as on a volume
 without a prefix and the verdict is the same. WebSocket and gRPC always send
@@ -1273,11 +1333,15 @@ token under any other HTTP or gRPC status.
 
 A provider that declares integrity MUST answer a ciphertext it cannot
 authenticate with an integrity failure; the attach self-test accepts nothing
-else from its tamper probe. A negative probe (the tamper probe and the
-context probes above) is judged by its classified result alone:
+else from its tamper probes. They decrypt, one at a time, an intact ciphertext
+with one bit of its middle byte flipped, the same ciphertext with its last
+byte changed and, when it is shorter than the provider's
+`max_ciphertext_size`, the same ciphertext with one zero byte appended; a
+ciphertext is never made longer than that bound. A negative probe (each tamper
+probe and the context probes above) is judged by its classified result alone:
 
-- `CryptoError::Integrity` satisfies the tamper probe and every context probe.
-- A successful reply never satisfies the tamper probe, whatever plaintext it
+- `CryptoError::Integrity` satisfies a tamper probe and every context probe.
+- A successful reply never satisfies a tamper probe, whatever plaintext it
   carries. It satisfies a context probe only when it is well formed and its
   plaintext differs from the original.
 - `CryptoError::UnsupportedContext` satisfies only the probe that changed the
@@ -1732,7 +1796,10 @@ allocation bit = 0
 slot holds a valid header for this unit
 → allocation copy is behind the slot: treat as bit = 1
   (served; the open-time audit below repairs the bit in memory and the
-  next checkpoint persists it, a read alone repairs nothing)
+  next checkpoint persists it; a slot served so while the audit did not
+  run, both allocation copies being valid, is recorded and logged once
+  and listed by the next checkpoint's allocation persist, which sets its
+  bit only if it still holds that header)
 
 allocation bit = 0
 slot header bytes are neither zero nor a valid header for this unit
@@ -2252,7 +2319,9 @@ that plaintext before the volume is exposed. A different key or provider under
 the same compatibility ID therefore refuses attach; for unauthenticated
 ciphers this comparison is the only wrong-key detection. A volume that holds
 data but no canary is probed by decrypting one existing unit with an
-integrity-capable provider; without integrity it MUST refuse attach. A
+integrity-capable provider (the first stored unit whose slot reads; a damaged
+slot, which reads EIO, is passed over); without integrity it MUST refuse
+attach. A
 canary whose `unit_index` is not the reserved index, or whose `volume_uuid` is
 not the volume's, MUST refuse attach before it is decrypted, and the deep check
 reports it as an error.
@@ -2449,6 +2518,11 @@ minimum_probe_rate = "1/s"
 
 Even during complete endpoint failure, a low-rate recovery probe MUST continue.
 
+When an endpoint's circuit closes, its bucket is filled to `burst` (unless
+`retry_ratio` is 0, which earns no tokens); until the next failure charged to
+that endpoint, a retry that spent a token and succeeded returns it. Operations stalled through an outage therefore resume together
+once the endpoint recovers, not one per probe interval.
+
 ---
 
 # 33. Circuit Breaker
@@ -2579,6 +2653,13 @@ closed circuit
 least inflight
 ```
 
+An endpoint's inflight count includes every request admitted to it, from its
+admission on. Ties go to the endpoint configured first, so configuration
+order is a preference order: with one request at a time every request goes
+to the first serving endpoint, and the others serve only overlapping requests
+and failover. A fault that a later endpoint develops after attach then shows
+only when a request reaches it.
+
 ---
 
 # 35. Availability Policy
@@ -2636,7 +2717,9 @@ no endpoint failed that batch. An operation sent as several RPC batches, one
 after another, reports only the current one: an earlier batch that has since
 succeeded does not explain why the operation is late. A batch scheduler caller
 reports the RPC batch that was in progress at its own deadline in the provider
-call serving it (its coalesced batch or its own re-send). A result that arrives
+call serving it (its coalesced batch or its own re-send); once its coalesced
+batch has ended, until its own re-send starts (while that re-send waits for an
+RPC slot), no batch of its request is in progress. A result that arrives
 at or after the deadline, including a failure, MUST NOT be returned. Every
 operation that ends this way (with batching, every caller) MUST count exactly
 once in `maki_crypto_deadline_exceeded_total`, whatever error it returned. An
@@ -2672,6 +2755,21 @@ LimitCORE=0
 zeroization
 hibernation disabled
 ```
+
+`MADV_DONTDUMP` is honoured through `PR_SET_DUMPABLE=0`: a non-dumpable
+process writes no core, so no `madvise` call is issued, and configuration
+validation refuses `security.madv_dontdump` without
+`security.disable_core_dump`.
+
+Disabling hibernation is an obligation of the operator, which Maki neither
+checks nor reports. Suspend to disk writes all of memory, locked secret
+buffers and key material included, to the hibernation image. The kernel's own
+hibernation writes that image to a swap device, so a host that passes the
+swap policy of §37 when it is enforced (no swap, RAM-only zram, or swap that
+is itself a dm-crypt mapping) writes no plaintext image there; that policy is
+optional, checked once at attach and does not cover a hibernation image
+written elsewhere (for example by a userspace suspend tool). A host that runs
+Maki MUST boot with `nohibernate` or mask systemd's hibernation targets.
 
 ---
 

@@ -54,6 +54,11 @@ The certificate-distrust follow-up requires `rustls-webpki` 0.103.16 and
 [RUSTSEC-2026-0382](https://rustsec.org/advisories/RUSTSEC-2026-0382.html) and
 [RUSTSEC-2026-0381](https://rustsec.org/advisories/RUSTSEC-2026-0381.html).
 The workspace and standalone vendor lockfiles resolve these fixed versions.
+They also resolve `webpki-roots` 1.0.12, the newest root set when they were
+last refreshed: a root that upstream drops carries no advisory, so
+Dependabot proposes each new `webpki-roots` release for the workspace
+lockfile, and the standalone lockfiles follow it (their hashes are recorded
+in `patches.json`).
 The optional `tungstenite` bundled-root feature uses the same 1.x root package;
 Maki supplies its own WebSocket TLS connector and does not enable
 `tokio-tungstenite`'s fallback bundled roots from the older 0.26 line.

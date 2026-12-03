@@ -19,6 +19,7 @@ production approval is still pending. Treat this guide as the qualified
 | Authenticated, context-bound encryption: `local-aes-gcm-siv`, or a remote provider declaring `integrity` and `context_binding` | [configuration](../configuration.md#providers) |
 | Secrets only as credential references, delivered with systemd `LoadCredential=` | [configuration](../configuration.md#credentials-and-secrets), SPEC §9 |
 | `security.require_secure_swap_policy = true`, core dumps off, locked secret buffers | [configuration](../configuration.md#security-settings) |
+| Hibernation disabled on the host (Maki does not check it) | [operations](../operations.md#hibernation) |
 | Emergency and checkpoint reserves enabled on the backing | [configuration](../configuration.md#journal-bounds) |
 | Attach pins `fs_uuid` **and** the complete `[lvm_identity]` | [configuration](../configuration.md#privileged-attachment-identity) |
 | The qualified topology: whole NBD device → one PV → one VG → one linear XFS data LV | [support matrix](support-matrix.md#exported-stack-above-maki) |

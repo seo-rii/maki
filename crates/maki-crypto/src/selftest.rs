@@ -150,6 +150,40 @@ pub(crate) fn foreign_compatibility_context(context: &CryptoContext) -> CryptoCo
     foreign
 }
 
+/// The volume UUID of the volume-UUID context probe: the volume's UUID with
+/// its 48 node bits inverted. Version and variant are kept, so a provider
+/// that validates the UUIDs it is sent receives a well-formed UUID of the
+/// volume's own kind, and a refusal of it cannot stand for a refusal of its
+/// shape.
+fn foreign_volume_uuid(volume: uuid::Uuid) -> uuid::Uuid {
+    uuid::Uuid::from_u128(volume.as_u128() ^ 0xFFFF_FFFF_FFFF)
+}
+
+/// The tamper probes' ciphertexts, made from the intact `ct`: one bit
+/// flipped in the middle, the last byte changed (where a tag, nonce or
+/// trailer often sits) and, when the provider's bound leaves room, one byte
+/// appended. A longer ciphertext is never sent: the endpoint set and the
+/// batch scheduler refuse a decrypt input above `max_ciphertext_size` before
+/// any provider sees it, so its refusal would prove nothing.
+fn tampered_ciphertexts(ct: &CiphertextUnit, caps: &CryptoCapabilities) -> Vec<CiphertextUnit> {
+    let mut out = Vec::with_capacity(3);
+    let mut middle = ct.clone();
+    let mid = middle.data.len() / 2;
+    middle.data[mid] ^= 0x01;
+    out.push(middle);
+    let mut last = ct.clone();
+    if let Some(byte) = last.data.last_mut() {
+        *byte ^= 0x80;
+    }
+    out.push(last);
+    if ct.data.len() < caps.max_ciphertext_size as usize {
+        let mut appended = ct.clone();
+        appended.data.push(0);
+        out.push(appended);
+    }
+    out
+}
+
 /// One context-binding probe: decrypt `probe` under `probe_context` and require
 /// that it does not reproduce `original` (see [`judge_context_probe`]).
 async fn check_context_probe(
@@ -279,8 +313,7 @@ pub async fn provider_self_test(
         .await?;
 
         let mut other_volume = context.clone();
-        other_volume.volume_uuid =
-            uuid::Uuid::from_u128(context.volume_uuid.as_u128() ^ 0xFFFF_FFFF_FFFF_FFFF);
+        other_volume.volume_uuid = foreign_volume_uuid(context.volume_uuid);
         check_context_probe(
             provider,
             &other_volume,
@@ -318,25 +351,24 @@ pub async fn provider_self_test(
         )?;
     }
 
-    // Tamper detection: a flipped ciphertext byte must be rejected with a
+    // Tamper detection: every tampered ciphertext must be rejected with a
     // *definitive* integrity failure. Any Ok is fatal (the provider returned
     // plaintext for corrupt input); a transport error is inconclusive and is
     // propagated so the endpoint is quarantined, not the whole attach refused
     // (FUP-008); a non-integrity rejection does not prove integrity (FUP-009).
     if caps.integrity.present() {
-        let mut tampered = cts[2].clone();
-        let mid = tampered.data.len() / 2;
-        tampered.data[mid] ^= 0x01;
-        match provider
-            .decrypt_batch(context, std::slice::from_ref(&tampered))
-            .await
-        {
-            Ok(_) => {
-                return Err(CryptoError::ProviderFatal(
-                    "provider claims integrity but accepted tampered ciphertext".to_string(),
-                ))
+        for tampered in tampered_ciphertexts(&cts[2], &caps) {
+            match provider
+                .decrypt_batch(context, std::slice::from_ref(&tampered))
+                .await
+            {
+                Ok(_) => {
+                    return Err(CryptoError::ProviderFatal(
+                        "provider claims integrity but accepted tampered ciphertext".to_string(),
+                    ))
+                }
+                Err(e) => classify_probe_err(e, "integrity")?,
             }
-            Err(e) => classify_probe_err(e, "integrity")?,
         }
     }
 

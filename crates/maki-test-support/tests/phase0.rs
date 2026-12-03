@@ -66,6 +66,7 @@ fn normal_write_then_crash_may_be_old_or_new() {
         let file = backing.open("data", false).unwrap();
         let mut actual = vec![0u8; UNIT];
         file.read_at(0, &mut actual).unwrap();
+        model.crash();
         model.crash_adopt(0, &actual).expect("oracle violation");
 
         if actual == new {
@@ -103,6 +104,7 @@ fn fua_write_then_crash_is_durable() {
         let file = backing.open("data", false).unwrap();
         let mut actual = vec![0u8; UNIT];
         file.read_at(0, &mut actual).unwrap();
+        model.crash();
         model
             .crash_adopt(0, &actual)
             .expect("FUA durability violated");
@@ -146,6 +148,7 @@ fn flush_then_crash_is_durable() {
         let mut u1 = vec![0u8; UNIT];
         file.read_at(0, &mut u0).unwrap();
         file.read_at(UNIT as u64, &mut u1).unwrap();
+        model.crash();
         model.crash_adopt(0, &u0).expect("unit 0 violated");
         model.crash_adopt(1, &u1).expect("unit 1 violated");
         assert_eq!(u1, b, "flushed unit 1 lost at seed {seed}");
@@ -362,6 +365,7 @@ fn oracle_rejects_impossible_content() {
     model.write(0, &[1, 1, 1, 1]);
     model.flush();
     model.write(0, &[2, 2, 2, 2]);
+    model.crash();
     // 3,3,3,3 was never written: violation.
     assert!(model.crash_adopt(0, &[3, 3, 3, 3]).is_err());
     // both old-durable and pending-new are fine

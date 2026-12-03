@@ -345,6 +345,15 @@ mod linux {
             .map_err(|_| "memory controller number overflow".into())
     }
 
+    /// A `memory.max` or `memory.high` value: `None` for "max" (no limit).
+    fn limit_value(value: &str) -> Result<Option<u64>, String> {
+        if value.trim() == "max" {
+            Ok(None)
+        } else {
+            number(value).map(Some)
+        }
+    }
+
     pub(super) fn memlock_limit() -> Result<u64, String> {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -413,21 +422,31 @@ mod linux {
             {
                 break;
             }
-            let limit = read_bounded(&max_path, 128)?;
+            let limit = limit_value(&read_bounded(&max_path, 128)?)?;
+            // Above `memory.high` the kernel throttles and reclaims the
+            // group's allocating threads before `memory.max` is reached.
+            let high = limit_value(&read_bounded(&dir.join("memory.high"), 128)?)?;
             let used = number(&read_bounded(&dir.join("memory.current"), 128)?)?;
             if dir == layout.leaf {
-                if limit.trim() == "max" || number(&limit)? != budget.max_bytes.0 {
+                if limit != Some(budget.max_bytes.0) {
                     return Err("leaf memory.max must exactly match finite max_bytes".into());
                 }
                 current = used;
             } else {
                 ancestors += 1;
             }
-            if limit.trim() != "max" {
-                let cap = number(&limit)?;
-                if cap < budget.max_bytes.0 {
-                    return Err("ancestor memory.max is smaller than configured max_bytes".into());
-                }
+            if limit.is_some_and(|cap| cap < budget.max_bytes.0) {
+                return Err("ancestor memory.max is smaller than configured max_bytes".into());
+            }
+            if high.is_some_and(|high| high < budget.max_bytes.0) {
+                return Err("memory.high is smaller than configured max_bytes".into());
+            }
+            // Headroom runs to the lower finite limit of the level.
+            let cap = match (limit, high) {
+                (Some(max), Some(high)) => Some(max.min(high)),
+                (max, high) => max.or(high),
+            };
+            if let Some(cap) = cap {
                 let remaining = cap
                     .checked_sub(used)
                     .ok_or("memory usage exceeds controller limit")?;
@@ -564,6 +583,7 @@ mod tests {
             std::fs::create_dir_all(&leaf).unwrap();
             for p in [&leaf, &mount.join("slice")] {
                 std::fs::write(p.join("memory.max"), "4096\n").unwrap();
+                std::fs::write(p.join("memory.high"), "max\n").unwrap();
                 std::fs::write(p.join("memory.current"), "1024\n").unwrap();
             }
             Self {
@@ -632,6 +652,7 @@ mod tests {
         let actual = f.layout.mount.join("slice/service\r");
         std::fs::create_dir(&actual).unwrap();
         std::fs::write(actual.join("memory.max"), "4096\n").unwrap();
+        std::fs::write(actual.join("memory.high"), "max\n").unwrap();
         std::fs::write(actual.join("memory.current"), "4090\n").unwrap();
         f.write(1, "memory.max", "16384\n");
         f.write(1, "memory.current", "5114\n");
@@ -1103,6 +1124,93 @@ mod tests {
         assert!(assess(&budget(), &f.layout, 2048).is_err());
     }
 
+    /// The kernel throttles and reclaims a group above its `memory.high`
+    /// before `memory.max` is reached, so a lower `memory.high` at any
+    /// visible level shrinks the configured envelope like a smaller
+    /// ancestor `memory.max` does.
+    #[test]
+    fn a_memory_high_below_max_bytes_at_any_level_is_refused() {
+        let f = Fixture::new();
+        for level in [0, 1] {
+            for value in ["4095\n", "1024\n", "0\n"] {
+                f.write(level, "memory.high", value);
+                assert_eq!(
+                    assess(&budget(), &f.layout, 2048).unwrap_err(),
+                    "memory.high is smaller than configured max_bytes",
+                    "level={level}, value={value:?}"
+                );
+            }
+            f.write(level, "memory.high", "4096\n");
+            assert_eq!(
+                assess(&budget(), &f.layout, 2048).unwrap().available_bytes,
+                3072
+            );
+            f.write(level, "memory.high", "max\n");
+        }
+    }
+
+    /// Headroom is measured to the lower of a level's finite `memory.max`
+    /// and `memory.high`, where the kernel starts to throttle.
+    #[test]
+    fn headroom_is_measured_to_an_ancestor_memory_high() {
+        let f = Fixture::new();
+        f.write(1, "memory.max", "max\n");
+        f.write(1, "memory.high", "8192\n");
+        f.write(1, "memory.current", "7000\n");
+        assert_eq!(
+            assess(&budget(), &f.layout, 2048).unwrap().available_bytes,
+            1192
+        );
+        f.write(1, "memory.current", "7169\n");
+        assert_eq!(
+            assess(&budget(), &f.layout, 2048).unwrap_err(),
+            "insufficient cgroup memory headroom"
+        );
+        f.write(1, "memory.current", "8193\n");
+        assert_eq!(
+            assess(&budget(), &f.layout, 2048).unwrap_err(),
+            "memory usage exceeds controller limit"
+        );
+        // With both finite, the lower one bounds the headroom.
+        f.write(1, "memory.max", "7680\n");
+        f.write(1, "memory.current", "6000\n");
+        assert_eq!(
+            assess(&budget(), &f.layout, 2048).unwrap().available_bytes,
+            1680
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_memory_high_is_refused() {
+        let f = Fixture::new();
+        for level in [0, 1] {
+            for value in ["", "-1\n", "+4096\n", "garbage\n", "18446744073709551616\n"] {
+                f.write(level, "memory.high", value);
+                assert!(
+                    assess(&budget(), &f.layout, 2048).is_err(),
+                    "level={level}, value={value:?}"
+                );
+            }
+            f.write(level, "memory.high", &"9".repeat(129));
+            assert!(assess(&budget(), &f.layout, 2048)
+                .unwrap_err()
+                .contains("oversized"));
+            let path = f
+                .layout
+                .leaf
+                .ancestors()
+                .nth(level)
+                .unwrap()
+                .join("memory.high");
+            std::fs::remove_file(&path).unwrap();
+            assert!(assess(&budget(), &f.layout, 2048)
+                .unwrap_err()
+                .contains("memory.high"));
+            f.write(level, "memory.high", "max\n");
+            assert!(assess(&budget(), &f.layout, 2048).is_ok());
+        }
+    }
+
     #[test]
     fn recheck_refuses_headroom_consumed_after_recovery() {
         let f = Fixture::new();
@@ -1307,6 +1415,7 @@ mod tests {
         let nested = f.layout.leaf.join("nested");
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(nested.join("memory.max"), "4096\n").unwrap();
+        std::fs::write(nested.join("memory.high"), "max\n").unwrap();
         std::fs::write(nested.join("memory.current"), "1024\n").unwrap();
         let layout = Layout {
             mount: f.layout.mount.clone(),

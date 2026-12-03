@@ -8,8 +8,9 @@
 //! The keystream is seeded from the provider key and (when context binding is
 //! enabled) the volume UUID, compatibility ID and unit index — so ciphertext
 //! moved to another unit or volume fails integrity, like a real bound AEAD.
-//! With integrity disabled neither the magic nor the CRC is checked: like an
-//! unauthenticated cipher, any ciphertext of the right length decrypts.
+//! The padding must be zeros. With integrity disabled neither the magic, the
+//! CRC nor the padding is checked: like an unauthenticated cipher, any
+//! ciphertext of the right length decrypts.
 //!
 //! Injection points: queued errors, per-call latency via a `Clock`, and
 //! deliberate contract misbehavior (reorder / drop / duplicate / oversize)
@@ -134,7 +135,7 @@ impl FakeCryptoProvider {
         self
     }
 
-    /// Disable the decrypt-side checks (magic and CRC): like an
+    /// Disable the decrypt-side checks (magic, CRC and padding): like an
     /// unauthenticated cipher (XTS), every ciphertext of the right length
     /// decrypts, so a wrong key or a zeroed, overwritten or damaged unit
     /// yields garbage plaintext without an error. Only a wrong length is
@@ -420,7 +421,12 @@ impl CryptoProvider for FakeCryptoProvider {
                     ct.len()
                 )));
             }
-            let body = &ct[8..8 + self.unit_size as usize];
+            let (body, pad) = ct[8..].split_at(self.unit_size as usize);
+            // Like an AEAD, the check covers every byte issued, the
+            // padding included.
+            if self.integrity_check && pad.iter().any(|&b| b != 0) {
+                return Err(CryptoError::Integrity("bad padding".to_string()));
+            }
             let ks = self.keystream(context, item.unit_index, body.len());
             let pt: Vec<u8> = body.iter().zip(ks.iter()).map(|(c, k)| c ^ k).collect();
             if self.integrity_check && crc32fast::hash(&pt) != crc {

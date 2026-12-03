@@ -17,14 +17,16 @@ use async_trait::async_trait;
 use xts_mode::{get_tweak_default, Xts128};
 
 use maki_crypto::{
-    BatchCapability, Capability, CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError,
-    CryptoProvider, PlaintextUnit, SecretBox, SecretBuffer,
+    secret::ScratchPool, BatchCapability, Capability, CiphertextUnit, CryptoCapabilities,
+    CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBox, SecretBuffer,
 };
 
 use crate::keysource::KeySource;
 
 pub struct AesXtsProvider {
     xts: SecretBox<Xts128<Aes256>>,
+    /// Page-locked working copies encryption works in, reused across units.
+    work: ScratchPool,
     unit_size: u32,
     compatibility_id: String,
     key_name: String,
@@ -56,6 +58,14 @@ impl AesXtsProvider {
             )));
         }
         let (k1, k2) = key.expose().split_at(32);
+        // Checked before the halves are compared, so that a zero-filled
+        // placeholder is named as one rather than as a doubled key.
+        if crate::is_all_zero(k1) | crate::is_all_zero(k2) {
+            return Err(CryptoError::ProviderFatal(format!(
+                "AES-256-XTS key {key_name:?} has a half that is all zero bytes, a \
+                 placeholder rather than a key; write 64 random bytes into it"
+            )));
+        }
         // IEEE 1619 / SP 800-38E: the data and tweak keys must differ
         // (BUG-095). Compare without an early exit.
         if k1.iter().zip(k2).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 {
@@ -75,6 +85,7 @@ impl AesXtsProvider {
         }
         Ok(Self {
             xts: SecretBox::new(Xts128::new(c1, c2)),
+            work: ScratchPool::new(unit_size as usize),
             unit_size,
             compatibility_id: compatibility_id.to_string(),
             key_name: key_name.to_string(),
@@ -134,8 +145,11 @@ impl CryptoProvider for AesXtsProvider {
                 )));
             }
             // Guarded working copy, encrypted in place (R4-002): the
-            // plaintext copy never lives in an unlocked allocation.
-            let mut work = SecretBuffer::from_slice(pt);
+            // plaintext copy never lives in an unlocked allocation. The
+            // working buffer is erased and kept for the next unit, so a warm
+            // provider locks and unlocks no pages per unit.
+            let mut work = self.work.take();
+            work.expose_mut().copy_from_slice(pt);
             self.xts.encrypt_area(
                 work.expose_mut(),
                 self.unit_size as usize,
