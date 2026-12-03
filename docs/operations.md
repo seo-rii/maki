@@ -1661,7 +1661,11 @@ root.
 Removing the package (`apt remove maki`) is refused by its `prerm` while any
 trusted attachment record exists or a `maki@`, `maki-attach@`,
 `maki-recover@` or `maki-workload@` unit is active: the helper being removed is what the
-lifecycle needs to detach. A failed `systemctl` query refuses the removal too. Drain and deactivate every volume first. Upgrades
+lifecycle needs to detach. A failed `systemctl` query refuses the removal too.
+Stop each volume's `maki-workload@<volume>.target` first and wait for its
+units to become inactive, as in the [planned stop](#privileged-helper). Do not
+drain before the unmount: the target stop unmounts while the daemon still
+accepts I/O, and daemon shutdown performs the final drain. Upgrades
 are not blocked and no maintainer script starts, stops or restarts a service
 ([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)).
 On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
