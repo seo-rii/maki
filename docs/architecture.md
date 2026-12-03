@@ -418,7 +418,12 @@ connector and keeps hyper-util's 300 ms before the other family, which the
 provider cannot change without a connector of its own
 ([remote HTTP mapping](configuration.md#remote-http-mapping)); a `timeout`
 under 600 ms is accepted with a warning. The gRPC provider builds the same
-connector itself and sets that delay to `min(300 ms, timeout / 2)`. The
+connector itself and sets that delay to `min(300 ms, timeout / 2)`. It also
+turns on TCP keepalive there (a probe after 15 s without traffic, then every
+5 s, three unanswered ones close the connection): its channel stays in the
+provider between requests, and a connection that died silently meanwhile
+would otherwise cost the next request its whole `timeout`, counted as sent
+([WebSocket and gRPC contracts](configuration.md#websocket-and-grpc-contracts)). The
 WebSocket transport resolves the endpoint's host itself and connects straight
 to its addresses. Its other address family starts 300 ms after the first, or
 halfway to the deadline when less than 600 ms are left when the dial begins

@@ -852,7 +852,9 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
         // rustls's typed authentication/protocol errors prove the endpoint
         // unusable; the connector's generic "handshake" text does not.
         if tls.is_none() {
-            tls = cause.downcast_ref::<rustls::Error>();
+            tls = cause
+                .downcast_ref::<rustls::Error>()
+                .filter(|error| maki_crypto::tls_trust::is_endpoint_tls_failure(error));
         }
         // io::Error::source() forwards to its custom owner's source, skipping
         // the owner itself. Inspect that owner too so the body parser's typed

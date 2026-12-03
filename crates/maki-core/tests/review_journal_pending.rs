@@ -88,6 +88,7 @@ crypto_compatibility_id="test-profile-v1"
 [crypto.capabilities]
 supported_plaintext_sizes=[1024]
 max_ciphertext_size=1032
+retry_safe=true
 [[crypto.http.endpoint]]
 name="audit"
 url="http://127.0.0.1:1"

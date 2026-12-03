@@ -73,6 +73,7 @@ crypto_compatibility_id = "test-profile-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
+retry_safe = true
 [[crypto.http.endpoint]]
 name = "local"
 url = "http://127.0.0.1:9"
