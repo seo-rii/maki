@@ -231,11 +231,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
         }
         [command, path, identity] if command == "init-etcd" => {
             let identity = volume_identity(identity)?;
-            let store = EtcdStore::create(
+            let (_, record) = EtcdStore::create_with_record(
                 read_config::<EtcdOptions>(Path::new(path))?,
                 *identity.as_bytes(),
             )?;
-            let record = store.handle(Role::Admin, &inspect_request())?;
             report_initialization(&record)?;
         }
         [command, path] if command == "inspect" => {
