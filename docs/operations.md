@@ -108,9 +108,9 @@ Fast zero is advertised, and every fast zero request is refused with `ENOTSUP`
 Initialize, inspect, and check a volume with the administrative CLI:
 
 ```bash
-maki volume create /etc/maki/volumes/example.toml
-maki volume inspect /etc/maki/volumes/example.toml
-maki check /etc/maki/volumes/example.toml
+maki volume create /etc/maki/volumes/example.toml &&
+  maki volume inspect /etc/maki/volumes/example.toml &&
+  maki check /etc/maki/volumes/example.toml
 ```
 
 `volume create` needs an empty backing root: it refuses a root whose `data/`,
