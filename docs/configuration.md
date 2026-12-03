@@ -1220,6 +1220,17 @@ engine request. A trim or zero request is chunked the same way (the Linux nbd
 driver sends much larger discards). `preferred_io` remains a performance
 hint.
 
+The kernel device takes its block size from the attach configuration's
+`device_block_size` (default 4096), which `maki-attach` refuses above the
+host's kernel page size (4096 bytes on x86-64 and most other Linux hosts). The
+kernel then aligns its requests to that block size only, and the adapter
+refuses every request not aligned to `minimum_io`, which is at least
+`volume.device_block_size`. A volume created with `volume.device_block_size`
+above the host's page size therefore cannot be served through the kernel
+device on that host, and the setting is fixed at creation: `maki volume
+create`, `maki check` and attach warn about a value above 4096. A userspace
+NBD client that honours the advertised minimum is not affected.
+
 This negotiation path was verified with the installed nbdkit header and a real
 rootless nbdkit/libnbd connection. Older clients can still connect, but requests
 outside the configured constraints fail cleanly.
@@ -1270,14 +1281,14 @@ maki reload <config> cache --ttl 1s
 Omitting `--ttl` preserves the current TTL, and omitting `--max-bytes` preserves
 the current size; at least one is required. The control payload takes an integer
 `max_bytes`, a `ttl` string using the same duration syntax as this
-configuration, or both. Startup accepts any positive `cache.max_bytes`, even one
+configuration, or both. Startup accepts a `cache.max_bytes` of at least one crypto unit, even one
 larger than the device (such a cache can at most hold every unit), but a reload
 refuses a size larger than the device: on a volume smaller than its configured
 cache, change only the TTL, or give a size no larger than the device. Both
 settings are validated before either changes; unknown fields, an empty payload,
-zero or invalid TTL, invalid size, and a disabled cache are refused. A new TTL
-applies to existing entries using their original insertion times; it does not
-refresh them.
+zero or invalid TTL, a size below `volume.crypto_unit_size` or
+above the device size, and a disabled cache are refused. A new TTL applies to
+existing entries using their original insertion times; it does not refresh them.
 
 ## Journal bounds
 
@@ -1635,7 +1646,7 @@ described at the top of this guide.
 |---|---|---|---|
 | `name` | string | required | 1–64 ASCII letters, digits, `_` and `-`, not starting with `-` |
 | `max_virtual_size` | byte size | required | Size of the exported device; a positive multiple of `crypto_unit_size` and of `nbd.minimum_io`. Fixed at creation |
-| `device_block_size` | integer | `4096` | A power of two from 512 to 65536. Fixed at creation |
+| `device_block_size` | integer | `4096` | A power of two from 512 to 65536. Fixed at creation. Above 4096 a warning: the attach helper gives the kernel device at most the host's page size ([NBD request limits](#nbd-request-limits)) |
 | `crypto_unit_size` | integer | `4096` | Plaintext bytes encrypted as one unit; a multiple of `device_block_size`. Fixed at creation |
 | `shard_logical_size` | byte size | `"64GiB"` | Logical bytes per shard data file; a positive multiple of `crypto_unit_size`. Fixed at creation |
 
@@ -1869,7 +1880,7 @@ None of the other limits may be `0`.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `mode` | string | `"off"` | `off` or `read` ([read cache](#read-cache)) |
-| `max_bytes` | byte size | `"256MiB"` | Changeable while attached |
+| `max_bytes` | byte size | `"256MiB"` | At least `volume.crypto_unit_size` when `mode = "read"`. Changeable while attached |
 | `ttl` | duration | `"30s"` | Changeable while attached |
 | `lock_memory` | boolean | `true` | Selects nothing; `true` is refused with `security.memory_lock_mode = "off"` |
 | `zeroize_on_evict` | boolean | `true` | Selects nothing: entries are always zeroized |

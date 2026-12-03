@@ -50,10 +50,10 @@ outside 1 to 1073741824 bytes would lift that bound and is refused as invalid
 usage. The default is 268435456 bytes.
 .TP
 .BR \-h ", " \-\-help
-Print the usage line and exit.
+Print the usage and exit. Accepted only as the sole argument.
 .TP
 .BR \-V ", " \-\-version
-Print the version and exit.
+Print the version and exit. Accepted only as the sole argument.
 .SH EXIT STATUS
 Zero indicates a successful check. A failing check or I/O error returns 1.
 A check that finds no error returns zero whatever its deep verdict: zero does
@@ -71,7 +71,10 @@ reads the
 .B "info: deep check verdict:"
 line. A deep check that stops before its verdict (the volume lock is held,
 no checkpoint state copy is valid, the root cannot be read) prints no such
-line and returns 1. Invalid command usage returns 2.
+line and returns 1. Invalid command usage returns 2, and checks nothing: so
+does a repeated option, and
+.BR \-\-help " or " \-\-version
+beside another argument.
 .SH SEE ALSO
 .BR maki (8),
 .BR maki-attach (8)

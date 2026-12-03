@@ -422,18 +422,20 @@ impl ControlBackend for EngineControlBackend {
                         })
                     })
                     .transpose()?;
-                // Positive, as `cache.max_bytes` at startup, and never more
-                // than the device, whose every unit it could then hold
-                // (R5-014). Startup does not apply that ceiling: a larger
-                // configured cache only never fills, so on a volume smaller
-                // than its configured cache a TTL change leaves the size out.
                 if let Some(max_bytes) = max_bytes {
-                    if max_bytes == 0 || max_bytes > self.engine.size() {
+                    let unit = self.engine.geometry().crypto_unit_size;
+                    if max_bytes < u64::from(unit) {
                         return Err(format!(
-                            "reload cache: max_bytes must be between 1 and the device size {} \
-                             bytes; the change was NOT applied",
-                            self.engine.size()
-                        ));
+                        "reload cache: max_bytes ({max_bytes}) must be at least the crypto unit \
+                         size ({unit}), or the cache holds no unit; the change was NOT applied"
+                    ));
+                    }
+                    if max_bytes > self.engine.size() {
+                        return Err(format!(
+                        "reload cache: max_bytes ({max_bytes}) must not exceed the device size \
+                         {} bytes; the change was NOT applied",
+                        self.engine.size()
+                    ));
                     }
                 }
                 // Parse and validate every requested setting before mutation.
