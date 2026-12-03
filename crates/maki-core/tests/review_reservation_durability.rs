@@ -185,6 +185,15 @@ fn fixture_with_geometry(
     geometry: Geometry,
     discard: bool,
 ) -> (Arc<ExtentBacking>, Volume) {
+    fixture_with_profile(segment_size, geometry, discard, "reservation-durability")
+}
+
+fn fixture_with_profile(
+    segment_size: u64,
+    geometry: Geometry,
+    discard: bool,
+    profile: &str,
+) -> (Arc<ExtentBacking>, Volume) {
     let backing = Arc::new(ExtentBacking::default());
     let create = if discard {
         init::create_volume_with_discard
@@ -197,7 +206,7 @@ fn fixture_with_geometry(
             generation: 0,
             volume_uuid: uuid::Uuid::from_u128(0xf09),
             provider_type: "fake".into(),
-            crypto_compatibility_id: "reservation-durability".into(),
+            crypto_compatibility_id: profile.into(),
             key_identity: "key".into(),
             geometry,
             format_version: 1,
@@ -413,4 +422,135 @@ fn zero_trim_reclaims_and_invalidates_a_rejected_appends_reservation() {
     backing.extents.lock().unwrap().full = false;
     volume.write_ct(0, &[0xc3; 512], true).unwrap();
     assert_eq!(backing.counts(), (3, 2));
+}
+
+fn two_shard_fixture() -> (Arc<ExtentBacking>, Volume) {
+    // 4 KiB units, two shards of 128 units each, for the fake provider.
+    fixture_with_profile(
+        2 << 20,
+        Geometry::compute(512, 4096, 512, 4104, 1 << 20, 512 << 10).unwrap(),
+        false,
+        "test-profile-v1",
+    )
+}
+
+fn writes(units: impl IntoIterator<Item = u64>) -> Vec<(u64, usize)> {
+    units.into_iter().map(|unit| (unit, 4096)).collect()
+}
+
+#[test]
+fn a_request_reserves_its_new_slots_with_one_barrier_per_touched_shard() {
+    let (backing, mut volume) = two_shard_fixture();
+    volume.reserve_writes(&writes(0..256)).unwrap();
+    // One contiguous run and one barrier per shard, not one per unit.
+    assert_eq!(backing.counts(), (2, 2));
+    for unit in 0..256 {
+        volume.write_ct(unit, &[0x83; 4096], false).unwrap();
+    }
+    assert_eq!(
+        backing.counts(),
+        (2, 2),
+        "the appends reuse the reservation"
+    );
+    volume.flush().unwrap();
+    drop(volume);
+    backing.power_loss_and_exhaust_space();
+    let recovered = Volume::recover(backing, VolumeOptions::default())
+        .expect("a request's merged reservations must be durable");
+    for unit in 0..256 {
+        assert_eq!(
+            recovered.read_ct(unit).unwrap().unwrap().1,
+            vec![0x83; 4096]
+        );
+    }
+}
+
+#[test]
+fn a_request_reservation_skips_reserved_slots_and_splits_runs_at_gaps() {
+    let (backing, mut volume) = two_shard_fixture();
+    volume.reserve_writes(&writes(2..5)).unwrap();
+    assert_eq!(backing.counts(), (1, 1));
+    // 0..2 and 5..8 are new; 2..5 are already reserved; 10 and 12 are
+    // separate runs. Duplicates and order do not matter.
+    volume
+        .reserve_writes(&writes([12, 7, 0, 1, 2, 3, 4, 5, 6, 7, 10]))
+        .unwrap();
+    assert_eq!(backing.counts(), (5, 2));
+    volume.reserve_writes(&writes([0, 4, 12])).unwrap();
+    assert_eq!(
+        backing.counts(),
+        (5, 2),
+        "nothing new to reserve, no barrier"
+    );
+}
+
+#[test]
+fn a_failed_request_barrier_reserves_nothing_and_is_retried() {
+    let (backing, mut volume) = two_shard_fixture();
+    backing.fail_barrier.store(true, Ordering::SeqCst);
+    assert!(volume.reserve_writes(&writes([0, 1, 200])).is_err());
+    assert_eq!(volume.journal_appended_sequence(), 0);
+    assert_eq!(backing.counts(), (1, 1));
+    volume.write_ct(1, &[0x84; 4096], true).unwrap();
+    assert_eq!(backing.counts(), (2, 2), "the failed barrier left no bit");
+    volume.reserve_writes(&writes([0, 1, 200])).unwrap();
+    assert_eq!(backing.counts(), (4, 4));
+}
+
+#[test]
+fn a_request_reservation_refuses_oversized_records_before_touching_storage() {
+    let (backing, mut volume) = two_shard_fixture();
+    assert!(volume.reserve_writes(&[(0, 4096), (1, 4105)]).is_err());
+    assert!(volume.reserve_writes(&[(0, usize::MAX)]).is_err());
+    assert!(volume.reserve_writes(&[(256, 4096)]).is_err());
+    assert_eq!(backing.counts(), (0, 0));
+}
+
+#[test]
+fn an_engine_request_syncs_each_touched_shard_once() {
+    use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
+    use maki_test_support::fake_provider::FakeCryptoProvider;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (backing, volume) = two_shard_fixture();
+        let engine = Engine::attach_recovered(
+            volume,
+            Arc::new(FakeCryptoProvider::new(4096)),
+            EngineOptions {
+                checkpoint: CheckpointPolicy {
+                    emergency_reserve_bytes: 0,
+                    low_space_checkpoint_bytes: 0,
+                    journal_high_watermark_bytes: u64::MAX,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        engine.stop_checkpoint_worker().await;
+        for unit in [0, 128] {
+            engine
+                .write(unit * 4096, &[0x85; 4096], false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(backing.counts(), (2, 2));
+        // Units 1..=255: two new runs (1..128 and 129..256) in two shards.
+        engine
+            .write(4096, &[0x86; 255 * 4096], false)
+            .await
+            .unwrap();
+        assert_eq!(backing.counts(), (4, 4));
+        engine.flush().await.unwrap();
+        assert_eq!(engine.read(0, 4096).await.unwrap(), vec![0x85; 4096]);
+        assert_eq!(
+            engine.read(4096, 255 * 4096).await.unwrap(),
+            vec![0x86; 255 * 4096]
+        );
+    });
 }

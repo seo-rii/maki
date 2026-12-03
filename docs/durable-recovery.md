@@ -256,16 +256,31 @@ Checkpoint destination ranges are physically reserved before journal append.
 Sequence and impending segment-roll exhaustion are checked before any
 reservation or barrier; refused appends must leave storage untouched.
 Each reservation is followed by a full shard-file `fsync` barrier, including
-allocation metadata inside an already durable EOF. A failed barrier refuses
-the append before sequence/overlay publication; retry re-reserves and syncs the
-range. Since checkpoint slot I/O runs outside the volume lock, prepared plans
-also record a reservation-failure generation. A concurrent reservation fsync
+allocation metadata inside an already durable EOF. The engine reserves a whole
+request's new slots before its first append: each contiguous run of slots not
+yet reserved in this open session takes one allocation, and each touched shard
+file one barrier, so a 1 MiB write of 4 KiB units into one shard pays one
+`fsync`, not 256. Sequence and roll exhaustion are checked for all of the
+request's appends first. A failed allocation or barrier refuses the request
+before any of its records is appended, so before sequence/overlay
+publication; retry re-reserves and syncs the range. Slots it allocated stay
+allocated and unreserved, reclaimable by TRIM like those of a refused append.
+Since checkpoint slot I/O runs outside the volume lock, prepared plans also
+record a reservation-failure generation. A concurrent reservation fsync
 failure invalidates checkpoint publication even if its later shard sync
 succeeds: Linux may have cleared the dirty checkpoint writes. The journal is
 retained and the next checkpoint rewrites the complete snapshot. Foreground
 writes still progress while checkpoint slot I/O is blocked. Doing this before append also covers implicit journal-roll durability,
 as well as explicit FUA and FLUSH. This conservative policy adds a shard-file
-barrier to each reservation; no throughput or latency improvement is claimed.
+barrier to each request that touches a new slot (reservations are forgotten at
+every reopen, so the first write to each slot after a restart pays it again);
+no throughput or latency improvement is claimed. `fsync` writes back every
+dirty page of the file, so a reservation barrier taken while a checkpoint's
+data phase is writing slots of the same shard also writes back the slot data
+that checkpoint has not synced yet, under the volume write lock; with the
+default 64 GiB shards that is usually the same file. The checkpoint does not
+sync its shard in bounded steps meanwhile; the cost of that stall has not been
+measured.
 `review_reservation_durability` separates pending/committed unwritten extents
 from durable file length and checks replay after simulated power loss plus
 external ENOSPC. Actual ext4/XFS power-cut qualification remains pending.
