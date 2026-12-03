@@ -9,7 +9,7 @@ block with O_DIRECT every 50 ms, so that each read reaches the kernel's queue:
 the first read that fails shows that the disconnect was acknowledged. It then
 notes what the device shows, holds it open for two seconds more (`--hold`),
 closes it and requires the attributes to go once it has. Its output says what it saw, with
-times from its start.
+times from its start, and the CLOCK_MONOTONIC time just before its close.
 
 Exit status 0 only if whole blocks were read while it held the device, a read then
 failed with EIO, the device still showed the connection it had shown at the
@@ -109,7 +109,12 @@ def hold(device, shown, stop_requested, *, clock=time.monotonic, sleep=time.slee
          f"the disconnect; the device shows backend {at_failure!r}")
     sleep(hold_seconds)
     at_close = shown()
-    note(f"closing after holding it {hold_seconds:.1f} s more; the device shows backend {at_close!r}")
+    # The time just before the close, on `clock` (CLOCK_MONOTONIC in
+    # production, the clock of the journal's monotonic timestamps): a stop
+    # that waited for the connection to go cannot have ended before it.
+    closing = clock()
+    note(f"closing after holding it {hold_seconds:.1f} s more at CLOCK_MONOTONIC {closing:.6f} s; "
+         f"the device shows backend {at_close!r}")
     device.close()
     closed = clock()
     while True:

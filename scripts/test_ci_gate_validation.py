@@ -1835,7 +1835,8 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,
                                      "wall_seconds": cpu, "executions": 10, "rounds_run": 1,
-                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]} for worker in range(1, 5)]}))
+                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False,
+                                                 "executions": 10}]} for worker in range(1, 5)]}))
                     step_summary.write_text("")
                     result = run_bash(job_step_script(summary, "summarize the campaign"), root, {
                         "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp), "GITHUB_SHA": revision,

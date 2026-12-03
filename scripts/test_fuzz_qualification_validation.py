@@ -180,7 +180,7 @@ if mode in ("hang", "stubborn"):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     while True:
         time.sleep(0.05)
-if mode == "burn":
+if mode in ("burn", "burn-without-statistics"):
     # Charged FAKE_BURN seconds of CPU time, then idle to the end of the
     # round's time, as libFuzzer runs to -max_total_time.
     began = time.monotonic()
@@ -193,7 +193,10 @@ if mode == "litter":
 say(f"#600\tNEW    cov: 11 ft: 14 corp: 2/9b lim: 4 exec/s: 0 rss: 31Mb L: 8/8 MS: 1 CopyPart-")
 say(f"#1000\tDONE   cov: 12 ft: 15 corp: 3/12b lim: 4 exec/s: 1000 rss: 31Mb")
 say("Done 1000 runs in 1 second(s)")
-final(1000 + index)
+if mode != "burn-without-statistics":
+    # That one stands for a round whose final statistics are missing (a
+    # format libFuzzer changed, or none printed at all).
+    final(1000 + index)
 sys.exit(0)
 '''
 
@@ -659,6 +662,22 @@ class Run(Fixture):
         self.assertLessEqual(worker["rounds_run"], 3)
         self.assertEqual(record["failures"], [
             f"process 1 was charged {worker['cpu_seconds']:.0f} of its 10 CPU seconds in 2 s"])
+
+    def test_a_round_without_final_statistics_fails_the_shard(self):
+        # Exit status and CPU time are not the evidence: a round that
+        # exited 0 but printed no number of executed inputs is no proof
+        # that it fuzzed, even when the process's other rounds did.
+        os.environ.update(FAKE_MODES=json.dumps(["burn", "burn-without-statistics"] + ["burn"] * 12),
+                          FAKE_BURN="0.25")
+        out, record = self.run_shard(workers=1, cpu_seconds=0.4, wall_seconds=30, min_round=1)
+        worker, = record["workers"]
+        self.assertEqual(worker["rounds_run"], 2)
+        first, second = worker["rounds"]
+        self.assertEqual((first["exit"], second["exit"]), (0, 0))
+        self.assertGreater(first["executions"], 0)
+        self.assertIsNone(second["executions"])
+        self.assertEqual(worker["executions"], first["executions"])
+        self.assertEqual(record["failures"], ["process 1 round 2 printed no executed inputs"])
 
     def test_a_round_that_fails_is_the_processes_last_though_it_lacks_cpu_time(self):
         # A round that exits nonzero, here at once without writing an input,
@@ -1233,7 +1252,8 @@ class Merge(Fixture):
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                              "cpu_seconds": plan["cpu_seconds"], "wall_seconds": 3,
                              "executions": 1000, "error": None, "rounds_run": 1,
-                             "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]}
+                             "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False,
+                                         "executions": 1000}]}
                             for worker in range(1, 5)]}))
 
         recorded(1, 2, 6)
@@ -1454,7 +1474,8 @@ class Summary(unittest.TestCase):
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
                                "error": None, "rounds_run": 1,
-                               "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]}
+                               "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False,
+                                         "executions": 1000}]}
                               for worker in range(1, 5)]}
         record.update(changes)
         directory = self.root / "stats" / f"fuzz-stats-{target}-{shard}"
@@ -1566,6 +1587,24 @@ class Summary(unittest.TestCase):
         record["workers"][0]["executions"] = 0
         path.write_text(json.dumps(record))
         self.assertIn("shard 1: process 1 has no executed inputs", self.verdicts()["witness_etcd"])
+
+    def test_a_round_without_executed_inputs_does_not_qualify(self):
+        # Another round's executions do not make up for one with none.
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        record = json.loads(path.read_text())
+        worker = record["workers"][0]
+        worker["rounds_run"] = 2
+        worker["rounds"].append(dict(worker["rounds"][0], round=2))
+        for executions in (None, 0, "1000"):
+            with self.subTest(executions=executions):
+                worker["rounds"][1]["executions"] = executions
+                path.write_text(json.dumps(record))
+                self.assertEqual(self.verdicts()["witness_etcd"],
+                                 ["shard 1: process 1 round 2 printed no executed inputs"])
+        del worker["rounds"][1]["executions"]
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.verdicts()["witness_etcd"],
+                         ["shard 1: process 1 round 2 printed no executed inputs"])
 
     def test_measured_cpu_time_short_of_the_request_does_not_qualify(self):
         # The processes ran (wall time) but were charged less CPU time.
