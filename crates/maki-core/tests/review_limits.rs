@@ -194,3 +194,50 @@ async fn attach_refuses_a_zero_checkpoint_interval() {
         if reason.contains("checkpoint interval"))
     );
 }
+
+/// A trim is journaled in chunks, each admitted on its own. The chunks
+/// were sized from `max_request_bytes` alone and charged their units in
+/// full, so a plaintext budget smaller than that bound refused every trim
+/// longer than the budget, although reads and writes up to the advertised
+/// maximum worked.
+#[tokio::test]
+async fn a_trim_longer_than_the_plaintext_budget_is_admitted_in_chunks_that_fit() {
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume_with_discard(backing.as_ref(), superblock()).unwrap();
+    let unit = u64::from(UNIT);
+    let engine = Engine::attach(
+        backing.process(),
+        Arc::new(FakeCryptoProvider::new(UNIT)),
+        EngineOptions {
+            limits: EngineLimits {
+                max_plaintext_bytes: 2 * unit,
+                ..Default::default()
+            },
+            checkpoint: CheckpointPolicy {
+                emergency_reserve_bytes: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let len = 5 * UNIT as usize;
+    assert!(len as u64 > engine.max_request_bytes());
+    for start in 0..5 {
+        engine
+            .write(start * unit, &[3; UNIT as usize], false)
+            .await
+            .unwrap();
+    }
+    engine
+        .trim(0, len, true)
+        .await
+        .expect("a trim must fit its chunks to the plaintext budget");
+    for start in 0..5 {
+        assert_eq!(
+            engine.read(start * unit, UNIT as usize).await.unwrap(),
+            vec![0; UNIT as usize]
+        );
+    }
+}

@@ -2244,7 +2244,10 @@ that plaintext before the volume is exposed. A different key or provider under
 the same compatibility ID therefore refuses attach; for unauthenticated
 ciphers this comparison is the only wrong-key detection. A volume that holds
 data but no canary is probed by decrypting one existing unit with an
-integrity-capable provider; without integrity it MUST refuse attach.
+integrity-capable provider; without integrity it MUST refuse attach. A
+canary whose `unit_index` is not the reserved index, or whose `volume_uuid` is
+not the volume's, MUST refuse attach before it is decrypted, and the deep check
+reports it as an error.
 
 The canary record (record notation in §21):
 
