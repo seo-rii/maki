@@ -253,6 +253,20 @@ bits must let root read and search the volume root and read the sentinel
 ([unit requirements](operations.md#privileged-helper)). Backend and mapping
 identity are checked again after both potentially blocking reads.
 
+Both of those reads go through the volume's daemon, which can stall, so the
+gate holds the host-wide attach lock only while it reads the record and makes
+its first observation, lets go of it for the filesystem probe, the sentinel
+read and the observation between them, and takes it again, in turn behind
+the helpers that queued meanwhile, for its last observation. That observation
+must find the same record and the same mount: a detach, cleanup or recovery
+of the volume meanwhile retires the record or takes the mount away, and
+attaching the volume again writes a record with a new connection identifier,
+so each of them refuses the gate. A detach or cleanup of the same volume run
+by hand during those reads no longer waits for the gate: it can find the
+filesystem or the LV still open and fail, as it does when the workload holds
+them, and keeps the record for a later run. The packaged units stop the
+workload, and with it its gate, before they detach.
+
 Verification does not initialize a sentinel, run a write probe, repair storage,
 change the attach record, or start a database. A configured first-attach
 `init_sentinel` option does not change that behavior. Existing records lacking

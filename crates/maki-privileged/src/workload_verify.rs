@@ -13,7 +13,7 @@ use super::{
 };
 use crate::config::{self, AttachOverrides};
 use crate::plan::{AttachRequest, AttachmentIdentity, AUTO_NBD_DEVICE, SENTINEL_FILE};
-use crate::state::{named, read_verify_config, BoundDeviceRecord, TrustedState};
+use crate::state::{named, read_verify_config, BoundDeviceRecord, StateLock, TrustedState};
 
 pub(super) trait WorkloadSystem {
     fn backend(&self, device: &str) -> io::Result<Option<String>>;
@@ -177,9 +177,22 @@ fn live_mount(
     Ok(mount)
 }
 
+/// Verify `request` against its trusted record and the live attachment,
+/// starting under `lock`, `state`'s attach lock.
+///
+/// The filesystem probe and the sentinel read go through the volume's
+/// daemon and can take as long as it stalls, so the gate lets go of the
+/// host-wide lock for them, and for the observation between them, rather
+/// than make every other volume's helper wait. It reads the record and
+/// observes the attachment under the lock first, and takes the lock again,
+/// in turn, for the last observation, which must find the same record and
+/// the same mount: every helper that detaches, cleans up or attaches the
+/// volume again meanwhile retires or replaces the record (a new attach has
+/// a new connection identifier) or takes the mount away.
 pub(super) fn verify_request(
     request: &AttachRequest,
     state: &TrustedState,
+    lock: StateLock,
     system: &impl WorkloadSystem,
 ) -> Result<(), ExecError> {
     let uuid = request
@@ -203,6 +216,7 @@ pub(super) fn verify_request(
         return Err(identity_error("attachment has no persisted mapping proof"));
     }
     let before = live_mount(&record, system)?;
+    drop(lock);
     system.filesystem(&record, &before, uuid)?;
     let after_probe = live_mount(&record, system)?;
     if before != after_probe {
@@ -215,6 +229,12 @@ pub(super) fn verify_request(
         .eq_ignore_ascii_case(&request.volume_uuid)
     {
         return Err(identity_error("workload volume sentinel does not match"));
+    }
+    let _lock = state.lock_existing()?;
+    if state.read_for_verify(&request.volume)?.as_ref() != Some(&record) {
+        return Err(identity_error(
+            "the volume's attach record was retired or replaced during the gate's filesystem reads",
+        ));
     }
     if live_mount(&record, system)? != before {
         return Err(identity_error(
@@ -236,10 +256,10 @@ pub(super) fn execute(volume: &str, config_path: &Path) -> Result<(), ExecError>
     config::check_abs_path("config", &config_path.to_string_lossy())
         .map_err(|e| identity_error(e.to_string()))?;
     let state = TrustedState::open_existing()?;
-    let _lock = state.lock_existing()?;
+    let lock = state.lock_existing()?;
     let config = gate_config(config_path)?;
     let request = config::parse(&config)
         .and_then(|config| config.into_request(volume, AttachOverrides::default(), true))
         .map_err(|e| identity_error(e.to_string()))?;
-    verify_request(&request, &state, &LinuxSystem)
+    verify_request(&request, &state, lock, &LinuxSystem)
 }
