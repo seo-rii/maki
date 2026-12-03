@@ -664,8 +664,11 @@ the URL's host, never for the address it resolved to; their failure is not
 retried at another address. No proxy is used.
 
 Providers that do not declare `retry_safe` are sent every request at most
-once: the dispatcher performs no retry or failover after a request may have
-been sent, and the WebSocket transport does not resend over a fresh connection.
+once (`crypto.capabilities.retry_safe` defaults to `false`; declare
+`retry_safe = true` only for a provider whose operations may be repeated
+without harm): the dispatcher performs no retry or failover after a request
+may have been sent, and the WebSocket transport does not resend over a fresh
+connection.
 A request that provably never left Maki has not been sent, so it fails over to
 another endpoint and is retried under the availability policy like any request
 not yet sent. The transports claim this only where they can prove it: HTTP

@@ -182,6 +182,7 @@ max_operation_time = "800ms"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 [crypto.websocket]
 timeout = "250ms"
 max_frame_bytes = "2MiB"
