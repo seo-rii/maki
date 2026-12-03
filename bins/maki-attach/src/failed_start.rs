@@ -173,7 +173,7 @@ fn detach_plan(volume: &str, config: AttachConfig) -> Result<Plan, String> {
 /// defaults when there is none.
 #[cfg(target_os = "linux")]
 fn hook_config(path: &std::path::Path) -> Result<AttachConfig, String> {
-    crate::attach_config(path, false, false)
+    crate::attach_config(path, false, false).map(Option::unwrap_or_default)
 }
 
 /// What the hook does once a failed `ExecStart` is established: ask the
