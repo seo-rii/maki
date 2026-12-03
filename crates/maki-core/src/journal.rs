@@ -31,8 +31,11 @@
 //! - A failed `write_at` may have persisted a prefix, leaving the file
 //!   longer than the writer's logical end. The tail is truncated back to
 //!   the logical end before anything is appended or the segment is sealed,
-//!   and the cleanup stays pending until the truncation itself has been
-//!   synced; until it succeeds, appends and seals fail (F03, BUG-020).
+//!   and a seal waits for an fdatasync that covers the truncation. Until a
+//!   complete record replaces the torn tail, `needs_tail_cleanup` tracks
+//!   it; after that, the record's own pending sync does (`unsynced`, and
+//!   `needs_redirty`, which reasserts the length, if that sync fails). While
+//!   the truncation fails, appends and seals fail (F03, BUG-020).
 //!
 //! V2 volumes require two synced durable-proof copies before ACK or
 //! checkpoint eligibility. Failure keeps the journal range pending for a

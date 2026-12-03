@@ -1811,9 +1811,9 @@ calls.
   their proof publication succeeds. See [durability ordering and limits](durable-recovery.md).
 - A journal write that fails part-way leaves no torn bytes behind: the
   segment is truncated back to its last record before anything is appended
-  or the segment is sealed, and the cleanup stays pending until that
-  truncation is synced; while the truncation itself fails, writes and
-  barriers fail.
+  or the segment is sealed, and the segment is sealed only once a sync
+  covering that truncation has succeeded; while the truncation itself
+  fails, writes and barriers fail.
 - The NBD plugin advertises `nbd.minimum_io`, `preferred_io` and
   `maximum_io` through nbdkit's block-size negotiation. It refuses a
   misaligned or out-of-range request (EINVAL) before any plaintext is copied,
