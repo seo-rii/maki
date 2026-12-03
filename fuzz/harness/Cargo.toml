@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
 publish = false
 # A member of the root workspace, although it sits below fuzz/, whose own
 # manifest declares a workspace (that one excludes this directory).

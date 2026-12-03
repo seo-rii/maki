@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 # `fuzzing` builds `maki_crypto_grpc::fuzzing`, the fuzz harness's way into
 # the provider's reading of a response: the initial headers, the body's

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 # `fuzzing` builds `maki_backing::fuzzing`, the fuzz harness's way into the
 # decoders of this crate's own records (fuzz/harness, target
