@@ -156,6 +156,14 @@ remain supported by `volume create`. On Linux, a root the user running them may 
 as one on a read-only mount, is opened read-only, and what the check then
 reports means less ([checking a backing that cannot be written](#checking-a-backing-that-cannot-be-written)).
 
+The first line of the inspect output, `configured name`, is the
+configuration's volume name: the volume stores none, and inspect does not
+compare the configuration with the volume. The other lines come from the
+volume: `uuid`, `provider`, `compatibility`, `key identity` (the key name the
+volume was created with, quoted, or `none` for a volume a remote provider
+created), `crypto format`, `created` (UTC, then the stored Unix seconds), the
+geometry, `generation` and `metadata envelope`.
+
 The inspect output includes `maximum units`, `maximum shards`, `full slot span
 bytes`, `allocation map A/B bytes`, `discard map A/B bytes`, and `catalog A/B bytes`.
 The discard-map estimate is zero for v2 and equals the allocation-map estimate
@@ -730,6 +738,13 @@ maki status --socket /run/maki-control/example/control.sock
 maki drain --socket /run/maki-control/example/control.sock
 maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 268435456
 ```
+
+Each command prints the daemon's JSON answer on stdout. A request the daemon
+refuses (`"ok": false`) exits 1 and also prints `error: <command>: daemon
+refused: <reason>` on stderr, so a caller that discards stdout, or a journal
+that keeps only stderr, still has the reason. A command with no answer within
+its timeout exits 1 with `error: <command>: no response from <socket> ...`:
+the outcome is unknown, so read `status` before repeating it.
 
 `drain` permanently closes admission to reads, writes, flushes, checkpoints,
 and reloads for that attachment. It waits for already admitted callbacks,
