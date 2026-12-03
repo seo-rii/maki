@@ -81,6 +81,19 @@ const CREDENTIAL_HEADERS: &[&str] = &[
     "X-Signature",
     "X-Client-Password",
     "Authorization",
+    // A `key` not set apart by `-` or `_`, and names of bearer tokens,
+    // JWTs, one-time passwords and passcodes.
+    "X-AccessKey",
+    "AccessKey",
+    "X-AppKey",
+    "X-SubscriptionKey",
+    "X-LicenseKey",
+    "X-MasterKey",
+    "X-JWT-Assertion",
+    "X-Bearer",
+    "X-Otp",
+    "Otp",
+    "X-Passcode",
 ];
 
 #[test]
@@ -111,6 +124,7 @@ fn ordinary_headers_keep_literal_values() {
         "User-Agent",
         "X-Request-Id",
         "X-Tenant",
+        "X-Footprint",
     ] {
         assert!(valid(&http_config(name, "\"plain\"")), "{name}");
     }
@@ -142,5 +156,41 @@ fn literal_header_values_must_be_sendable() {
             );
         }
         assert!(valid(&config("x-region", r#""region west""#)));
+    }
+}
+
+/// A literal that carries an HTTP authorization scheme is a credential
+/// whatever header carries it; the refusal never quotes the value.
+#[test]
+fn literal_values_with_an_authorization_scheme_are_refused() {
+    for config in [http_config, grpc_config] {
+        for value in [
+            r#""Bearer eyJhbGciOiJIUzI1NiJ9.e30.c2ln""#,
+            r#""bearer abc""#,
+            r#""Basic dXNlcjpwYXNz""#,
+            r#""Token abc""#,
+            r#""  Bearer abc""#,
+            r#""Bearer\tabc""#,
+        ] {
+            let result = parse_config(&config("x-upstream", value))
+                .unwrap()
+                .validate();
+            let error = result
+                .expect_err("a literal credential validated")
+                .to_string();
+            assert!(error.contains("credential reference"), "{error}");
+            assert!(
+                !error.contains("abc") && !error.contains("eyJ") && !error.contains("dXNl"),
+                "{error}"
+            );
+        }
+        for value in [
+            r#""Bearers""#,
+            r#""Basically""#,
+            r#""Tokens 3""#,
+            r#""basic""#,
+        ] {
+            assert!(valid(&config("x-upstream", value)), "{value}");
+        }
     }
 }

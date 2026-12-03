@@ -19,11 +19,12 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
 use crate::adapter::{AdapterError, NbdAdapter};
+use crate::failure_log::FailureLog;
 
 /// `eprintln!` that cannot panic, for the lines this shim writes to stderr,
 /// which nbdkit forwards to its log. `eprintln!` panics when the write fails
@@ -88,45 +89,6 @@ fn guarded<T>(callback: &'static str, failure: T, body: impl FnOnce() -> T) -> T
             tracing::error!(callback, "panic caught at the nbdkit callback boundary");
             set_errno(libc::EIO);
             failure
-        }
-    }
-}
-
-/// Rate limit for diagnostic lines: at most one per second for each key,
-/// each reporting how many lines of that key were suppressed since the
-/// previous one. A key has its own window, so a flood of one failure never
-/// hides another (a read of a corrupt slot among writes refused for space).
-/// Keys come from fixed sets (operation, errno, cause), so the table stays
-/// small.
-struct FailureLog<K> {
-    state: Mutex<Vec<(K, Instant, u64)>>,
-}
-
-impl<K: PartialEq> FailureLog<K> {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// `Some(suppressed)` when a line for `key` may be written at `now`.
-    fn admit(&self, key: K, now: Instant) -> Option<u64> {
-        let mut state = self.state.lock();
-        match state.iter_mut().find(|(known, _, _)| *known == key) {
-            Some((_, last, suppressed))
-                if now.saturating_duration_since(*last) < Duration::from_secs(1) =>
-            {
-                *suppressed += 1;
-                None
-            }
-            Some((_, last, suppressed)) => {
-                *last = now;
-                Some(std::mem::take(suppressed))
-            }
-            None => {
-                state.push((key, now, 0));
-                Some(0)
-            }
         }
     }
 }
@@ -773,7 +735,7 @@ mod tests {
             checkpoint: maki_core::engine::CheckpointPolicy {
                 emergency_reserve_bytes: 0,
                 // No background checkpoint before the crash.
-                interval: Duration::from_secs(24 * 60 * 60),
+                interval: std::time::Duration::from_secs(24 * 60 * 60),
                 ..Default::default()
             },
             ..Default::default()

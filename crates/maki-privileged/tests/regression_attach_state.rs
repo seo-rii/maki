@@ -14,11 +14,13 @@ fn helper_records_have_their_own_root_owned_runtime_directory() {
     assert_eq!(&state[2..5], &["0700", "root", "root"]);
 }
 
-#[cfg(target_os = "linux")]
+/// The helper locks this name in its state directory, and the provisioning
+/// guide, the manual page and the qualification scripts lock the path it
+/// makes.
 #[test]
 fn attach_lock_shares_the_trusted_state_directory() {
     assert_eq!(
-        maki_privileged::exec::ATTACH_LOCK_PATH,
-        "/run/maki-attach/attach.lock"
+        std::path::Path::new(BOUND_DEVICE_RECORD_DIR).join(maki_privileged::plan::ATTACH_LOCK_FILE),
+        std::path::Path::new("/run/maki-attach/attach.lock")
     );
 }

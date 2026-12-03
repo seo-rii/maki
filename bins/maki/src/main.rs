@@ -32,7 +32,8 @@ const USAGE: &str = "usage:
   maki checkpoint <config.toml>        graceful checkpoint (control socket)
   maki drain <config.toml>             close I/O admission, flush and checkpoint
   maki reload <config.toml> cache [--max-bytes <bytes>] [--ttl <duration>]
-  maki reload <config.toml> <section>  hot config reload (control socket)
+  maki reload <config.toml> <section>  hot config reload (control socket); sections:
+    cache, retry, circuit-breaker, batch, limits, timeouts, semaphores, endpoints, credentials
     control commands take --socket <path> in place of <config.toml>, e.g.
     --socket /run/maki-control/<volume>/control.sock for maki-admin members,
     and --timeout <seconds> (default 60; 600 for checkpoint and drain)
@@ -207,6 +208,23 @@ const CONTROL_COMMANDS: [(&str, Duration); 5] = [
     ("checkpoint", CHECKPOINT_TIMEOUT),
     ("drain", CHECKPOINT_TIMEOUT),
     ("reload", CONTROL_TIMEOUT),
+];
+
+/// The sections `reload` names: those SPEC 20 lists as reloadable, which
+/// the daemon's control backend (`maki-nbdkit` `control.rs`) answers. Any
+/// other word is refused here before anything is read or contacted: with
+/// `--socket`, a forgotten section leaves the configuration's path in its
+/// place, which was sent to the daemon as the section.
+const RELOAD_SECTIONS: [&str; 9] = [
+    "cache",
+    "retry",
+    "circuit-breaker",
+    "batch",
+    "limits",
+    "timeouts",
+    "semaphores",
+    "endpoints",
+    "credentials",
 ];
 
 /// The default round-trip bound of a control command; `None` for any other
@@ -432,17 +450,22 @@ fn main() -> ExitCode {
             let inspects = matches!(command, RemoteVolume::Witness);
             match remote_volume(config, command) {
                 // `witness` only reports.
-                Ok(record) if inspects => finish(print_result(&record)),
+                Ok(reported) if inspects => {
+                    let status = finish(print_result(&reported.line));
+                    reported.print_approval();
+                    status
+                }
                 // The others have changed the authority or the backing by
                 // now, and most refuse a retry with the same approval. Like
                 // `volume create`, they report an output error and succeed.
-                Ok(record) => {
-                    if let Err(error) = print_stdout(&record) {
+                Ok(reported) => {
+                    if let Err(error) = print_stdout(&reported.line) {
                         let _ = writeln!(
                             io::stderr().lock(),
                             "warning: volume {verb} completed, but writing its result failed: {error}"
                         );
                     }
+                    reported.print_approval();
                     ExitCode::SUCCESS
                 }
                 Err(error) => fail(error),
@@ -498,6 +521,10 @@ fn run_control(
     let null = serde_json::Value::Null;
     Some(match (*command, operands) {
         ("reload", ["cache", flags @ ..]) => reload_cache(target, flags, timeout),
+        ("reload", [section]) if !RELOAD_SECTIONS.contains(section) => misuse(format!(
+            "reload: unknown section {section:?}; the sections are {}",
+            RELOAD_SECTIONS.join(", ")
+        )),
         ("reload", [section]) => control(target, "reload", Some(section), null, timeout),
         ("reload", _) | (_, [_, ..]) => return None,
         (command, []) => control(target, command, None, null, timeout),
@@ -603,9 +630,9 @@ fn ownership_hint(as_root: bool, cfg: &maki_format::config::VolumeConfig) -> Opt
     let arguments: Vec<String> = held.iter().map(|(_, path)| shell_word(path)).collect();
     Some(format!(
         "{} {} entries created owner-only by root; the daemon runs as the maki user and \
-         cannot open them. Run `maki volume create` as that user \
-         (`runuser -u maki -- maki volume create <config.toml>`) or \
-         `chown -R maki:maki {}` before starting the service",
+         cannot open them: run `chown -R maki:maki {}` before starting the service. \
+         To avoid this for the next volume, create its directories for that user and \
+         run `runuser -u maki -- maki volume create <config.toml>`",
         named.join(" and "),
         if held.len() == 1 { "holds" } else { "hold" },
         arguments.join(" ")
@@ -733,13 +760,46 @@ fn approved_record(
     Ok(record)
 }
 
+/// Release the writer session that a takeover or a restore (`completed`)
+/// claimed, and confirm the release by inspecting the authority. The
+/// release is not left to the drop of the backing, which discards its
+/// error: a failure names what completed and why the release failed. The
+/// transition stands either way, so the approval is not given again.
+fn release_and_confirm(
+    backing: maki_backing::RollbackBacking,
+    completed: &str,
+    rpc: &dyn maki_backing::remote_witness::Rpc,
+    before: &maki_backing::remote_witness::Record,
+    restored: bool,
+) -> Result<maki_backing::remote_witness::Record, String> {
+    use maki_backing::Backing as _;
+    // The release itself sends a request the authority did not answer once
+    // more, with the same operation id.
+    let released = backing.release_writer();
+    drop(backing);
+    if let Err(error) = released {
+        return Err(format!(
+            "the {completed} completed, but the release of its writer session at the remote \
+             witness failed: {error}; do not run it again: inspect the authority with \
+             `maki volume witness` and confirm that any active writer is stale before takeover"
+        ));
+    }
+    confirm_released(rpc, before, restored)
+        .map_err(|error| format!("the {completed} completed, but {error}"))
+}
+
 fn confirm_released(
     rpc: &dyn maki_backing::remote_witness::Rpc,
     before: &maki_backing::remote_witness::Record,
     restored: bool,
 ) -> Result<maki_backing::remote_witness::Record, String> {
     use maki_backing::remote_witness::Phase;
-    let after = witness_record(rpc)?;
+    let after = witness_record(rpc).map_err(|error| {
+        format!(
+            "its writer release could not be confirmed: the authority could not be \
+             inspected ({error}); inspect authority before proceeding"
+        )
+    })?;
     let old = before.current.as_ref().ok_or("uninitialized authority")?;
     let current = after
         .current
@@ -755,6 +815,65 @@ fn confirm_released(
         return Err("transition or writer release could not be confirmed; inspect authority before proceeding".into());
     }
     Ok(after)
+}
+
+/// Lower-case hexadecimal, the form an approved root is given in.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The line a remote-volume command reports on stdout, and the values in it
+/// that an approval takes, in the form the approving commands read them.
+struct Reported {
+    line: String,
+    approval: Option<String>,
+}
+
+impl Reported {
+    fn plain(line: String) -> Self {
+        Self {
+            line,
+            approval: None,
+        }
+    }
+
+    /// The authority's record, and its fence, current root and storage
+    /// identity: the JSON prints the root and the identity as arrays of
+    /// numbers, while `takeover` and `restore` take the root in lower-case
+    /// hexadecimal and `resume-enrollment` the identity as a UUID.
+    fn record(record: &maki_backing::remote_witness::Record) -> Result<Self, String> {
+        let root = record
+            .current
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |current| hex(&current.anchor.root));
+        Ok(Self {
+            line: serde_json::to_string(record).map_err(|e| e.to_string())?,
+            approval: Some(format!(
+                "info: fence {}, current root {root}, storage identity {}",
+                record.fence,
+                uuid::Uuid::from_bytes(record.identity)
+            )),
+        })
+    }
+
+    /// The snapshot descriptor, and its root, which `restore` takes.
+    fn snapshot(descriptor: &maki_backing::remote_witness::Descriptor) -> Result<Self, String> {
+        Ok(Self {
+            line: serde_json::to_string(descriptor).map_err(|e| e.to_string())?,
+            approval: Some(format!(
+                "info: snapshot root {}",
+                hex(&descriptor.anchor.root)
+            )),
+        })
+    }
+
+    /// The approval values go to stderr, so that stdout stays the one JSON
+    /// line a script parses.
+    fn print_approval(&self) {
+        if let Some(approval) = &self.approval {
+            diagnostic!("{approval}");
+        }
+    }
 }
 
 enum RemoteVolume<'a> {
@@ -778,9 +897,9 @@ enum RemoteVolume<'a> {
     },
 }
 
-/// Run a remote-volume command and return the line it reports: the
-/// authority's record, the snapshot descriptor or the collection report.
-fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, String> {
+/// Run a remote-volume command and return what it reports: the authority's
+/// record, the snapshot descriptor or the collection report.
+fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, String> {
     use maki_backing::remote_witness::Phase;
     use maki_backing::RollbackBacking;
     use std::path::Path;
@@ -796,25 +915,25 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
         .and_then(|rollback| rollback.remote.as_ref())
         .ok_or("command requires remote rollback protection")?;
     let rpc = maki_nbdkit::daemon::remote_witness_client(remote).map_err(|e| e.to_string())?;
-    let mut line = match command {
-        RemoteVolume::Witness => {
-            serde_json::to_string(&witness_record(rpc.as_ref())?).map_err(|e| e.to_string())?
-        }
+    let mut reported = match command {
+        RemoteVolume::Witness => Reported::record(&witness_record(rpc.as_ref())?)?,
         RemoteVolume::Gc => {
             let report =
                 RollbackBacking::collect_remote(Path::new(&cfg.backing.root), rpc.as_ref())
                     .map_err(|e| e.to_string())?;
-            serde_json::json!({
-                "removed": report.removed,
-                "skipped_live": report.skipped_live,
-                "skipped_unrecognized": report.skipped_unrecognized,
-                "skipped_unreadable": report.skipped_unreadable,
-                "unfinished": report.unfinished,
-                "retained": report.retained,
-                "counts": report.counts,
-                "details_truncated": report.details_truncated,
-            })
-            .to_string()
+            Reported::plain(
+                serde_json::json!({
+                    "removed": report.removed,
+                    "skipped_live": report.skipped_live,
+                    "skipped_unrecognized": report.skipped_unrecognized,
+                    "skipped_unreadable": report.skipped_unreadable,
+                    "unfinished": report.unfinished,
+                    "retained": report.retained,
+                    "counts": report.counts,
+                    "details_truncated": report.details_truncated,
+                })
+                .to_string(),
+            )
         }
         RemoteVolume::ResumeEnrollment {
             fence,
@@ -844,7 +963,7 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             {
                 return Err("enrollment initialized but writer release could not be confirmed; inspect authority before proceeding".into());
             }
-            serde_json::to_string(&after).map_err(|e| e.to_string())?
+            Reported::plain(serde_json::to_string(&after).map_err(|e| e.to_string())?)
         }
         RemoteVolume::Snapshot { directory: target } => {
             RollbackBacking::check_snapshot_destination(target).map_err(|e| e.to_string())?;
@@ -862,7 +981,7 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             maki_backing::remote_witness::write_snapshot_descriptor(target, &descriptor)
                 .map_err(|e| e.to_string())?;
             drop(backing);
-            serde_json::to_string(&descriptor).map_err(|e| e.to_string())?
+            Reported::snapshot(&descriptor)?
         }
         RemoteVolume::Takeover { approval } => {
             let before = approved_record(rpc.as_ref(), &approval)?;
@@ -872,9 +991,8 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
                 &before,
             )
             .map_err(|e| e.to_string())?;
-            drop(backing);
-            let record = confirm_released(rpc.as_ref(), &before, false)?;
-            serde_json::to_string(&record).map_err(|e| e.to_string())?
+            let record = release_and_confirm(backing, "takeover", rpc.as_ref(), &before, false)?;
+            Reported::plain(serde_json::to_string(&record).map_err(|e| e.to_string())?)
         }
         RemoteVolume::Restore {
             directory,
@@ -895,13 +1013,12 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
                 &before,
             )
             .map_err(|e| e.to_string())?;
-            drop(backing);
-            let record = confirm_released(rpc.as_ref(), &before, true)?;
-            serde_json::to_string(&record).map_err(|e| e.to_string())?
+            let record = release_and_confirm(backing, "restore", rpc.as_ref(), &before, true)?;
+            Reported::plain(serde_json::to_string(&record).map_err(|e| e.to_string())?)
         }
     };
-    line.push('\n');
-    Ok(line)
+    reported.line.push('\n');
+    Ok(reported)
 }
 
 fn existing_backing(
@@ -1007,20 +1124,28 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
     reading.still_current(backing.as_ref())?;
     let sb = envelope.superblock;
+    // The superblock stores no name: the one value taken from the
+    // configuration says so, since inspect does not compare the two.
     let mut text = format!(
-        "volume:        {}\n\
-         uuid:          {}\n\
-         provider:      {}\n\
-         compatibility: {}\n\
-         virtual size:  {}\n\
-         unit size:     {}\n\
-         slot size:     {}\n\
-         generation:    {}\n\
+        "configured name:   {}\n\
+         uuid:              {}\n\
+         provider:          {}\n\
+         compatibility:     {}\n\
+         key identity:      {}\n\
+         crypto format:     {}\n\
+         created:           {}\n\
+         virtual size:      {}\n\
+         unit size:         {}\n\
+         slot size:         {}\n\
+         generation:        {}\n\
          metadata envelope: {}\n",
         cfg.volume.name,
         sb.volume_uuid,
         sb.provider_type,
         sb.crypto_compatibility_id,
+        stored_key_identity(&sb.key_identity),
+        sb.format_version,
+        creation_time(sb.created_unix),
         sb.geometry.max_virtual_size,
         sb.geometry.crypto_unit_size,
         sb.geometry.slot_size,
@@ -1054,6 +1179,43 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         plan.catalog_ab_bytes,
     );
     print_result(&text)
+}
+
+/// The key identity a volume stores, quoted as the configuration mismatch
+/// line quotes it; a volume a remote provider created stores none.
+fn stored_key_identity(identity: &str) -> String {
+    match identity {
+        "" => "none".to_owned(),
+        identity => format!("{identity:?}"),
+    }
+}
+
+/// A superblock's creation time: UTC calendar time and the stored seconds.
+fn creation_time(unix_seconds: u64) -> String {
+    let days = unix_seconds / 86_400;
+    let seconds = unix_seconds % 86_400;
+    // Days to a proleptic Gregorian date (Howard Hinnant's civil_from_days),
+    // in unsigned arithmetic: the epoch lies after the 0000-03-01 origin.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z (unix {unix_seconds})",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
 }
 
 fn check(config: &Path, deep: bool) -> Result<bool, String> {
@@ -1106,10 +1268,13 @@ fn control(
         Ok(socket) => socket,
         Err(e) => return fail(e),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(format!("cannot start the control client: {error}")),
+    };
     let round_trip = async {
         let stream = tokio::net::UnixStream::connect(&socket)
             .await
@@ -1145,6 +1310,17 @@ fn control(
                 .map_err(io::Error::from)
                 .and_then(|()| writeln!(out))
                 .and_then(|()| out.flush());
+            drop(out);
+            // The JSON on stdout is for parsers; a refusal also says why on
+            // stderr, where a caller discarding stdout or a journal keeping
+            // only stderr still finds it.
+            if !ok {
+                let reason = match &v["error"] {
+                    serde_json::Value::String(error) => error.clone(),
+                    _ => v.to_string(),
+                };
+                diagnostic!("error: {command}: daemon refused: {reason}");
+            }
             if let Err(error) = written {
                 if error.kind() != io::ErrorKind::BrokenPipe {
                     let verdict = if ok { "success" } else { "failure" };
@@ -1172,6 +1348,35 @@ fn control(
     _timeout: Duration,
 ) -> ExitCode {
     fail("control socket commands require a Unix host".to_string())
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_without_a_key_identity_says_none() {
+        assert_eq!(stored_key_identity(""), "none");
+        assert_eq!(stored_key_identity("crypto-token"), "\"crypto-token\"");
+    }
+
+    #[test]
+    fn creation_time_is_utc_calendar_time() {
+        assert_eq!(creation_time(0), "1970-01-01T00:00:00Z (unix 0)");
+        // 2000-02-29, a leap day of a century leap year.
+        assert_eq!(
+            creation_time(951_782_400),
+            "2000-02-29T00:00:00Z (unix 951782400)"
+        );
+        assert_eq!(
+            creation_time(1_798_761_599),
+            "2026-12-31T23:59:59Z (unix 1798761599)"
+        );
+        assert_eq!(
+            creation_time(u64::MAX),
+            "584554051223-11-09T07:00:15Z (unix 18446744073709551615)"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1226,10 +1431,21 @@ root = "/nonexistent/maki-ownership-hint"
             "{hint}"
         );
         assert!(!hint.contains("sudo"), "{hint}");
+        // The hint is printed once the volume exists, which a creation run
+        // as the daemon user would refuse: the hand-back is the step to
+        // take, and running the creation as that user only avoids it for
+        // the next volume.
+        let hand_back = "`chown -R maki:maki /nonexistent/maki-ownership-hint`";
         assert!(
-            hint.contains("`chown -R maki:maki /nonexistent/maki-ownership-hint`"),
+            hint.contains(&format!(
+                "cannot open them: run {hand_back} before starting the service"
+            )),
             "{hint}"
         );
+        let next = hint
+            .find("To avoid this for the next volume")
+            .expect("the creation as the daemon user is offered for the next volume");
+        assert!(hint.find(hand_back).is_some_and(|at| at < next), "{hint}");
         assert_eq!(ownership_hint(false, &cfg), None);
     }
 

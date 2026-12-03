@@ -91,10 +91,10 @@ impl Default for SchedulerConfig {
     }
 }
 
-/// Observability (SPEC §40 `maki_crypto_pending_*`).
+/// Observability (SPEC §40 `maki_crypto_pending_*`, `maki_ciphertext_bytes`).
 #[derive(Default)]
 pub struct SchedulerStats {
-    pending: parking_lot::Mutex<(u64, u64)>,
+    pending: parking_lot::Mutex<Pending>,
     batches: AtomicU64,
     batched_items: AtomicU64,
     coalesced_batches: AtomicU64,
@@ -102,10 +102,29 @@ pub struct SchedulerStats {
     deadline_exceeded: AtomicU64,
 }
 
+/// What both lanes hold queued, not yet dispatched.
+#[derive(Default)]
+struct Pending {
+    items: u64,
+    /// Plaintext (encrypt lane) and ciphertext (decrypt lane) together.
+    bytes: u64,
+    /// The decrypt lane's share of `bytes`.
+    ciphertext_bytes: u64,
+}
+
 impl SchedulerStats {
-    /// Queued items and resident bytes from the same observation.
+    /// Queued items and resident bytes, both lanes together, from the same
+    /// observation.
     pub fn pending(&self) -> (u64, u64) {
-        *self.pending.lock()
+        let pending = self.pending.lock();
+        (pending.items, pending.bytes)
+    }
+
+    /// Ciphertext queued in the decrypt lane: what
+    /// `max_pending_ciphertext_bytes` bounds (SPEC §40
+    /// `maki_ciphertext_bytes`).
+    pub fn pending_ciphertext_bytes(&self) -> u64 {
+        self.pending.lock().ciphertext_bytes
     }
 
     pub fn pending_items(&self) -> u64 {
@@ -149,6 +168,9 @@ impl SchedulerStats {
 
 /// A batch item addressed by its crypto unit.
 trait UnitIndexed {
+    /// The lane's queued bytes are ciphertext (the decrypt lane).
+    const CIPHERTEXT: bool = false;
+
     fn unit_index(&self) -> u64;
 }
 
@@ -159,6 +181,8 @@ impl UnitIndexed for PlaintextUnit {
 }
 
 impl UnitIndexed for CiphertextUnit {
+    const CIPHERTEXT: bool = true;
+
     fn unit_index(&self) -> u64 {
         self.unit_index
     }
@@ -186,14 +210,16 @@ struct PendingCharge {
     stats: Arc<SchedulerStats>,
     items: u64,
     bytes: u64,
+    ciphertext_bytes: u64,
     _permit: DualPermit,
 }
 
 impl Drop for PendingCharge {
     fn drop(&mut self) {
         let mut pending = self.stats.pending.lock();
-        pending.0 -= self.items;
-        pending.1 -= self.bytes;
+        pending.items -= self.items;
+        pending.bytes -= self.bytes;
+        pending.ciphertext_bytes -= self.ciphertext_bytes;
     }
 }
 
@@ -483,10 +509,12 @@ impl<I: UnitIndexed + Send + 'static, O: Send + 'static> Lane<I, O> {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let count = items.len() as u64;
+        let ciphertext_bytes = if I::CIPHERTEXT { bytes } else { 0 };
         {
             let mut pending = stats.pending.lock();
-            pending.0 += count;
-            pending.1 += bytes;
+            pending.items += count;
+            pending.bytes += bytes;
+            pending.ciphertext_bytes += ciphertext_bytes;
         }
         let group = Group {
             context: context.clone(),
@@ -500,6 +528,7 @@ impl<I: UnitIndexed + Send + 'static, O: Send + 'static> Lane<I, O> {
                 stats: stats.clone(),
                 items: count,
                 bytes,
+                ciphertext_bytes,
                 _permit: permit,
             },
         };
@@ -557,11 +586,14 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
 
         while items < config.target_items && bytes < config.target_bytes {
             let remaining = deadline.saturating_sub(clock.now());
-            if remaining.is_zero() {
-                break;
-            }
+            // An expired window ends only the wait for new arrivals. Groups
+            // already here (queued behind a full lane, or received and not
+            // yet read) still join while they fit, so a backlog does not
+            // dispatch one provider call per group.
             let next = if let Some(group) = queued.pop_front() {
                 Some(group)
+            } else if remaining.is_zero() {
+                inbox.requests.try_recv().ok()
             } else {
                 tokio::select! {
                     _ = inbox.cancelled.notified() => {
@@ -688,6 +720,14 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
                     Err(error) if error.class() == crate::error::ErrorClass::NonRetryableRequest
                 );
             let per_request = if per_request {
+                // The batch call has ended, and a caller's re-send may wait
+                // for the capability call below or for a lane slot: until
+                // its own dispatch starts, nothing of its request is in
+                // progress, so the batch call's endpoint errors are not
+                // what it reports at its deadline (SPEC §35).
+                for observer in &observers {
+                    observer.request_ended();
+                }
                 // This public-provider capability call can itself wait. It
                 // owns the original inputs and lane slot until completion,
                 // so it must end when the last caller leaves too (BUG-083).

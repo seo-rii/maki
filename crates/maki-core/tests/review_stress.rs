@@ -3,11 +3,13 @@
 //! Suite 1 drives concurrent writers and readers through a small-journal
 //! engine (inline and background checkpoints firing constantly) while a
 //! chaos task injects provider faults, then crashes the backing and
-//! recovers. The oracle records every issued, acknowledged, and durable
-//! stamp per unit; reads must never return a torn unit or a stamp that was
-//! never issued, and recovery must return every FUA/flush-acknowledged
-//! stamp or a newer acknowledged one. A failed write may show in the live
-//! view only while no newer write to its unit is acknowledged.
+//! recovers. Reads must never return a torn unit or a stamp that was never
+//! issued. Each writer keeps a `ReferenceBlockModel` of its own units: once
+//! the writers are quiescent the live view, and after the crash recovery,
+//! must obey it, so recovery returns every FUA/flush-acknowledged stamp or a
+//! newer acknowledged one. A failed write may show in the live view only
+//! while no newer write to its unit is acknowledged, and after a crash only
+//! while no newer write is durable.
 //!
 //! Suite 2 sweeps the persistence failpoints through the *engine*
 //! (admission, background worker, degraded state) instead of the bare
@@ -45,7 +47,7 @@ use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::failpoints;
 use maki_test_support::fake_provider::FakeCryptoProvider;
-use maki_test_support::CrashableBacking;
+use maki_test_support::{CrashableBacking, ReferenceBlockModel};
 
 const BLOCK: u32 = 512;
 const UNIT: u32 = 1024;
@@ -114,36 +116,10 @@ async fn attach(backing: &Arc<CrashableBacking>, provider: Arc<dyn CryptoProvide
 }
 
 /// 16-bit stamp: writer in the top nibble, round in the low 12 bits, so
-/// rounds compare within one writer (each unit has exactly one writer).
+/// every write carries a value of its own.
 fn stamp(writer: u64, round: u16) -> u16 {
     assert!(writer < 16 && round < 4096);
     ((writer as u16) << 12) | round
-}
-
-fn round_of(stamp: u16) -> u16 {
-    stamp & 0x0FFF
-}
-
-/// What a live read of a unit may show once its writer is quiescent: the
-/// newest acknowledged stamp (0 for none), or a failed write that is newer
-/// than it. A failed write may have been journaled and published, but each
-/// unit has one sequential writer, so a later acknowledged write superseded
-/// any older failed one and serving that one is a lost write.
-fn live_may_show(read: u16, acked: u16, failed: &BTreeSet<u16>) -> bool {
-    read == acked || (failed.contains(&read) && round_of(read) > round_of(acked))
-}
-
-#[test]
-fn a_failed_write_is_tolerated_live_only_while_no_newer_write_is_acknowledged() {
-    let failed = BTreeSet::from([stamp(1, 5)]);
-    assert!(live_may_show(stamp(1, 5), 0, &failed));
-    assert!(live_may_show(stamp(1, 5), stamp(1, 3), &failed));
-    assert!(live_may_show(stamp(1, 9), stamp(1, 9), &failed));
-    assert!(
-        !live_may_show(stamp(1, 5), stamp(1, 9), &failed),
-        "a failed write superseded by an acknowledged one was served"
-    );
-    assert!(!live_may_show(stamp(1, 7), stamp(1, 3), &failed));
 }
 
 fn stamp_bytes(stamp: u16, units: usize) -> Vec<u8> {
@@ -180,21 +156,19 @@ fn tolerated(e: &CoreError) -> bool {
     }
 }
 
-#[derive(Default, Debug)]
-struct UnitTrack {
-    issued: BTreeSet<u16>,
-    acked: Option<u16>,
-    durable: Option<u16>,
-    /// Writes that returned an error: not applied unless the error came
-    /// after journaling, so "maybe applied" for the oracle.
-    unconfirmed: BTreeSet<u16>,
+/// Every stamp issued to each unit, for the readers that run beside the
+/// writers: while a write is in flight a read may show it or not.
+type Issued = Arc<Mutex<BTreeMap<u64, BTreeSet<u16>>>>;
+
+/// A unit's content, checked not to be torn.
+async fn read_raw(engine: &Engine, unit: u64) -> Result<Vec<u8>, CoreError> {
+    let buf = engine.read(unit * UNIT as u64, UNIT as usize).await?;
+    decode_stamp(unit, &buf);
+    Ok(buf)
 }
 
-type Oracle = Arc<Mutex<BTreeMap<u64, UnitTrack>>>;
-
 async fn read_unit(engine: &Engine, unit: u64) -> Result<u16, CoreError> {
-    let buf = engine.read(unit * UNIT as u64, UNIT as usize).await?;
-    Ok(decode_stamp(unit, &buf))
+    Ok(decode_stamp(unit, &read_raw(engine, unit).await?))
 }
 
 async fn check_stats(engine: &Engine) {
@@ -220,7 +194,7 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     let backing = fresh();
     let fake = provider();
     let engine = attach(&backing, fake.clone()).await;
-    let oracle: Oracle = Arc::new(Mutex::new(BTreeMap::new()));
+    let issued: Issued = Arc::new(Mutex::new(BTreeMap::new()));
 
     let stop = Arc::new(AtomicBool::new(false));
     let chaos = {
@@ -243,58 +217,52 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     };
 
     let mut writers = Vec::new();
+    // Each writer owns a range of units and keeps the oracle of them: a
+    // unit has one sequential writer, so everything a writer acknowledged
+    // before its FLUSH is what that FLUSH makes durable, whatever the other
+    // writers do meanwhile.
     for w in 0..WRITERS {
         let engine = engine.clone();
-        let oracle = oracle.clone();
+        let issued = issued.clone();
         writers.push(tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(0xA0 + w);
             let base = w * UNITS_PER_WRITER;
+            let mut model = ReferenceBlockModel::new(UNIT as usize, UNITS_PER_WRITER);
             let (mut ok, mut failed, mut flushes) = (0u32, 0u32, 0u32);
             for round in 1..=ROUNDS {
                 let n = if rng.random_bool(0.2) { 2 } else { 1 };
                 let unit = base + rng.random_range(0..UNITS_PER_WRITER - n + 1);
                 let s = stamp(w, round);
                 {
-                    let mut o = oracle.lock().unwrap();
+                    let mut issued = issued.lock().unwrap();
                     for u in unit..unit + n {
-                        o.entry(u).or_default().issued.insert(s);
+                        issued.entry(u).or_default().insert(s);
                     }
                 }
                 let fua = rng.random_bool(0.3);
                 let data = stamp_bytes(s, n as usize);
-                match engine.write(unit * UNIT as u64, &data, fua).await {
-                    Ok(()) => {
-                        ok += 1;
-                        let mut o = oracle.lock().unwrap();
-                        for u in unit..unit + n {
-                            let t = o.entry(u).or_default();
-                            t.acked = Some(s);
-                            if fua {
-                                t.durable = Some(s);
-                            }
-                        }
-                    }
+                let result = engine.write(unit * UNIT as u64, &data, fua).await;
+                match &result {
+                    Ok(()) => ok += 1,
                     Err(e) => {
-                        assert!(tolerated(&e), "writer {w}: unexpected error {e}");
+                        assert!(tolerated(e), "writer {w}: unexpected error {e}");
                         failed += 1;
-                        let mut o = oracle.lock().unwrap();
-                        for u in unit..unit + n {
-                            o.entry(u).or_default().unconfirmed.insert(s);
-                        }
+                    }
+                }
+                for u in unit - base..unit - base + n {
+                    match result {
+                        Ok(()) if fua => model.write_fua(u, &stamp_bytes(s, 1)),
+                        Ok(()) => model.write(u, &stamp_bytes(s, 1)),
+                        // Not applied unless the error came after
+                        // journaling, so it may surface (TEST-005).
+                        Err(_) => model.write_failed(u, &stamp_bytes(s, 1)),
                     }
                 }
                 if rng.random_bool(0.05) {
                     match engine.flush().await {
                         Ok(()) => {
                             flushes += 1;
-                            let mut o = oracle.lock().unwrap();
-                            for u in base..base + UNITS_PER_WRITER {
-                                if let Some(t) = o.get_mut(&u) {
-                                    if t.acked.is_some() {
-                                        t.durable = t.acked;
-                                    }
-                                }
-                            }
+                            model.flush();
                         }
                         Err(e) => assert!(tolerated(&e), "writer {w}: flush error {e}"),
                     }
@@ -303,7 +271,7 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
                     tokio::task::yield_now().await;
                 }
             }
-            (ok, failed, flushes)
+            (ok, failed, flushes, model)
         }));
     }
 
@@ -311,7 +279,7 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     let mut readers = Vec::new();
     for r in 0..2u64 {
         let engine = engine.clone();
-        let oracle = oracle.clone();
+        let issued = issued.clone();
         let done = writers_done.clone();
         readers.push(tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(0xB0 + r);
@@ -321,8 +289,11 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
                 match read_unit(&engine, unit).await {
                     Ok(0) => {}
                     Ok(s) => {
-                        let o = oracle.lock().unwrap();
-                        let issued = o.get(&unit).map(|t| t.issued.contains(&s)).unwrap_or(false);
+                        let issued = issued
+                            .lock()
+                            .unwrap()
+                            .get(&unit)
+                            .is_some_and(|stamps| stamps.contains(&s));
                         assert!(
                             issued,
                             "unit {unit}: read stamp {s:#06x} that was never issued"
@@ -341,14 +312,16 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     }
 
     let mut totals = (0u32, 0u32, 0u32);
+    let mut models = Vec::new();
     for w in writers {
-        let (ok, failed, flushes) = tokio::time::timeout(Duration::from_secs(120), w)
+        let (ok, failed, flushes, model) = tokio::time::timeout(Duration::from_secs(120), w)
             .await
             .expect("writer hung")
             .unwrap();
         totals.0 += ok;
         totals.1 += failed;
         totals.2 += flushes;
+        models.push(model);
     }
     writers_done.store(true, Ordering::SeqCst);
     for r in readers {
@@ -364,26 +337,22 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
         "faults never fired: {totals:?}"
     );
 
-    // Live view equals the oracle once writers are quiescent.
+    // Live view obeys the oracle once writers are quiescent: the newest
+    // acknowledged write, or a failed write newer than it.
     let mut rng = StdRng::seed_from_u64(0xF1A5);
     for unit in 0..UNITS {
-        let s = loop {
-            match read_unit(&engine, unit).await {
-                Ok(s) => break s,
+        let actual = loop {
+            match read_raw(&engine, unit).await {
+                Ok(actual) => break actual,
                 Err(e) => assert!(tolerated(&e), "{e}"),
             }
         };
-        let o = oracle.lock().unwrap();
-        match o.get(&unit) {
-            None => assert_eq!(s, 0, "unit {unit}: never written but reads {s:#06x}"),
-            Some(t) => {
-                let expected = t.acked.unwrap_or(0);
-                assert!(
-                    live_may_show(s, expected, &t.unconfirmed),
-                    "unit {unit}: live {s:#06x}, acked {expected:#06x}, maybe {:?}",
-                    t.unconfirmed
-                );
-            }
+        let model = &mut models[(unit / UNITS_PER_WRITER) as usize];
+        if let Err(violation) = model.observe_live(unit % UNITS_PER_WRITER, &actual) {
+            panic!(
+                "unit {unit}: live {:#06x}: {violation}",
+                decode_stamp(unit, &actual)
+            );
         }
     }
     // The worker recovered from every transient fault. It runs on the real
@@ -409,23 +378,16 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     drop(engine);
     backing.crash(&mut rng);
     let engine = attach(&backing, provider()).await;
-    let o = oracle.lock().unwrap();
+    for model in &mut models {
+        model.crash();
+    }
     for unit in 0..UNITS {
-        let s = read_unit(&engine, unit).await.unwrap();
-        let Some(t) = o.get(&unit) else {
-            assert_eq!(s, 0, "unit {unit}: never written but recovered {s:#06x}");
-            continue;
-        };
-        if s != 0 {
-            assert!(
-                t.acked == Some(s) || t.issued.contains(&s),
-                "unit {unit}: recovered {s:#06x} never issued"
-            );
-        }
-        if let Some(d) = t.durable {
-            assert!(
-                s != 0 && round_of(s) >= round_of(d),
-                "unit {unit}: durable {d:#06x} lost, recovered {s:#06x}"
+        let actual = read_raw(&engine, unit).await.unwrap();
+        let model = &mut models[(unit / UNITS_PER_WRITER) as usize];
+        if let Err(violation) = model.crash_adopt(unit % UNITS_PER_WRITER, &actual) {
+            panic!(
+                "unit {unit}: recovered {:#06x}: {violation}",
+                decode_stamp(unit, &actual)
             );
         }
     }
@@ -603,16 +565,13 @@ fn fail_counting(name: &str, n: usize) -> (failpoints::FailpointGuard, Arc<Atomi
 /// One random single-unit write to `units`; `true` when acknowledged.
 /// Errors must be I/O or durability failures (the failpoint's), never
 /// anything else.
-#[allow(clippy::too_many_arguments)]
 async fn sweep_write(
     name: &str,
     engine: &Engine,
     rng: &mut StdRng,
     units: Range<u64>,
     round: u16,
-    acked: &mut BTreeMap<u64, u16>,
-    durable: &mut BTreeMap<u64, u16>,
-    maybe: &mut BTreeMap<u64, BTreeSet<u16>>,
+    model: &mut ReferenceBlockModel,
 ) -> bool {
     let unit = rng.random_range(units);
     let fua = rng.random_bool(0.4);
@@ -622,9 +581,10 @@ async fn sweep_write(
         .await
     {
         Ok(()) => {
-            acked.insert(unit, s);
             if fua {
-                durable.insert(unit, s);
+                model.write_fua(unit, &stamp_bytes(s, 1));
+            } else {
+                model.write(unit, &stamp_bytes(s, 1));
             }
             true
         }
@@ -633,7 +593,7 @@ async fn sweep_write(
                 matches!(e, CoreError::Io(_) | CoreError::Durability(_)),
                 "{name}: unexpected error class {e}"
             );
-            maybe.entry(unit).or_default().insert(s);
+            model.write_failed(unit, &stamp_bytes(s, 1));
             false
         }
     }
@@ -643,9 +603,7 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
     let backing = fresh();
     let engine = attach(&backing, provider()).await;
     let mut rng = StdRng::seed_from_u64(0x5EED + seed);
-    let mut acked: BTreeMap<u64, u16> = BTreeMap::new();
-    let mut durable: BTreeMap<u64, u16> = BTreeMap::new();
-    let mut maybe: BTreeMap<u64, BTreeSet<u16>> = BTreeMap::new();
+    let mut model = ReferenceBlockModel::new(UNIT as usize, UNITS);
     let mut round: u16 = 0;
 
     // Healthy prologue, in the first shard only: the fault window must
@@ -660,9 +618,7 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
             &mut rng,
             first_shard.clone(),
             round,
-            &mut acked,
-            &mut durable,
-            &mut maybe,
+            &mut model,
         )
         .await;
         assert!(ok, "{name}: healthy write failed");
@@ -698,27 +654,12 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
     {
         for _ in 0..60 {
             round += 1;
-            if !sweep_write(
-                name,
-                &engine,
-                &mut rng,
-                0..UNITS,
-                round,
-                &mut acked,
-                &mut durable,
-                &mut maybe,
-            )
-            .await
-            {
+            if !sweep_write(name, &engine, &mut rng, 0..UNITS, round, &mut model).await {
                 failures += 1;
             }
             if round.is_multiple_of(10) {
                 match engine.flush().await {
-                    Ok(()) => {
-                        for (u, s) in &acked {
-                            durable.insert(*u, *s);
-                        }
-                    }
+                    Ok(()) => model.flush(),
                     Err(e) => {
                         failures += 1;
                         assert!(matches!(e, CoreError::Io(_)), "{name}: flush error {e}");
@@ -748,31 +689,17 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
         .flush()
         .await
         .unwrap_or_else(|e| panic!("{name}: flush after fault window failed: {e}"));
-    for (u, s) in &acked {
-        durable.insert(*u, *s);
-    }
+    model.flush();
     for _ in 0..20 {
         round += 1;
-        let ok = sweep_write(
-            name,
-            &engine,
-            &mut rng,
-            0..UNITS,
-            round,
-            &mut acked,
-            &mut durable,
-            &mut maybe,
-        )
-        .await;
+        let ok = sweep_write(name, &engine, &mut rng, 0..UNITS, round, &mut model).await;
         assert!(ok, "{name}: write after fault window failed");
     }
     engine
         .flush()
         .await
         .unwrap_or_else(|e| panic!("{name}: final flush failed: {e}"));
-    for (u, s) in &acked {
-        durable.insert(*u, *s);
-    }
+    model.flush();
     engine
         .checkpoint()
         .await
@@ -789,33 +716,31 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
     );
     let _ = failures;
 
-    // Live view.
+    // Live view: the newest acknowledged write, or a failed write newer
+    // than it.
     for unit in 0..UNITS {
-        let s = read_unit(&engine, unit).await.unwrap();
-        let expected = acked.get(&unit).copied().unwrap_or(0);
-        let failed = maybe.get(&unit).cloned().unwrap_or_default();
-        assert!(
-            live_may_show(s, expected, &failed),
-            "{name}: unit {unit} live {s:#06x} expected {expected:#06x}"
-        );
+        let actual = read_raw(&engine, unit).await.unwrap();
+        if let Err(violation) = model.observe_live(unit, &actual) {
+            panic!(
+                "{name}: unit {unit} live {:#06x}: {violation}",
+                decode_stamp(unit, &actual)
+            );
+        }
     }
 
-    // Crash + recover: every durable stamp (or a newer acknowledged one).
+    // Crash + recover: every durable stamp, a newer acknowledged one, or a
+    // failed write no newer write has made impossible.
     drop(engine);
     backing.crash(&mut rng);
     let engine = attach(&backing, provider()).await;
+    model.crash();
     for unit in 0..UNITS {
-        let s = read_unit(&engine, unit).await.unwrap();
-        let tolerated = maybe.get(&unit).map(|m| m.contains(&s)).unwrap_or(false);
-        match durable.get(&unit) {
-            Some(d) => assert!(
-                s == *d || (tolerated && round_of(s) > round_of(*d)),
-                "{name}: unit {unit} durable {d:#06x} lost, recovered {s:#06x}"
-            ),
-            None => assert!(
-                s == 0 || tolerated,
-                "{name}: unit {unit} recovered {s:#06x} that was never acknowledged"
-            ),
+        let actual = read_raw(&engine, unit).await.unwrap();
+        if let Err(violation) = model.crash_adopt(unit, &actual) {
+            panic!(
+                "{name}: unit {unit} recovered {:#06x}: {violation}",
+                decode_stamp(unit, &actual)
+            );
         }
     }
     assert_eq!(

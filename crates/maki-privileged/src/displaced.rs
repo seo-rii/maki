@@ -24,21 +24,11 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// The VG UUID of an LVM mapping's device-mapper uuid,
-/// `LVM-<VG UUID><LV UUID>` with an optional `-<suffix>` for internal LVs
-/// (`-tdata`, `-real`, ...), both UUIDs without their dashes. `None` for
-/// every other uuid, an empty one included.
+/// The VG UUID of an LVM mapping's device-mapper uuid, an internal LV's
+/// included ([`crate::detach::lvm_dm_uuid`]). `None` for every other uuid,
+/// an empty one included.
 fn lvm_mapping_vg(uuid: &str) -> Option<&str> {
-    let identity = uuid.strip_prefix("LVM-")?;
-    let (uuids, suffix) = identity.split_at_checked(64)?;
-    let suffix_ok = suffix.is_empty()
-        || suffix.strip_prefix('-').is_some_and(|name| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        });
-    (uuids.bytes().all(|byte| byte.is_ascii_alphanumeric()) && suffix_ok).then(|| &uuids[..32])
+    crate::detach::lvm_dm_uuid(uuid).map(|parts| parts.vg)
 }
 
 /// An LVM UUID as device-mapper writes it: 32 alphanumerics, no dashes.

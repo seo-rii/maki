@@ -485,7 +485,11 @@ async fn http_passes_provider_conformance() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn from_config_resolves_credentials_into_headers() {
     let server = TestServer::start(xor_json_handler("data", "ciphertext")).await;
-    std::env::set_var("MAKI_CREDENTIAL_CRYPTO_TOKEN", "Bearer sekrit-123");
+    // An in-memory source: the environment source is maki-crypto-local's to
+    // test, and setting a variable here would change the environment of a
+    // process whose other tests run meanwhile.
+    let mut keys = maki_crypto_local::keysource::MapKeySource::new();
+    keys.insert("crypto-token", b"Bearer sekrit-123".to_vec());
 
     let toml = format!(
         r#"
@@ -537,12 +541,7 @@ root = "/tmp/unused"
     );
     let cfg = maki_format::config::parse_config(&toml).unwrap();
     cfg.validate().unwrap();
-    let provider = HttpCryptoProvider::from_config(
-        &cfg,
-        &server.url(),
-        &maki_crypto_local::keysource::EnvKeySource,
-    )
-    .unwrap();
+    let provider = HttpCryptoProvider::from_config(&cfg, &server.url(), &keys).unwrap();
     let cts = provider
         .encrypt_batch(&ctx(), &[pt(1, 0x42)])
         .await

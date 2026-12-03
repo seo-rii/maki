@@ -268,14 +268,23 @@ async fn engine_roundtrips_through_websocket_provider() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn engine_roundtrips_through_grpc_provider_with_metadata() {
     // Credential-referenced authorization metadata, resolved through the
-    // daemon's key router (env source in development, SPEC §9).
-    std::env::set_var("MAKI_CREDENTIAL_GRPC_WIRING_TOKEN", "tok-wiring-1");
+    // daemon's key router (SPEC §9). A token file rather than the
+    // development `env` source: setting a variable would change the
+    // environment of a process whose other tests run meanwhile.
     let (url, auth_rejections) = grpc::serve(Some("tok-wiring-1".to_string())).await;
     let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("grpc-wiring-token");
+    std::fs::write(&token, "tok-wiring-1").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let token = token.to_string_lossy().replace('\\', "/");
     let transport = format!(
         "[[crypto.grpc.endpoint]]\nname = \"ep0\"\nurl = \"{url}\"\n\
          [crypto.grpc.metadata]\n\
-         authorization = {{ source = \"env\", name = \"grpc-wiring-token\" }}\n"
+         authorization = {{ source = \"file\", name = \"{token}\" }}\n"
     );
     let config = base_config(&temp_root(&dir), "remote-grpc", "", &transport);
     let engine = attach(&config).await.unwrap();

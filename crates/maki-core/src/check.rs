@@ -25,11 +25,13 @@ use std::sync::Arc;
 
 use maki_backing::Backing;
 use maki_format::ab::AbStore;
-use maki_format::canary::{KeyCanary, CANARY_UNIT_INDEX};
-use maki_format::checker::CheckReport;
+use maki_format::canary::{key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::checker::{CheckReport, DeepVerdict};
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::layout;
-use maki_format::superblock::load_volume_superblock_with_fallback;
+use maki_format::superblock::{
+    load_volume_superblock_with_fallback, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
+};
 use maki_format::FormatError;
 
 use crate::error::CoreError;
@@ -152,7 +154,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     // Key canary. Attach binds a missing one when it can, so whether its
     // loss stops the next attach depends on what the volume holds; that is
     // decided once the journal and the slots have been read.
-    let canary_ab = AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B);
+    let canary_ab = key_canary_store(&superblock.geometry);
     let mut missing_canary = None;
     match canary_ab.load::<KeyCanary>(backing.as_ref()) {
         Ok(Some(canary)) if canary.volume_uuid != superblock.volume_uuid => report
@@ -340,21 +342,20 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
             // the next checkpoint persists the map, but it means a copy of
             // the allocation metadata was lost.
             let repaired = store.repaired_allocations();
-            if !repaired.is_empty() {
+            if repaired != 0 {
                 report.warnings.push(format!(
-                    "slots: {} unit(s) hold data their newest valid allocation map copy does \
-                     not list (repaired from slot headers; the next checkpoint persists the map)",
-                    repaired.len()
+                    "slots: {repaired} unit(s) hold data their newest valid allocation map copy \
+                     does not list (repaired from slot headers; the next checkpoint persists the \
+                     map)"
                 ));
             }
             // Slots beyond the end of a truncated shard data file: counted
             // above as invalid (they are marked allocated), explained here.
             let damaged = store.damaged_allocations();
-            if !damaged.is_empty() {
+            if damaged != 0 {
                 report.warnings.push(format!(
-                    "slots: {} unit(s) lie beyond the end of a truncated shard data file \
-                     (marked allocated; they read as EIO until rewritten)",
-                    damaged.len()
+                    "slots: {damaged} unit(s) lie beyond the end of a truncated shard data file \
+                     (marked allocated; they read as EIO until rewritten)"
                 ));
             }
         }
@@ -397,20 +398,30 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     // volume. `clean` needs no repair beyond ordinary replay; `recoverable`
     // has damage that a validated journal record repairs; `unrecoverable`
     // has damage (or metadata failure) nothing on this volume can repair.
-    // Through a read-only backing no attach follows and nothing read is
-    // shown to be on disk: `unproven` is all the check can say without an
-    // error, whatever its warnings list.
+    // A volume in the legacy envelope v1 is refused by every attach of
+    // this build until it has been migrated, however intact it reads (the
+    // fast check's warning says so): `legacy`, writable or not. Through a
+    // read-only backing no attach follows and nothing read is shown to be
+    // on disk: `unproven` is all the check can say without an error,
+    // whatever its warnings list.
+    let legacy = !matches!(
+        envelope.metadata_version,
+        SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
+    );
     let verdict = if !report.errors.is_empty() {
-        "unrecoverable"
+        DeepVerdict::Unrecoverable
+    } else if legacy {
+        DeepVerdict::Legacy
     } else if read_only {
-        "unproven"
+        DeepVerdict::Unproven
     } else if recoverable > 0 {
-        "recoverable"
+        DeepVerdict::Recoverable
     } else {
-        "clean"
+        DeepVerdict::Clean
     };
     backing.check_freshness()?;
     report.info.push(format!("deep check verdict: {verdict}"));
+    report.deep_verdict = Some(verdict);
 
     Ok(report)
 }

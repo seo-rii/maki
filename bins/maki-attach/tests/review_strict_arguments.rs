@@ -132,8 +132,41 @@ fn grow_size_must_be_plain_decimal_digits() {
             .args(["--size-bytes", size])
             .output()
             .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{size:?} was accepted");
         assert!(output.stdout.is_empty(), "{size:?} printed a plan");
+        assert!(
+            stderr.contains(&format!(
+                "error: --size-bytes {size:?} is not a size: plain decimal bytes greater than 0"
+            )),
+            "{size:?}: the refusal names the argument: {stderr}"
+        );
+    }
+}
+
+/// A malformed `--size-bytes` was refused only once the configuration had
+/// been read, with the bare usage and no word on which argument was wrong:
+/// `grow --size-bytes 10G` printed seventeen lines of usage, and with a
+/// configuration that could not be read the same misuse exited 1 for the
+/// file. Its syntax is misuse, refused with its reason before any
+/// configuration is read.
+#[test]
+fn a_malformed_grow_size_is_refused_with_its_reason_before_any_configuration_is_read() {
+    for size in ["10G", "0", "1e6", "18446744073709551616"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_maki-attach"))
+            .args(["grow", "--volume", "strict-audit-missing-config", "--plan"])
+            .args(["--config", "/nonexistent-maki-attach/attach.toml"])
+            .args(["--size-bytes", size])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{size:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{size:?} printed a plan");
+        assert!(
+            stderr.contains(&format!("error: --size-bytes {size:?} is not a size")),
+            "{size:?}: {stderr}"
+        );
+        assert!(!stderr.contains("nonexistent"), "{size:?}: {stderr}");
     }
 }
 

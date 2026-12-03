@@ -58,5 +58,6 @@ ExecStop=-/usr/bin/systemctl --no-ask-password --no-block --job-mode=fail stop m
 # when the coordinator was refused (masked). Only for such a record does it
 # wait at most 15s for leftover processes of the failed start, 40s for its
 # turn on the attach lock and 30s for its commands, inside TimeoutStopSec and
-# the coordinator's JobTimeoutSec; the coordinator proceeds either way.
+# the coordinator's JobTimeoutSec; the coordinator proceeds either way. Each of
+# its two systemctl calls is ended after 10s.
 ExecStopPost=/usr/bin/maki-attach recover-failed-start --volume %i

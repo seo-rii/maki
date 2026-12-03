@@ -27,6 +27,11 @@ pub struct EngineControlBackend {
 }
 
 impl EngineControlBackend {
+    /// A backend with an admission gate of its own: its `drain` stops the
+    /// control verbs that enter that gate (checkpoint, reload) and nothing
+    /// else, so the engine's other callers keep writing after a drain it
+    /// acknowledged. For a backend whose drain stops an adapter's NBD I/O,
+    /// use [`crate::adapter::NbdAdapter::control_backend`].
     pub fn new(engine: Engine, volume_name: impl Into<String>) -> Self {
         Self {
             engine,
@@ -38,7 +43,6 @@ impl EngineControlBackend {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn with_admission(mut self, admission: Arc<crate::drain::DrainGate>) -> Self {
         self.admission = admission;
         self
@@ -206,6 +210,9 @@ impl ControlBackend for EngineControlBackend {
         let (label, _, reason) = state_label(&stats.state);
         let (io_state, drain_error, io_active_callbacks) = self.admission.status();
         json!({
+            // The build of the running daemon: packages restart no service
+            // on upgrade, so it can differ from the installed one.
+            "version": env!("CARGO_PKG_VERSION"),
             "state": if observation.volume_busy { "busy" } else { label },
             "last_observed_state": label,
             "observability": {
@@ -230,6 +237,7 @@ impl ControlBackend for EngineControlBackend {
             "journal_sync_failures_total": stats.journal_sync_failures_total,
             "journal_writeback_uncertain": stats.journal_writeback_uncertain,
             "backing_free_bytes": stats.backing_free_bytes,
+            "backing_free_space_error": stats.backing_free_space_error,
             "checkpoints_total": stats.checkpoints_total,
             "checkpoint_failures_total": stats.checkpoint_failures_total,
             "security": crate::security::posture_json(),
@@ -260,8 +268,12 @@ impl ControlBackend for EngineControlBackend {
         let spec = json!({
             "maki_active_callbacks": stats.active_callbacks,
             "maki_plaintext_bytes": stats.plaintext_bytes_in_flight,
-            // Ciphertext held in memory: journal records not yet checkpointed.
-            "maki_ciphertext_bytes": stats.overlay_bytes,
+            // Ciphertext queued in the scheduler's decrypt lane, which
+            // `limits.max_ciphertext_bytes` bounds. The overlay's ciphertext
+            // is `maki_overlay_bytes`, bounded by `limits.max_overlay_bytes`.
+            "maki_ciphertext_bytes": self.crypto_stats.as_ref().map(|s| s.pending_ciphertext_bytes()).unwrap_or(0),
+            // Aliases of `maki_crypto_pending_items`/`_bytes`: the scheduler
+            // is the submission queue.
             "maki_submission_queue_items": pending_items,
             "maki_submission_queue_bytes": pending_bytes,
             "maki_crypto_inflight_batches": self.crypto_stats.as_ref().map(|s| s.inflight_batches()).unwrap_or(inflight_rpcs),
@@ -304,6 +316,12 @@ impl ControlBackend for EngineControlBackend {
             "maki_checkpoint_lag_bytes": stats.checkpoint_lag_bytes,
             "maki_checkpoints_total": stats.checkpoints_total,
             "maki_checkpoint_failures_total": stats.checkpoint_failures_total,
+            "maki_write_refusals_reserve_total": stats.write_refusals_reserve_total,
+            "maki_write_refusals_space_unknown_total": stats.write_refusals_space_unknown_total,
+            "maki_write_refusals_journal_limit_total": stats.write_refusals_journal_limit_total,
+            "maki_write_refusals_overlay_limit_total": stats.write_refusals_overlay_limit_total,
+            "maki_inline_reclaims_total": stats.inline_reclaims_total,
+            "maki_reclaim_queue_waits_total": stats.reclaim_queue_waits_total,
             "maki_backing_free_bytes": stats.backing_free_bytes,
             "maki_overlay_units": stats.overlay_units,
             "maki_overlay_bytes": stats.overlay_bytes,

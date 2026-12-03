@@ -45,6 +45,12 @@ struct ServiceConfig {
     server: ServerOptions,
 }
 
+/// Whether the path's final component is a symbolic link.
+#[cfg(unix)]
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
 fn read_config<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -53,7 +59,30 @@ fn read_config<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
+    // The open is the one error that does not say what it is about: name
+    // the file (the later refusals say "configuration").
+    let file = match options.open(path) {
+        Ok(file) => file,
+        // O_NOFOLLOW answers a final symlink with ELOOP, whose text
+        // ("Too many levels of symbolic links") reads as a loop. A real loop
+        // in a directory above it answers ELOOP too, and keeps that text.
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) && is_symlink(path) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "configuration {path:?} is a symbolic link, which is not followed: \
+                     name the file itself"
+                ),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("configuration {path:?}: {error}"),
+            ))
+        }
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
         return Err(io::Error::new(
@@ -217,11 +246,14 @@ fn run(args: &[String]) -> Result<(), Failure> {
             let handler = if let Some(etcd) = config.etcd {
                 maki_witness::etcd::record_handler(EtcdStore::open(etcd)?)
             } else {
-                record_handler(StateStore::open(
-                    config.state_dir.as_ref().expect("validated authority"),
-                )?)
+                let state_dir = config.state_dir.as_ref().expect("validated authority");
+                record_handler(StateStore::open(state_dir).map_err(|error| {
+                    io::Error::new(error.kind(), format!("state_dir {state_dir:?}: {error}"))
+                })?)
             };
-            let listener = TcpListener::bind(config.listen)?;
+            let listener = TcpListener::bind(config.listen).map_err(|error| {
+                io::Error::new(error.kind(), format!("listen {}: {error}", config.listen))
+            })?;
             // Nobody reading the address is no reason not to serve.
             print_result(&format!(
                 "maki-witness listening {}\n",

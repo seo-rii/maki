@@ -307,11 +307,8 @@ fn journal_record_header_golden_vector_frozen() {
         RECORD_PAYLOAD.to_vec(),
     ]
     .concat();
-    let (records, outcome) = scan_segment_bounded(
-        &hand_assembled,
-        0xD1D2_D3D4_D5D6_D7D8,
-        Some(hand_assembled.len()),
-    );
+    let (records, outcome) =
+        scan_segment_bounded(&hand_assembled, 0xD1D2_D3D4_D5D6_D7D8, hand_assembled.len());
     assert_eq!(outcome, ScanOutcome::Clean);
     assert_eq!(records, [record]);
 }

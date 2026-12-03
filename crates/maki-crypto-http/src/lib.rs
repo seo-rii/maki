@@ -22,9 +22,9 @@
 
 use std::time::Duration;
 
+use serde_json::Value;
 use async_trait::async_trait;
 use base64::Engine as _;
-use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
 use maki_crypto::{
@@ -33,7 +33,9 @@ use maki_crypto::{
 };
 // Validation and the provider share one mapping parser and one RFC 6901
 // token decoder, so a validated mapping is exactly the one sent.
-use maki_format::config::{decode_pointer_token, HttpFieldSource, HttpPayloadEncoding};
+use maki_format::config::{
+    decode_pointer_token, is_valid_http_header_value, HttpFieldSource, HttpPayloadEncoding,
+};
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -55,13 +57,15 @@ mod sensitive_tests;
 #[cfg(test)]
 mod trust_tests;
 
-/// Bytes wiped when dropped: every copy of plaintext this crate makes on
+/// Bytes wiped when dropped: what [`PayloadEncoding::decode`] returns.
+/// The provider itself does not use it: every copy of plaintext it makes on
 /// the way to and from the wire (third review, F09) — payload copies, the
-/// serialized request body, the response body, and decoded payloads.
-/// The pinned rustls/serde_json patches separately erase their owned
-/// application-data heap buffers. Other framing and kernel copies have
-/// independent lifetimes; no-swap and no-core-dump settings reduce disk
-/// exposure. See docs/transport-memory.md for the ownership boundaries.
+/// serialized request body, the response body, and decoded payloads — is a
+/// [`SecretBuffer`], page-lock-capable and wiped when dropped. The pinned
+/// rustls/serde_json patches separately erase their owned application-data
+/// heap buffers. Other framing and kernel copies have independent
+/// lifetimes; no-swap and no-core-dump settings reduce disk exposure. See
+/// docs/transport-memory.md for the ownership boundaries.
 pub type Sensitive = Zeroizing<Vec<u8>>;
 
 /// A request body kept page-lock-capable until reqwest releases its last
@@ -164,29 +168,6 @@ pub fn zeroize_json(value: &mut Value) {
             }
         }
         _ => {}
-    }
-}
-
-/// Own a JSON tree while it can still contain reversible plaintext. Any
-/// early return or unwind wipes the complete tree before releasing it.
-#[cfg(test)]
-struct WipedJson(Value);
-
-#[cfg(test)]
-impl WipedJson {
-    fn new(value: Value) -> Self {
-        Self(value)
-    }
-
-    fn take(&mut self) -> Value {
-        std::mem::take(&mut self.0)
-    }
-}
-
-#[cfg(test)]
-impl Drop for WipedJson {
-    fn drop(&mut self) {
-        zeroize_json(&mut self.0);
     }
 }
 
@@ -296,7 +277,7 @@ impl PayloadEncoding {
             Self::Base64 => {
                 let written = base64::engine::general_purpose::STANDARD
                     .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(e.to_string()))?;
+                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
@@ -304,7 +285,7 @@ impl PayloadEncoding {
             Self::Base64Url => {
                 let written = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(e.to_string()))?;
+                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
@@ -324,6 +305,25 @@ impl PayloadEncoding {
             }
         }
         Ok(decoded)
+    }
+}
+
+/// What a base64 decode failure is, without the base64 crate's detail: its
+/// text names the offending byte and its offset, and the payload of a
+/// decrypt response is the unit's plaintext (a response in the other
+/// alphabet would report a plaintext sextet's value and position).
+fn base64_refusal(error: &base64::DecodeSliceError) -> &'static str {
+    use base64::{DecodeError, DecodeSliceError};
+    match error {
+        DecodeSliceError::DecodeError(DecodeError::InvalidByte(..)) => {
+            "a symbol outside the base64 alphabet, or misplaced padding"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLastSymbol(..)) => {
+            "non-zero trailing bits in the last base64 symbol"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLength(_)) => "invalid base64 length",
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => "invalid base64 padding",
+        DecodeSliceError::OutputSliceTooSmall => "decoded payload length mismatch",
     }
 }
 
@@ -575,8 +575,8 @@ pub fn read_tls_file(
     path: &str,
     may_hold_private_key: bool,
 ) -> Result<Vec<u8>, CryptoError> {
+    use maki_format::config::MAX_TLS_FILE_BYTES;
     use std::io::Read;
-    const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
     let fail =
         |message: String| fatal(format!("[crypto.{section}.tls] {what} {path:?}: {message}"));
     let opened = if may_hold_private_key {
@@ -682,22 +682,12 @@ fn trusted_roots(tls: Option<&TlsSpec>) -> Result<rustls::RootCertStore, CryptoE
 /// verification are rustls's own; nothing here relaxes them.
 fn client_tls_config(tls: Option<&TlsSpec>) -> Result<rustls::ClientConfig, CryptoError> {
     let roots = trusted_roots(tls)?;
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| fatal(format!("bad TLS protocol configuration: {e}")))?
-        .with_root_certificates(roots);
-    let mut config = match tls.and_then(|tls| tls.identity_pem.as_deref()) {
-        Some(pem) => {
-            let (certificates, key) = client_identity(pem)?;
-            builder
-                .with_client_auth_cert(certificates, key)
-                .map_err(|e| fatal(format!("bad client identity: {e}")))?
-        }
-        None => builder.with_no_client_auth(),
-    };
+    let identity = tls
+        .and_then(|tls| tls.identity_pem.as_deref())
+        .map(client_identity)
+        .transpose()?;
+    let mut config = maki_crypto::tls_trust::client_config(roots, identity)
+        .map_err(|error| fatal(error.to_string()))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -798,38 +788,6 @@ impl Drop for PendingIdentityPem {
     }
 }
 
-/// Insert `value` at a JSON pointer, creating intermediate objects.
-#[cfg(test)]
-fn pointer_set(root: &mut Value, pointer: &str, value: Value) -> Result<(), CryptoError> {
-    // Keep ownership under a wipe guard until insertion succeeds. This also
-    // covers malformed pointers rejected before the tree is traversed.
-    let mut value = WipedJson::new(value);
-    let mut current = root;
-    let tokens: Vec<&str> = pointer
-        .strip_prefix('/')
-        .ok_or_else(|| fatal(format!("JSON pointer {pointer:?} must start with '/'")))?
-        .split('/')
-        .collect();
-    for (i, token) in tokens.iter().enumerate() {
-        if !current.is_object() {
-            zeroize_json(current);
-            *current = Value::Object(serde_json::Map::new());
-        }
-        let map = current.as_object_mut().unwrap();
-        let key = decode_pointer_token(token);
-        if i + 1 == tokens.len() {
-            if let Some(mut replaced) = map.insert(key, value.take()) {
-                zeroize_json(&mut replaced);
-            }
-            return Ok(());
-        }
-        current = map
-            .entry(key)
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    }
-    Err(fatal(format!("empty JSON pointer {pointer:?}")))
-}
-
 /// Classify a transport error (SPEC §31), marking one raised before any
 /// byte of the request was written as not sent.
 fn classify_transport(e: reqwest::Error) -> CryptoError {
@@ -857,21 +815,22 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
     // it before either classification or logging can expose query secrets.
     let e = e.without_url();
     // reqwest's Display is only the kind of failure ("error sending
-    // request"); what failed is further down the source chain. Walk it once
-    // for what classification and the message need.
+    // request"); what failed is further down the source chain. Walk it for
+    // what classification and the message need.
     //
     // The pinned hyper parser preserves typed provenance for definite HTTP
     // head and chunk-framing violations. A decode/body error by itself is not
     // proof: truncated bodies and arbitrary socket I/O remain retryable.
-    let mut cause: &(dyn std::error::Error + 'static) = &e;
     let mut framing = false;
-    let mut tls: Option<&rustls::Error> = None;
     // The deepest I/O or hyper error: the operating system's text (a
     // refused connection, a name that does not resolve) or the HTTP
     // library's own (a connection closed before the response). Neither
     // carries the URL, and no other link is shown: an unknown type may.
     let mut detail: Option<&(dyn std::error::Error + 'static)> = None;
-    loop {
+    // `causes` looks inside each io::Error, whose source() forwards to its
+    // custom owner's source and skips the owner itself, so the body
+    // parser's typed error or a rustls error is not lost inside one.
+    for cause in maki_crypto::error::causes(&e) {
         if let Some(hyper) = cause.downcast_ref::<hyper::Error>() {
             framing |= hyper.is_parse();
             detail = Some(cause);
@@ -879,27 +838,11 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
         if cause.is::<std::io::Error>() {
             detail = Some(cause);
         }
-        // EOF/reset during a handshake is still a transport failure. Only
-        // rustls's typed authentication/protocol errors prove the endpoint
-        // unusable; the connector's generic "handshake" text does not.
-        if tls.is_none() {
-            tls = cause
-                .downcast_ref::<rustls::Error>()
-                .filter(|error| maki_crypto::tls_trust::is_endpoint_tls_failure(error));
-        }
-        // io::Error::source() forwards to its custom owner's source, skipping
-        // the owner itself. Inspect that owner too so the body parser's typed
-        // error or a rustls error is not lost inside an io::Error.
-        match cause
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .map(|inner| inner as &(dyn std::error::Error + 'static))
-            .or_else(|| cause.source())
-        {
-            Some(source) => cause = source,
-            None => break,
-        }
     }
+    // EOF/reset during a handshake is still a transport failure. Only
+    // rustls's typed authentication/protocol errors prove the endpoint
+    // unusable; the connector's generic "handshake" text does not.
+    let tls = maki_crypto::tls_trust::endpoint_tls_error(&e);
     // An I/O error that holds a rustls error displays rustls's text, which
     // can carry the names a peer's certificate presents: with a TLS error
     // anywhere in the chain no detail is shown, a timeout's included.
@@ -1031,22 +974,7 @@ fn classify_status(
     if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         let mut reasons = headers.get_all("maki-crypto-error").iter();
         if let (Some(reason), None) = (reasons.next(), reasons.next()) {
-            let error = match reason.as_bytes() {
-                b"auth-tag-mismatch" => Some(CryptoError::Integrity(
-                    "remote crypto provider rejected the authentication tag".into(),
-                )),
-                b"context-mismatch" => Some(CryptoError::Integrity(
-                    "remote crypto provider rejected the crypto context".into(),
-                )),
-                b"unsupported-format-version" => Some(CryptoError::UnsupportedContext(
-                    maki_crypto::ContextField::FormatVersion,
-                )),
-                b"unsupported-compatibility-id" => Some(CryptoError::UnsupportedContext(
-                    maki_crypto::ContextField::CompatibilityId,
-                )),
-                _ => None,
-            };
-            if let Some(error) = error {
+            if let Some(error) = maki_crypto::remote::refusal_reason(reason.as_bytes()) {
                 return Some(error);
             }
         }
@@ -1103,13 +1031,9 @@ fn request_target(
     Ok((method, url))
 }
 
-/// The HeaderValue rule (visible ASCII, obs-text, SP, HTAB), checked in
-/// place: `HeaderValue::from_str` would copy a credential into an
-/// allocation that is never wiped.
-fn valid_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+/// A cleartext HTTP endpoint must be loopback.
+fn is_loopback_host(host: &str) -> bool {
+    maki_format::config::is_loopback_host(maki_crypto::remote::unbracketed_host(host))
 }
 
 impl HttpCryptoProvider {
@@ -1121,7 +1045,7 @@ impl HttpCryptoProvider {
     /// test can resolve the endpoint's host to addresses of its own
     /// (`connect_tests.rs`).
     fn with_client(
-        spec: HttpProviderSpec,
+        mut spec: HttpProviderSpec,
         adjust: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, CryptoError> {
         // Public callers can bypass config validation or override its URL.
@@ -1159,7 +1083,7 @@ impl HttpCryptoProvider {
             if let Some((name, _)) = op
                 .headers
                 .iter()
-                .find(|(_, value)| !valid_header_value(value))
+                .find(|(_, value)| !is_valid_http_header_value(value))
             {
                 return Err(fatal(format!(
                     "header {name:?} has an invalid HTTP header value (control character?)"
@@ -1168,6 +1092,15 @@ impl HttpCryptoProvider {
             let (_, url) = request_target(&spec.base_url, op)?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));
+            }
+            // Block plaintext never crosses the network in clear, whoever
+            // built this provider: configuration validation refuses such an
+            // endpoint too, as the gRPC provider does itself.
+            let loopback = url.host_str().is_some_and(is_loopback_host);
+            if url.scheme() == "http" && !loopback {
+                return Err(fatal(
+                    "plaintext http:// endpoints are permitted only on loopback",
+                ));
             }
         }
         // Never follow redirects: reqwest would replay the body (plaintext
@@ -1208,6 +1141,10 @@ impl HttpCryptoProvider {
         // keeps no idle connection at all: each request opens its own, and
         // a failure on it is the endpoint's.
         let tls = client_tls_config(spec.tls.as_ref())?;
+        // The TLS material is read only here. Release it now, which wipes
+        // the identity PEM (`TlsSpec::drop`), rather than keep a copy of the
+        // private key for the life of the provider.
+        drop(spec.tls.take());
         let client = reqwest::Client::builder()
             .timeout(spec.timeout)
             .connect_timeout(spec.timeout)
@@ -1225,24 +1162,6 @@ impl HttpCryptoProvider {
             .build()
             .map_err(|e| fatal(format!("http client build failed: {e}")))?;
         Ok(Self { client, spec })
-    }
-
-    #[cfg(test)]
-    fn scalar(
-        source: &FieldSource,
-        context: &CryptoContext,
-        unit_index: u64,
-        batch_index: usize,
-        payload: &[u8],
-    ) -> Value {
-        match source {
-            FieldSource::Payload(encoding) => Value::String(encoding.encode(payload)),
-            FieldSource::UnitIndex => Value::from(unit_index),
-            FieldSource::VolumeId => Value::String(context.volume_uuid.to_string()),
-            FieldSource::CompatibilityId => Value::String(context.crypto_compatibility_id.clone()),
-            FieldSource::FormatVersion => Value::from(u64::from(context.format_version)),
-            FieldSource::BatchIndex => Value::from(batch_index as u64),
-        }
     }
 
     async fn send(
@@ -1363,50 +1282,6 @@ impl HttpCryptoProvider {
         }
     }
 
-    /// Serialize a request document and wipe it.
-    #[cfg(test)]
-    fn encode_and_wipe(root: &mut Value) -> Result<SecretBuffer, CryptoError> {
-        struct Count(usize);
-        impl std::io::Write for Count {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("serialized request size overflow"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        struct GuardedWriter<'a>(&'a mut SecretBuffer);
-        impl std::io::Write for GuardedWriter<'_> {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .try_extend_from_slice(bytes)
-                    .map_err(|_| std::io::Error::other("serialized request size changed"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut count = Count(0);
-        serde_json::to_writer(&mut count, &*root)
-            .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-        let mut encoded = SecretBuffer::with_capacity(count.0).map_err(|_| {
-            CryptoError::NonRetryableRequest(format!(
-                "serialized request of {} bytes cannot be allocated",
-                count.0
-            ))
-        })?;
-        serde_json::to_writer(GuardedWriter(&mut encoded), &*root)
-            .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-        zeroize_json(root);
-        Ok(encoded)
-    }
-
     /// One request per item.
     async fn run_per_item(
         &self,
@@ -1416,20 +1291,22 @@ impl HttpCryptoProvider {
         items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let mut out = Vec::with_capacity(items.len());
-        for (batch_index, &(unit_index, payload)) in items.iter().enumerate() {
+        for (position, &(unit_index, payload)) in items.iter().enumerate() {
             let payload_len = payload.len();
             let (body, json): (reqwest::Body, bool) = match &op.body {
                 BodySpec::Raw => (body_from(SecretBuffer::from_slice(payload)), false),
                 BodySpec::Json { fields, .. } => {
-                    let encoded =
-                        request::encode_single(fields, context, unit_index, batch_index, payload)?;
+                    // `batch_index` is the item's position in its request,
+                    // and this request carries this item alone: 0, however
+                    // the caller grouped the units of this call.
+                    let encoded = request::encode_single(fields, context, unit_index, 0, payload)?;
                     (body_from(encoded), true)
                 }
             };
             let response = self.send(op, body, json).await.map_err(|error| {
                 // Earlier units of this call were sent: a later unit's
                 // unsent request does not make the call unsent.
-                if batch_index > 0 {
+                if position > 0 {
                     error.maybe_sent()
                 } else {
                     error
@@ -1619,7 +1496,7 @@ impl HttpCryptoProvider {
                 };
                 // Likewise an invalid value; never echo a value that may be
                 // a credential.
-                if !valid_header_value(&resolved) {
+                if !is_valid_http_header_value(&resolved) {
                     return Err(fatal(format!(
                         "header {name:?} resolves to an invalid HTTP header value \
                          (control character?)"
@@ -1823,60 +1700,6 @@ impl CryptoProvider for HttpCryptoProvider {
                 data,
             })
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod pointer_tests {
-    use super::{decode_pointer_token, pointer_set};
-    use serde_json::{json, Value};
-
-    /// BUG-024: request pointers must decode RFC 6901 escapes (`~1` → `/`,
-    /// `~0` → `~`) the same way `Value::pointer` does on the response side.
-    /// A vendor field literally named `key/slot` is addressed as `/key~1slot`
-    /// and must land in the field `key/slot`, not `key~1slot`.
-    #[test]
-    fn pointer_set_decodes_rfc6901_escapes() {
-        let mut root = Value::Object(Default::default());
-        pointer_set(&mut root, "/key~1slot", json!(1)).unwrap();
-        pointer_set(&mut root, "/tilde~0field", json!(2)).unwrap();
-        pointer_set(&mut root, "/nested/~01combo", json!(3)).unwrap();
-        pointer_set(&mut root, "/a/b", json!(4)).unwrap();
-
-        // The written field names are the decoded ones.
-        assert_eq!(root["key/slot"], json!(1));
-        assert_eq!(root["tilde~field"], json!(2));
-        assert_eq!(root["nested"]["~1combo"], json!(3));
-        assert_eq!(root["a"]["b"], json!(4));
-        assert!(root.get("key~1slot").is_none(), "escape was not decoded");
-
-        // Request and response rules agree: what pointer_set wrote is exactly
-        // what Value::pointer reads back for the same pointer string.
-        for (p, v) in [
-            ("/key~1slot", json!(1)),
-            ("/tilde~0field", json!(2)),
-            ("/nested/~01combo", json!(3)),
-            ("/a/b", json!(4)),
-        ] {
-            assert_eq!(root.pointer(p), Some(&v), "round-trip mismatch for {p}");
-        }
-    }
-
-    #[test]
-    fn decode_pointer_token_matches_rfc6901_order() {
-        assert_eq!(decode_pointer_token("~01"), "~1");
-        assert_eq!(decode_pointer_token("~1~0"), "/~");
-        assert_eq!(decode_pointer_token("plain"), "plain");
-        for first in ["", "~0", "~1", "~01", "~2", "~~", "/", "한글"] {
-            for second in ["", "~0", "~1", "~01", "~2", "~~", "/", "한글"] {
-                let token = format!("{first}{second}");
-                assert_eq!(
-                    decode_pointer_token(&token),
-                    token.replace("~1", "/").replace("~0", "~"),
-                    "{token:?}"
-                );
-            }
-        }
     }
 }
 

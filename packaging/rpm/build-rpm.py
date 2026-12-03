@@ -2,7 +2,6 @@
 """Build a deterministic RPM package for RHEL 9 from Maki release artifacts."""
 
 import argparse
-import importlib.util
 import os
 import pathlib
 import re
@@ -15,23 +14,22 @@ import time
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+# The RPM installs what the Debian package installs and refuses the same
+# artifacts: the tables, the checks and the removal guard are shared.
+# No packaging/__pycache__ in the checkout: the guides run the builders
+# without -B, and the SPEC's layout lists every packaging directory.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "packaging"))
+import common  # noqa: E402
+from common import RELEASE_FILES, install_file, write_file  # noqa: E402
+
 SPEC = ROOT / "packaging/rpm/maki.spec"
+# The line of the spec's %preun that the builder replaces with the guard.
+REMOVAL_GUARD_LINE = "%{maki_removal_guard}"
 PACKAGER = "Maki Developers <me@seorii.page>"
 
-
-def load_debian_builder():
-    """The Debian builder owns the artifact table and the ELF checks; the RPM
-    installs the same files and refuses the same artifacts."""
-    path = ROOT / "packaging/debian/build-deb.py"
-    spec = importlib.util.spec_from_file_location("maki_build_deb", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-DEB = load_debian_builder()
-
-# RPM architecture -> the Debian architecture with the same ELF identity.
+# RPM architecture -> the Debian architecture with the same ELF identity
+# (the key of common.ELF_ARCHITECTURES and its architecture-specific checks).
 # These are the architectures RHEL 9 is built for.
 RPM_ARCHITECTURES = {
     "x86_64": "amd64",
@@ -84,50 +82,6 @@ def parse_args():
     return parser.parse_args()
 
 
-def from_debian_builder(function, *arguments):
-    """Run one of the Debian builder's checks and report its refusal as ours."""
-    try:
-        return function(*arguments)
-    except SystemExit as refusal:
-        message = str(refusal.code)
-        fail(message[len("build-deb: "):] if message.startswith("build-deb: ") else message)
-
-
-def validate_release_files(args):
-    machine, elf_class, endian = DEB.ELF_ARCHITECTURES[RPM_ARCHITECTURES[args.architecture]]
-    interpreters = {}
-    for source_name in DEB.RELEASE_FILES:
-        path = args.release_dir / source_name
-        if not path.is_file() or path.is_symlink():
-            fail(f"required regular file is missing: {source_name}")
-        with path.open("rb") as handle:
-            ident = handle.read(8)
-        if len(ident) == 8 and ident[:4] == b"\x7fELF" and ident[7] not in (0, 3):
-            fail(f"{source_name} declares ELF OS ABI {ident[7]}, incompatible with Linux")
-        e_type, e_machine, file_class, file_endian, e_flags = from_debian_builder(DEB.inspect_elf, path)
-        if (e_machine, file_class, file_endian) != (machine, elf_class, endian):
-            fail(
-                f"{source_name} is {DEB.describe(e_machine, file_class, file_endian)} but the "
-                f"package architecture is {args.architecture} "
-                f"({DEB.describe(machine, elf_class, endian)})"
-            )
-        if args.architecture == "ppc64le" and e_flags & DEB.EF_PPC64_ABI not in (0, 2):
-            fail(f"{source_name} must be ABI-neutral or use ELFv2 for ppc64le")
-        entry_point, interpreter, pie = from_debian_builder(
-            DEB.inspect_loader, path, file_class, file_endian, args.architecture)
-        if source_name in DEB.SHARED_OBJECTS:
-            if e_type != DEB.ET_DYN:
-                fail(f"{source_name} must be an ELF shared object (ET_DYN), found type {e_type}")
-            from_debian_builder(DEB.validate_shared_object, path, interpreter, pie)
-        elif e_type not in (DEB.ET_EXEC, DEB.ET_DYN):
-            fail(f"{source_name} must be an ELF executable (ET_EXEC or PIE), found type {e_type}")
-        else:
-            from_debian_builder(DEB.validate_executable, path, e_type, entry_point, interpreter, pie)
-            if interpreter:
-                interpreters.setdefault(interpreter, source_name)
-    return interpreters
-
-
 def loader_dependencies(interpreters):
     """rpm's ELF dependency generator reads DT_NEEDED but not PT_INTERP, so a
     private loader path would still yield an installable package. Require the
@@ -150,7 +104,7 @@ def loader_dependencies(interpreters):
 def validate(args):
     if not args.release_dir.is_dir():
         fail(f"release directory does not exist: {args.release_dir}")
-    if args.output.name in DEB.RELEASE_FILES:
+    if args.output.name in RELEASE_FILES:
         output_parent = args.output.parent.resolve()
         if output_parent.is_dir() and output_parent.samefile(args.release_dir):
             fail(f"output would overwrite a release input: {args.output}")
@@ -161,7 +115,8 @@ def validate(args):
     if args.architecture not in RPM_ARCHITECTURES:
         fail(f"unknown RPM architecture {args.architecture!r}: expected one of "
              + ", ".join(RPM_ARCHITECTURES))
-    interpreters = validate_release_files(args)
+    interpreters = common.validate_release_files(
+        args.release_dir, RPM_ARCHITECTURES[args.architecture], args.architecture)
     if shutil.which("rpmbuild") is None:
         fail("building the package requires rpmbuild (package rpm-build)")
     if not args.autoreq:
@@ -197,28 +152,27 @@ def daemon_unit():
 
 
 def create_tree(package_root, args):
-    """Stage the files the Debian package installs, at the same paths."""
-    for source_name, installed_name in DEB.RELEASE_FILES.items():
-        DEB.install_file(args.release_dir / source_name, package_root / installed_name, 0o755)
-    units = package_root / "usr/lib/systemd/system"
-    for unit in DEB.SYSTEMD_UNITS:
-        DEB.install_file(ROOT / "packaging/systemd" / unit, units / unit, 0o644)
-    DEB.write_file(units / "maki@.service", daemon_unit(), 0o644)
-    DEB.install_file(ROOT / "packaging/sysusers.d/maki.conf",
-                     package_root / "usr/lib/sysusers.d/maki.conf", 0o644)
-    DEB.install_file(ROOT / "packaging/tmpfiles.d/maki.conf",
-                     package_root / "usr/lib/tmpfiles.d/maki.conf", 0o644)
-    for example in DEB.EXAMPLE_FILES:
-        DEB.install_file(ROOT / "packaging/examples" / example,
-                         package_root / "usr/share/doc/maki/examples" / example, 0o644)
-    DEB.install_file(ROOT / "packaging/debian/copyright",
-                     package_root / "usr/share/doc/maki/copyright", 0o644)
-    DEB.install_file(ROOT / "LICENSE", package_root / LICENSE, 0o644)
-    DEB.install_file(ROOT / "packaging/rpm/dnf-protected.conf", package_root / DNF_PROTECTED, 0o644)
-    DEB.install_gzip((ROOT / "CHANGELOG.md").read_bytes(), package_root / "usr/share/doc/maki/NEWS.gz")
-    for name in ("maki", "maki-attach", "maki-check"):
-        page = ROOT / "packaging/debian/man" / f"{name}.8"
-        DEB.install_gzip(page.read_bytes(), package_root / "usr/share/man/man8" / f"{name}.8.gz")
+    """Stage the files the Debian package installs, at the same paths, and
+    the RPM's own: the license text and dnf's protected.d entry. rpmbuild
+    refuses a staged file the spec's %files does not list, and a listed one
+    that is not staged."""
+    for source_name, installed_name in RELEASE_FILES.items():
+        install_file(args.release_dir / source_name, package_root / installed_name, 0o755)
+    common.install_shared_files(package_root, ROOT)
+    write_file(package_root / "usr/lib/systemd/system/maki@.service", daemon_unit(), 0o644)
+    install_file(ROOT / "LICENSE", package_root / LICENSE, 0o644)
+    install_file(ROOT / "packaging/rpm/dnf-protected.conf", package_root / DNF_PROTECTED, 0o644)
+
+
+def spec_text():
+    """The checked-in spec with the removal guard in its %preun."""
+    lines = SPEC.read_text(encoding="utf-8").splitlines(keepends=True)
+    at = [index for index, line in enumerate(lines) if line.rstrip("\n") == REMOVAL_GUARD_LINE]
+    if len(at) != 1:
+        fail(f"maki.spec must have exactly one line {REMOVAL_GUARD_LINE!r}")
+    # rpm expands macros in a scriptlet: keep a `%` in the guard literal.
+    lines[at[0]] = common.removal_guard(4).replace("%", "%%")
+    return "".join(lines)
 
 
 def changelog_date(epoch):
@@ -245,7 +199,9 @@ def build(stage, top, args, epoch, owners):
     command = ["rpmbuild", "-bb", "--quiet", "--target", args.architecture]
     for name, value in defines.items():
         command += ["--define", f"{name} {value}"]
-    command.append(str(SPEC))
+    spec = top.parent / "maki.spec"
+    write_file(spec, spec_text(), 0o644)
+    command.append(str(spec))
     subprocess.run(command, env={**os.environ, "SOURCE_DATE_EPOCH": str(epoch), "LC_ALL": "C"},
                    check=True)
     built = top / "RPMS" / args.architecture / f"maki-{args.version}-{args.release}.{args.architecture}.rpm"
@@ -264,9 +220,9 @@ def main():
         stage.mkdir(mode=0o755)
         create_tree(stage, args)
         if args.autoreq:
-            from_debian_builder(DEB.validate_plugin_export, stage / DEB.RELEASE_FILES["libmaki_nbdkit.so"])
-        DEB.normalize_directory_permissions(stage)
-        DEB.normalize_timestamps(stage, epoch)
+            common.validate_plugin_export(stage / RELEASE_FILES["libmaki_nbdkit.so"])
+        common.normalize_directory_permissions(stage)
+        common.normalize_timestamps(stage, epoch)
         built = build(stage, work / "rpmbuild", args, epoch, owners)
         with tempfile.TemporaryDirectory(prefix=".maki-rpm-", dir=args.output.parent) as staging:
             temporary_output = pathlib.Path(staging) / "maki.rpm"
@@ -284,5 +240,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except common.Refusal as refusal:
+        fail(refusal)
     except subprocess.CalledProcessError as error:
         fail(f"command failed with exit {error.returncode}: {error.cmd}")
