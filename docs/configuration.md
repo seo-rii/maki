@@ -1045,9 +1045,15 @@ before recovery, control binding and READY; a mismatching `nbdkit -U` path
 fails startup. Merely creating another socket at the configured path does not
 satisfy that check. The packaged unit uses `/run/maki/<volume>/nbd.sock`;
 custom paths require a matching service launch and directory/sandbox policy.
-When unset, the manual launch chooses its listener. Native control `status`
-reports the observed pathname as `nbd_socket` (or null if there is no unique
-pathname listener). Non-native adapter contexts have no observed listener.
+When unset, the manual launch chooses the listener's path. Set or unset,
+every listener nbdkit has must be a Unix pathname socket: a TCP listener
+(nbdkit started without `-U` listens on TCP port 10809 on every interface), a
+vsock listener or an abstract Unix socket fails startup before recovery,
+control binding and READY, also when socket activation hands it over beside
+the configured socket. Native control `status` reports the
+observed pathname as `nbd_socket` (or null if there is no unique pathname
+listener, as under `nbdkit -s`). Non-native adapter contexts have no observed
+listener.
 
 `nbd.connections` must be `1`; multi-connection operation is disabled.
 

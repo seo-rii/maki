@@ -112,13 +112,20 @@ struct Server {
 
 impl Server {
     fn start(fixture: &Fixture, notify: Option<&Path>) -> Self {
+        let mut command = Command::new("nbdkit");
+        command.arg("-U").arg(fixture.dir.path().join("nbd.sock"));
+        Self::start_command(fixture, notify, command)
+    }
+
+    /// `command` runs nbdkit with its listener arguments; the plugin, its
+    /// configuration and the process settings are added here.
+    fn start_command(fixture: &Fixture, notify: Option<&Path>, mut command: Command) -> Self {
         let plugin = native_plugin::path();
         let stderr = tempfile::NamedTempFile::new_in(fixture.dir.path()).unwrap();
         let stdout = tempfile::NamedTempFile::new_in(fixture.dir.path()).unwrap();
-        let mut command = Command::new("nbdkit");
         command
-            .args(["--foreground", "--exit-with-parent", "-U"])
-            .arg(fixture.dir.path().join("nbd.sock"))
+            .arg("--foreground")
+            .arg("--exit-with-parent")
             .arg(plugin)
             .arg(format!("config={}", fixture.config.display()))
             .process_group(0)
@@ -676,4 +683,124 @@ fn review_f08_unrelated_configured_socket_does_not_prove_this_listener() {
     assert!(server.diagnostics().contains("nbd.socket"));
     assert!(!fixture.control.exists());
     assert!(configured.exists());
+}
+
+/// nbdkit started without `-U` listens on TCP (port 10809 on every
+/// interface by default), where anyone who reaches the port reads and writes
+/// the plaintext. Startup must refuse that before recovery and READY, also
+/// with `nbd.socket` unset. Port 0 on the loopback address lets the kernel
+/// pick a port no other test can be handed.
+#[test]
+fn a_tcp_listener_fails_startup_without_ready() {
+    if !native_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (notify, notify_path) = fixture.notify();
+    let mut command = Command::new("nbdkit");
+    command.args(["-p", "0", "-i", "127.0.0.1"]);
+    let mut server = Server::start_command(&fixture, Some(&notify_path), command);
+    server.wait_failure_without_ready(&notify);
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("127.0.0.1") && diagnostics.contains("not a Unix pathname socket"),
+        "{diagnostics}"
+    );
+    assert!(!fixture.control.exists());
+}
+
+/// nbdkit started by socket activation (`LISTEN_FDS`) serves every
+/// descriptor it is handed: a TCP listener beside the pathname listener that
+/// `nbd.socket` names is served too, so it fails startup as well.
+#[test]
+fn a_tcp_listener_beside_the_configured_pathname_listener_fails_startup() {
+    if !native_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("nbd.sock");
+    configure_socket(&fixture, &path);
+    let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = tcp.local_addr().unwrap();
+    let (notify, notify_path) = fixture.notify();
+    let command = socket_activated(&[&unix, &tcp]);
+    let mut server = Server::start_command(&fixture, Some(&notify_path), command);
+    server.wait_failure_without_ready(&notify);
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains(&address.to_string())
+            && diagnostics.contains("not a Unix pathname socket"),
+        "{diagnostics}"
+    );
+    assert!(!fixture.control.exists());
+}
+
+/// The same socket activation with the pathname listener alone becomes
+/// ready: the refusal above is the TCP listener's, not the activation's.
+#[test]
+fn a_socket_activated_pathname_listener_alone_becomes_ready() {
+    if !native_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("nbd.sock");
+    configure_socket(&fixture, &path);
+    let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let (notify, notify_path) = fixture.notify();
+    let command = socket_activated(&[&unix]);
+    let mut server = Server::start_command(&fixture, Some(&notify_path), command);
+    server.wait_ready(&notify);
+    let response = status(&fixture.control);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["data"]["nbd_socket"], path.to_str().unwrap());
+}
+
+fn configure_socket(fixture: &Fixture, path: &Path) {
+    let raw = std::fs::read_to_string(&fixture.config).unwrap();
+    volume_config::write(
+        &fixture.config,
+        format!("{raw}\n[nbd]\nsocket = {path:?}\n"),
+    )
+    .unwrap();
+}
+
+/// nbdkit, through a shell that names its own PID (which `exec` keeps) as
+/// `LISTEN_PID`, with `listeners` at descriptors 3 and 4, as systemd's
+/// socket activation hands them over. The test keeps its listeners open
+/// for the whole run.
+fn socket_activated(listeners: &[&dyn std::os::fd::AsRawFd]) -> Command {
+    assert!(matches!(listeners.len(), 1 | 2));
+    let first = listeners[0].as_raw_fd();
+    let second = listeners.get(1).map(|listener| listener.as_raw_fd());
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        &format!(
+            "LISTEN_PID=$$ LISTEN_FDS={} exec nbdkit \"$@\"",
+            listeners.len()
+        ),
+        "sh",
+    ]);
+    // SAFETY: between fork and exec this calls only fcntl, dup2 and close,
+    // which are async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            // Copy each listener above the targets first, so that placing
+            // one never closes the other, then close the copies: nbdkit
+            // must see each listener once, at 3 or 4, without close-on-exec.
+            let first = libc::fcntl(first, libc::F_DUPFD, 10);
+            let second = second.map(|fd| libc::fcntl(fd, libc::F_DUPFD, 10));
+            if first < 0 || libc::dup2(first, 3) < 0 || libc::close(first) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(second) = second {
+                if second < 0 || libc::dup2(second, 4) < 0 || libc::close(second) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command
 }

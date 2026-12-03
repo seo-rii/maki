@@ -562,6 +562,12 @@ nbdkit --foreground \
   config=/etc/maki/volumes/example.toml
 ```
 
+Always pass `-U`: started without it, nbdkit listens on TCP port 10809 on
+every interface, where any host that reaches the port could read and write
+the volume's plaintext. The plugin refuses to start, before recovery and
+READY, when any listener is not a Unix pathname socket (`-p`, `-i`,
+`--vsock`, or a TCP listener handed over by socket activation).
+
 The plugin creates its Tokio runtime after nbdkit forks. Run it in the foreground,
 including under systemd, and retain stderr in the service journal: attach and
 unload failures are reported there. Background daemonization is not a qualified
