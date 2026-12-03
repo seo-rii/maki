@@ -157,24 +157,28 @@ fn same_generation_conflicting_superblocks_refuse_loading() {
 fn ab_store_refuses_unreadable_superblocks_before_updating_either_copy() {
     let backing = MemBacking::new();
     let store = AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B);
-    let mut good = superblock();
-    store.store(&backing, &mut good).unwrap();
-    let mut bad = good.clone();
-    bad.provider_type = "x".repeat(129);
-    assert!(store.store(&backing, &mut bad).is_err());
-    assert_eq!(bad.generation, good.generation);
-    bad = good.clone();
-    bad.format_version = 8;
-    assert!(store.store(&backing, &mut bad).is_err());
-    assert_eq!(bad.generation, good.generation);
-    let mut envelope = VolumeSuperblock {
-        superblock: good.clone(),
-        metadata_version: 12,
+    let mut good = VolumeSuperblock {
+        superblock: superblock(),
+        metadata_version: SUPERBLOCK_VERSION_V2,
     };
-    assert!(store.store(&backing, &mut envelope).is_err());
-    assert_eq!(envelope.superblock.generation, good.generation);
+    store.store(&backing, &mut good).unwrap();
+    let generation = good.superblock.generation;
+    let mut bad = good.clone();
+    bad.superblock.provider_type = "x".repeat(129);
+    assert!(store.store(&backing, &mut bad).is_err());
+    assert_eq!(bad.superblock.generation, generation);
+    bad = good.clone();
+    bad.superblock.format_version = 8;
+    assert!(store.store(&backing, &mut bad).is_err());
+    assert_eq!(bad.superblock.generation, generation);
+    bad = good.clone();
+    bad.metadata_version = 12;
+    assert!(store.store(&backing, &mut bad).is_err());
+    assert_eq!(bad.superblock.generation, generation);
     assert_eq!(
-        store.load_with_copy_count::<Superblock>(&backing).unwrap(),
+        store
+            .load_with_copy_count::<VolumeSuperblock>(&backing)
+            .unwrap(),
         (Some(good), 1)
     );
 }
@@ -482,4 +486,38 @@ fn future_size_header_read_errors_preserve_io_classification() {
             assert_eq!(backing.reads.load(Ordering::SeqCst), 12);
         }
     }
+}
+
+/// `Superblock` carries no envelope version, so an A/B store of it could
+/// only write the frozen v1 envelope: over a v2 or v3 volume's older side
+/// that leaves mixed versions, and after a second store a v1 pair that
+/// writable recovery refuses. Only `VolumeSuperblock`, which keeps the
+/// version it was loaded with, is an A/B record.
+#[test]
+fn only_the_versioned_envelope_is_an_ab_record() {
+    use maki_format::ab::AbRecord;
+    use std::marker::PhantomData;
+
+    // Method resolution takes `Probe<T>: IsRecord` by reference before it
+    // auto-references to reach the fallback on `&Probe<T>`.
+    struct Probe<T>(PhantomData<T>);
+    trait IsRecord {
+        fn is_record(&self) -> bool {
+            true
+        }
+    }
+    impl<T: AbRecord> IsRecord for Probe<T> {}
+    trait NotRecord {
+        fn is_record(&self) -> bool {
+            false
+        }
+    }
+    impl<T> NotRecord for &Probe<T> {}
+
+    let (versioned, bare) = (
+        &Probe::<VolumeSuperblock>(PhantomData),
+        &Probe::<Superblock>(PhantomData),
+    );
+    assert!(versioned.is_record());
+    assert!(!bare.is_record());
 }

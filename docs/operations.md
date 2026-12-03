@@ -136,8 +136,14 @@ writing it, so a creation it stopped there left an empty or partly written
 `superblock.a`, and damage to both copies of a used volume looks the same.
 `volume create` refuses such a root with both causes and never initializes it
 again, and the daemon, `check` and `volume inspect` report `no valid
-superblock`. Only if the volume was never attached, empty the root and create
-it again; otherwise restore the root from a backup.
+superblock`, followed by why each copy was rejected (`missing`, a wrong
+length, `bad magic`, `bad checksum`, or an intact checksum over contents
+this release refuses). Only if the volume was never attached, empty the root
+and create it again; otherwise restore the root from a backup. Copies whose
+checksum is intact but whose contents this release refuses (a geometry it no
+longer accepts) are not damage, and a backup holds the same bytes: `volume
+create` says so and refuses the root as well; open such a volume with the
+release that created it.
 A backing with a remote rollback witness is continued differently, without
 emptying its root: see
 [interrupted initial enrollment](rollback-protection.md#resume-interrupted-initial-enrollment).
