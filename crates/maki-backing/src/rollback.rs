@@ -274,6 +274,7 @@ fn slots_of<'a>(nodes: impl Iterator<Item = &'a Node>) -> BTreeSet<u64> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 const NOT_INDEPENDENT: &str =
     "rollback witness must be outside the backing tree on a different filesystem";
 
