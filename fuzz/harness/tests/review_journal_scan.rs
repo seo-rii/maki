@@ -70,11 +70,8 @@ fn the_target_refuses_what_only_the_scanner_recovery_uses_refuses() {
     ];
     for (index, (input, reason)) in cases.iter().enumerate() {
         let case = input.case();
-        let (accepted, outcome) = scan_segment_bounded(
-            &case.body,
-            case.first_sequence,
-            Some(case.durable_len as usize),
-        );
+        let (accepted, outcome) =
+            scan_segment_bounded(&case.body, case.first_sequence, case.durable_len as usize);
         assert_eq!(
             (accepted.len(), outcome),
             (3, ScanOutcome::Clean),
@@ -99,7 +96,7 @@ fn the_target_refuses_what_only_the_scanner_recovery_uses_refuses() {
         flags: 0,
         ..Input::new(1, oversized)
     };
-    let (accepted, outcome) = scan_segment_bounded(&input.body, 1, Some(0));
+    let (accepted, outcome) = scan_segment_bounded(&input.body, 1, 0);
     assert_eq!((accepted.len(), outcome), (4, ScanOutcome::Clean));
     assert!(refusal(&input).contains("payload of 513 bytes exceeds the volume's maximum"));
     assert!(!journal_scan(&input.encode()));
@@ -170,7 +167,7 @@ fn a_record_at_the_last_sequence_is_left_to_recovery() {
     .unwrap();
     record[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
     repair_records(&mut record, REPAIR_ALL);
-    let (_, outcome) = scan_segment_bounded(&record, u64::MAX, Some(0));
+    let (_, outcome) = scan_segment_bounded(&record, u64::MAX, 0);
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { ref reason, .. } if reason.contains("successor"))
     );
@@ -284,15 +281,15 @@ fn repaired_records_are_intact() {
     }
     let mut repaired = body.clone();
     repair_records(&mut repaired, REPAIR_ALL);
-    let (accepted, outcome) = scan_segment_bounded(&repaired, 1, None);
+    let (accepted, outcome) = scan_segment_bounded(&repaired, 1, 0);
     assert_eq!((accepted.len(), outcome), (4, ScanOutcome::Clean));
     let mut first = body.clone();
     repair_records(&mut first, 1);
-    let (accepted, _) = scan_segment_bounded(&first, 1, None);
+    let (accepted, _) = scan_segment_bounded(&first, 1, 0);
     assert_eq!(accepted.len(), 1);
     let mut none = body;
     repair_records(&mut none, 0);
-    assert_eq!(scan_segment_bounded(&none, 1, None).0.len(), 0);
+    assert_eq!(scan_segment_bounded(&none, 1, 0).0.len(), 0);
 }
 
 /// A small deterministic generator (xorshift).

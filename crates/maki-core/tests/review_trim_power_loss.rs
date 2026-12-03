@@ -10,7 +10,6 @@
 
 #![allow(clippy::await_holding_lock)]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -195,39 +194,6 @@ fn zeros() -> Vec<u8> {
     vec![0; UNIT as usize]
 }
 
-/// What a failed (unacknowledged) write or trim may have left in a unit,
-/// until a newer write to the unit supersedes it (see TEST-005).
-#[derive(Default)]
-struct Maybe {
-    live: BTreeMap<u64, BTreeSet<Vec<u8>>>,
-    crash: BTreeMap<u64, BTreeSet<Vec<u8>>>,
-    superseded: BTreeSet<u64>,
-}
-
-impl Maybe {
-    fn failed(&mut self, unit: u64, value: Vec<u8>) {
-        self.live.entry(unit).or_default().insert(value.clone());
-        self.crash.entry(unit).or_default().insert(value);
-        self.superseded.remove(&unit);
-    }
-
-    fn acknowledged(&mut self, unit: u64, fua: bool) {
-        self.live.remove(&unit);
-        if fua {
-            self.crash.remove(&unit);
-            self.superseded.remove(&unit);
-        } else if self.crash.contains_key(&unit) {
-            self.superseded.insert(unit);
-        }
-    }
-
-    fn flushed(&mut self) {
-        for unit in std::mem::take(&mut self.superseded) {
-            self.crash.remove(&unit);
-        }
-    }
-}
-
 fn sync_faults(seed: u64, permille: u32, log: Arc<Mutex<Vec<String>>>) -> FaultHook {
     let rng = Mutex::new(StdRng::seed_from_u64(seed));
     Arc::new(move |op| match op {
@@ -265,7 +231,6 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
     let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x51_7CC1_B727).wrapping_add(7));
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
     let mut model = ReferenceBlockModel::new(UNIT as usize, DEVICE_UNITS);
-    let mut maybe = Maybe::default();
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut stamp = 0u32;
     let segment = segment_for(seed);
@@ -309,10 +274,7 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
                         match &result {
                             Ok(()) if fua => model.write_fua(u, &image(u, stamp)),
                             Ok(()) => model.write(u, &image(u, stamp)),
-                            Err(_) => maybe.failed(u, image(u, stamp)),
-                        }
-                        if result.is_ok() {
-                            maybe.acknowledged(u, fua);
+                            Err(_) => model.write_failed(u, &image(u, stamp)),
                         }
                     }
                     if let Err(e) = result {
@@ -335,10 +297,7 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
                         match &result {
                             Ok(()) if fua => model.write_fua(u, &zeros()),
                             Ok(()) => model.write(u, &zeros()),
-                            Err(_) => maybe.failed(u, zeros()),
-                        }
-                        if result.is_ok() {
-                            maybe.acknowledged(u, fua);
+                            Err(_) => model.write_failed(u, &zeros()),
                         }
                     }
                     if let Err(e) = result {
@@ -357,7 +316,6 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
                     match result {
                         Ok(()) => {
                             model.flush();
-                            maybe.flushed();
                         }
                         Err(e) => assert!(fault_permille > 0, "seed {seed}: flush failed: {e}"),
                     }
@@ -378,18 +336,13 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
                 _ => {
                     let unit = rng.random_range(0..DEVICE_UNITS);
                     let actual = engine.read(off(unit), UNIT as usize).await.unwrap();
-                    if actual != model.read(unit) {
-                        assert!(
-                            maybe
-                                .live
-                                .get(&unit)
-                                .is_some_and(|set| set.contains(&actual)),
-                            "seed {seed} cycle {cycle}: live read of unit {unit} is neither the \
-                             acknowledged value nor a newer failed operation's\n  {}",
+                    // A failed operation newer than the acknowledged value
+                    // may show (TEST-005); anything else is foreign data.
+                    if let Err(violation) = model.observe_live(unit, &actual) {
+                        panic!(
+                            "seed {seed} cycle {cycle}: {violation}\n  {}",
                             history(&log)
                         );
-                        model.write(unit, &actual);
-                        maybe.acknowledged(unit, false);
                     }
                 }
             }
@@ -428,25 +381,17 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
             stats.checkpoint_sequence <= stats.durable_sequence,
             "{what}: checkpoint ran ahead of durability"
         );
+        // A failed operation stays possible until a newer acknowledged
+        // one is durable (TEST-005).
+        model.crash();
         for unit in 0..DEVICE_UNITS {
             let actual = match engine.read(off(unit), UNIT as usize).await {
                 Ok(actual) => actual,
                 Err(e) => panic!("{what}: unit {unit}: read failed: {e}\n  {}", history(&log)),
             };
             if let Err(violation) = model.crash_adopt(unit, &actual) {
-                assert!(
-                    maybe
-                        .crash
-                        .get(&unit)
-                        .is_some_and(|set| set.contains(&actual)),
-                    "{what}: {violation}\n  {}",
-                    history(&log)
-                );
-                model.write_fua(unit, &actual);
+                panic!("{what}: {violation}\n  {}", history(&log));
             }
-            maybe.live.remove(&unit);
-            maybe.crash.remove(&unit);
-            maybe.superseded.remove(&unit);
         }
     }
     Ran {

@@ -95,6 +95,37 @@ def sudo_user_switches(line):
             if sudo_selects_a_user(found.group(1).split())]
 
 
+# The programs of an operator's procedure. A guide runs them as root, as its
+# other commands, so one given through sudo says the bare ones need no root.
+ROOT_PROGRAMS = ("maki", "maki-attach", "maki-check", "maki-witness", "systemctl", "journalctl")
+
+
+def sudo_command(words):
+    """The command word sudo runs, after its own options, or None."""
+    words = iter(words)
+    for word in words:
+        if word == "--":
+            return next(words, None)
+        if not word.startswith("-"):
+            return word
+        if word.startswith("--"):
+            if word in SUDO_VALUE_OPTIONS + ("--user",):
+                next(words, None)
+            continue
+        for position, flag in enumerate(word[1:], 1):
+            if flag in SUDO_VALUE_FLAGS + "u":
+                if position == len(word) - 1:
+                    next(words, None)
+                break
+    return None
+
+
+def sudo_root_commands(line):
+    """Each `sudo` of a line that runs one of the procedures' programs."""
+    return [found.group(0).strip() for found in SUDO.finditer(line)
+            if sudo_command(found.group(1).split()) in ROOT_PROGRAMS]
+
+
 # `runuser` as a command word, and the one form the guides give it.
 RUNUSER = re.compile(r"(?<![\w./-])runuser(?![\w.-])")
 RUNUSER_FORM = re.compile(r"(?<![\w./-])runuser -u (maki|maki-witness) -- \S")
@@ -180,7 +211,10 @@ class DaemonUserCommands(DocumentTest):
     installation has none; `runuser` comes with util-linux, which both
     packages require. No guide may have sudo select a user, wherever the
     option stands among sudo's own (`sudo -u maki`, `sudo -H -u maki`,
-    `sudo --user=maki`); sudo used to become root is left alone. Every
+    `sudo --user=maki`), and since the guides run as root none gives a
+    procedure's program (`maki-attach`, `systemctl`, ...) through sudo,
+    which would tell an operator that the bare commands beside it need no
+    root; sudo running anything else as root is left alone. Every
     `runuser` command must name the daemon user or the witness account and
     end its options with `--`. `su` is not checked: util-linux ships it as
     well, so it is not a program a host may lack.
@@ -209,6 +243,36 @@ class DaemonUserCommands(DocumentTest):
                  for number, line in enumerate(page.read_text().splitlines(), 1)
                  if sudo_user_switches(line.replace("\\-", "-"))]
         self.assertEqual(found, [], "use `runuser -u <user> -- <command>`")
+
+    def test_no_guide_runs_a_procedure_command_through_sudo(self):
+        # The guides run as root: a `sudo maki-attach` beside a bare
+        # `maki drain` tells an unprivileged operator that the bare one
+        # needs no root, and a `--plan` without sudo still opens the
+        # root-only attach configuration.
+        found = []
+        for page in self.guides():
+            text = page.read_text()
+            if page.suffix == ".md":
+                lines, spans = code_of(text)
+            else:
+                lines, spans = text.replace("\\-", "-").splitlines(), []
+            found += [f"{page.relative_to(ROOT)}: {command.strip()}"
+                      for command in lines + spans if sudo_root_commands(command)]
+        self.assertEqual(found, [], "say once that the page runs as root and drop sudo")
+
+    def test_sudo_is_judged_by_the_command_it_runs(self):
+        for line in ("sudo maki-attach verify --volume pg",
+                     "   sudo systemctl stop maki-workload@pg.target",
+                     "sudo -n -- maki drain /etc/maki/volumes/pg.toml",
+                     "sudo -u maki maki check demo.toml",
+                     "sudo -E journalctl -u maki@pg.service",
+                     "true && sudo maki status --socket /run/maki-control/pg/control.sock"):
+            with self.subTest(line=line):
+                self.assertEqual(len(sudo_root_commands(line)), 1)
+        for line in ("sudo timeout 600 ./phase.sh", "sudo -n true", "sudo",
+                     "pseudo maki-attach verify", "sudo -C 5 id", "sudo --user maki true"):
+            with self.subTest(line=line):
+                self.assertEqual(sudo_root_commands(line), [])
 
     def test_sudo_is_judged_by_its_own_options_and_not_by_those_of_its_command(self):
         for line in ("sudo -u maki maki volume create /etc/maki/volumes/demo.toml",
@@ -471,6 +535,55 @@ class HelperAndWitnessStatements(DocumentTest):
         self.lacks(guide, "stops decoding while `serve` holds its lock also makes it answer "
                           "unavailable until a restart", "remote-witness-service.md")
         self.has(guide, "makes it refuse the next request as invalid", "remote-witness-service.md")
+
+    def test_the_pages_that_list_the_package_say_the_witness_server_is_not_in_it(self):
+        # Neither package installs the server; a page that lists what they
+        # contain says so, until a change packages it and must say otherwise.
+        for packaging in ("packaging/debian/build-deb.py", "packaging/rpm/build-rpm.py",
+                          "packaging/rpm/maki.spec"):
+            self.lacks((ROOT / packaging).read_text(), "maki-witness", packaging)
+        for path in ("packaging/systemd", "packaging/examples", "packaging/sysusers.d",
+                     "packaging/debian/man"):
+            for entry in (ROOT / path).rglob("*"):
+                self.assertNotIn("witness", entry.name, entry)
+        pages = {
+            "docs/releasing.md": "The remote witness server `maki-witness` "
+                                 "(package `maki-witness-cli`) is not packaged",
+            "docs/remote-witness-service.md": "They do not contain the `maki-witness` server",
+            "docs/getting-started/installation-debian.md":
+                "The package does not contain the `maki-witness` server",
+            "docs/getting-started/installation-rhel.md":
+                "it does not contain the `maki-witness` server",
+            "packaging/debian/README.md": "It does not contain the `maki-witness` server",
+        }
+        for path, phrase in pages.items():
+            self.has(prose(path), phrase, path)
+
+
+class PackageRemovalOrder(DocumentTest):
+    """The order of a removal: stop the lifecycle target, never drain first.
+
+    A drain before the unmount closes the admission XFS still needs for its
+    writeback, and leaves the stop to cleanup's single-mapping fallback. The
+    Debian package notes and both packages' removal refusals give the same
+    order.
+    """
+
+    GUIDE = "docs/operations.md"
+
+    def test_each_removal_text_stops_the_target_and_does_not_drain_first(self):
+        guide = prose(self.GUIDE)
+        self.lacks(guide, "Drain and deactivate every volume first", self.GUIDE)
+        removal = guide[guide.index("Removing the package (`apt remove maki`)"):]
+        removal = removal[:removal.index("Upgrades are not blocked")]
+        self.has(removal, "Stop each volume's `maki-workload@<volume>.target` first", self.GUIDE)
+        self.has(removal, "Do not drain before the unmount", self.GUIDE)
+        readme = "packaging/debian/README.md"
+        self.has(prose(readme), "Do not explicitly drain before unmount", readme)
+        for script in ("packaging/rpm/maki.spec", "packaging/debian/build-deb.py"):
+            self.has(prose(script), "then let daemon shutdown perform the final drain/checkpoint",
+                     script)
+
 
 if __name__ == "__main__":
     unittest.main()

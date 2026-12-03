@@ -4,3 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # A root that upstream drops from webpki-roots carries no RustSec
+  # advisory, so `cargo audit` never moves this pin: propose each release.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: webpki-roots

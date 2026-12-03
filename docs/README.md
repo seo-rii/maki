@@ -27,6 +27,7 @@ hold everywhere:
 | Deploy PostgreSQL with the production profile | [PostgreSQL deployment guide](deployment/postgres.md), [example bundle](../examples/postgres-local/README.md) |
 | Use a remote HTTP/WSS/gRPC crypto provider | [Configuration: providers](configuration.md#providers), [`postgres-prod.toml`](../packaging/examples/postgres-prod.toml) |
 | Define acceptance criteria for the actual host, provider and workload | [Deployment qualification profile](deployment/qualification-profile.md) |
+| Plan the first production candidate's campaign (results pending) | [First production candidate campaign](deployment/first-production-candidate.md) |
 | Measure throughput, tail latency, memory and capacity | [Performance profiles](performance.md) |
 | Run `maki-benchmark` and read its verified report | [Concurrent engine benchmarks](benchmark.md) |
 
@@ -64,6 +65,7 @@ hold everywhere:
 | Unattended local repetition of storage suites | [Background storage runs](background-storage-validation.md) |
 | Review findings and their regression tests | [Review remediation log](review-remediation.md) |
 | October boundary findings, merged fixes and same-revision CI | [Boundary review verification](review-boundaries-2026-10-15.md#main-verification--2026-10-19) |
+| October follow-up review: F01–F09 fixes, backlog and proposals | [Review follow-up 2026-10-19](review-followup-2026-10-19.md) |
 
 ## Contributing and policy
 
@@ -80,11 +82,20 @@ hold everywhere:
 docs/
 ├── status.md                 current state (authoritative)
 ├── getting-started/          install, quick start, first volume
-├── deployment/               support matrix, RAID, PostgreSQL guide
-├── *.md                      operations and reference pages
+├── deployment/               support matrix, RAID, PostgreSQL guide,
+│                             qualification profile, first candidate plan
+├── *.md                      operations and reference pages, the review
+│                             remediation log and the two October review
+│                             records it links to
 └── qualification/            dated campaign reports
-    └── historical-reviews/   external and internal reviews, R3 record
+    └── historical-reviews/   external and internal reviews up to the R3
+                              record (2026-09-20)
 ```
+
+Reviews after 2026-09-20 are recorded in the
+[review remediation log](review-remediation.md), which has a section for each
+round; the two October records above sit beside it, not under
+`qualification/`.
 
 Historical `phase*` test filenames and `phase*_gate_full` gate names remain
 stable internal identifiers and do not define this structure.

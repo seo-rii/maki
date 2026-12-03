@@ -1476,11 +1476,8 @@ async fn dispatch_endpoint_set(
     // the async dispatcher; cancellation retains the recovered volume lock.
     let reading = volume.clone();
     let canary = tokio::task::spawn_blocking(move || {
-        maki_format::ab::AbStore::new(
-            maki_format::layout::KEY_CANARY_A,
-            maki_format::layout::KEY_CANARY_B,
-        )
-        .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
+        maki_format::canary::key_canary_store(&reading.superblock().geometry)
+            .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
     })
     .await
     .map_err(|e| DaemonError::Unsupported(format!("canary storage worker failed: {e}")))??;

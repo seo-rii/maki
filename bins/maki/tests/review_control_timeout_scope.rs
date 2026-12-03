@@ -123,7 +123,7 @@ fn control_commands_keep_applying_timeout() {
             "--timeout",
             "1",
         ],
-        vec!["reload", config, "--timeout", "1", "crypto"],
+        vec!["reload", config, "--timeout", "1", "limits"],
         vec!["status", "--socket", socket, "--timeout", "1"],
         vec!["--timeout", "1", "drain", "--socket", socket],
     ] {

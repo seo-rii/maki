@@ -557,11 +557,14 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
 
         while items < config.target_items && bytes < config.target_bytes {
             let remaining = deadline.saturating_sub(clock.now());
-            if remaining.is_zero() {
-                break;
-            }
+            // An expired window ends only the wait for new arrivals. Groups
+            // already here (queued behind a full lane, or received and not
+            // yet read) still join while they fit, so a backlog does not
+            // dispatch one provider call per group.
             let next = if let Some(group) = queued.pop_front() {
                 Some(group)
+            } else if remaining.is_zero() {
+                inbox.requests.try_recv().ok()
             } else {
                 tokio::select! {
                     _ = inbox.cancelled.notified() => {
@@ -688,6 +691,14 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
                     Err(error) if error.class() == crate::error::ErrorClass::NonRetryableRequest
                 );
             let per_request = if per_request {
+                // The batch call has ended, and a caller's re-send may wait
+                // for the capability call below or for a lane slot: until
+                // its own dispatch starts, nothing of its request is in
+                // progress, so the batch call's endpoint errors are not
+                // what it reports at its deadline (SPEC §35).
+                for observer in &observers {
+                    observer.request_ended();
+                }
                 // This public-provider capability call can itself wait. It
                 // owns the original inputs and lane slot until completion,
                 // so it must end when the last caller leaves too (BUG-083).
