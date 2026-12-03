@@ -248,6 +248,8 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     expected_revision = revision_count(cargo_toml.resolve().parent, commit)
     if package_version != f"{version}~rc+rev{expected_revision}.git{commit[:12]}":
         fail(f"package version {package_version!r} does not identify revision {expected_revision} of {commit}")
+    if distribution.get("id") != "debian" or distribution.get("version_id") != "12":
+        fail("release notes require a Debian 12 package")
     if not rpm_label:
         fail("the RPM bundle does not record its distribution tag (%{dist})")
     if rpm_label != "el9" or str(rpm_distribution.get("version_id", "")).split(".")[0] != "9":

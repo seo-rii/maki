@@ -722,6 +722,10 @@ class Assembly(unittest.TestCase):
             "second package": lambda: self.rpm_files.__setitem__("maki-other-1.x86_64.rpm", b"rpm\n"),
             "renamed package": lambda: self.rpm_manifest["package"].__setitem__("filename", "maki.rpm"),
             "unsafe asset name": lambda: self.deb_manifest["build_host"]["distribution"].__setitem__("id", "deb+ian"),
+            "Ubuntu build": lambda: self.deb_manifest["build_host"]["distribution"].update(
+                id="ubuntu", version_id="24.04"),
+            "different Debian release": lambda: self.deb_manifest["build_host"]["distribution"].update(
+                version_id="13"),
             "missing dist": lambda: self.rpm_manifest["build_host"].__setitem__("dist", ""),
         }
         for index, (name, change) in enumerate(cases.items()):
