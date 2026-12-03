@@ -797,6 +797,17 @@ class Assembly(unittest.TestCase):
         self.assertTrue((output / "SHA256SUMS").is_file())
         self.assertTrue(notes.is_file())
 
+    def test_notes_inside_the_asset_directory_are_refused(self):
+        output = self.work / "release"
+        result = helper("assemble", "--tag", "v0.1.0-rc.1", "--commit", self.commit,
+                        "--repository", REPOSITORY, "--deb-bundle", str(self.work / "deb"),
+                        "--rpm-bundle", str(self.work / "rpm"), "--template", str(TEMPLATE),
+                        "--output", str(output), "--notes", str(output / "notes.md"),
+                        "--cargo-toml", str(self.cargo))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_an_existing_output_is_refused(self):
         result, output, notes, *_ = self.assemble()
         self.assertEqual(result.returncode, 0, result.stderr)
