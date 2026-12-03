@@ -189,10 +189,15 @@ check reports them and also verifies slot ciphertext separately.
 
 The comparison keeps at most 65,536 units' record metadata in memory at a
 time. Larger surviving ranges require additional read-only scans of the
-validated journal prefixes that can affect those units. Pruning can remove
-the records needed for this comparison. Older records across a gap can have
-been superseded by pruned records and provide no independent evidence of
-what their slots should hold.
+validated journal prefixes that can affect those units. These scans read
+record headers only and must find exactly the headers the first scan
+accepted; that scan already checked every payload, and recovery's rewrite of
+each accepted prefix checks the whole content again before it is synced. The
+number of such scans still grows with the number of distinct covered units,
+so a covered suffix of millions of discard tombstones is read once per
+65,536 of its units. Pruning can remove the records needed for this
+comparison. Older records across a gap can have been superseded by pruned
+records and provide no independent evidence of what their slots should hold.
 
 Unproven final-tail bytes may be discarded after a crash. Intact later records
 do not prove that earlier damaged bytes were durable: unsynced sectors may
