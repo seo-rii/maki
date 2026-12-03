@@ -56,6 +56,14 @@ impl AesXtsProvider {
             )));
         }
         let (k1, k2) = key.expose().split_at(32);
+        // Checked before the halves are compared, so that a zero-filled
+        // placeholder is named as one rather than as a doubled key.
+        if crate::is_all_zero(k1) | crate::is_all_zero(k2) {
+            return Err(CryptoError::ProviderFatal(format!(
+                "AES-256-XTS key {key_name:?} has a half that is all zero bytes, a \
+                 placeholder rather than a key; write 64 random bytes into it"
+            )));
+        }
         // IEEE 1619 / SP 800-38E: the data and tweak keys must differ
         // (BUG-095). Compare without an early exit.
         if k1.iter().zip(k2).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 {

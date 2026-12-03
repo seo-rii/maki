@@ -69,6 +69,12 @@ impl AesGcmSivProvider {
                 key.len()
             )));
         }
+        if crate::is_all_zero(key.expose()) {
+            return Err(CryptoError::ProviderFatal(format!(
+                "AES-256-GCM-SIV key {key_name:?} is all zero bytes, a placeholder rather \
+                 than a key; write 32 random bytes into it"
+            )));
+        }
         let cipher = SecretBox::new(
             Aes256GcmSiv::new_from_slice(key.expose())
                 .map_err(|_| CryptoError::ProviderFatal("cipher init failed".to_string()))?,
