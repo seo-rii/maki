@@ -432,17 +432,22 @@ fn main() -> ExitCode {
             let inspects = matches!(command, RemoteVolume::Witness);
             match remote_volume(config, command) {
                 // `witness` only reports.
-                Ok(record) if inspects => finish(print_result(&record)),
+                Ok(reported) if inspects => {
+                    let status = finish(print_result(&reported.line));
+                    reported.print_approval();
+                    status
+                }
                 // The others have changed the authority or the backing by
                 // now, and most refuse a retry with the same approval. Like
                 // `volume create`, they report an output error and succeed.
-                Ok(record) => {
-                    if let Err(error) = print_stdout(&record) {
+                Ok(reported) => {
+                    if let Err(error) = print_stdout(&reported.line) {
                         let _ = writeln!(
                             io::stderr().lock(),
                             "warning: volume {verb} completed, but writing its result failed: {error}"
                         );
                     }
+                    reported.print_approval();
                     ExitCode::SUCCESS
                 }
                 Err(error) => fail(error),
@@ -599,9 +604,9 @@ fn ownership_hint(as_root: bool, cfg: &maki_format::config::VolumeConfig) -> Opt
     let arguments: Vec<String> = held.iter().map(|(_, path)| shell_word(path)).collect();
     Some(format!(
         "{} {} entries created owner-only by root; the daemon runs as the maki user and \
-         cannot open them. Run `maki volume create` as that user \
-         (`runuser -u maki -- maki volume create <config.toml>`) or \
-         `chown -R maki:maki {}` before starting the service",
+         cannot open them: run `chown -R maki:maki {}` before starting the service. \
+         To avoid this for the next volume, create its directories for that user and \
+         run `runuser -u maki -- maki volume create <config.toml>`",
         named.join(" and "),
         if held.len() == 1 { "holds" } else { "hold" },
         arguments.join(" ")
@@ -729,13 +734,46 @@ fn approved_record(
     Ok(record)
 }
 
+/// Release the writer session that a takeover or a restore (`completed`)
+/// claimed, and confirm the release by inspecting the authority. The
+/// release is not left to the drop of the backing, which discards its
+/// error: a failure names what completed and why the release failed. The
+/// transition stands either way, so the approval is not given again.
+fn release_and_confirm(
+    backing: maki_backing::RollbackBacking,
+    completed: &str,
+    rpc: &dyn maki_backing::remote_witness::Rpc,
+    before: &maki_backing::remote_witness::Record,
+    restored: bool,
+) -> Result<maki_backing::remote_witness::Record, String> {
+    use maki_backing::Backing as _;
+    // The release itself sends a request the authority did not answer once
+    // more, with the same operation id.
+    let released = backing.release_writer();
+    drop(backing);
+    if let Err(error) = released {
+        return Err(format!(
+            "the {completed} completed, but the release of its writer session at the remote \
+             witness failed: {error}; do not run it again: inspect the authority with \
+             `maki volume witness` and confirm that any active writer is stale before takeover"
+        ));
+    }
+    confirm_released(rpc, before, restored)
+        .map_err(|error| format!("the {completed} completed, but {error}"))
+}
+
 fn confirm_released(
     rpc: &dyn maki_backing::remote_witness::Rpc,
     before: &maki_backing::remote_witness::Record,
     restored: bool,
 ) -> Result<maki_backing::remote_witness::Record, String> {
     use maki_backing::remote_witness::Phase;
-    let after = witness_record(rpc)?;
+    let after = witness_record(rpc).map_err(|error| {
+        format!(
+            "its writer release could not be confirmed: the authority could not be \
+             inspected ({error}); inspect authority before proceeding"
+        )
+    })?;
     let old = before.current.as_ref().ok_or("uninitialized authority")?;
     let current = after
         .current
@@ -751,6 +789,65 @@ fn confirm_released(
         return Err("transition or writer release could not be confirmed; inspect authority before proceeding".into());
     }
     Ok(after)
+}
+
+/// Lower-case hexadecimal, the form an approved root is given in.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The line a remote-volume command reports on stdout, and the values in it
+/// that an approval takes, in the form the approving commands read them.
+struct Reported {
+    line: String,
+    approval: Option<String>,
+}
+
+impl Reported {
+    fn plain(line: String) -> Self {
+        Self {
+            line,
+            approval: None,
+        }
+    }
+
+    /// The authority's record, and its fence, current root and storage
+    /// identity: the JSON prints the root and the identity as arrays of
+    /// numbers, while `takeover` and `restore` take the root in lower-case
+    /// hexadecimal and `resume-enrollment` the identity as a UUID.
+    fn record(record: &maki_backing::remote_witness::Record) -> Result<Self, String> {
+        let root = record
+            .current
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |current| hex(&current.anchor.root));
+        Ok(Self {
+            line: serde_json::to_string(record).map_err(|e| e.to_string())?,
+            approval: Some(format!(
+                "info: fence {}, current root {root}, storage identity {}",
+                record.fence,
+                uuid::Uuid::from_bytes(record.identity)
+            )),
+        })
+    }
+
+    /// The snapshot descriptor, and its root, which `restore` takes.
+    fn snapshot(descriptor: &maki_backing::remote_witness::Descriptor) -> Result<Self, String> {
+        Ok(Self {
+            line: serde_json::to_string(descriptor).map_err(|e| e.to_string())?,
+            approval: Some(format!(
+                "info: snapshot root {}",
+                hex(&descriptor.anchor.root)
+            )),
+        })
+    }
+
+    /// The approval values go to stderr, so that stdout stays the one JSON
+    /// line a script parses.
+    fn print_approval(&self) {
+        if let Some(approval) = &self.approval {
+            diagnostic!("{approval}");
+        }
+    }
 }
 
 enum RemoteVolume<'a> {
@@ -774,9 +871,9 @@ enum RemoteVolume<'a> {
     },
 }
 
-/// Run a remote-volume command and return the line it reports: the
-/// authority's record, the snapshot descriptor or the collection report.
-fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, String> {
+/// Run a remote-volume command and return what it reports: the authority's
+/// record, the snapshot descriptor or the collection report.
+fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, String> {
     use maki_backing::remote_witness::Phase;
     use maki_backing::RollbackBacking;
     use std::path::Path;
@@ -792,25 +889,25 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
         .and_then(|rollback| rollback.remote.as_ref())
         .ok_or("command requires remote rollback protection")?;
     let rpc = maki_nbdkit::daemon::remote_witness_client(remote).map_err(|e| e.to_string())?;
-    let mut line = match command {
-        RemoteVolume::Witness => {
-            serde_json::to_string(&witness_record(rpc.as_ref())?).map_err(|e| e.to_string())?
-        }
+    let mut reported = match command {
+        RemoteVolume::Witness => Reported::record(&witness_record(rpc.as_ref())?)?,
         RemoteVolume::Gc => {
             let report =
                 RollbackBacking::collect_remote(Path::new(&cfg.backing.root), rpc.as_ref())
                     .map_err(|e| e.to_string())?;
-            serde_json::json!({
-                "removed": report.removed,
-                "skipped_live": report.skipped_live,
-                "skipped_unrecognized": report.skipped_unrecognized,
-                "skipped_unreadable": report.skipped_unreadable,
-                "unfinished": report.unfinished,
-                "retained": report.retained,
-                "counts": report.counts,
-                "details_truncated": report.details_truncated,
-            })
-            .to_string()
+            Reported::plain(
+                serde_json::json!({
+                    "removed": report.removed,
+                    "skipped_live": report.skipped_live,
+                    "skipped_unrecognized": report.skipped_unrecognized,
+                    "skipped_unreadable": report.skipped_unreadable,
+                    "unfinished": report.unfinished,
+                    "retained": report.retained,
+                    "counts": report.counts,
+                    "details_truncated": report.details_truncated,
+                })
+                .to_string(),
+            )
         }
         RemoteVolume::ResumeEnrollment {
             fence,
@@ -840,7 +937,7 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             {
                 return Err("enrollment initialized but writer release could not be confirmed; inspect authority before proceeding".into());
             }
-            serde_json::to_string(&after).map_err(|e| e.to_string())?
+            Reported::plain(serde_json::to_string(&after).map_err(|e| e.to_string())?)
         }
         RemoteVolume::Snapshot { directory: target } => {
             RollbackBacking::check_snapshot_destination(target).map_err(|e| e.to_string())?;
@@ -858,7 +955,7 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             maki_backing::remote_witness::write_snapshot_descriptor(target, &descriptor)
                 .map_err(|e| e.to_string())?;
             drop(backing);
-            serde_json::to_string(&descriptor).map_err(|e| e.to_string())?
+            Reported::snapshot(&descriptor)?
         }
         RemoteVolume::Takeover { approval } => {
             let before = approved_record(rpc.as_ref(), &approval)?;
@@ -868,9 +965,8 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
                 &before,
             )
             .map_err(|e| e.to_string())?;
-            drop(backing);
-            let record = confirm_released(rpc.as_ref(), &before, false)?;
-            serde_json::to_string(&record).map_err(|e| e.to_string())?
+            let record = release_and_confirm(backing, "takeover", rpc.as_ref(), &before, false)?;
+            Reported::plain(serde_json::to_string(&record).map_err(|e| e.to_string())?)
         }
         RemoteVolume::Restore {
             directory,
@@ -891,13 +987,12 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
                 &before,
             )
             .map_err(|e| e.to_string())?;
-            drop(backing);
-            let record = confirm_released(rpc.as_ref(), &before, true)?;
-            serde_json::to_string(&record).map_err(|e| e.to_string())?
+            let record = release_and_confirm(backing, "restore", rpc.as_ref(), &before, true)?;
+            Reported::plain(serde_json::to_string(&record).map_err(|e| e.to_string())?)
         }
     };
-    line.push('\n');
-    Ok(line)
+    reported.line.push('\n');
+    Ok(reported)
 }
 
 fn existing_backing(
@@ -1222,10 +1317,21 @@ root = "/nonexistent/maki-ownership-hint"
             "{hint}"
         );
         assert!(!hint.contains("sudo"), "{hint}");
+        // The hint is printed once the volume exists, which a creation run
+        // as the daemon user would refuse: the hand-back is the step to
+        // take, and running the creation as that user only avoids it for
+        // the next volume.
+        let hand_back = "`chown -R maki:maki /nonexistent/maki-ownership-hint`";
         assert!(
-            hint.contains("`chown -R maki:maki /nonexistent/maki-ownership-hint`"),
+            hint.contains(&format!(
+                "cannot open them: run {hand_back} before starting the service"
+            )),
             "{hint}"
         );
+        let next = hint
+            .find("To avoid this for the next volume")
+            .expect("the creation as the daemon user is offered for the next volume");
+        assert!(hint.find(hand_back).is_some_and(|at| at < next), "{hint}");
         assert_eq!(ownership_hint(false, &cfg), None);
     }
 
