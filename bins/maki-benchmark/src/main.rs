@@ -342,8 +342,23 @@ fn main() -> ExitCode {
     } else {
         match runtime.block_on(creation.create_and_attach()) {
             Ok(engine) => Some(engine),
-            // A plain volume may have appeared after the existing-volume probe.
-            Err(DaemonError::Format(FormatError::AlreadyExists(_))) => None,
+            // A plain volume may have appeared after the existing-volume
+            // probe. Creation refuses other roots with the same kind (one
+            // holding files of an earlier volume but no superblock), which
+            // no attach can open: those keep their cause.
+            Err(DaemonError::Format(FormatError::AlreadyExists(refusal))) => {
+                match maki_nbdkit::daemon::volume_layout_present(config) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        diagnostic!("error: cannot create the volume: {refusal}");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(error) => {
+                        diagnostic!("error: cannot open the existing volume: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             Err(error) => {
                 diagnostic!("error: cannot create and attach the volume: {error}");
                 return ExitCode::FAILURE;
