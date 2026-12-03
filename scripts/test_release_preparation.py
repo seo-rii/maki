@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,8 @@ class ReleasePreparationTests(unittest.TestCase):
         shutil.copyfile(SCRIPT, self.repo / "scripts/prepare_release.py")
         shutil.copytree(ROOT / "packaging", self.repo / "packaging")
         shutil.copyfile(ROOT / "CHANGELOG.md", self.repo / "CHANGELOG.md")
+        # The RPM installs the license text, which RHEL does not ship.
+        shutil.copyfile(ROOT / "LICENSE", self.repo / "LICENSE")
         (self.repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
         (self.repo / "Cargo.lock").write_text("# locked fixture\nversion = 3\n")
         self.git("init", "-q")
@@ -130,10 +133,11 @@ class ReleasePreparationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, f"{earlier} must sort below {later}: {result.stderr}")
 
-    def prepare(self, name="candidate", succeeds=True):
+    def prepare(self, name="candidate", succeeds=True, arguments=()):
         output = self.work / name
         result = subprocess.run(
-            [sys.executable, "-B", str(self.repo / "scripts/prepare_release.py"), "--output", str(output)],
+            [sys.executable, "-B", str(self.repo / "scripts/prepare_release.py"), *arguments,
+             "--output", str(output)],
             cwd=self.work,
             env=self.environment,
             capture_output=True,
@@ -182,6 +186,96 @@ class ReleasePreparationTests(unittest.TestCase):
         self.assertNotIn("--features", invocation["args"])
         self.assertNotEqual(pathlib.Path(invocation["cwd"]), self.repo)
         self.assertEqual(invocation["epoch"], self.git("show", "-s", "--format=%ct", "HEAD"))
+
+    def rpm_database(self):
+        # build-rpm.py requires the package that owns each ELF interpreter in
+        # the build host's RPM database, which a Debian test host has not got.
+        # The fixture PATH is private. Use the same tools the availability check found.
+        (self.tools / "rpmbuild").symlink_to(shutil.which("rpmbuild"))
+        real = shlex.quote(shutil.which("rpm"))
+        rpm = self.tools / "rpm"
+        rpm.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = -qf ]; then echo glibc; exit 0; fi\n'
+            f'exec {real} "$@"\n'
+        )
+        rpm.chmod(0o755)
+
+    @unittest.skipUnless(shutil.which("rpm") and shutil.which("rpmbuild"), "RPM candidates need rpm and rpmbuild")
+    def test_rpm_bundle_records_the_build_inputs_the_debian_bundle_records(self):
+        # The release workflow builds both packages with this command, so the
+        # RPM's record answers the same questions as the Debian package's.
+        self.rpm_database()
+        self.environment.update({"RUSTFLAGS": "--cfg rpm_marker", "CC": "clang"})
+        deb, _ = self.prepare("deb")
+        output, _ = self.prepare("rpm", arguments=("--package-format", "rpm"))
+        debian = json.loads((deb / "manifest.json").read_text())
+        manifest = json.loads((output / "manifest.json").read_text())
+        version = self.print_version().stdout.strip()
+        # The fixture binaries are the host's, so the package is the host's RPM architecture.
+        architecture = subprocess.check_output(["rpm", "--eval", "%{_arch}"], text=True).strip()
+        package_name = f"maki-{version}-1.{architecture}.rpm"
+        self.assertEqual(sorted(path.name for path in output.iterdir()),
+                         sorted([package_name, "manifest.json", "SHA256SUMS"]))
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["qualification"], debian["qualification"])
+        self.assertEqual(manifest["workspace_version"], "0.1.0")
+        self.assertEqual(manifest["source"], {"commit": self.commit, "tree": self.git("rev-parse", "HEAD^{tree}"),
+                                              "source_date_epoch": debian["source"]["source_date_epoch"]})
+        self.assertEqual(manifest["build"]["command"], debian["build"]["command"])
+        self.assertEqual(manifest["build"]["compiler_environment"],
+                         {"RUSTC": str(self.tools / "rustc"), "RUSTFLAGS": "--cfg rpm_marker", "CC": "clang"})
+        self.assertEqual(manifest["build"]["cargo_configuration"], [])
+        self.assertEqual(manifest["build"]["package_environment"], {})
+        self.assertEqual(manifest["build_host"]["distribution"], debian["build_host"]["distribution"])
+        self.assertEqual(manifest["build_host"]["architecture"], architecture)
+        self.assertEqual(manifest["build_host"]["rust_target"], "fixture-native-linux-gnu")
+        self.assertIn("dist", manifest["build_host"])
+        for key in ("rustc", "rustc_executable", "cargo"):
+            self.assertEqual(manifest["toolchain"][key], debian["toolchain"][key])
+        self.assertIn("RPM version", manifest["toolchain"]["rpmbuild"])
+        package = output / package_name
+        self.assertEqual(manifest["package"]["filename"], package_name)
+        self.assertEqual(manifest["package"]["version"], version)
+        self.assertEqual(manifest["package"]["release"], "1")
+        self.assertEqual(manifest["package"]["sha256"], hashlib.sha256(package.read_bytes()).hexdigest())
+        self.assertIn("nbdkit-server >= 1.32.5", manifest["package"]["requires"])
+        self.assertIn("glibc", manifest["package"]["requires"])
+        self.assertEqual(sorted(manifest["package"]["conflicts"]), ["nbdkit", "nbdkit-selinux"])
+        header = subprocess.check_output(["rpm", "-qp", "--queryformat", "%{VERSION}", str(package)], text=True)
+        self.assertEqual(header, version)
+        for line in (output / "SHA256SUMS").read_text().splitlines():
+            digest, filename = line.split("  ")
+            self.assertEqual(digest, hashlib.sha256((output / filename).read_bytes()).hexdigest())
+        invocation = json.loads(self.cargo_trace.read_text())
+        self.assertNotEqual(pathlib.Path(invocation["cwd"]), self.repo)
+        self.assertEqual(invocation["epoch"], self.git("show", "-s", "--format=%ct", "HEAD"))
+
+    @unittest.skipUnless(shutil.which("rpm") and shutil.which("rpmbuild"), "RPM candidates need rpm and rpmbuild")
+    def test_rpm_candidate_refuses_the_inputs_a_debian_candidate_refuses(self):
+        self.rpm_database()
+        base = dict(self.environment)
+        for index, (key, value) in enumerate((("CARGO_PROFILE_RELEASE_PANIC", "abort"), ("RUSTC_BOOTSTRAP", "1"))):
+            with self.subTest(key=key):
+                self.environment = base | {key: value}
+                output, result = self.prepare(f"refused-rpm-{index}", succeeds=False,
+                                              arguments=("--package-format", "rpm"))
+                self.assertIn(key, result.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse(self.cargo_trace.exists())
+        self.environment = base
+        (self.work / ".cargo").mkdir()
+        (self.work / ".cargo/config.toml").write_text('[profile.release]\npanic = "abort"\n')
+        output, result = self.prepare("refused-rpm-config", succeeds=False, arguments=("--package-format", "rpm"))
+        self.assertIn("[profile.release]", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(self.cargo_trace.exists())
+
+    def test_an_unknown_package_format_is_refused(self):
+        output, result = self.prepare("refused-format", succeeds=False, arguments=("--package-format", "tar"))
+        self.assertIn("--package-format", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(self.cargo_trace.exists())
 
     def test_candidate_hashes_each_published_artifact_once(self):
         spec = importlib.util.spec_from_file_location("prepare", self.repo / "scripts/prepare_release.py")

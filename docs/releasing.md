@@ -12,6 +12,8 @@ preparation does not install packages, create Git tags, publish a GitHub
 Release, start services, or qualify a production deployment. The release
 workflow builds such a candidate, with an RPM beside it, and publishes it as a
 GitHub pre-release ([publishing a pre-release](#publishing-a-pre-release)).
+The RPM is prepared by the same command with `--package-format rpm`
+([RPM candidates](#rpm-candidates)).
 
 ## Build prerequisites and source boundary
 
@@ -179,6 +181,28 @@ configuration paths before sharing the manifest. Checksums establish bundle cons
 authenticity; a public release additionally needs the chosen signing or
 attestation policy.
 
+### RPM candidates
+
+On a RHEL 9 family build host (Python 3.11, Git, Rust/Cargo 1.94.0, a native
+C toolchain and `rpm-build`), the same command builds an RPM instead:
+
+```bash
+python3.11 -B scripts/prepare_release.py --package-format rpm --output "$candidate_output"
+```
+
+Everything up to the packaging step is the Debian candidate's: the committed
+source is archived and extracted, the inputs in the table above are refused
+or recorded, Cargo builds the extraction with the same command, and the
+output appears only once every step has succeeded. The package is then built
+by [`packaging/rpm/build-rpm.py`](../packaging/rpm/README.md) with its
+automatic requirements, under the source epoch, and the bundle holds the RPM,
+`manifest.json` and `SHA256SUMS`, but no source archive: its manifest names
+the commit, tree and source epoch the Debian bundle's archive records. The
+manifest has the Debian manifest's fields, except that the package records
+the RPM release, `requires` and `conflicts` instead of `depends`, the build
+host also its `%{dist}` tag, the toolchain `rpmbuild` instead of `dpkg-deb`,
+and `package_environment` is empty.
+
 ## Retain the complete deployment inputs
 
 For the first deployment profile, retain one manifest of all installed package
@@ -251,14 +275,15 @@ tag.
   --output dist/deb` builds the [candidate bundle](#prepare-and-inspect)
   (package, source archive, `manifest.json`, `SHA256SUMS`) with Rust 1.94.0,
   and the job checks it with `sha256sum --check`.
-- `rpm`, in a `quay.io/centos/centos:stream9` container: the release binaries,
-  then [`packaging/rpm/build-rpm.py`](../packaging/rpm/README.md) with the same
-  candidate version as the Debian package (rpm 4.16 accepts its `~` and `+`
-  and orders candidates as dpkg does), the commit time as `SOURCE_DATE_EPOCH`,
-  and a `manifest.json` and `SHA256SUMS` from `scripts/release_assets.py
-  rpm-manifest`.
+- `rpm`, in a `quay.io/centos/centos:stream9` container: `python3.11 -B
+  scripts/prepare_release.py --package-format rpm --output dist/rpm` builds
+  the [RPM candidate bundle](#rpm-candidates) (package, `manifest.json`,
+  `SHA256SUMS`) by the same steps, build-input rules and Rust 1.94.0, with
+  the same candidate version as the Debian package (rpm 4.16 accepts its `~`
+  and `+` and orders candidates as dpkg does), and the job checks it with
+  `sha256sum --check`.
 - `publish`, the only job with `contents: write`: checks both bundles against
-  their sums and manifests (one commit, one version), copies the assets under
+  their sums and manifests (one commit, one source tree, one version), copies the assets under
   release names, writes one `SHA256SUMS` over them and renders the notes from
   [`.github/release-notes.md`](../.github/release-notes.md). It then creates a
   draft pre-release and records the release ID returned by GitHub. It uploads
@@ -382,7 +407,9 @@ checkout (unpacked alone or below another repository), the rebuild block of
 this page from a source archive and its manifest, output preservation,
 source-link refusal, intermediate build isolation,
 compiler selection, refused and recorded build inputs and failure cleanup
-without rebuilding the Rust workspace.
+without rebuilding the Rust workspace; where `rpm` and `rpmbuild` exist, also
+that an RPM candidate refuses the same inputs and records the Debian
+candidate's provenance.
 The Linux PR job runs it;
 successful contract tests are not a full candidate-build or installation result.
 `scripts/test_release_workflow_validation.py` checks the release workflow's

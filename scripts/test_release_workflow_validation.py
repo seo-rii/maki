@@ -3,9 +3,9 @@
 It is run by hand from main and publishes only a release candidate,
 v<workspace version>-rc.<n>, as a GitHub pre-release; it refuses before
 building a tag or ref it must not publish; only its publish job may write;
-the Debian bundle comes from prepare_release.py in Debian 12 and the RPM
-from build-rpm.py in CentOS Stream 9, both from the dispatched commit with
-its whole history; every asset is checked against SHA-256 sums; the release
+both bundles come from prepare_release.py, the Debian one in Debian 12 and
+the RPM in CentOS Stream 9, both from the dispatched commit with its whole
+history; every asset is checked against SHA-256 sums; the release
 is created as a draft with the runner's gh and published only once every
 asset is there, so a failure leaves no tag; and the notes say what each
 asset is, that nothing is signed and that the release is not qualified.
@@ -20,7 +20,6 @@ import os
 import pathlib
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -32,10 +31,9 @@ WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 HELPER = ROOT / "scripts" / "release_assets.py"
 TEMPLATE = ROOT / ".github" / "release-notes.md"
-RPM_BUILDER = ROOT / "packaging" / "rpm" / "build-rpm.py"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
-VERSION = "0.1.0~rc+rev7.git0123456789ab"
+TREE = "0011223344556677889900112233445566778899"
 REPOSITORY = "seo-rii/maki"
 ALLOWED_ACTIONS = {"actions/checkout", "actions/upload-artifact", "actions/download-artifact"}
 TOOLCHAIN = "dtolnay/rust-toolchain"
@@ -205,19 +203,25 @@ class Workflow(unittest.TestCase):
         for line in ("name: deb", "path: dist/deb", "if-no-files-found: error"):
             self.assertIn(f"          {line}\n", upload)
 
-    def test_rpm_job_packages_the_same_candidate_version(self):
-        build = run_script(self.step("rpm", "packaged binaries"))
-        self.assertIn('cargo build --release --locked --target "$host" -p maki -p maki-attach -p maki-check '
-                      '-p maki-nbdkit\n', build)
-        bundle = run_script(self.step("rpm", "RPM bundle"))
-        self.assertIn('version="$(python3.11 -B scripts/prepare_release.py --print-version)"\n', bundle)
-        self.assertIn('SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 -B packaging/rpm/build-rpm.py', bundle)
-        builder = bundle.split("packaging/rpm/build-rpm.py", 1)[1].split("\n\n", 1)[0]
-        self.assertIn('--version "$version"', builder)
-        self.assertIn('--release-dir "target/$host/release"', builder)
-        self.assertNotIn("--no-autoreq", bundle, "the published RPM keeps its native requirements")
-        self.assertIn('python3 -B scripts/release_assets.py rpm-manifest --package "$package" --version "$version"',
-                      bundle)
+    def test_rpm_job_builds_its_bundle_with_the_candidate_command(self):
+        # The RPM is built by the command that builds the Debian bundle, so it
+        # follows the same build-input rules and records the same provenance.
+        install = run_script(self.step("rpm", "build dependencies"))
+        for package in ("gcc", "git-core", "python3.11", "rpm-build"):
+            self.assertRegex(install, rf"(?<![\w.-]){re.escape(package)}(?![\w.-])")
+        names = [name for name, step in steps(self.jobs["rpm"]) if "run:" in step]
+        self.assertEqual(names, ["build dependencies", "root in the runner-owned workspace",
+                                 "release candidate bundle", "verify the bundle"])
+        bundle = run_script(self.step("rpm", "release candidate bundle"))
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"\n', bundle)
+        self.assertIn("python3.11 -B scripts/prepare_release.py --package-format rpm --output dist/rpm\n", bundle)
+        for name, step in steps(self.jobs["rpm"]):
+            with self.subTest(step=name):
+                for bypass in ("cargo ", "build-rpm.py", "release_assets.py", "SOURCE_DATE_EPOCH"):
+                    self.assertNotIn(bypass, step)
+        deb = run_script(self.step("deb", "release candidate bundle"))
+        self.assertEqual(bundle.replace("python3.11 ", "python3 ").replace(" --package-format rpm", "")
+                         .replace("dist/rpm", "dist/deb"), deb)
         verify = run_script(self.step("rpm", "verify the bundle"))
         self.assertIn("(cd dist/rpm && sha256sum --check --strict SHA256SUMS)\n", verify)
         upload = self.step("rpm", "actions/upload-artifact")
@@ -610,7 +614,7 @@ class Assembly(unittest.TestCase):
         self.rpm_files = {self.rpm_name: b"rpm package\n"}
         self.deb_manifest = {
             "workspace_version": "0.1.0",
-            "source": {"commit": self.commit, "filename": self.source_name,
+            "source": {"commit": self.commit, "tree": TREE, "filename": self.source_name,
                        "sha256": hashlib.sha256(b"source archive\n").hexdigest()},
             "build_host": {"distribution": {"id": "debian", "version_id": "12", "version_codename": "bookworm"},
                            "architecture": "amd64"},
@@ -618,7 +622,7 @@ class Assembly(unittest.TestCase):
                         "sha256": hashlib.sha256(self.deb_files[self.deb_name]).hexdigest()},
         }
         self.rpm_manifest = {
-            "source": {"commit": self.commit},
+            "source": {"commit": self.commit, "tree": TREE},
             "build_host": {"distribution": {"id": "centos", "version_id": "9", "name": "CentOS Stream"},
                            "dist": ".el9", "architecture": "x86_64"},
             "package": {"filename": self.rpm_name, "version": self.version, "release": "1",
@@ -743,6 +747,8 @@ class Assembly(unittest.TestCase):
         cases = {
             "tampered package": None,
             "other commit": lambda: self.rpm_manifest["source"].__setitem__("commit", OTHER),
+            "other tree": lambda: self.rpm_manifest["source"].__setitem__("tree", OTHER),
+            "no tree": lambda: self.rpm_manifest["source"].pop("tree"),
             "other version": lambda: self.rpm_manifest["package"].__setitem__("version", self.version + ".1"),
             "other workspace version": lambda: self.deb_manifest.__setitem__("workspace_version", "0.2.0"),
             "extra file": lambda: self.deb_files.__setitem__("notes.txt", b"extra\n"),
@@ -944,108 +950,6 @@ class ReleaseState(unittest.TestCase):
                 view.write_text(json.dumps({"assets": listed}))
                 result = helper("uploaded", "--view", str(view), "--assets", str(assets))
                 self.assertEqual(result.returncode == 0, accepted, result.stderr)
-
-
-class RpmManifest(unittest.TestCase):
-    """Builds a fixture RPM: needs rpm and rpmbuild, as scripts/test_rpm_package.py does."""
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.work = pathlib.Path(temporary.name)
-        release = self.work / "release"
-        release.mkdir()
-        ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
-        for name in ("maki", "maki-attach", "maki-check", "libmaki_nbdkit.so"):
-            e_type = 3 if name.endswith(".so") else 2
-            header = struct.pack("<HHIQQQIHHHHHH", e_type, 0x3E, 1, 0x1000, 0, 0, 0, 64, 56, 0, 64, 0, 0)
-            (release / name).write_bytes(ident + header)
-        self.bundle = self.work / "bundle"
-        self.bundle.mkdir()
-        self.package = self.bundle / f"maki-{VERSION}-1.x86_64.rpm"
-        subprocess.run([sys.executable, "-B", str(RPM_BUILDER), "--release-dir", str(release), "--version", VERSION,
-                        "--architecture", "x86_64", "--output", str(self.package), "--no-autoreq"],
-                       env=dict(os.environ, SOURCE_DATE_EPOCH="1789689600"), check=True, capture_output=True)
-        tools = self.work / "bin"
-        tools.mkdir()
-        for name, output in (("rustc", "rustc 1.94.0 (fixture)\nhost: x86_64-unknown-linux-gnu"),
-                             ("cargo", "cargo 1.94.0 (fixture)")):
-            (tools / name).write_text(f"#!/bin/sh\nprintf '%s\\n' '{output}'\n")
-            (tools / name).chmod(0o755)
-        self.environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
-
-    def manifest(self, version=VERSION, commit=COMMIT):
-        return helper("rpm-manifest", "--package", str(self.package), "--version", version, "--commit", commit,
-                      environment=self.environment)
-
-    def test_metadata_names_cannot_overwrite_the_input(self):
-        original = self.package
-        digest = sha256(original)
-        for name in ("manifest.json", "SHA256SUMS"):
-            self.package = original.rename(self.bundle / name)
-            result = self.manifest()
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(sha256(self.package), digest)
-            self.package.rename(original)
-
-    def test_a_symlinked_rpm_is_refused_without_creating_a_manifest(self):
-        source = self.bundle.parent / "source.rpm"
-        self.package.rename(source)
-        self.package.symlink_to(source)
-        result = self.manifest()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not a regular file", result.stderr)
-        self.assertFalse((self.bundle / "manifest.json").exists())
-        self.assertFalse((self.bundle / "SHA256SUMS").exists())
-
-    def test_the_bundle_records_the_package_and_checks_out(self):
-        result = self.manifest()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sorted(path.name for path in self.bundle.iterdir()),
-                         sorted([self.package.name, "manifest.json", "SHA256SUMS"]))
-        manifest = json.loads((self.bundle / "manifest.json").read_text())
-        self.assertEqual(manifest["source"], {"commit": COMMIT})
-        self.assertEqual(manifest["package"]["filename"], self.package.name)
-        self.assertEqual(manifest["package"]["version"], VERSION)
-        self.assertEqual(manifest["package"]["release"], "1")
-        self.assertEqual(manifest["package"]["sha256"], sha256(self.package))
-        self.assertIn("nbdkit-server >= 1.32.5", manifest["package"]["requires"])
-        self.assertEqual(sorted(manifest["package"]["conflicts"]), ["nbdkit", "nbdkit-selinux"])
-        self.assertEqual(manifest["build_host"]["architecture"], "x86_64")
-        self.assertIn("rustc 1.94.0", manifest["toolchain"]["rustc"])
-        if shutil.which("sha256sum"):
-            check = subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS"], cwd=self.bundle,
-                                   capture_output=True, text=True)
-            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-
-    def test_an_error_publishing_checksums_leaves_the_bundle_retryable(self):
-        import runpy
-        from unittest.mock import patch
-        rpm_manifest = runpy.run_path(str(HELPER))["rpm_manifest"]
-
-        original = pathlib.Path.open
-
-        def opening(path, *args, **kwargs):
-            if path.name == "SHA256SUMS" and args[:1] == ("x",):
-                raise OSError("disk full")
-            return original(path, *args, **kwargs)
-
-        with patch.dict(os.environ, self.environment), patch.object(pathlib.Path, "open", opening):
-            with self.assertRaisesRegex(OSError, "disk full"):
-                rpm_manifest(self.package, VERSION, COMMIT)
-        self.assertEqual(list(self.bundle.iterdir()), [self.package])
-        self.assertEqual(self.manifest().returncode, 0)
-
-    def test_a_mismatched_version_a_short_commit_or_a_crowded_directory_is_refused(self):
-        for arguments in ({"version": VERSION + ".1"}, {"commit": COMMIT[:12]}):
-            with self.subTest(arguments=arguments):
-                result = self.manifest(**arguments)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse((self.bundle / "manifest.json").exists())
-        (self.bundle / "stray").write_text("x")
-        result = self.manifest()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("only the RPM", result.stderr)
 
 
 class Documentation(unittest.TestCase):

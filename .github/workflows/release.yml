@@ -104,13 +104,16 @@ jobs:
           retention-days: 7
 
   rpm:
+    # The same candidate command as the deb job, with the RPM builder: the
+    # package follows the same build-input rules and its manifest records
+    # the same provenance (docs/releasing.md).
     needs: check
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     timeout-minutes: 90
     steps:
-      # python3.11 for prepare_release.py --print-version (tomllib); the RPM
-      # builder runs on RHEL 9's python3 (3.9).
+      # python3.11 for prepare_release.py (tomllib), which also runs the RPM
+      # builder; rpm-build for rpmbuild.
       - name: build dependencies
         run: |
           dnf install -y -q --setopt=install_weak_deps=False \
@@ -124,27 +127,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
-      - name: packaged binaries
-        run: |
-          set -euo pipefail
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          cargo build --release --locked --target "$host" -p maki -p maki-attach -p maki-check -p maki-nbdkit
       # The RPM carries the Debian package's candidate version unchanged:
       # rpm 4.16 accepts '~' and '+' and orders candidates as dpkg does.
-      - name: RPM bundle
+      - name: release candidate bundle
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          version="$(python3.11 -B scripts/prepare_release.py --print-version)"
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          arch="$(rpm --eval '%{_arch}')"
-          package="dist/rpm/maki-$version-1.$arch.rpm"
-          mkdir -p dist/rpm
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" python3 -B packaging/rpm/build-rpm.py \
-            --release-dir "target/$host/release" --version "$version" --architecture "$arch" \
-            --output "$package"
-          python3 -B scripts/release_assets.py rpm-manifest --package "$package" --version "$version" \
-            --commit "$GITHUB_SHA"
+          python3.11 -B scripts/prepare_release.py --package-format rpm --output dist/rpm
       - name: verify the bundle
         run: |
           set -euo pipefail

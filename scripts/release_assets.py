@@ -2,15 +2,15 @@
 """Checks and assembly for the release workflow (.github/workflows/release.yml).
 
 check-tag      refuse a tag or ref the workflow must not publish
-rpm-manifest   write manifest.json and SHA256SUMS beside a built RPM
 assemble       verify both bundles, give the assets their release names,
                write the combined SHA256SUMS and render the release notes
 state          report whether a release (draft, pre-release, release) and a tag exist
 uploaded       compare the draft's uploaded assets with the local ones
 
-Requires Python 3.11 for check-tag and assemble, which read Cargo.toml.
-The remaining commands, including rpm-manifest on RHEL 9, run on Python 3.9.
-All commands use only the standard library.
+Both bundles are written by scripts/prepare_release.py (--package-format
+deb or rpm). Requires Python 3.11 for check-tag and assemble, which read
+Cargo.toml; the remaining commands run on Python 3.9. All commands use only
+the standard library.
 """
 
 import argparse
@@ -118,60 +118,8 @@ def load_manifest(bundle, digest):
         fail(f"cannot read {bundle / 'manifest.json'}: {error}")
 
 
-def os_release():
-    fields = {}
-    for line in pathlib.Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
-        key, separator, value = line.partition("=")
-        if separator and key in ("ID", "VERSION_ID", "NAME", "PRETTY_NAME"):
-            fields[key.lower()] = value.strip().strip('"')
-    return fields
-
-
 def output_of(command):
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def rpm_manifest(package, version, commit):
-    """manifest.json and SHA256SUMS for the RPM bundle (the RPM's own directory)."""
-    if not COMMIT.fullmatch(commit):
-        fail(f"{commit!r} is not a full commit id")
-    if not package.is_file() or package.is_symlink():
-        fail(f"{package} is not a regular file")
-    if package.suffix != ".rpm":
-        fail(f"RPM package name must end in .rpm: {package.name}")
-    bundle = package.parent
-    others = sorted(path.name for path in bundle.iterdir() if path != package)
-    if others:
-        fail(f"{bundle} must hold only the RPM, found {others}")
-    header = output_of(["rpm", "-qp", "--queryformat",
-                        "%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n", str(package)]).splitlines()
-    if header[0] != "maki" or header[1] != version:
-        fail(f"{package.name} is {header[0]} {header[1]}, not maki {version}")
-    rustc = output_of(["rustc", "-vV"])
-    manifest = {
-        "schema_version": 1,
-        "qualification": "candidate-only; production approval remains separate",
-        "source": {"commit": commit},
-        "build_host": {"distribution": os_release(), "dist": output_of(["rpm", "--eval", "%{?dist}"]),
-                       "architecture": header[3]},
-        "toolchain": {"rustc": rustc, "cargo": output_of(["cargo", "--version"]),
-                      "rpmbuild": output_of(["rpmbuild", "--version"])},
-        "package": {"filename": package.name, "version": header[1], "release": header[2],
-                    "sha256": sha256(package),
-                    "requires": output_of(["rpm", "-qp", "--requires", str(package)]).splitlines(),
-                    "conflicts": output_of(["rpm", "-qp", "--conflicts", str(package)]).splitlines()},
-    }
-    manifest_path = bundle / "manifest.json"
-    sums = bundle / "SHA256SUMS"
-    with ExitStack() as rollback:
-        with manifest_path.open("x", encoding="utf-8") as report:
-            rollback.callback(manifest_path.unlink)
-            report.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        hashes = {package.name: manifest["package"]["sha256"], manifest_path.name: sha256(manifest_path)}
-        with sums.open("x", encoding="utf-8") as listing:
-            rollback.callback(sums.unlink)
-            listing.writelines(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
-        rollback.pop_all()
 
 
 def revision_count(checkout, commit):
@@ -222,6 +170,7 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
         checks = [
             (deb_manifest["source"]["commit"], commit, "the Debian bundle's commit"),
             (rpm_manifest_["source"]["commit"], commit, "the RPM bundle's commit"),
+            (rpm_manifest_["source"]["tree"], deb_manifest["source"]["tree"], "the RPM bundle's source tree"),
             (deb_manifest["workspace_version"], version, "the Debian bundle's workspace version"),
             (rpm_manifest_["package"]["version"], package_version, "the RPM's version"),
             (deb_manifest["package"]["filename"], deb, "the Debian package's file name"),
@@ -421,10 +370,6 @@ def main():
     check.add_argument("--tag", required=True)
     check.add_argument("--ref", required=True)
     check.add_argument("--cargo-toml", type=pathlib.Path, default=ROOT / "Cargo.toml")
-    manifest = commands.add_parser("rpm-manifest")
-    manifest.add_argument("--package", required=True, type=pathlib.Path)
-    manifest.add_argument("--version", required=True)
-    manifest.add_argument("--commit", required=True)
     build = commands.add_parser("assemble")
     for name in ("--tag", "--commit", "--repository"):
         build.add_argument(name, required=True)
@@ -443,8 +388,6 @@ def main():
         version, candidate = check_tag(args.tag, args.ref, args.cargo_toml)
         print(f"workspace_version={version}")
         print(f"release_candidate={candidate}")
-    elif args.command == "rpm-manifest":
-        rpm_manifest(args.package, args.version, args.commit)
     elif args.command == "assemble":
         assemble(args.tag, args.commit, args.repository, args.deb_bundle, args.rpm_bundle,
                  args.template, args.output, args.notes, args.cargo_toml)

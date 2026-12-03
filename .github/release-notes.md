@@ -15,7 +15,7 @@ Use it on disposable hosts.
 | `$rpm` | RPM package for $rpm_platform; package version `$version-$rpm_release` |
 | `$source` | The exact committed source of `$commit` (including `Cargo.lock`) that both packages were built from |
 | `$deb_manifest` | Build record of the Debian package: commit, build distribution, toolchain, build command, dependencies and hashes |
-| `$rpm_manifest` | Build record of the RPM: commit, build distribution, toolchain, requirements and hash |
+| `$rpm_manifest` | Build record of the RPM: commit, build distribution, toolchain, build command, requirements and hash |
 | `SHA256SUMS` | SHA-256 of every asset above |
 
 Both packages carry the candidate version `$version`

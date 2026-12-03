@@ -22,6 +22,12 @@ python3 packaging/rpm/build-rpm.py \
 does: descendants sort higher and candidates sort below the final workspace
 version. `--release` (default `1`) is the RPM release.
 
+For a reviewable candidate with source provenance, host metadata and
+checksums, use the release preparation command with `--package-format rpm`
+([RPM candidates](../../docs/releasing.md#rpm-candidates)), as the release
+workflow does. It builds from committed source and runs this builder with its
+automatic requirements.
+
 ## What the package installs
 
 The same files, owners and modes as the [Debian package](../debian/README.md),
