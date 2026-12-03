@@ -166,6 +166,10 @@ fn oracle_budget_is_rejected_before_backing_creation() {
         raw.replace(
             "max_virtual_size = \"1MiB\"",
             "max_virtual_size = \"64GiB\"",
+        )
+        .replace(
+            "shard_logical_size = \"64KiB\"",
+            "shard_logical_size = \"1MiB\"",
         ),
     )
     .unwrap();
