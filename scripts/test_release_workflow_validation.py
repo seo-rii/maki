@@ -277,7 +277,7 @@ if path == prefix + "releases" and method == "POST":
     assert options["make_latest"] == "false" and options["body"] == "@dist/notes.md"
     state["releases"].append({"id": 71, "tag_name": tag, "draft": options["draft"] == "true",
                               "prerelease": options["prerelease"] == "true",
-                              "target": options["target_commitish"], "assets": []})
+                              "target": options["target_commitish"], "target_commitish": options["target_commitish"], "assets": []})
     save()
     print("71\thttps://uploads.github.test/releases/71/assets")
 elif path.startswith("https://uploads.github.test/releases/71/assets?name="):
@@ -296,6 +296,9 @@ elif path.startswith("https://uploads.github.test/releases/71/assets?name="):
 elif path == prefix + "releases/71":
     release = next(r for r in state["releases"] if r.get("id") == 71)
     if method == "GET":
+        if state.get("fail") == "retagged" and "--jq" not in args:
+            release.update(tag_name="v0.1.0", prerelease=False)
+            save()
         print(json.dumps(release["draft"] if "--jq" in args else release))
         if "--jq" in args and state.get("fail") == "concurrent-publication":
             # A maintainer publishes this exact draft after GitHub answers the status read.
@@ -304,7 +307,8 @@ elif path == prefix + "releases/71":
                                   "object": {"sha": release["target"], "type": "commit"}})
             save()
     elif method == "PATCH":
-        assert "draft=false" in args
+        assert {"draft=false", "prerelease=true", "make_latest=false",
+                "tag_name=" + os.environ["TAG"], "target_commitish=" + os.environ["GITHUB_SHA"]} <= set(args)
         release["draft"] = False
         sha = OTHER if state.get("fail") == "wrong-tag" else release["target"]
         state["refs"].append({"ref": f"refs/tags/{release['tag_name']}", "object": {"sha": sha, "type": "commit"}})
@@ -408,6 +412,13 @@ else:
         self.assertEqual((release["draft"], release["prerelease"]), (False, True))
         self.assertIn({"ref": "refs/tags/v0.1.0-rc.1", "object": {"sha": COMMIT, "type": "commit"}}, state["refs"])
 
+    def test_a_retagged_draft_is_left_unpublished(self):
+        self.github(fail="retagged")
+        result, _ = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.published()["releases"][0]["draft"])
+        self.assertFalse(any("PATCH" in call for call in self.gh_calls()))
+
     def test_a_taken_tag_or_release_is_refused_before_anything_is_created(self):
         for name, releases, refs in (
             ("published", [{"tag_name": "v0.1.0-rc.1", "draft": False, "prerelease": True}], []),
@@ -467,7 +478,8 @@ else:
         self.github(fail="api-after-publication")
         result, cleanup = self.publish()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(["api", f"repos/{REPOSITORY}/releases/71", "--method", "PATCH", "-F", "draft=false", "--silent"], self.gh_calls())
+        self.assertTrue(any(call[:4] == ["api", f"repos/{REPOSITORY}/releases/71", "--method", "PATCH"]
+                            and "draft=false" in call for call in self.gh_calls()))
         self.assertFalse([call for call in self.gh_calls() if "DELETE" in call])
         self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
         self.assertIn("Could not read what is left for v0.1.0-rc.1", self.summary.read_text())
