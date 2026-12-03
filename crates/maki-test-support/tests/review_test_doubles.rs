@@ -484,3 +484,99 @@ fn fake_decrypt_applies_batch_shape_faults() {
         );
     }
 }
+
+/// The crash model's file inherited `BackingFile::allocate_range`'s default,
+/// a length check and a `set_len` taken under two separate locks: a write
+/// that extended the file past the reserved end between the two was cut back
+/// to it. `MemBacking` makes the allocation atomic for this reason
+/// (`short_allocation_preserves_concurrent_longer_writes` in maki-backing),
+/// and so does the crash model now.
+#[test]
+fn crash_model_allocation_preserves_concurrent_longer_writes() {
+    use std::sync::Barrier;
+
+    let backing = CrashableBacking::new();
+    let reserving = backing.open("shared", true).unwrap();
+    let writing = backing.open("shared", false).unwrap();
+    let start = Barrier::new(3);
+    let finish = Barrier::new(3);
+    const ROUNDS: usize = 8192;
+    let mut lost = 0;
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..ROUNDS {
+                start.wait();
+                reserving.allocate_range(0, 4).unwrap();
+                finish.wait();
+            }
+        });
+        threads.spawn(|| {
+            for _ in 0..ROUNDS {
+                start.wait();
+                writing.write_at(8, b"written").unwrap();
+                finish.wait();
+            }
+        });
+        for _ in 0..ROUNDS {
+            writing.set_len(0).unwrap();
+            start.wait();
+            finish.wait();
+            let mut bytes = [0; 7];
+            if writing.read_at(8, &mut bytes).is_err() || bytes != *b"written" {
+                lost += 1;
+            }
+        }
+    });
+    assert_eq!(
+        lost, 0,
+        "a successful allocation truncated a concurrent write"
+    );
+}
+
+/// The crash model's allocation keeps the default's other answers: a
+/// zero-length range and a range that ends below the file change nothing,
+/// an overflowing range is invalid input, and a growing one is a `set_len`
+/// for the fault hook, as before.
+#[test]
+fn crash_model_allocation_grows_only_and_is_seen_as_a_length_change() {
+    use maki_test_support::crash_backing::FaultOp;
+
+    let backing = CrashableBacking::new();
+    let file = backing.open("data", true).unwrap();
+    file.write_at(0, b"0123456789").unwrap();
+    file.allocate_range(4, 0).unwrap();
+    file.allocate_range(0, 4).unwrap();
+    assert_eq!(file.len().unwrap(), 10);
+    assert_eq!(
+        file.allocate_range(u64::MAX, 2).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    backing.set_fault_hook(Some(Arc::new(|op: &FaultOp| match op {
+        FaultOp::SetLen { len: 16, .. } => Some(std::io::Error::other("injected")),
+        _ => None,
+    })));
+    assert_eq!(
+        file.allocate_range(8, 8).unwrap_err().to_string(),
+        "injected"
+    );
+    assert_eq!(file.len().unwrap(), 10);
+    backing.set_fault_hook(None);
+    file.allocate_range(8, 8).unwrap();
+    assert_eq!(file.len().unwrap(), 16);
+    let mut bytes = [0xff; 16];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"0123456789\0\0\0\0\0\0");
+}
+
+/// A held lock in the crash model names the lock file, as the real backings
+/// do, rather than calling every lock a volume's.
+#[test]
+fn crash_model_names_a_held_lock_file() {
+    let backing = CrashableBacking::new();
+    let _first = backing.try_lock("remote.lock").unwrap();
+    let error = backing.try_lock("remote.lock").err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    let text = error.to_string();
+    assert!(text.contains("remote.lock"), "{text}");
+    assert!(!text.contains("VOLUME_ALREADY_ATTACHED"), "{text}");
+}
