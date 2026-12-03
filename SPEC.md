@@ -1752,7 +1752,10 @@ reclamation but MUST NOT weaken an accepted root's freshness guarantee.
 Older envelope-v1-only binaries reject v2. Current writable recovery MUST refuse
 v1 before changing recovery metadata; acquiring or creating the advisory lock
 may happen first. Read-only checks MAY inspect v1 with an explicit warning that
-its missing horizon cannot be reconstructed. No automatic in-place upgrade is
+its missing horizon cannot be reconstructed; a deep check of a v1 volume that
+finds no error MUST NOT report it `clean`, `recoverable` or `unproven`: its
+verdict is `legacy`, since every attach refuses it until it is migrated. No
+automatic in-place upgrade is
 provided: preserve the source and perform a verified data migration as described
 in [Durable recovery and migration](docs/durable-recovery.md).
 
@@ -2232,7 +2235,8 @@ when the lock file is missing. A read-only check proves less than the same
 read followed by recovery: what it reads may exist only in the page cache,
 and none of the rewrites, syncs and repairs above can be made. It MUST say
 so, MUST NOT report the volume `clean` or `recoverable` (its verdict is
-`unproven`, or `unrecoverable` when it finds damage), and MUST report the
+`unproven`, `legacy` for an envelope-v1 volume, or `unrecoverable` when it
+finds damage), and MUST report the
 records recovery would replay and the journal repairs it would make as
 warnings.
 

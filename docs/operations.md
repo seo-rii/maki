@@ -291,7 +291,7 @@ segments written before the setting was lowered stay readable. Its
 limit changes the verdict; a value outside 1 byte to 1 GiB, which would lift
 the bound, is refused as invalid usage (status 2).
 
-A deep check that runs to its end states one of three verdicts as an
+A deep check that runs to its end states one of four verdicts as an
 `info: deep check verdict:` line, printed before any `warning:` and `ERROR:`
 lines; the report ends with `check passed` or `check FAILED`. One that stops
 early prints no verdict line: when the root holds no superblock file, the
@@ -302,13 +302,14 @@ reading (an I/O error, or a remote witness whose record changed meanwhile)
 prints only an `error:` line on stderr. Both exit with status 1. The verdict
 describes the volume: a
 configuration mismatch (above) fails the check whatever the verdict says. A
-check of a backing root it may not write states a fourth, `unproven`, in place
+check of a backing root it may not write states a fifth, `unproven`, in place
 of `clean` and `recoverable` ([below](#checking-a-backing-that-cannot-be-written)).
 
 | `deep check verdict:` | Meaning | Operator action |
 |---|---|---|
 | `clean` | Every allocated slot reads back, and every unlisted slot is a hole or holds a valid header for its unit over ciphertext that matches the header's checksum; ordinary replay of the journal is all the next attach does | None |
 | `recoverable` | Some slot payloads are damaged, but each such unit has a validated journal record newer than the checkpoint, so recovery rewrites (or discards) the slot before the volume is exposed. The report lists them as `warning: slot: recoverable: …` and `check passed` | Attach normally; re-run the deep check afterwards and expect `clean` |
+| `legacy` | No error was found, but the volume is in the superblock envelope v1 of an earlier release (the report's `warning: legacy v1 volume:` line), which every attach of this build refuses, writable or not, however intact it reads. A read-only check states it too, in place of `unproven` | Migrate it as [durable recovery](durable-recovery.md) describes; do not attach it or edit its version bytes |
 | `unrecoverable` | A slot is damaged and no journal record can repair it (the unit reads EIO at runtime), or checkpoint, canary or journal metadata failed validation in a way attach refuses. These are `ERROR:` lines and `check FAILED` | Restore from backup or migrate the database; do not edit format bytes |
 
 A key canary with no valid copy is reported as `key canary: absent` or, when
@@ -370,7 +371,8 @@ writeback, or a process that stopped before its sync, leaves bytes there that
 the disk does not hold). Therefore:
 
 - the deep verdict is `unproven` where a writable check would say `clean` or
-  `recoverable`; an `ERROR:` still makes it `unrecoverable`;
+  `recoverable` (`legacy` for an envelope-v1 volume, as a writable check
+  says); an `ERROR:` still makes it `unrecoverable`;
 - records newer than the checkpoint, which recovery would replay, and the
   journal repairs it would make (a torn tail to truncate, an unfinished
   segment to discard) are `warning:` lines, not `info:` lines;
@@ -384,7 +386,7 @@ the disk does not hold). Therefore:
   was read, and the exit status is the same as for a writable check: zero
   with `unproven`, so a script that gates on the exit status alone does not
   learn that the volume is `clean` (nor does it from a writable
-  `recoverable`); read the verdict line.
+  `recoverable` or from `legacy`); read the verdict line.
 
 | `deep check verdict:` | Meaning | Operator action |
 |---|---|---|
@@ -643,7 +645,7 @@ Events that matter operationally:
 | `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary (at most one line a second, counting the ones suppressed); `maki-attach` rollback halted (attach record kept) |
 | `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
-| `DEBUG` | free-space query failures, control session lifecycle |
+| `DEBUG` | free-space query failures after the first (the first failure after a query that answered is a `WARN` naming the error), control session lifecycle |
 
 `MAKI_LOG` selects the threshold with comma-separated
 `tracing_subscriber::EnvFilter` directives, for example `MAKI_LOG=warn` or
@@ -1838,6 +1840,20 @@ unsuccessful outcomes; explicit journal-sync time is separate. See
 Do not add unit indexes, LBAs, request IDs, or other high-cardinality values as
 metric labels.
 
+Writes and trims that admission refuses with ENOSPC are counted by cause:
+`maki_write_refusals_reserve_total` (free space below the emergency reserve,
+checkpoint headroom and append), `maki_write_refusals_space_unknown_total`
+(the reserve is enabled and the backing has no reading or its query failed),
+`maki_write_refusals_journal_limit_total` and
+`maki_write_refusals_overlay_limit_total` (the journal hard limit or overlay
+bound still exceeded after an inline checkpoint). `maki_inline_reclaims_total`
+counts the checkpoints a write ran inline at the journal or overlay bound, and
+`maki_reclaim_queue_waits_total` the times a write waited behind another
+one's inline reclaim; both rising steadily mean the worker's watermarks are
+too high or its checkpoints too slow. A refusal below the reserve also wakes
+the worker, whose pass `maki_checkpoints_total` counts even when it has
+nothing to apply.
+
 `maki_checkpoint_lag_bytes` counts durable journal records newer than the
 published checkpoint, in bytes including record headers. Repeated writes to
 one unit count once per journal record. A TRIM tombstone counts its header.
@@ -1929,7 +1945,10 @@ calls.
   segment-header footprint of the write, or when that write would exceed
   `backing.journal_max_bytes` even after an inline checkpoint. An unavailable
   or failed free-space query also fails closed while the emergency reserve is
-  enabled. A zero emergency reserve disables this admission check while the
+  enabled; the refusal says which (`the backing reports no free-space reading`,
+  or `free-space query failed:` with the query's error), and `maki status`
+  shows the last query's error as `backing_free_space_error` until a query
+  answers again. A zero emergency reserve disables this admission check while the
   checkpoint reserve still controls the worker. Admission
   refreshes the observation; that threshold check alone does not reserve
   storage. After admission, the Linux file backing uses `posix_fallocate` for

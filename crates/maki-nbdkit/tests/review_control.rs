@@ -116,6 +116,24 @@ mode = \"read\"
     let metrics = client.call("metrics", None, Value::Null);
     assert_eq!(metrics["data"]["maki_volume_state"], json!(1));
     assert!(metrics["data"]["maki_checkpoints_total"].as_u64().unwrap() >= 1);
+    // Write refusals by cause and admission's inline reclaims are counters
+    // from attach on, zero while nothing was refused or reclaimed.
+    for counter in [
+        "maki_write_refusals_reserve_total",
+        "maki_write_refusals_space_unknown_total",
+        "maki_write_refusals_journal_limit_total",
+        "maki_write_refusals_overlay_limit_total",
+        "maki_inline_reclaims_total",
+        "maki_reclaim_queue_waits_total",
+    ] {
+        assert_eq!(metrics["data"][counter], json!(0), "{counter}: {metrics}");
+    }
+    let status = client.call("status", None, Value::Null);
+    assert_eq!(
+        status["data"]["backing_free_space_error"],
+        Value::Null,
+        "{status}"
+    );
 
     // Unsupported reload sections are refused, not silently accepted.
     for section in ["retry", "circuit-breaker", "batch", "limits", "endpoints"] {

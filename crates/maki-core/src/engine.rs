@@ -355,6 +355,9 @@ struct EngineInner {
     /// Write admission refused a write for free space since the worker's
     /// last pass (BUG-106): the next pass checkpoints to give space back.
     space_refused: AtomicBool,
+    /// Writes and trims refused with ENOSPC, by cause, and the inline
+    /// reclaims and reclaim-queue waits of admission (metrics only).
+    refusals: AdmissionCounters,
     last_checkpoint_at: parking_lot::Mutex<Duration>,
     /// Clock time before which the worker does not retry after a failed
     /// pass (BUG-101); `None` after a success.
@@ -366,6 +369,10 @@ struct EngineInner {
     /// Published samples have their own memory-only locks: `free_space_refresh`
     /// may be held across a stalled statvfs, and `volume` across storage I/O.
     observed_free_space: parking_lot::Mutex<Option<(Option<u64>, Duration)>>,
+    /// The error of the last free-space query, `None` once a query answers
+    /// (with or without a reading). Kept for refusals and status; the first
+    /// failure after an answer is logged at WARN, repeats at DEBUG.
+    free_space_error: parking_lot::Mutex<Option<String>>,
     observed_volume: parking_lot::Mutex<VolumeSnapshot>,
     /// Mirrors `Volume::journal_writeback_uncertain` after every journal
     /// operation, so [`Engine::state`] can report it without the volume
@@ -822,8 +829,10 @@ impl Engine {
             checkpoints_total: AtomicU64::new(0),
             checkpoint_failures_total: AtomicU64::new(0),
             space_refused: AtomicBool::new(false),
+            refusals: AdmissionCounters::default(),
             free_space_refresh: parking_lot::Mutex::new(()),
             observed_free_space: parking_lot::Mutex::new(None),
+            free_space_error: parking_lot::Mutex::new(None),
             observed_volume: parking_lot::Mutex::new(observed_volume),
             journal_uncertain: AtomicBool::new(false),
             failure: OnceLock::new(),
@@ -1523,12 +1532,22 @@ impl Engine {
                 match outcome? {
                     Admission::Admit => return Ok(()),
                     Admission::Queue => {
+                        engine
+                            .inner
+                            .refusals
+                            .reclaim_queue_waits
+                            .fetch_add(1, Ordering::Relaxed);
                         // A queued pass always leaves a ticket behind.
                         if let Some(ticket) = ticket.as_mut() {
                             ticket.wait().await;
                         }
                     }
                     Admission::Reclaim => {
+                        engine
+                            .inner
+                            .refusals
+                            .inline_reclaims
+                            .fetch_add(1, Ordering::Relaxed);
                         // Never wait for the checkpoint gate while holding
                         // volume.
                         engine.inner.checkpoint(false).await?;
@@ -1715,26 +1734,38 @@ impl Engine {
             } else {
                 policy.low_space_checkpoint_bytes
             };
+            let refusals = &self.inner.refusals;
             let reserved = policy
                 .emergency_reserve_bytes
                 .checked_add(headroom)
                 .ok_or_else(|| {
+                    refusals.reserve.fetch_add(1, Ordering::Relaxed);
                     enospc(format!(
                         "emergency reserve {} plus checkpoint headroom {} exceeds free-space accounting range",
                         policy.emergency_reserve_bytes, policy.low_space_checkpoint_bytes
                     ))
                 })?;
             let required = reserved.checked_add(append_footprint).ok_or_else(|| {
+                refusals.reserve.fetch_add(1, Ordering::Relaxed);
                 enospc(format!(
                     "reserves {reserved} plus journal append footprint {append_footprint} exceeds free-space accounting range"
                 ))
             })?;
-            let Some(free) = self.inner.backing_free_bytes(Duration::ZERO) else {
-                return Err(enospc(
-                    "backing free space unavailable while emergency reserve is enabled",
-                ));
+            let free = match self.inner.fresh_free_bytes() {
+                Ok(Some(free)) => free,
+                unknown => {
+                    refusals.space_unknown.fetch_add(1, Ordering::Relaxed);
+                    let why = match unknown {
+                        Err(error) => format!("free-space query failed: {error}"),
+                        Ok(_) => "the backing reports no free-space reading".to_string(),
+                    };
+                    return Err(enospc(format!(
+                        "backing free space unavailable while emergency reserve is enabled: {why}"
+                    )));
+                }
             };
             if free < required {
+                refusals.reserve.fetch_add(1, Ordering::Relaxed);
                 // The refusal stays side-effect free, but a checkpoint may
                 // delete covered segments and punch pending trims: wake the
                 // worker instead of waiting for its interval, since its own
@@ -1764,7 +1795,9 @@ impl Engine {
             && (reclaims >= MAX_RECLAIM_ROUNDS
                 || volume.checkpoint_sequence() >= volume.journal_appended_sequence());
         if exhausted {
+            let refusals = &self.inner.refusals;
             return Err(if over_overlay {
+                refusals.overlay_limit.fetch_add(1, Ordering::Relaxed);
                 enospc(format!(
                     "overlay at its limit ({} bytes / {} units held, limits {} bytes / {} \
                      units) and cannot be reclaimed",
@@ -1774,6 +1807,7 @@ impl Engine {
                     self.inner.max_overlay_entries
                 ))
             } else {
+                refusals.journal_limit.fetch_add(1, Ordering::Relaxed);
                 enospc(format!(
                     "journal at hard limit {} bytes and cannot be reclaimed",
                     policy.journal_max_bytes
@@ -1970,6 +2004,7 @@ impl Engine {
     ) -> EngineStats {
         let resources =
             self.resource_usage_from(volume.overlay_bytes, volume.journal_pending_bytes);
+        let refusals = &self.inner.refusals;
         EngineStats {
             active_callbacks: resources.active_callbacks,
             admission_slots: resources.active_callbacks,
@@ -2005,6 +2040,13 @@ impl Engine {
             backing_free_bytes,
             checkpoints_total: self.inner.checkpoints_total.load(Ordering::Relaxed),
             checkpoint_failures_total: self.inner.checkpoint_failures_total.load(Ordering::Relaxed),
+            backing_free_space_error: self.inner.free_space_error.lock().clone(),
+            write_refusals_reserve_total: refusals.reserve.load(Ordering::Relaxed),
+            write_refusals_space_unknown_total: refusals.space_unknown.load(Ordering::Relaxed),
+            write_refusals_journal_limit_total: refusals.journal_limit.load(Ordering::Relaxed),
+            write_refusals_overlay_limit_total: refusals.overlay_limit.load(Ordering::Relaxed),
+            inline_reclaims_total: refusals.inline_reclaims.load(Ordering::Relaxed),
+            reclaim_queue_waits_total: refusals.reclaim_queue_waits.load(Ordering::Relaxed),
             state: volume.state.clone(),
         }
     }
@@ -2027,16 +2069,39 @@ impl EngineInner {
         if let Some(value) = self.cached_free_bytes(max_age) {
             return value;
         }
-        let value = match self.backing.free_bytes() {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::debug!("backing free-space query failed: {e}");
-                None
+        self.query_free_bytes().unwrap_or(None)
+    }
+
+    /// A fresh free-space sample for write admission: the reading, `None`
+    /// when the backing has none, or the error of the failed query.
+    fn fresh_free_bytes(&self) -> Result<Option<u64>, String> {
+        let _refresh = self.free_space_refresh.lock();
+        self.query_free_bytes()
+    }
+
+    /// Query the backing and publish the sample (a failed query publishes
+    /// "unknown"); the caller holds `free_space_refresh`. The first failure
+    /// after a query that answered is a warning: at the default level it is
+    /// the only place the cause of the refusals that follow is logged.
+    fn query_free_bytes(&self) -> Result<Option<u64>, String> {
+        let result = self.backing.free_bytes().map_err(|e| e.to_string());
+        {
+            let mut last_error = self.free_space_error.lock();
+            match &result {
+                Ok(_) => *last_error = None,
+                Err(error) => {
+                    if last_error.is_none() {
+                        tracing::warn!("backing free-space query failed: {error}");
+                    } else {
+                        tracing::debug!("backing free-space query failed: {error}");
+                    }
+                    *last_error = Some(error.clone());
+                }
             }
-        };
+        }
         let now = self.clock.now();
-        *self.observed_free_space.lock() = Some((value, now));
-        value
+        *self.observed_free_space.lock() = Some((result.clone().unwrap_or(None), now));
+        result
     }
 
     /// Record a plaintext hit or return ciphertext to decrypt. The caller
@@ -2886,7 +2951,36 @@ pub struct EngineStats {
     pub backing_free_bytes: Option<u64>,
     pub checkpoints_total: u64,
     pub checkpoint_failures_total: u64,
+    /// The error of the last free-space query, `None` once a query answers.
+    pub backing_free_space_error: Option<String>,
+    /// Writes and trims refused with ENOSPC because free space does not
+    /// cover the emergency reserve, checkpoint headroom and append (or that
+    /// sum overflows).
+    pub write_refusals_reserve_total: u64,
+    /// ... because the emergency reserve is enabled and free space is
+    /// unknown (no reading, or a failed query).
+    pub write_refusals_space_unknown_total: u64,
+    /// ... because the journal hard limit cannot be reclaimed below.
+    pub write_refusals_journal_limit_total: u64,
+    /// ... because the overlay bound cannot be reclaimed below.
+    pub write_refusals_overlay_limit_total: u64,
+    /// Checkpoints a write or trim ran inline at the journal or overlay
+    /// bound before appending.
+    pub inline_reclaims_total: u64,
+    /// Times a write or trim waited behind another one's inline reclaim.
+    pub reclaim_queue_waits_total: u64,
     pub state: EngineState,
+}
+
+/// Admission counters behind [`EngineStats`]'s refusal and reclaim totals.
+#[derive(Debug, Default)]
+struct AdmissionCounters {
+    reserve: AtomicU64,
+    space_unknown: AtomicU64,
+    journal_limit: AtomicU64,
+    overlay_limit: AtomicU64,
+    inline_reclaims: AtomicU64,
+    reclaim_queue_waits: AtomicU64,
 }
 
 /// Key a decryption's plaintexts by unit, checking the provider contract

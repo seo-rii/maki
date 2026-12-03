@@ -1322,7 +1322,8 @@ not); the byte figure is the logical charge (a shared version is counted
 twice), not process RSS, and the bound applies to that projection.
 
 Free space is read with `statvfs` on Unix hosts. When the emergency reserve is
-enabled, an unavailable or failed query fails write admission with ENOSPC;
+enabled, an unavailable or failed query fails write admission with ENOSPC,
+and the refusal says which of the two it was, with a failed query's error;
 `maki_backing_free_bytes` is null until a usable observation is available.
 
 When the emergency reserve is enabled, every write admission refreshes free
