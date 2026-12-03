@@ -262,11 +262,12 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def files_in(directory):
-    """(inputs, bytes) of the regular files directly in `directory`."""
+def files_in(directory, *, recursive=False):
+    """Count regular corpus files, including subdirectories when counting libFuzzer seeds."""
     count = size = 0
     if directory.is_dir():
-        for entry in directory.iterdir():
+        entries = directory.rglob("*") if recursive else directory.iterdir()
+        for entry in entries:
             if entry.is_file():
                 count += 1
                 size += entry.stat().st_size
@@ -356,15 +357,22 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     below `temp` (by default /dev/shm where it can be written). Returns the
     shard's record."""
     workers = positive(workers, "workers", 64, integer=True)
+    for name, seconds in (("cpu_seconds", cpu_seconds), ("wall_seconds", wall_seconds)):
+        if not math.isfinite(seconds) or seconds <= 0:
+            fail(f"{name} must be finite and positive")
     if not TARGET_NAME.fullmatch(target):
         fail(f"target name {target!r} is not lower-case letters, digits and underscores")
     seeds = Path(seeds)
-    if not seeds.is_dir() or not any(seeds.iterdir()):
+    seed_inputs, seed_bytes = files_in(seeds, recursive=True)
+    if not seed_inputs:
         fail(f"{seeds} holds no seeds")
     out = Path(out)
     corpus, artifacts, logs = out / "corpus", out / "artifacts", out / "logs"
-    for directory in (corpus, artifacts, logs):
-        directory.mkdir(parents=True, exist_ok=True)
+    if any(path.exists() for path in (corpus, artifacts, logs, out / "shard.json")):
+        fail(f"{out} already holds shard output; choose a fresh output directory")
+    logs.mkdir(parents=True, exist_ok=False)
+    corpus.mkdir()
+    artifacts.mkdir()
     length = max_len(target)
     options = [f"-max_len={length}", f"-timeout={TIMEOUT_SECONDS}",
                f"-rss_limit_mb={RSS_LIMIT_MB}", "-print_final_stats=1",
@@ -456,18 +464,17 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
             with lock:
                 if not live:
                     return
-            # Wait without reaping, so a process the watchdog signals is
-            # still ours; reap it once it is no longer in `live`.
-            ended = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
-            if ended is None:
-                continue
-            with lock:
-                entry = live.pop(ended.si_pid, None)
-            _, status, usage = os.wait4(ended.si_pid, 0)
-            if ended.si_pid in processes:
-                # Reaped: the Popen object must not wait for it again.
-                processes[ended.si_pid].returncode = os.waitstatus_to_exitcode(status)
-            if entry is None:
+                for pid in live:
+                    ended, status, usage = os.wait4(pid, os.WNOHANG)
+                    if ended:
+                        break
+                else:
+                    ended = 0
+                if ended:
+                    entry = live.pop(ended)
+                    processes[ended].returncode = os.waitstatus_to_exitcode(status)
+            if not ended:
+                time.sleep(min(poll, 0.05))
                 continue
             worker, record = entry[0], entry[1]
             record["wall_seconds"] = round(time.monotonic() - record.pop("started"), 3)
@@ -509,7 +516,6 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         left = sorted(str(path.relative_to(shard_temp)) for path in everything
                       if len(path.relative_to(shard_temp).parts) <= 2)
         inputs, size = files_in(corpus)
-        seed_inputs, seed_bytes = files_in(seeds)
         record = {"target": target, "shard": shard, "cpu_seconds": cpu_seconds,
                   "wall_seconds": wall_seconds, "max_len": length,
                   "temporary_directory": str(shard_temp), "left_in_temporary_directory": left,
@@ -558,6 +564,9 @@ def shard_failures(record, cpu_share):
     MAX_EARLY_ROUNDS rounds in a row early or was not charged its share, or
     a process wrote a failing input."""
     reasons = ["the step was interrupted"] if record.get("interrupted") else []
+    seeds = record.get("seeds")
+    if not isinstance(seeds, dict) or type(seeds.get("inputs")) is not int or seeds["inputs"] <= 0:
+        reasons.append("the shard had no seed inputs")
     for worker in record["workers"]:
         if worker.get("stopped") and worker.get("stop") == "interrupted":
             reasons.append(f"process {worker['worker']} was interrupted with the step")
@@ -575,6 +584,8 @@ def shard_failures(record, cpu_share):
             reasons.append(f"process {worker['worker']} was charged {worker['cpu_seconds']:.0f} "
                            f"of its {cpu_share:g} CPU seconds "
                            f"in {record.get('wall_seconds'):g} s")
+        elif type(worker.get("executions")) is not int or worker["executions"] <= 0:
+            reasons.append(f"process {worker['worker']} has no executed inputs")
         if worker.get("exit") == 0 and not worker.get("stopped"):
             rounds = worker.get("rounds")
             if (not isinstance(rounds, list) or not rounds or type(worker.get("rounds_run")) is not int
@@ -783,7 +794,7 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     with (out / "coverage.log").open(errors="replace") as lines:
         found = parse_log(lines)
     inputs, size = files_in(corpus)
-    seed_inputs, _ = files_in(Path(seeds))
+    seed_inputs, _ = files_in(Path(seeds), recursive=True)
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
               "seeds": seed_inputs, "planned_shards": planned,
               "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes")}
@@ -838,18 +849,25 @@ def merge_failures(record, planned):
     the shards' records and its own say."""
     if record.get("interrupted"):
         return ["the merge was interrupted"]
-    merged = {source["shard"] for source in record.get("sources") or [] if numbered(source)}
+    source_ids = [source["shard"] for source in record.get("sources") or [] if numbered(source)]
+    merged = set(source_ids)
     why = {entry["shard"]: entry.get("why") for entry in record.get("unmerged") or []
            if numbered(entry)}
     reasons = [f"the merge had no corpus of shard {shard}"
                + (f" ({why[shard]})" if isinstance(why.get(shard), str) else "")
                for shard in range(1, planned + 1) if shard not in merged]
+    if len(source_ids) != len(merged):
+        reasons.append("the merge lists a shard corpus more than once")
+    if any(shard < 1 or shard > planned for shard in merged | why.keys()):
+        reasons.append("the merge lists an unplanned shard")
+    if merged & why.keys():
+        reasons.append("the merge lists a shard as both merged and missing")
     if record["merge_exit"] != 0:
         reasons.append(f"the merge ended with status {record['merge_exit']}")
     # A record without the attempts fails too: the merge's success is read
     # from its log, not only from its status.
     attempts = record.get("attempts")
-    if not attempts:
+    if type(attempts) is not int or attempts < 1:
         reasons.append("the merge's log shows no attempt of its inner process")
     elif attempts > 1:
         reasons.append(f"the merge took {attempts} attempts: an input failed its inner process "
@@ -893,6 +911,8 @@ def validate_evidence(record, name):
         raise ValueError("expected string target and binary_sha256")
     if name == "shard.json":
         require_fields(record, ("shard", "workers", "artifacts", "cpu_seconds", "wall_seconds"))
+        if record.get("host") is not None and not isinstance(record["host"], dict):
+            raise ValueError("expected a host object")
         if not isinstance(record["workers"], list):
             raise ValueError("expected a workers array")
         for worker in record["workers"]:
@@ -975,6 +995,11 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                 unreadable.append(f"duplicate merge record for {target}")
             else:
                 merged[target] = record
+    revision = environment.get("GITHUB_SHA")
+    if revision and digests:
+        build_revisions = [line for line in (versions or "").splitlines() if line.startswith("revision ")]
+        if build_revisions != [f"revision {revision}"]:
+            unreadable.append("the build job's revision does not match the run")
     planned_lengths = {entry["target"]: entry["max_len"] for entry in plan_record["matrix"]}
     requested = plan_record["cpu_hours"] * 3600
     rows = []
@@ -1005,6 +1030,14 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if missing:
             reasons.append("no record of shard " + ", ".join(map(str, missing)))
         for record in found:
+            wall_budget = plan_record["wall_seconds"]
+            if record.get("wall_seconds") != wall_budget:
+                reasons.append(f"shard {record['shard']}: wall time limit does not match the planned {wall_budget} s")
+            for worker in record["workers"]:
+                duration = worker.get("wall_seconds")
+                if type(duration) not in (int, float) or not 0 <= duration <= wall_budget:
+                    reasons.append(f"shard {record['shard']}: process {worker['worker']} wall time "
+                                   f"is outside the planned {wall_budget} s")
             ids = [worker.get("worker") for worker in record["workers"]]
             if (any(type(number) is not int for number in ids)
                     or sorted(ids) != list(range(1, plan_record["workers"] + 1))):

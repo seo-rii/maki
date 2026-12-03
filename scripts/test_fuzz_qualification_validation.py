@@ -158,6 +158,8 @@ if flags.get("runs") == "0":
 
 say(f"INFO: Seed: {1000 + index}")
 say(f"#2\tINITED cov: 10 ft: 12 corp: 1/1b exec/s: 0 rss: 30Mb")
+if mode == "slow":
+    Path(flags["artifact_prefix"] + "slow-unit-0123").write_bytes(b"slow")
 if mode == "crash":
     say(f"==4242== ERROR: libFuzzer: deadly signal")
     Path(flags["artifact_prefix"] + "crash-0123456789abcdef").write_bytes(b"boom")
@@ -507,13 +509,21 @@ class Run(Fixture):
 
     def test_a_slow_unit_is_reported_and_is_no_failure(self):
         out = self.root / "shard"
-        (out / "artifacts").mkdir(parents=True)
-        (out / "artifacts" / "slow-unit-0123").write_bytes(b"slow")
+        os.environ["FAKE_MODES"] = json.dumps(["slow"])
         record = self.campaign.run(self.binary, "journal_scan", 1, 0.001, 5, 1, self.seeds, out,
                                    temp=self.root)
         self.assertEqual(record["artifacts"], [{"name": "slow-unit-0123", "kind": "slow-unit",
                                                 "bytes": 4}])
         self.assertEqual(record["failures"], [])
+
+    def test_run_preserves_previous_shard_evidence(self):
+        os.environ["FAKE_MODES"] = json.dumps(["crash"])
+        out, _ = self.run_shard(workers=1)
+        previous = (out / "shard.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "already holds shard output"):
+            self.run_shard(workers=1)
+        self.assertEqual((out / "shard.json").read_bytes(), previous)
+        self.assertEqual(len(self.calls_made()), 1)
 
     def test_a_process_that_outlives_its_time_is_interrupted_then_killed(self):
         os.environ["FAKE_MODES"] = json.dumps(["ok", "hang", "stubborn"])
@@ -568,6 +578,12 @@ class Run(Fixture):
         self.assertEqual(record["failures"], ["the step was interrupted",
                                               "process 1 was interrupted with the step",
                                               "process 2 was interrupted with the step"])
+
+    def test_unrelated_child_exit_remains_waitable(self):
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(23)"]) as other:
+            self.assertEqual(os.waitid(os.P_PID, other.pid, os.WEXITED | os.WNOWAIT).si_status, 23)
+            self.run_shard(workers=1)
+            self.assertEqual(other.wait(), 23)
 
     def test_partial_worker_startup_reaps_children_and_removes_the_temporary_directory(self):
         children = []
@@ -666,12 +682,26 @@ class Run(Fixture):
         self.assertEqual(self.calls_made(), [])
         self.assertFalse((self.root / "shard").exists())
 
+    def test_run_refuses_nonpositive_or_nonfinite_time_budgets(self):
+        for cpu, wall in ((0, 1), (1, 0), (-1, 1), (float("nan"), 1), (1, float("inf"))):
+            with self.subTest(cpu=cpu, wall=wall), self.assertRaises(SystemExit):
+                self.run_shard(workers=1, cpu_seconds=cpu, wall_seconds=wall)
+        self.assertEqual(self.calls_made(), [])
+
     def test_a_shard_without_seeds_is_refused(self):
         empty = self.root / "empty"
         empty.mkdir()
+        (empty / "nested").mkdir()
         with self.assertRaises(SystemExit):
             self.campaign.run(self.binary, "journal_scan", 1, 1, 5, 1, empty, self.root / "shard")
         self.assertEqual(self.calls_made(), [])
+
+    def test_nested_seed_files_are_counted(self):
+        seeds = self.seeds / "nested"
+        seeds.mkdir()
+        (seeds / "seed").write_bytes(b"abc")
+        count, size = self.campaign.files_in(self.seeds)
+        self.assertEqual(self.campaign.files_in(self.seeds, recursive=True), (count + 1, size + 3))
 
     def test_log_parser_consumes_a_single_pass_iterator(self):
         def lines():
@@ -1139,7 +1169,7 @@ class Merge(Fixture):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "shard.json").write_text(json.dumps({
                 "target": "witness_etcd", "shard": shard, "binary_sha256": digest,
-                "max_len": self.campaign.max_len("witness_etcd"),
+                "max_len": self.campaign.max_len("witness_etcd"), "seeds": {"inputs": 1, "bytes": 3},
                 "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                 "artifacts": [], "corpus": {"inputs": inputs, "bytes": size},
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
@@ -1352,7 +1382,7 @@ class Summary(unittest.TestCase):
         build = self.root / "build"
         build.mkdir()
         (build / "SHA256SUMS").write_text(f"{self.DIGEST}  format_decoders\n{self.DIGEST}  witness_etcd\n")
-        (build / "versions.txt").write_text("rustc 1.102.0-nightly\ncargo-fuzz 0.13.2\n")
+        (build / "versions.txt").write_text(f"revision {self.environment['GITHUB_SHA']}\nrustc 1.102.0-nightly\ncargo-fuzz 0.13.2\n")
         for target in self.plan["targets"]:
             self.shard(target, 1)
             self.coverage(target)
@@ -1362,6 +1392,7 @@ class Summary(unittest.TestCase):
         record = {"target": target, "shard": shard, "binary_sha256": self.DIGEST,
                   "cpu_seconds": self.plan["cpu_seconds"], "wall_seconds": self.plan["wall_seconds"],
                   "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
+                  "seeds": {"inputs": 1, "bytes": 3},
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
                                "error": None, "rounds_run": 1,
@@ -1447,6 +1478,18 @@ class Summary(unittest.TestCase):
         self.assertFalse(self.summarize()["qualified"])
         self.assertIn("shard 1: worker IDs do not match the plan", self.verdicts()["witness_etcd"])
 
+    def test_workers_and_shards_cannot_extend_the_planned_wall_budget(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        record = json.loads(path.read_text())
+        budget = self.plan["wall_seconds"]
+        record["workers"][0]["wall_seconds"] = budget
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.verdicts()["witness_etcd"], [])
+        record["wall_seconds"] = budget * 10
+        record["workers"][0]["wall_seconds"] = budget + 1
+        path.write_text(json.dumps(record))
+        self.assertEqual(len(self.verdicts()["witness_etcd"]), 2)
+
     def test_a_shard_cannot_reduce_its_workers_planned_shares(self):
         path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
         shard = json.loads(path.read_text())
@@ -1459,6 +1502,13 @@ class Summary(unittest.TestCase):
             f"shard 1: process {worker} was charged 1 of its 900 CPU seconds in 18000 s"
             for worker in range(1, 4)])
 
+    def test_worker_with_no_executed_inputs_cannot_qualify_on_cpu_time(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        record = json.loads(path.read_text())
+        record["workers"][0]["executions"] = 0
+        path.write_text(json.dumps(record))
+        self.assertIn("shard 1: process 1 has no executed inputs", self.verdicts()["witness_etcd"])
+
     def test_measured_cpu_time_short_of_the_request_does_not_qualify(self):
         # The processes ran (wall time) but were charged less CPU time.
         self.shard("witness_etcd", 1, cpu=self.plan["cpu_seconds"] * 0.8)
@@ -1467,6 +1517,10 @@ class Summary(unittest.TestCase):
             for worker in range(1, 5)] + ["0.80 of 1 CPU-hours"])
         self.assertEqual(self.verdicts()["format_decoders"], [])
         self.assertFalse(self.summarize()["qualified"])
+
+    def test_an_empty_seed_corpus_does_not_qualify(self):
+        self.shard("witness_etcd", 1, seeds={"inputs": 0, "bytes": 0})
+        self.assertIn("shard 1: the shard had no seed inputs", self.verdicts()["witness_etcd"])
 
     def test_a_missing_shard_or_merge_does_not_qualify(self):
         self.plan = campaign().plan("format_decoders witness_etcd", "8", "1", "4")
@@ -1523,7 +1577,9 @@ class Summary(unittest.TestCase):
         row = next(line for line in text.splitlines() if line.startswith("| `witness_etcd`"))
         self.assertIn("| `crash-1c1b` (merge) |", row)
         self.assertNotIn("slow-unit-02", row)
-        for case, changes in (("no attempt", {"attempts": 0}), ("older record", {"attempts": None})):
+        for case, changes in (("no attempt", {"attempts": 0}), ("older record", {"attempts": None}),
+                              ("negative", {"attempts": -1}), ("boolean", {"attempts": True}),
+                              ("fractional", {"attempts": 1.5})):
             with self.subTest(case=case):
                 self.coverage("witness_etcd", **changes)
                 self.assertEqual(self.verdicts()["witness_etcd"],
@@ -1598,6 +1654,15 @@ class Summary(unittest.TestCase):
             "the merge's corpus of shard 1 held no count, its record has no count"])
         self.assertFalse(self.summarize()["qualified"])
 
+    def test_merge_sources_are_independent_and_within_the_plan(self):
+        target = "witness_etcd"
+        source = {"shard": 1, "inputs": 20, "bytes": 2000}
+        for changes in (dict(unmerged=[{"shard": 1, "why": "missing"}]),
+                        dict(sources=[source, source]), dict(sources=[source, dict(source, shard=2)])):
+            with self.subTest(changes=changes):
+                self.coverage(target, **changes)
+                self.assertFalse(self.summarize()["qualified"])
+
     def test_duplicate_shard_or_merge_records_fail_the_campaign(self):
         for folder, entry, filename in (("stats", "fuzz-stats-witness_etcd-1", "shard.json"),
                                         ("coverage", "fuzz-coverage-witness_etcd", "coverage.json")):
@@ -1624,6 +1689,13 @@ class Summary(unittest.TestCase):
                 self.assertEqual(self.verdicts()["format_decoders"], [])
         path.write_text(original + original)
         self.assertTrue(self.summarize()["qualified"])
+
+    def test_build_revision_must_identify_the_run_once(self):
+        path = self.root / "build/versions.txt"
+        for contents in ("", "revision " + "a" * 40, path.read_text() + "revision " + "a" * 40):
+            with self.subTest(contents=contents):
+                path.write_text(contents)
+                self.assertFalse(self.summarize()["qualified"])
 
     def test_a_binary_the_build_did_not_make_does_not_qualify(self):
         self.shard("witness_etcd", 1, binary_sha256="cd" * 32)
@@ -1667,6 +1739,13 @@ class Summary(unittest.TestCase):
                 self.assertFalse(summary["qualified"])
                 self.assertTrue(summary["targets"][0]["qualified"])
                 self.assertIn("expected a JSON object", summary["unreadable"][0])
+
+    def test_invalid_host_does_not_break_the_markdown_report(self):
+        self.shard("witness_etcd", 1, host="unknown")
+        result = self.summarize()
+        self.assertFalse(result["qualified"])
+        self.assertIn("expected a host object", campaign().markdown(result))
+        self.assertTrue(result["targets"][0]["qualified"])
 
     def test_incomplete_objects_leave_other_target_verdicts_available(self):
         for folder, filename, missing in (
