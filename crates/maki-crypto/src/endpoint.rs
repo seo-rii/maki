@@ -41,6 +41,9 @@
 //!   endpoint) it is validated against itself, which leaves the checks that
 //!   need no peer, the daemon's key canary above all. A set without a
 //!   validator re-admits it on breaker success alone.
+//! - each circuit transition is logged with the endpoint's name (and, when
+//!   it opens, the error that opened it), and each endpoint keeps the last
+//!   failure charged to it for [`EndpointStatus`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -51,7 +54,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell};
 
-use crate::breaker::{BreakerConfig, CircuitBreaker, CircuitState};
+use crate::breaker::{BreakerConfig, CircuitBreaker, CircuitState, CircuitTransition};
 use crate::checked::{validate_decrypt_result, validate_owned_encrypt_result, CheckedProvider};
 use crate::clock::Clock;
 use crate::error::{CryptoError, ErrorClass};
@@ -163,6 +166,8 @@ pub type ValidationFuture = Pin<Box<dyn Future<Output = Result<(), CryptoError>>
 /// replies. A layer that the validator stacks above a view (the daemon
 /// stacks the random-prefix wrapper) must not report a refusal of its own
 /// with either class, or the candidate is excluded for it.
+/// The validator must use its own volume context when the dispatch that
+/// starts the attempt carries a metadata context.
 pub type EndpointValidator = Arc<
     dyn Fn(Arc<dyn CryptoProvider>, Arc<dyn CryptoProvider>, CryptoContext) -> ValidationFuture
         + Send
@@ -191,6 +196,51 @@ struct Endpoint {
     /// A background validation of this endpoint is running.
     validating: AtomicBool,
     revalidation: parking_lot::Mutex<Revalidation>,
+    /// The last failure charged to this endpoint, with the set's clock
+    /// time it was recorded at.
+    last_failure: parking_lot::Mutex<Option<(ErrorClass, String, Duration)>>,
+}
+
+impl Endpoint {
+    /// Keep a failure charged to this endpoint for its status, and log the
+    /// circuit transition it caused: the breaker knows neither the
+    /// endpoint nor the error. A transition is rate-limited by the open
+    /// interval, so every one is logged.
+    fn charge(&self, now: Duration, error: &CryptoError, transition: Option<CircuitTransition>) {
+        *self.last_failure.lock() = Some((error.class(), error.to_string(), now));
+        if let Some(CircuitTransition::Opened { open_for, reopened }) = transition {
+            let again = if reopened {
+                " again after a failed probe"
+            } else {
+                ""
+            };
+            tracing::warn!(
+                "crypto endpoint {:?} circuit opened{again} for {open_for:?}: {error}",
+                self.name
+            );
+        }
+    }
+
+    /// Log the transition a success caused.
+    fn served(&self, transition: Option<CircuitTransition>) {
+        if transition == Some(CircuitTransition::Closed) {
+            tracing::info!(
+                "crypto endpoint {:?} circuit closed: half-open probes succeeded",
+                self.name
+            );
+        }
+    }
+}
+
+/// The last failure charged to an endpoint (an error that counted against
+/// its circuit), as [`EndpointStatus`] reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndpointFailure {
+    pub class: ErrorClass,
+    /// The error's text, as an operation that ended on it returns it.
+    pub message: String,
+    /// How long ago it was recorded, on the set's clock.
+    pub age: Duration,
 }
 
 /// When a quarantined endpoint may be validated again. Only inconclusive
@@ -273,14 +323,21 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Snapshot of one endpoint's admission state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Snapshot of one endpoint's admission state, read in one walk over the
+/// endpoints (each field of one endpoint is still read on its own).
+#[derive(Debug, Clone, PartialEq)]
 pub struct EndpointStatus {
     pub name: String,
     pub circuit: CircuitState,
+    /// How many times the circuit has opened since the set was built.
+    pub circuit_opened_total: u64,
     pub validated: bool,
     pub rejected: bool,
     pub inflight: u32,
+    /// Retry-budget tokens available (SPEC §40 `maki_retry_budget_tokens`).
+    pub retry_budget_tokens: f64,
+    /// The last failure charged to the endpoint, kept after it recovers.
+    pub last_failure: Option<EndpointFailure>,
 }
 
 pub struct EndpointSet {
@@ -750,6 +807,7 @@ impl EndpointSet {
                     contract_deferred: AtomicBool::new(false),
                     validating: AtomicBool::new(false),
                     revalidation: parking_lot::Mutex::new(Revalidation::new(&config)),
+                    last_failure: parking_lot::Mutex::new(None),
                 })
             })
             .collect();
@@ -937,6 +995,8 @@ impl EndpointSet {
         &self.metrics
     }
 
+    /// Each endpoint's circuit; [`Self::endpoint_status`] reads it with
+    /// the rest of an endpoint's state.
     pub fn endpoint_states(&self) -> Vec<(String, CircuitState)> {
         self.endpoints
             .iter()
@@ -944,6 +1004,7 @@ impl EndpointSet {
             .collect()
     }
 
+    /// Each endpoint's RPCs in flight; also in [`Self::endpoint_status`].
     pub fn endpoint_inflight(&self) -> Vec<(String, u32)> {
         self.endpoints
             .iter()
@@ -952,7 +1013,7 @@ impl EndpointSet {
     }
 
     /// Retry-budget tokens available per endpoint (SPEC §40
-    /// `maki_retry_budget_tokens`).
+    /// `maki_retry_budget_tokens`); also in [`Self::endpoint_status`].
     pub fn endpoint_budget_tokens(&self) -> Vec<(String, f64)> {
         self.endpoints
             .iter()
@@ -966,15 +1027,27 @@ impl EndpointSet {
         *self.global.inflight.lock()
     }
 
+    /// Every endpoint's state in one walk; the control plane builds both
+    /// its status entries and its per-endpoint gauges from one call.
     pub fn endpoint_status(&self) -> Vec<EndpointStatus> {
+        let now = self.clock.now();
         self.endpoints
             .iter()
             .map(|e| EndpointStatus {
                 name: e.name.clone(),
                 circuit: e.breaker.state(),
+                circuit_opened_total: e.breaker.times_opened(),
                 validated: self.serves(e),
                 rejected: e.rejected.load(Ordering::SeqCst),
                 inflight: e.inflight.load(Ordering::SeqCst),
+                retry_budget_tokens: e.budget.tokens(),
+                last_failure: e.last_failure.lock().as_ref().map(|(class, message, at)| {
+                    EndpointFailure {
+                        class: *class,
+                        message: message.clone(),
+                        age: now.saturating_sub(*at),
+                    }
+                }),
             })
             .collect()
     }
@@ -1476,7 +1549,7 @@ impl EndpointSet {
                         return Err(self.expire(last_error));
                     }
                     Ok(Ok(response)) => {
-                        probe.on_success();
+                        endpoint.served(probe.on_success());
                         return Ok(response);
                     }
                     Ok(Err(err)) => {
@@ -1487,13 +1560,14 @@ impl EndpointSet {
                             class @ (ErrorClass::Retryable
                             | ErrorClass::Throttled
                             | ErrorClass::EndpointFatal) => {
-                                if class == ErrorClass::EndpointFatal {
+                                let transition = if class == ErrorClass::EndpointFatal {
                                     // Unusable, not unlucky: open now so
                                     // later requests go to a peer (BUG-094).
-                                    probe.on_endpoint_fatal();
+                                    probe.on_endpoint_fatal()
                                 } else {
-                                    probe.on_failure();
-                                }
+                                    probe.on_failure()
+                                };
+                                endpoint.charge(self.clock.now(), &err, transition);
                                 record_failure(&mut last_error, err);
                                 if let Some(dl) = deadline {
                                     if self.clock.now() >= dl {
@@ -1520,7 +1594,7 @@ impl EndpointSet {
                                 // fault. Charge its breaker so routing stops
                                 // preferring it, and never send this
                                 // operation to it again (R5-005).
-                                probe.on_failure();
+                                endpoint.charge(self.clock.now(), &err, probe.on_failure());
                                 if !retry_safe {
                                     self.metrics
                                         .retries_refused_unsafe
