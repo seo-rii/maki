@@ -402,6 +402,7 @@ class Fixture:
             require(recoveries <= 3, "coordinator start limit failed")
             time.sleep(0.5)
             require(self.count("cleanup-recover") == recoveries, "recovery loop did not settle")
+            require(self.count("attach-start") == 3, "attachment retry loop did not settle")
             require(self.count("workload-start") == 0, "failed attach started the workload")
             require(self.state("target") != "active", "failed attach activated target")
         else:
