@@ -958,10 +958,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Ask the backing's freshness authority before a request's storage
+    /// work, on the blocking pool. A backing without one answers `Ok(())`,
+    /// so the round trip is skipped; the checks inside the storage work
+    /// still run either way.
     async fn check_freshness(
         &self,
         admission: Arc<maki_crypto::flow::DualPermit>,
     ) -> Result<(), CoreError> {
+        if !self.inner.backing.has_freshness_authority() {
+            return Ok(());
+        }
         let backing = self.inner.backing.clone();
         storage_task(move || {
             // Cancellation cannot release capacity while the blocking

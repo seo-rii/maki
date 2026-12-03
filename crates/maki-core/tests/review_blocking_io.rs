@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
+use maki_backing::{Backing, BackingFile, FileBacking, MemBacking, VolumeLock};
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
+use maki_test_support::crash_backing::CrashableBacking;
 use maki_test_support::fake_provider::FakeCryptoProvider;
 
 const READ: usize = 1;
@@ -56,6 +57,8 @@ struct SlowBacking {
     inner: MemBacking,
     gate: Arc<Gate>,
     freshness_calls: AtomicUsize,
+    /// Declares no freshness authority while it still counts the calls.
+    without_authority: AtomicBool,
 }
 
 struct SlowFile {
@@ -89,6 +92,9 @@ impl Backing for SlowBacking {
         self.freshness_calls.fetch_add(1, Ordering::SeqCst);
         self.gate.block(FRESHNESS);
         Ok(())
+    }
+    fn has_freshness_authority(&self) -> bool {
+        !self.without_authority.load(Ordering::SeqCst)
     }
 
     fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
@@ -510,6 +516,58 @@ async fn cancelled_freshness_work_retains_admission_before_other_callbacks() {
         .unwrap();
     assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0; 1024]);
     assert_eq!(engine.stats().await.admission_slots, 0);
+}
+
+/// A backing without a freshness authority answers every check with Ok, so
+/// a request does not pay a blocking-pool round trip to ask it before its
+/// storage work; one with an authority is still asked first. The checks
+/// inside the storage work are made either way.
+#[tokio::test]
+async fn requests_ask_only_a_freshness_authority_before_their_storage_work() {
+    let (backing, engine) = fixture().await;
+    engine.stop_checkpoint_worker().await;
+    let calls = |without_authority: bool| {
+        let backing = backing.clone();
+        let engine = engine.clone();
+        async move {
+            backing
+                .without_authority
+                .store(without_authority, Ordering::SeqCst);
+            let mut counts = Vec::new();
+            for request in 0..4 {
+                let before = backing.freshness_calls.load(Ordering::SeqCst);
+                match request {
+                    0 => assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0x31; 1024]),
+                    1 => engine.write(1024, &[0x33; 1024], false).await.unwrap(),
+                    2 => engine.write(2048 + 512, &[0x34; 512], false).await.unwrap(),
+                    _ => engine.write_zeroes(1024, 1024, false).await.unwrap(),
+                }
+                counts.push(backing.freshness_calls.load(Ordering::SeqCst) - before);
+            }
+            counts
+        }
+    };
+    let with = calls(false).await;
+    let without = calls(true).await;
+    let skipped: Vec<usize> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
+    assert_eq!(
+        skipped,
+        vec![1; 4],
+        "with authority {with:?}, without {without:?}"
+    );
+}
+
+/// Only the backings whose freshness check is the default `Ok(())` declare
+/// no authority; any other backing is asked unless it says otherwise, so one
+/// that overrides the check alone keeps the engine's early check.
+#[test]
+fn only_backings_without_a_freshness_check_skip_its_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!MemBacking::new().has_freshness_authority());
+    assert!(!FileBacking::new(dir.path())
+        .unwrap()
+        .has_freshness_authority());
+    assert!(CrashableBacking::new().has_freshness_authority());
 }
 
 #[tokio::test]
