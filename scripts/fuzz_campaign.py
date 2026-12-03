@@ -837,7 +837,7 @@ def merge_failures(record, planned):
     # A record without the attempts fails too: the merge's success is read
     # from its log, not only from its status.
     attempts = record.get("attempts")
-    if not attempts:
+    if type(attempts) is not int or attempts < 1:
         reasons.append("the merge's log shows no attempt of its inner process")
     elif attempts > 1:
         reasons.append(f"the merge took {attempts} attempts: an input failed its inner process "

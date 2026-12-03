@@ -1508,7 +1508,9 @@ class Summary(unittest.TestCase):
         row = next(line for line in text.splitlines() if line.startswith("| `witness_etcd`"))
         self.assertIn("| `crash-1c1b` (merge) |", row)
         self.assertNotIn("slow-unit-02", row)
-        for case, changes in (("no attempt", {"attempts": 0}), ("older record", {"attempts": None})):
+        for case, changes in (("no attempt", {"attempts": 0}), ("older record", {"attempts": None}),
+                              ("negative", {"attempts": -1}), ("boolean", {"attempts": True}),
+                              ("fractional", {"attempts": 1.5})):
             with self.subTest(case=case):
                 self.coverage("witness_etcd", **changes)
                 self.assertEqual(self.verdicts()["witness_etcd"],
