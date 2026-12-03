@@ -250,7 +250,7 @@ class PublishSteps(unittest.TestCase):
     """The check job's existence step and the publish steps against a stand-in gh."""
 
     FAKE_GH = r'''
-import json, os, pathlib, sys
+import hashlib, json, os, pathlib, sys
 state_path = pathlib.Path(os.environ["FAKE_GH_STATE"])
 state = json.loads(state_path.read_text())
 args = sys.argv[1:]
@@ -290,7 +290,8 @@ elif path.startswith("https://uploads.github.test/releases/71/assets?name="):
         sys.exit("HTTP 502: upload failed")
     if state.get("fail") == "rename":
         name = name.replace("-rc.", "-rc_")
-    release["assets"].append({"name": name, "size": local.stat().st_size, "state": "uploaded"})
+    release["assets"].append({"name": name, "size": local.stat().st_size, "state": "uploaded",
+                              "digest": "sha256:" + hashlib.sha256(local.read_bytes()).hexdigest()})
     save()
 elif path == prefix + "releases/71":
     release = next(r for r in state["releases"] if r.get("id") == 71)
@@ -883,8 +884,14 @@ class ReleaseState(unittest.TestCase):
         (assets / "a.deb").write_bytes(b"12345")
         (assets / "SHA256SUMS").write_bytes(b"12")
         view = self.work / "view.json"
+        package = {"name": "a.deb", "size": 5, "state": "uploaded", "digest": "sha256:" + sha256(assets / "a.deb")}
+        sums = {"name": "SHA256SUMS", "size": 2, "state": "uploaded",
+                "digest": "sha256:" + sha256(assets / "SHA256SUMS")}
         for listed, accepted in (
-            ([{"name": "a.deb", "size": 5, "state": "uploaded"}, {"name": "SHA256SUMS", "size": 2}], True),
+            ([package, sums], True),
+            ([dict(package, digest="sha256:" + "0" * 64), sums], False),
+            ([{k: v for k, v in package.items() if k != "state"}, sums], False),
+            ([package, sums, sums], False),
             ([{"name": "a.deb", "size": 5}], False),
             ([{"name": "a.deb", "size": 4}, {"name": "SHA256SUMS", "size": 2}], False),
             ([{"name": "a.deb", "size": 5, "state": "starter"}, {"name": "SHA256SUMS", "size": 2}], False),

@@ -383,16 +383,20 @@ def state(tag, releases, refs):
 
 
 def uploaded(view, assets):
-    """The draft must hold exactly the local assets, uploaded, with their sizes."""
+    """Check the names, completion, sizes and SHA-256 digests of uploaded assets."""
     try:
-        listed = {asset["name"]: asset for asset in json.loads(view.read_text(encoding="utf-8"))["assets"]}
+        rows = json.loads(view.read_text(encoding="utf-8"))["assets"]
+        listed = {asset["name"]: asset for asset in rows}
+        if len(listed) != len(rows):
+            fail("the release lists duplicate asset names")
     except (OSError, ValueError, KeyError, TypeError) as error:
         fail(f"cannot read the release's assets from {view}: {error}")
     local = {path.name: path.stat().st_size for path in assets.iterdir()}
     if sorted(listed) != sorted(local):
         fail(f"the release holds {sorted(listed)}, expected {sorted(local)}")
     for name, size in local.items():
-        if listed[name].get("size") != size or listed[name].get("state", "uploaded") != "uploaded":
+        if (listed[name].get("size") != size or listed[name].get("state") != "uploaded"
+                or listed[name].get("digest") != "sha256:" + sha256(assets / name)):
             fail(f"{name} was not uploaded completely: {listed[name]}")
 
 
