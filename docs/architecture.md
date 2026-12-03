@@ -106,7 +106,15 @@ Writes lock touched units in ascending order. Partial-unit writes perform a
 read-modify-write, encryption happens outside the volume lock, and ciphertext
 records are appended to the journal before becoming visible. FUA synchronizes
 the complete request; FLUSH is an ordered durability barrier for all preceding
-writes.
+writes. The barrier holds the volume's exclusive lock while it syncs the journal
+(fdatasync and the durable proof), as a FUA write does for its own sync, so no
+read and no journal append proceeds meanwhile (a write's encryption, outside the
+lock, does). It provides the ordering SPEC §25 describes, but not by the
+append-ordered barrier §25 names, a documented deviation
+([remediation log](review-remediation.md#fourth-pass-2026-09-05-specification-contradictions-and-boundaries)),
+at a concurrency cost that
+[`maki-benchmark --concurrent-flush-every`](benchmark.md#flush-among-in-flight-requests)
+measures.
 
 ## On-disk state
 

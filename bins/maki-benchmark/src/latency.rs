@@ -9,7 +9,9 @@ use serde::Serialize;
 const SUBDIVISIONS: usize = 32;
 
 pub struct Latencies {
-    buckets: [u64; 64 * SUBDIVISIONS],
+    // On the heap: a run keeps several histograms, and debug builds copy
+    // async state by value, so inline arrays overflowed a test thread's stack.
+    buckets: Box<[u64]>,
     count: u64,
     zeroes: u64,
     sum_ns: u128,
@@ -46,7 +48,7 @@ pub struct LatencyReport {
 impl Latencies {
     pub fn new() -> Self {
         Self {
-            buckets: [0; 64 * SUBDIVISIONS],
+            buckets: vec![0; 64 * SUBDIVISIONS].into_boxed_slice(),
             count: 0,
             zeroes: 0,
             sum_ns: 0,
