@@ -195,6 +195,8 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         fail(f"{repository!r} is not owner/name")
     version, _ = check_tag(tag, "refs/heads/main", cargo_toml)
+    if notes.resolve().is_relative_to(output.resolve()):
+        fail("release notes must be outside the release asset directory")
     if output.exists() or notes.exists():
         fail(f"{output} or {notes} already exists")
     deb_hashes = read_checksums(deb_bundle)
