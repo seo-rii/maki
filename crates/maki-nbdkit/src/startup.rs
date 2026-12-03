@@ -68,7 +68,9 @@ const PROBING_NOTIFICATION: &[u8] =
 pub(super) struct RecoveryNotifier {
     destination: Option<OsString>,
     started: Instant,
-    state: Mutex<(Duration, Option<io::ErrorKind>)>,
+    /// The time of the last extension sent, and the failure of the one
+    /// that failed: its error kind and what it met, when.
+    state: Mutex<(Duration, Option<(io::ErrorKind, String)>)>,
 }
 
 impl RecoveryNotifier {
@@ -108,13 +110,23 @@ impl RecoveryNotifier {
         }
         match notify(self.destination.as_deref(), message) {
             Ok(()) => state.0 = elapsed,
-            Err(error) => state.1 = Some(error.kind()),
+            Err(error) => {
+                let failure = format!(
+                    "startup progress notification failed {}s into startup: {error}",
+                    elapsed.as_secs()
+                );
+                state.1 = Some((error.kind(), failure.clone()));
+                drop(state);
+                // Logged when it happens, outside the lock: readiness
+                // reports it only after the rest of the attach has run.
+                diagnostic!("maki-nbdkit: {failure}; readiness will be refused");
+            }
         }
     }
 
     pub(super) fn ready(&self) -> io::Result<()> {
-        if let Some(kind) = self.state.lock().1 {
-            return Err(io::Error::new(kind, "startup progress notification failed"));
+        if let Some((kind, failure)) = &self.state.lock().1 {
+            return Err(io::Error::new(*kind, failure.clone()));
         }
         notify_ready(self.destination.as_deref())
     }
@@ -446,6 +458,28 @@ mod tests {
             receiver.recv(&mut message).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    /// The refusal names what the failed extension met and when, not only
+    /// that one failed: a full receiver queue, a refused connection and a
+    /// missing socket call for different repairs.
+    #[test]
+    fn a_failed_extension_reports_its_os_error_and_time() {
+        let dir = crate::short_dir::tempdir().unwrap();
+        let path = dir.path().join("missing.sock");
+        let notifier = RecoveryNotifier::new(Some(path.into_os_string()));
+        notifier.probing_at(Duration::from_secs(95));
+        let error = notifier.ready().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let text = error.to_string();
+        assert!(text.contains("startup progress notification"), "{text}");
+        assert!(text.contains("95s"), "{text}");
+        assert!(
+            text.contains(&io::Error::from_raw_os_error(libc::ENOENT).to_string()),
+            "{text}"
+        );
+        // The failure stays the same at every later look.
+        assert_eq!(notifier.ready().unwrap_err().to_string(), text);
     }
 
     #[test]
