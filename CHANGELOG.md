@@ -8,9 +8,22 @@ Maki has no final release yet (release candidates are tagged
 with the commit that introduced it. Procedures for each change live in the linked
 documents.
 
+Each subsection lists its entries newest first, and a line *First published
+in `v0.1.0-rc.<n>`* marks where each candidate's entries begin: the entries
+from that line to the next such line were first published in that candidate
+and are in every later one, and the entries above a subsection's first such
+line in none yet. To see what a step from one candidate to another changes,
+read the entries between their two lines. An entry amended after its
+candidate keeps its place; the pull requests it links say when each part
+landed. The pull requests merged after `v0.1.0-rc.3` have no entries here
+yet, those of `v0.1.0-rc.4` (tagged 2026-12-02 at `e3274eb`) included:
+compare the tags on GitHub for them.
+
 ## Unreleased
 
 ### Breaking changes
+
+*First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
 - **A cleared slot whose header reads back as zeros over written bytes reads
   EIO, not zeros** (AUD-211, 2026-11-27;
@@ -44,6 +57,9 @@ documents.
   nearly all of every shard file (about 20–21 s instead of 8–10 s for a full
   64 GiB shard, scaled from a 2 GiB one). No format changes ([volume
   lifecycle](docs/operations.md#volume-lifecycle), SPEC §22).
+
+*First published in `v0.1.0-rc.2`, tagged 2026-11-26 at `92d4dd4`:*
+
 - **`maki check` fails for a configuration that does not match the volume, and
   attach compares the configuration before it loads a provider credential**
   (AUD-194, 2026-11-25; [#399](https://github.com/seo-rii/maki/pull/399)).
@@ -189,6 +205,8 @@ documents.
   *Changed on 2026-11-25 (AUD-197,
   [#398](https://github.com/seo-rii/maki/pull/398)): detach, cleanup and the
   failed-start hook's rollback now wait the same way.*
+
+*First published in `v0.1.0-rc.1`, tagged 2026-11-24 at `956e354`:*
 
 - **The privileged helper connects and disconnects NBD devices itself; no NBD
   client is used** (AUD-147, AUD-151, AUD-153, 2026-11-24;
@@ -635,6 +653,8 @@ documents.
 
 ### Added
 
+*First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
+
 - **CI boots Debian 12 and Rocky Linux 9 guests and runs the guides and the
   privileged runner in them** (AUD-209, 2026-11-27;
   [#412](https://github.com/seo-rii/maki/pull/412)). For developers: four jobs
@@ -759,6 +779,8 @@ documents.
   big-endian host replays netlink seeds made in its own byte order
   ([fuzzing](docs/testing.md#fuzzing)).
 
+*First published in `v0.1.0-rc.2`, tagged 2026-11-26 at `92d4dd4`:*
+
 - **Fuzz targets for the root helper's NBD handshake and netlink answer and
   for `maki-backing`'s records, committed seeds, and a scheduled fuzz job**
   (AUD-200, 2026-11-25; [#401](https://github.com/seo-rii/maki/pull/401)). For
@@ -776,6 +798,8 @@ documents.
   feature that only the harness enables: `cargo build --workspace` turns it on
   through feature unification, a release build does not, and no packaged
   binary changes ([fuzzing](docs/testing.md#fuzzing)).
+
+*First published in `v0.1.0-rc.1`, tagged 2026-11-24 at `956e354`:*
 
 - **Release workflow**: `.github/workflows/release.yml`, dispatched by hand on `main` with a
   tag `v<workspace version>-rc.<n>`, builds the Debian 12 candidate bundle with
@@ -955,6 +979,8 @@ documents.
   checker in CI (2026-09-23).
 
 ### Changed
+
+*First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
 - **A remote read-only command holds what it logs until the authority answers,
   and the refusal of a root without a remote lock file no longer sends the
@@ -1222,6 +1248,8 @@ documents.
   contracts](docs/configuration.md#websocket-and-grpc-contracts), [known
   limitations](docs/status.md#known-limitations)).
 
+*First published in `v0.1.0-rc.2`, tagged 2026-11-26 at `92d4dd4`:*
+
 - **Detach and cleanup wait for the device to let go of a disconnected
   connection** (AUD-197, 2026-11-25;
   [#398](https://github.com/seo-rii/maki/pull/398)). When something held
@@ -1394,6 +1422,8 @@ documents.
   `ENOSPC` on a filesystem that has none, where it fails closed
   ([architecture](docs/architecture.md), SPEC §43).
 
+*First published in `v0.1.0-rc.1`, tagged 2026-11-24 at `956e354`:*
+
 - **A connect retries while the kernel reports the NBD device busy** (AUD-150,
   2026-11-24; [#375](https://github.com/seo-rii/maki/pull/375)). The kernel
   refuses `NBD_CMD_CONNECT` with `EBUSY` while anything has the unconnected
@@ -1506,6 +1536,8 @@ documents.
 
 ### Fixed
 
+*First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
+
 - **2026-11-27 tenth round: the fuzz qualification's verdicts** (AUD-220,
   AUD-223, AUD-224; [#416](https://github.com/seo-rii/maki/pull/416),
   [#421](https://github.com/seo-rii/maki/pull/421),
@@ -1553,6 +1585,9 @@ documents.
   parallel test's `127.0.0.1:0` bind, which failed two tests of
   maki-crypto-websocket's `review_unsent_failover.rs` in CI ([automated
   CI](docs/testing.md#automated-ci)).
+
+*First published in `v0.1.0-rc.2`, tagged 2026-11-26 at `92d4dd4`:*
+
 - **2026-11-25 ninth round: refusals of the rollback-protected backing**
   (AUD-183 to AUD-186; [#391](https://github.com/seo-rii/maki/pull/391)).
   `maki volume gc` refuses a remote backing root that does not hold the
@@ -1602,6 +1637,8 @@ documents.
   level of its own Git checkout, where a published source archive unpacked
   below another checkout got that repository's version
   ([rebuilding from a published source archive](docs/releasing.md#rebuilding-from-a-published-source-archive)).
+
+*First published in `v0.1.0-rc.1`, tagged 2026-11-24 at `956e354`:*
 
 - **2026-11-23 fifth audit: command-line output** (AUD-122, AUD-123;
   [#353](https://github.com/seo-rii/maki/pull/353)). The five binaries no
@@ -2112,6 +2149,8 @@ observable behaviour:
 
 ### Documentation
 
+*First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
+
 - **2026-11-27 tenth round** (AUD-217 to AUD-219;
   [#422](https://github.com/seo-rii/maki/pull/422),
   [#416](https://github.com/seo-rii/maki/pull/416),
@@ -2159,6 +2198,8 @@ observable behaviour:
   that can, fails (it creates a missing `rollback.lock` before it fails at the
   witness) and the comment of `maki-witness`'s `volume_identity`. `v0.1.0-rc.2` was tagged at `92d4dd4`
   on 2026-11-26, before this round.
+
+*First published in `v0.1.0-rc.2`, tagged 2026-11-26 at `92d4dd4`:*
 
 - **2026-11-25 follow-up round** (AUD-199;
   [#402](https://github.com/seo-rii/maki/pull/402)). The first-volume block
@@ -2215,6 +2256,8 @@ observable behaviour:
   A/B store which empties a torn copy can fail
   with `ENOSPC` (configuration, operations) and the backing filesystem
   assumption behind it (SPEC §43, support matrix).
+
+*First published in `v0.1.0-rc.1`, tagged 2026-11-24 at `956e354`:*
 
 - **2026-11-24 seventh round** (AUD-147, AUD-148, AUD-151, AUD-157, AUD-158).
   SPEC §6 gains an "NBD connection" section: the handshake, the netlink

@@ -551,23 +551,9 @@ create` and `maki check` print and attach logs: "[crypto.http] timeout is
 the other family gets less than half of a timeout under 600 ms and is never
 tried at 300 ms or less, so such a host can fail every connect".
 
-Maki cannot shorten those 300 ms over HTTP. reqwest builds hyper-util's
-connector itself and never sets its other-family delay
-(`set_happy_eyeballs_timeout`); neither reqwest 0.12.28 nor 0.13.5 offers a
-way to. Its resolver hook decides only which addresses there are and in what
-order: the connector still splits them by family, and the first family's
-addresses together keep the whole connect timeout. A connect timeout shorter
-than `timeout` would end the first family, and so start the other, sooner,
-but it is also the bound over a host's only address and over the whole
-connect, TLS handshake included. A connector layer can read the URI only
-through the `Debug` output of the value it is handed (`Unnameable`), cannot
-build the connection type reqwest uses (`Conn`), and cannot copy that value,
-which is not `Clone`, so all it can do is call reqwest's own connect once and
-pass its result on.
-Two clients, one for each family, raced by Maki would keep a pool each and
-could both send a request that is not retry-safe. Shortening the delay needs
-a change to reqwest, or an HTTP client built on hyper-util with a connector of
-Maki's own, as the WebSocket transport dials the addresses itself. The gRPC
+Maki cannot shorten those 300 ms over HTTP: reqwest builds hyper-util's
+connector and offers no way to set its other-family delay
+([architecture](architecture.md#provider-boundary) says why). The gRPC
 transport builds hyper-util's connector itself and sets the delay (below).
 
 A per-item mapping without `body.items_path` sends one unit per HTTP call.

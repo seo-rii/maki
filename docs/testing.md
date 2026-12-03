@@ -213,9 +213,9 @@ the device, so the detach's final teardown must have waited for the close.
 It attaches again with `init_sentinel` off and compares the hashes, kills
 nbdkit with `SIGKILL` under the mount, requires `maki-attach cleanup` to
 release the attachment without it, starts a new nbdkit on the same backing,
-attaches a third time and compares the hashes. In the job's runs of
-2026-11-26 the killed daemon's device still showed its connection, so that
-cleanup took cleanup's detach path. The run then kills nbdkit again and
+attaches a third time and compares the hashes. A killed daemon's device
+still shows its connection, so that cleanup takes cleanup's detach path.
+The run then kills nbdkit again and
 leaves the device showing no connection with the attach record in place:
 `scripts/privileged_validation_nbd.py kernel-disconnect` sends the kernel's
 `NBD_CMD_DISCONNECT` over generic netlink for the attachment's identifier,
@@ -230,9 +230,7 @@ it started. Read from the kernel's NBD driver, the device keeps a
 connection's attributes while anything holds it open, a mount or a mapping
 above all, so a device that shows no connection has neither left, and the
 disconnected recovery that a kernel can reach only retires the record. The
-job's runs with these steps whose logs are kept (2026-11-27; Linux
-`7.0.0-1020-azure`, and `7.0.0-1016-aws` in the run at 8b9ef4d) showed it
-for the mapping: after `NBD_CMD_DISCONNECT` the device still showed the
+job's runs showed it for the mapping ([remediation log](review-remediation.md#third-follow-up-round-2026-11-27-aud-205aud-210)): after `NBD_CMD_DISCONNECT` the device still showed the
 connection with XFS mounted on the LV and again after the unmount, and
 showed none once the mapping was removed (the mount sits on the mapping,
 so its own effect is not told apart); cleanup then logged disconnected
@@ -300,10 +298,10 @@ quick start's start block. With every target started, the opener holds each
 volume's device and keeps it 10 seconds after its disconnect, and one
 `systemctl stop` stops the three targets (AUD-197). Each attach unit's stop
 runs `maki-attach cleanup`, which waits for its opener without the global
-attach lock. With that, the job's run at 31b7ef8 measured the three stops
-overlapping, 10.183, 10.246 and 10.310 s, about the hold each; its runs
-before the change measured them queued on the lock, about 10.2, 20.3 and
-30.5 s. The driver requires neither. `systemctl stop` returns once the targets' own jobs are done, before
+attach lock. With that the three stops overlap, each taking about its hold,
+where before that change they queued on the lock and ended about 10, 20 and
+30 s after the request (the job's runs are in the
+[remediation log](review-remediation.md#third-follow-up-round-2026-11-27-aud-205aud-210)). The driver requires neither. `systemctl stop` returns once the targets' own jobs are done, before
 the attach units they are ordered after have stopped, so the driver looks at
 each attach unit until it is inactive or failed, for up to 300 s. systemd
 then garbage-collects an inactive unit, and `systemctl show` loads a fresh
@@ -911,13 +909,8 @@ keys after malformed JSON, duplicate replacement, successful parsing and batch
 errors. Their owned-buffer scope and the remaining serde/transport-private
 copies are documented in [transport memory](transport-memory.md#http-decoded-payloads).
 
-The combined 2026-09-20 implementation passed `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --locked`: 1,051 passing test invocations, zero failures
-and ten ignored tests. This run used an immutable source snapshot and a private
-`CARGO_TARGET_DIR`; evidence is in
-`~/logs/maki-tls-final-20260920T090302Z/` (`exit.status` 0, `test.log`).
-The ignored long-running and external-service gates were not part of this run.
+The local run of these suites that completed the TLS work on 2026-09-20 is
+recorded in [local validation runs](qualification/local-validation-runs-2026-09.md#encrypted-transports-2026-09-20).
 
 `maki-test-support` provides the reusable verification environment:
 
@@ -1140,25 +1133,11 @@ tests, see the
 builds each campaign in a target directory private to that frozen run, records
 status and exit codes, and supports cancellation. The extended profile retains
 the original five suites and adds `review_discard_crash`,
-`review_discard_model`, and `review_discard_reclaim_retry`. The run at `9fec035`
-finished on 2026-09-20 with 100/100 rounds, 500 successful suite invocations,
-3,600 passing test invocations and supervisor exit 0; its result ledger and
-source/binary hashes were verified. Repeated fixed-seed model runs do not
-replace real-DB, physical-power or long-duration parser qualification.
-
-A second extended campaign from `f5bde3e` ran from 2026-09-20 11:18:48 UTC to
-17:04:40 UTC (2026-09-21 02:04:40 KST). It completed 100/100 rounds across all
-eight suites: 800 successful suite executions and 4,800 passing test invocations
-in 20,751.6 seconds, with supervisor exit 0. The private run directory is
-`~/logs/maki-storage-20260920T111848Z-5111c6/`; `status.json`, the 800-row
-`results.jsonl` ledger, frozen source and binary hashes, and per-suite logs retain
-the evidence. The fixed-seed/model and simulated power-loss coverage does not
-replace a real database, physical power loss, or production qualification.
-Inspect the completed result without restarting it:
-
-```bash
-python3 -B scripts/storage-repeat-validation.py status --run-dir ~/logs/maki-storage-20260920T111848Z-5111c6
-```
+`review_discard_model`, and `review_discard_reclaim_retry`. Its runs at `9fec035`
+and `f5bde3e` (100 rounds each) are recorded in
+[local validation runs](qualification/local-validation-runs-2026-09.md#background-storage-runs).
+Repeated fixed-seed model runs do not replace real-DB, physical-power or
+long-duration parser qualification.
 
 The separate [v3 GCE reset campaign](qualification/gce-discard-reset-validation-2026-09-20.md)
 passed ten whole-instance resets with 160 verified units and a zero-invalid-slot

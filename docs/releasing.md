@@ -287,7 +287,10 @@ who published it; the notes say so. It installs nothing and qualifies
 nothing: a published candidate has passed the build jobs only, and the
 [qualification handoff](#qualification-and-publication-handoff) still
 applies. It does not edit the changelog, the status page or the support
-matrix, and it never marks a release as "latest".
+matrix, and it never marks a release as "latest". Once a candidate is
+published, add its *First published in* line, with the tag's date and
+commit, to each subsection of the [changelog](../CHANGELOG.md) above the
+newest entry the candidate includes, as the changelog's header describes.
 
 When publication fails, the run summary reports the observed release and tag
 state. If GitHub confirmed creation, the summary identifies the draft by
