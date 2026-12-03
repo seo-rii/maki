@@ -17,7 +17,8 @@
 //! records stay pending) so a later barrier still syncs them. Callers must
 //! treat *every* return from [`JournalWriter::append`] — including errors —
 //! as a point where `durable_sequence` may have moved (an automatic roll
-//! seals the previous segment).
+//! seals the previous segment); the volume appends only through
+//! `Volume::append_record`, which promotes its overlay after every return.
 //!
 //! Persistence errors are never "retried" by repeating the syscall:
 //! - A failed `fdatasync` leaves the dirty pages *clean and unpersisted* on
