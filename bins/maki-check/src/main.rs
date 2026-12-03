@@ -19,7 +19,8 @@ use std::sync::Arc;
 use maki_backing::Backing;
 
 const USAGE: &str =
-    "usage: maki-check <volume-backing-root> [--deep] [--journal-segment-size <bytes>]";
+    "usage: maki-check <volume-backing-root> [--deep] [--journal-segment-size <bytes>]
+       maki-check --help | --version";
 
 /// `eprintln!` that cannot panic. The macro panics when the write fails,
 /// and stderr can be a pipe whose reader has gone: the panic would replace
@@ -72,16 +73,36 @@ fn main() -> ExitCode {
         diagnostic!("warning: cannot raise the open-file soft limit: {e}");
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mut root: Option<&std::path::Path> = None;
-    let mut deep = false;
-    let mut segment_size: u64 = 256 << 20;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].to_str() {
+    // Help and the version are answered only as the sole argument, as by the
+    // other binaries: anywhere else they are misuse, so a wrapper that
+    // appends arguments never turns a check into a no-op that exits 0, the
+    // status of a passed check.
+    if let [only] = args.as_slice() {
+        match only.to_str() {
             Some("--help" | "-h") => return print_result(&format!("{USAGE}\n")),
             Some("--version" | "-V") => {
                 return print_result(&format!("maki-check {}\n", env!("CARGO_PKG_VERSION")));
             }
+            _ => {}
+        }
+    }
+    let mut root: Option<&std::path::Path> = None;
+    let mut deep = false;
+    let mut segment_size: u64 = 256 << 20;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let option = args[i].to_str();
+        // A repeated option is refused rather than letting the last one win,
+        // which would hide a typo.
+        if let Some(name @ ("--deep" | "--journal-segment-size")) = option {
+            if seen.contains(&name) {
+                diagnostic!("error: duplicate option: {name}");
+                return usage();
+            }
+            seen.push(name);
+        }
+        match option {
             Some("--deep") => deep = true,
             Some("--journal-segment-size") => {
                 i += 1;
