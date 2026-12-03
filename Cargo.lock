@@ -1009,6 +1009,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tonic",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]

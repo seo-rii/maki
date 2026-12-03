@@ -729,6 +729,16 @@ and the upgrade then run on that connection, with the certificate verified for
 the URL's host, never for the address it resolved to; their failure is not
 retried at another address. No proxy is used.
 
+A connection attempt that fails ends its error with the cause where the
+operating system or the resolver reported one, as the HTTP transport does,
+as in "grpc connection failed: Connection refused (os error 111)" or
+"websocket connection failed before upgrade completed: failed to lookup
+address information: Name or service not known". A WebSocket peer that
+closes the connection during the upgrade reads "... the connection ended
+during the upgrade". The endpoint URL is never shown, and neither is any
+cause when the failure holds a TLS error, whose text can name what the
+peer's certificate presents.
+
 Providers that do not declare `retry_safe` are sent every request at most
 once (`crypto.capabilities.retry_safe` defaults to `false`; declare
 `retry_safe = true` only for a provider whose operations may be repeated
