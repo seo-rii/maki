@@ -311,20 +311,30 @@ impl AbStore {
         backing: &dyn Backing,
         record: &mut T,
     ) -> Result<(), FormatError> {
+        self.store_to(backing, record).map(|_| ())
+    }
+
+    /// [`Self::store`], returning the path of the side it wrote.
+    pub(crate) fn store_to<T: AbRecord>(
+        &self,
+        backing: &dyn Backing,
+        record: &mut T,
+    ) -> Result<&str, FormatError> {
         self.require_distinct_target()?;
         let a = self.read_bytes::<T>(backing, &self.a)?;
         let b = self.read_bytes::<T>(backing, &self.b)?;
         self.store_with_images(backing, record, a.as_deref(), b.as_deref())
     }
 
-    /// Use the exact copies already read under the caller's exclusive volume lock.
+    /// Use the exact copies already read under the caller's exclusive volume
+    /// lock. Returns the path of the side it wrote.
     pub(crate) fn store_with_images<T: AbRecord>(
         &self,
         backing: &dyn Backing,
         record: &mut T,
         a: Option<&[u8]>,
         b: Option<&[u8]>,
-    ) -> Result<(), FormatError> {
+    ) -> Result<&str, FormatError> {
         self.require_distinct_target()?;
         let max_existing = [a, b]
             .into_iter()
@@ -428,7 +438,7 @@ impl AbStore {
         // turn rather than discarding a potentially newer generation
         // (N-09 is subsumed by the BUG-001 preserve-first rule).
         file.sync_data()?;
-        Ok(())
+        Ok(target)
     }
 }
 

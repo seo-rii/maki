@@ -53,7 +53,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use maki_backing::{Backing, BackingFile};
-use maki_format::durable_proof::{DurableProof, DurableProofStore};
+use maki_format::durable_proof::{DurableProof, DurableProofSession, DurableProofStore};
 use maki_format::journal::{
     checked_append_footprint, encode_record_parts, DurableMark, SegmentHeader, SEGMENT_HEADER_SIZE,
 };
@@ -129,6 +129,10 @@ pub struct JournalWriter {
     mark: Option<Arc<dyn BackingFile>>,
     /// Required v2 evidence, validated before the writer can be constructed.
     proof: DurableProof,
+    /// The proof copies this writer's last publication wrote and synced.
+    /// Starts empty on resume, so the first barrier preserves whatever
+    /// recovery or an earlier process left; a failed publication empties it.
+    proof_session: DurableProofSession,
     /// Sealed segments whose records are all at or below this sequence may
     /// be non-contiguous: they are checkpoint-covered survivors whose
     /// neighbours' deletion persisted (recovery accepts such holes, K-07)
@@ -164,6 +168,7 @@ impl JournalWriter {
             creation_cleanup: None,
             mark: None,
             proof,
+            proof_session: DurableProofSession::default(),
             holes_allowed_below: 0,
             sync_failures: 0,
         }
@@ -333,7 +338,11 @@ impl JournalWriter {
             candidate.durable_sequence = self.appended_sequence;
             candidate.segment_index = active.info.index;
             candidate.durable_size = active.write_offset;
-            if let Err(error) = DurableProofStore::advance(self.backing.as_ref(), &mut candidate) {
+            if let Err(error) = DurableProofStore::advance_in(
+                self.backing.as_ref(),
+                &mut candidate,
+                &mut self.proof_session,
+            ) {
                 active.needs_redirty = true;
                 self.sync_failures += 1;
                 self.sanitize();

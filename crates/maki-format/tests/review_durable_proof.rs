@@ -5,7 +5,8 @@
 
 use maki_backing::Backing;
 use maki_format::durable_proof::{
-    DurableProof, DurableProofStore, DURABLE_PROOF_A as A, DURABLE_PROOF_B as B,
+    DurableProof, DurableProofSession, DurableProofStore, DURABLE_PROOF_A as A,
+    DURABLE_PROOF_B as B,
 };
 use maki_format::FormatError;
 use maki_test_support::crash_backing::FaultOp;
@@ -497,4 +498,273 @@ fn incomplete_initialization_is_not_reported_as_a_successful_mirror() {
         ));
         assert_eq!(backing.list("journal").unwrap(), before);
     }
+}
+
+/// The flush-class operations of one advance, in order.
+fn barriers_of(backing: &CrashableBacking, run: impl FnOnce()) -> Vec<String> {
+    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let traced = trace.clone();
+    backing.set_fault_hook(Some(Arc::new(move |op| {
+        let entry = match op {
+            FaultOp::SyncData { path } => format!("sync {path}"),
+            FaultOp::SyncDir { dir } => format!("dirsync {dir}"),
+            _ => return None,
+        };
+        traced.lock().unwrap().push(entry);
+        None
+    })));
+    run();
+    backing.set_fault_hook(None);
+    let trace = trace.lock().unwrap();
+    trace.clone()
+}
+
+fn set_horizon(proof: &mut DurableProof, sequence: u64) {
+    proof.durable_sequence = sequence;
+    proof.durable_size = 48 + 64 * sequence;
+}
+
+fn both_copies_attest(backing: &CrashableBacking, sequence: u64, context: &str) {
+    for path in [A, B] {
+        assert_eq!(
+            DurableProof::decode(&read(backing, path))
+                .unwrap()
+                .durable_sequence,
+            sequence,
+            "{path}: {context}"
+        );
+    }
+}
+
+/// The full publication preserves each newest side before replacing the
+/// other one: two stores, each syncing its preserved side, the journal
+/// directory, its new side and the directory again.
+fn full_publication(trace: &[String]) -> bool {
+    trace.len() == 8 && trace.iter().filter(|op| op.starts_with("dirsync")).count() == 4
+}
+
+#[test]
+fn a_session_republishes_the_copies_it_synced_with_one_sync_each() {
+    let (backing, mut proof) = setup();
+    let mut session = DurableProofSession::default();
+    // The session's first advance knows nothing yet and takes the full path.
+    set_horizon(&mut proof, 1);
+    let first = barriers_of(&backing, || {
+        DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap()
+    });
+    assert!(full_publication(&first), "first advance: {first:?}");
+    for sequence in 2..6 {
+        set_horizon(&mut proof, sequence);
+        let trace = barriers_of(&backing, || {
+            DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap()
+        });
+        // Both copies were written and synced by this session's last
+        // advance, their names synced since: write each side once more.
+        assert_eq!(trace.len(), 2, "advance to {sequence}: {trace:?}");
+        assert_ne!(trace[0], trace[1], "advance to {sequence}: {trace:?}");
+        assert!(trace.iter().all(|op| op.starts_with("sync ")), "{trace:?}");
+        backing.crash_all_lost();
+        both_copies_attest(&backing, sequence, "after a power loss");
+    }
+}
+
+#[test]
+fn a_session_takes_the_full_path_when_a_copy_is_not_what_it_synced() {
+    let (backing, mut proof) = setup();
+    let stale = read(&backing, A);
+    let mut session = DurableProofSession::default();
+    set_horizon(&mut proof, 1);
+    DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap();
+    // The older side goes back to its initial copy, durably, behind the
+    // session's back: valid, but not what the session synced.
+    let older = if DurableProof::decode(&read(&backing, A)).unwrap().generation < proof.generation {
+        A
+    } else {
+        B
+    };
+    replace(&backing, older, &stale);
+    set_horizon(&mut proof, 2);
+    let trace = barriers_of(&backing, || {
+        DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap()
+    });
+    assert!(full_publication(&trace), "{trace:?}");
+    backing.crash_all_lost();
+    both_copies_attest(&backing, 2, "after a power loss");
+}
+
+#[test]
+fn a_failed_session_advance_takes_the_full_path_on_its_retry() {
+    let (backing, mut proof) = setup();
+    let mut session = DurableProofSession::default();
+    set_horizon(&mut proof, 1);
+    DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap();
+    set_horizon(&mut proof, 2);
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = count.clone();
+    backing.set_fault_hook(Some(Arc::new(move |op| {
+        if mutation(op) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    })));
+    DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap();
+    backing.set_fault_hook(None);
+    let steps = count.load(Ordering::SeqCst);
+    assert!(steps >= 2, "a session advance writes and syncs both sides");
+
+    for cut in 1..=steps {
+        let (backing, mut proof) = setup();
+        let mut session = DurableProofSession::default();
+        set_horizon(&mut proof, 1);
+        DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap();
+        set_horizon(&mut proof, 2);
+        let candidate = proof.clone();
+        let seen = AtomicUsize::new(0);
+        backing.set_fault_hook(Some(Arc::new(move |op| {
+            (mutation(op) && seen.fetch_add(1, Ordering::SeqCst) + 1 == cut)
+                .then(|| io::Error::other("proof publication interrupted"))
+        })));
+        assert!(
+            DurableProofStore::advance_in(&backing, &mut proof, &mut session).is_err(),
+            "cut {cut}"
+        );
+        backing.set_fault_hook(None);
+        assert_eq!(
+            proof, candidate,
+            "failed advance changed the proof, cut {cut}"
+        );
+        // The same process retries: what the failure left is unknown, so
+        // the retry preserves the newest side before replacing the other.
+        let retry = barriers_of(&backing, || {
+            DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap()
+        });
+        assert!(full_publication(&retry), "cut {cut}: {retry:?}");
+        backing.crash_all_lost();
+        both_copies_attest(&backing, 2, &format!("cut {cut}, after a power loss"));
+    }
+}
+
+#[test]
+fn a_failed_session_sync_never_lets_the_retry_overwrite_the_last_durable_copy() {
+    let (backing, mut proof) = setup();
+    let mut session = DurableProofSession::default();
+    set_horizon(&mut proof, 1);
+    DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap();
+    set_horizon(&mut proof, 2);
+    // The first side the session advance writes is the older one.
+    let older = if DurableProof::decode(&read(&backing, A)).unwrap().generation
+        < DurableProof::decode(&read(&backing, B)).unwrap().generation
+    {
+        A
+    } else {
+        B
+    };
+    let newer = if older == A { B } else { A };
+    backing.set_fault_hook(Some(Arc::new(move |op| match op {
+        FaultOp::SyncData { path } if *path == older => Some(io::Error::other("writeback EIO")),
+        _ => None,
+    })));
+    assert!(DurableProofStore::advance_in(&backing, &mut proof, &mut session).is_err());
+    let durable_newer = read(&backing, newer);
+    // The retry fails at the same sync: it preserved the readable new
+    // proof first and has not touched the last durable copy.
+    assert!(DurableProofStore::advance_in(&backing, &mut proof, &mut session).is_err());
+    assert_eq!(
+        read(&backing, newer),
+        durable_newer,
+        "retry touched the last durable proof before preserving the newer one"
+    );
+    backing.set_fault_hook(None);
+    DurableProofStore::advance_in(&backing, &mut proof, &mut session).unwrap();
+    backing.crash_all_lost();
+    both_copies_attest(&backing, 2, "after a power loss");
+}
+
+/// One writer process advancing the proof with a session, disturbed by
+/// failed operations (the process lives on), deaths at any operation and
+/// power losses that tear unsynced writes. Whatever the disturbance, the
+/// pair never loads less than the last acknowledged horizon, nor a horizon
+/// nobody attempted since.
+fn session_chain(seed: u64, tear: usize) -> Result<(), String> {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let machine = CrashableBacking::new().with_tearing(tear);
+    let mut process = machine.process();
+    let mut proof = DurableProofStore::initialize(process.as_ref(), UUID).unwrap();
+    let mut session = DurableProofSession::default();
+    let mut acknowledged = 0u64;
+    let mut attempted: Vec<u64> = Vec::new();
+    let mut history = format!("seed {seed}, torn-write unit {tear}");
+    for sequence in 1..40u64 {
+        let mut candidate = proof.clone();
+        set_horizon(&mut candidate, sequence);
+        let roll = rng.random_range(0..100u32);
+        let at = rng.random_range(0..12usize);
+        let died = roll >= 80;
+        if roll >= 55 {
+            let count = AtomicUsize::new(0);
+            machine.set_lenient_sync_failures(died);
+            machine.set_fault_hook(Some(Arc::new(move |_op: &FaultOp<'_>| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                (if died { n >= at } else { n == at }).then(|| io::Error::other("disturbed"))
+            })));
+        }
+        let stored =
+            DurableProofStore::advance_in(process.as_ref(), &mut candidate, &mut session).is_ok();
+        machine.set_fault_hook(None);
+        machine.set_lenient_sync_failures(false);
+        history += &format!("\n  advance {sequence} -> {stored}");
+        if stored {
+            acknowledged = sequence;
+            attempted.clear();
+            proof = candidate;
+        } else {
+            attempted.push(sequence);
+        }
+        let event = rng.random_range(0..100u32);
+        // A failure the process survives is retried by the same process.
+        if died || event < 15 {
+            let power_loss = event < 60;
+            if power_loss {
+                machine.crash(&mut rng);
+                history += ", power loss";
+            } else {
+                history += ", restart";
+            }
+            // A new process, which knows nothing about the copies.
+            process = machine.process();
+            session = DurableProofSession::default();
+            let loaded = DurableProofStore::load(process.as_ref(), UUID)
+                .map_err(|error| format!("LOST: {error}\n{history}"))?;
+            let seen = loaded.durable_sequence;
+            if seen != acknowledged && !attempted.contains(&seen) {
+                return Err(format!(
+                    "the pair loads {seen}; acknowledged {acknowledged}, attempted \
+                     {attempted:?}\n{history}"
+                ));
+            }
+            if power_loss {
+                acknowledged = seen;
+                attempted.clear();
+            }
+            proof = loaded;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_disturbed_writer_session_never_loses_or_regresses_the_horizon() {
+    let failed: Vec<String> = [8, 16, 32]
+        .into_iter()
+        .flat_map(|tear| (0..150).filter_map(move |seed| session_chain(seed, tear).err()))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} failing chain(s); first:\n{}",
+        failed.len(),
+        failed[0]
+    );
 }

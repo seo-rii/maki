@@ -1563,11 +1563,19 @@ contradictory equal generations and regressing horizons MUST fail explicitly.
 An unchanged sequence MUST NOT move to a different record end merely because
 an empty successor segment was created.
 
-After journal data sync, two preserve-first A/B publications of the same horizon
-and their directory syncs MUST complete before the public durable sequence or
-FUA/FLUSH acknowledgement advances. Both copies then attest that horizon even
-though their generations differ. The highest valid proof MUST be preserved
-before replacing the lower or invalid side. One missing/stale/corrupt copy may
+After journal data sync, two A/B publications of the same horizon MUST complete
+before the public durable sequence or FUA/FLUSH acknowledgement advances. Both
+copies then attest that horizon even though their generations differ. The
+highest valid proof MUST be durable, under a durable name, before the lower or
+invalid side is replaced. A publication establishes that by preserving it
+first (rewriting its exact bytes, syncing it and the journal directory) and
+syncs the journal directory again after writing its target. A writer MAY skip
+the preserving rewrite and both directory syncs only while each copy reads back
+exactly as the bytes that the same process's own last publication wrote to it
+and synced successfully, with the journal directory synced after both names
+existed; each publication then writes and syncs only its target. Recovery, a
+writer's first publication after it resumed, and every publication after a
+failed one MUST take the preserving path. One missing/stale/corrupt copy may
 be tolerated when another retains the current horizon; both invalid/absent
 copies MUST refuse v2 and v3 recovery, including on an empty-looking volume.
 
@@ -1947,7 +1955,7 @@ journal append
  ↓
 journal fdatasync
  ↓
-publish the same required horizon to both proof copies and sync directory entries
+publish the same required horizon to both proof copies (directory syncs per §21)
  ↓
 verify durable_sequence
  ↓
@@ -1976,7 +1984,7 @@ A/B append complete
  ↓
 journal fdatasync
  ↓
-publish the same required horizon to both proof copies and sync directory entries
+publish the same required horizon to both proof copies (directory syncs per §21)
  ↓
 advance durable_sequence
  ↓
