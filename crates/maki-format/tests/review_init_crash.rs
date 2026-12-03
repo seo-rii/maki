@@ -4,6 +4,14 @@
 //! superblock already present") but could not attach either (no catalog, no
 //! checkpoint state). The superblock is the commit point: when either copy
 //! survives a power loss, everything attach requires survives with it.
+//!
+//! The sweep cuts the creation at every operation and then lets only the
+//! process die, loses every volatile operation, or loses power with each of
+//! `SEEDS` seeds of the crash model. The seeded losses matter: they keep a pending
+//! rename such as `superblock.next -> superblock.a` while losing unrelated
+//! entries created before it, which a loss of everything volatile never
+//! does, so only they show that each prerequisite is durable before the
+//! superblock *exists*, not merely before the next root sync.
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +27,7 @@ use maki_format::init::{create_volume, create_volume_with_discard};
 use maki_format::layout;
 use maki_format::superblock::{load_volume_superblock, Superblock};
 use maki_test_support::crash_backing::{CrashableBacking, FaultOp};
+use rand::{rngs::StdRng, SeedableRng};
 
 fn superblock() -> Superblock {
     Superblock {
@@ -33,7 +42,7 @@ fn superblock() -> Superblock {
     }
 }
 
-fn create(backing: &CrashableBacking, discard: bool) -> Result<Superblock, String> {
+fn create(backing: &dyn Backing, discard: bool) -> Result<Superblock, String> {
     let result = if discard {
         create_volume_with_discard(backing, superblock())
     } else {
@@ -50,15 +59,19 @@ fn die_at(backing: &CrashableBacking, cut: usize) {
     })));
 }
 
+fn machine() -> CrashableBacking {
+    CrashableBacking::new().with_tearing(512)
+}
+
 fn operations_in_a_clean_create(discard: bool) -> usize {
-    let backing = CrashableBacking::new();
+    let backing = machine();
     let seen = Arc::new(AtomicUsize::new(0));
     let counter = seen.clone();
     backing.set_fault_hook(Some(Arc::new(move |_op: &FaultOp<'_>| {
         counter.fetch_add(1, Ordering::SeqCst);
         None
     })));
-    create(&backing, discard).unwrap();
+    create(backing.process().as_ref(), discard).unwrap();
     seen.load(Ordering::SeqCst)
 }
 
@@ -84,32 +97,50 @@ fn attachable(backing: &dyn Backing) -> Result<(), String> {
     Ok(())
 }
 
+/// Seeds of the crash model's sampled power loss tried at every cut.
+const SEEDS: u64 = 32;
+
+/// No power loss (`None`), every volatile operation lost (`Some(0)`), or
+/// the crash model's sampled power loss with that seed. A sampled loss
+/// keeps each pending entry with probability one half, so one that strands
+/// a prerequisite needs several seeds per cut to show up reliably.
+fn endings() -> impl Iterator<Item = Option<u64>> {
+    std::iter::once(None).chain((0..=SEEDS).map(Some))
+}
+
 #[test]
 fn a_crash_during_creation_never_publishes_a_superblock_without_its_volume() {
+    let mut wrong = Vec::new();
     for discard in [false, true] {
         let total = operations_in_a_clean_create(discard);
         assert!(total > 10, "the sweep must see the whole creation");
         for cut in 0..=total {
-            let backing = CrashableBacking::new();
-            die_at(&backing, cut);
-            let created = create(&backing, discard);
-            assert_eq!(created.is_ok(), cut == total, "cut {cut}: {created:?}");
-            backing.set_fault_hook(None);
-            backing.crash_all_lost();
-
-            let superblock_survived = backing.exists(layout::SUPERBLOCK_A).unwrap()
-                || backing.exists(layout::SUPERBLOCK_B).unwrap();
-            if superblock_survived {
-                if let Err(missing) = attachable(&backing) {
-                    panic!(
-                        "discard {discard}, cut {cut}/{total}: a superblock survived the crash \
-                         but the volume cannot attach: {missing}"
-                    );
+            for ending in endings() {
+                let backing = machine();
+                die_at(&backing, cut);
+                let created = create(backing.process().as_ref(), discard);
+                assert_eq!(created.is_ok(), cut == total, "cut {cut}: {created:?}");
+                backing.set_fault_hook(None);
+                match ending {
+                    None => {}
+                    Some(0) => backing.crash_all_lost(),
+                    Some(seed) => backing.crash(&mut StdRng::seed_from_u64(seed)),
                 }
-            }
-            if cut == total {
-                attachable(&backing).expect("a completed creation is durable");
+
+                let view = backing.process();
+                let superblock_survived = view.exists(layout::SUPERBLOCK_A).unwrap()
+                    || view.exists(layout::SUPERBLOCK_B).unwrap();
+                if superblock_survived || cut == total {
+                    if let Err(missing) = attachable(view.as_ref()) {
+                        wrong.push(format!(
+                            "discard {discard}, cut {cut}/{total}, power loss {ending:?}: \
+                             superblock copies survived {superblock_survived}, but the \
+                             volume cannot attach: {missing}"
+                        ));
+                    }
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
