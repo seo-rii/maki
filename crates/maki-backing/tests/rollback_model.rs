@@ -365,3 +365,40 @@ fn replaying_old_valid_arena_bytes_under_current_witness_is_rejected() {
         io::ErrorKind::InvalidData
     );
 }
+
+/// A directory sync publishes the committed names of every other directory
+/// with the working names of the synced one, so removals elsewhere that are
+/// not synced yet still count. Such a manifest would hold more names than
+/// the limit: the sync is refused for want of space, like any creation past
+/// the limit, never as damage, and the session goes on, so syncing the other
+/// directory first lets it through.
+#[test]
+fn a_sync_past_the_entry_limit_is_out_of_space_not_damage() {
+    let Some((root, witness)) = dirs() else {
+        return;
+    };
+    let backing = RollbackBacking::create(root.path(), witness.path(), PAGE as u64).unwrap();
+    backing.create_dir_all("a").unwrap();
+    for index in 0..4000 {
+        backing.open(&format!("a/{index}"), true).unwrap();
+    }
+    backing.sync_dir("a").unwrap();
+    for index in 0..3000 {
+        backing.remove(&format!("a/{index}")).unwrap();
+    }
+    // Directories take names and no file identity, which the committed
+    // names in `a` still hold.
+    for index in 0..200 {
+        backing.create_dir_all(&format!("b/{index}")).unwrap();
+    }
+    let error = backing.sync_dir("b").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(28), "{error}");
+    assert!(error.kind() != io::ErrorKind::InvalidData, "{error}");
+
+    backing.sync_dir("a").unwrap();
+    backing.sync_dir("b").unwrap();
+    drop(backing);
+    let reopened = RollbackBacking::open(root.path(), witness.path()).unwrap();
+    assert_eq!(reopened.list("a").unwrap().len(), 1000);
+    assert_eq!(reopened.list("b").unwrap().len(), 200);
+}

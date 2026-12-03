@@ -308,7 +308,11 @@ create itself is root's, and so is everything in it, so the daemon cannot open
 it; the command then warns with the `chown -R maki:maki` of each such path to
 run before the first start. An existing raw or protected backing is refused;
 there is no implicit enrollment, in-place conversion or automatic witness
-recreation.
+recreation. A creation, local or remote, refused for what its directories
+hold or for where they are leaves them as it found them: a backing root or
+witness directory that holds something else is examined read-only and refused
+before any lock file is created in it, and a witness on the backing's
+filesystem is refused before either directory is created.
 
 The outer creation publishes the witness anchor last, and until then
 nothing can open the volume, so nothing was acknowledged. A `maki volume
@@ -611,7 +615,11 @@ millisecond, gated by `phase_r5_rollback_write_cost_gate_full`). A write that
 extends a reservation still commits, and each commit serializes the complete
 manifest.
 There are at most 4096 namespace entries, 4096 live file identities and 1024 bytes
-per path. This first implementation targets bounded experiments, not high-volume
+per path. A directory sync commits the synced directory's names beside the
+committed names of every other directory, names removed there and not synced
+yet included; a sync that would commit more than 4096 entries fails with
+`ENOSPC` and changes nothing, and syncing the other directory first lets it
+through. This first implementation targets bounded experiments, not high-volume
 production I/O. Whole-process RSS, latency and hard-power-loss qualification on
 independent persistent disks remain outstanding.
 
