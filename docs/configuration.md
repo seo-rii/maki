@@ -343,14 +343,15 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   additional response capacity. Remote responses still obey the hard
   runtime cap. A zero limit is rejected;
 - a zero `timeout` for any remote transport;
-- TLS material that does not exist or cannot be read, `client_key` without
-  `client_cert_file`, and `server_name` (unsupported: put the certificate's name
-  in the endpoint URL);
+- TLS material that does not exist, cannot be read or is larger than the
+  1 MiB the transports read, `client_key` without `client_cert_file`, and
+  `server_name` (unsupported: put the certificate's name in the endpoint URL);
 - the `keyring` credential source, which this build does not implement, the
   same credential name declared with different sources, a credential name the
   loaders cannot read or an `env` name no environment variable can have, and
   a credential `format` without exactly one `{}`
-  placeholder or on a reference that is not a header or metadata value (see
+  placeholder, with a control character other than tab, or on a reference
+  that is not a header or metadata value (see
   [credentials](#credentials-and-secrets)).
 
 The providers additionally refuse unreadable or invalid TLS material at
@@ -370,9 +371,16 @@ for configuration, batch accounting and security limits.
 
 `crypto_compatibility_id` identifies the cryptographic profile rather than a
 network endpoint. Every endpoint in a failover set must decrypt ciphertext from
-every other endpoint. Changing keys, algorithms, nonce layout, context binding,
-or payload encoding without a compatible migration requires a new identity and
-must not attach to an existing volume.
+every other endpoint. Two endpoints of one transport whose URLs name the same
+server (the same scheme, host, port, path and query, the scheme's default port
+and a trailing `/` included) are one server listed twice, not a failover set;
+they validate, but `maki volume create` and `maki check` print, and attach
+logs, the warning "[crypto.http] endpoints "a" and "b" have the same URL: they
+are one server, not a failover set, and the cross-endpoint check compares it
+with itself". Different names for one server are not detected. Changing keys,
+algorithms, nonce layout, context binding, or payload encoding without a
+compatible migration requires a new identity and must not attach to an
+existing volume.
 
 Maki stores the provider type, compatibility identity, and key name in the
 superblock and refuses attach when the configuration disagrees, before it
@@ -468,8 +476,10 @@ its token.
 A header or metadata reference may add `format`, a template with exactly one
 `{}` placeholder that the credential replaces (`format = "Bearer {}"`). The
 rest of the template is sent literally, so never put a secret there.
-Validation refuses a template with no placeholder or with several, and refuses
-`format` on `crypto.key` and `tls.client_key`, which are loaded as stored.
+Validation refuses a template with no placeholder or with several, a template
+that is not a valid header value (a control character other than tab, such as
+a pasted line end), and `format` on `crypto.key` and `tls.client_key`, which
+are loaded as stored.
 Within one volume configuration, references may reuse a name only when they
 declare the same source. For example, `name = "token"` in both the encrypt and
 decrypt mappings is valid with `source = "credential"` on both. Combining that
@@ -1715,14 +1725,14 @@ the array.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `name` | string | required | Unique within the transport |
-| `url` | string | required | A scheme the transport speaks; plaintext schemes only to loopback hosts |
+| `url` | string | required | A scheme the transport speaks; plaintext schemes only to loopback hosts; one already listed draws a warning |
 
 ### `[crypto.<transport>.tls]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `ca_file` | path | unset | Certificates added to the host's and the compiled-in roots |
-| `client_cert_file` | path | unset | Client certificate (over HTTP, also a combined certificate and key) |
+| `ca_file` | path | unset | Certificates added to the host's and the compiled-in roots; at most 1 MiB |
+| `client_cert_file` | path | unset | Client certificate (over HTTP, also a combined certificate and key); at most 1 MiB |
 | `client_key` | credential reference | unset | Client private key; WebSocket and gRPC require it with `client_cert_file` |
 | `server_name` | string | unset | Refused: put the certificate's name in the endpoint URL |
 
@@ -1736,7 +1746,7 @@ values ([credentials](#credentials-and-secrets)).
 |---|---|---|---|
 | `source` | string | required | `credential`, `file` or `env` (`keyring` is refused) |
 | `name` | string | required | The credential's name, or a `file` credential's absolute path |
-| `format` | string | unset | Header and metadata values only: a template with exactly one `{}` |
+| `format` | string | unset | Header and metadata values only: a template with exactly one `{}` and no control character but tab |
 
 ### `[limits]`
 

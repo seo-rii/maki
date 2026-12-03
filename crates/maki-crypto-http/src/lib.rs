@@ -33,7 +33,9 @@ use maki_crypto::{
 };
 // Validation and the provider share one mapping parser and one RFC 6901
 // token decoder, so a validated mapping is exactly the one sent.
-use maki_format::config::{decode_pointer_token, HttpFieldSource, HttpPayloadEncoding};
+use maki_format::config::{
+    decode_pointer_token, is_valid_http_header_value, HttpFieldSource, HttpPayloadEncoding,
+};
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -570,8 +572,8 @@ pub fn read_tls_file(
     path: &str,
     may_hold_private_key: bool,
 ) -> Result<Vec<u8>, CryptoError> {
+    use maki_format::config::MAX_TLS_FILE_BYTES;
     use std::io::Read;
-    const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
     let fail =
         |message: String| fatal(format!("[crypto.{section}.tls] {what} {path:?}: {message}"));
     let opened = if may_hold_private_key {
@@ -1006,15 +1008,6 @@ fn request_target(
     Ok((method, url))
 }
 
-/// The HeaderValue rule (visible ASCII, obs-text, SP, HTAB), checked in
-/// place: `HeaderValue::from_str` would copy a credential into an
-/// allocation that is never wiped.
-fn valid_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
-}
-
 impl HttpCryptoProvider {
     pub fn new(spec: HttpProviderSpec) -> Result<Self, CryptoError> {
         Self::with_client(spec, std::convert::identity)
@@ -1062,7 +1055,7 @@ impl HttpCryptoProvider {
             if let Some((name, _)) = op
                 .headers
                 .iter()
-                .find(|(_, value)| !valid_header_value(value))
+                .find(|(_, value)| !is_valid_http_header_value(value))
             {
                 return Err(fatal(format!(
                     "header {name:?} has an invalid HTTP header value (control character?)"
@@ -1466,7 +1459,7 @@ impl HttpCryptoProvider {
                 };
                 // Likewise an invalid value; never echo a value that may be
                 // a credential.
-                if !valid_header_value(&resolved) {
+                if !is_valid_http_header_value(&resolved) {
                     return Err(fatal(format!(
                         "header {name:?} resolves to an invalid HTTP header value \
                          (control character?)"

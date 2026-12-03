@@ -236,3 +236,45 @@ root = "/x"
             .unwrap_or_else(|e| panic!("{e}\n{raw}"));
     }
 }
+
+/// The rest of the template is sent as written, so it must be a valid
+/// header or metadata value. A template with a control character (a pasted
+/// line end above all) validated and was refused only when the provider
+/// built the value at attach. Both providers take obs-text (bytes from 0x80
+/// on), so a non-ASCII template still validates.
+#[test]
+fn a_template_that_is_not_a_valid_header_value_is_refused() {
+    // TOML escapes: the configuration holds the control character itself.
+    for template in [
+        format!(r"Bearer {{}}{SECRET}\n"),
+        format!(r"Bearer\r\n{SECRET}{{}}"),
+        format!(r"{SECRET}{{}}\u007f"),
+        format!(r"\u0000{SECRET}{{}}"),
+    ] {
+        let reference =
+            format!("{{ source = \"credential\", name = \"tok\", format = \"{template}\" }}");
+        assert_refused(
+            &remote_http(&format!("Authorization = {reference}")),
+            "not a valid header value",
+        );
+        assert_refused(
+            &remote_http(&format!("X-Trace = {reference}")),
+            "not a valid header value",
+        );
+        assert_refused(
+            &remote_grpc(&format!("authorization = {reference}")),
+            "not a valid header value",
+        );
+    }
+    // What the providers accept still validates: a tab, and obs-text.
+    for raw in [
+        remote_http(&format!("Authorization = {}", reference("Bearer\t{}"))),
+        remote_http(&format!("Authorization = {}", reference("{} r\u{e9}gion"))),
+        remote_grpc(&format!("authorization = {}", reference("Bearer\t{}"))),
+        remote_grpc(&format!("authorization = {}", reference("{} r\u{e9}gion"))),
+    ] {
+        parse(&raw)
+            .validate()
+            .unwrap_or_else(|e| panic!("{e}\n{raw}"));
+    }
+}
