@@ -9,7 +9,7 @@
 //! request queued while the handshake fails again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -139,8 +139,17 @@ impl ConnectionCache {
         self.connector.clone()
     }
 
+    /// The cached channel slot. Every section under the lock only reads or
+    /// replaces it, so a panic there (none is known) cannot leave it
+    /// inconsistent: a poisoned lock is taken all the same, never turned
+    /// into a panic of every later call, or into an abort when
+    /// `Exchange::drop` runs while another panic unwinds.
+    fn slot(&self) -> MutexGuard<'_, Option<Arc<CachedChannel>>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn exchange(&self) -> Exchange<'_> {
-        let mut current = self.current.lock().expect("gRPC connection mutex poisoned");
+        let mut current = self.slot();
         // A payload-free attempt can finish after its final waiter left.
         // A later caller must reconnect rather than inherit that stale error.
         if current
@@ -228,11 +237,7 @@ impl Drop for Exchange<'_> {
         {
             return;
         }
-        let mut current = self
-            .cache
-            .current
-            .lock()
-            .expect("gRPC connection mutex poisoned");
+        let mut current = self.cache.slot();
         // Concurrent RPCs may still reference an older channel. A late error
         // or cancellation must never evict a replacement another RPC opened.
         if current
@@ -313,6 +318,26 @@ mod tests {
             HttpConnector::new_with_resolver(crate::Resolver::new()),
             Duration::from_secs(4),
         )
+    }
+
+    /// The cache's lock guards a plain slot that no panic can leave
+    /// inconsistent. A panic while it was held must neither turn every later
+    /// call on the endpoint into a panic nor make `Exchange::drop` panic,
+    /// which would abort the process while another panic unwinds.
+    #[tokio::test]
+    async fn a_poisoned_cache_lock_still_serves_and_retires_channels() {
+        let cache = cache();
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = cache.current.lock();
+            panic!("simulated panic under the connection lock");
+        }));
+        assert!(held.is_err());
+        assert!(cache.current.is_poisoned());
+        let mut failed = cache.exchange();
+        let old = failed.channel.clone();
+        failed.retire();
+        drop(failed);
+        assert!(!Arc::ptr_eq(&cache.exchange().channel, &old));
     }
 
     #[tokio::test]
