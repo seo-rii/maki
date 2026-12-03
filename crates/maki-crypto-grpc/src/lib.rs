@@ -58,6 +58,8 @@ use protected::{ResponseDecodeError, WireItem, WireRequest, WireResponse};
 #[cfg(test)]
 mod protected_tests;
 #[cfg(test)]
+mod proto_contract_tests;
+#[cfg(test)]
 mod tls_tests;
 // A loopback address that never answers needs Linux: a listener whose
 // accept queue is full drops the SYNs sent to it.
@@ -78,7 +80,14 @@ mod test_resolver;
 
 // ---------------------------------------------------------------- messages
 
+// The messages of `packaging/examples/maki-crypto.proto` as plain prost
+// structs, for the fake servers of this crate's and maki-nbdkit's tests. The
+// provider never uses them: it encodes and decodes through the erasing
+// `protected::Wire*` owners. `proto_contract_tests.rs` checks both against
+// the packaged file. Hidden from the documentation: test fixtures, not API.
+
 /// One crypto unit on the wire.
+#[doc(hidden)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CryptoItem {
     #[prost(uint64, tag = "1")]
@@ -87,6 +96,7 @@ pub struct CryptoItem {
     pub data: Vec<u8>,
 }
 
+#[doc(hidden)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CryptoBatchRequest {
     #[prost(string, tag = "1")]
@@ -101,6 +111,7 @@ pub struct CryptoBatchRequest {
     pub format_version: u32,
 }
 
+#[doc(hidden)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CryptoBatchResponse {
     #[prost(message, repeated, tag = "1")]
@@ -172,7 +183,9 @@ fn local_tls_failure(status: &tonic::Status) -> Option<CryptoError> {
     std::error::Error::source(status).and_then(connection::tls_failure)
 }
 
-/// Convenience for tests/docs: class of a mapped code.
+/// The class [`map_status`] gives a status of `code` without metadata. A
+/// test convenience, hidden from the documentation.
+#[doc(hidden)]
 pub fn class_of_code(code: tonic::Code) -> ErrorClass {
     map_status(&tonic::Status::new(code, "x")).class()
 }
