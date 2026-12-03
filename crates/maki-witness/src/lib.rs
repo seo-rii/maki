@@ -1048,6 +1048,14 @@ impl Server {
     /// `PermissionDenied`, a final answer. Closing the connection instead
     /// looks to the client like an outage: failover would try the next
     /// frontend and a remote session would keep running.
+    ///
+    /// For the same reason an envelope this server refuses (another wire
+    /// version, an unknown field) is answered as invalid, or denied without a
+    /// role, when it still names its request id (see [`refused_envelope_id`]):
+    /// a client of this version reports `InvalidInput` or `PermissionDenied`,
+    /// both final, and one of another version receives an answer in a
+    /// version it does not read. A frame that names no id cannot be answered
+    /// and closes the connection.
     fn respond<R: Serialize>(
         &self,
         mut tls: ServerStream,
@@ -1061,31 +1069,44 @@ impl Server {
             error
         };
         let frame = read_frame(&mut tls).map_err(failed)?;
-        let request = parse_request(&frame).map_err(failed)?;
-        remaining(deadline).map_err(failed)?;
-        let operation = request.request.get().as_bytes();
-        let outcome = match role {
-            Some(role) => handler(role, operation),
-            None => Err(unlisted()),
-        };
-        let (response, error) = match outcome {
-            Ok(response) => (Some(response), None),
-            Err(error) => {
-                log_refusal(&tls, role, operation, &error);
-                (None, Some(wire_error(&error)))
+        let (id, response, error, result) = match parse_request(&frame) {
+            Ok(request) => {
+                remaining(deadline).map_err(failed)?;
+                let operation = request.request.get().as_bytes();
+                let outcome = match role {
+                    Some(role) => handler(role, operation),
+                    None => Err(unlisted()),
+                };
+                let result = role.map(|_| ()).ok_or_else(unlisted);
+                match outcome {
+                    Ok(response) => (request.id, Some(response), None, result),
+                    Err(error) => {
+                        log_refusal(&tls, role, operation, &error);
+                        (request.id, None, Some(wire_error(&error)), result)
+                    }
+                }
+            }
+            Err(refused) => {
+                let Some(id) = refused_envelope_id(&frame) else {
+                    return Err(failed(refused));
+                };
+                let refused = if role.is_some() { refused } else { unlisted() };
+                log_refusal(&tls, role, b"", &refused);
+                let error = wire_error(&refused);
+                (id, None, Some(error), Err(refused))
             }
         };
         remaining(deadline).map_err(failed)?;
         let bytes = serialize_frame(&WireResponse {
             version: WIRE_VERSION,
-            id: request.id,
+            id,
             response,
             error,
         })
         .map_err(|_| corrupt("witness response serialization failed"))
         .map_err(failed)?;
         write_frame(&mut tls, bytes.expose()).map_err(failed)?;
-        role.map(|_| ()).ok_or_else(unlisted)
+        result
     }
 
     /// Log a connection that ended without its answer, at most once per
@@ -1251,6 +1272,20 @@ fn parse_request(frame: &SecretBuffer) -> io::Result<IncomingRequest<'_>> {
         return Err(corrupt("unsupported witness wire version"));
     }
     Ok(request)
+}
+
+/// The request id of a frame whose envelope [`parse_request`] refused, read
+/// leniently (any version, unknown fields ignored), so that the refusal can
+/// be answered bound to it. Only the id is kept; nothing else of the frame
+/// is copied out of it.
+fn refused_envelope_id(frame: &SecretBuffer) -> Option<Uuid> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        id: Uuid,
+    }
+    serde_json::from_slice::<Envelope>(frame.expose())
+        .ok()
+        .map(|envelope| envelope.id)
 }
 
 /// Log why a request was refused, before the answer is sent. The error is
