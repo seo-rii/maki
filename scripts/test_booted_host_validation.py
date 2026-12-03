@@ -351,6 +351,14 @@ class Payload(unittest.TestCase):
         self.assertTrue((output / "quickstart/quickstart.sh").is_file())
 
 
+    def test_duplicate_package_checksums_are_rejected(self):
+        guest = self.driver.GUESTS["debian12"]
+        directory = self.package(guest)
+        sums = directory / "SHA256SUMS"
+        sums.write_text("0" * 64 + "  " + guest.package + "\n" + sums.read_text())
+        with self.assertRaisesRegex(SystemExit, "more than once"):
+            self.driver.check_package(guest, directory, self.checkout)
+
     def test_the_runner_suite_gets_a_clone_of_head_and_the_package(self):
         guest = self.driver.GUESTS["debian12"]
         output = self.root / "payload"
