@@ -73,7 +73,8 @@ def check_planned_acks(records, rounds):
                 for epoch in range(rounds)
                 for mode, writes in epoch_writes(epoch) for offset, data in writes)
     for recorded, planned in zip(records, expected, strict=True):
-        if recorded != planned:
+        if (recorded != planned or type(recorded["offset"]) is not int
+                or type(recorded["length"]) is not int):
             raise ValueError("durable ACK ledger differs from the planned workload")
         yield recorded
 
