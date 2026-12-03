@@ -46,6 +46,72 @@ lv_uuid = "hhhhhh-iiii-jjjj-kkkk-llll-mmmm-nnnnnn"
 
 // ---------- configuration ----------
 
+fn socket_accepted(socket: &std::path::Path) -> bool {
+    parse(&config_text())
+        .unwrap()
+        .into_request(
+            "pg",
+            AttachOverrides {
+                nbd_socket: Some(socket.to_str().unwrap().to_owned()),
+                ..Default::default()
+            },
+            true,
+        )
+        .is_ok()
+}
+
+#[test]
+fn attachment_state_names_cannot_be_socket_paths() {
+    for (socket, allowed) in [
+        ("/run", false),
+        ("/run/maki-attach", false),
+        ("/run/maki-attach/attach.lock", false),
+        ("/run/maki-attach/pg.nbd", false),
+        ("/run/maki-attach/other.nbd/socket", false),
+        ("/run/maki-attach/nbd.sock", true),
+        ("/run/maki-attach/ordinary/data.nbd", true),
+        ("/run/maki-attach-alt/pg.nbd", true),
+    ] {
+        assert_eq!(
+            socket_accepted(std::path::Path::new(socket)),
+            allowed,
+            "{socket}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attachment_state_names_are_reserved_through_directory_aliases() {
+    use std::path::Path;
+    let alias = std::env::temp_dir().join(format!("maki-state-socket-{}", std::process::id()));
+    std::os::unix::fs::symlink("/run", &alias).unwrap();
+    let mut prefixes = vec![alias.as_path()];
+    let var_run = Path::new("/var/run");
+    if var_run
+        .canonicalize()
+        .is_ok_and(|path| path == Path::new("/run"))
+    {
+        prefixes.push(var_run);
+    }
+    let mut observed = Vec::new();
+    for prefix in prefixes {
+        for (suffix, allowed) in [
+            ("maki-attach", false),
+            ("maki-attach/attach.lock", false),
+            ("maki-attach/pg.nbd", false),
+            ("maki-attach/nbd.sock", true),
+        ] {
+            let socket = prefix.join(suffix);
+            observed.push((socket_accepted(&socket), allowed, socket));
+        }
+    }
+    std::fs::remove_file(alias).unwrap();
+    for (actual, allowed, socket) in observed {
+        assert_eq!(actual, allowed, "{socket:?}");
+    }
+}
+
 #[test]
 fn config_resolves_defaults_and_auto_device() {
     let cfg = parse(&config_text()).unwrap();
