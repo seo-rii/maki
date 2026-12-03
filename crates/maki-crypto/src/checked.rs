@@ -68,6 +68,22 @@ impl CheckedProvider {
             .await
     }
 
+    // An uncached capability lookup and the first data RPC share one caller budget.
+    async fn within_budget<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, CryptoError>>,
+    ) -> Result<T, CryptoError> {
+        let Some(limit) = self.max_operation_time() else {
+            return operation.await;
+        };
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(limit, operation).await;
+        if start.elapsed() >= limit {
+            return Err(crate::endpoint::deadline_error());
+        }
+        result.map_err(|_| crate::endpoint::deadline_error())?
+    }
+
     /// The checks every decrypt result passes, the self-test's probe included.
     fn checked_decrypt(
         &self,
@@ -238,17 +254,20 @@ impl CryptoProvider for CheckedProvider {
         context: &CryptoContext,
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
-        let caps = self.caps().await?;
-        if self
-            .unit_size
-            .is_some_and(|size| items.iter().any(|item| item.data.len() != size as usize))
-        {
-            return Err(CryptoError::NonRetryableRequest(
-                "plaintext does not match the volume unit size".into(),
-            ));
-        }
-        let out = self.inner.encrypt_batch(context, items).await?;
-        validate_owned_encrypt_result(self.inner.as_ref(), items, out, caps)
+        self.within_budget(async {
+            let caps = self.caps().await?;
+            if self
+                .unit_size
+                .is_some_and(|size| items.iter().any(|item| item.data.len() != size as usize))
+            {
+                return Err(CryptoError::NonRetryableRequest(
+                    "plaintext does not match the volume unit size".into(),
+                ));
+            }
+            let out = self.inner.encrypt_batch(context, items).await?;
+            validate_owned_encrypt_result(self.inner.as_ref(), items, out, caps)
+        })
+        .await
     }
 
     async fn decrypt_batch(
@@ -256,9 +275,12 @@ impl CryptoProvider for CheckedProvider {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        let caps = self.caps().await?;
-        let out = self.inner.decrypt_batch(context, items).await?;
-        self.checked_decrypt(items, out, caps)
+        self.within_budget(async {
+            let caps = self.caps().await?;
+            let out = self.inner.decrypt_batch(context, items).await?;
+            self.checked_decrypt(items, out, caps)
+        })
+        .await
     }
 
     async fn decrypt_compatibility_probe(
@@ -267,12 +289,15 @@ impl CryptoProvider for CheckedProvider {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        let caps = self.caps().await?;
-        let out = self
-            .inner
-            .decrypt_compatibility_probe(caller, context, items)
-            .await?;
-        self.checked_decrypt(items, out, caps)
+        self.within_budget(async {
+            let caps = self.caps().await?;
+            let out = self
+                .inner
+                .decrypt_compatibility_probe(caller, context, items)
+                .await?;
+            self.checked_decrypt(items, out, caps)
+        })
+        .await
     }
 }
 
