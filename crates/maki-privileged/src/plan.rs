@@ -363,6 +363,29 @@ impl PartialEq for AttachmentIdentity {
     }
 }
 
+impl AttachmentIdentity {
+    /// The settings in which `self`, configured, names another attachment
+    /// than `recorded`, by their names in the attach configuration file and
+    /// in its order. Values are never named: a refusal reaches logs, and
+    /// the operator has both sides to compare.
+    pub fn differences(&self, recorded: &Self) -> Vec<&'static str> {
+        [
+            (
+                "volume_uuid",
+                self.volume_uuid.eq_ignore_ascii_case(&recorded.volume_uuid),
+            ),
+            ("nbd_socket", self.nbd_socket == recorded.nbd_socket),
+            ("vg_name", self.vg_name == recorded.vg_name),
+            ("lv_name", self.lv_name == recorded.lv_name),
+            ("lvm_identity", self.lvm_identity == recorded.lvm_identity),
+            ("mountpoint", self.mountpoint == recorded.mountpoint),
+        ]
+        .into_iter()
+        .filter_map(|(name, same)| (!same).then_some(name))
+        .collect()
+    }
+}
+
 impl From<&AttachRequest> for AttachmentIdentity {
     fn from(request: &AttachRequest) -> Self {
         Self {

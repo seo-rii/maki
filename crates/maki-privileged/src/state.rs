@@ -129,15 +129,82 @@ pub(crate) fn named(what: &str, path: &Path, owner: u32, error: io::Error) -> io
     )
 }
 
-fn trusted_directory(file: &File, owner: u32) -> io::Result<()> {
+/// Refuse the directory `file`, which is `path` on the walk below `/`,
+/// unless `owner` owns it and neither group nor others may write it. The
+/// refusal names the directory, the rule and what was found, as
+/// `check_mount_target` does: the caller names only the path it walked.
+fn trusted_directory(file: &File, owner: u32, path: &Path) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        let owner = match owner {
+            0 => "root".to_string(),
+            owner => format!("uid {owner}"),
+        };
+        let what = if metadata.is_dir() {
+            ""
+        } else {
+            "not a directory, "
+        };
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "attach state ancestor must be a root-owned directory without group/other write access",
+            format!(
+                "{} must be a directory owned by {owner} without group or other write access; it \
+                 is {what}owned by uid {} with mode {:04o}",
+                path.display(),
+                metadata.uid(),
+                metadata.mode() & 0o7777,
+            ),
         ));
     }
     Ok(())
+}
+
+/// The directory `relative` below `directory`, which is `/` outside tests,
+/// opened one component at a time without following a link, each checked
+/// with [`trusted_directory`] through the descriptor that is then used. With
+/// `create`, only the last component may be created. The attach state and
+/// the attach configuration's directories are both walked so; errors name
+/// the component, and the caller says which walk it was.
+fn trusted_walk(
+    mut directory: File,
+    relative: &Path,
+    owner: u32,
+    create: bool,
+) -> io::Result<File> {
+    let mut reached = PathBuf::from("/");
+    trusted_directory(&directory, owner, &reached)?;
+    let components: Vec<_> = relative.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            return Err(invalid(format!(
+                "{} is not allowed: the path must not contain `..`",
+                reached.join(component.as_os_str()).display()
+            )));
+        };
+        reached.push(name);
+        let name = CString::new(name.as_bytes()).map_err(|_| invalid("invalid directory"))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        let child = match openat(&directory, &name, flags, 0) {
+            Ok(child) => child,
+            Err(e)
+                if create
+                    && e.kind() == io::ErrorKind::NotFound
+                    && index + 1 == components.len() =>
+            {
+                // Only the final helper directory may be created. Its
+                // parent has already been verified through a held fd.
+                let rc = unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) };
+                if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
+                    return Err(io::Error::last_os_error());
+                }
+                openat(&directory, &name, flags, 0)?
+            }
+            Err(e) => return Err(e),
+        };
+        trusted_directory(&child, owner, &reached)?;
+        directory = child;
+    }
+    Ok(directory)
 }
 
 fn private_regular_file(file: &File, owner: u32) -> io::Result<()> {
@@ -233,44 +300,13 @@ impl TrustedState {
     }
 
     fn open_directory(
-        mut directory: File,
+        directory: File,
         relative: &Path,
         owner: u32,
         create: bool,
     ) -> io::Result<Self> {
-        trusted_directory(&directory, owner)?;
-        let components: Vec<_> = relative.components().collect();
-        for (index, component) in components.iter().enumerate() {
-            let Component::Normal(name) = component else {
-                return Err(invalid(
-                    "attach state directory must use normal relative components",
-                ));
-            };
-            let name = CString::new(name.as_bytes()).map_err(|_| invalid("invalid directory"))?;
-            let flags = libc::O_RDONLY | libc::O_DIRECTORY;
-            let child = match openat(&directory, &name, flags, 0) {
-                Ok(child) => child,
-                Err(e)
-                    if create
-                        && e.kind() == io::ErrorKind::NotFound
-                        && index + 1 == components.len() =>
-                {
-                    // Only the final helper directory may be created. Its
-                    // parent has already been verified through a held fd.
-                    let rc = unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) };
-                    if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    openat(&directory, &name, flags, 0)?
-                }
-                Err(e) => return Err(e),
-            };
-            trusted_directory(&child, owner)?;
-            directory = child;
-        }
         Ok(Self {
-            directory,
+            directory: trusted_walk(directory, relative, owner, create)?,
             owner,
             path: Path::new("/").join(relative),
         })
@@ -610,9 +646,9 @@ fn read_config_beneath(directory: File, relative: &Path, owner: u32) -> io::Resu
     let name = relative
         .file_name()
         .ok_or_else(|| invalid("config path has no filename"))?;
-    let state = TrustedState::open_directory(directory, parent, owner, false)?;
+    let directory = trusted_walk(directory, parent, owner, false)?;
     let name = CString::new(name.as_bytes()).map_err(|_| invalid("invalid config filename"))?;
-    let file = openat(&state.directory, &name, libc::O_RDONLY | libc::O_NOATIME, 0)?;
+    let file = openat(&directory, &name, libc::O_RDONLY | libc::O_NOATIME, 0)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != owner

@@ -623,14 +623,23 @@ pub(super) fn execute(
     let record = state
         .read(&plan.volume)?
         .ok_or_else(|| identity_error("no trusted attachment to recover"))?;
-    if plan.attachment.as_ref() != Some(&record.attachment)
-        || plan.steps.len() != 3
+    let device_differs = matches!(plan.steps.get(2), Some(PlannedStep::NbdDisconnect { device })
+        if device != AUTO_NBD_DEVICE && device != &record.device);
+    if let Some(refusal) = super::configuration_mismatch(
+        "recovery",
+        plan.attachment.as_ref(),
+        device_differs,
+        &record,
+    ) {
+        return Err(refusal);
+    }
+    if plan.steps.len() != 3
         || !matches!(&plan.steps[0], PlannedStep::Umount { mountpoint } if mountpoint == &record.attachment.mountpoint)
         || !matches!(&plan.steps[1], PlannedStep::LvmDeactivate { vg_name } if vg_name == &record.attachment.vg_name)
         || !matches!(&plan.steps[2], PlannedStep::NbdDisconnect { device } if device == AUTO_NBD_DEVICE || device == &record.device)
     {
         return Err(identity_error(
-            "recovery configuration does not match the trusted attachment",
+            "recovery plan is not the detach plan of the trusted attachment",
         ));
     }
     // Whether the last pass ran the intent's scoped deactivation, which can
@@ -663,9 +672,10 @@ pub(super) fn execute(
                 vg_name: record.attachment.vg_name.clone(),
             }
         } else if observed.nbd_in_use {
-            return Err(identity_error(
-                "NBD still has users; keeping recovery state",
-            ));
+            return Err(identity_error(format!(
+                "{}; keeping recovery state",
+                observed.live_resources(&record)
+            )));
         } else {
             // Never retire the cleanup authority on the earlier empty
             // snapshot alone.

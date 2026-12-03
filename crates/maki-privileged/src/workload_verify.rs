@@ -205,12 +205,13 @@ pub(super) fn verify_request(
     let record = state
         .read_for_verify(&request.volume)?
         .ok_or_else(|| identity_error("no trusted attachment to verify"))?;
-    if record.attachment != AttachmentIdentity::from(request)
-        || (request.nbd_device != AUTO_NBD_DEVICE && request.nbd_device != record.device)
-    {
-        return Err(identity_error(
-            "verify configuration does not match the trusted attach record",
-        ));
+    if let Some(refusal) = super::configuration_mismatch(
+        "verify",
+        Some(&AttachmentIdentity::from(request)),
+        request.nbd_device != AUTO_NBD_DEVICE && request.nbd_device != record.device,
+        &record,
+    ) {
+        return Err(refusal);
     }
     if record.recovery.is_none() {
         return Err(identity_error("attachment has no persisted mapping proof"));

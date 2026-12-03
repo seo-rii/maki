@@ -24,6 +24,32 @@ impl DetachObservation {
     pub(crate) fn any_live(&self) -> bool {
         self.mounted || self.vg_active || self.nbd_in_use
     }
+
+    /// What of `record`'s attachment this observation shows live, for a
+    /// refusal, or "nothing": the helper has already read mountinfo, the
+    /// device mapper and the device's holders, and an operator told only
+    /// that "mounts or mappings" remain has to read them again. A mapping
+    /// of the VG holds the device too, so it is reported with the holders.
+    pub(crate) fn live_resources(&self, record: &BoundDeviceRecord) -> String {
+        let mut found = Vec::new();
+        if self.mounted {
+            found.push(format!("{} is mounted", record.attachment.mountpoint));
+        }
+        if self.vg_active {
+            found.push(format!(
+                "VG {} has active mappings",
+                record.attachment.vg_name
+            ));
+        }
+        if self.nbd_in_use {
+            found.push(format!("{} has holders or a mount", record.device));
+        }
+        if found.is_empty() {
+            "nothing".into()
+        } else {
+            found.join(", ")
+        }
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
