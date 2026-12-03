@@ -95,8 +95,11 @@ request.
 Status and metrics answer "what is the state now"; the log answers "why".
 The plugin and the `maki`, `maki-check`, `maki-attach` and `maki-benchmark`
 binaries install a stderr `tracing` subscriber at startup. The default
-threshold is `info` and `MAKI_LOG` overrides it. `maki-witness` uses its own
-stderr diagnostics. For the packaged daemon, checkpoint and journal-sync
+threshold is `info` and `MAKI_LOG` overrides it. `maki-witness` reports a
+command's failure as a plain stderr line; its stderr `tracing` subscriber
+logs at `info` and does not read `MAKI_LOG` (what `serve` logs is in the
+[service guide](remote-witness-service.md#server-log)).
+For the packaged daemon, checkpoint and journal-sync
 failures (the checkpoint worker's, and those of a checkpoint or drain that
 `maki checkpoint` or `maki drain` requested), a stopped rollback session,
 provider quarantine, store repairs and control-server errors appear

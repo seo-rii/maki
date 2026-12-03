@@ -592,6 +592,12 @@ impl StateStore {
         })
     }
 
+    /// Whether the published state is no longer known: every request is
+    /// then refused until the authority is opened again.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     /// Apply a full-record CAS, or replay only the most recent exact request.
     ///
     /// The role comes from authenticated transport credentials, never the body.

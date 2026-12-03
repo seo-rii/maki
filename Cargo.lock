@@ -1207,6 +1207,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -1222,6 +1224,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
