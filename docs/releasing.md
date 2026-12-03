@@ -150,10 +150,12 @@ existing output is refused; choose another directory for another build. Verify
 the bundle before transferring it to a qualification host:
 
 ```bash
+(set -e
 (cd "$candidate_output" && sha256sum --check SHA256SUMS)
 python3 -m json.tool "$candidate_output/manifest.json"
 dpkg-deb --info "$candidate_output"/*.deb
 dpkg-deb --contents "$candidate_output"/*.deb
+)
 ```
 
 The fixed source epoch and deterministic package builder make repeated
@@ -355,9 +357,11 @@ here signs or qualifies it.
 ## Maintainer checks
 
 ```bash
+(set -e
 python3 -B -m unittest scripts.test_release_preparation scripts.test_debian_package -v
 python3 -B -m unittest scripts.test_release_workflow_validation -v
 python3 -B scripts/check_docs_links.py
+)
 ```
 
 The preparation contract uses a temporary Git repository, small native C ELF
