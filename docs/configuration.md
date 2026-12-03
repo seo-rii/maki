@@ -1078,6 +1078,47 @@ Request admission is controlled separately by `limits.max_active_callbacks`
 and `limits.max_plaintext_bytes`. Increasing the runtime worker count does
 not increase those limits or establish a tested throughput guarantee.
 
+nbdkit bounds the callbacks before either: on the one connection it runs at
+most `--threads` of them at once, 16 when the option is not given (nbdkit(1)),
+and the packaged `maki@.service` does not give it. Each NBD request holds one
+callback until it is answered, a request longer than `maximum_io` included
+(its pieces run one after another), so the packaged daemon serves at most 16
+requests at once. With the defaults `limits.max_active_callbacks` (64) never
+holds a request back on count: its slots above 16 serve only the further
+provider batches of requests that split into several
+([batching](#batching-and-pending-bounds)). At most 16 of the 64 runtime
+workers have a request to serve, and raising `nbd.threads` or
+`max_active_callbacks` admits no more requests. With a remote provider that
+coalesces, 16 single-unit requests of 4 KiB reach neither
+`crypto.batch.target_items` (64) nor `target_bytes` (256 KiB), so `max_wait`
+closes each such batch.
+
+To serve more requests at once, replace the packaged command in a drop-in
+that adds `--threads` and keeps everything else (`systemctl cat
+maki@<volume>.service` shows it; the RPM's unit runs `/usr/sbin/nbdkit`
+instead of Debian's `/usr/bin/nbdkit`):
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/nbdkit \
+    --foreground \
+    --threads 64 \
+    -U /run/maki/%i/nbd.sock \
+    /usr/lib/maki/maki-nbdkit.so \
+    config=/etc/maki/volumes/%i.toml
+```
+
+Choose the value together with `limits.max_active_callbacks`: callbacks above
+that limit wait for admission on nbdkit's threads, and each admitted request
+takes a slot that the further batches of another could have used. nbdkit
+keeps each request's data, written or read, in a buffer of its own, outside
+the plugin's page-locked buffers, so more threads hold more plaintext and more
+memory there: measure the [memory envelope](performance.md#establish-a-memory-and-capacity-envelope)
+again at the new value. A replaced `ExecStart` does not follow later changes
+the package makes to its command; compare it with the packaged unit at each
+upgrade.
+
 The plugin advertises `minimum_io`, `preferred_io`, and `maximum_io` through
 nbdkit's block-size callback. The configured and stored export size must be a
 multiple of `minimum_io`, so every exported byte is accessible. A larger
@@ -1667,7 +1708,7 @@ values ([credentials](#credentials-and-secrets)).
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `max_active_callbacks` | integer | `64` | NBD requests admitted at once |
+| `max_active_callbacks` | integer | `64` | NBD requests admitted at once; nbdkit's `--threads` (16 when not given) bounds them first ([NBD request limits](#nbd-request-limits)) |
 | `max_plaintext_bytes` | byte size | `"128MiB"` | Plaintext of the admitted requests; must hold the largest request |
 | `max_ciphertext_bytes` | byte size | `"160MiB"` | Ciphertext queued in the decrypt lane |
 | `max_pending_crypto_items` | integer | `4096` | Items queued per lane |
@@ -1735,7 +1776,7 @@ None of the other limits may be `0`.
 | `minimum_io` | integer | `4096` | A power of two from `device_block_size` to 65536 |
 | `preferred_io` | integer | unset: `volume.crypto_unit_size`, at least `minimum_io` | At most 32 MiB |
 | `maximum_io` | byte size | `"1MiB"` | Largest piece of a request the engine takes at once; longer NBD requests are served in pieces |
-| `threads` | integer | `64` | Tokio worker threads, 1 to 256 |
+| `threads` | integer | `64` | Tokio worker threads, 1 to 256; not nbdkit's `--threads` ([NBD request limits](#nbd-request-limits)) |
 | `connections` | integer | `1` | Must be `1` |
 
 ### `[control]`

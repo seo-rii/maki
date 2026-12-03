@@ -31,6 +31,9 @@ Group=maki
 # through /usr/local/sbin and /usr/local/bin first, and whatever it found
 # there would receive the crypto credential below. This is Debian's path; the
 # RPM installs the unit with /usr/sbin/nbdkit (RHEL 9's nbdkit-server).
+# Without --threads nbdkit serves at most 16 requests at once, below the
+# default limits.max_active_callbacks of 64; docs/configuration.md (NBD
+# request limits) shows the drop-in that raises it.
 ExecStart=/usr/bin/nbdkit \
     --foreground \
     -U /run/maki/%i/nbd.sock \
