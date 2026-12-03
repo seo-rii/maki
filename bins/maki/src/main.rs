@@ -78,7 +78,9 @@ fn operands(args: &[OsString], by_socket: bool) -> Result<Operands<'_>, String> 
     let command = word(0);
     let config = match command {
         Some("volume") => Some(2),
-        Some("check" | "status" | "metrics" | "checkpoint" | "drain" | "reload") if !by_socket => {
+        Some(command)
+            if !by_socket && (command == "check" || control_timeout(command).is_some()) =>
+        {
             Some(1)
         }
         _ => None,
@@ -195,19 +197,44 @@ fn take_timeout(args: &mut Vec<OsString>) -> Result<Option<Duration>, String> {
     Ok(Some(Duration::from_secs(secs)))
 }
 
-/// The commands that take `--timeout`: the control commands, which bound
+/// The control commands, which talk to the daemon's control socket, each
+/// with the bound on its round trip that `--timeout` overrides. `--socket`
+/// applies to these alone. `operands`, `main` and `run_control` read this
+/// table; `USAGE` lists the same commands.
+const CONTROL_COMMANDS: [(&str, Duration); 5] = [
+    ("status", CONTROL_TIMEOUT),
+    ("metrics", CONTROL_TIMEOUT),
+    ("checkpoint", CHECKPOINT_TIMEOUT),
+    ("drain", CHECKPOINT_TIMEOUT),
+    ("reload", CONTROL_TIMEOUT),
+];
+
+/// The default round-trip bound of a control command; `None` for any other
+/// command.
+fn control_timeout(command: &str) -> Option<Duration> {
+    CONTROL_COMMANDS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .map(|(_, timeout)| *timeout)
+}
+
+/// The privileged helper's verbs: `maki` only prints the `maki-attach`
+/// command for them, with every option the helper takes.
+const HELPER_COMMANDS: [&str; 3] = ["attach", "detach", "grow"];
+
+/// Whether the arguments start with a helper verb.
+fn starts_with_helper_verb(args: &[OsString]) -> bool {
+    args.first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|word| HELPER_COMMANDS.contains(&word))
+}
+
+/// Whether a command takes `--timeout`: the control commands, which bound
 /// their round trip with it, and the helper verbs, whose delegation route
 /// keeps a leading `--timeout` out of the printed `maki-attach` command.
-const TIMEOUT_COMMANDS: [&str; 8] = [
-    "status",
-    "metrics",
-    "checkpoint",
-    "drain",
-    "reload",
-    "attach",
-    "detach",
-    "grow",
-];
+fn takes_timeout(command: &str) -> bool {
+    control_timeout(command).is_some() || HELPER_COMMANDS.contains(&command)
+}
 
 /// The command word: the first argument that is neither `--timeout` nor
 /// `--socket` nor the value after one of them.
@@ -285,16 +312,12 @@ fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     // Helper options belong to the helper, including its NBD --socket
     // override. Preserve them before interpreting any control options.
-    if matches!(
-        args.first().and_then(|arg| arg.to_str()),
-        Some("attach" | "detach" | "grow")
-    ) {
+    if starts_with_helper_verb(&args) {
         return privileged_helper(&args);
     }
-    // A command outside `TIMEOUT_COMMANDS` refuses `--timeout` as misuse,
+    // A command that does not take `--timeout` refuses it as misuse,
     // whatever its value, rather than ignoring it.
-    if args.iter().any(|arg| arg == "--timeout")
-        && !command_word(&args).is_some_and(|command| TIMEOUT_COMMANDS.contains(&command))
+    if args.iter().any(|arg| arg == "--timeout") && !command_word(&args).is_some_and(takes_timeout)
     {
         return usage();
     }
@@ -304,10 +327,7 @@ fn main() -> ExitCode {
     };
     // A leading --timeout can expose a helper verb. Route it before
     // interpreting the helper's NBD socket as a control socket.
-    if matches!(
-        args.first().and_then(|arg| arg.to_str()),
-        Some("attach" | "detach" | "grow")
-    ) {
+    if starts_with_helper_verb(&args) {
         return privileged_helper(&args);
     }
     let socket = match take_socket(&mut args) {
@@ -428,66 +448,14 @@ fn main() -> ExitCode {
                 Err(error) => fail(error),
             }
         }
-        (Some(config), ["check"]) => match check(config, false) {
-            Ok(clean) => {
-                if clean {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
+        (Some(config), ["check"] | ["check", "--deep"]) => match check(config, words.len() == 2) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
             Err(e) => fail(e),
         },
-        (Some(config), ["check", "--deep"]) => match check(config, true) {
-            Ok(clean) => {
-                if clean {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                }
-            }
-            Err(e) => fail(e),
-        },
-        (Some(config), ["status"]) => control(
-            &ControlTarget::Config(config),
-            "status",
-            None,
-            serde_json::Value::Null,
-            timeout.unwrap_or(CONTROL_TIMEOUT),
-        ),
-        (Some(config), ["metrics"]) => control(
-            &ControlTarget::Config(config),
-            "metrics",
-            None,
-            serde_json::Value::Null,
-            timeout.unwrap_or(CONTROL_TIMEOUT),
-        ),
-        (Some(config), ["checkpoint"]) => control(
-            &ControlTarget::Config(config),
-            "checkpoint",
-            None,
-            serde_json::Value::Null,
-            timeout.unwrap_or(CHECKPOINT_TIMEOUT),
-        ),
-        (Some(config), ["drain"]) => control(
-            &ControlTarget::Config(config),
-            "drain",
-            None,
-            serde_json::Value::Null,
-            timeout.unwrap_or(CHECKPOINT_TIMEOUT),
-        ),
-        (Some(config), ["reload", "cache", flags @ ..]) => reload_cache(
-            &ControlTarget::Config(config),
-            flags,
-            timeout.unwrap_or(CONTROL_TIMEOUT),
-        ),
-        (Some(config), ["reload", section]) => control(
-            &ControlTarget::Config(config),
-            "reload",
-            Some(section),
-            serde_json::Value::Null,
-            timeout.unwrap_or(CONTROL_TIMEOUT),
-        ),
+        (Some(config), words) => {
+            run_control(&ControlTarget::Config(config), words, timeout).unwrap_or_else(usage)
+        }
         _ => usage(),
     }
 }
@@ -517,42 +485,42 @@ fn privileged_helper(args: &[OsString]) -> ExitCode {
     ExitCode::from(3)
 }
 
+/// Run the control command `words` (the command and its operands after the
+/// configuration) against `target`, with `timeout` or the command's default
+/// bound; `None` when `words` is no control command's shape.
+fn run_control(
+    target: &ControlTarget<'_>,
+    words: &[&str],
+    timeout: Option<Duration>,
+) -> Option<ExitCode> {
+    let (command, operands) = words.split_first()?;
+    let timeout = timeout.unwrap_or(control_timeout(command)?);
+    let null = serde_json::Value::Null;
+    Some(match (*command, operands) {
+        ("reload", ["cache", flags @ ..]) => reload_cache(target, flags, timeout),
+        ("reload", [section]) => control(target, "reload", Some(section), null, timeout),
+        ("reload", _) | (_, [_, ..]) => return None,
+        (command, []) => control(target, command, None, null, timeout),
+    })
+}
+
 /// The control commands with `--socket <path>` in place of the volume
 /// configuration; any other command refuses the option.
 fn control_by_socket(argv: &[&str], socket: PathBuf, timeout: Option<Duration>) -> ExitCode {
-    let target = ControlTarget::Socket(socket);
-    let simple = |command: &str, default: Duration| {
-        control(
-            &target,
-            command,
-            None,
-            serde_json::Value::Null,
-            timeout.unwrap_or(default),
-        )
-    };
-    match argv {
-        ["status"] => simple("status", CONTROL_TIMEOUT),
-        ["metrics"] => simple("metrics", CONTROL_TIMEOUT),
-        ["checkpoint"] => simple("checkpoint", CHECKPOINT_TIMEOUT),
-        ["drain"] => simple("drain", CHECKPOINT_TIMEOUT),
-        ["reload", "cache", flags @ ..] => {
-            reload_cache(&target, flags, timeout.unwrap_or(CONTROL_TIMEOUT))
-        }
-        ["reload", section] => control(
-            &target,
-            "reload",
-            Some(section),
-            serde_json::Value::Null,
-            timeout.unwrap_or(CONTROL_TIMEOUT),
-        ),
-        ["status" | "metrics" | "checkpoint" | "drain" | "reload", ..] => {
+    if let Some(status) = run_control(&ControlTarget::Socket(socket), argv, timeout) {
+        return status;
+    }
+    match argv.first() {
+        Some(command) if control_timeout(command).is_some() => {
             misuse("pass either a volume configuration or --socket <path>, not both".to_string())
         }
-        _ => misuse(
-            "--socket applies only to the control commands (status, metrics, \
-                   checkpoint, drain, reload)"
-                .to_string(),
-        ),
+        _ => {
+            let commands: Vec<_> = CONTROL_COMMANDS.iter().map(|(name, _)| *name).collect();
+            misuse(format!(
+                "--socket applies only to the control commands ({})",
+                commands.join(", ")
+            ))
+        }
     }
 }
 
@@ -785,37 +753,6 @@ fn confirm_released(
     Ok(after)
 }
 
-const SNAPSHOT_DESCRIPTOR_LIMIT: u64 = 64 * 1024;
-
-fn read_snapshot(
-    directory: &std::path::Path,
-) -> Result<maki_backing::remote_witness::Descriptor, String> {
-    use maki_backing::{Backing, FileBacking};
-    if !directory.is_dir() {
-        return Err("snapshot directory does not exist".into());
-    }
-    // Restore only reads the snapshot, which may be kept on read-only media.
-    let disk = FileBacking::read_only(directory).map_err(|e| e.to_string())?;
-    let file = disk
-        .open("snapshot.json", false)
-        .map_err(|e| e.to_string())?;
-    let length = file.len().map_err(|e| e.to_string())?;
-    if length == 0 || length > SNAPSHOT_DESCRIPTOR_LIMIT {
-        return Err("invalid snapshot descriptor size".into());
-    }
-    let mut bytes = vec![0; length as usize];
-    file.read_at(0, &mut bytes).map_err(|e| e.to_string())?;
-    let descriptor: maki_backing::remote_witness::Descriptor =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid snapshot descriptor")?;
-    descriptor.validate().map_err(|e| e.to_string())?;
-    if serde_json::to_vec(&descriptor).map_err(|e| e.to_string())? != bytes
-        || file.len().map_err(|e| e.to_string())? != length
-    {
-        return Err("snapshot descriptor is not canonical or changed while being read".into());
-    }
-    Ok(descriptor)
-}
-
 enum RemoteVolume<'a> {
     Witness,
     Gc,
@@ -841,7 +778,7 @@ enum RemoteVolume<'a> {
 /// authority's record, the snapshot descriptor or the collection report.
 fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, String> {
     use maki_backing::remote_witness::Phase;
-    use maki_backing::{Backing, FileBacking, RollbackBacking};
+    use maki_backing::RollbackBacking;
     use std::path::Path;
     #[cfg(not(target_os = "linux"))]
     if !matches!(command, RemoteVolume::Witness) {
@@ -918,23 +855,8 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             )
             .map_err(|e| e.to_string())?;
             let descriptor = backing.snapshot_remote(target).map_err(|e| e.to_string())?;
-            let bytes = serde_json::to_vec(&descriptor).map_err(|e| e.to_string())?;
-            if bytes.len() as u64 > SNAPSHOT_DESCRIPTOR_LIMIT {
-                return Err("snapshot descriptor exceeds bound".into());
-            }
-            let disk = FileBacking::new(target).map_err(|e| e.to_string())?;
-            let _lock = disk.try_lock("snapshot.lock").map_err(|e| e.to_string())?;
-            if disk.exists("snapshot.json").map_err(|e| e.to_string())? {
-                return Err("snapshot descriptor already exists".into());
-            }
-            let file = disk
-                .open("snapshot.json", true)
+            maki_backing::remote_witness::write_snapshot_descriptor(target, &descriptor)
                 .map_err(|e| e.to_string())?;
-            file.write_at(0, &bytes).map_err(|e| e.to_string())?;
-            file.set_len(bytes.len() as u64)
-                .map_err(|e| e.to_string())?;
-            file.sync_data().map_err(|e| e.to_string())?;
-            disk.sync_dir("").map_err(|e| e.to_string())?;
             drop(backing);
             serde_json::to_string(&descriptor).map_err(|e| e.to_string())?
         }
@@ -955,7 +877,8 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             approval,
             approved_source,
         } => {
-            let source = read_snapshot(directory)?;
+            let source = maki_backing::remote_witness::read_snapshot_descriptor(directory)
+                .map_err(|e| e.to_string())?;
             if source.anchor.root != approved_source {
                 return Err("snapshot root does not match the independently approved root".into());
             }
@@ -1145,22 +1068,14 @@ fn check(config: &Path, deep: bool) -> Result<bool, String> {
     maki_nbdkit::daemon::report_configuration_mismatches(&cfg, backing.as_ref(), &mut report)
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
     reading.still_current(backing.as_ref())?;
-    let mut text = String::new();
-    for info in &report.info {
-        text += &format!("info: {info}\n");
-    }
-    for warning in &report.warnings {
-        text += &format!("warning: {warning}\n");
-    }
-    for error in &report.errors {
-        text += &format!("ERROR: {error}\n");
-    }
-    let verdict = if report.ok() { "passed" } else { "FAILED" };
-    text += &format!("check {verdict}\n");
     // A reader that has gone leaves the verdict to the exit status. A report
     // that could not be written is an error, which still names the verdict.
-    print_stdout(&text)
-        .map_err(|error| format!("check {verdict}, but writing the report failed: {error}"))?;
+    print_stdout(&report.render()).map_err(|error| {
+        format!(
+            "check {}, but writing the report failed: {error}",
+            report.verdict()
+        )
+    })?;
     Ok(report.ok())
 }
 

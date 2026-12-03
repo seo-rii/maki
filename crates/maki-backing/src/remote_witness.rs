@@ -111,6 +111,76 @@ impl Descriptor {
     }
 }
 
+/// The descriptor file a `maki volume snapshot` backup keeps beside the
+/// copied generation: the bare canonical JSON of its [`Descriptor`]
+/// (`serde_json::to_vec`), which `maki volume restore` reads back. Restore
+/// trusts nothing in it: the root it names must equal the one the
+/// administrator approved on the command line.
+pub const SNAPSHOT_DESCRIPTOR: &str = "snapshot.json";
+/// The descriptor file's size bound.
+pub const SNAPSHOT_DESCRIPTOR_LIMIT: u64 = 64 * 1024;
+/// The lock [`write_snapshot_descriptor`] holds while it writes, an empty
+/// file left in the backup directory.
+const SNAPSHOT_LOCK: &str = "snapshot.lock";
+
+/// Write `descriptor` as the [`SNAPSHOT_DESCRIPTOR`] of the backup in
+/// `directory`, which the snapshot copy has just filled, and make it
+/// durable (file and directory). An existing descriptor is never replaced.
+/// A torn or empty file left by an interrupted write is refused by
+/// [`read_snapshot_descriptor`], as a missing one is, and the occupied
+/// directory refuses another snapshot: the snapshot is taken again into an
+/// empty directory either way.
+pub fn write_snapshot_descriptor(directory: &Path, descriptor: &Descriptor) -> io::Result<()> {
+    let bytes = serde_json::to_vec(descriptor).map_err(io::Error::other)?;
+    if bytes.len() as u64 > SNAPSHOT_DESCRIPTOR_LIMIT {
+        return Err(invalid("snapshot descriptor exceeds bound"));
+    }
+    let disk = FileBacking::new(directory)?;
+    let _lock = disk.try_lock(SNAPSHOT_LOCK)?;
+    if disk.exists(SNAPSHOT_DESCRIPTOR)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "snapshot descriptor already exists",
+        ));
+    }
+    let file = disk.open(SNAPSHOT_DESCRIPTOR, true)?;
+    file.write_at(0, &bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_data()?;
+    disk.sync_dir("")
+}
+
+/// Read and validate the [`SNAPSHOT_DESCRIPTOR`] of the backup in
+/// `directory`. Only canonical bytes within the bound are accepted: the
+/// file must equal the encoding [`write_snapshot_descriptor`] writes. The
+/// backup is only read, so it may be kept on read-only media.
+pub fn read_snapshot_descriptor(directory: &Path) -> io::Result<Descriptor> {
+    if !directory.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "snapshot directory does not exist",
+        ));
+    }
+    let disk = FileBacking::read_only(directory)?;
+    let file = disk.open(SNAPSHOT_DESCRIPTOR, false)?;
+    let length = file.len()?;
+    if length == 0 || length > SNAPSHOT_DESCRIPTOR_LIMIT {
+        return Err(invalid("invalid snapshot descriptor size"));
+    }
+    let mut bytes = vec![0; length as usize];
+    file.read_at(0, &mut bytes)?;
+    let descriptor: Descriptor =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid snapshot descriptor"))?;
+    descriptor.validate()?;
+    if serde_json::to_vec(&descriptor).map_err(io::Error::other)? != bytes || file.len()? != length
+    {
+        return Err(invalid(
+            "snapshot descriptor is not canonical or changed while being read",
+        ));
+    }
+    Ok(descriptor)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Descriptor {

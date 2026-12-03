@@ -149,22 +149,11 @@ fn main() -> ExitCode {
     };
     match report {
         Ok(report) => {
-            let mut text = String::new();
-            for info in &report.info {
-                text += &format!("info: {info}\n");
-            }
-            for warning in &report.warnings {
-                text += &format!("warning: {warning}\n");
-            }
-            for error in &report.errors {
-                text += &format!("ERROR: {error}\n");
-            }
-            let verdict = if report.ok() { "passed" } else { "FAILED" };
-            text += &format!("check {verdict}\n");
             // A reader that has gone leaves the verdict to the exit status.
             // A report that could not be written is an error, which still
             // names the verdict.
-            if let Err(error) = print_stdout(&text) {
+            if let Err(error) = print_stdout(&report.render()) {
+                let verdict = report.verdict();
                 diagnostic!("error: check {verdict}, but writing the report failed: {error}");
                 return ExitCode::FAILURE;
             }

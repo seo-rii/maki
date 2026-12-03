@@ -259,3 +259,41 @@ fn non_utf8_command_words_and_protocol_values_exit_2() {
         );
     }
 }
+
+/// The control commands are dispatched from one table for both targets, so
+/// each shape the table does not serve keeps its exact answer: `--socket`
+/// on another command, or on none, names the control commands; a control
+/// command with operands it does not take is "not both" with `--socket`
+/// and the bare usage with a configuration.
+#[test]
+fn control_command_shapes_keep_their_misuse_answers() {
+    let dir = short_dir::tempdir().unwrap();
+    let config = dir.path().join("missing.toml");
+    let config = config.to_str().unwrap();
+    let socket = dir.path().join("missing.sock");
+    let socket = socket.to_str().unwrap();
+    let only = "error: --socket applies only to the control commands \
+                (status, metrics, checkpoint, drain, reload)\n";
+    let both = "error: pass either a volume configuration or --socket <path>, not both\n";
+    let usage = stderr(&maki(&["no-such-command"]));
+    assert!(usage.starts_with("usage:\n"), "{usage}");
+    for (args, expected) in [
+        (vec!["--socket", socket], only),
+        (vec!["check", "--socket", socket], only),
+        (vec!["check", "--socket", socket, "--deep"], only),
+        (vec!["status", "--socket", socket, "extra"], both),
+        (vec!["checkpoint", "--socket", socket, "extra"], both),
+        (vec!["reload", "--socket", socket], both),
+        (vec!["reload", "--socket", socket, "limits", "extra"], both),
+        (vec!["status", config, "extra"], usage.as_str()),
+        (vec!["drain", config, "extra"], usage.as_str()),
+        (vec!["reload", config], usage.as_str()),
+        (vec!["reload", config, "limits", "extra"], usage.as_str()),
+        (vec!["check", config, "extra"], usage.as_str()),
+    ] {
+        let output = maki(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(stderr(&output), expected, "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
