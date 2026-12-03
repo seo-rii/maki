@@ -159,11 +159,17 @@ def rpm_manifest(package, version, commit):
                     "requires": output_of(["rpm", "-qp", "--requires", str(package)]).splitlines(),
                     "conflicts": output_of(["rpm", "-qp", "--conflicts", str(package)]).splitlines()},
     }
-    (bundle / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                                          encoding="utf-8")
-    hashes = {package.name: manifest["package"]["sha256"], "manifest.json": sha256(bundle / "manifest.json")}
-    (bundle / "SHA256SUMS").write_text("".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)),
-                                       encoding="utf-8")
+    manifest_path = bundle / "manifest.json"
+    sums = bundle / "SHA256SUMS"
+    with ExitStack() as rollback:
+        with manifest_path.open("x", encoding="utf-8") as report:
+            rollback.callback(manifest_path.unlink)
+            report.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        hashes = {package.name: manifest["package"]["sha256"], manifest_path.name: sha256(manifest_path)}
+        with sums.open("x", encoding="utf-8") as listing:
+            rollback.callback(sums.unlink)
+            listing.writelines(f"{hashes[name]}  {name}\n" for name in sorted(hashes))
+        rollback.pop_all()
 
 
 def revision_count(checkout, commit):
