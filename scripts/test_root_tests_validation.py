@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -301,6 +302,9 @@ os.execvp(sys.argv[2], sys.argv[2:])
 
 CARGO = '''#!{python} -B
 import json, sys
+if sys.argv[1] == "rustc":
+    print({libdir!r})
+    sys.exit(0)
 with open({log!r}, "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 sys.stdout.write(open({events!r}).read())
@@ -380,7 +384,7 @@ class RootRunner(unittest.TestCase):
                            "executable": str(executable)})
         self.events.write_text("".join(json.dumps(event) + "\n" for event in events))
         self.script(self.tools / "cargo", CARGO.format(
-            python=sys.executable, log=str(self.logs["cargo"]), events=str(self.events),
+            python=sys.executable, log=str(self.logs["cargo"]), events=str(self.events), libdir=str(self.tools),
             status=status))
 
     def log(self, name):
@@ -415,6 +419,8 @@ class RootRunner(unittest.TestCase):
             self.assertEqual(run["cwd"], package)
             environment = run["environment"]
             self.assertEqual(environment["CARGO_MANIFEST_DIR"], package)
+            self.assertEqual(environment["LD_LIBRARY_PATH"].split(os.pathsep),
+                             [str(self.build / "debug/deps"), str(self.build / "debug"), str(self.tools)])
             self.assertEqual(environment["PATH"], os.environ["PATH"])
             self.assertEqual(environment["TMPDIR"], scratch)
             self.assertEqual(environment["RUST_BACKTRACE"], "0")
@@ -427,6 +433,19 @@ class RootRunner(unittest.TestCase):
             self.assertEqual(run["scratch"], 0o755)
         self.assertIn("warning: fixture", self.errors.getvalue())
         self.assertIn(f"{len(runs)} of {len(runs)} targets passed as root", self.output.getvalue())
+
+    def test_target_libdirs_uses_cargos_selected_target_and_config(self):
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, str(self.tools) + "\n")) as command:
+            result = runner.target_libdirs("chosen-cargo", ["--workspace", "--target", "selected",
+                                                            "--config=build.rustc=\"custom\""], self.root)
+        self.assertEqual(result, [self.tools])
+        args = command.call_args.args[0]
+        self.assertEqual(args[0], "chosen-cargo")
+        self.assertEqual(args[args.index("--target"):],
+                         ["--target", "selected", "--config=build.rustc=\"custom\"",
+                          "--", "--print", "target-libdir"])
+        self.assertEqual(command.call_args.kwargs["cwd"], ROOT)
 
     def test_a_root_caller_runs_the_targets_directly(self):
         self.assertEqual(self.invoke(euid=0), 0, self.errors.getvalue())
