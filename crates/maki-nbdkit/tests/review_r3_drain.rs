@@ -165,7 +165,9 @@ fn control_drain_acknowledges_checkpoint_and_preserves_status_until_shutdown() {
     let drained = fixture.call("drain");
     assert_eq!(drained["ok"], true, "{drained}");
     assert!(drained["data"]["checkpoint_sequence"].as_u64().unwrap() >= 1);
-    assert_eq!(fixture.call("status")["data"]["io_state"], "drained");
+    let status = fixture.call("status");
+    assert_eq!(status["data"]["io_state"], "drained");
+    assert_eq!(status["data"]["io_active_callbacks"], 0);
     assert_eq!(
         adapter.pwrite(&[1; 4096], 0, false).unwrap_err().errno,
         ESHUTDOWN

@@ -149,9 +149,10 @@ daemon, `check` and `volume inspect` refuse it and name that command
 ([local rollback creation](rollback-protection.md#local-configuration-and-creation)).
 
 `volume inspect` and `check`, including `check --deep`, require an existing
-backing-root directory. A missing root or parent is rejected before constructing
-the backing and is not created by these commands. New paths remain supported by
-`volume create`. On Linux, a root the user running them may not write, such
+backing-root directory, and so does the daemon's attach. A missing root or
+parent is rejected before constructing the backing, with its path and the
+`backing.root` setting, and is not created by these commands. New paths
+remain supported by `volume create`. On Linux, a root the user running them may not write, such
 as one on a read-only mount, is opened read-only, and what the check then
 reports means less ([checking a backing that cannot be written](#checking-a-backing-that-cannot-be-written)).
 
@@ -589,7 +590,7 @@ Events that matter operationally:
 | Level | Event |
 |---|---|
 | `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary; `maki-attach` rollback halted (attach record kept) |
-| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); rollback session stopped; endpoint quarantined at attach; allocation map repaired from slot headers; adopted or truncated shard data file; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
+| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; allocation map repaired from slot headers; adopted or truncated shard data file; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones |
 | `DEBUG` | free-space query failures, control session lifecycle |
 
@@ -723,8 +724,14 @@ drain `vgchange -an` can no longer read the VG's metadata from the device. The
 [privileged helper](#privileged-helper) section says what that leaves of
 detach and cleanup.
 
-`status` includes `io_state` (`running`, `draining`, `failed`, or `drained`) and
-`drain_error`. A failed drain returns an error to the CLI, preserves the engine
+`status` includes `io_state` (`running`, `draining`, `failed`, or `drained`),
+`drain_error`, and `io_active_callbacks`, the number of admitted NBD callbacks
+that have not finished. The wait for them has no bound: a callback blocked in
+the provider (under `availability_policy = "stall"`) or in storage keeps
+`maki drain` and `systemctl stop` waiting. A drain that has to wait logs
+`drain waiting for <n> admitted NBD callback(s)` at `INFO` and then, every
+10 s while it still waits, `drain still waiting for <n> admitted NBD
+callback(s) after <s> s` at `WARN`. A failed drain returns an error to the CLI, preserves the engine
 and volume lock, and keeps admission closed. Correct the storage failure and
 retry `maki drain` while the process is still alive. A timeout is not an
 acknowledgement: inspect status and retry. If the process exits after a failed

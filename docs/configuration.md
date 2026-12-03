@@ -705,7 +705,14 @@ that ends extends the service's start deadline
 is reachable the attach is refused with "no remote endpoint is reachable;
 attach refused" followed by each endpoint's name and failure (the first
 endpoint failure among its attempts, otherwise the last failure), in
-configuration order. A lone
+configuration order. A refusal of the attach names the endpoint it came
+from: "endpoint "<name>" failed its self-test: …", "key canary verification
+failed: endpoint "<name>": …", and for the cross-endpoint check both
+endpoints, as the check's text calls them, and the one whose reply refused
+it: "cross-endpoint check of "<name>" (A) and "<name>" (B), refused by
+"<name>": …". The endpoint set lists its endpoints in configuration order,
+whatever their state at attach, and that order breaks ties between equally
+loaded endpoints. A lone
 endpoint is the exception when none of its attempts gave an endpoint
 failure and its probe request may be sent again: the provider is
 `retry_safe`, or every attempt failed before the request left Maki (a
@@ -952,6 +959,9 @@ and free-space operations resolve through directory descriptors without
 following symlinks. Renaming the root and replacing its old pathname cannot
 redirect an existing backing instance to another volume.
 
+Only a command that creates a volume, such as `volume create`, makes a
+missing root; attach, `check` and `volume inspect` refuse it with its path and setting
+([volume lifecycle](operations.md#volume-lifecycle)).
 When the backing creates missing root directories, it synchronizes their
 directory entries before returning. Creation therefore requires read access
 to each parent that will receive a new directory, as well as write and search

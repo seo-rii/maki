@@ -198,8 +198,7 @@ async fn probe(
     (started.elapsed(), result)
 }
 
-/// Each endpoint's name and whether it serves, by name (the set lists the
-/// validated endpoints first).
+/// Each endpoint's name and whether it serves, by name.
 fn validated(set: &EndpointSet) -> Vec<(String, bool)> {
     let mut states: Vec<_> = set
         .endpoint_status()
@@ -486,4 +485,189 @@ async fn every_cross_endpoint_check_request_that_ends_reports_progress() {
         [("ep0".to_string(), true), ("ep1".to_string(), true)]
     );
     assert!(longest_gap(&times) <= request, "{times:?}");
+}
+
+/// When a [`Picky`] endpoint refuses decrypts.
+#[derive(Clone, Copy)]
+enum Refuse {
+    /// Every decrypt of the key canary: the endpoint holds another key.
+    Canary,
+    /// Every decrypt after its key canary check, so only the cross-endpoint
+    /// check meets the refusal: the endpoint cannot decrypt (or loses its
+    /// decrypts of) another endpoint's ciphertext.
+    AfterCanary,
+}
+
+/// An endpoint served by the fake provider that refuses some decrypts with
+/// `refusal`. The fake provider's ciphertext is deterministic, so the
+/// endpoints' requests are told apart by when they come, not by their bytes.
+struct Picky {
+    inner: FakeCryptoProvider,
+    refuse: Option<(Refuse, fn() -> CryptoError)>,
+    /// Whether the endpoint's key canary check has sent a request.
+    canary_checked: std::sync::atomic::AtomicBool,
+}
+
+fn picky(refuse: Option<(Refuse, fn() -> CryptoError)>) -> Arc<dyn CryptoProvider> {
+    Arc::new(Picky {
+        inner: FakeCryptoProvider::new(512).with_compat_id(COMPATIBILITY_ID),
+        refuse,
+        canary_checked: Default::default(),
+    })
+}
+
+fn of_canary<T>(items: &[T], index: impl Fn(&T) -> u64) -> bool {
+    items.iter().any(|item| index(item) == CANARY_UNIT_INDEX)
+}
+
+#[async_trait::async_trait]
+impl CryptoProvider for Picky {
+    async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+        let mut capabilities = self.inner.capabilities().await?;
+        capabilities.retry_safe = true;
+        Ok(capabilities)
+    }
+
+    async fn encrypt_batch(
+        &self,
+        context: &CryptoContext,
+        items: &[PlaintextUnit],
+    ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+        if of_canary(items, |item| item.unit_index) {
+            self.canary_checked.store(true, Ordering::SeqCst);
+        }
+        self.inner.encrypt_batch(context, items).await
+    }
+
+    async fn decrypt_batch(
+        &self,
+        context: &CryptoContext,
+        items: &[CiphertextUnit],
+    ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+        let canary = of_canary(items, |item| item.unit_index);
+        let refused = match self.refuse {
+            Some((Refuse::Canary, refusal)) if canary => Some(refusal),
+            Some((Refuse::AfterCanary, refusal))
+                if !canary && self.canary_checked.load(Ordering::SeqCst) =>
+            {
+                Some(refusal)
+            }
+            _ => None,
+        };
+        if canary {
+            self.canary_checked.store(true, Ordering::SeqCst);
+        }
+        match refused {
+            Some(refusal) => Err(refusal()),
+            None => self.inner.decrypt_batch(context, items).await,
+        }
+    }
+}
+
+fn names(endpoints: Vec<Arc<dyn CryptoProvider>>) -> Vec<NamedEndpoint> {
+    endpoints
+        .into_iter()
+        .enumerate()
+        .map(|(index, endpoint)| (format!("ep{index}"), endpoint))
+        .collect()
+}
+
+fn another_key() -> CryptoError {
+    CryptoError::Integrity("authentication failed".into())
+}
+
+fn lost() -> CryptoError {
+    CryptoError::Retryable("timed out".into())
+}
+
+/// An endpoint whose key canary check refuses the attach is named in the
+/// refusal, which keeps its class: with several endpoints the operator must
+/// know which one holds another key.
+#[tokio::test(start_paused = true)]
+async fn a_key_canary_refusal_names_the_endpoint() {
+    let volume = fixture(true);
+    let endpoints = names(vec![
+        picky(None),
+        picky(Some((Refuse::Canary, another_key))),
+    ]);
+    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None)
+        .await
+        .err()
+        .expect("an endpoint with another key refuses the attach");
+    let message = error.to_string();
+    assert!(
+        matches!(error, DaemonError::Attach(AttachError::KeyMismatch(_))),
+        "{message}"
+    );
+    assert_eq!(
+        message,
+        "key canary verification failed: endpoint \"ep1\": integrity failure: authentication \
+         failed — attach refused"
+    );
+}
+
+/// A cross-endpoint check that refuses the attach names both endpoints,
+/// which of them is A and B in the check's own text, and which one refused.
+/// The reference (A) is the first endpoint in configuration order here.
+#[tokio::test(start_paused = true)]
+async fn a_cross_endpoint_refusal_names_both_endpoints() {
+    let volume = fixture(true);
+    let endpoints = names(vec![
+        picky(Some((Refuse::AfterCanary, another_key))),
+        picky(None),
+    ]);
+    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None)
+        .await
+        .err()
+        .expect("endpoints that are not interchangeable refuse the attach");
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error,
+            DaemonError::Crypto(maki_crypto::CryptoError::ProviderFatal(_))
+        ),
+        "{message}"
+    );
+    assert_eq!(
+        message,
+        "provider fatal: cross-endpoint check of \"ep0\" (A) and \"ep1\" (B), refused by \
+         \"ep0\": cross-endpoint decrypt B→A failed: integrity failure: authentication failed \
+         — endpoints are not interchangeable"
+    );
+}
+
+/// The set lists its endpoints in configuration order, whatever their
+/// health at attach: one unreachable at the probe, and the first reachable
+/// one, which establishes the key canary and then loses its decrypts of the
+/// others' ciphertext, so the cross-endpoint check replaces it as the
+/// reference and quarantines it, stay where they are configured. A later
+/// status lists, and dispatch breaks ties between, the endpoints as
+/// configured.
+#[tokio::test(start_paused = true)]
+async fn the_set_keeps_the_configuration_order() {
+    let volume = fixture(true);
+    let away = Scripted::new(Answer::Away, Duration::ZERO);
+    let endpoints = names(vec![
+        away,
+        picky(Some((Refuse::AfterCanary, lost))),
+        picky(None),
+        picky(None),
+    ]);
+    let set = dispatch_endpoint_set(&volume.config, endpoints, None, None)
+        .await
+        .unwrap();
+    let listed: Vec<_> = set
+        .endpoint_status()
+        .into_iter()
+        .map(|status| (status.name, status.validated))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("ep0".to_string(), false),
+            ("ep1".to_string(), false),
+            ("ep2".to_string(), true),
+            ("ep3".to_string(), true),
+        ]
+    );
 }

@@ -144,7 +144,7 @@ impl ControlBackend for EngineControlBackend {
         let observation = self.engine.monitoring_snapshot();
         let stats = &observation.stats;
         let (label, _, reason) = state_label(&stats.state);
-        let (io_state, drain_error) = self.admission.status();
+        let (io_state, drain_error, io_active_callbacks) = self.admission.status();
         json!({
             "state": if observation.volume_busy { "busy" } else { label },
             "last_observed_state": label,
@@ -157,6 +157,7 @@ impl ControlBackend for EngineControlBackend {
             },
             "io_state": io_state,
             "drain_error": drain_error,
+            "io_active_callbacks": io_active_callbacks,
             "degraded_reason": reason,
             "volume": self.volume_name,
             "nbd_socket": self.nbd_socket,
