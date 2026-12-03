@@ -963,6 +963,11 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
                 unreadable.append(f"duplicate merge record for {target}")
             else:
                 merged[target] = record
+    revision = environment.get("GITHUB_SHA")
+    if revision and digests:
+        build_revisions = [line for line in (versions or "").splitlines() if line.startswith("revision ")]
+        if build_revisions != [f"revision {revision}"]:
+            unreadable.append("the build job's revision does not match the run")
     planned_lengths = {entry["target"]: entry["max_len"] for entry in plan_record["matrix"]}
     requested = plan_record["cpu_hours"] * 3600
     rows = []
