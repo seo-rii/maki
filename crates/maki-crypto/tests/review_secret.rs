@@ -50,15 +50,13 @@ fn dropping_locked_buffers_releases_their_pages() {
 
     set_page_locking(true);
     let baseline = locked_kib();
+    // A notice and an early return would pass unseen (libtest hides a
+    // passing test's output), so an environment without mlock fails here.
     let probe = SecretBuffer::zeroed(BUFFER);
-    if !probe.is_page_locked() {
-        eprintln!(
-            "dropping_locked_buffers_releases_their_pages: skipped: mlock is unavailable in \
-             this environment"
-        );
-        set_page_locking(false);
-        return;
-    }
+    assert!(
+        probe.is_page_locked(),
+        "this Linux regression requires mlock"
+    );
     drop(probe);
     // The limit does not bind a privileged process, and buffers dropped one
     // after another get the same addresses back, so pages that stay locked
@@ -136,11 +134,14 @@ fn dropping_a_buffer_never_unlocks_a_live_neighbours_pages() {
     let _serial = serial();
     set_page_locking(true);
     let probe = SecretBuffer::zeroed(64);
-    if !probe.is_page_locked() || !vma_is_locked(probe.expose().as_ptr() as usize) {
-        eprintln!("mlock unavailable or not visible in smaps here; skipping");
-        set_page_locking(false);
-        return;
-    }
+    assert!(
+        probe.is_page_locked(),
+        "this Linux regression requires mlock"
+    );
+    assert!(
+        vma_is_locked(probe.expose().as_ptr() as usize),
+        "this Linux regression requires locked pages to show `lo` in /proc/self/smaps"
+    );
     drop(probe);
 
     // Many small secrets, allocated back to back: a heap allocator packs

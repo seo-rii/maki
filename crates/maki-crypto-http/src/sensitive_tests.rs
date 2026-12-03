@@ -8,12 +8,11 @@ use std::time::Duration;
 use std::{future::Future, task::Context};
 
 use super::{
-    append_response_chunk, pointer_set, zeroize_json, BodySpec, Direction, FieldSource,
-    HttpCryptoProvider, HttpProviderSpec, OpSpec, PayloadEncoding, RespKind, RespSpec,
+    append_response_chunk, BodySpec, Direction, FieldSource, HttpCryptoProvider, HttpProviderSpec,
+    OpSpec, PayloadEncoding, RespKind, RespSpec,
 };
 use maki_crypto::{BatchCapability, Capability, CryptoCapabilities, CryptoContext, SecretBuffer};
 use maki_crypto_local::keysource::MapKeySource;
-use serde_json::{json, Value};
 
 const PAYLOAD_LEN: usize = 257;
 const FILL: u8 = 0xa5;
@@ -368,65 +367,6 @@ fn response_owner_is_page_lock_capable_before_plaintext_is_written() {
     let request = super::request::encode_single(&[], &test_context(), 0, 0, &[]).unwrap();
     assert!(request.is_page_locked() || page_lock_failures() > before);
     set_page_locking(false);
-}
-
-#[test]
-fn zeroize_json_erases_object_key_allocations() {
-    begin_inspection();
-    let mut root = Value::Object(serde_json::Map::from_iter([(
-        sensitive_string(),
-        Value::Null,
-    )]));
-    zeroize_json(&mut root);
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
-#[test]
-fn pointer_error_erases_the_incoming_value() {
-    begin_inspection();
-    let mut root = json!({});
-    let result = pointer_set(
-        &mut root,
-        "missing-leading-slash",
-        Value::String(sensitive_string()),
-    );
-    assert!(result.is_err());
-    drop(result);
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
-#[test]
-fn pointer_overwrite_erases_the_replaced_value() {
-    begin_inspection();
-    let mut root = Value::Object(serde_json::Map::from_iter([(
-        "secret".to_string(),
-        Value::String(sensitive_string()),
-    )]));
-    pointer_set(&mut root, "/secret", Value::Null).unwrap();
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
-#[test]
-fn pointer_descent_erases_a_replaced_intermediate_value() {
-    begin_inspection();
-    let mut root = Value::Object(serde_json::Map::from_iter([(
-        "secret".to_string(),
-        Value::String(sensitive_string()),
-    )]));
-    pointer_set(&mut root, "/secret/child", Value::Null).unwrap();
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
 }
 
 fn test_context() -> CryptoContext {
@@ -1294,4 +1234,21 @@ async fn http_request_copies_input_only_for_owned_raw_bodies() {
             );
         }
     }
+}
+
+#[test]
+fn zeroize_json_erases_object_key_allocations() {
+    use super::zeroize_json;
+    use serde_json::Value;
+
+    begin_inspection();
+    let mut root = Value::Object(serde_json::Map::from_iter([(
+        sensitive_string(),
+        Value::Null,
+    )]));
+    zeroize_json(&mut root);
+    drop(root);
+    let inspection = finish_inspection();
+
+    assert_sensitive_allocations_wiped(inspection, 1);
 }

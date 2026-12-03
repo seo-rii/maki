@@ -12,7 +12,7 @@ use maki_format::config::{parse_config, ByteSize};
 use maki_format::error::FormatError;
 use maki_format::geometry::Geometry;
 use maki_format::journal::{
-    encode_record, scan_segment, JournalRecord, ScanOutcome, SegmentHeader,
+    encode_record, scan_segment_bounded, JournalRecord, ScanOutcome, SegmentHeader,
 };
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
 use maki_format::superblock::{Superblock, SUPERBLOCK_SIZE};
@@ -338,7 +338,7 @@ fn journal_records_scan_cleanly() {
     for i in 0..5u64 {
         buf.extend(encode_record(&rec(i + 1, i * 2, i as u8, 100 + i as usize)).unwrap());
     }
-    let (records, outcome) = scan_segment(&buf, 1);
+    let (records, outcome) = scan_segment_bounded(&buf, 1, 0);
     assert_eq!(records.len(), 5);
     assert_eq!(records[4].sequence, 5);
     assert!(matches!(outcome, ScanOutcome::Clean));
@@ -353,7 +353,7 @@ fn journal_torn_tail_is_truncated() {
     buf.extend(encode_record(&rec(3, 2, 3, 200)).unwrap());
     buf.truncate(full + 50); // torn mid-record-3
 
-    let (records, outcome) = scan_segment(&buf, 1);
+    let (records, outcome) = scan_segment_bounded(&buf, 1, 0);
     assert_eq!(records.len(), 2);
     match outcome {
         ScanOutcome::TornTail { at } => assert_eq!(at, full),
@@ -369,10 +369,11 @@ fn journal_middle_corruption_is_detected_not_truncated() {
     buf.extend(r1);
     buf.extend(encode_record(&rec(2, 1, 2, 200)).unwrap());
     buf.extend(encode_record(&rec(3, 2, 3, 200)).unwrap());
-    // Flip one payload byte in record 1: its CRC fails but record 2 is valid.
+    // Flip one payload byte in record 1, whose bytes were synced: its CRC
+    // fails inside the durable prefix.
     buf[r1_len - 10] ^= 0x01;
 
-    let (_records, outcome) = scan_segment(&buf, 1);
+    let (_records, outcome) = scan_segment_bounded(&buf, 1, buf.len());
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { .. }),
         "middle corruption must be a hard error, got {outcome:?}"
@@ -384,7 +385,7 @@ fn journal_sequence_gap_is_corruption() {
     let mut buf = Vec::new();
     buf.extend(encode_record(&rec(1, 0, 1, 100)).unwrap());
     buf.extend(encode_record(&rec(5, 1, 2, 100)).unwrap()); // gap!
-    let (_r, outcome) = scan_segment(&buf, 1);
+    let (_r, outcome) = scan_segment_bounded(&buf, 1, 0);
     assert!(matches!(outcome, ScanOutcome::Corrupt { .. }));
 }
 
@@ -735,7 +736,7 @@ fn binary_decoders_never_panic_on_garbage() {
         let _ = AllocationMap::decode(&data);
         let _ = ShardCatalog::decode(&data);
         let _ = SegmentHeader::decode(&data);
-        let _ = scan_segment(&data, 1);
+        let _ = scan_segment_bounded(&data, 1, 0);
     }
 }
 

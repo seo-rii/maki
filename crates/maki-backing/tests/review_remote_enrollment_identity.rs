@@ -304,3 +304,69 @@ fn own_abandoned_candidates_resume_and_are_retired_after_activation() {
         assert!(resumed.list("").unwrap().is_empty());
     }
 }
+
+/// A manifest slot is reserved far beyond the empty initial manifest, and a
+/// never-activated authority writes nothing past that manifest. A lower-fence
+/// namespace whose slot holds data there is not this authority's abandoned
+/// candidate, whatever its first bytes read as (the empty initial manifest,
+/// or zeros where damage took them): recovery refuses it, and neither the
+/// authority nor the root changes, so GC never retires it.
+#[test]
+fn recovery_refuses_a_candidate_whose_manifest_slot_holds_data_past_the_initial_manifest() {
+    use std::os::unix::fs::FileExt;
+    for (what, zero_prefix) in [("intact", false), ("zeroed in its first sector", true)] {
+        let a = Authority::new([1; 16]);
+        let root = tempfile::tempdir().unwrap();
+        let (first, abandoned) = a.abandoned(root.path());
+        a.admin.drop_activate.store(true, Ordering::SeqCst);
+        assert!(RollbackBacking::recover_enrollment_remote(
+            root.path(),
+            a.admin.clone(),
+            CAPACITY,
+            &first
+        )
+        .is_err());
+        a.admin.drop_activate.store(false, Ordering::SeqCst);
+        let second = inspect(a.admin.as_ref());
+        assert!(second.current.is_none());
+        assert_ne!(namespace(second.fence, second.session), abandoned);
+
+        for slot in ["rollback.manifest.0", "rollback.manifest.1"] {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.path().join(&abandoned).join(slot))
+                .unwrap();
+            let len = file.metadata().unwrap().len();
+            assert!(len >= 8 << 20, "{slot}: {len}");
+            if zero_prefix {
+                file.write_all_at(&[0; 512], 0).unwrap();
+            }
+            file.write_all_at(b"another volume's manifest", len / 2)
+                .unwrap();
+        }
+        let before = entries(root.path());
+
+        let outcome = RollbackBacking::recover_enrollment_remote(
+            root.path(),
+            a.admin.clone(),
+            CAPACITY,
+            &second,
+        );
+        let error = match outcome {
+            Ok(_) => panic!(
+                "enrollment recovery accepted a namespace whose slot is {what} and holds data \
+                 past it"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("a never-activated authority cannot have written"),
+            "{what}: {error}"
+        );
+        assert_eq!(inspect(a.admin.as_ref()), second, "{what}");
+        assert_eq!(entries(root.path()), before, "{what}");
+        assert!(root.path().join(&abandoned).is_dir(), "{what}");
+    }
+}

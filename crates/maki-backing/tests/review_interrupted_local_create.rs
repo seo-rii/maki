@@ -137,7 +137,8 @@ fn interrupted(
 
 /// Run `volume create` again after the interrupted one and use the volume:
 /// it must complete, and what it creates is an ordinary volume.
-fn create_again(root: &Path, witness: &Path, interrupted: &std::process::Output) {
+/// `interrupted` is what the interrupted run printed, where one ran.
+fn create_again(root: &Path, witness: &Path, interrupted: Option<&std::process::Output>) {
     let left = (entries(root), entries(witness));
     let created = RollbackBacking::create(root, witness, CAPACITY).unwrap_or_else(|error| {
         let opened = RollbackBacking::open(root, witness).err();
@@ -177,8 +178,7 @@ fn create_completes_a_backing_whose_marker_was_never_written() {
         };
         std::fs::write(root.path().join("rollback.lock"), b"").unwrap();
         std::fs::write(root.path().join(name), bytes).unwrap();
-        let unchanged = std::process::Command::new("true").output().unwrap();
-        create_again(root.path(), witness.path(), &unchanged);
+        create_again(root.path(), witness.path(), None);
         assert_eq!(
             std::fs::read(root.path().join("rollback.format")).unwrap(),
             MARKER
@@ -203,7 +203,7 @@ fn create_killed_at_its_first_write_can_be_run_again() {
     };
     assert_eq!(killed.status.signal(), Some(libc::SIGSYS), "{killed:?}");
     assert!(entries(witness.path()).is_empty());
-    create_again(root.path(), witness.path(), &killed);
+    create_again(root.path(), witness.path(), Some(&killed));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn create_that_ran_out_of_space_for_its_arena_can_be_run_again() {
         "{failed:?}"
     );
     assert!(root.path().join("rollback.arena").exists());
-    create_again(root.path(), witness.path(), &failed);
+    create_again(root.path(), witness.path(), Some(&failed));
 }
 
 #[test]
@@ -246,7 +246,7 @@ fn create_killed_while_writing_its_witness_anchor_can_be_run_again() {
     };
     assert_eq!(killed.status.signal(), Some(libc::SIGSYS), "{killed:?}");
     assert!(root.path().join("rollback.manifest.0").exists());
-    create_again(root.path(), witness.path(), &killed);
+    create_again(root.path(), witness.path(), Some(&killed));
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn create_that_ran_out_of_space_for_its_witness_anchor_can_be_run_again() {
         String::from_utf8_lossy(&failed.stderr).contains("No space left on device"),
         "{failed:?}"
     );
-    create_again(root.path(), witness.path(), &failed);
+    create_again(root.path(), witness.path(), Some(&failed));
 }
 
 /// A witness directory that is not mounted is an empty directory. The
@@ -528,6 +528,5 @@ fn open_names_an_interrupted_creation_and_what_continues_it() {
         text.contains("make sure") && text.find("make sure") < text.find("volume create"),
         "{text}"
     );
-    let unchanged = std::process::Command::new("true").output().unwrap();
-    create_again(root.path(), witness.path(), &unchanged);
+    create_again(root.path(), witness.path(), None);
 }

@@ -41,6 +41,9 @@ maintenance step uses Cargo; assembling the package uses the checked-in notice.
 Review additional notices from toolchain components or custom linked inputs
 for the actual release as described in [the release handoff](../../docs/releasing.md#qualification-and-publication-handoff).
 The package installs section 8 manual pages for all three commands.
+It does not contain the `maki-witness` server (no binary, account, unit or
+manual page): the [remote witness guide](../../docs/remote-witness-service.md)
+says how to build and provision it.
 The package version and upstream release notes are available under
 `/usr/share/doc/maki` in `changelog.Debian.gz` and `NEWS.gz`.
 

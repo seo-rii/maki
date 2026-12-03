@@ -24,6 +24,7 @@ use zeroize::Zeroize;
 static LOCK_PAGES: AtomicBool = AtomicBool::new(false);
 static LOCK_FAILURES: AtomicU64 = AtomicU64::new(0);
 static UNGUARDED_WRAPS: AtomicU64 = AtomicU64::new(0);
+static LOCK_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 /// Buffers created by [`SecretBuffer::from_vec`] since process start: secret
 /// bytes that already existed in an ordinary, unguarded allocation before
@@ -47,6 +48,15 @@ pub fn page_locking_enabled() -> bool {
 /// Buffers that could not be locked while locking was enabled.
 pub fn page_lock_failures() -> u64 {
     LOCK_FAILURES.load(Ordering::SeqCst)
+}
+
+/// Page locks attempted since process start: one per non-empty buffer or
+/// box created while locking was enabled, successful or not. Each attempt
+/// is an `mlock` (and, at release, usually a `munlock`) made under one
+/// process-wide lock, so a hot path should not move it per unit of data.
+/// Diagnostic; tests compare deltas around an operation.
+pub fn page_lock_attempts() -> u64 {
+    LOCK_ATTEMPTS.load(Ordering::SeqCst)
 }
 
 #[cfg(unix)]
@@ -167,6 +177,9 @@ impl std::error::Error for SecretBufferCapacityError {}
 fn guard(address: *const u8, length: usize) -> Option<PageLock> {
     if !page_locking_enabled() {
         return None;
+    }
+    if length != 0 {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     }
     let lock = lock_pages(address, length);
     if is_lock_failure(&lock, length) {
@@ -333,6 +346,129 @@ impl PartialEq for SecretBuffer {
     }
 }
 impl Eq for SecretBuffer {}
+
+/// Equally sized, page-locked working buffers kept for reuse.
+///
+/// A [`SecretBuffer`] created while page locking is on pays an `mlock` when
+/// it is created and usually a `munlock` when it is dropped, both under one
+/// process-wide lock. A buffer that only holds secret bytes for one pass
+/// over a unit (a cipher's working area) need not: [`take`](Self::take)
+/// hands out a kept buffer when there is one, and the lease puts it back,
+/// erased, when it is dropped. Only buffers whose lock succeeded are kept,
+/// at most `max_idle` of them, so a pool holds at most `max_idle` buffers
+/// locked while idle and unlocks them when it is dropped. A buffer whose
+/// lock failed is dropped as usual, so the next one tries again.
+pub struct ScratchPool {
+    len: usize,
+    max_idle: usize,
+    idle: parking_lot::Mutex<Vec<SecretBuffer>>,
+}
+
+impl ScratchPool {
+    /// A pool of `len`-byte buffers that keeps up to one buffer per
+    /// available CPU (at most 64): the number that can be in use at once
+    /// when every worker thread runs this pool's cipher.
+    pub fn new(len: usize) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Self::with_max_idle(len, cpus.min(64))
+    }
+
+    /// A pool of `len`-byte buffers that keeps at most `max_idle` of them.
+    pub fn with_max_idle(len: usize, max_idle: usize) -> Self {
+        Self {
+            len,
+            max_idle,
+            idle: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The length of every buffer this pool hands out.
+    pub fn buffer_len(&self) -> usize {
+        self.len
+    }
+
+    /// A zero-filled buffer of [`buffer_len`](Self::buffer_len) bytes: a
+    /// kept one when there is one, a new one otherwise.
+    pub fn take(&self) -> Scratch<'_> {
+        let kept = self.idle.lock().pop();
+        Scratch {
+            pool: self,
+            buffer: Some(kept.unwrap_or_else(|| SecretBuffer::zeroed(self.len))),
+        }
+    }
+
+    /// Buffers kept for reuse right now.
+    pub fn idle(&self) -> usize {
+        self.idle.lock().len()
+    }
+}
+
+impl std::fmt::Debug for ScratchPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScratchPool")
+            .field("len", &self.len)
+            .field("max_idle", &self.max_idle)
+            .field("idle", &self.idle())
+            .finish()
+    }
+}
+
+/// A buffer leased from a [`ScratchPool`]. Its length is fixed; dropping it
+/// erases every byte and returns it to the pool when the pool keeps it.
+pub struct Scratch<'a> {
+    pool: &'a ScratchPool,
+    buffer: Option<SecretBuffer>,
+}
+
+impl Scratch<'_> {
+    pub fn expose(&self) -> &[u8] {
+        self.buffer().expose()
+    }
+
+    pub fn expose_mut(&mut self) -> &mut [u8] {
+        self.buffer
+            .as_mut()
+            .expect("a lease holds its buffer until it is dropped")
+            .expose_mut()
+    }
+
+    /// Whether this buffer's pages are pinned in RAM.
+    pub fn is_page_locked(&self) -> bool {
+        self.buffer().is_page_locked()
+    }
+
+    fn buffer(&self) -> &SecretBuffer {
+        self.buffer
+            .as_ref()
+            .expect("a lease holds its buffer until it is dropped")
+    }
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        let Some(mut buffer) = self.buffer.take() else {
+            return;
+        };
+        // The length never changes, so the logical contents are the whole
+        // allocation `SecretBuffer::zeroed` made.
+        buffer.data.as_mut_slice().zeroize();
+        if buffer.is_page_locked() {
+            let mut idle = self.pool.idle.lock();
+            if idle.len() < self.pool.max_idle {
+                idle.push(buffer);
+                return;
+            }
+        }
+        // Released (and unlocked) outside the pool's lock.
+        drop(buffer);
+    }
+}
+
+impl std::fmt::Debug for Scratch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scratch({} bytes, redacted)", self.pool.len)
+    }
+}
 
 /// A heap value that *is* key material, such as a cipher object holding an
 /// expanded AES key schedule.
@@ -580,6 +716,58 @@ mod tests {
         let rendered = format!("{boxed:?}");
         assert!(rendered.contains("redacted"), "{rendered}");
         assert!(!rendered.contains("90"), "{rendered}");
+    }
+
+    #[test]
+    fn a_scratch_pool_reuses_a_locked_buffer_erased_and_without_a_new_lock() {
+        let _serial = serial();
+        set_page_locking(true);
+        let pool = ScratchPool::with_max_idle(100, 2);
+        let failures = page_lock_failures();
+        let mut first = pool.take();
+        assert_eq!(first.expose(), &[0u8; 100]);
+        first.expose_mut().fill(0xa5);
+        let address = first.expose().as_ptr();
+        let locked = first.is_page_locked();
+        drop(first);
+        if !locked {
+            // mlock is unavailable here (Windows, an exhausted limit): an
+            // unlocked buffer is never kept, so the next take locks anew.
+            assert!(page_lock_failures() > failures);
+            assert_eq!(pool.idle(), 0);
+            set_page_locking(false);
+            return;
+        }
+        assert_eq!(pool.idle(), 1);
+        // SAFETY: the kept buffer is still allocated, owned by the pool.
+        let kept = unsafe { std::slice::from_raw_parts(address, 100) };
+        assert!(kept.iter().all(|b| *b == 0), "a kept buffer is erased");
+        // The same allocation comes back, still locked: nothing was locked
+        // anew. (The attempt counter is process-global and other tests here
+        // create buffers concurrently; the providers' own suite counts.)
+        let second = pool.take();
+        assert_eq!(second.expose().as_ptr(), address);
+        assert_eq!(second.expose(), &[0u8; 100]);
+        assert!(second.is_page_locked());
+        assert_eq!(pool.idle(), 0);
+        drop(second);
+        set_page_locking(false);
+    }
+
+    #[test]
+    fn a_scratch_pool_keeps_at_most_its_bound_and_never_an_unlocked_buffer() {
+        let _serial = serial();
+        let pool = ScratchPool::with_max_idle(64, 2);
+        drop(pool.take());
+        assert_eq!(pool.idle(), 0, "an unlocked buffer is never kept");
+        set_page_locking(true);
+        let leases: Vec<_> = (0..3).map(|_| pool.take()).collect();
+        let locked = leases.iter().all(Scratch::is_page_locked);
+        drop(leases);
+        set_page_locking(false);
+        assert_eq!(pool.idle(), if locked { 2 } else { 0 });
+        assert!(format!("{pool:?}").contains("max_idle: 2"));
+        assert!(format!("{:?}", pool.take()).contains("redacted"));
     }
 
     #[test]

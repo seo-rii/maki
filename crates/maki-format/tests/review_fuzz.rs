@@ -238,9 +238,9 @@ fn journal_scanner_never_panics_and_never_accepts_a_corrupt_durable_prefix() {
             body.extend(rec);
         }
         let durable_len = if rng.random_bool(0.5) {
-            Some(rng.random_range(0..=body.len() + 8))
+            rng.random_range(0..=body.len() + 8)
         } else {
-            None
+            0
         };
         let bad = mutate(&mut rng, &body);
         let (records, outcome) = scan_segment_bounded(&bad, 10, durable_len);
@@ -250,12 +250,13 @@ fn journal_scanner_never_panics_and_never_accepts_a_corrupt_durable_prefix() {
         }
         if let ScanOutcome::TornTail { at } = outcome {
             assert!(at <= bad.len());
-            if let Some(d) = durable_len {
-                assert!(at >= d.min(bad.len()), "torn tail inside durable prefix");
-            }
+            assert!(
+                at >= durable_len.min(bad.len()),
+                "torn tail inside durable prefix"
+            );
         }
         // The unmodified body scans clean and yields every record.
-        let (all, clean) = scan_segment_bounded(&body, 10, Some(body.len()));
+        let (all, clean) = scan_segment_bounded(&body, 10, body.len());
         assert_eq!(all.len(), count as usize);
         assert_eq!(clean, ScanOutcome::Clean);
     }
