@@ -425,6 +425,21 @@ class Run(Fixture):
         self.assertEqual(json.loads((out / "shard.json").read_text()), record)
         return out, record
 
+    def test_workers_use_the_recorded_image_when_the_build_is_replaced(self):
+        expected = self.campaign.sha256(self.binary)
+        launch = subprocess.Popen
+
+        def replace_build(*args, **kwargs):
+            child = launch(*args, **kwargs)
+            if self.binary.exists():
+                self.binary.unlink()
+            return child
+
+        with unittest.mock.patch.object(subprocess, "Popen", side_effect=replace_build):
+            _, record = self.run_shard(workers=2)
+        self.assertEqual(record["binary_sha256"], expected)
+        self.assertEqual(record["failures"], [])
+
     def test_each_process_fuzzes_the_shared_corpus_from_the_seeds_within_the_limits(self):
         os.environ["ASAN_OPTIONS"] = "allocator_may_return_null=1"
         out, record = self.run_shard()
@@ -818,6 +833,21 @@ class Merge(Fixture):
         return self.campaign.main(["merge", "--binary", str(self.binary), "--target", "witness_etcd",
                                    "--seeds", str(self.seeds), "--shards", str(self.root / "shards"),
                                    "--planned-shards", str(planned), "--out", str(self.root / out)])
+
+    def test_merge_and_measurement_share_the_recorded_image_after_replacement(self):
+        self.shard(1, b"one")
+        expected = self.campaign.sha256(self.binary)
+        run_group = self.campaign.run_group
+
+        def replace_build(*args):
+            status = run_group(*args)
+            self.binary.write_text("replacement")
+            return status
+
+        with unittest.mock.patch.object(self.campaign, "run_group", side_effect=replace_build):
+            record = self.merge("merged")
+        self.assertEqual(record["binary_sha256"], expected)
+        self.assertEqual(record["failures"], [])
 
     def test_the_seeds_and_every_shard_corpus_are_merged_and_measured(self):
         self.shard(1, b"one", b"two")
