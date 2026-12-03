@@ -543,8 +543,10 @@ sent (`CryptoError::not_sent`, which keeps its class and breaker charge) only
 where they can prove that no request byte was written: HTTP for reqwest
 connect errors (TCP connect or TLS handshake), gRPC for failures and timeouts
 before the request is handed to tonic on an established connection, and
-WebSocket for failures before the request frame reaches an upgraded
-connection (TCP, TLS, the upgrade, the send queue or the attempt timeout).
+WebSocket for failures before the writer of an upgraded connection takes the
+request frame from its send queue (TCP, TLS, the upgrade, the send queue, or
+the attempt timeout or a lost connection while the frame still waits behind
+another; the request erases a frame the writer has not taken).
 The dispatcher fails such a request over and, under the availability policy,
 retries it like a request not yet sent. The mark describes the whole call: it
 is dropped once any attempt, an earlier chunk of the dispatch, an earlier

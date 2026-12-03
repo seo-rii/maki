@@ -742,8 +742,10 @@ when reqwest reports a connect error (the TCP connection or the TLS handshake
 failed), gRPC when the connection, TLS handshake or channel readiness fails,
 or the request timeout expires, before the request is handed to the
 established connection, and WebSocket when the TCP connection, TLS, the
-upgrade or the send queue fails, or the request timeout expires, before the
-request frame reaches the connection. A timeout, reset or error status after
+upgrade or the send queue fails, or the request timeout expires or the
+connection is lost, before the connection's writer takes the request frame
+from its send queue (a frame waiting there behind one the writer is still
+writing is erased and never written). A timeout, reset or error status after
 that point counts as sent, as does a later unit of an HTTP per-item mapping
 once an earlier unit was sent. With
 `availability_policy = "bounded-error"`, `max_operation_time` is an absolute
