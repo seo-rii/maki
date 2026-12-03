@@ -23,13 +23,16 @@ same block again as the first-volume guide's recovery notes say: after
 `mkfs.xfs`, the next run must release the export, stop the daemon, remove
 the record and fail; the volume is reset (its backing directory removed
 while the daemon is stopped, the creation block run again) and a third run
-starts over. After `vgchange`, the next run must finish. It runs under
-`set -e -o pipefail` and checks
+starts over. After `vgchange`, the next run must finish. It sets
+`set -e -o pipefail` again before each block and checks
 each block's status after it, so it stops at a failed command that `set -e`
 stops at (a pipeline included, whichever of its commands failed) and at a
 block whose last command failed, an `&&` list that ends the block included,
 and says which step it was in. `set -e` does not stop at a failure inside an
-`&&` or `||` list before a block's last command. The writer refuses a block
+`&&` or `||` list before a block's last command. A block that ends the shell
+with status 0 (`exit`) fails the program; one that replaces the shell
+(`exec`) ends it with the status of what it ran and without its last line
+(`COMPLETION`), which whoever runs the program must therefore require. The writer refuses a block
 that Bash cannot read, and one with `&&` or `||`, matched as text, on any line that Bash's `declare -f`
 prints at the block's own level (a subshell's commands print there too) up to
 the last such line, before the last line it prints at that level, that ends in `;` or
@@ -38,8 +41,9 @@ text or a command substitution there is refused too. Below the block's level
 (the bodies of `if`, `while`, `for` or `case`, brace groups and functions,
 at any depth) it refuses every line with `&&` or `||` that `DEEPER_LISTS`
 does not name for that block: the guides' current ones, each read. It does
-not see `set -e`'s other exemptions (a negated or a background command): a
-failure there lets the program go on. Here-document bodies run in a shell of
+not see `set -e`'s other exemptions (a negated or a background command), nor
+a `set +e` inside a block: a failure there lets the program, or the rest of
+that block, go on. Here-document bodies run in a shell of
 their own and are not read. The check relies on the layout of `declare -f`.
 """
 import argparse
@@ -66,6 +70,10 @@ INSTALLATIONS = {"debian": ((INSTALL_SECTION,), "maki.deb"),
 PROVISION_STEP = "4. Provision LVM and XFS on the export"
 BOOTSTRAP_SECTION = "1. Provision and record the layout"
 
+# The program's last line, and only once every step has run: a block that
+# replaces the shell (`exec`) ends the program without its EXIT trap and with
+# the status of what it ran, so whoever runs the program requires this line.
+COMPLETION = "==> every documented step succeeded"
 PRELUDE = """\
 # Written by scripts/documented_quickstart.py from the guides. Run it as root
 # in the directory that holds @PACKAGE@ and demo.toml, on a disposable host.
@@ -75,6 +83,9 @@ documented_stop() {
     documented_status=$?
     if [ "$documented_status" -ne 0 ]; then
         printf '\\nstopped in %s with status %s\\n' "$step" "$documented_status" >&2
+    elif [ -n "$step" ]; then
+        printf '\\nended inside %s with status 0\\n' "$step" >&2
+        exit 1
     fi
 }
 trap documented_stop EXIT
@@ -412,10 +423,12 @@ def program(found, installation="debian", stop_once=None):
     for number, (label, block) in enumerate(found, 1):
         lines.append(f"step={shlex.quote(f'[{number}/{len(found)}] {label}')}\n")
         lines.append("printf '\\n==> %s\\n' \"$step\"\n")
+        # An earlier block's `set +e` or `set +o pipefail` stays in that block.
+        lines.append("set -e -o pipefail\n")
         lines.append(block if block.endswith("\n") else block + "\n")
         lines.append('documented_status=$?\n'
                      'if [ "$documented_status" -ne 0 ]; then exit "$documented_status"; fi\n')
-    lines.append("step=''\nprintf '\\n==> every documented step succeeded\\n'\n")
+    lines.append(f"step=''\nprintf '\\n%s\\n' {shlex.quote(COMPLETION)}\n")
     return "".join(lines)
 
 
@@ -429,13 +442,15 @@ def main(argv=None):
                              "the first-volume guide's recovery notes say")
     parser.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
+    # Both texts first: a refused block leaves no file a person could run.
+    texts = {"demo.toml": configuration(),
+             "quickstart.sh": program(steps(args.installation), args.installation,
+                                      stop_once=args.stop_once)}
     args.directory.mkdir(parents=True, exist_ok=True)
     # Never replace what an earlier run left: it is evidence of that run.
-    with open(args.directory / "demo.toml", "x", encoding="utf-8") as output:
-        output.write(configuration())
-    with open(args.directory / "quickstart.sh", "x", encoding="utf-8") as output:
-        output.write(program(steps(args.installation), args.installation,
-                             stop_once=args.stop_once))
+    for name, text in texts.items():
+        with open(args.directory / name, "x", encoding="utf-8") as output:
+            output.write(text)
     print(args.directory / "quickstart.sh")
     return 0
 

@@ -524,6 +524,12 @@ jobs:
           # The guides' blocks, in order, in one root shell: it stops at the
           # first failed command and names the step.
           sudo bash quickstart.sh 2>&1 | tee quickstart.log
+          # A block that replaces the shell ends the program with status 0
+          # before its last step; only a finished program ends with this line.
+          if [ "$(tail -n 1 quickstart.log)" != '==> every documented step succeeded' ]; then
+            echo 'the documented program did not run every step' >&2
+            exit 1
+          fi
           # The quick start's clean-up leaves no attachment behind.
           sudo test ! -e /run/maki-attach/demo.nbd
           if findmnt /srv/demo; then exit 1; fi
@@ -551,6 +557,10 @@ jobs:
             python3 -B scripts/documented_quickstart.py --stop-once "$command" "$workdir"
             cp "$RUNNER_TEMP/quickstart/maki.deb" "$workdir/maki.deb"
             (cd "$workdir" && sudo bash quickstart.sh 2>&1 | tee quickstart.log)
+            if [ "$(tail -n 1 "$workdir/quickstart.log")" != '==> every documented step succeeded' ]; then
+              echo "the documented program stopped at $command did not run every step" >&2
+              exit 1
+            fi
             sudo test ! -e /run/maki-attach/demo.nbd
             if findmnt /srv/demo; then exit 1; fi
             for unit in maki@demo.service maki-attach@demo.service maki-recover@demo.service \

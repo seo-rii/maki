@@ -123,6 +123,16 @@ class DocumentedSteps(unittest.TestCase):
                     self.driver.main([str(target)])
                 self.assertEqual((target / name).read_text(), "an earlier run's\n")
 
+    def test_a_program_that_cannot_be_written_leaves_no_file(self):
+        # A refused block leaves neither an empty program nor a configuration
+        # beside it that a person could take for the writer's output.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "quickstart"
+            with mock.patch.object(self.driver, "program", side_effect=ValueError("refused")), \
+                    mock.patch("builtins.print"), self.assertRaisesRegex(ValueError, "refused"):
+                self.driver.main([str(target)])
+            self.assertEqual(list(target.iterdir()) if target.exists() else [], [])
+
 
 class RhelInstallation(unittest.TestCase):
     """On EL9 the RHEL 9 guide's repository and install steps come first; it
@@ -415,6 +425,43 @@ class ProgramMechanics(unittest.TestCase):
                 self.assertTrue((root / "before").exists())
                 self.assertFalse(any(root.glob("after*")) or (root / "later").exists())
                 self.assertNotIn("every documented step succeeded", result.stdout)
+
+    def test_a_block_that_ends_the_shell_with_status_zero_fails_the_program(self):
+        # The writer does not look for `exit` at a block's own level: the
+        # program ends with a failure when its shell exits inside a step.
+        for name, block in (("exit", "if [ -e /nonexistent ]; then echo x; else exit 0; fi"),
+                            ("bare-exit", "true\nexit")):
+            with self.subTest(case=name):
+                result, root = self.run_program([("before", "touch before"), (name, block),
+                                                 ("after", "touch later")])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"ended inside [2/3] block {name} with status 0", result.stderr)
+                self.assertTrue((root / "before").exists())
+                self.assertFalse((root / "later").exists())
+                self.assertNotIn("every documented step succeeded", result.stdout)
+
+    def test_a_block_that_turns_the_stops_off_does_not_turn_them_off_for_the_next(self):
+        for name, block in (("errexit", "set +e"), ("pipefail", "set +o pipefail")):
+            with self.subTest(case=name):
+                result, root = self.run_program([(name, block),
+                                                 ("failing", "false | true\ntouch after-failing"),
+                                                 ("after", "touch later")])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("stopped in [2/3] block failing with status", result.stderr)
+                self.assertFalse((root / "after-failing").exists() or (root / "later").exists())
+                self.assertNotIn("every documented step succeeded", result.stdout)
+
+    def test_a_block_that_replaces_the_shell_never_prints_the_completion_line(self):
+        # `exec` ends the program without its EXIT trap, with the status of
+        # what it ran: only the completion line, which every consumer
+        # requires, tells that run from a finished one.
+        result, root = self.run_program([("before", "touch before"), ("exec", "exec true"),
+                                         ("after", "touch later")])
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse((root / "later").exists())
+        self.assertNotIn(self.driver.COMPLETION, result.stdout)
+        result, _ = self.run_program([("only", "true")])
+        self.assertEqual(result.stdout.splitlines()[-1], self.driver.COMPLETION)
 
 
 # A stand-in for the bootstrap block, with the guide's behaviour: a run
