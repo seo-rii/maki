@@ -275,7 +275,7 @@ impl PayloadEncoding {
             Self::Base64 => {
                 let written = base64::engine::general_purpose::STANDARD
                     .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(e.to_string()))?;
+                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
@@ -283,7 +283,7 @@ impl PayloadEncoding {
             Self::Base64Url => {
                 let written = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(e.to_string()))?;
+                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
@@ -303,6 +303,25 @@ impl PayloadEncoding {
             }
         }
         Ok(decoded)
+    }
+}
+
+/// What a base64 decode failure is, without the base64 crate's detail: its
+/// text names the offending byte and its offset, and the payload of a
+/// decrypt response is the unit's plaintext (a response in the other
+/// alphabet would report a plaintext sextet's value and position).
+fn base64_refusal(error: &base64::DecodeSliceError) -> &'static str {
+    use base64::{DecodeError, DecodeSliceError};
+    match error {
+        DecodeSliceError::DecodeError(DecodeError::InvalidByte(..)) => {
+            "a symbol outside the base64 alphabet, or misplaced padding"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLastSymbol(..)) => {
+            "non-zero trailing bits in the last base64 symbol"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLength(_)) => "invalid base64 length",
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => "invalid base64 padding",
+        DecodeSliceError::OutputSliceTooSmall => "decoded payload length mismatch",
     }
 }
 
@@ -1005,7 +1024,7 @@ impl HttpCryptoProvider {
     /// test can resolve the endpoint's host to addresses of its own
     /// (`connect_tests.rs`).
     fn with_client(
-        spec: HttpProviderSpec,
+        mut spec: HttpProviderSpec,
         adjust: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, CryptoError> {
         // Public callers can bypass config validation or override its URL.
@@ -1092,6 +1111,10 @@ impl HttpCryptoProvider {
         // keeps no idle connection at all: each request opens its own, and
         // a failure on it is the endpoint's.
         let tls = client_tls_config(spec.tls.as_ref())?;
+        // The TLS material is read only here. Release it now, which wipes
+        // the identity PEM (`TlsSpec::drop`), rather than keep a copy of the
+        // private key for the life of the provider.
+        drop(spec.tls.take());
         let client = reqwest::Client::builder()
             .timeout(spec.timeout)
             .connect_timeout(spec.timeout)

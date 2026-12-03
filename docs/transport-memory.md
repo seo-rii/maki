@@ -98,7 +98,9 @@ behavior, number validation and recursion limits are unchanged.
 Request mapping keys, credential-value strings and combined identity PEMs still
 have zeroizing ownership without per-allocation page locks. The HTTP provider
 splits a combined identity PEM itself and erases a decoded private key that
-rustls does not take. Plain source configuration strings, the PEM decoder's
+rustls does not take; it releases and erases the identity PEM once its client
+is built, while rustls keeps the decoded key in the client's configuration for
+the life of the provider. Plain source configuration strings, the PEM decoder's
 scratch buffer and copies made inside reqwest, hyper, rustls or the kernel
 remain separate owners. The pinned parser and TLS patches described below
 extend erasure to their application-data heap buffers, including unfinished
