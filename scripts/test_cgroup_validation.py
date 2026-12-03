@@ -7,6 +7,7 @@ import io
 import os
 import pathlib
 import tempfile
+import json
 import unittest
 from unittest import mock
 
@@ -113,6 +114,11 @@ class OracleTests(unittest.TestCase):
                 campaign.durable_write(client, self.ledger, writes, mode)
         self.assertEqual(campaign.verify(client, self.ledger, 2), 136)
         rows = self.ledger.read_text().splitlines(keepends=True)
+        for field, invalid_value in (("offset", False), ("length", 4096.0)):
+            first = json.loads(rows[0])
+            first[field] = invalid_value
+            with self.assertRaises(ValueError):
+                next(campaign.check_planned_acks(iter([first]), 2))
         for invalid in (rows[1:], rows[:-1], rows[:136], [rows[1], *rows[1:]], [*rows, rows[0]]):
             self.ledger.write_text("".join(invalid))
             with self.assertRaises(ValueError):
