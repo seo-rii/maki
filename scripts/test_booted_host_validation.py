@@ -442,7 +442,8 @@ class Boot(unittest.TestCase):
     def setUp(self):
         self.driver = load(DRIVER, "booted_host_validation")
         self.stubs = Stubs(self)
-        self.guest = self.driver.GUESTS["debian12"]
+        self.guest = dataclasses.replace(self.driver.GUESTS["debian12"],
+                                         digest=hashlib.sha512(b"image\n").hexdigest())
         self.images = self.stubs.root / "images"
         self.images.mkdir()
         (self.images / self.guest.image).write_text("image\n")
@@ -456,6 +457,12 @@ class Boot(unittest.TestCase):
         with quiet():
             return self.driver.boot(self.guest, self.images, self.work, clock=self.clock,
                                     sleep=self.clock.sleep, **options)
+
+    def test_changed_base_image_is_refused_before_creating_an_overlay(self):
+        (self.images / self.guest.image).write_bytes(b"replacement")
+        with self.assertRaisesRegex(SystemExit, "pinned digest"):
+            self.boot(accel="tcg")
+        self.assertEqual(self.stubs.calls("qemu-img"), [])
 
     def test_without_kvm_the_guest_is_not_started_unless_tcg_is_asked_for(self):
         self.access.return_value = False
@@ -474,7 +481,7 @@ class Boot(unittest.TestCase):
         state = self.boot()
         port = state["port"]
         [overlay] = self.stubs.calls("qemu-img")
-        image = str((self.images / self.guest.image).resolve())
+        image = str((self.work / "base.qcow2").resolve())
         self.assertEqual(overlay[1:], ["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image,
                                        str(self.work / "disk.qcow2"), "30G"])
         [seed] = self.stubs.calls("genisoimage")
