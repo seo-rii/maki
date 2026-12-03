@@ -97,7 +97,10 @@ fn a_missing_configuration_or_certificate_is_named() {
             stderr.contains(&format!("configuration {}", quoted(&missing))),
             "{command}: {stderr}"
         );
-        assert!(stderr.contains("No such file"), "{command}: {stderr}");
+        assert!(
+            stderr.contains(&std::fs::metadata(&missing).unwrap_err().to_string()),
+            "{command}: {stderr}"
+        );
     }
     let stderr = refused(&["init-etcd", missing.to_str().unwrap(), &uuid()]);
     assert!(
@@ -110,7 +113,10 @@ fn a_missing_configuration_or_certificate_is_named() {
         stderr.contains(&format!("certificate {}", quoted(&pem))),
         "{stderr}"
     );
-    assert!(stderr.contains("No such file"), "{stderr}");
+    assert!(
+        stderr.contains(&std::fs::metadata(&pem).unwrap_err().to_string()),
+        "{stderr}"
+    );
 }
 
 fn uuid() -> String {
@@ -138,7 +144,10 @@ fn each_missing_credential_of_a_server_configuration_is_named() {
             stderr.contains(&format!("{role} {}", quoted(&missing))),
             "{role}: {stderr}"
         );
-        assert!(stderr.contains("No such file"), "{role}: {stderr}");
+        assert!(
+            stderr.contains(&std::fs::metadata(&missing).unwrap_err().to_string()),
+            "{role}: {stderr}"
+        );
         // Not one of the other roles.
         assert_eq!(stderr.matches("TLS ").count(), 1, "{role}: {stderr}");
     }
