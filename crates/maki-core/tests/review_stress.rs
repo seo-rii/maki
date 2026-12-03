@@ -6,13 +6,18 @@
 //! recovers. The oracle records every issued, acknowledged, and durable
 //! stamp per unit; reads must never return a torn unit or a stamp that was
 //! never issued, and recovery must return every FUA/flush-acknowledged
-//! stamp or a newer acknowledged one.
+//! stamp or a newer acknowledged one. A failed write may show in the live
+//! view only while no newer write to its unit is acknowledged.
 //!
-//! Suite 2 sweeps every persistence failpoint through the *engine* (admission,
-//! background worker, degraded state) instead of the bare volume: while a
-//! failpoint fails I/O, writes keep being issued; once it clears, the engine
-//! must recover to `Ready`, acknowledge again, and after a crash return
-//! exactly the acknowledged data.
+//! Suite 2 sweeps the persistence failpoints through the *engine*
+//! (admission, background worker, degraded state) instead of the bare
+//! volume: while a failpoint fails I/O, writes keep being issued; once it
+//! clears, the engine must recover to `Ready`, acknowledge again, and after
+//! a crash return exactly the acknowledged data. Each failpoint must fire
+//! in its window. The sweep covers every failpoint a fresh volume reaches,
+//! some only after a primer failure; `ARMED_ELSEWHERE` names the suites that
+//! arm the rest, and a scan of maki-core's sources holds both lists to
+//! every `fp("...")` there.
 //!
 //! In debug builds every mutation also runs the overlay, journal, and volume
 //! sanitizers (`check_invariants`), so accounting drift surfaces here first.
@@ -21,7 +26,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,8 +40,9 @@ use maki_core::error::CoreError;
 use maki_core::volume::VolumeOptions;
 use maki_crypto::{CryptoError, CryptoProvider};
 use maki_format::geometry::Geometry;
-use maki_format::init;
 use maki_format::superblock::Superblock;
+use maki_format::{init, layout};
+use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::failpoints;
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::CrashableBacking;
@@ -115,6 +122,28 @@ fn stamp(writer: u64, round: u16) -> u16 {
 
 fn round_of(stamp: u16) -> u16 {
     stamp & 0x0FFF
+}
+
+/// What a live read of a unit may show once its writer is quiescent: the
+/// newest acknowledged stamp (0 for none), or a failed write that is newer
+/// than it. A failed write may have been journaled and published, but each
+/// unit has one sequential writer, so a later acknowledged write superseded
+/// any older failed one and serving that one is a lost write.
+fn live_may_show(read: u16, acked: u16, failed: &BTreeSet<u16>) -> bool {
+    read == acked || (failed.contains(&read) && round_of(read) > round_of(acked))
+}
+
+#[test]
+fn a_failed_write_is_tolerated_live_only_while_no_newer_write_is_acknowledged() {
+    let failed = BTreeSet::from([stamp(1, 5)]);
+    assert!(live_may_show(stamp(1, 5), 0, &failed));
+    assert!(live_may_show(stamp(1, 5), stamp(1, 3), &failed));
+    assert!(live_may_show(stamp(1, 9), stamp(1, 9), &failed));
+    assert!(
+        !live_may_show(stamp(1, 5), stamp(1, 9), &failed),
+        "a failed write superseded by an acknowledged one was served"
+    );
+    assert!(!live_may_show(stamp(1, 7), stamp(1, 3), &failed));
 }
 
 fn stamp_bytes(stamp: u16, units: usize) -> Vec<u8> {
@@ -350,7 +379,7 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
             Some(t) => {
                 let expected = t.acked.unwrap_or(0);
                 assert!(
-                    s == expected || t.unconfirmed.contains(&s),
+                    live_may_show(s, expected, &t.unconfirmed),
                     "unit {unit}: live {s:#06x}, acked {expected:#06x}, maybe {:?}",
                     t.unconfirmed
                 );
@@ -401,23 +430,141 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     }
 }
 
-const FAILPOINTS: &[&str] = &[
-    "journal.append.write",
-    "journal.sync",
-    "journal.segment.create",
-    "journal.segment.header_sync",
-    "journal.segment.dirsync",
-    "checkpoint.slot_write",
-    "checkpoint.shard_sync",
-    "checkpoint.alloc_store",
-    "checkpoint.alloc_dirsync",
-    "checkpoint.state_store",
-    "checkpoint.segment_delete",
-    "checkpoint.dirsync",
-    "store.shard_create",
-    "store.shard_dirsync",
-    "store.catalog_store",
+/// How the sweep reaches a failpoint's site.
+#[derive(Clone, Copy, Debug)]
+enum Primer {
+    /// Writes, flushes and checkpoints reach it on their own.
+    None,
+    /// Only the path after a failure of this other failpoint reaches it:
+    /// that failpoint fails once as the fault window opens.
+    Failpoint(&'static str),
+    /// Only the path after a failed fdatasync of a journal segment reaches
+    /// it (the F01 rewrite): the first one in the fault window fails.
+    JournalSyncFailure,
+}
+
+/// Every failpoint the engine sweep drives, with what leads to its site.
+const FAILPOINTS: &[(&str, Primer)] = &[
+    ("journal.append.write", Primer::None),
+    ("journal.sync", Primer::None),
+    ("journal.segment.create", Primer::None),
+    ("journal.segment.header_sync", Primer::None),
+    ("journal.segment.dirsync", Primer::None),
+    ("checkpoint.slot_write", Primer::None),
+    ("checkpoint.shard_sync", Primer::None),
+    ("checkpoint.alloc_store", Primer::None),
+    ("checkpoint.alloc_dirsync", Primer::None),
+    ("checkpoint.state_store", Primer::None),
+    ("checkpoint.segment_delete", Primer::None),
+    ("checkpoint.dirsync", Primer::None),
+    ("store.shard_create", Primer::None),
+    ("store.shard_dirsync", Primer::None),
+    ("store.catalog_store", Primer::None),
+    // A torn append is cut off before the next append or sync (F03).
+    (
+        "journal.tail.truncate",
+        Primer::Failpoint("journal.append.write"),
+    ),
+    ("journal.rewrite", Primer::JournalSyncFailure),
 ];
+
+/// Failpoints whose sites a fresh volume with ordinary writes never
+/// reaches, with the suite that arms them there.
+const ARMED_ELSEWHERE: &[(&str, &str)] = &[
+    // A discard-capable volume and trims.
+    ("discard.store", "review_discard_model.rs"),
+    ("discard.dirsync", "review_discard_model.rs"),
+    ("discard.punch", "review_discard_model.rs"),
+    // A shard adopted at open (an orphan data file) or a truncated one.
+    ("store.data_size_sync", "review_r3b_durability.rs"),
+    ("store.adopted_alloc_store", "review_r3b_durability.rs"),
+    ("store.damage_marks_store", "review_r3b_durability.rs"),
+];
+
+/// Every `fp("...")` name in maki-core's sources, with the file it is in.
+fn failpoint_sites() -> BTreeMap<String, String> {
+    fn walk(dir: &std::path::Path, sites: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, sites);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (at, _) in text.match_indices("fp(\"") {
+                let ident = text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if ident {
+                    continue;
+                }
+                let rest = &text[at + 4..];
+                let name = &rest[..rest.find('"').unwrap()];
+                sites.insert(name.to_string(), path.display().to_string());
+            }
+        }
+    }
+    let mut sites = BTreeMap::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut sites,
+    );
+    sites
+}
+
+/// SPEC §45: failpoints cover every persistence boundary, so a failpoint
+/// that no test arms is a boundary no test fails. Each one in the sources is
+/// either driven by the engine sweep below or armed by the suite named for
+/// it, and neither list names a failpoint the sources no longer have.
+#[test]
+fn every_failpoint_is_swept_or_armed_by_a_named_suite() {
+    let sites = failpoint_sites();
+    assert!(
+        sites.contains_key("journal.sync") && sites.len() >= FAILPOINTS.len(),
+        "the scan found too few failpoints: {sites:?}"
+    );
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for (name, file) in &sites {
+        let swept = FAILPOINTS.iter().any(|(n, _)| n == name);
+        let elsewhere: Vec<&str> = ARMED_ELSEWHERE
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, suite)| *suite)
+            .collect();
+        assert!(
+            swept == elsewhere.is_empty() && elsewhere.len() <= 1,
+            "failpoint {name:?} ({file}) must be in exactly one of FAILPOINTS and \
+             ARMED_ELSEWHERE"
+        );
+        for suite in elsewhere {
+            let text = std::fs::read_to_string(tests.join(suite))
+                .unwrap_or_else(|e| panic!("{suite}: {e}"));
+            assert!(
+                text.contains(&format!("\"{name}\"")),
+                "failpoint {name:?} is listed as armed by {suite}, which never names it"
+            );
+        }
+    }
+    let primers = FAILPOINTS.iter().filter_map(|(_, primer)| match primer {
+        Primer::Failpoint(name) => Some(*name),
+        _ => None,
+    });
+    for name in FAILPOINTS
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(ARMED_ELSEWHERE.iter().map(|(n, _)| *n))
+        .chain(primers)
+    {
+        assert!(
+            sites.contains_key(name),
+            "failpoint {name:?} is listed but no longer in maki-core's sources"
+        );
+    }
+}
 
 #[test]
 fn engine_failpoint_sweep_preserves_acknowledged_data() {
@@ -426,24 +573,47 @@ fn engine_failpoint_sweep_preserves_acknowledged_data() {
         .enable_all()
         .build()
         .unwrap();
-    for (i, name) in FAILPOINTS.iter().enumerate() {
-        rt.block_on(sweep_one(name, i as u64));
+    for (i, (name, primer)) in FAILPOINTS.iter().enumerate() {
+        rt.block_on(sweep_one(name, *primer, i as u64));
     }
 }
 
-/// One random single-unit write; `true` when acknowledged. Errors must be
-/// I/O or durability failures (the failpoint's), never anything else.
+/// Fail the first `n` hits of failpoint `name`; the counter reports how
+/// many failures it injected, so a sweep can prove it reached the site.
+fn fail_counting(name: &str, n: usize) -> (failpoints::FailpointGuard, Arc<AtomicUsize>) {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let count = fired.clone();
+    let remaining = Mutex::new(n);
+    let guard = failpoints::set(
+        name,
+        failpoints::FailpointAction::Callback(Arc::new(move || {
+            let mut remaining = remaining.lock().unwrap();
+            if *remaining == 0 {
+                return None;
+            }
+            *remaining -= 1;
+            count.fetch_add(1, Ordering::SeqCst);
+            Some(io::Error::other("sweep"))
+        })),
+    );
+    (guard, fired)
+}
+
+/// One random single-unit write to `units`; `true` when acknowledged.
+/// Errors must be I/O or durability failures (the failpoint's), never
+/// anything else.
 #[allow(clippy::too_many_arguments)]
 async fn sweep_write(
     name: &str,
     engine: &Engine,
     rng: &mut StdRng,
+    units: Range<u64>,
     round: u16,
     acked: &mut BTreeMap<u64, u16>,
     durable: &mut BTreeMap<u64, u16>,
     maybe: &mut BTreeMap<u64, BTreeSet<u16>>,
 ) -> bool {
-    let unit = rng.random_range(0..UNITS);
+    let unit = rng.random_range(units);
     let fua = rng.random_bool(0.4);
     let s = stamp(1, round);
     match engine
@@ -468,7 +638,7 @@ async fn sweep_write(
     }
 }
 
-async fn sweep_one(name: &str, seed: u64) {
+async fn sweep_one(name: &str, primer: Primer, seed: u64) {
     let backing = fresh();
     let engine = attach(&backing, provider()).await;
     let mut rng = StdRng::seed_from_u64(0x5EED + seed);
@@ -477,13 +647,17 @@ async fn sweep_one(name: &str, seed: u64) {
     let mut maybe: BTreeMap<u64, BTreeSet<u16>> = BTreeMap::new();
     let mut round: u16 = 0;
 
-    // Healthy prologue.
+    // Healthy prologue, in the first shard only: the fault window must
+    // create the others, or the shard-creation failpoints are never reached.
+    let first_shard = 0..geometry().units_per_shard();
+    assert!(first_shard.end < UNITS);
     for _ in 0..40 {
         round += 1;
         let ok = sweep_write(
             name,
             &engine,
             &mut rng,
+            first_shard.clone(),
             round,
             &mut acked,
             &mut durable,
@@ -493,16 +667,41 @@ async fn sweep_one(name: &str, seed: u64) {
         assert!(ok, "{name}: healthy write failed");
     }
 
-    // Fault window: the failpoint fails its next three hits.
+    // Fault window: the failpoint fails its next three hits, after the
+    // primer (if any) has sent the engine down the path that reaches it.
     let mut failures = 0u32;
+    let (target, fired) = fail_counting(name, 3);
+    let (primer_guard, primed) = match primer {
+        Primer::None => (None, Arc::new(AtomicUsize::new(0))),
+        Primer::Failpoint(other) => {
+            let (guard, primed) = fail_counting(other, 1);
+            (Some(guard), primed)
+        }
+        Primer::JournalSyncFailure => {
+            let primed = Arc::new(AtomicUsize::new(0));
+            let count = primed.clone();
+            backing.set_fault_hook(Some(Arc::new(move |op| match op {
+                FaultOp::SyncData { path }
+                    if path.starts_with(&format!("{}/seg-", layout::JOURNAL_DIR))
+                        && count
+                            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok() =>
+                {
+                    Some(io::Error::other("sweep primer"))
+                }
+                _ => None,
+            })));
+            (None, primed)
+        }
+    };
     {
-        let _fp = failpoints::fail_n_times(name, 3, io::ErrorKind::Other, "sweep");
         for _ in 0..60 {
             round += 1;
             if !sweep_write(
                 name,
                 &engine,
                 &mut rng,
+                0..UNITS,
                 round,
                 &mut acked,
                 &mut durable,
@@ -530,6 +729,18 @@ async fn sweep_one(name: &str, seed: u64) {
             }
         }
     }
+    drop(target);
+    drop(primer_guard);
+    backing.set_fault_hook(None);
+    assert!(
+        matches!(primer, Primer::None) || primed.load(Ordering::SeqCst) == 1,
+        "{name}: the primer {primer:?} never fired"
+    );
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        3,
+        "{name}: the fault window did not reach the failpoint three times"
+    );
 
     // Recovery: everything must work again and the engine must be Ready.
     engine
@@ -545,6 +756,7 @@ async fn sweep_one(name: &str, seed: u64) {
             name,
             &engine,
             &mut rng,
+            0..UNITS,
             round,
             &mut acked,
             &mut durable,
@@ -580,9 +792,9 @@ async fn sweep_one(name: &str, seed: u64) {
     for unit in 0..UNITS {
         let s = read_unit(&engine, unit).await.unwrap();
         let expected = acked.get(&unit).copied().unwrap_or(0);
-        let tolerated = maybe.get(&unit).map(|m| m.contains(&s)).unwrap_or(false);
+        let failed = maybe.get(&unit).cloned().unwrap_or_default();
         assert!(
-            s == expected || tolerated,
+            live_may_show(s, expected, &failed),
             "{name}: unit {unit} live {s:#06x} expected {expected:#06x}"
         );
     }
