@@ -1048,10 +1048,18 @@ missing root; attach, `check` and `volume inspect` refuse it with its path and s
 When the backing creates missing root directories, it synchronizes their
 directory entries before returning. Creation therefore requires read access
 to each parent that will receive a new directory, as well as write and search
-access. Existing ancestors still need only search access. Opening a root also
+access. Existing ancestors still need only search access; one the process may
+not write, because of its mode or because it is immutable (`chattr +i`), is
+not an error. Opening a root also
 retries directory synchronization on writable, readable ancestors on its own
 filesystem, so a previously failed creation cannot bypass the durability
-barrier merely because its directories now exist.
+barrier merely because its directories now exist. The directory that holds the
+root's own name, when it is on the root's filesystem, is synchronized whenever
+the process can read it, even when the process may not write it: in the
+packaged layout root creates the volume directory in `/var/lib/maki`
+(`root:maki 0750`, and read-only in the service's view), and opening the
+volume as the daemon user makes that name durable. It is skipped on a
+read-only filesystem.
 
 Keep the backing tree writable only by its owner. Descriptor confinement does
 not authenticate file contents or prevent a process with direct write access
