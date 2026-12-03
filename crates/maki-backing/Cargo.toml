@@ -12,7 +12,6 @@ authors.workspace = true
 fuzzing = []
 
 [dependencies]
-thiserror.workspace = true
 parking_lot.workspace = true
 sha2 = "0.10"
 uuid.workspace = true

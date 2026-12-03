@@ -43,7 +43,6 @@ tokio = { workspace = true, features = ["test-util"] }
 base64.workspace = true
 tokio-tungstenite = "0.26"
 tonic = { version = "0.13", features = ["tls-ring"] }
-prost = "0.13"
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

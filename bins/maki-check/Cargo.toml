@@ -17,7 +17,6 @@ maki-backing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 uuid.workspace = true
-maki-core.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

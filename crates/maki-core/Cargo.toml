@@ -26,7 +26,6 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tokio.workspace = true
 futures-util = "0.3"
-async-trait.workspace = true
 
 [dev-dependencies]
 maki-core = { path = ".", features = ["failpoints"] }
@@ -34,3 +33,4 @@ maki-test-support.workspace = true
 rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+async-trait.workspace = true

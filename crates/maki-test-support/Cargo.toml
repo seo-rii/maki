@@ -13,10 +13,9 @@ parking_lot.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 async-trait.workspace = true
-uuid.workspace = true
 crc32fast.workspace = true
 tokio = { workspace = true }
 serde_json.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+uuid.workspace = true
