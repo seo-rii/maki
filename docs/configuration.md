@@ -1000,13 +1000,18 @@ a request that may have been sent is returned without another attempt (see
 [above](#websocket-and-grpc-contracts)).
 
 At attach, a provider that declares `integrity` or `context_binding` is
-given negative probes: a tampered ciphertext to decrypt, and an intact one to
+given negative probes: tampered ciphertexts to decrypt, and an intact one to
 decrypt under a changed unit index, volume UUID, format version or
-compatibility ID. Only these answers pass:
+compatibility ID. The tampered ciphertexts, sent one at a time, are an intact
+one with one bit of its middle byte flipped, with its last byte changed and,
+when it is shorter than `max_ciphertext_size`, with one zero byte appended.
+The changed volume UUID differs from the volume's in its last 12 hexadecimal
+digits only, so it is a well-formed UUID of the same version and variant.
+Only these answers pass:
 
 | Probe | Passes with |
 |---|---|
-| Tampered ciphertext (`integrity`) | An integrity failure. Any successful reply fails the probe, whatever plaintext it carries |
+| Tampered ciphertext (`integrity`) | An integrity failure, to each of them. Any successful reply fails the probe, whatever plaintext it carries |
 | Changed unit index or volume UUID (`context_binding`) | An integrity failure, or a well-formed reply whose plaintext differs from the original |
 | Changed format version or compatibility ID (`context_binding`) | The same, or a context refusal that names the changed field |
 
