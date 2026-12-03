@@ -1652,6 +1652,7 @@ impl SlotStore {
             let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
             by_shard.entry(shard_idx).or_default().push(in_shard);
         }
+        let mut first_error = None;
         for (shard_idx, mut slots) in by_shard {
             let shard = self.shards.get_mut(&shard_idx).ok_or_else(|| {
                 CoreError::Corrupt(format!("discard shard {shard_idx} does not exist"))
@@ -1685,7 +1686,11 @@ impl SlotStore {
                 match shard.data.punch_hole(self.geometry.slot_offset(first), len) {
                     Ok(()) => punched = true,
                     Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
-                    Err(error) => return Err(CoreError::Io(error)),
+                    Err(error) => {
+                        // A separate run can still be released. Keep the failure
+                        // for retry after syncing the successful punches.
+                        first_error.get_or_insert(CoreError::Io(error));
+                    }
                 }
                 start = end;
             }
@@ -1693,7 +1698,7 @@ impl SlotStore {
                 shard.data.sync_data()?;
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// The write sequence of the version a slot currently holds, without
