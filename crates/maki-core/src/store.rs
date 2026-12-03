@@ -220,6 +220,9 @@ pub struct SlotStore {
     /// Earliest failed window in this sweep. Remember one cursor, not a
     /// per-slot queue; later healthy ranges still make bounded progress.
     reclaim_retry_from: Option<(u64, u64)>,
+    /// Earliest release hint queued behind the running cursor. Nothing
+    /// failed there: the next sweep starts from it without the backoff.
+    reclaim_hint_from: Option<(u64, u64)>,
     /// A sweep containing failures finished. Defer its next sweep so an
     /// always-failing hole punch cannot cause an immediate worker loop.
     reclaim_stalled: bool,
@@ -420,6 +423,14 @@ fn holds_written_slot(
     }
     Ok(false)
 }
+
+/// Discarded slots one reclamation pass releases at most.
+const RECLAIM_BATCH_SLOTS: usize = 4096;
+
+/// Discard map positions one reclamation pass scans at most: 8 MiB of
+/// bitmap, read a word at a time, so an empty stretch or shard costs a
+/// bounded scan under the volume lock rather than a pass of its own.
+const RECLAIM_SCAN_UNITS: u64 = 1 << 26;
 
 /// Only these slots belong to the export; the on-disk maps use full shard geometry.
 fn addressable_units(geometry: &Geometry, shard: u64) -> u64 {
@@ -854,6 +865,7 @@ impl SlotStore {
             discard_enabled,
             reclaim_cursor: None,
             reclaim_retry_from: None,
+            reclaim_hint_from: None,
             reclaim_stalled: false,
             reservation_failures: Arc::new(AtomicU64::new(0)),
         })
@@ -903,7 +915,7 @@ impl SlotStore {
                 self.shards
                     .get(idx)
                     .and_then(|shard| shard.discard.as_ref())
-                    .is_some_and(|map| map.set_count() > 0)
+                    .is_some_and(|map| map.any_set(u64::MAX))
             })
             .map(|idx| (idx, 0));
         if let Some(first) = first {
@@ -920,13 +932,40 @@ impl SlotStore {
                 self.reclaim_stalled = false;
             }
             Some(current) if cursor < current => {
-                self.reclaim_retry_from = Some(
-                    self.reclaim_retry_from
-                        .map_or(cursor, |old| old.min(cursor)),
-                );
+                self.reclaim_hint_from =
+                    Some(self.reclaim_hint_from.map_or(cursor, |old| old.min(cursor)));
             }
             Some(_) => {}
         }
+    }
+
+    /// Releasing `unit` failed outside the sweep (a checkpoint's own punch).
+    /// Retry it from its own slot after the backoff: a running sweep that
+    /// has not passed it yet retries it on its way and remembers a failure
+    /// there; an earlier one restarts from it as a deferred sweep.
+    pub(crate) fn defer_reclamation(&mut self, unit: u64) {
+        let failed = self.geometry.shard_of_unit(unit);
+        match self.reclaim_cursor {
+            Some(current) if !self.reclaim_stalled => {
+                if failed < current {
+                    self.reclaim_retry_from = Some(
+                        self.reclaim_retry_from
+                            .map_or(failed, |old| old.min(failed)),
+                    );
+                }
+            }
+            current => {
+                self.reclaim_cursor = Some(current.map_or(failed, |old| old.min(failed)));
+                self.reclaim_stalled = true;
+            }
+        }
+    }
+
+    /// Whether the running sweep has already had a failed window. Only the
+    /// first failure of a sweep is worth a warning: a punch that keeps
+    /// failing fails every window that holds a discarded slot.
+    pub(crate) fn reclamation_failed_in_sweep(&self) -> bool {
+        self.reclaim_retry_from.is_some()
     }
 
     /// An existing, logically unwritten slot may still own a reservation
@@ -1500,65 +1539,108 @@ impl SlotStore {
         Ok(())
     }
 
-    /// Retry at most 4096 slot positions from one shard per checkpoint.
-    /// The caller stabilizes discard metadata and excludes newer overlay
+    /// Release at most [`RECLAIM_BATCH_SLOTS`] discarded slots of one shard
+    /// per checkpoint, after scanning at most [`RECLAIM_SCAN_UNITS`] discard
+    /// map positions, crossing into later shards while it finds none. The
+    /// caller stabilizes discard metadata and excludes newer overlay
     /// reservations. Failed windows are retried in a later sweep, allowing
     /// other ranges to progress without an unbounded failure queue.
     pub(crate) fn retry_reclamation(
         &mut self,
         can_punch: impl Fn(u64) -> bool,
     ) -> Result<(), CoreError> {
-        let Some((idx, start)) = self.reclaim_cursor else {
+        let Some((mut idx, mut start)) = self.reclaim_cursor else {
             return Ok(());
         };
-        let shard = &self.shards[&idx];
-        let map = shard
-            .discard
-            .as_ref()
-            .expect("reclaim cursor requires v3 map");
-        let logical_end = addressable_units(&self.geometry, idx);
-        let end = start.saturating_add(4096).min(logical_end);
-        let result = if shard.dirty_discard {
-            Err(CoreError::Durability(
-                "reclamation requires durable discard metadata".into(),
-            ))
-        } else {
-            let base = idx * self.geometry.units_per_shard();
-            let units: Vec<u64> = (start..end)
-                .filter(|in_shard| map.get(*in_shard))
-                .map(|in_shard| base + in_shard)
-                .filter(|unit| can_punch(*unit))
-                .collect();
-            self.punch_slots(units)
+        let mut budget = RECLAIM_SCAN_UNITS;
+        let (result, next) = loop {
+            let shard = &self.shards[&idx];
+            let map = shard
+                .discard
+                .as_ref()
+                .expect("reclaim cursor requires v3 map");
+            let logical_end = addressable_units(&self.geometry, idx);
+            let scan_end = start.saturating_add(budget).min(logical_end);
+            let mut found = Vec::new();
+            let mut stop = scan_end;
+            let mut from = start;
+            while let Some(in_shard) = map.next_set(from, scan_end) {
+                if found.len() == RECLAIM_BATCH_SLOTS {
+                    stop = in_shard;
+                    break;
+                }
+                found.push(in_shard);
+                from = in_shard + 1;
+            }
+            budget = budget.saturating_sub(stop.saturating_sub(start));
+            let rest_of_shard = (stop < logical_end).then_some((idx, stop));
+            if !found.is_empty() {
+                let result = if shard.dirty_discard {
+                    Err(CoreError::Durability(
+                        "reclamation requires durable discard metadata".into(),
+                    ))
+                } else {
+                    let base = idx * self.geometry.units_per_shard();
+                    let units: Vec<u64> = found
+                        .into_iter()
+                        .map(|in_shard| base + in_shard)
+                        .filter(|unit| can_punch(*unit))
+                        .collect();
+                    self.punch_slots(units)
+                };
+                if result.is_err() {
+                    let failed = (idx, start);
+                    self.reclaim_retry_from = Some(
+                        self.reclaim_retry_from
+                            .map_or(failed, |old| old.min(failed)),
+                    );
+                }
+                break (
+                    result,
+                    rest_of_shard.or_else(|| self.next_reclaim_shard(idx)),
+                );
+            }
+            if rest_of_shard.is_some() {
+                // The scan budget ran out in an empty stretch.
+                break (Ok(()), rest_of_shard);
+            }
+            match self.next_reclaim_shard(idx) {
+                Some((next, _)) if budget > 0 => {
+                    idx = next;
+                    start = 0;
+                }
+                next => break (Ok(()), next),
+            }
         };
-        if result.is_err() {
-            let failed = (idx, start);
-            self.reclaim_retry_from = Some(
-                self.reclaim_retry_from
-                    .map_or(failed, |old| old.min(failed)),
-            );
-        }
-        self.reclaim_cursor = if end < logical_end {
-            Some((idx, end))
-        } else {
-            self.catalog
-                .shard_indices()
-                .find(|next| {
-                    *next > idx
-                        && self
-                            .shards
-                            .get(next)
-                            .and_then(|shard| shard.discard.as_ref())
-                            .is_some_and(|map| map.set_count() > 0)
-                })
-                .map(|next| (next, 0))
-        };
+        self.reclaim_cursor = next;
         self.reclaim_stalled = false;
         if self.reclaim_cursor.is_none() {
-            self.reclaim_cursor = self.reclaim_retry_from.take();
-            self.reclaim_stalled = self.reclaim_cursor.is_some();
+            // A sweep restarts from its earliest failure, or from an earlier
+            // hint; only a failure that comes first waits out the backoff.
+            let failed = self.reclaim_retry_from.take();
+            let hint = self.reclaim_hint_from.take();
+            self.reclaim_cursor = match (failed, hint) {
+                (Some(failed), Some(hint)) => Some(failed.min(hint)),
+                (failed, hint) => failed.or(hint),
+            };
+            self.reclaim_stalled =
+                failed.is_some_and(|failed| hint.is_none_or(|hint| failed <= hint));
         }
         result
+    }
+
+    /// The next cataloged shard after `idx` with a discard map.
+    fn next_reclaim_shard(&self, idx: u64) -> Option<(u64, u64)> {
+        self.catalog
+            .shard_indices()
+            .find(|next| {
+                *next > idx
+                    && self
+                        .shards
+                        .get(next)
+                        .is_some_and(|shard| shard.discard.is_some())
+            })
+            .map(|next| (next, 0))
     }
 
     pub(crate) fn punch_slots(

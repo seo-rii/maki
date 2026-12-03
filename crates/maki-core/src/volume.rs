@@ -563,11 +563,19 @@ impl Volume {
         if self.store.has_deferred_reclamation() && !retry_deferred {
             return;
         }
+        // A punch that keeps failing fails every window holding a discarded
+        // slot: warn for the first failure of a sweep, at most once per
+        // backoff interval, and log the rest at debug level.
+        let failed_before = self.store.reclamation_failed_in_sweep();
         if let Err(error) = self
             .store
             .retry_reclamation(|unit| self.overlay.get(unit).is_none())
         {
-            tracing::warn!("checkpoint: slot reclamation deferred: {error}");
+            if failed_before {
+                tracing::debug!("checkpoint: slot reclamation deferred: {error}");
+            } else {
+                tracing::warn!("checkpoint: slot reclamation deferred: {error}");
+            }
         }
     }
 
@@ -724,10 +732,10 @@ impl Volume {
         // and reads return zeros), so it never fails this call; the
         // reclamation scan retries it (R5-008).
         let mut reclamation_failed = false;
-        if !punchable.is_empty() {
+        if let Some(first) = punchable.iter().min().copied() {
             if let Err(error) = self.store.punch_slots(punchable) {
                 tracing::warn!("checkpoint: slot reclamation deferred: {error}");
-                self.store.schedule_reclamation();
+                self.store.defer_reclamation(first);
                 reclamation_failed = true;
             }
         }
@@ -913,6 +921,182 @@ mod discard_tests {
         assert_eq!(volume.checkpoint_lag_bytes(), header + 1032 + header);
         volume.checkpoint().unwrap();
         assert_eq!(volume.checkpoint_lag_bytes(), 0);
+    }
+
+    /// Two shards of 16,384 units each, with discard enabled.
+    fn two_shard_volume() -> (Arc<CrashableBacking>, Volume, Geometry) {
+        let backing = Arc::new(CrashableBacking::new());
+        let geometry = Geometry::compute(512, 1024, 512, 1032, 32 << 20, 16 << 20).unwrap();
+        create_volume_with_discard(
+            backing.as_ref(),
+            Superblock {
+                generation: 0,
+                volume_uuid: uuid::Uuid::from_u128(0x5eeb),
+                provider_type: "fake".into(),
+                crypto_compatibility_id: "reclaim-sweep".into(),
+                key_identity: "key".into(),
+                geometry: geometry.clone(),
+                format_version: 1,
+                created_unix: 0,
+            },
+        )
+        .unwrap();
+        let volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+        (backing, volume, geometry)
+    }
+
+    /// Discard `units` and reopen, leaving their slots to the sweep.
+    fn reopened_with_discards(units: &[u64]) -> (Arc<CrashableBacking>, Volume, Geometry) {
+        let (backing, mut volume, geometry) = two_shard_volume();
+        for unit in units {
+            volume.write_ct(*unit, &[0x51; 1032], false).unwrap();
+        }
+        volume.flush().unwrap();
+        volume.checkpoint().unwrap();
+        for unit in units {
+            volume.discard_ct(*unit, false).unwrap();
+        }
+        volume.flush().unwrap();
+        drop(volume);
+        let reopened = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+        assert!(reopened.has_pending_reclamation());
+        (backing, reopened, geometry)
+    }
+
+    fn slot_is_zero(backing: &CrashableBacking, geometry: &Geometry, unit: u64) -> bool {
+        use maki_backing::Backing;
+        let (shard, in_shard) = geometry.shard_of_unit(unit);
+        let mut bytes = vec![0; geometry.slot_size as usize];
+        backing
+            .open(&maki_format::layout::shard_data(shard), false)
+            .unwrap()
+            .read_at(geometry.slot_offset(in_shard), &mut bytes)
+            .unwrap();
+        bytes.iter().all(|b| *b == 0)
+    }
+
+    /// A zero-only TRIM behind a running sweep restarts the sweep from its
+    /// unit once the sweep ends. Nothing failed, so it is pending work, not
+    /// a failed sweep that waits out the reclamation backoff.
+    #[test]
+    fn a_trim_hint_behind_the_sweep_is_not_deferred_as_a_failure() {
+        let units: Vec<u64> = (0..=4097).map(|n| n * 2).collect();
+        let (backing, mut volume, geometry) = reopened_with_discards(&units);
+        volume.checkpoint().unwrap();
+        assert!(slot_is_zero(&backing, &geometry, units[4095]));
+        assert!(!slot_is_zero(&backing, &geometry, units[4096]));
+        assert!(volume.has_pending_reclamation());
+        // Unit 0 is discarded and released: a TRIM of it only queues a hint.
+        volume.discard_ct(0, false).unwrap();
+        volume.checkpoint().unwrap();
+        assert!(slot_is_zero(&backing, &geometry, units[4097]));
+        assert!(
+            volume.has_pending_reclamation() && !volume.has_deferred_reclamation(),
+            "a hint was deferred like a failed window"
+        );
+        for _ in 0..2 {
+            volume.checkpoint().unwrap();
+        }
+        assert!(!volume.has_pending_reclamation());
+        assert!(!volume.has_deferred_reclamation());
+    }
+
+    /// A punch that fails in a checkpoint is retried from its own slot after
+    /// the backoff, not by an immediate sweep from the first shard that
+    /// punches every released slot before it again.
+    #[test]
+    fn a_failed_checkpoint_punch_is_retried_from_its_own_slot_after_the_backoff() {
+        let (backing, mut volume, geometry) = reopened_with_discards(&[1]);
+        for _ in 0..16 {
+            volume.checkpoint().unwrap();
+        }
+        assert!(slot_is_zero(&backing, &geometry, 1));
+        assert!(!volume.has_pending_reclamation());
+        let unit = 16_384 + 5;
+        volume.write_ct(unit, &[0x52; 1032], true).unwrap();
+        volume.checkpoint().unwrap();
+        volume.discard_ct(unit, true).unwrap();
+        let shard_1 = maki_format::layout::shard_data(1);
+        backing.set_fault_hook(Some(Arc::new(move |operation| match operation {
+            FaultOp::WriteAt { path, .. } if *path == shard_1 => {
+                Some(io::Error::other("punch failed"))
+            }
+            _ => None,
+        })));
+        volume.checkpoint().unwrap();
+        assert!(!slot_is_zero(&backing, &geometry, unit));
+        assert!(!volume.has_pending_reclamation(), "retried without backoff");
+        assert!(volume.has_deferred_reclamation());
+
+        let shard_0 = maki_format::layout::shard_data(0);
+        let touched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = touched.clone();
+        backing.set_fault_hook(Some(Arc::new(move |operation| {
+            if matches!(operation, FaultOp::WriteAt { path, .. } if *path == shard_0) {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            None
+        })));
+        volume.checkpoint().unwrap();
+        backing.set_fault_hook(None);
+        assert!(slot_is_zero(&backing, &geometry, unit));
+        assert_eq!(
+            touched.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the retry punched shard 0 again"
+        );
+        assert!(!volume.has_pending_reclamation());
+        assert!(!volume.has_deferred_reclamation());
+    }
+
+    /// A punch that keeps failing logs one warning per sweep, not one per
+    /// failing pass; the others are logged at debug level.
+    #[test]
+    fn a_failing_sweep_warns_once() {
+        use std::sync::Mutex;
+        let units: Vec<u64> = (0..=4096).map(|n| n * 2).collect();
+        let (backing, mut volume, _) = reopened_with_discards(&units);
+        backing.set_fault_hook(Some(Arc::new(|operation| match operation {
+            FaultOp::WriteAt { path, .. } if path.ends_with(".dat") => {
+                Some(io::Error::other("punch failed"))
+            }
+            _ => None,
+        })));
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || Log(writer.clone()))
+            .finish();
+        let count = |level: &str| {
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .filter(|line| line.contains(level) && line.contains("slot reclamation deferred"))
+                .count()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            // Two failing passes make one sweep, which then waits as deferred.
+            volume.checkpoint().unwrap();
+            volume.checkpoint().unwrap();
+            assert!(volume.has_deferred_reclamation());
+            assert_eq!(count("WARN"), 1);
+            assert_eq!(count("DEBUG"), 1);
+            // The deferred sweep's first failure warns again.
+            volume.checkpoint().unwrap();
+            assert_eq!(count("WARN"), 2);
+        });
+        backing.set_fault_hook(None);
     }
 }
 
