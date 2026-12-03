@@ -1000,6 +1000,14 @@ def summarize(plan_record, stats, coverage, build=None, environment=None):
         if missing:
             reasons.append("no record of shard " + ", ".join(map(str, missing)))
         for record in found:
+            wall_budget = plan_record["wall_seconds"]
+            if record.get("wall_seconds") != wall_budget:
+                reasons.append(f"shard {record['shard']}: wall time limit does not match the planned {wall_budget} s")
+            for worker in record["workers"]:
+                duration = worker.get("wall_seconds")
+                if type(duration) not in (int, float) or not 0 <= duration <= wall_budget:
+                    reasons.append(f"shard {record['shard']}: process {worker['worker']} wall time "
+                                   f"is outside the planned {wall_budget} s")
             ids = [worker.get("worker") for worker in record["workers"]]
             if (any(type(number) is not int for number in ids)
                     or sorted(ids) != list(range(1, plan_record["workers"] + 1))):
