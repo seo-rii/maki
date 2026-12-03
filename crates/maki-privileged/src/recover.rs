@@ -126,7 +126,7 @@ const MAX_NODES: usize = lvm_preflight::MAX_DEVICES + lvm_preflight::MAX_LVS;
 fn names(directory: &Path) -> io::Result<Vec<String>> {
     let limit = lvm_preflight::MAX_DEVICES.max(lvm_preflight::MAX_LVS);
     let mut result = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
+    for entry in crate::sysfs::list(directory)? {
         let name = entry?
             .file_name()
             .into_string()
@@ -141,12 +141,16 @@ fn names(directory: &Path) -> io::Result<Vec<String>> {
 }
 
 fn inventory(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockIdentity>> {
+    crate::sysfs::walk(|| inventory_once(record, sysfs))
+}
+
+fn inventory_once(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockIdentity>> {
     let nbd = record
         .device
         .strip_prefix("/dev/")
         .ok_or_else(|| invalid("invalid NBD path"))?;
     let mut nodes = Vec::new();
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         let name = entry
             .file_name()
@@ -156,13 +160,13 @@ fn inventory(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockId
         let (dm_name, dm_uuid, slaves) = if name == nbd || is_nbd_partition(sysfs, &name, nbd)? {
             (None, None, Vec::new())
         } else if name.starts_with("dm-") {
-            let dm_name = std::fs::read_to_string(path.join("dm/name"))?
+            let dm_name = crate::sysfs::read(&path.join("dm/name"))?
                 .trim()
                 .to_string();
             if mapped_volume_group(&dm_name).as_deref() != Some(&record.attachment.vg_name) {
                 continue;
             }
-            let uuid = std::fs::read_to_string(path.join("dm/uuid"))?
+            let uuid = crate::sysfs::read(&path.join("dm/uuid"))?
                 .trim()
                 .to_string();
             if !uuid.starts_with("LVM-") {
@@ -177,7 +181,7 @@ fn inventory(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockId
         }
         nodes.push(BlockIdentity {
             name,
-            device: device_number(&std::fs::read_to_string(path.join("dev"))?)?,
+            device: device_number(&crate::sysfs::read(&path.join("dev"))?)?,
             dm_name,
             dm_uuid,
             slaves,
@@ -262,11 +266,8 @@ fn force_deactivation_target_at(
         .recovery
         .as_ref()
         .ok_or_else(|| invalid("attachment has no completed recovery proof"))?;
-    let expected_name = format!(
-        "{}-{}",
-        record.attachment.vg_name.replace('-', "--"),
-        record.attachment.lv_name.replace('-', "--")
-    );
+    let expected_name =
+        crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     // Restrict the fallback to the qualified single linear-style target. A
     // multi-LV/internal topology needs LVM metadata handling and stays closed.
     single_deactivation_mapping(&proof.nodes, &expected_name)?;
@@ -384,7 +385,7 @@ pub(super) fn deactivate_connected_from_proof(record: &BoundDeviceRecord) -> Res
         return Err(ExecError::StepFailed {
             step: format!("dmsetup remove {name}"),
             status: output.status.code(),
-            stderr: "external command output omitted".into(),
+            detail: super::stderr_excerpt(&output.stderr),
         });
     }
 
@@ -412,11 +413,7 @@ pub(super) fn capture(
         ));
     }
     let nodes = inventory(record, sysfs)?;
-    let lv = format!(
-        "{}-{}",
-        record.attachment.vg_name.replace('-', "--"),
-        record.attachment.lv_name.replace('-', "--")
-    );
+    let lv = crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     if !nodes
         .iter()
         .any(|node| node.dm_name.as_deref() == Some(&lv))
@@ -486,7 +483,7 @@ fn observe_with_empty_reset(
             check_mounts(record, mounts, &nodes)?;
             return Ok(observed);
         }
-        if observed.mounted || observed.vg_active || observed.nbd_in_use {
+        if observed.any_live() {
             return Err(invalid(
                 "legacy attachment has no independent recovery proof; refusing live cleanup",
             ));
@@ -639,18 +636,11 @@ pub(super) fn execute(
                 "NBD still has users; keeping recovery state",
             ));
         } else {
-            // A new holder/mapping can appear while observing the kernel,
-            // even if the backend remains absent. Never retire its cleanup
-            // authority based only on the earlier empty snapshot.
-            let confirmed = system.disconnected_recovery_observation(&record)?;
-            absent_backend(&record, system)?;
-            if confirmed.mounted || confirmed.vg_active || confirmed.nbd_in_use {
-                return Err(identity_error(
-                    "attachment gained live resources before record retirement",
-                ));
-            }
-            state.remove(&plan.volume)?;
-            return Ok(());
+            // Never retire the cleanup authority on the earlier empty
+            // snapshot alone.
+            return super::retire_when_released(&record, state, system, |system| {
+                absent_backend(&record, system)
+            });
         };
         // A failed command may already have applied its effect. Keep the
         // original record; a retry observes which upper layers remain.

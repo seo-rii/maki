@@ -124,6 +124,31 @@ The line includes the actual listening address. Service-manager integration,
 network policy and independently managed persistent storage are operator
 provisioning steps.
 
+### Server log
+
+After the listening line, `serve` logs to stderr (the service manager's
+journal) at `info`:
+
+- a refused request, before it is answered, with the client certificate's
+  SHA-256 fingerprint: a certificate the CA trusts but the allow-list does
+  not name (`WARN`, the fingerprint to add); and, with the role and the
+  action name, a denial, a request answered as unavailable or rejected as
+  invalid (`WARN`) and one that does not match the current record (`INFO`),
+  each with the server's own error;
+- once, as an `ERROR`, the moment a local authority's state can no longer be
+  trusted and every later request is answered as unavailable until a
+  restart, with its cause;
+- a connection that failed before it was answered (a client that hung up,
+  an untrusted or missing certificate, a timeout, an eviction from a full
+  handshake table),
+  a failed `accept` and a failed thread creation, each with its peer address
+  where there is one and the error. Anyone who can reach the port can fail a
+  connection, so each of these three kinds logs at most one line a minute;
+  `omitted` counts the lines of that kind held back since the last one.
+
+Requests that succeed are not logged. No request payload, credential or text
+a peer sent is logged.
+
 A local authority answers a change only after writing and syncing
 `remote.next`, renaming it over `remote.state` and syncing the directory. A
 failure before the rename (EMFILE, ENOSPC or EIO while opening, writing or
@@ -145,8 +170,10 @@ state it reads, and clients resolve their pending request against it. A
 makes it refuse the next request as invalid, which a client takes as final
 (it stops the session that sent it), and answer every later request as
 unavailable until a restart; one that disappears is answered as unavailable.
-`serve` logs nothing about either. The restart then serves whatever valid
-state the file holds: find out what changed it first.
+`serve` logs the request answered as unavailable or invalid and, once, that
+every later request is answered as unavailable until a restart, with the
+cause. The restart then serves whatever valid state the file holds: find out
+what changed it first.
 
 ## Initialize a replicated authority
 
@@ -451,8 +478,15 @@ install -d -o maki -g maki -m 0700 /backup/maki
 runuser -u maki -- maki volume snapshot /etc/maki/volume-writer.toml /backup/maki/snapshot-001
 ```
 
-The command copies authenticated committed data, durably writes the bounded
-canonical `snapshot.json` descriptor and prints it as JSON. Keep its approved
+The command only reads the volume. It opens the backing root as `check` does
+([below](#diagnostic-commands-and-writer-ownership)), copies the authority's
+current generation from where it is, every page authenticated, and asks the
+authority again once the copy is durable. It claims no writer, creates
+nothing in the backing root and leaves the authority's record, its fence
+included, as it was. It refuses an authority that is not released: stop the
+writer first, or take over one that stopped without releasing it. It then
+durably writes the bounded canonical `snapshot.json` descriptor and prints it
+as JSON. Keep its approved
 root in a separate independently controlled record. A root stored next to the
 backup is not its own approval. JSON roots are arrays of 32 bytes; convert them
 to lower-case hexadecimal for the commands below. In Python a reviewed current
@@ -506,9 +540,8 @@ that still holds it open only defers the deletion to a later GC. The snapshot
 you restore from stays in its backup directory, which GC never touches. If
 the newer state may be needed again, as data or as evidence, first snapshot
 it into a new backup directory as described above and keep its approved
-root. That snapshot claims and releases a writer session, which raises the
-fence but keeps the current root, so inspect again with `maki volume witness`
-and use the new fence in the restore command. A current generation that no
+root. That snapshot changes neither the fence nor the current root, so the
+values you reviewed for the restore stay valid. A current generation that no
 longer authenticates cannot be snapshotted; preserve a copy of the stopped
 backing directory as evidence instead.
 
@@ -531,6 +564,18 @@ that directory holds exclusively. The snapshot can therefore stay where nothing
 can change it, such as a read-only mount, immutable files, a read-only export,
 or files the administrator may not write. Keep the empty lock file in copies:
 restore creates a missing one, which needs write access.
+
+Only `volume create` creates the backing root. Attach, the read-only view of
+`check` and `volume inspect`, `snapshot`, `takeover`, `restore`, `gc` and
+`resume-enrollment` refuse a backing root that does not exist, is not a
+directory or that the user running them may not open, with its path and
+`backing.root`, before they ask the authority anything that changes it. A
+root that exists but holds no `rollback.format`, such as an empty mount point,
+is refused as holding no remote rollback format marker (`resume-enrollment`
+says instead what continues a creation that stopped before its marker). A
+backing root that is missing or empty after a reboot usually means that its
+filesystem is not mounted. Restore names the snapshot directory it is given in
+the same way.
 
 The configured `backing.root` must belong to the approved storage identity.
 Restore checks its immutable `remote.enrollment` identity and capacity before
@@ -718,7 +763,8 @@ waiting, framing and replies; slow fragments cannot extend it. A blocked local
 filesystem operation cannot be forcibly cancelled by the socket deadline, but
 workers remain bounded and clients time out.
 
-TLS/protocol failures do not log request payloads or peer-provided error text.
+TLS/protocol failures are logged without request payloads or peer-provided
+error text (see [Server log](#server-log)).
 Missing or untrusted certificates, unknown identities, wrong server names,
 wrong roles, unsupported versions, unknown fields, oversized or truncated
 frames, and mismatched response identities fail closed. Credential and
@@ -748,10 +794,11 @@ root's `remote.operation.lock` and the current namespace's `rollback.lock`
 shared, and never creates either, before it reads anything in the root but its
 format marker: it refuses a volume whose writer is still running (an attached
 volume), reads one whose active writer has gone without releasing it (after a
-crash, before a takeover), and while it runs an attach, takeover, restore,
-snapshot or GC of that root fails to take the operation lock. It reads the
-authority's record again once it holds both locks and refuses one that changed
-in between. Every later read is authenticated against the manifest it read,
+crash, before a takeover), and while it runs an attach, takeover, restore or
+GC of that root fails to take the operation lock. `maki volume snapshot`
+reads the volume it copies through the same view, so it and these commands
+admit each other. It reads the authority's record again once it holds both
+locks and refuses one that changed in between. Every later read is authenticated against the manifest it read,
 and the authority is asked again once the command has read everything, before
 it reports (`check --deep` asks once more, before its verdict): `volume
 inspect` and `check` send three inspections and `check --deep` four, however
@@ -781,9 +828,10 @@ the remote authority's current generation …`). No open recreates a
 namespace's `rollback.lock`, which its writer creates when it forks the
 namespace, so the first refusal says that the root is probably not the
 volume's live root but a copy of its current namespace, such as a snapshot
-destination, and not to attach it or open it to write: attach, or `maki
-volume snapshot` of that configuration, would claim a writer at the
-authority and fork the current generation inside the snapshot directory.
+destination, and not to attach it or open it to write: attach of that
+configuration would claim a writer at the authority and fork the current
+generation inside the snapshot directory. `maki volume snapshot` of that
+configuration reads through the same view and is refused the same way.
 Attach, `check`, `volume inspect`, `volume snapshot`, `volume takeover` and
 `volume gc` would then refuse the volume's own root as one that does not
 hold the current generation; `volume restore` does not, since the root's

@@ -399,6 +399,10 @@ fn snapshot_is_durable_canonical_and_refuses_live_writer_or_existing_target() {
     .success());
     assert!(!target.exists());
     drop(backing);
+    // The snapshot only reads the volume: it claims no writer, so the
+    // authority's record (its fence included) and the live root stay as
+    // they were, and the descriptor is the authority's current generation.
+    let (record, live) = (inspect(fixture.writer.as_ref()), tree(&fixture.root));
     let output = success(&[
         "volume",
         "snapshot",
@@ -410,6 +414,16 @@ fn snapshot_is_durable_canonical_and_refuses_live_writer_or_existing_target() {
     assert_eq!(bytes, serde_json::to_vec(&descriptor).unwrap());
     let before = inspect(fixture.writer.as_ref());
     assert_eq!(before.phase, Phase::Released);
+    assert_eq!(
+        before, record,
+        "the snapshot changed the authority's record"
+    );
+    assert_eq!(before.current.as_ref(), Some(&descriptor));
+    assert_eq!(
+        tree(&fixture.root),
+        live,
+        "the snapshot changed the live root"
+    );
     assert!(!run(&[
         "volume",
         "snapshot",
@@ -1696,10 +1710,14 @@ fn a_configuration_pointed_at_a_snapshot_destination_is_refused_read_only() {
     .unwrap();
     let path = config.to_str().unwrap();
     let (root_tree, target_tree) = (tree(&fixture.root), tree(&target));
+    // A snapshot only reads its source, through the same view: it is
+    // refused so too, and creates nothing.
+    let again = fixture.dir.path().join("backup-of-backup");
     for args in [
         vec!["volume", "inspect", path],
         vec!["check", path],
         vec!["check", path, "--deep"],
+        vec!["volume", "snapshot", path, again.to_str().unwrap()],
     ] {
         fixture.clear();
         let output = run(&args);
@@ -1725,6 +1743,10 @@ fn a_configuration_pointed_at_a_snapshot_destination_is_refused_read_only() {
     assert_eq!(inspect(fixture.writer.as_ref()), record);
     assert_eq!(tree(&fixture.root), root_tree);
     assert_eq!(tree(&target), target_tree);
+    assert!(
+        !again.exists(),
+        "a refused snapshot created its destination"
+    );
     // Once the volume has been opened to write again, the authority names a
     // namespace the snapshot does not hold, and the refusal says so.
     drop(RollbackBacking::open_remote(&fixture.root, fixture.writer.clone()).unwrap());

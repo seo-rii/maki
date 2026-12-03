@@ -129,7 +129,7 @@ impl End {
         let failed = |status| ExecError::StepFailed {
             step: command.into(),
             status,
-            stderr: "external command output omitted".into(),
+            detail: "the command wrote nothing to stderr".into(),
         };
         match self {
             End::Nonzero => failed(Some(5)),
@@ -462,7 +462,7 @@ impl World {
             "pv": [{"pv_name": record.device, "pv_uuid": PV_UUID, "vg_uuid": VG_UUID,
                 "pv_missing": "0", "pv_duplicate": "0"}],
             "lv": [{"lv_name": record.attachment.lv_name, "lv_uuid": LV_UUID,
-                "vg_uuid": VG_UUID, "lv_layout": "linear"}]
+                "vg_uuid": VG_UUID, "lv_layout": "linear", "lv_role": "public"}]
         }]});
         Ok(lvm_preflight::validate(
             &serde_json::to_vec(&report).unwrap(),
@@ -775,11 +775,6 @@ impl System for World {
         })
     }
 
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        self.observe("allocate")?;
-        allocation::allocate(&self.sysfs, &self.mountinfo)
-    }
-
     fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
         self.observe("allocate")?;
         allocation::allocate_excluding(&self.sysfs, &self.mountinfo, reserved)
@@ -792,7 +787,18 @@ impl System for World {
 
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         self.observe("detach-observation")?;
-        crate::detach::observe(record, self.mounts().as_bytes(), &self.sysfs)
+        crate::detach::observe_kernel(record, self.mounts().as_bytes(), &self.sysfs)
+    }
+
+    /// The simulated kernel applies the step's effect; the scoped command's
+    /// arguments are `review_lvm_device_scope.rs`'s subject, not this one's.
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        drop(command);
+        self.run_step(step, None)
     }
 }
 

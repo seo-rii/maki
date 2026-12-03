@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use latency::{Latencies, LatencyReport};
 
-const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--seed integer] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
+const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--concurrent-flush-every operations]\n  [--seed integer] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
 const MAX_OPERATIONS: u64 = 1_000_000_000;
 
 /// `eprintln!` that cannot panic. The macro panics when the write fails,
@@ -45,6 +45,7 @@ struct Options {
     read_percent: Option<u64>,
     working_set: Option<u64>,
     flush_every: Option<u64>,
+    concurrent_flush_every: Option<u64>,
     seed: u64,
 }
 
@@ -62,6 +63,7 @@ fn parse_args() -> Result<Options, String> {
         read_percent: None,
         working_set: None,
         flush_every: None,
+        concurrent_flush_every: None,
         seed: 1,
     };
     let mut literal = false;
@@ -90,7 +92,12 @@ fn parse_args() -> Result<Options, String> {
             "--destroy-data" => options.destroy_data = true,
             "--json" => options.json = true,
             "--fua" => options.fua = true,
-            "--concurrency" | "--access" | "--read-percent" | "--working-set" | "--flush-every"
+            "--concurrency"
+            | "--access"
+            | "--read-percent"
+            | "--working-set"
+            | "--flush-every"
+            | "--concurrent-flush-every"
             | "--seed" => {
                 let value = arguments
                     .next()
@@ -135,6 +142,15 @@ fn parse_args() -> Result<Options, String> {
                             return Err("flush-every must be positive".into());
                         }
                         options.flush_every = Some(every);
+                    }
+                    "--concurrent-flush-every" => {
+                        let every = value
+                            .parse::<u64>()
+                            .map_err(|_| "concurrent-flush-every must be positive")?;
+                        if every == 0 {
+                            return Err("concurrent-flush-every must be positive".into());
+                        }
+                        options.concurrent_flush_every = Some(every);
                     }
                     "--seed" => {
                         options.seed = value
@@ -209,10 +225,22 @@ struct Report {
     write: OperationReport,
     read: OperationReport,
     flush: OperationReport,
+    concurrent_flush: OperationReport,
+    barrier_overlap: BarrierOverlap,
     workload: workload::Description,
     setup: workload::SetupReport,
     verification: workload::VerificationReport,
     resources: workload::ResourceReport,
+}
+
+/// Request latency split by whether a concurrent FLUSH call was in progress
+/// at any time during the request's engine call.
+#[derive(Serialize)]
+struct BarrierOverlap {
+    write_during_flush: LatencyReport,
+    write_without_flush: LatencyReport,
+    read_during_flush: LatencyReport,
+    read_without_flush: LatencyReport,
 }
 
 fn main() -> ExitCode {
@@ -377,6 +405,17 @@ fn main() -> ExitCode {
             write: OperationReport::new(measured.write_elapsed, io_size, &measured.writes),
             read,
             flush: OperationReport::new(measured.elapsed, 0, &measured.flushes),
+            concurrent_flush: OperationReport::new(
+                measured.elapsed,
+                0,
+                &measured.concurrent_flushes,
+            ),
+            barrier_overlap: BarrierOverlap {
+                write_during_flush: measured.writes_during_flush.report(),
+                write_without_flush: measured.writes_without_flush.report(),
+                read_during_flush: measured.reads_during_flush.report(),
+                read_without_flush: measured.reads_without_flush.report(),
+            },
             workload: workload::Description {
                 mode: if options.read_percent.is_some() {
                     "mixed"
@@ -391,6 +430,7 @@ fn main() -> ExitCode {
                 read_percent: options.read_percent,
                 working_set_bytes,
                 flush_every_operations: options.flush_every,
+                concurrent_flush_every_operations: options.concurrent_flush_every,
                 seed: options.seed,
             },
             setup: measured.setup,
@@ -459,6 +499,28 @@ fn write_report(out: &mut impl Write, report: &Report, json: bool) -> io::Result
                 "skipped: no read operations"
             }
         )?;
+        if let Some(every) = report.workload.concurrent_flush_every_operations {
+            let flush = &report.concurrent_flush.latency;
+            let overlap = &report.barrier_overlap;
+            writeln!(
+                out,
+                "concurrent FLUSH every {every} operations: {} issued, latency us: \
+                 mean {:.1}, p99 <= {}, max {}; write p99 during FLUSH <= {} ({} writes), \
+                 without <= {} ({}); read p99 during FLUSH <= {} ({} reads), without <= {} ({})",
+                flush.samples,
+                flush.mean_us,
+                flush.p99_upper_us,
+                flush.max_us,
+                overlap.write_during_flush.p99_upper_us,
+                overlap.write_during_flush.samples,
+                overlap.write_without_flush.p99_upper_us,
+                overlap.write_without_flush.samples,
+                overlap.read_during_flush.p99_upper_us,
+                overlap.read_during_flush.samples,
+                overlap.read_without_flush.p99_upper_us,
+                overlap.read_without_flush.samples,
+            )?;
+        }
         writeln!(out,
             "verification: {} slots written during measurement; {} slots read after a measured write; \
              final sweep passed for {} slots in {:.3}s (excluded from throughput and latency)",

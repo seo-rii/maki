@@ -52,7 +52,8 @@ The automated run checks:
   the output, exit status and standard error of LVM's `fullreport`, the
   `blkid` label and filesystem probes, `dmsetup info`, the LV's size and the
   mount source's UUID, each run with the helper's own arguments, an
-  environment of only `PATH` and `LC_ALL=C` and no inherited descriptors;
+  environment of only `PATH`, `LC_ALL=C` and `LVM_SUPPRESS_FD_WARNINGS=1`
+  and no inherited descriptors;
   the device's nodes below `/sys/class/block` (the device, its partitions
   and every mapping above them) in the `helper_sysfs` fuzz input's line
   format; and the mount table. No key or payload is in it;
@@ -221,7 +222,11 @@ its line number.
 `status` is finalized at the logical end of the run. `state=passed` and
 `exit_code=0` mean every check and cleanup step succeeded. If it reports
 `state=failed`, keep the run directory and inspect the bounded end of
-`run.log` plus the relevant component log before retrying.
+`run.log` plus the relevant component log before retrying. While the exit
+trap cleans up, it reads `state=cleaning`; the trap ignores `SIGINT`,
+`SIGTERM` and `SIGHUP` meanwhile, and so do the commands it starts, so a
+status left at `state=cleaning` means that the cleanup was cut short
+(`SIGKILL`, a power loss), and what it had not undone yet is still there.
 
 The latest log path on this host is:
 
@@ -232,7 +237,12 @@ The latest log path on this host is:
 ## Cleanup guarantees
 
 The exit trap first asks an opener of the device that is still holding it
-to close it (`stop-opener` in the run directory) and waits for it, then
+to close it (`stop-opener` in the run directory) and waits up to 30 s for it.
+The opener looks at that file between reads only, and a read that the daemon
+does not answer returns only once the device is disconnected: if the opener
+is still running, the trap goes on to the helper's cleanup, whose disconnect
+ends that read, waits up to 30 s more, and if the opener still runs, fails and
+preserves nbdkit, the backing and the work tree. It then
 attempts, in order, to unmount the test filesystem, deactivate
 the uniquely named test VG, disconnect only the NBD connection created by the
 run, terminate nbdkit normally with `SIGTERM`, remove the unique `/run/maki`
@@ -244,7 +254,9 @@ Every raw attachment phase supplies a fresh backend identifier to
 `maki-attach nbd-connect`.
 The runner records it before connecting, so even a command that fails after
 connecting can be cleaned up. Raw connect, disconnect, and LVM removal operations
-hold the helper's `/run/maki-attach/attach.lock`; each removal requires the live
+hold the helper's `/run/maki-attach/attach.lock`, which they wait for in turn for
+at most 300 s, and each LVM command they run under it is given 120 s (one in an
+uninterruptible wait on the device outlives that); each removal requires the live
 kernel backend to match the recorded identifier. A PID alone, a foreign backend,
 or an unreadable identity never authorizes a disconnect or LVM removal. Failure
 to prove ownership fails the run and preserves the daemon, backing, and remaining

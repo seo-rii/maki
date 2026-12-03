@@ -10,7 +10,7 @@
               ]
               ,
               "lv": [
-                  {"lv_name":"data", "lv_uuid":"Ab1cD2-eF3g-hI4j-kL5m-nO6p-qR7s-tU8vW9", "vg_uuid":"Zy8xW6-vU4t-sR2q-pO0n-mL8k-jI6h-gF4eD2", "lv_layout":"linear"}
+                  {"lv_name":"data", "lv_uuid":"Ab1cD2-eF3g-hI4j-kL5m-nO6p-qR7s-tU8vW9", "vg_uuid":"Zy8xW6-vU4t-sR2q-pO0n-mL8k-jI6h-gF4eD2", "lv_layout":"linear", "lv_role":"public"}
               ]
               ,
               "pvseg": [

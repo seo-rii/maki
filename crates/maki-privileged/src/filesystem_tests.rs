@@ -77,6 +77,13 @@ impl System for FilesystemSystem {
         self.inner.recovery_observation(record)
     }
 
+    fn disconnected_recovery_observation(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        self.inner.disconnected_recovery_observation(record)
+    }
+
     fn run_step(&mut self, step: &PlannedStep, identifier: Option<&str>) -> Result<(), ExecError> {
         self.inner.run_step(step, identifier)?;
         match step {
@@ -125,7 +132,7 @@ impl System for FilesystemSystem {
                         fs_uuid: self.filesystem_uuid.clone(),
                         sentinel_volume_uuid: read_sentinel(mountpoint),
                         nbd_connected: self.inner.backend(nbd_device)?.is_some(),
-                        rw_probe_ok: rw_probe(mountpoint),
+                        rw_probe: rw_probe(mountpoint).map_err(|error| error.to_string()),
                         backing_devices: vec![nbd_device.clone()],
                         mount_options: vec!["nosuid".into(), "nodev".into()],
                     },
@@ -140,8 +147,8 @@ impl System for FilesystemSystem {
         self.inner.wait_ready(step, device)
     }
 
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        self.inner.allocate()
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
+        self.inner.allocate_excluding(reserved)
     }
 
     fn backend(&self, device: &str) -> io::Result<Option<String>> {
@@ -150,6 +157,14 @@ impl System for FilesystemSystem {
 
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         self.inner.detach_observation(record)
+    }
+
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        self.inner.run_scoped_lvm(step, command)
     }
 }
 

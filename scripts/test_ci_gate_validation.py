@@ -550,6 +550,8 @@ with (root / "calls.jsonl").open("a") as calls:
 if name == "sudo":
     if args[:1] == ["bash"]:
         print("the documented program's output")
+        if not os.environ.get("NO_COMPLETION"):
+            print("\n==> every documented step succeeded")
         sys.exit(int(os.environ.get("QUICKSTART_STATUS", "0")))
     if args[:3] == ["python3", "-B", "scripts/stop-together-validation.py"]:
         print("the stop-together driver's output")
@@ -737,8 +739,8 @@ class KernelLifecycleJob(unittest.TestCase):
             self.assertIn("the documented program's output", (workdir / "quickstart.log").read_text())
         # A failed program, or one that leaves the attachment, fails the step
         # before the next program runs.
-        for failure in ({"QUICKSTART_STATUS": "3"}, {"RECORD": "1"}, {"ACTIVE_STATE": "active"},
-                        {"BACKEND": "1"}, {"MOUNTED": "1"}):
+        for failure in ({"QUICKSTART_STATUS": "3"}, {"NO_COMPLETION": "1"}, {"RECORD": "1"},
+                        {"ACTIVE_STATE": "active"}, {"BACKEND": "1"}, {"MOUNTED": "1"}):
             with self.subTest(failure=failure):
                 result, calls, _ = self.run_quickstart_step(step=STOPPED_STEP, **failure)
                 self.assertNotEqual(result.returncode, 0)
@@ -790,7 +792,7 @@ class KernelLifecycleJob(unittest.TestCase):
                    FIXTURE=str(root), RUNNER_TEMP=str(root / "temp"), **environment)
         # A `run` step under `defaults: run: shell: bash`.
         result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-                                cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                                cwd=root, env=env, capture_output=True, text=True, timeout=60)
         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
         return result, calls, root
 
@@ -813,6 +815,21 @@ class KernelLifecycleJob(unittest.TestCase):
         result, calls, _ = self.run_quickstart_step(QUICKSTART_STATUS="3")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse([call for call in calls if call[0] in ("findmnt", "systemctl")], calls)
+        # A program that ended with status 0 before its last step (a block
+        # that replaced the shell) printed no completion line: that fails too.
+        result, calls, _ = self.run_quickstart_step(NO_COMPLETION="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not run every step", result.stderr)
+        self.assertFalse([call for call in calls if call[0] in ("findmnt", "systemctl")], calls)
+
+    def test_the_quick_start_steps_require_the_writers_completion_line(self):
+        spec = importlib.util.spec_from_file_location(
+            "documented_quickstart", Path(__file__).with_name("documented_quickstart.py"))
+        writer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(writer)
+        for name in (QUICKSTART_STEP, STOPPED_STEP):
+            with self.subTest(step=name):
+                self.assertIn(f"{shlex.quote(writer.COMPLETION)} ]; then", step_script(name))
 
     @unittest.skipUnless(os.name == "posix", "the step runs in bash on Linux runners")
     def test_an_attachment_the_quick_start_left_fails_the_step(self):
@@ -1267,7 +1284,7 @@ class FuzzJob(unittest.TestCase):
                                    FUZZ_TARGETS=json.dumps(targets), FUZZ_CALLS=str(calls),
                                    FUZZ_FAIL=failing)
                 result = subprocess.run(["bash", "-e", "-c", step_script(FUZZ_STEP)], cwd=root,
-                                        env=environment, capture_output=True, text=True, timeout=10)
+                                        env=environment, capture_output=True, text=True, timeout=60)
                 ran = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                 if failing:
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1699,7 +1716,9 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             shutil.copy(CAMPAIGN, root / "scripts" / "fuzz_campaign.py")
             temp = root / "temp"
             digest = "ab" * 32
+            revision = "f" * 40
             (temp / "build").mkdir(parents=True)
+            (temp / "build" / "versions.txt").write_text(f"revision {revision}\n")
             (temp / "build" / "SHA256SUMS").write_text(f"{digest}  journal_scan\n")
             (temp / "stats" / "fuzz-stats-journal_scan-1").mkdir(parents=True)
             (temp / "coverage" / "fuzz-coverage-journal_scan").mkdir(parents=True)
@@ -1716,13 +1735,14 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                     (temp / "stats" / "fuzz-stats-journal_scan-1" / "shard.json").write_text(json.dumps({
                         "target": "journal_scan", "shard": 1, "binary_sha256": digest, "artifacts": [],
                         "max_len": plan["matrix"][0]["max_len"],
-                        "corpus": {"inputs": 4, "bytes": 400},
+                        "corpus": {"inputs": 4, "bytes": 400}, "seeds": {"inputs": 1, "bytes": 3},
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,
-                                     "wall_seconds": cpu, "executions": 10} for worker in range(1, 5)]}))
+                                     "wall_seconds": cpu, "executions": 10, "rounds_run": 1,
+                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]} for worker in range(1, 5)]}))
                     step_summary.write_text("")
                     result = run_bash(job_step_script(summary, "summarize the campaign"), root, {
-                        "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp),
+                        "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp), "GITHUB_SHA": revision,
                         "GITHUB_STEP_SUMMARY": str(step_summary)})
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                     self.assertIn("| `journal_scan` | 4,096 |", step_summary.read_text())

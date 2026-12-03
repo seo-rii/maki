@@ -498,15 +498,59 @@ impl JournalWriter {
             .next_sequence
             .checked_add(1)
             .ok_or_else(|| CoreError::Corrupt("journal sequence exhausted".into()))?;
-        let record_len = 32 + payload_len as u64;
-        let needs_roll = match &self.active {
-            None => true,
-            Some(a) => a.info.record_count > 0 && a.write_offset + record_len > self.segment_size,
-        };
+        let active = self
+            .active
+            .as_ref()
+            .map(|a| (a.info.record_count, a.write_offset));
+        let needs_roll = self.needs_roll(active, payload_len);
         if needs_roll && self.next_segment_index == u64::MAX {
             return Err(CoreError::Corrupt("journal segment index exhausted".into()));
         }
         Ok((next_sequence, needs_roll))
+    }
+
+    /// [`Self::check_append`] for consecutive appends of these payload
+    /// lengths, so that a caller reserving storage for a whole request
+    /// refuses on the counters before it reserves anything. The segment
+    /// rolls the appends would take are simulated as `append` takes them.
+    pub(crate) fn check_appends(
+        &self,
+        payload_lens: impl IntoIterator<Item = usize>,
+    ) -> Result<(), CoreError> {
+        let mut next_sequence = self.next_sequence;
+        let mut next_segment_index = self.next_segment_index;
+        let mut active = self
+            .active
+            .as_ref()
+            .map(|a| (a.info.record_count, a.write_offset));
+        for payload_len in payload_lens {
+            next_sequence = next_sequence
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Corrupt("journal sequence exhausted".into()))?;
+            if self.needs_roll(active, payload_len) {
+                if next_segment_index == u64::MAX {
+                    return Err(CoreError::Corrupt("journal segment index exhausted".into()));
+                }
+                next_segment_index += 1;
+                active = Some((0, SEGMENT_HEADER_SIZE as u64));
+            }
+            let (record_count, write_offset) = active.as_mut().expect("active after roll");
+            *record_count += 1;
+            *write_offset = write_offset.saturating_add(32 + payload_len as u64);
+        }
+        Ok(())
+    }
+
+    /// Whether an append of `payload_len` to a segment holding
+    /// `(record_count, write_offset)`, or to none, must roll first.
+    fn needs_roll(&self, active: Option<(u64, u64)>, payload_len: usize) -> bool {
+        let record_len = 32 + payload_len as u64;
+        match active {
+            None => true,
+            Some((record_count, write_offset)) => {
+                record_count > 0 && write_offset + record_len > self.segment_size
+            }
+        }
     }
 
     /// Append one ciphertext record. Returns its sequence. On error, no

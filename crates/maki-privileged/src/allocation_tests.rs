@@ -259,3 +259,22 @@ fn devices_named_by_trusted_records_are_not_free() {
     std::fs::write(fixture.0.join("nbd3/dev"), "not-a-device").unwrap();
     assert!(super::choose(&fixture.0, b"", &reserved(&["/dev/nbd2"])).is_err());
 }
+
+/// A partition of a free device that goes between the listing and its reads
+/// (the rescan after a disconnect) leaves the device free, not the
+/// allocation failed.
+#[test]
+fn a_partition_that_goes_during_allocation_leaves_its_device_free() {
+    for at in 1..=3 {
+        let fixture = Fixture::new();
+        fixture.partition();
+        let (_guard, uses) = crate::sysfs::remove_at_use(&fixture.0, "nbd2p1", at);
+        let chosen = choose(&fixture.0, b"");
+        assert_eq!(
+            chosen.as_deref().map_err(ToString::to_string),
+            Ok("/dev/nbd2"),
+            "removed at use {at}"
+        );
+        assert!(uses.get() >= at, "never used {at} times");
+    }
+}

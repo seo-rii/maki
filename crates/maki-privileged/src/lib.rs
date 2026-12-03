@@ -35,3 +35,6 @@ mod state;
 
 #[cfg(target_os = "linux")]
 mod detach;
+
+#[cfg(target_os = "linux")]
+mod sysfs;

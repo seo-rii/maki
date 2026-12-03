@@ -106,7 +106,15 @@ Writes lock touched units in ascending order. Partial-unit writes perform a
 read-modify-write, encryption happens outside the volume lock, and ciphertext
 records are appended to the journal before becoming visible. FUA synchronizes
 the complete request; FLUSH is an ordered durability barrier for all preceding
-writes.
+writes. The barrier holds the volume's exclusive lock while it syncs the journal
+(fdatasync and the durable proof), as a FUA write does for its own sync, so no
+read and no journal append proceeds meanwhile (a write's encryption, outside the
+lock, does). It provides the ordering SPEC §25 describes, but not by the
+append-ordered barrier §25 names, a documented deviation
+([remediation log](review-remediation.md#fourth-pass-2026-09-05-specification-contradictions-and-boundaries)),
+at a concurrency cost that
+[`maki-benchmark --concurrent-flush-every`](benchmark.md#flush-among-in-flight-requests)
+measures.
 
 ## On-disk state
 
@@ -233,7 +241,10 @@ has no new append. Data sync alone does not advance the public durable boundary
 or make those records checkpoint-eligible. Recovery publishes every accepted
 horizon to both proof copies before READY.
 
-Segment scanning uses fixed 64 KiB scratch, and neither volume attach nor the
+Segment scanning uses fixed 64 KiB scratch and reads records through one
+64 KiB read buffer, so a segment of bare discard tombstones costs one read per
+64 KiB, not one per 32-byte record; a payload that does not fit takes what the
+buffer holds of it and reads the rest separately. Neither volume attach nor the
 deep checker retains a payload while validating. Attach scans the accepted
 segments a second time and replays their records through a ciphertext batch
 with a 1 MiB grouping target (plus at most one record of up to
@@ -399,8 +410,13 @@ it for the life of the set; an inconclusive validation (a failed exchange,
 such as a timeout, a truncated reply or a request refused without an
 integrity failure) is retried with the circuit breaker's
 doubling open interval, and the endpoint serves only after a validation
-succeeds in full. Each admitted call owns a circuit-breaker permit for its
-generation. Completion, operation deadline, cancellation, request/provider
+succeeds in full. In a set with a validator, as the daemon's, an endpoint
+whose circuit opened is validated again the same way before it serves: the
+breaker counts its openings and an endpoint serves only while that count is
+the one its last validation started at. Without a validated, admitting peer
+(every circuit open, or a lone endpoint) it is its own reference, and the
+daemon's validator then rests on the self-test and the key canary. Each
+admitted call owns a circuit-breaker permit for its generation. Completion, operation deadline, cancellation, request/provider
 errors, and retry-budget refusal all release a HalfOpen probe slot; outcomes
 that are not endpoint failures do not advance the failure count. A stale
 permit cannot affect a later breaker generation. Abandoning an RPC also
@@ -436,7 +452,10 @@ deadline and the last has the rest, where the connector gives every address a
 fixed share, and the last failure is reported, where the connector keeps a
 family's first. TLS (verified for the URL's host)
 and the upgrade run on the first connection made, and the other attempt is
-dropped. Each WebSocket connection generation
+dropped. That connection disables Nagle's algorithm (`TCP_NODELAY`), as the
+gRPC transport and reqwest do: requests are pipelined on it one small frame
+per write, and with Nagle's algorithm on each frame waited for the previous
+one's acknowledgement. Each WebSocket connection generation
 owns both reader and writer futures in one task. Timeout, request cancellation,
 connection replacement, and provider drop retire that generation, cancel its
 task, release its socket, and fail its pending requests without disturbing a
@@ -477,8 +496,8 @@ request fails over to another endpoint, so a misrouted endpoint cannot absorb
 most traffic. An operation is never sent again to an endpoint that broke the
 contract for it. The violation is reported at once only when every validated
 endpoint has broken the contract for that operation (a single endpoint
-included; quarantined endpoints do not count). While another validated
-endpoint remains, even one that failed transiently or whose circuit is
+included; quarantined and excluded endpoints do not count). While another
+validated endpoint remains, even one that failed transiently or whose circuit is
 cooling, the operation stays in the normal backoff loop whatever order the
 endpoints were tried in: under `stall` it stays pending, and under
 `bounded-error` it ends at `max_operation_time`. Retry budgets, circuit

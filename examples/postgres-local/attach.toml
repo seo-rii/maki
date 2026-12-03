@@ -1,15 +1,17 @@
-# Root-owned attach configuration for the `postgres` volume.
+# Root-owned attach configuration for the `postgres` volume: a reference.
 #
-#   install -m 0600 -o root -g root attach.toml /etc/maki/attach/postgres.toml
-#
-# Fill every <...> value from the bootstrap in docs/getting-started/first-volume.md.
+# The bootstrap in docs/getting-started/first-volume.md, run with its
+# variables set for `postgres` (docs/deployment/postgres.md, step 4), writes
+# /etc/maki/attach/postgres.toml (root:root 0600) with the identities it
+# observed and refuses to run when that file exists. Do not install this file
+# before it or over it; compare the generated file with it.
 # The helper never receives crypto credentials; this file contains no secrets.
 
 # `maki volume inspect /etc/maki/volumes/postgres.toml` → uuid:
 volume_uuid = "<volume-uuid>"
 
-# The NBD device's logical block size at connect, also set with
-# blockdev --setbsz; equals volume.device_block_size.
+# The NBD device's logical block size, sent to the kernel at connect;
+# equals volume.device_block_size.
 device_block_size = 4096
 
 # Names used when the layout was created. Defaults would be

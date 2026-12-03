@@ -8,7 +8,7 @@
 //! backend probe, the mapping checks, every observation and the trusted
 //! state are the production ones reading that tree.
 
-use super::super::*;
+use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -157,7 +157,7 @@ fn lvm_failed(step: &PlannedStep) -> ExecError {
     ExecError::StepFailed {
         step: step.to_string(),
         status: Some(5),
-        stderr: "external command output omitted".into(),
+        detail: "the command wrote nothing to stderr".into(),
     }
 }
 
@@ -495,7 +495,7 @@ impl System for Host {
             "pv": [{"pv_name": record.device, "pv_uuid": export.pv_uuid,
                 "vg_uuid": export.vg_uuid, "pv_missing": "0", "pv_duplicate": "0"}],
             "lv": [{"lv_name": "data", "lv_uuid": export.lv_uuid,
-                "vg_uuid": export.vg_uuid, "lv_layout": "linear"}]
+                "vg_uuid": export.vg_uuid, "lv_layout": "linear", "lv_role": "public"}]
         }]});
         Ok(lvm_preflight::validate(
             &serde_json::to_vec(&report).unwrap(),
@@ -722,11 +722,8 @@ impl System for Host {
     fn wait_ready(&mut self, _: &str, _: &str) -> Result<(), ExecError> {
         Ok(())
     }
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        super::allocate(&self.sysfs, &self.mountinfo)
-    }
     fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
-        super::allocate_excluding(&self.sysfs, &self.mountinfo, reserved)
+        allocation::allocate_excluding(&self.sysfs, &self.mountinfo, reserved)
     }
     fn backend(&self, device: &str) -> io::Result<Option<String>> {
         let read = self.backend_reads.get() + 1;
@@ -739,7 +736,7 @@ impl System for Host {
         nbd_backend_at(&self.sysfs, device)
     }
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        crate::detach::observe(record, &self.mounts(), &self.sysfs)
+        crate::detach::observe_kernel(record, &self.mounts(), &self.sysfs)
     }
     fn run_scoped_lvm(
         &mut self,
@@ -923,14 +920,37 @@ impl System for KernelView {
     fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError> {
         self.0.wait_ready(step, device)
     }
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        self.0.allocate()
+    /// The kernel's view alone: the records' reservations are not looked at.
+    fn allocate_excluding(&mut self, _: &BTreeSet<String>) -> Result<String, ExecError> {
+        allocation::allocate(&self.0.sysfs, &self.0.mountinfo)
     }
     fn backend(&self, device: &str) -> io::Result<Option<String>> {
         self.0.backend(device)
     }
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         self.0.detach_observation(record)
+    }
+    fn recovery_proof(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<Option<recover::RecoveryProof>> {
+        self.0.recovery_proof(record)
+    }
+    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        self.0.recovery_observation(record)
+    }
+    fn disconnected_recovery_observation(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        self.0.disconnected_recovery_observation(record)
+    }
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        self.0.run_scoped_lvm(step, command)
     }
 }
 

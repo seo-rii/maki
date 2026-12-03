@@ -122,9 +122,13 @@ this also preserves reservations for newer writes later in the replay stream.
 If recovery consumes a discard whose physical release was interrupted, its
 logical zero remains durable while the old physical allocation can remain.
 After the entire replay finishes, the volume schedules a scan of persisted
-discard maps. Each subsequent checkpoint retries at most 4,096 slot positions
-from one shard, coalescing adjacent eligible slots. This uses one cursor and a
-bounded candidate batch, without another volume-sized bitmap or payload list.
+discard maps. Each subsequent checkpoint releases at most 4,096 discarded slots
+from one shard, coalescing adjacent eligible slots. It finds them by scanning
+the discard map from the cursor, a word at a time, for at most 2^26 positions
+(8 MiB of bitmap); positions without a discard bit cost no pass of their own,
+and a scan that finds none moves on into the next shard. This uses one cursor
+and a bounded candidate batch, without another volume-sized bitmap or payload
+list.
 The background checkpoint worker runs these batches even with an empty journal;
 after a successful batch it schedules the next without waiting another full
 checkpoint interval. The volume lock is released between batches. A manual
@@ -137,14 +141,19 @@ that newer version later. A failed punch or data sync is logged and never fails
 the checkpoint, so `maki drain` and a clean shutdown still succeed while
 punching keeps failing (for example ENOSPC splitting an extent on a full
 filesystem). The scan remembers the earliest failed batch and moves on, so
-later batches and shards are still reclaimed. When it reaches the end it starts
-again from that batch as a deferred scan, which is no longer pending work: the
-worker does not rerun it back to back, but waits one checkpoint interval
-(30 seconds) and then retries it by itself, with no new write needed. A
-checkpoint that runs meanwhile for other reasons, or the next attach, retries
-it too. Unsupported
+later batches and shards are still reclaimed; only the first failure of a scan
+is logged as a warning, the rest at debug level. When it reaches the end it
+starts again from that batch as a deferred scan, which is no longer pending
+work: the worker does not rerun it back to back, but waits one checkpoint
+interval (30 seconds) and then retries it by itself, with no new write needed.
+A checkpoint that runs meanwhile for other reasons, or the next attach, retries
+it too. A checkpoint whose own punch fails defers its units the same way, from
+the first of them rather than from the start of the volume. A zero-only TRIM
+behind the running scan is remembered as a hint: when the scan ends it starts
+again from there at once, unless an earlier failed batch comes first. Unsupported
 punching completes the hint without releasing physical blocks. Each attach starts
-a new scan, so previously punched holes can be visited again. Recovery itself
+a new scan, and nothing records that a slot was already released, so
+previously punched holes can be visited again. Recovery itself
 still performs no physical release while replaying journal records.
 
 These rules preserve the write-admission reservation contract. A later write to

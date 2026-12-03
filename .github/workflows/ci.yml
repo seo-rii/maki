@@ -13,6 +13,13 @@ on:
   schedule:
     - cron: "0 3 * * *" # nightly gates
 
+# The token may only read the repository, whatever the repository's default
+# for workflows is, and no checkout keeps it in the workspace's git
+# configuration, where every later step (build scripts, tests, actions) could
+# read it. No job pushes, tags or publishes.
+permissions:
+  contents: read
+
 # A rollback fixture that finds no second filesystem for its witness prints
 # that it is skipped and passes, and test runs do not show the output of
 # passing tests. The runners have /dev/shm on a filesystem of its own, so
@@ -24,11 +31,17 @@ on:
 # kernel-headers on EL9) and a C compiler. The Linux tests of the HTTP and
 # gRPC transports' connect across address families need the IPv6 loopback
 # address, which the runner VMs have; without it they would pass unseen.
+# Likewise the interrupted-command tests, whose child a seccomp filter kills
+# or fails at one system call, and the hole-punch tests: the runners and
+# Docker's default profile allow the filters, and their filesystems punch
+# holes, so a test that cannot arrange either fails here.
 env:
   MAKI_TEST_REQUIRE_OTHER_FILESYSTEM: "1"
   MAKI_TEST_REQUIRE_NBDKIT: "1"
   MAKI_TEST_REQUIRE_NBD_HEADERS: "1"
   MAKI_TEST_REQUIRE_IPV6: "1"
+  MAKI_TEST_REQUIRE_SECCOMP: "1"
+  MAKI_TEST_REQUIRE_PUNCH_HOLE: "1"
 
 jobs:
   dependency-audit:
@@ -36,6 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -61,6 +76,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -99,6 +116,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -253,6 +272,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -310,6 +331,8 @@ jobs:
           test -f /usr/include/linux/nbd.h
           test -f /usr/include/linux/nbd-netlink.h
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # The steps run as root, but the workspace, RUNNER_TEMP and HOME belong
       # to the runner's uid 1001. actions/checkout trusts the workspace only
       # in a temporary git config, so root's git refuses it ("dubious
@@ -435,6 +458,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -499,6 +524,12 @@ jobs:
           # The guides' blocks, in order, in one root shell: it stops at the
           # first failed command and names the step.
           sudo bash quickstart.sh 2>&1 | tee quickstart.log
+          # A block that replaces the shell ends the program with status 0
+          # before its last step; only a finished program ends with this line.
+          if [ "$(tail -n 1 quickstart.log)" != '==> every documented step succeeded' ]; then
+            echo 'the documented program did not run every step' >&2
+            exit 1
+          fi
           # The quick start's clean-up leaves no attachment behind.
           sudo test ! -e /run/maki-attach/demo.nbd
           if findmnt /srv/demo; then exit 1; fi
@@ -526,6 +557,10 @@ jobs:
             python3 -B scripts/documented_quickstart.py --stop-once "$command" "$workdir"
             cp "$RUNNER_TEMP/quickstart/maki.deb" "$workdir/maki.deb"
             (cd "$workdir" && sudo bash quickstart.sh 2>&1 | tee quickstart.log)
+            if [ "$(tail -n 1 "$workdir/quickstart.log")" != '==> every documented step succeeded' ]; then
+              echo "the documented program stopped at $command did not run every step" >&2
+              exit 1
+            fi
             sudo test ! -e /run/maki-attach/demo.nbd
             if findmnt /srv/demo; then exit 1; fi
             for unit in maki@demo.service maki-attach@demo.service maki-recover@demo.service \
@@ -660,6 +695,8 @@ jobs:
             build-essential dpkg-dev python3 git curl ca-certificates
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       # The steps run as root in a workspace that belongs to the runner's uid
       # 1001: root's git refuses it unless it is a safe directory.
       - name: root in the runner-owned workspace
@@ -713,6 +750,8 @@ jobs:
             gcc git-core python3 rpm-build cpio diffutils findutils gzip tar
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 5
+        with:
+          persist-credentials: false
       - name: root in the runner-owned workspace
         timeout-minutes: 1
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -1019,6 +1058,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -1097,6 +1138,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-11-24
@@ -1154,6 +1197,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -1184,6 +1229,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0

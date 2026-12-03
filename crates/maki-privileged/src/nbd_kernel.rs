@@ -482,18 +482,28 @@ fn connect_socket(path: &str, deadline: Instant) -> io::Result<UnixStream> {
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EAGAIN | libc::EINPROGRESS) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the daemon did not accept the connection by the deadline",
-                ))
+            // A signal ended the wait early: wait again only for the time
+            // left, or signals keep the connect from reaching the deadline.
+            Some(libc::EINTR) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(not_accepted());
+                }
+                set_send_timeout(&fd, left)?;
             }
+            Some(libc::EAGAIN | libc::EINPROGRESS) => return Err(not_accepted()),
             _ => return Err(error),
         }
     }
     set_send_timeout(&fd, Duration::ZERO)?;
     Ok(UnixStream::from(fd))
+}
+
+fn not_accepted() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the daemon did not accept the connection by the deadline",
+    )
 }
 
 /// `SO_SNDTIMEO`; zero is no timeout, and anything else at least 1 µs.

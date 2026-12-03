@@ -47,7 +47,7 @@ fn fixture(sentinel: Option<&str>) -> (MountExpectation, MountObservation) {
             fs_uuid: None,
             sentinel_volume_uuid: sentinel.map(str::to_owned),
             nbd_connected: true,
-            rw_probe_ok: true,
+            rw_probe: Ok(()),
             backing_devices: vec!["/dev/nbd0".into()],
             mount_options: vec!["rw".into(), "nosuid".into(), "nodev".into()],
         },

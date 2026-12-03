@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     fn observe(&self, mounts: &str) -> io::Result<DetachObservation> {
-        observe(&self.record, mounts.as_bytes(), &self.root.join("sys"))
+        observe_kernel(&self.record, mounts.as_bytes(), &self.root.join("sys"))
     }
 
     fn partition(&self) {
@@ -267,7 +267,7 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     // An unrelated mount whose path, source and type are not UTF-8 neither
     // fails the observation nor hides the volume.
     let foreign = b"42 25 0:61 / /home/user/fuse-\xff rw,nosuid,nodev - fuse.\xfe \xfd rw\n";
-    let observed = observe(
+    let observed = observe_kernel(
         &fixture.record,
         &[foreign, volume.as_slice()].concat(),
         &sys,
@@ -276,7 +276,7 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     assert!(observed.mounted && !observed.nested && observed.nbd_in_use);
     // The volume is identified by device number, not by its source text.
     assert!(
-        observe(
+        observe_kernel(
             &fixture.record,
             &record("253:0", mountpoint, b"/dev/\xff"),
             &sys
@@ -288,14 +288,22 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     std::fs::remove_dir_all(fixture.root.join("sys/dm-0")).unwrap();
     std::fs::remove_file(fixture.root.join("sys/nbd3/holders/dm-0")).unwrap();
     let direct = record("43:3", b"/srv/\xff", b"/dev/nbd3");
-    assert!(observe(&fixture.record, &direct, &sys).unwrap().nbd_in_use);
+    assert!(
+        observe_kernel(&fixture.record, &direct, &sys)
+            .unwrap()
+            .nbd_in_use
+    );
 
     // A non-UTF-8 name below the mountpoint is nested; one that only shares
     // its text prefix is a sibling.
     let below = record("0:62", &[mountpoint, b"/\xff"].concat(), b"tmpfs");
-    assert!(observe(&fixture.record, &below, &sys).unwrap().nested);
+    assert!(
+        observe_kernel(&fixture.record, &below, &sys)
+            .unwrap()
+            .nested
+    );
     let sibling = record("0:62", &[mountpoint, b"\xff"].concat(), b"tmpfs");
-    let observed = observe(&fixture.record, &sibling, &sys).unwrap();
+    let observed = observe_kernel(&fixture.record, &sibling, &sys).unwrap();
     assert!(!observed.nested && !observed.mounted);
 
     // A replacement character in the configured path never stands for an
@@ -303,7 +311,7 @@ fn non_utf8_mount_records_are_compared_as_exact_bytes() {
     let configured = format!("{}\u{fffd}", fixture.record.attachment.mountpoint);
     fixture.record.attachment.mountpoint = configured;
     let lookalike = record("0:62", &[mountpoint, b"\xff"].concat(), b"tmpfs");
-    let observed = observe(&fixture.record, &lookalike, &sys).unwrap();
+    let observed = observe_kernel(&fixture.record, &lookalike, &sys).unwrap();
     assert!(!observed.mounted && !observed.nested);
 }
 
@@ -350,4 +358,69 @@ fn records_with_other_empty_fields_fail_the_observation() {
     ] {
         assert!(fixture.observe(&mounts).is_err(), "{mounts:?}");
     }
+}
+
+/// The kernel drops a disconnected device's partitions when the next opener
+/// rescans the empty disk, which is when detach and cleanup observe it: a
+/// partition listed and then gone is a listing that changed, not an
+/// observation that cannot be made.
+#[test]
+fn a_partition_that_goes_between_the_listing_and_its_reads_is_observed_gone() {
+    let fixture = Fixture::new();
+    let sysfs = fixture.root.join("sys");
+    for at in 1..=3 {
+        // Held, the partition would make the device in use.
+        fixture.partition();
+        std::fs::write(sysfs.join("nbd3p1/holders/dm-0"), "").unwrap();
+        let (_guard, uses) = crate::sysfs::remove_at_use(&sysfs, "nbd3p1", at);
+        let observed = fixture
+            .observe("")
+            .unwrap_or_else(|error| panic!("removed at use {at}: {error}"));
+        assert!(
+            !observed.nbd_in_use && !observed.vg_active,
+            "removed at use {at}"
+        );
+        assert!(uses.get() >= at, "never used {at} times");
+        assert!(!sysfs.join("nbd3p1").exists());
+    }
+}
+
+/// A device-mapper device's `dm/` directory is registered after its entry
+/// appears: a mapping being created on the host is observed once it is
+/// complete.
+#[test]
+fn a_mapping_whose_attributes_are_not_there_yet_is_observed_complete() {
+    let fixture = Fixture::new();
+    let mapping = fixture.root.join("sys/dm-5");
+    std::fs::create_dir_all(mapping.join("slaves")).unwrap();
+    std::fs::create_dir_all(mapping.join("holders")).unwrap();
+    std::fs::write(mapping.join("dev"), "253:5\n").unwrap();
+    let name = mapping.join("dm/name");
+    let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = looks.clone();
+    let _guard = crate::sysfs::before_each_access(move |path| {
+        if path == name {
+            counted.set(counted.get() + 1);
+            if counted.get() == 2 {
+                let dm = name.parent().unwrap();
+                std::fs::create_dir(dm).unwrap();
+                std::fs::write(dm.join("name"), "other-root\n").unwrap();
+                std::fs::write(dm.join("uuid"), "LVM-other\n").unwrap();
+            }
+        }
+    });
+    let observed = fixture.observe("").unwrap();
+    assert!(!observed.vg_active && !observed.nbd_in_use);
+    assert_eq!(looks.get(), 2);
+}
+
+/// What still fails after the walks are made again names the attribute.
+#[test]
+fn an_attribute_that_stays_missing_fails_the_observation_with_its_path() {
+    let fixture = Fixture::new();
+    fixture.partition();
+    std::fs::remove_file(fixture.root.join("sys/nbd3p1/partition")).unwrap();
+    let error = fixture.observe("").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("nbd3p1/partition"), "{error}");
 }

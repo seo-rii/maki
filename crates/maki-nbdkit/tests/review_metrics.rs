@@ -236,3 +236,68 @@ async fn secret_buffer_lock_failures_are_reported_as_a_metric() {
         .unwrap_or_else(|| panic!("no lock failure counter: {metrics}"));
     assert!(before <= reported && reported <= maki_crypto::secret::page_lock_failures());
 }
+
+/// An endpoint that failed says so in `status` (class, text and age of its
+/// last failure, how often its circuit opened) and in `metrics`
+/// (`maki_circuit_opened_total`, so a circuit that opened and closed between
+/// two scrapes is still seen).
+#[tokio::test]
+async fn status_and_metrics_report_the_last_failure_and_the_circuit_openings() {
+    let clock = Arc::new(maki_test_support::ManualClock::new());
+    let primary = Arc::new(FakeCryptoProvider::new(UNIT));
+    let secondary: Arc<dyn CryptoProvider> = Arc::new(FakeCryptoProvider::new(UNIT));
+    let set = Arc::new(EndpointSet::new(
+        vec![
+            (
+                "primary".to_string(),
+                primary.clone() as Arc<dyn CryptoProvider>,
+            ),
+            ("secondary".to_string(), secondary),
+        ],
+        DispatchConfig {
+            breaker: BreakerConfig {
+                failure_threshold: 1,
+                ..dispatch_config().breaker
+            },
+            ..dispatch_config()
+        },
+        clock.clone(),
+    ));
+    let engine = engine(set.clone() as Arc<dyn CryptoProvider>).await;
+    let backend = EngineControlBackend::new(engine.clone(), "vol").with_endpoints(Some(set));
+
+    let status = backend.status().await;
+    let endpoints = status["crypto"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints[0]["last_failure"], json!(null));
+    assert_eq!(endpoints[0]["circuit_opened_total"], json!(0));
+    assert_eq!(
+        backend.metrics().await["maki_circuit_opened_total"],
+        json!({ "primary": 0, "secondary": 0 })
+    );
+
+    // Equal inflight counts route to the first endpoint, which fails over
+    // to the second.
+    primary.fail_next([maki_crypto::CryptoError::Retryable(
+        "HTTP 503 \"unavailable\"".into(),
+    )]);
+    engine.write(0, &[7u8; UNIT as usize], true).await.unwrap();
+    clock.advance(Duration::from_millis(1500));
+
+    let status = backend.status().await;
+    let endpoints = status["crypto"]["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints[0]["name"], json!("primary"));
+    assert_eq!(endpoints[0]["circuit_opened_total"], json!(1));
+    assert_eq!(
+        endpoints[0]["last_failure"],
+        json!({
+            "class": "retryable",
+            "message": "retryable: HTTP 503 \"unavailable\"",
+            "age_ms": 1500,
+        })
+    );
+    assert_eq!(endpoints[1]["last_failure"], json!(null));
+    assert_eq!(
+        backend.metrics().await["maki_circuit_opened_total"],
+        json!({ "primary": 1, "secondary": 0 })
+    );
+}

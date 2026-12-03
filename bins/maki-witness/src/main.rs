@@ -254,7 +254,27 @@ fn run(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Send the library's diagnostics (`maki_witness` logs through `tracing`:
+/// refused requests, failed connections, an authority that can no longer
+/// answer) to stderr, which the service manager keeps. Without a subscriber
+/// they went nowhere and `serve` printed nothing after its listening line.
+/// Records of the `log` crate (rustls) are not forwarded.
+fn install_logging() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+        // The default reports an event it could not write with `eprintln!`,
+        // which panics when stderr is the writer that failed (see
+        // `diagnostic!`). An event that cannot be delivered is dropped.
+        .log_internal_errors(false)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
+}
+
 fn main() -> ExitCode {
+    install_logging();
     // `std::env::args` panics on an argument that is not UTF-8 (status
     // 101). Such an argument is misuse, as in `maki`: the state directory
     // and the certificates are also named in configuration files, which are

@@ -40,9 +40,10 @@ fn superblock() -> Superblock {
 
 fn dispatch_config() -> DispatchConfig {
     DispatchConfig {
+        // The failures `assert_readable` injects are retried at once.
         retry: RetryPolicy {
-            initial_delay: Duration::from_millis(10),
-            max_delay: Duration::from_secs(1),
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
         },
         budget: RetryBudgetConfig {
             retry_ratio: 0.5,
@@ -132,17 +133,42 @@ async fn assert_readable(names: Vec<String>) {
         })
         .collect();
     config.validate().unwrap();
-    let fake: Arc<dyn CryptoProvider> = Arc::new(FakeCryptoProvider::new(UNIT));
+    let fake = Arc::new(FakeCryptoProvider::new(UNIT));
     let endpoints = Arc::new(EndpointSet::new(
         names
             .iter()
-            .map(|name| (name.clone(), fake.clone()))
+            .map(|name| (name.clone(), fake.clone() as Arc<dyn CryptoProvider>))
             .collect(),
         dispatch_config(),
         Arc::new(SystemClock::new()),
     ));
-    let backend = EngineControlBackend::new(engine(fake).await, config.volume.name)
-        .with_endpoints(Some(endpoints));
+    let backend = EngineControlBackend::new(engine(fake.clone()).await, config.volume.name)
+        .with_endpoints(Some(endpoints.clone()));
+    // Every endpoint keeps a last failure whose text costs the most to
+    // encode: one pass fails on each of them, the next one succeeds.
+    fake.fail_next(
+        names
+            .iter()
+            .map(|_| maki_crypto::CryptoError::Retryable("\u{0001}".repeat(4096))),
+    );
+    endpoints
+        .encrypt_batch(
+            &maki_crypto::CryptoContext {
+                volume_uuid: Uuid::from_u128(0x40),
+                format_version: 1,
+                crypto_compatibility_id: "test-profile-v1".into(),
+            },
+            &[maki_crypto::PlaintextUnit {
+                unit_index: 0,
+                data: maki_crypto::SecretBuffer::zeroed(UNIT as usize),
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(endpoints
+        .endpoint_status()
+        .iter()
+        .all(|status| status.last_failure.is_some()));
     for command in ["status", "metrics"] {
         let mut doc = if command == "status" {
             backend.status().await
@@ -187,6 +213,7 @@ async fn assert_readable(names: Vec<String>) {
                 "maki_endpoint_inflight",
                 "maki_retry_budget_tokens",
                 "maki_circuit_state",
+                "maki_circuit_opened_total",
             ] {
                 let rows = response["data"][metric].as_object().unwrap();
                 assert_eq!(rows.len(), names.len());

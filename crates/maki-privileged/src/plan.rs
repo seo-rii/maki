@@ -81,6 +81,13 @@ pub enum PlannedStep {
         device: String,
         block_size: u32,
     },
+    /// `blockdev --setbsz`. The device's logical block size is the one the
+    /// connect sends (`NBD_ATTR_BLOCK_SIZE_BYTES`); the soft block size this
+    /// sets is the open device's and does not outlive `blockdev`. The step
+    /// is also the helper's first open of the device after the connect,
+    /// which may be what makes the kernel scan its partition table before
+    /// the LVM preflight reads the partitions from sysfs: it stays until a
+    /// real kernel shows whether the partitions are there without it.
     SetBlockSize {
         device: String,
         block_size: u32,

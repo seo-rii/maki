@@ -18,6 +18,14 @@ pub(crate) struct DetachObservation {
     pub nested: bool,
 }
 
+impl DetachObservation {
+    /// Whether anything of the attachment is still live: its mount, a
+    /// mapping of its VG, or a holder or mount of the NBD device.
+    pub(crate) fn any_live(&self) -> bool {
+        self.mounted || self.vg_active || self.nbd_in_use
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -51,6 +59,20 @@ pub(crate) fn mounted_below(path: &[u8], root: &str) -> bool {
     path != root.as_bytes() && Path::new(std::ffi::OsStr::from_bytes(path)).starts_with(root)
 }
 
+/// The device-mapper uuid LVM gives an LV: `LVM-` and the VG and LV UUIDs
+/// without their hyphens. A layer below it, such as a thin pool's data,
+/// appends a suffix (`-tdata`).
+pub(crate) fn mapper_uuid(vg_uuid: &str, lv_uuid: &str) -> String {
+    format!(
+        "LVM-{}{}",
+        vg_uuid.replace('-', ""),
+        lv_uuid.replace('-', "")
+    )
+}
+
+/// The VG name a device-mapper name of an LV starts with (see
+/// [`crate::probe::mapper_name`]), or `None` for a name that has no single
+/// hyphen.
 pub(crate) fn mapped_volume_group(name: &str) -> Option<String> {
     let mut group = String::new();
     let mut chars = name.chars().peekable();
@@ -76,7 +98,7 @@ pub(crate) fn is_nbd_partition(sysfs: &Path, name: &str, nbd: &str) -> io::Resul
     let expected: u32 = suffix
         .parse()
         .map_err(|_| invalid("invalid NBD partition number"))?;
-    let actual: u32 = std::fs::read_to_string(sysfs.join(name).join("partition"))?
+    let actual: u32 = crate::sysfs::read(&sysfs.join(name).join("partition"))?
         .trim()
         .parse()
         .map_err(|_| invalid("invalid NBD partition number"))?;
@@ -105,7 +127,7 @@ fn depends_only_on(
         return Err(invalid("cyclic or excessive block-device dependency depth"));
     }
     let mut any = false;
-    for slave in std::fs::read_dir(sysfs.join(name).join("slaves"))? {
+    for slave in crate::sysfs::list(&sysfs.join(name).join("slaves"))? {
         let name = slave?.file_name();
         let name = name
             .to_str()
@@ -119,21 +141,20 @@ fn depends_only_on(
     Ok(any)
 }
 
-/// Detach, attach rollback and recovery identify the mount from kernel
-/// metadata only: the recorded LV by device number, root `/`, XFS, and an
-/// exclusive dependency on the recorded NBD device. The sentinel inside the
-/// mount root is workload-controlled, so it proves nothing here and must not
-/// be able to block cleanup (R5-006); attach and `verify` still check it.
-pub(crate) fn observe(
+/// Kernel-only observation, shared by detach, rollback and recovery: the
+/// recorded LV by device number, root `/`, XFS, and an exclusive dependency
+/// on the recorded NBD device. The sentinel inside the mount root is
+/// workload-controlled, so it proves nothing here and must not be able to
+/// block cleanup (R5-006); attach and `verify` still check it.
+pub(crate) fn observe_kernel(
     record: &BoundDeviceRecord,
     mountinfo: &[u8],
     sysfs: &Path,
 ) -> io::Result<DetachObservation> {
-    observe_kernel(record, mountinfo, sysfs)
+    crate::sysfs::walk(|| observe_kernel_once(record, mountinfo, sysfs))
 }
 
-/// Kernel-only observation, shared by detach, rollback and recovery.
-pub(crate) fn observe_kernel(
+fn observe_kernel_once(
     record: &BoundDeviceRecord,
     mountinfo: &[u8],
     sysfs: &Path,
@@ -141,26 +162,22 @@ pub(crate) fn observe_kernel(
     let nbd_index = crate::probe::nbd_index(&record.device)
         .ok_or_else(|| invalid("invalid recorded NBD device"))?;
     let nbd = format!("nbd{nbd_index}");
-    let vg_prefix = format!("{}-", record.attachment.vg_name.replace('-', "--"));
-    let lv_name = format!(
-        "{vg_prefix}{}",
-        record.attachment.lv_name.replace('-', "--")
-    );
+    let lv_name = crate::probe::mapper_name(&record.attachment.vg_name, &record.attachment.lv_name);
     let mut vg_active = false;
     let mut expected_lv_device = None;
     let mut nbd_devices = HashSet::new();
     let mut nbd_in_use = false;
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
         if name == nbd || is_nbd_partition(sysfs, name, &nbd)? {
-            nbd_devices.insert(device_number(&std::fs::read_to_string(
-                entry.path().join("dev"),
+            nbd_devices.insert(device_number(&crate::sysfs::read(
+                &entry.path().join("dev"),
             )?)?);
-            if std::fs::read_dir(entry.path().join("holders"))?
+            if crate::sysfs::list(&entry.path().join("holders"))?
                 .next()
                 .transpose()?
                 .is_some()
@@ -171,11 +188,11 @@ pub(crate) fn observe_kernel(
         if !name.starts_with("dm-") {
             continue;
         }
-        let dm_name = std::fs::read_to_string(entry.path().join("dm/name"))?;
+        let dm_name = crate::sysfs::read(&entry.path().join("dm/name"))?;
         if mapped_volume_group(dm_name.trim()).as_deref() != Some(&record.attachment.vg_name) {
             continue;
         }
-        let uuid = std::fs::read_to_string(entry.path().join("dm/uuid"))?;
+        let uuid = crate::sysfs::read(&entry.path().join("dm/uuid"))?;
         if !uuid.starts_with("LVM-") || !depends_only_on(sysfs, name, &nbd, &mut HashSet::new())? {
             return Err(invalid(
                 "active VG mapping is not backed exclusively by the recorded NBD device",
@@ -183,8 +200,8 @@ pub(crate) fn observe_kernel(
         }
         vg_active = true;
         if dm_name.trim() == lv_name {
-            expected_lv_device = Some(device_number(&std::fs::read_to_string(
-                entry.path().join("dev"),
+            expected_lv_device = Some(device_number(&crate::sysfs::read(
+                &entry.path().join("dev"),
             )?)?);
         }
     }

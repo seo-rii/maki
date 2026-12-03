@@ -74,11 +74,14 @@ impl Clock for RealClock {}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
-    #[error("step {step:?} failed {}: {stderr}", exit_status(*.status))]
+    /// An external command ended without success. `detail` is the end of
+    /// what it wrote to stderr, as one line of printable ASCII, or, for a
+    /// probe whose output is not shown, a fixed description.
+    #[error("step {step:?} failed {}: {detail}", exit_status(*.status))]
     StepFailed {
         step: String,
         status: Option<i32>,
-        stderr: String,
+        detail: String,
     },
     #[error("step {step:?} failed: {message}")]
     Step { step: String, message: String },
@@ -88,9 +91,12 @@ pub enum ExecError {
     DeviceBusy { step: String, message: String },
     #[error("{0}")]
     Verify(#[from] crate::verify::MountVerifyError),
+    /// Automatic allocation chooses among the devices the `nbd` module
+    /// created when it was loaded (`nbds_max`, 16 by default).
     #[error(
         "no free /dev/nbdN device (all connected, in use or named by an attach record, or module \
-         not loaded)"
+         not loaded); the nbd module creates nbds_max devices (16 by default) when it is loaded: \
+         load it with a higher nbds_max for more volumes"
     )]
     NoFreeDevice,
     #[error(transparent)]
@@ -190,10 +196,53 @@ fn run_command(step: &PlannedStep, mut command: std::process::Command) -> Result
         return Err(ExecError::StepFailed {
             step: step.to_string(),
             status: out.status.code(),
-            stderr: "external command output omitted".into(),
+            detail: stderr_excerpt(&out.stderr),
         });
     }
     Ok(())
+}
+
+/// The most of a failed command's stderr that its error carries.
+const STDERR_EXCERPT_BYTES: usize = 512;
+
+/// What a failed command wrote to stderr, for the operator: "target is
+/// busy", "Insufficient free space", "Module nbd not found", the LVM warning
+/// a preflight refused on. Without it the operator had to run the command
+/// again by hand, outside the attach lock and the helper's `--devices`
+/// scope, and a transient cause was gone by then.
+///
+/// LVM, XFS and mount can echo names they read from the volume (VG, LV and
+/// device names, which the administrator chose), never file contents, and
+/// the excerpt goes where the helper's other errors go: its stderr, the
+/// unit's journal. It is one line of printable ASCII: each line break of the
+/// output becomes ` | `, a tab a space, and every other byte that is not
+/// printable ASCII `?`, so the text can neither forge a log line nor send a
+/// terminal sequence. Only the last [`STDERR_EXCERPT_BYTES`] are kept, after
+/// `...`, because LVM prints its warnings first and its conclusion last.
+fn stderr_excerpt(stderr: &[u8]) -> String {
+    let lines: Vec<String> = stderr
+        .split(|&byte| byte == b'\n' || byte == b'\r')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.iter()
+                .map(|&byte| match byte {
+                    b'\t' => ' ',
+                    0x20..=0x7e => char::from(byte),
+                    _ => '?',
+                })
+                .collect()
+        })
+        .collect();
+    if lines.is_empty() {
+        return "the command wrote nothing to stderr".into();
+    }
+    let text = lines.join(" | ");
+    match text.len().checked_sub(STDERR_EXCERPT_BYTES) {
+        // Every character is ASCII, so any byte offset is a boundary.
+        Some(cut) if cut > 0 => format!("...{}", &text[cut..]),
+        _ => text,
+    }
 }
 
 /// Load the attach configuration for a verb that executes: only an existing,
@@ -254,8 +303,9 @@ fn read_mountinfo() -> io::Result<Vec<u8>> {
 /// Lowest unused `/dev/nbdN` in sysfs and the current mount namespace.
 /// Connections, root/partition holders and direct mounts occupy a device.
 /// Call with the attach lock held; observation failures refuse allocation.
-/// This is the kernel's view only: an attach also leaves out every device
-/// that another volume's trusted record names.
+/// This is the kernel's view only, for tests that need a free device: the
+/// executor's own allocation also leaves out every device that another
+/// volume's trusted record names.
 pub fn allocate_nbd_device() -> Result<String, ExecError> {
     allocation::allocate(Path::new("/sys/class/block"), Path::new(MOUNTINFO))
 }
@@ -345,7 +395,7 @@ fn verify_filesystem_probe(
         return Err(ExecError::StepFailed {
             step: "verify-filesystem-identity".into(),
             status: output.status.code(),
-            stderr: "filesystem probe failed or returned ambiguous evidence".into(),
+            detail: "filesystem probe failed or returned ambiguous evidence".into(),
         });
     }
     let invalid = || ExecError::Step {
@@ -580,14 +630,15 @@ fn write_sentinel_with_boundary(
     Ok(())
 }
 
-/// Write, fsync, read back and remove a probe file under the mountpoint.
+/// Write, fsync, read back and remove a probe file under the mountpoint,
+/// and say why when that fails.
 ///
 /// The mount root is the workload's: the probe is created with
 /// `O_CREAT|O_EXCL|O_NOFOLLOW` under an unpredictable name and read back
 /// through the same descriptor, so a planted symlink, FIFO or file of that
 /// name can neither be followed, truncated as root, nor block the helper
 /// (O-01).
-pub fn rw_probe(mountpoint: &str) -> bool {
+pub fn rw_probe(mountpoint: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let nonce = {
         let t = std::time::SystemTime::now()
@@ -597,7 +648,7 @@ pub fn rw_probe(mountpoint: &str) -> bool {
         format!("{:x}{:x}", std::process::id(), t)
     };
     let path = Path::new(mountpoint).join(format!(".maki-rw-probe.{nonce}"));
-    let result = (|| -> io::Result<bool> {
+    let result = (|| -> io::Result<()> {
         let payload = format!("maki-rw-probe {}", std::process::id());
         let mut file = OpenOptions::new()
             .read(true)
@@ -611,10 +662,33 @@ pub fn rw_probe(mountpoint: &str) -> bool {
         use std::io::Seek;
         file.seek(std::io::SeekFrom::Start(0))?;
         file.take(SENTINEL_MAX_BYTES).read_to_string(&mut back)?;
-        Ok(back == payload)
+        if back != payload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the probe file read back other bytes than were written",
+            ));
+        }
+        Ok(())
     })();
     let _ = std::fs::remove_file(&path);
-    result.unwrap_or(false)
+    result.map_err(rw_probe_failure)
+}
+
+/// A probe that found no space says so. XFS keeps no blocks back for root,
+/// so a filesystem the workload has filled refuses the probe file for root
+/// too, and the attach fails until the operator frees space by hand.
+fn rw_probe_failure(error: io::Error) -> io::Error {
+    if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; the filesystem has no room for the probe file, which XFS refuses \
+                 root too: see \"A full filesystem cannot be attached\" in the operations guide"
+            ),
+        )
+    } else {
+        error
+    }
 }
 
 /// The block devices a mounted device (`major:minor`) ultimately lives
@@ -645,6 +719,10 @@ fn sysfs_leaf_devices(major_minor: &str) -> Vec<String> {
         .collect()
 }
 
+/// Why an observation holds no probe result: [`observe`] writes nothing to a
+/// filesystem whose device it has not verified, or when nothing is mounted.
+const RW_PROBE_NOT_RUN: &str = "not run (nothing is mounted, or its device is not verified yet)";
+
 /// Gather every fact the verifier needs about a mounted volume. Only the
 /// topology facts are collected when `touch` is false: nothing is written
 /// to a filesystem whose device has not been verified yet (F02). A mount
@@ -668,7 +746,10 @@ fn observe(mountpoint: &str, nbd_device: &str, touch: bool) -> io::Result<MountO
             None
         },
         nbd_connected: nbd_connected(nbd_device),
-        rw_probe_ok: touch && entry.is_some() && rw_probe(mountpoint),
+        rw_probe: match entry {
+            Some(_) if touch => rw_probe(mountpoint).map_err(|error| error.to_string()),
+            _ => Err(RW_PROBE_NOT_RUN.into()),
+        },
         mount_options: entry.map(|e| e.mount_options).unwrap_or_default(),
         backing_devices,
     })
@@ -1093,6 +1174,13 @@ fn run_recorded_lvm(
 /// System interactions are isolated so tests exercise the same ordering,
 /// record validation, and rollback decisions without touching devices. The
 /// [`Clock`] is that of the executor's own waits.
+///
+/// The provided methods fail closed, print nothing, or check a rollback's
+/// mappings as an activation's. A method whose stand-in would let a test
+/// cover a weaker protocol than production (no recovery proof, the plain
+/// detach observation for recovery, a chooser blind to reserved devices,
+/// the bare step for a scoped LVM command) is required, so every
+/// implementation states what it models.
 trait System: Clock {
     fn lvm_preflight(
         &mut self,
@@ -1145,21 +1233,17 @@ trait System: Clock {
             "proof-scoped device-mapper deactivation is unavailable",
         ))
     }
+    /// The mapping proof an attach records once its VG is active; `None`
+    /// records none, as attachments from before proofs existed.
     fn recovery_proof(
         &self,
-        _record: &BoundDeviceRecord,
-    ) -> io::Result<Option<recover::RecoveryProof>> {
-        Ok(None)
-    }
-    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        self.detach_observation(record)
-    }
+        record: &BoundDeviceRecord,
+    ) -> io::Result<Option<recover::RecoveryProof>>;
+    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation>;
     fn disconnected_recovery_observation(
         &self,
         record: &BoundDeviceRecord,
-    ) -> io::Result<DetachObservation> {
-        self.recovery_observation(record)
-    }
+    ) -> io::Result<DetachObservation>;
     fn lv_size(&self, _vg: &str, _lv: &str) -> Result<u64, ExecError> {
         Err(identity_error("logical volume size cannot be observed"))
     }
@@ -1170,26 +1254,20 @@ trait System: Clock {
     /// Wait for `device` after its connect step ran; `step` is that step as
     /// executed ([`PlannedStep::executed_with`]), for the error.
     fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError>;
-    fn allocate(&mut self) -> Result<String, ExecError>;
     /// A free device that is none of `reserved`, the devices other volumes'
-    /// trusted records name. An implementation that knows only `allocate`
-    /// cannot look past a reserved device; the executor refuses that answer.
-    fn allocate_excluding(&mut self, _reserved: &BTreeSet<String>) -> Result<String, ExecError> {
-        self.allocate()
-    }
+    /// trusted records name. An implementation that knows only the kernel's
+    /// view cannot look past a reserved device; the executor refuses that
+    /// answer.
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError>;
     fn backend(&self, device: &str) -> io::Result<Option<String>>;
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation>;
     /// Run `command`, the LVM command of `step` that [`run_recorded_lvm`]
-    /// built from the record. A system that runs no commands of its own
-    /// runs the step.
+    /// built from the record.
     fn run_scoped_lvm(
         &mut self,
         step: &PlannedStep,
         command: std::process::Command,
-    ) -> Result<(), ExecError> {
-        drop(command);
-        self.run_step(step, None)
-    }
+    ) -> Result<(), ExecError>;
     /// What the host still shows of `record`'s attachment, whose device
     /// carries another connection: see [`displaced::remains`].
     fn displaced_remains(
@@ -1290,10 +1368,6 @@ impl System for LinuxSystem {
         wait_nbd_ready(step, device)
     }
 
-    fn allocate(&mut self) -> Result<String, ExecError> {
-        allocate_nbd_device()
-    }
-
     fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
         allocation::allocate_excluding(
             Path::new("/sys/class/block"),
@@ -1315,7 +1389,7 @@ impl System for LinuxSystem {
     }
 
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        crate::detach::observe(record, &read_mountinfo()?, Path::new("/sys/class/block"))
+        crate::detach::observe_kernel(record, &read_mountinfo()?, Path::new("/sys/class/block"))
     }
 
     fn displaced_remains(
@@ -1491,7 +1565,7 @@ fn observe_detach_state(
     } else {
         system.detach_observation(record)?
     };
-    if !connected && (observed.mounted || observed.vg_active || observed.nbd_in_use) {
+    if !connected && observed.any_live() {
         return Err(identity_error(
             "NBD connection is absent but the attachment still has active mounts or mappings",
         ));
@@ -1586,7 +1660,7 @@ fn attach_rollback(
         // only when observation proves that every live resource is gone.
         match system.backend(&record.device) {
             Ok(Some(id)) if id == record.connection_id => {}
-            Ok(None) if !observed.mounted && !observed.vg_active && !observed.nbd_in_use => {
+            Ok(None) if !observed.any_live() => {
                 return true;
             }
             Ok(None) => {
@@ -1660,11 +1734,7 @@ fn detach_step_needed(
     match step {
         PlannedStep::Umount { .. } => Ok(observed.mounted),
         PlannedStep::LvmDeactivate { .. } if !observed.mounted => Ok(observed.vg_active),
-        PlannedStep::NbdDisconnect { .. }
-            if !observed.mounted && !observed.vg_active && !observed.nbd_in_use =>
-        {
-            Ok(connected)
-        }
+        PlannedStep::NbdDisconnect { .. } if !observed.any_live() => Ok(connected),
         _ => Err(identity_error(
             "earlier detach steps have not completed; refusing to deactivate or disconnect",
         )),
@@ -1715,7 +1785,7 @@ fn prepare_attachment(
     // mounted target, active VG, or holder before connecting or publishing
     // a record that could later authorize their rollback.
     let before = system.detach_observation(&prepared)?;
-    if before.mounted || before.vg_active || before.nbd_in_use {
+    if before.any_live() {
         return Err(identity_error(
             "new attachment has pre-existing mounts, mappings, or holders; refusing to adopt them",
         ));
@@ -1956,7 +2026,7 @@ fn execute_with_options(
                         // upper-layer resource is also gone (FUP-002). An
                         // unreadable observation fails closed via `?`.
                         let observed = system.detach_observation(prior)?;
-                        if observed.mounted || observed.vg_active || observed.nbd_in_use {
+                        if observed.any_live() {
                             return Err(identity_error(
                                 "recorded device is disconnected but the attachment still has an \
                                  active mount, VG mapping, or holder; complete detach before \
@@ -2215,22 +2285,23 @@ fn execute_with_options(
             // Roll back by re-observing live state and tearing down what is
             // actually present, top layer first, halting on any unknown or
             // still-live upper layer (R01 / FUP-001). Attach only: a failed
-            // detach is resumed on the next attempt, never rolled back.
+            // detach or grow is resumed on the next attempt, never rolled
+            // back, so its error is the step's own and never claims a
+            // rollback ("rolled back 0 step(s)").
+            if !connects {
+                return Err(error);
+            }
             let mut rolled_back = 0usize;
-            let clean = if connects {
-                attach_rollback(
-                    &plan,
-                    record.as_ref().unwrap(),
-                    system,
-                    &mut rolled_back,
-                    activation_identity
-                        .as_ref()
-                        .filter(|_| activation_attempted),
-                )
-            } else {
-                true
-            };
-            if connects && clean {
+            let clean = attach_rollback(
+                &plan,
+                record.as_ref().unwrap(),
+                system,
+                &mut rolled_back,
+                activation_identity
+                    .as_ref()
+                    .filter(|_| activation_attempted),
+            );
+            if clean {
                 let record = record.as_ref().unwrap();
                 if matches!(system.backend(&record.device), Ok(None)) {
                     if let Err(error) = state.unwrap().remove(&plan.volume) {
@@ -2295,7 +2366,7 @@ fn execute_with_options(
             return Err(incomplete());
         }
         let observed = system.disconnected_recovery_observation(current)?;
-        if observed.mounted || observed.vg_active || observed.nbd_in_use {
+        if observed.any_live() {
             return Err(identity_error(
                 "disconnect left active attachment resources; keeping the attach record",
             ));
@@ -2305,23 +2376,39 @@ fn execute_with_options(
                 "backend appeared during final teardown verification; keeping the attach record",
             ));
         }
-        // Match disconnected recovery's retirement boundary: a holder or
-        // mapping can appear during the first empty observation even while
-        // the backend remains absent. Confirm resources again before
-        // surrendering the record's cleanup authority.
-        let confirmed = system.disconnected_recovery_observation(current)?;
-        if system.backend(&current.device)?.is_some() {
-            return Err(identity_error(
-                "backend appeared during final teardown verification; keeping the attach record",
-            ));
-        }
-        if confirmed.mounted || confirmed.vg_active || confirmed.nbd_in_use {
-            return Err(identity_error(
-                "attachment gained live resources before record retirement",
-            ));
-        }
-        state.remove(&plan.volume)?;
+        retire_when_released(current, state, system, |system| {
+            if system.backend(&current.device)?.is_some() {
+                return Err(identity_error(
+                    "backend appeared during final teardown verification; keeping the attach \
+                     record",
+                ));
+            }
+            Ok(())
+        })?;
     }
+    Ok(())
+}
+
+/// The retirement boundary detach and disconnected recovery share, once a
+/// first observation showed nothing of `record`'s attachment and no
+/// backend: a holder or mapping can appear during that observation even
+/// while the backend stays absent, so the resources are observed again,
+/// `absent` checks the backend once more, and only then is the record, and
+/// with it the cleanup authority, retired.
+fn retire_when_released<S: System>(
+    record: &BoundDeviceRecord,
+    state: &TrustedState,
+    system: &S,
+    absent: impl FnOnce(&S) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    let confirmed = system.disconnected_recovery_observation(record)?;
+    absent(system)?;
+    if confirmed.any_live() {
+        return Err(identity_error(
+            "attachment gained live resources before record retirement",
+        ));
+    }
+    state.remove(&record.volume)?;
     Ok(())
 }
 
@@ -2356,22 +2443,6 @@ fn record_after_wait(
         ))),
     }
 }
-
-#[cfg(test)]
-#[path = "exec_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "review_growth_topology.rs"]
-mod review_growth_topology;
-
-#[cfg(test)]
-#[path = "review_step_faults.rs"]
-mod review_step_faults;
-
-#[cfg(test)]
-#[path = "command_tests.rs"]
-mod command_tests;
 
 /// Recover only disconnected storage, under the same root-controlled lock as attach.
 /// Callers must stop workloads first; this command never starts or repairs a database.
@@ -2575,6 +2646,29 @@ fn finish_interrupted_activation_with(
     Ok(true)
 }
 
+// Test modules. The executor's suites live beside this file; each is a
+// child of `exec`, so it reaches the executor's private items.
+
+#[cfg(test)]
+#[path = "exec_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "command_tests.rs"]
+mod command_tests;
+
 #[cfg(test)]
 #[path = "sentinel_tests.rs"]
 mod sentinel_tests;
+
+#[cfg(test)]
+#[path = "review_growth_topology.rs"]
+mod review_growth_topology;
+
+#[cfg(test)]
+#[path = "review_step_faults.rs"]
+mod review_step_faults;
+
+#[cfg(test)]
+#[path = "review_stale_attach_record.rs"]
+mod review_stale_attach_record;

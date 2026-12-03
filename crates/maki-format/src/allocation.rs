@@ -63,6 +63,40 @@ impl AllocationMap {
             .take_while(move |&unit| unit < limit)
     }
 
+    /// The first set unit in `from..limit`, skipping empty words, so a
+    /// scan across a sparse map costs about one load per 64 units.
+    pub fn next_set(&self, from: u64, limit: u64) -> Option<u64> {
+        let limit = limit.min(self.units);
+        if from >= limit {
+            return None;
+        }
+        let end = limit.div_ceil(8) as usize;
+        let mut byte = (from / 8) as usize;
+        let found = |byte: usize, bits: u8| {
+            let unit = byte as u64 * 8 + u64::from(bits.trailing_zeros());
+            (unit < limit).then_some(unit)
+        };
+        let first = self.bits[byte] & (0xffu8 << (from % 8));
+        if first != 0 {
+            return found(byte, first);
+        }
+        byte += 1;
+        while byte + 8 <= end {
+            let word: [u8; 8] = self.bits[byte..byte + 8].try_into().unwrap();
+            if u64::from_ne_bytes(word) != 0 {
+                break;
+            }
+            byte += 8;
+        }
+        while byte < end {
+            if self.bits[byte] != 0 {
+                return found(byte, self.bits[byte]);
+            }
+            byte += 1;
+        }
+        None
+    }
+
     /// Whether any unit below the exclusive limit is allocated.
     pub fn any_set(&self, limit: u64) -> bool {
         self.set_units(limit).next().is_some()
@@ -212,5 +246,39 @@ mod tests {
                 .collect();
             assert_eq!(map.set_units(limit).collect::<Vec<_>>(), expected);
         }
+    }
+
+    #[test]
+    fn next_set_finds_the_first_set_unit_in_a_range() {
+        let mut map = AllocationMap::new(301);
+        let set = [0, 7, 9, 64, 65, 200, 299];
+        for slot in set {
+            map.set(slot, true);
+        }
+        for from in 0..=302 {
+            for limit in [
+                0,
+                1,
+                8,
+                10,
+                64,
+                66,
+                72,
+                199,
+                200,
+                201,
+                299,
+                300,
+                301,
+                u64::MAX,
+            ] {
+                let expected = set
+                    .iter()
+                    .copied()
+                    .find(|&slot| slot >= from && slot < limit.min(map.units()));
+                assert_eq!(map.next_set(from, limit), expected, "{from}..{limit}");
+            }
+        }
+        assert_eq!(AllocationMap::new(1 << 20).next_set(0, u64::MAX), None);
     }
 }

@@ -388,7 +388,9 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     if accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         raise SystemExit("/dev/kvm is missing or not open to this user: the guest needs KVM "
                          "(only a local trial may pass --accel tcg)")
-    work.mkdir(parents=True)
+    # The seed's user-data and seed.iso hold the guest's SSH host private
+    # key: the work directory and those files are the runner's alone.
+    work.mkdir(mode=0o700, parents=True)
     deadline = clock() + timeout
 
     def remaining():
@@ -406,11 +408,14 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     port = free_port()
     (work / "known_hosts").write_text(f"[127.0.0.1]:{port} {host_public}\n", encoding="ascii")
     seed = work / "seed"
-    seed.mkdir()
-    (seed / "user-data").write_text(user_data(user_key, host_private, host_public), encoding="utf-8")
+    seed.mkdir(mode=0o700)
+    descriptor = os.open(seed / "user-data", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(user_data(user_key, host_private, host_public))
     (seed / "meta-data").write_text(meta_data(guest), encoding="utf-8")
     checked(["genisoimage", "-quiet", "-output", work / "seed.iso", "-volid", "cidata",
              "-joliet", "-rock", seed / "user-data", seed / "meta-data"], timeout=remaining())
+    (work / "seed.iso").chmod(0o600)
     # Pin the private backing file used throughout the run. The shared cache
     # entry can be replaced between fetch and boot, or while the VM is alive.
     base = work / "base.qcow2"

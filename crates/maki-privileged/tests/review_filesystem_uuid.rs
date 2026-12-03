@@ -46,7 +46,7 @@ fn mixed_case_uuid_matches_through_full_mount_verifier() {
         fs_uuid: Some(UUID.into()),
         sentinel_volume_uuid: Some(UUID.into()),
         nbd_connected: true,
-        rw_probe_ok: true,
+        rw_probe: Ok(()),
         backing_devices: vec!["/dev/nbd0".into()],
         mount_options: vec!["nosuid".into(), "nodev".into()],
     };

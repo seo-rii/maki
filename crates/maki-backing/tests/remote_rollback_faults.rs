@@ -193,12 +193,46 @@ fn symlinked_marker_and_namespace_cannot_redirect_the_authorized_backing() {
         let moved = outside.path().join("original");
         std::fs::rename(&original, &moved).unwrap();
         symlink(&moved, &original).unwrap();
-        let sentinel = outside.path().join("sentinel");
-        std::fs::write(&sentinel, b"untouched").unwrap();
+        let moved_before = tree(&moved);
         assert!(RollbackBacking::open_remote(f.root.path(), f.writer.clone()).is_err());
         assert_eq!(f.current().current, before.current);
-        assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");
+        // Nothing was read and rewritten, created or removed through the link.
+        assert_eq!(tree(&moved), moved_before, "{entry}");
     }
+}
+
+/// A path, its mode, its modification time and, for a file, its bytes.
+type Entry = (
+    std::path::PathBuf,
+    u32,
+    std::time::SystemTime,
+    Option<Vec<u8>>,
+);
+
+/// Every entry under `path`, `path` itself included (it may be a file).
+fn tree(path: &std::path::Path) -> Vec<Entry> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut entries = Vec::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        let bytes = if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+            None
+        } else {
+            Some(std::fs::read(&path).unwrap())
+        };
+        entries.push((
+            path,
+            metadata.permissions().mode(),
+            metadata.modified().unwrap(),
+            bytes,
+        ));
+    }
+    entries.sort();
+    entries
 }
 
 #[test]

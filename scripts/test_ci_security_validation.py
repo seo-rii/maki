@@ -163,5 +163,40 @@ updates:
 """)
 
 
+class WorkflowToken(unittest.TestCase):
+    """The scope of the jobs' GITHUB_TOKEN is set by the file, not by a
+    repository setting that a transfer or a fork can change: every job may only
+    read the repository, and no checkout leaves the token in the workspace's git
+    configuration, where the build scripts, tests and actions after it run."""
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+
+    def test_the_workflow_reads_the_repository_and_no_job_writes(self):
+        self.assertIn("\npermissions:\n  contents: read\n\n", self.text)
+        self.assertLess(self.text.index("\npermissions:\n"), self.text.index("\njobs:\n"))
+        blocks = re.findall(r"(?m)^( *)permissions:([^\n]*)\n((?:\1  [^\n]*\n)*)", self.text)
+        self.assertGreaterEqual(len(blocks), 1)
+        for _, inline, granted in blocks:
+            with self.subTest(granted=granted):
+                self.assertEqual(inline.strip(), "")
+                for line in granted.splitlines():
+                    self.assertRegex(line.strip(), r"\A[\w-]+: (?:read|none)\Z")
+        self.assertNotRegex(self.text, r"(?m)^[^#\n]*\b(?:write-all|read-all)\b")
+        self.assertNotRegex(self.text, r"(?m)^[^#\n]*: *write\b")
+
+    def test_no_checkout_keeps_the_token(self):
+        code = "".join(line for line in self.text.splitlines(keepends=True)
+                       if not line.lstrip().startswith("#"))
+        checkouts = [step for step in re.findall(r"(?ms)^      - (.*?)(?=^      - |^ {0,6}[^ \n]|\Z)", code)
+                     if re.search(r"(?m)^(?:        )?uses: actions/checkout@", step)]
+        self.assertEqual(len(checkouts), code.count("actions/checkout@"))
+        self.assertGreaterEqual(len(checkouts), 14)
+        for step in checkouts:
+            with self.subTest(step=step):
+                self.assertRegex(step, r"(?m)^        with:\n(?:          [^\n]*\n)*?"
+                                       r"          persist-credentials: false$")
+
+
 if __name__ == "__main__":
     unittest.main()

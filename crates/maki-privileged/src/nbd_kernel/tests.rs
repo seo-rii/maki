@@ -372,6 +372,149 @@ fn a_daemon_that_never_answers_is_left_at_the_deadline() {
     silent.join().unwrap();
 }
 
+/// A listener that never accepts, its queue filled by the connections
+/// returned: a further blocking `connect(2)` to it waits for room.
+fn full_listener(socket: &str) -> (UnixListener, Vec<OwnedFd>) {
+    let listener = UnixListener::bind(socket).unwrap();
+    // SAFETY: listen(2) on a listening socket only changes its backlog.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let mut held = Vec::new();
+    loop {
+        assert!(held.len() < 1024, "the listen queue never filled");
+        // SAFETY: socket(2) with constant arguments.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: a new descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: sockaddr_un is plain data.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (slot, byte) in address.sun_path.iter_mut().zip(socket.as_bytes()) {
+            *slot = *byte as libc::c_char;
+        }
+        // SAFETY: address is a sockaddr_un of the size given.
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&address as *const libc::sockaddr_un).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            held.push(fd);
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN), "{error}");
+        return (listener, held);
+    }
+}
+
+#[test]
+fn a_daemon_that_never_accepts_is_left_at_the_deadline() {
+    // A daemon that stopped accepting, its listen queue full: connect(2)
+    // itself waits, and only the socket's send timeout bounds that wait.
+    let directory = Directory::new();
+    let socket = directory.socket();
+    let (listener, _held) = full_listener(&socket);
+    let deadline = Duration::from_millis(200);
+    // On a thread of its own, so a connect that waits without limit fails
+    // the test instead of hanging it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let started = Instant::now();
+        let result = open_export(&socket, started + deadline);
+        let _ = sender.send((result, started.elapsed()));
+    });
+    let (result, elapsed) = receiver
+        .recv_timeout(PATIENCE)
+        .expect("the connect did not end by the deadline");
+    match result {
+        Err(NbdError::Failed(message)) => assert!(
+            message.contains("did not accept the connection by the deadline"),
+            "{message}"
+        ),
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    assert!(
+        elapsed >= deadline / 2,
+        "the connect gave up at once ({elapsed:?})"
+    );
+    assert!(elapsed < deadline + Duration::from_secs(1), "{elapsed:?}");
+    listener.set_nonblocking(true).unwrap();
+    while listener.accept().is_ok() {}
+}
+
+extern "C" fn interrupt(_: libc::c_int) {}
+
+#[test]
+fn an_interrupted_connect_still_ends_at_the_deadline() {
+    // A signal ends a waiting connect(2) with EINTR. The connect started
+    // again must wait only for the time left, not for the whole timeout
+    // once more, or signals arriving faster than that keep it from ever
+    // reaching the deadline.
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    HANDLER.call_once(|| {
+        // SAFETY: a handler that does nothing, installed without
+        // SA_RESTART, for a signal nothing else in this binary uses.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+    });
+    let directory = Directory::new();
+    let socket = directory.socket();
+    let (_listener, _held) = full_listener(&socket);
+    let deadline = Duration::from_millis(300);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
+    let connecting = {
+        let done = done.clone();
+        thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            thread_sender.send(unsafe { libc::pthread_self() }).unwrap();
+            let started = Instant::now();
+            let result = open_export(&socket, started + deadline);
+            let elapsed = started.elapsed();
+            done.store(true, Ordering::SeqCst);
+            (result, elapsed)
+        })
+    };
+    let target = thread_receiver.recv().unwrap();
+    let signalling = Instant::now();
+    let mut signals = 0;
+    while !done.load(Ordering::SeqCst) && signalling.elapsed() < Duration::from_secs(3) {
+        // SAFETY: the thread is not joined yet, so its id is valid.
+        assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGUSR2) }, 0);
+        signals += 1;
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (result, elapsed) = connecting.join().unwrap();
+    match result {
+        Err(NbdError::Failed(message)) => assert!(
+            message.contains("did not accept the connection by the deadline"),
+            "{message}"
+        ),
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    assert!(
+        signals >= 2,
+        "the connect was interrupted only {signals} times"
+    );
+    assert!(elapsed < deadline + Duration::from_secs(1), "{elapsed:?}");
+}
+
 #[test]
 fn a_socket_that_cannot_be_reached_is_a_plain_failure() {
     let directory = Directory::new();

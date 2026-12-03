@@ -1,0 +1,161 @@
+"""The dependency shapes that only Cargo.toml comments state otherwise.
+
+The root helper (`maki-attach`, built on `maki-privileged`) must never link
+code that can handle key material (SPEC §6, PRIV-010): no workspace crate
+but `maki-privileged`, and no cryptographic, hashing, random-number or TLS
+crate anywhere in its normal and build dependencies. The production graph
+keeps one `webpki-roots` line (`crates/maki-crypto/Cargo.toml`) and no
+`aws-lc` beside the ring backend (`crates/maki-crypto-grpc/Cargo.toml`).
+"""
+
+from pathlib import Path
+import json
+import re
+import subprocess
+import unittest
+
+
+ROOT = Path(__file__).parents[1]
+
+HELPER = "maki-attach"
+HELPER_WORKSPACE_CRATES = {"maki-attach", "maki-privileged"}
+
+# Crates that implement or exist to support cryptography, hashing, random
+# numbers or TLS. `zeroize` is deliberately absent: it only erases memory,
+# and the vendored serde_json the helper uses depends on it.
+CRYPTO_CRATE = re.compile(r"""^(?:
+    maki-crypto.* | ring | rustls(?:-.*)? | tokio-rustls | hyper-rustls
+    | webpki(?:-.*)? | aws-lc(?:-.*)? | openssl(?:-.*)? | native-tls | boring(?:-.*)?
+    | aes(?:-.*)? | chacha20.* | xchacha20.* | salsa20 | poly1305 | ghash | polyval
+    | cipher | aead | ctr | universal-hash
+    | sha1(?:_smol)? | sha-1 | sha2 | sha3 | md-5 | md5 | blake2.* | blake3 | keccak
+    | digest | block-buffer | crypto-common | hmac | hkdf | pbkdf2 | argon2 | scrypt
+    | subtle | crypto-bigint | elliptic-curve | ecdsa | ed25519.* | x25519.* | curve25519.*
+    | p256 | p384 | p521 | rsa | der | spki | pkcs\d+ | sec1
+    | rand(?:_.*)? | getrandom
+)$""", re.VERBOSE)
+
+
+def cargo_tree(*arguments):
+    """`(name, version)` of every package `cargo tree` prints."""
+    output = subprocess.check_output([
+        "cargo", "tree", "--locked", "--target", "all", "--edges", "normal,build",
+        "--prefix", "none", "--format", "{p}", *arguments,
+    ], cwd=ROOT, text=True)
+    packages = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if fields:
+            packages.add((fields[0], fields[1].removeprefix("v")))
+    return packages
+
+
+def helper_closure(*packages):
+    """Names in the helper's tree when `packages` are built together.
+
+    Cargo compiles a crate once per build with the union of the features
+    every selected package asks for, so a package built beside the helper
+    can turn on an optional dependency the helper then links too.
+    """
+    output = subprocess.check_output([
+        "cargo", "tree", "--locked", "--target", "all", "--edges", "normal,build",
+        "--prefix", "depth", "--no-dedupe", "--format", "{p}",
+        *(argument for package in packages for argument in ("-p", package)),
+    ], cwd=ROOT, text=True)
+    names = set()
+    inside = False
+    for line in output.splitlines():
+        match = re.match(r"(\d+)(\S+)", line)
+        if not match:
+            continue
+        if match.group(1) == "0":
+            inside = match.group(2) == HELPER
+        if inside:
+            names.add(match.group(2))
+    return names
+
+
+def release_package_sets():
+    """The `-p` lists of the release workflow's builds of the helper."""
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    sets = []
+    for line in workflow.splitlines():
+        packages = re.findall(r"-p\s+(\S+)", line)
+        if "cargo build" in line and HELPER in packages:
+            sets.append(packages)
+    return sets
+
+
+def workspace_members():
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+    ], cwd=ROOT, text=True))
+    return {package["name"] for package in metadata["packages"]}
+
+
+def refused_in_helper(name, members):
+    if name in members:
+        return name not in HELPER_WORKSPACE_CRATES
+    return CRYPTO_CRATE.match(name) is not None
+
+
+class RefusalRule(unittest.TestCase):
+    # The rule itself, so that a pattern that matches nothing cannot let
+    # the closure test pass.
+    def test_crypto_and_other_workspace_crates_are_refused(self):
+        members = {"maki-attach", "maki-privileged", "maki-format", "maki-backing"}
+        for name in ["maki-format", "maki-backing", "maki-crypto", "maki-crypto-local",
+                     "ring", "rustls", "rustls-pki-types", "rustls-webpki", "webpki-roots",
+                     "aws-lc-rs", "aws-lc-sys", "openssl-sys", "aes-gcm", "chacha20poly1305",
+                     "sha2", "hmac", "digest", "rand", "rand_core", "getrandom"]:
+            self.assertTrue(refused_in_helper(name, members), name)
+
+    def test_the_helpers_own_dependencies_are_accepted(self):
+        members = {"maki-attach", "maki-privileged", "maki-format"}
+        for name in ["maki-attach", "maki-privileged", "libc", "serde", "serde_json",
+                     "toml", "tracing", "tracing-subscriber", "thiserror", "zeroize",
+                     "regex-automata", "windows-sys"]:
+            self.assertFalse(refused_in_helper(name, members), name)
+
+
+class HelperClosureContract(unittest.TestCase):
+    def assert_clean(self, names, members):
+        # The closure was read: the helper, its library and a dependency of
+        # each (libc only on Unix, hence `--target all`).
+        self.assertTrue({"maki-attach", "maki-privileged", "libc", "serde_json"} <= names, names)
+        self.assertEqual(
+            sorted(name for name in names if refused_in_helper(name, members)), [],
+            "maki-attach must not depend on these (PRIV-010)")
+
+    def test_the_root_helper_links_no_crypto_and_no_other_workspace_crate(self):
+        members = workspace_members()
+        self.assertTrue(HELPER_WORKSPACE_CRATES <= members)
+        self.assert_clean({name for name, _ in cargo_tree("-p", HELPER)}, members)
+
+    def test_built_beside_the_released_packages_too(self):
+        # The release builds the helper together with the daemon and the
+        # plugin, whose features reach the dependencies they share with it.
+        members = workspace_members()
+        sets = release_package_sets()
+        self.assertTrue(sets, "no build of maki-attach in release.yml")
+        for packages in sets:
+            self.assertTrue(set(packages) - {HELPER}, packages)
+            self.assert_clean(helper_closure(*packages), members)
+
+
+class ProductionTlsGraphContract(unittest.TestCase):
+    def setUp(self):
+        self.packages = cargo_tree("--workspace", "--exclude", "maki-test-support")
+
+    def test_one_webpki_roots_line(self):
+        versions = sorted(version for name, version in self.packages if name == "webpki-roots")
+        self.assertEqual(len(versions), 1, versions)
+
+    def test_no_aws_lc_beside_the_ring_backend(self):
+        self.assertIn("ring", {name for name, _ in self.packages})
+        self.assertEqual(
+            sorted(name for name, _ in self.packages if name.startswith("aws-lc")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

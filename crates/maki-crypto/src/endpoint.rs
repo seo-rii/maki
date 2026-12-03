@@ -34,6 +34,16 @@
 //!   it for the life of the set; a validation that merely failed to
 //!   complete is retried with exponential backoff (see
 //!   `proves_another_contract`).
+//! - in a set with a validator, an endpoint whose circuit opened serves
+//!   again only once the validator has passed it anew: it may come back
+//!   from its outage as another backend (another key or profile). Without
+//!   a validated, admitting peer (every circuit opened together, or a lone
+//!   endpoint) it is validated against itself, which leaves the checks that
+//!   need no peer, the daemon's key canary above all. A set without a
+//!   validator re-admits it on breaker success alone.
+//! - each circuit transition is logged with the endpoint's name (and, when
+//!   it opens, the error that opened it), and each endpoint keeps the last
+//!   failure charged to it for [`EndpointStatus`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -44,7 +54,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell};
 
-use crate::breaker::{BreakerConfig, CircuitBreaker, CircuitState};
+use crate::breaker::{BreakerConfig, CircuitBreaker, CircuitState, CircuitTransition};
 use crate::checked::{validate_decrypt_result, validate_owned_encrypt_result, CheckedProvider};
 use crate::clock::Clock;
 use crate::error::{CryptoError, ErrorClass};
@@ -139,17 +149,25 @@ impl DispatchMetrics {
 pub type ValidationFuture = Pin<Box<dyn Future<Output = Result<(), CryptoError>> + Send>>;
 
 /// Proves a quarantined endpoint interchangeable with a validated one,
-/// under the real volume context (SPEC §34). It is called with the
+/// under the real volume context (SPEC §34), and an endpoint whose circuit
+/// opened still the one that was validated. It is called with the
 /// validated reference and the candidate, each seen through the set's
-/// validation view of that endpoint, and its error decides the candidate's
-/// fate: `ProviderFatal` or `UnsupportedContext` excludes it for the life
-/// of the set, any other error defers it to a later attempt. The views
+/// validation view of that endpoint. An endpoint validated before whose
+/// circuit opened is its own reference when no other validated endpoint
+/// admits requests (every circuit opened together, or a lone endpoint): the
+/// cross-endpoint check then proves nothing, and only the checks that need
+/// no peer (the self-test, the volume's key canary) can tell another key.
+/// Its error decides the candidate's fate: `ProviderFatal` or
+/// `UnsupportedContext` excludes it for the life of the set, any other
+/// error defers it to a later attempt. The views
 /// relabel every failure an endpoint returns that is not evidence about
 /// the candidate (see `ValidationProvider::failure`), so the checks of
 /// [`crate::selftest`] reach a verdict only from the candidate's own
 /// replies. A layer that the validator stacks above a view (the daemon
 /// stacks the random-prefix wrapper) must not report a refusal of its own
 /// with either class, or the candidate is excluded for it.
+/// The validator must use its own volume context when the dispatch that
+/// starts the attempt carries a metadata context.
 pub type EndpointValidator = Arc<
     dyn Fn(Arc<dyn CryptoProvider>, Arc<dyn CryptoProvider>, CryptoContext) -> ValidationFuture
         + Send
@@ -163,8 +181,13 @@ struct Endpoint {
     budget: RetryBudget,
     semaphore: DualSemaphore,
     inflight: AtomicU32,
-    /// Cross-endpoint validation passed (at attach or later).
+    /// Cross-endpoint validation passed (at attach or later). In a set with
+    /// a validator the endpoint serves only while its circuit has not
+    /// opened since: see [`EndpointSet::serves`].
     validated: AtomicBool,
+    /// The breaker's [`CircuitBreaker::times_opened`] when the validation
+    /// behind `validated` started.
+    validated_through: AtomicU64,
     /// Validation proved the endpoint serves another contract: never
     /// retried.
     rejected: AtomicBool,
@@ -173,6 +196,51 @@ struct Endpoint {
     /// A background validation of this endpoint is running.
     validating: AtomicBool,
     revalidation: parking_lot::Mutex<Revalidation>,
+    /// The last failure charged to this endpoint, with the set's clock
+    /// time it was recorded at.
+    last_failure: parking_lot::Mutex<Option<(ErrorClass, String, Duration)>>,
+}
+
+impl Endpoint {
+    /// Keep a failure charged to this endpoint for its status, and log the
+    /// circuit transition it caused: the breaker knows neither the
+    /// endpoint nor the error. A transition is rate-limited by the open
+    /// interval, so every one is logged.
+    fn charge(&self, now: Duration, error: &CryptoError, transition: Option<CircuitTransition>) {
+        *self.last_failure.lock() = Some((error.class(), error.to_string(), now));
+        if let Some(CircuitTransition::Opened { open_for, reopened }) = transition {
+            let again = if reopened {
+                " again after a failed probe"
+            } else {
+                ""
+            };
+            tracing::warn!(
+                "crypto endpoint {:?} circuit opened{again} for {open_for:?}: {error}",
+                self.name
+            );
+        }
+    }
+
+    /// Log the transition a success caused.
+    fn served(&self, transition: Option<CircuitTransition>) {
+        if transition == Some(CircuitTransition::Closed) {
+            tracing::info!(
+                "crypto endpoint {:?} circuit closed: half-open probes succeeded",
+                self.name
+            );
+        }
+    }
+}
+
+/// The last failure charged to an endpoint (an error that counted against
+/// its circuit), as [`EndpointStatus`] reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndpointFailure {
+    pub class: ErrorClass,
+    /// The error's text, as an operation that ended on it returns it.
+    pub message: String,
+    /// How long ago it was recorded, on the set's clock.
+    pub age: Duration,
 }
 
 /// When a quarantined endpoint may be validated again. Only inconclusive
@@ -255,14 +323,21 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// Snapshot of one endpoint's admission state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Snapshot of one endpoint's admission state, read in one walk over the
+/// endpoints (each field of one endpoint is still read on its own).
+#[derive(Debug, Clone, PartialEq)]
 pub struct EndpointStatus {
     pub name: String,
     pub circuit: CircuitState,
+    /// How many times the circuit has opened since the set was built.
+    pub circuit_opened_total: u64,
     pub validated: bool,
     pub rejected: bool,
     pub inflight: u32,
+    /// Retry-budget tokens available (SPEC §40 `maki_retry_budget_tokens`).
+    pub retry_budget_tokens: f64,
+    /// The last failure charged to the endpoint, kept after it recovers.
+    pub last_failure: Option<EndpointFailure>,
 }
 
 pub struct EndpointSet {
@@ -727,10 +802,12 @@ impl EndpointSet {
                     ),
                     inflight: AtomicU32::new(0),
                     validated: AtomicBool::new(validated),
+                    validated_through: AtomicU64::new(0),
                     rejected: AtomicBool::new(false),
                     contract_deferred: AtomicBool::new(false),
                     validating: AtomicBool::new(false),
                     revalidation: parking_lot::Mutex::new(Revalidation::new(&config)),
+                    last_failure: parking_lot::Mutex::new(None),
                 })
             })
             .collect();
@@ -918,6 +995,8 @@ impl EndpointSet {
         &self.metrics
     }
 
+    /// Each endpoint's circuit; [`Self::endpoint_status`] reads it with
+    /// the rest of an endpoint's state.
     pub fn endpoint_states(&self) -> Vec<(String, CircuitState)> {
         self.endpoints
             .iter()
@@ -925,6 +1004,7 @@ impl EndpointSet {
             .collect()
     }
 
+    /// Each endpoint's RPCs in flight; also in [`Self::endpoint_status`].
     pub fn endpoint_inflight(&self) -> Vec<(String, u32)> {
         self.endpoints
             .iter()
@@ -933,7 +1013,7 @@ impl EndpointSet {
     }
 
     /// Retry-budget tokens available per endpoint (SPEC §40
-    /// `maki_retry_budget_tokens`).
+    /// `maki_retry_budget_tokens`); also in [`Self::endpoint_status`].
     pub fn endpoint_budget_tokens(&self) -> Vec<(String, f64)> {
         self.endpoints
             .iter()
@@ -947,22 +1027,50 @@ impl EndpointSet {
         *self.global.inflight.lock()
     }
 
+    /// Every endpoint's state in one walk; the control plane builds both
+    /// its status entries and its per-endpoint gauges from one call.
     pub fn endpoint_status(&self) -> Vec<EndpointStatus> {
+        let now = self.clock.now();
         self.endpoints
             .iter()
             .map(|e| EndpointStatus {
                 name: e.name.clone(),
                 circuit: e.breaker.state(),
-                validated: e.validated.load(Ordering::SeqCst),
+                circuit_opened_total: e.breaker.times_opened(),
+                validated: self.serves(e),
                 rejected: e.rejected.load(Ordering::SeqCst),
                 inflight: e.inflight.load(Ordering::SeqCst),
+                retry_budget_tokens: e.budget.tokens(),
+                last_failure: e.last_failure.lock().as_ref().map(|(class, message, at)| {
+                    EndpointFailure {
+                        class: *class,
+                        message: message.clone(),
+                        age: now.saturating_sub(*at),
+                    }
+                }),
             })
             .collect()
     }
 
-    /// Start validating quarantined endpoints (one run per endpoint at a
-    /// time, spaced by the backoff of [`Revalidation`]) against a
-    /// validated, admitting reference. The validator makes real RPCs to an
+    /// Whether the endpoint may take volume requests: validated, not
+    /// excluded and, in a set with a validator, its circuit has not opened
+    /// since that validation started. An endpoint whose circuit opened may
+    /// come back from its outage as another backend (redeployed with
+    /// another key, a load balancer pointing elsewhere), so it serves again
+    /// only after the validator has passed it anew.
+    fn serves(&self, endpoint: &Endpoint) -> bool {
+        endpoint.validated.load(Ordering::SeqCst)
+            && !endpoint.rejected.load(Ordering::SeqCst)
+            && (self.validator.is_none()
+                || endpoint.breaker.times_opened()
+                    == endpoint.validated_through.load(Ordering::SeqCst))
+    }
+
+    /// Start validating quarantined endpoints, and endpoints whose circuit
+    /// opened since their validation (one run per endpoint at a time,
+    /// spaced by the backoff of [`Revalidation`]) against a validated,
+    /// admitting reference; one validated before is its own reference when
+    /// there is none. The validator makes real RPCs to an
     /// endpoint that was unreachable at attach and may be so still, so it
     /// runs in a background task: awaiting it on the request path stalled
     /// every request behind that endpoint's transport timeout (C-03).
@@ -974,7 +1082,7 @@ impl EndpointSet {
             .endpoints
             .iter()
             .filter(|e| {
-                !e.validated.load(Ordering::SeqCst)
+                !self.serves(e)
                     && !e.rejected.load(Ordering::SeqCst)
                     && !e.validating.load(Ordering::SeqCst)
                     && e.breaker.would_allow()
@@ -992,30 +1100,39 @@ impl EndpointSet {
                 // releasing the running flag. Read that flag first.
                 if now < retry.not_before
                     || endpoint.validating.load(Ordering::SeqCst)
-                    || endpoint.validated.load(Ordering::SeqCst)
+                    || self.serves(&endpoint)
                     || endpoint.rejected.load(Ordering::SeqCst)
                 {
                     continue;
                 }
                 // A serving peer may fail only its validation RPCs, leaving
                 // its circuit closed. Give the next eligible peer a turn.
-                let Some((index, reference)) = self
+                let peer = self
                     .endpoints
                     .iter()
                     .enumerate()
                     .cycle()
                     .skip(retry.next_reference)
                     .take(self.endpoints.len())
-                    .find(|(_, peer)| {
-                        peer.validated.load(Ordering::SeqCst) && peer.breaker.would_allow()
-                    })
-                else {
-                    continue;
+                    .find(|(_, peer)| self.serves(peer) && peer.breaker.would_allow());
+                let reference = match peer {
+                    Some((index, reference)) => {
+                        retry.next_reference = (index + 1) % self.endpoints.len();
+                        reference.clone()
+                    }
+                    // Validated before, then its circuit opened, with no
+                    // peer to compare it with: the checks that need none
+                    // still tell another key.
+                    None if endpoint.validated.load(Ordering::SeqCst) => endpoint.clone(),
+                    // A quarantined endpoint is proven only against a peer.
+                    None => continue,
                 };
                 endpoint.validating.store(true, Ordering::SeqCst);
-                retry.next_reference = (index + 1) % self.endpoints.len();
-                reference.clone()
+                reference
             };
+            // The validation covers the circuit as it is now: one that
+            // opens while it runs needs another.
+            let opened = endpoint.breaker.times_opened();
             // The validator is *invoked* here (its attempt is accounted
             // synchronously); only the resulting future runs in the
             // background.
@@ -1031,11 +1148,8 @@ impl EndpointSet {
             let attempt = validator(bounded(reference, true), candidate.clone(), context.clone());
             let changed = self.capacity_changed.clone();
             let clock = self.clock.clone();
-            let cap = self
-                .config
-                .breaker
-                .open_max
-                .max(self.config.validation_interval);
+            let interval = self.config.validation_interval;
+            let cap = self.config.breaker.open_max.max(interval);
             // Retaining the handle bounds task ownership to this set. The
             // guard also restores the endpoint's state on task cancellation.
             let guard = ValidationGuard {
@@ -1089,6 +1203,8 @@ impl EndpointSet {
                 };
                 match result {
                     Ok(()) => {
+                        endpoint.revalidation.lock().delay = interval;
+                        endpoint.validated_through.store(opened, Ordering::SeqCst);
                         endpoint.validated.store(true, Ordering::SeqCst);
                         changed.notify_waiters();
                         tracing::info!("endpoint {:?} validated and admitted", endpoint.name);
@@ -1155,7 +1271,7 @@ impl EndpointSet {
                     .endpoints
                     .iter()
                     .filter_map(|endpoint| {
-                        if !endpoint.validated.load(Ordering::SeqCst) {
+                        if !self.serves(endpoint) {
                             return None;
                         }
                         if excluded.iter().any(|e| Arc::ptr_eq(e, endpoint)) {
@@ -1350,6 +1466,20 @@ impl EndpointSet {
             }
 
             self.promote_quarantined(context, caps);
+            // Validation excluded every endpoint validated before that has
+            // not broken the contract for this operation. A quarantined one
+            // is proven only against such a peer, so nothing is left that
+            // could serve this request, however long it waited.
+            let serving_left = self.endpoints.iter().any(|e| {
+                e.validated.load(Ordering::SeqCst)
+                    && !e.rejected.load(Ordering::SeqCst)
+                    && !contract_failed.iter().any(|f| Arc::ptr_eq(f, e))
+            });
+            if !serving_left {
+                return Err(CryptoError::ProviderFatal(
+                    "no endpoint is left to serve the volume's contract".into(),
+                ));
+            }
 
             // One pass: try each admissible endpoint once, failing over
             // between them. Endpoints that broke the contract for this
@@ -1419,7 +1549,7 @@ impl EndpointSet {
                         return Err(self.expire(last_error));
                     }
                     Ok(Ok(response)) => {
-                        probe.on_success();
+                        endpoint.served(probe.on_success());
                         return Ok(response);
                     }
                     Ok(Err(err)) => {
@@ -1430,13 +1560,14 @@ impl EndpointSet {
                             class @ (ErrorClass::Retryable
                             | ErrorClass::Throttled
                             | ErrorClass::EndpointFatal) => {
-                                if class == ErrorClass::EndpointFatal {
+                                let transition = if class == ErrorClass::EndpointFatal {
                                     // Unusable, not unlucky: open now so
                                     // later requests go to a peer (BUG-094).
-                                    probe.on_endpoint_fatal();
+                                    probe.on_endpoint_fatal()
                                 } else {
-                                    probe.on_failure();
-                                }
+                                    probe.on_failure()
+                                };
+                                endpoint.charge(self.clock.now(), &err, transition);
                                 record_failure(&mut last_error, err);
                                 if let Some(dl) = deadline {
                                     if self.clock.now() >= dl {
@@ -1463,7 +1594,7 @@ impl EndpointSet {
                                 // fault. Charge its breaker so routing stops
                                 // preferring it, and never send this
                                 // operation to it again (R5-005).
-                                probe.on_failure();
+                                endpoint.charge(self.clock.now(), &err, probe.on_failure());
                                 if !retry_safe {
                                     self.metrics
                                         .retries_refused_unsafe
@@ -1474,16 +1605,20 @@ impl EndpointSet {
                                 // Final only once every validated endpoint
                                 // has broken the contract for this operation
                                 // (a single endpoint included); quarantined
-                                // ones do not count. A peer that failed
-                                // transiently or whose circuit is cooling can
+                                // ones do not count, nor do ones excluded for
+                                // good. A peer that failed transiently, whose
+                                // circuit is cooling or that awaits its
+                                // validation after its circuit opened can
                                 // still serve, so the operation stays in the
                                 // backoff loop under the availability policy,
-                                // whatever order routing tried them in.
-                                // Endpoints are never unvalidated and only
-                                // this branch grows `contract_failed`, so no
-                                // later pass needs to check again.
+                                // whatever order routing tried them in. Only
+                                // this branch grows `contract_failed`, and a
+                                // pass that finds no endpoint left to serve
+                                // ends the operation, so no later pass needs
+                                // to check again.
                                 let peer_left = self.endpoints.iter().any(|e| {
                                     e.validated.load(Ordering::SeqCst)
+                                        && !e.rejected.load(Ordering::SeqCst)
                                         && !contract_failed.iter().any(|f| Arc::ptr_eq(f, e))
                                 });
                                 if !peer_left {

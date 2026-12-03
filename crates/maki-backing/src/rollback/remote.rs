@@ -283,26 +283,75 @@ impl Backing for Scope {
     }
 }
 
+/// The volume's backing root (`backing.root`), to write; `create` makes it
+/// if it is missing.
 fn remote_root(root: &Path, create: bool) -> io::Result<Arc<FileBacking>> {
-    open_root(root, create, false)
+    open_root(root, create, false, RootDirectory::Backing)
 }
 
-/// The snapshot root a restore copies from, through a read-only view: a
-/// restore only reads it, so it may be kept where nothing can change it.
-/// [`ReadOnlyRollbackBacking::open_remote`] reads a volume's root so too.
-pub(super) fn backup_root(root: &Path) -> io::Result<Arc<FileBacking>> {
-    open_root(root, false, true)
+/// An existing root through a read-only view, which creates nothing: the
+/// snapshot directory a restore copies from, which a restore only reads, so
+/// it may be kept where nothing can change it, or a volume's backing root,
+/// which [`ReadOnlyRollbackBacking::open_remote`] reads so.
+pub(super) fn backup_root(root: &Path, directory: RootDirectory) -> io::Result<Arc<FileBacking>> {
+    open_root(root, false, true, directory)
 }
 
-fn open_root(root: &Path, create: bool, read_only: bool) -> io::Result<Arc<FileBacking>> {
+/// Which directory [`open_root`] opens, as its refusals name it.
+#[derive(Clone, Copy)]
+pub(super) enum RootDirectory {
+    /// The volume's backing root, `backing.root`.
+    Backing,
+    /// A snapshot directory that a restore is given.
+    Snapshot,
+}
+
+impl RootDirectory {
+    fn configured(self) -> &'static configured::ConfiguredDirectory {
+        match self {
+            Self::Backing => &configured::BACKING_ROOT,
+            Self::Snapshot => &configured::SNAPSHOT_DIRECTORY,
+        }
+    }
+
+    /// The refusal of `root`, which exists and holds no format marker: what
+    /// an empty mount point holds.
+    fn no_marker(self, root: &Path) -> io::Error {
+        let named = self.configured().named(root);
+        let causes = match self {
+            Self::Backing => {
+                "either this is not the volume's backing root, or the filesystem that holds it \
+                 is not mounted, or a volume create did not complete here"
+            }
+            Self::Snapshot => {
+                "either this is not a directory that maki volume snapshot wrote, or the \
+                 filesystem that holds it is not mounted"
+            }
+        };
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{named} holds no remote rollback format marker ({MARKER}): {causes}"),
+        )
+    }
+}
+
+fn open_root(
+    root: &Path,
+    create: bool,
+    read_only: bool,
+    directory: RootDirectory,
+) -> io::Result<Arc<FileBacking>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "remote rollback backing requires Linux",
         ));
     }
-    if !create && !root.is_dir() {
-        return Err(missing());
+    // An existing root only: name one this process cannot open, with its
+    // path, the setting that names it and what to check, rather than the
+    // system's bare error. This opens it read-only and creates nothing.
+    if !create {
+        directory.configured().reachable(root)?;
     }
     let disk = Arc::new(if read_only {
         FileBacking::read_only(root)?
@@ -310,7 +359,13 @@ fn open_root(root: &Path, create: bool, read_only: bool) -> io::Result<Arc<FileB
         FileBacking::new(root)?
     });
     if !create {
-        let marker = disk.open(MARKER, false)?;
+        let marker = disk.open(MARKER, false).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                directory.no_marker(root)
+            } else {
+                error
+            }
+        })?;
         let mut bytes = vec![0; REMOTE_MAGIC.len()];
         if marker.len()? != bytes.len() as u64 {
             return Err(invalid("not a remote rollback backing"));
@@ -820,16 +875,18 @@ pub(super) fn load_generation(
     Err(storage_error.unwrap_or_else(no_witnessed_manifest))
 }
 
+/// Copy `manifest`'s pages from the `source` arena, each authenticated
+/// against the manifest, into a new arena in `target`, and publish the
+/// manifest (`bytes`) there.
 fn copy_generation(
-    source: Option<&dyn Backing>,
+    source: Option<&dyn BackingFile>,
     target: &dyn Backing,
     manifest: &Manifest,
     bytes: &[u8],
 ) -> io::Result<Arc<dyn BackingFile>> {
     let arena = target.open(ARENA, true)?;
     reserve_storage(target, arena.as_ref(), manifest.capacity)?;
-    if let Some(source) = source {
-        let old = source.open(ARENA, false)?;
+    if let Some(old) = source {
         let mut page = vec![0; PAGE as usize];
         for node in manifest.files.values() {
             for reference in node.pages.values() {
@@ -1031,6 +1088,7 @@ impl RollbackBacking {
         let target = scope(disk.clone(), &name)?;
         let disk_lock = crate::try_lock_volume(target.as_ref(), super::LOCK)?;
         let bytes = manifest.encode()?;
+        let source = source.map(|source| source.open(ARENA, false)).transpose()?;
         let arena = copy_generation(source.as_deref(), target.as_ref(), &manifest, &bytes)?;
         disk.sync_dir("")?;
         let descriptor = Descriptor {
@@ -1093,7 +1151,7 @@ impl RollbackBacking {
         // is read, as an exclusive lock did, without needing write access to
         // the snapshot. Everything read from it is authenticated against the
         // approved descriptor before it is used.
-        let backup = backup_root(source_root)?;
+        let backup = backup_root(source_root, RootDirectory::Snapshot)?;
         let _source_lock = backup.try_lock_shared(OPERATION_LOCK)?;
         let source_disk = scope(backup.clone(), &source.namespace)?;
         let (mut manifest, _) = load_generation(source_disk.as_ref(), source)?;
@@ -1172,24 +1230,37 @@ impl RollbackBacking {
             Witness::Local(_) => return Err(input("snapshot requires remote witness backing")),
         };
         let _source_guard = OperationGuard::acquire(source_root.as_ref())?;
-        let disk = remote_root(target, true)?;
-        let _target_guard = OperationGuard::acquire(disk.as_ref())?;
-        let _enrollment = disk.try_lock(super::ENROLL_LOCK)?;
-        initialize_remote_root(disk.as_ref(), None)?;
-        disk.create_dir_all(&descriptor.namespace)?;
-        disk.sync_dir("")?;
-        let scope = scope(disk.clone(), &descriptor.namespace)?;
-        let bytes = state.committed.encode()?;
-        copy_generation(
-            Some(state.disk.as_ref()),
-            scope.as_ref(),
-            &state.committed,
-            &bytes,
-        )?;
-        disk.sync_dir("")?;
+        let source = state.disk.open(ARENA, false)?;
+        write_snapshot(target, &descriptor, &state.committed, source.as_ref())?;
         state.check()?;
         Ok(descriptor)
     }
+}
+
+/// Copy the generation `descriptor` names, `manifest`, from the `source`
+/// arena into the snapshot root `target`, which is created if it is missing
+/// and must otherwise be empty, into the namespace the descriptor names.
+/// Every page is authenticated against the manifest before it is written,
+/// and the copy is durable when this returns. The caller keeps every
+/// operation that changes the source's root out meanwhile, and checks that
+/// the authority still selects the generation once it returns.
+pub(super) fn write_snapshot(
+    target: &Path,
+    descriptor: &Descriptor,
+    manifest: &Manifest,
+    source: &dyn BackingFile,
+) -> io::Result<()> {
+    let disk = remote_root(target, true)?;
+    let _target_guard = OperationGuard::acquire(disk.as_ref())?;
+    let _enrollment = disk.try_lock(super::ENROLL_LOCK)?;
+    initialize_remote_root(disk.as_ref(), None)?;
+    disk.create_dir_all(&descriptor.namespace)?;
+    disk.sync_dir("")?;
+    let scope = scope(disk.clone(), &descriptor.namespace)?;
+    let bytes = manifest.encode()?;
+    copy_generation(Some(source), scope.as_ref(), manifest, &bytes)?;
+    disk.sync_dir("")?;
+    Ok(())
 }
 
 #[cfg(test)]

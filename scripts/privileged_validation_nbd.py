@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import stat
 import struct
@@ -31,6 +32,32 @@ import sys
 SYSFS = Path("/sys/block")
 # Where maki-attach keeps its attach records.
 ATTACH_STATE = Path("/run/maki-attach")
+# Seconds to wait for maki-attach's attach lock: every maki-attach on the host
+# takes it, and the runner's cleanup must not wait behind a stuck one forever.
+LOCK_TIMEOUT = 300.0
+# Seconds each LVM command may take while it holds that lock. A command that
+# waits interruptibly (on LVM's own locks or on udev) is killed then; one in an
+# uninterruptible wait on the device outlives its kill, and subprocess.run
+# waits for it to end.
+LVM_TIMEOUT = 120.0
+
+
+def lock_in_turn(descriptor, seconds):
+    """flock(LOCK_EX) on `descriptor`, given up with TimeoutError after
+    `seconds`. The request blocks, so it keeps its place in the kernel's queue
+    of waiters, which a LOCK_NB request repeated between sleeps loses to every
+    helper that queues meanwhile (AUD-143); a timer signal interrupts it."""
+    def expired(signum, frame):
+        raise TimeoutError(f"the attach lock was not granted within {seconds:g} s")
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
 
 
 @contextlib.contextmanager
@@ -65,7 +92,7 @@ def attach_lock(root=Path("/"), owner=0):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or
                 info.st_mode & 0o077 or info.st_nlink != 1):
             raise RuntimeError("attach lock must be a private root-owned file with one link")
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_in_turn(lock, LOCK_TIMEOUT)
         yield
     finally:
         for descriptor in reversed(descriptors):
@@ -260,12 +287,14 @@ def execute(args):
         command = commands[args.action]
         if command is None:
             return 0
-        result = subprocess.run(command)
+        # The helper's nbd-disconnect bounds its own wait.
+        bound = {} if args.action == "disconnect" else {"timeout": LVM_TIMEOUT}
+        result = subprocess.run(command, **bound)
         if result.returncode and args.action == "remove-lv":
             # lvcreate or lvremove can fail with the validation VG already empty.
             # Confirm that state under the ownership lock before releasing lower layers.
             count = subprocess.run(["vgs", "--noheadings", "-o", "lv_count", args.vg],
-                                   stdout=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, text=True, timeout=LVM_TIMEOUT)
             if count.returncode == 0 and count.stdout.strip() == "0":
                 return 0
         if result.returncode == 0 and args.action == "disconnect" and backend(target) is not None:
@@ -311,7 +340,7 @@ def main(argv=None):
         parser.error("LVM cleanup requires the validation LV name")
     try:
         return execute(args)
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"validation NBD operation refused: {error}", file=sys.stderr)
         return 1
 

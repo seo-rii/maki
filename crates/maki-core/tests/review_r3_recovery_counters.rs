@@ -347,6 +347,47 @@ fn roll_refuses_exhausted_index_before_sealing_or_creating_a_segment() {
     assert_eq!(volume.journal_durable_sequence(), 1);
 }
 
+/// A request's reservation refuses on the counters of every append it would
+/// make, including the segments it would roll into, before it reserves or
+/// syncs any slot; a request the counters allow still reserves.
+#[test]
+fn request_reservation_refuses_exhausted_counters_before_touching_storage() {
+    let refuse = |fixture: &Fixture, volume: &mut Volume, writes: &[(u64, usize)]| {
+        let mutations = fixture.observe_mutations();
+        let result = catch_unwind(AssertUnwindSafe(|| volume.reserve_writes(writes)));
+        fixture.backing.set_fault_hook(None);
+        let operations = mutations.lock().unwrap();
+        assert!(
+            matches!(result, Ok(Err(CoreError::Corrupt(_)))),
+            "{result:?}; operations={operations:?}"
+        );
+        assert!(operations.is_empty(), "{operations:?}");
+    };
+
+    // One sequence is left: a two-record request is refused.
+    let fixture = Fixture::new(u64::MAX - 2);
+    let mut volume = Volume::recover(fixture.backing.clone(), VolumeOptions::default()).unwrap();
+    refuse(&fixture, &mut volume, &[(0, 540), (1, 540)]);
+    volume.reserve_writes(&[(0, 540)]).unwrap();
+    assert_eq!(volume.write_ct(0, &[42; 540], true).unwrap(), u64::MAX - 1);
+
+    // One segment index is left and each segment holds one record: the
+    // second record's roll would need the last index.
+    let fixture = Fixture::new(0);
+    fixture.segment(u64::MAX - 2, 1, &[]);
+    let mut volume = Volume::recover(
+        fixture.backing.clone(),
+        VolumeOptions {
+            journal_segment_size: 48 + 32 + 540,
+        },
+    )
+    .unwrap();
+    refuse(&fixture, &mut volume, &[(0, 540), (1, 540)]);
+    volume.reserve_writes(&[(0, 540)]).unwrap();
+    assert_eq!(volume.write_ct(0, &[42; 540], false).unwrap(), 1);
+    assert_eq!(volume.journal_appended_sequence(), 1);
+}
+
 // A resumed writer starts with no active segment: its first append needs a
 // sequence for the record and an index for the segment it opens, and the
 // writer refuses `u64::MAX` as either. A recovered horizon or index that

@@ -410,9 +410,11 @@ namespace, no operation guard. It takes the locks that keep a writer out
 shared, and never creates them: `rollback.lock` and the witness directory's
 `witness.lock`, which a writer holds while the volume is attached, or with a
 remote witness the root's `remote.operation.lock`, which attach (while it
-opens the backing), takeover, restore, snapshot and GC hold, and the current
-namespace's `rollback.lock`, which its writer holds. It holds them before it
-reads anything in either directory, apart from a remote root's format marker.
+opens the backing), takeover, restore and GC hold, and the current
+namespace's `rollback.lock`, which its writer holds (`maki volume snapshot`
+reads the volume it copies through this view too, and takes both shared). It
+holds them before it reads anything in either directory, apart from a remote
+root's format marker.
 So, unlike on a plain backing, the fast check and `volume inspect` take a lock
 too:
 
@@ -444,13 +446,14 @@ too:
   names the namespace the snapshot copied, the refusal is `… is missing, and
   a read-only open cannot create it`, with the warning above: the snapshot
   copies the current generation into a namespace of the same name without
-  the `rollback.lock` that a writer's namespace holds. Do not attach that
-  configuration or run `maki volume snapshot` with it: either opens the
-  destination to write, which claims a writer at the authority and forks the
-  current generation inside the snapshot directory, which then holds the
-  volume. Attach, `check`, `volume inspect`, `volume snapshot`, `volume
-  takeover` and `volume gc` with the volume's own configuration then refuse
-  its own root as one that does not hold the authority's current generation;
+  the `rollback.lock` that a writer's namespace holds, and `maki volume
+  snapshot` with that configuration is refused the same way. Do not attach
+  that configuration: attach opens the destination to write, which claims a
+  writer at the authority and forks the current generation inside the
+  snapshot directory, which then holds the volume. Attach, `check`, `volume
+  inspect`, `volume snapshot`, `volume takeover` and `volume gc` with the
+  volume's own configuration then refuse its own root as one that does not
+  hold the authority's current generation;
   `maki volume restore` does not, since the root's `remote.enrollment`
   identifies it (a root without that binding, such as an activated root an
   older release wrote, is refused by restore too, and this way back is
@@ -542,6 +545,14 @@ Consequences for operations:
   to a workload. If the wrong key was used on an empty volume, delete and
   recreate the volume rather than trying to re-bind it.
 - Key rotation is a migration (new volume, copy data), not a config change.
+- A remote endpoint that returns from an outage (its circuit opened) checks
+  the canary again, with its self-test and, when a validated peer serves,
+  the cross-endpoint check, before it takes a volume request; one that came
+  back with another key is excluded until the daemon restarts, and with no
+  endpoint left the volume's requests fail. A provider that changes its key
+  while its circuit stays closed is caught only at the next attach, after
+  writes it acknowledged under that key: change a provider's key only with
+  the volume detached.
 - A volume written before canaries existed is bound on its next attach after
   one existing unit is decrypted with an integrity-capable provider
   (`local-aes-gcm-siv`, or a remote provider declaring integrity). Such a
@@ -833,8 +844,9 @@ partitions, compares independently probed PV identifiers with the complete VG
 report, and limits activation to those devices and the discovered VG UUID.
 It refuses incomplete or foreign membership, duplicate PV labels, existing
 holders, overlapping PV regions, blank or unclassified candidates, shared VGs,
-nonempty VG system IDs, and cachevol layouts. This requires compatible LVM2
-report and scoped activation options.
+nonempty VG system IDs, cachevol layouts, and thin, VDO and classic snapshot
+LVs, whose name-layered mappings it could not verify after activation. This
+requires compatible LVM2 report and scoped activation options.
 When `[lvm_identity]` is present, attach additionally requires the observed PV
 set and VG/target-LV UUIDs to equal the administrator pins before activation.
 Those pins become part of the trusted record. Recovery does not read LVM
@@ -883,7 +895,14 @@ Execution (Linux, root) then:
    in the helper's mount namespace, and devices that another volume's
    attachment record names. Unreadable or inconsistent observations
    refuse allocation; the helper checks the selected device again before
-   connecting it;
+   connecting it. It chooses among the devices the `nbd` module created when
+   it was loaded, `nbds_max` of them (16 unless set): when every one is
+   connected, in use or recorded, the attach fails with "no free /dev/nbdN
+   device", which names `nbds_max`. A host that attaches more volumes, or
+   shares its NBD devices with other users, sets the parameter (for example
+   `options nbd nbds_max=64` in `/etc/modprobe.d/nbd.conf`); it takes effect
+   when the module is next loaded, after a reboot or once no device is
+   connected;
 2. records the requested attachment and a random connection identifier before
    connecting NBD, then connects with the configured block size, waits until
    the device reports a size, and verifies its kernel backend identifier. An
@@ -903,11 +922,24 @@ Execution (Linux, root) then:
    state, the sentinel, and a read/write probe (the mount root belongs to the
    workload: the sentinel is opened without following symlinks and read to a
    4 KiB bound, the probe file is created exclusively under an unpredictable
-   name, so nothing planted there can make root overwrite or block);
+   name, so nothing planted there can make root overwrite or block). A
+   failed probe names its cause (`read/write probe failed: No space left on
+   device (os error 28)`); a filesystem without a free block cannot pass it,
+   see [a full filesystem](#a-full-filesystem-cannot-be-attached);
 5. on any failure rolls back the executed steps in reverse (umount, VG
    deactivate, NBD disconnect — a device that connected but never became
    ready is disconnected too, only if its recorded backend identity still
    matches) and exits non-zero, reporting rollback steps that themselves failed.
+
+Only an attach rolls back. A detach or grow whose step fails exits non-zero
+with that step's error and keeps the record; the next run observes the
+attachment again and resumes. A step whose command fails is reported with its
+exit status and what the command wrote to stderr (`step "umount /srv/pg"
+failed with status 32: umount: /srv/pg: target is busy.`), and so are the
+scoped LVM commands, the LVM report and label probes of the preflight, which
+refuse any warning, and the `dmsetup remove` of cleanup. The text is cut to
+its last 512 bytes and printed as one line of printable ASCII: line breaks
+become ` | `, and every other byte that is not printable ASCII becomes `?`.
 
 Attachment records live in `/run/maki-attach/<volume>.nbd`, under a
 `root:root` 0700 directory. Records are bounded, private, single-link regular
@@ -1077,7 +1109,12 @@ root, so deleting or rewriting it must not be able to block cleanup (attach and
 `verify` still require it). A different mount or backend,
 unreadable observations, remaining device holders (including partition
 holders), and direct mounts of the NBD device or its partitions block unsafe
-deactivation or disconnect.
+deactivation or disconnect. A block device that goes, or is not complete yet,
+while an observation walks `/sys/class/block` (a partition the kernel drops
+once the disk is disconnected, any device-mapper device created or removed on
+the host) only means the listing changed: the helper makes the observation again,
+three times in all, and only an attribute still missing at the third is an
+unreadable observation. Its error names the path it could not read.
 
 If attach stopped after verified activation but before publishing the complete
 mapping proof, normal detach may use the saved recovery intent only while its
@@ -1125,15 +1162,6 @@ example `packaging/examples/maki-workload.service.d/10-maki.conf`, replace `pg`
 with the volume name, and adapt it below the real workload unit. Its essential
 contract is:
 
-The gate proves current kernel identity, mapping and mount topology, including
-a read-write mount with `nosuid` and `nodev`; a volume mounted before that rule
-(or remounted without it) fails the gate until it is reattached. It does not
-perform data I/O or test nbdkit process liveness. In the qualified crash run it
-still returned success immediately after nbdkit was killed because the kernel
-NBD connection and mapping remained. The lifecycle must react to daemon failure
-and complete cleanup/restart rather than treating `verify` alone as a health
-probe.
-
 ```ini
 [Unit]
 BindsTo=maki-attach@pg.service
@@ -1175,6 +1203,15 @@ and sandbox on the target host. A host check cannot establish which
 filesystem an existing container's bind mount exposes; stop and recreate those
 bindings through the workload recovery procedure. See the
 [gate's checks and limits](storage-recovery.md#checking-storage-before-each-workload-start).
+
+The gate proves current kernel identity, mapping and mount topology, including
+a read-write mount with `nosuid` and `nodev`; a volume mounted before that rule
+(or remounted without it) fails the gate until it is reattached. It does not
+perform data I/O or test nbdkit process liveness. In the qualified crash run it
+still returned success immediately after nbdkit was killed because the kernel
+NBD connection and mapping remained. The lifecycle must react to daemon failure
+and complete cleanup/restart rather than treating `verify` alone as a health
+probe.
 
 Enable the workload so its `RequiredBy=` link is installed, then enable and
 start the lifecycle target:
@@ -1445,6 +1482,80 @@ device, stop and preserve the host state for diagnosis. A reboot also ends
 this state: the mappings, the kernel connection and the record under `/run`
 do not survive it.
 
+### A full filesystem cannot be attached
+
+The last attach step writes, syncs and reads back a probe file in the root of
+the mounted filesystem (SPEC §39). XFS keeps no blocks back for root, so once
+the workload has filled the filesystem to its last block (or to a quota that
+covers its root directory) the probe cannot create its file, the attach rolls
+back, and every start of `maki-attach@pg.service` fails, up to its start
+limit, with an error that contains
+
+```text
+secure mount validation failed: read/write probe failed: No space left on device (os error 28); the filesystem has no room for the probe file, which XFS refuses root too: see "A full filesystem cannot be attached" in the operations guide
+```
+
+`maki-attach grow` needs a live attachment, so it cannot make room either. One
+free block is enough. Stop the lifecycle as in the maintenance procedure above
+and start only the daemon:
+
+```bash
+systemctl mask --runtime maki-recover@pg.service &&
+    systemctl stop maki-recover@pg.service &&
+    systemctl stop maki-workload@pg.target &&
+    systemctl start maki@pg.service
+```
+
+Then, in one interactive root shell that holds the helper's attach lock for
+the whole procedure, as [provisioning](getting-started/first-volume.md) does,
+connect the volume by hand and mount it on a private directory. Take the
+socket, block size, VG, LV and `[lvm_identity]` VG UUID from
+`/etc/maki/attach/pg.toml` (the values below are the defaults), choose a
+device that shows no connection (`maki-attach nbd-connect` refuses one that
+does, or that an attach record names), and stop at the first command that
+fails or check that does not hold:
+
+```bash
+dev=/dev/nbd0 socket=/run/maki/pg/nbd.sock block_size=4096
+vg=vg_maki_pg lv=data vg_uuid=<the vg_uuid of [lvm_identity]>
+id="maki-maintenance-$(cat /proc/sys/kernel/random/uuid)"
+export LVM_SUPPRESS_FD_WARNINGS=1
+exec 9>>/run/maki-attach/attach.lock
+flock -n 9      # fails while a maki-attach command runs; try again later
+maki-attach nbd-connect --nbd-device "$dev" --socket "$socket" \
+    --block-size "$block_size" --identifier "$id" 9>&-
+vgs --readonly --devices "$dev" --noheadings -o vg_uuid "$vg"  # must print $vg_uuid
+vgchange --devices "$dev" --activate y "$vg"
+lv_device=$(readlink -e "/dev/$vg/$lv")
+ls -A "/sys/class/block/${lv_device##*/}/slaves"  # must print only ${dev#/dev/}
+install -d -m 0700 -o root -g root /root/maki-pg-full
+mount -t xfs -o noatime,nosuid,nodev "$lv_device" /root/maki-pg-full
+```
+
+Make room: remove files the workload can do without, or, when the VG has free
+extents, extend the LV and the filesystem
+(`lvextend --devices "$dev" -L +1G "$vg/$lv"`, then
+`xfs_growfs /root/maki-pg-full`). Then undo the steps in reverse, release the
+lock, and restart the lifecycle:
+
+```bash
+umount /root/maki-pg-full
+vgchange --devices "$dev" --activate n "$vg"
+maki-attach nbd-disconnect --nbd-device "$dev" --identifier "$id" 9>&-
+exec 9>&-
+systemctl stop maki@pg.service &&
+    systemctl reset-failed maki-attach@pg.service &&
+    systemctl unmask --runtime maki-recover@pg.service &&
+    systemctl start maki-workload@pg.target
+```
+
+Naming the VG makes a deactivation that does not find it fail instead of
+succeeding without effect. If `nbd-disconnect` reports that something still
+holds the device open, run it again once nothing does, before you release the
+lock. Leave enough free space for the workload to start, or the next fill
+ends the same way. This procedure has not been qualified on the installed
+stack.
+
 ### Retry a failed planned stop
 
 Keep the recovery coordinator masked as above and every registered workload
@@ -1612,13 +1723,20 @@ fields must not be interpreted as current readiness or zero counters; see
 (`maki_active_callbacks`, `maki_plaintext_bytes`), ciphertext held in memory,
 the crypto submission queue and inflight batches and bytes, per-endpoint
 inflight work, crypto latency (`_sum`/`_count`), retries, retry-budget tokens,
-circuit state (0 closed, 1 open, 2 half-open), failover count, journal size and
+circuit state (0 closed, 1 open, 2 half-open) and how often each circuit
+opened (`maki_circuit_opened_total`, which also counts a circuit that opened
+and closed again between two scrapes), failover count, journal size and
 sequences, journal sync failures (`maki_journal_sync_failures_total`,
 `maki_journal_writeback_uncertain`), checkpoint lag, FLUSH and FUA latency
 (`_sum`/`_count`/`_max`), cache hits and misses, backing free space, and volume
 state. Per-endpoint values are objects keyed by endpoint name (empty for local
-providers). Actual Engine requests and retained admission slots are separate:
-`maki_active_requests` counts public calls, while `maki_admission_slots` and its
+providers). `maki status` lists each endpoint under `crypto.endpoints` with its
+circuit, `circuit_opened_total`, validation, inflight RPCs, retry-budget tokens
+and `last_failure`: the class, text (cut to 96 bytes of JSON) and age in
+milliseconds of the last error that counted against its circuit, kept after the
+endpoint recovers, or `null` when it has none. Actual Engine requests and
+retained admission slots are separate: `maki_active_requests` counts public
+calls, while `maki_admission_slots` and its
 legacy alias `maki_active_callbacks` count resource permits. Complete request
 latencies and success/error/cancellation totals include resource waits and
 unsuccessful outcomes; explicit journal-sync time is separate. See

@@ -25,6 +25,10 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 const UNIT: usize = 512;
+/// The provider's request timeout: long, so that an answer that waited for
+/// it stands apart from one that did not by far more than any load on the
+/// host could add.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug)]
 enum Reply {
@@ -121,7 +125,7 @@ fn provider(url: String) -> WsCryptoProvider {
             context_binding: Capability::Absent,
             replay_protection: Capability::Absent,
         },
-        timeout: Duration::from_secs(5),
+        timeout: TIMEOUT,
         max_frame_bytes: 4096,
         tls: None,
     })
@@ -154,7 +158,7 @@ async fn a_frame_that_breaks_the_response_contract_fails_at_once() {
             "{reply:?}: {result:?}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < TIMEOUT / 3,
             "{reply:?}: waited {:?} for a peer that had already answered",
             started.elapsed()
         );

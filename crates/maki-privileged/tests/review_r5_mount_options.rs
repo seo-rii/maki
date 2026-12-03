@@ -16,7 +16,7 @@ fn observation(options: &[&str]) -> MountObservation {
         fs_uuid: None,
         sentinel_volume_uuid: None,
         nbd_connected: true,
-        rw_probe_ok: false,
+        rw_probe: Err("probe failed".into()),
         backing_devices: vec!["/dev/nbd0".into()],
         mount_options: options.iter().map(|o| o.to_string()).collect(),
     }
