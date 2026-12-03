@@ -54,7 +54,8 @@ pub enum HttpFieldSource {
     CompatibilityId,
     /// The volume's on-disk format version: an unsigned JSON integer.
     FormatVersion,
-    /// The item's position within its request: an unsigned JSON integer.
+    /// The item's position within its request: an unsigned JSON integer,
+    /// always 0 in a per-item request, which carries one item.
     BatchIndex,
 }
 

@@ -229,8 +229,12 @@ proof requirement. Recovered sequence/index bookkeeping also accounts for proof
 metadata that can outlive the segment it names.
 
 A failed append can leave bytes beyond the last accepted record. The writer
-retains a cleanup flag until truncation and synchronization succeed, including
-when the next operation is a shorter write, FLUSH, or segment roll.
+truncates them before it appends, flushes or rolls, and seals a segment only
+after a synchronization that covers the truncation has succeeded. A cleanup
+flag tracks the torn tail until a complete record replaces it, including when
+that record is shorter than the failed write; from then on the record's own
+pending synchronization carries the truncation, and a failed synchronization
+reasserts the length before its retry.
 
 After a journal writeback error, a plain fsync retry may leave clean but
 unpersisted page-cache bytes behind. The writer re-reads and rewrites its
@@ -521,6 +525,16 @@ endpoints were tried in: under `stall` it stays pending, and under
 breakers, endpoint limits, and global byte and request semaphores prevent a
 failing provider from causing unbounded work.
 
+An endpoint's retry budget is earned by first attempts and spent by repeat
+attempts on that endpoint, with the minimum probe rate as the floor. A long
+outage empties it, since the half-open probes are repeats, and operations
+stalled through the outage have no first attempt left to earn with: they would
+resume one per probe interval after the endpoint recovered. When the endpoint's
+circuit closes, its bucket is therefore filled to `burst`, and until the next
+failure charged to it, a retry that spent a token and succeeded returns it, so
+the budget limits only retries that fail. A `retry_ratio` of 0 earns no tokens
+and is not filled: its retries stay at the minimum probe rate.
+
 A provider that is not retry-safe is sent each request at most once: after an
 attempt that may have reached the endpoint fails, the dispatcher neither
 retries nor fails over, under either availability policy. An attempt that
@@ -529,8 +543,10 @@ sent (`CryptoError::not_sent`, which keeps its class and breaker charge) only
 where they can prove that no request byte was written: HTTP for reqwest
 connect errors (TCP connect or TLS handshake), gRPC for failures and timeouts
 before the request is handed to tonic on an established connection, and
-WebSocket for failures before the request frame reaches an upgraded
-connection (TCP, TLS, the upgrade, the send queue or the attempt timeout).
+WebSocket for failures before the writer of an upgraded connection takes the
+request frame from its send queue (TCP, TLS, the upgrade, the send queue, or
+the attempt timeout or a lost connection while the frame still waits behind
+another; the request erases a frame the writer has not taken).
 The dispatcher fails such a request over and, under the availability policy,
 retries it like a request not yet sent. The mark describes the whole call: it
 is dropped once any attempt, an earlier chunk of the dispatch, an earlier

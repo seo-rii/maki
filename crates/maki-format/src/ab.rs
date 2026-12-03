@@ -291,12 +291,15 @@ impl AbStore {
         Ok((selected, copies))
     }
 
+    /// The side a store overwrites. On a generation tie, which no store
+    /// produces, it is B: `load` selects A then, and the copy the volume
+    /// runs on must be the one preserved, never the one replaced.
     fn target_for(&self, ga: Option<u64>, gb: Option<u64>) -> &str {
         match (ga, gb) {
             (None, _) => &self.a,
             (_, None) => &self.b,
             (Some(ga), Some(gb)) => {
-                if ga <= gb {
+                if ga < gb {
                     &self.a
                 } else {
                     &self.b
@@ -337,9 +340,10 @@ impl AbStore {
 
     /// The side the *next* store will overwrite: a side that does not hold
     /// a valid record *of type `T`* first (whatever its raw generation says),
-    /// otherwise the older one. Choosing by raw generation alone would let a
-    /// CRC-valid but undecodable side (wrong type, newer version, damaged
-    /// payload) count as "newest" and the only loadable copy be overwritten.
+    /// otherwise the older one, and B when both have the same generation.
+    /// Choosing by raw generation alone would let a CRC-valid but
+    /// undecodable side (wrong type, newer version, damaged payload) count
+    /// as "newest" and the only loadable copy be overwritten.
     /// This only selects a path; `store` establishes the preserved side's
     /// durability before overwriting the selected target.
     pub fn next_target_path<T: AbRecord>(

@@ -360,13 +360,16 @@ Stream 9 is the public upstream of RHEL 9. It installs its tools from BaseOS
 and AppStream, plus `nbdkit-devel` from CRB for the ABI header, without EPEL:
 `nbdkit-server` and `nbdkit-basic-plugins` rather than the `nbdkit`
 metapackage the [RHEL guide](getting-started/installation-rhel.md#selinux)
-warns about, and the kernel UAPI headers. It builds the four packaged
-artifacts in release mode against glibc 2.34; runs `review_abi.rs` against
+warns about, and the kernel UAPI headers. It runs `review_abi.rs` against
 EL9's `nbdkit-plugin.h`; runs the `maki-privileged`, `maki-attach` and
 `maki-nbdkit` suites through `run_cargo_tests.py` with `--no-fail-fast`, so
 the native tests load Maki's plugin into EL9's nbdkit 1.38; and runs
-`scripts/test_rpm_package.py`. It then builds the real RPM, requires that it
-depends on glibc and on `GLIBC_2.34` symbols, installs it with dnf (its
+`scripts/test_rpm_package.py`. It builds no release binaries and no package
+of its own: it waits for the `el9-package` job (below) and installs the RPM
+that job built, the one the EL9 guests install, after checking it against
+its `SHA256SUMS` and its `source-revision` against the commit, so the job
+is skipped when the package build fails. It requires that the RPM depends on
+glibc and on `GLIBC_2.34` symbols, installs it with dnf (its
 `Requires` bring lvm2, xfsprogs and kmod; the metapackage and
 `nbdkit-selinux` must stay absent), requires each of the package's three
 user and group provides once, checks its files and units (`rpm -V`,
@@ -397,8 +400,9 @@ a qcow2 overlay on the runner's disk. The `debian12-package` job builds the
 Debian package from the commit in a `debian:12` container, against bookworm's
 glibc and with `dpkg-shlibdeps`, as the release workflow does; `el9-package`
 builds the RPM in the CentOS Stream 9 container the release workflow builds
-the published RPM in. Both use version `0.0.0~ci` and upload the package with
-its `source-revision` and `SHA256SUMS`.
+the published RPM in, and the `rhel9` job installs that RPM too. Both use
+version `0.0.0~ci` and upload the package with its `source-revision` and
+`SHA256SUMS`.
 
 `debian12-guest` and `el9-guest` then each run two suites, `guides` and
 `runner`, in a guest booted fresh for each. `scripts/booted-host-validation.py`
@@ -533,6 +537,19 @@ The current vendored pin is 0.23.46, which includes the subsequent
 `RUSTSEC-2026-0346` through `RUSTSEC-2026-0349` fixes while retaining the local
 plaintext-erasure patch and its allocator-observed regressions.
 
+A root that upstream drops from the compiled-in `webpki-roots` set carries no
+advisory, so the audit never moves that pin. Dependabot
+([`.github/dependabot.yml`](../.github/dependabot.yml)) proposes each new
+`webpki-roots` release for the workspace lockfile weekly; the standalone
+vendor lockfiles follow it by hand (their hashes are in
+`vendor/patches.json`). The unit test
+`the_compiled_in_root_set_is_the_reviewed_one`
+(`crates/maki-crypto-http/src/trust_tests.rs`) pins the number of compiled-in
+roots and a fingerprint of their subjects, keys and name constraints, so an
+update that adds, drops or replaces one fails until the set is reviewed,
+and `scripts/test_debian_package.py` fails until
+`packaging/debian/copyright` is regenerated with the new version.
+
 The scheduled `nightly-gates` job runs:
 
 | Test identifier | Workload |
@@ -615,14 +632,15 @@ MAKI_ETCD_BIN=/opt/etcd-v3.6/etcd MAKI_WITNESS_BIN=$PWD/target/release/maki-witn
   --test etcd_ha -- --ignored --test-threads=1 --nocapture
 ```
 
-The `nightly-gates` job also builds the Linux cdylib, verifies the global
-`plugin_init` symbol,
-installs `nbdkit-plugin-dev` and runs `review_abi.rs`, which compiles a C probe
-against the distribution's `nbdkit-plugin.h` and compares every field offset
-and `NBDKIT_*` constant the shim depends on. The same test runs under WSL
-when the header is installed there, and skips with a message otherwise,
-unless `MAKI_TEST_REQUIRE_NBD_HEADERS=1` (set in CI) makes a missing header
-or C compiler a failure.
+The `nightly-gates` job also builds the Linux cdylib and verifies the global
+`plugin_init` symbol. `review_abi.rs` compiles a C probe against the
+distribution's `nbdkit-plugin.h` and compares every field offset and
+`NBDKIT_*` constant the shim depends on; it runs on every change, against
+Ubuntu's header in the Linux workspace suites and against EL9's in the
+`rhel9` job. The same test runs under WSL when the header is installed
+there, and skips with a message otherwise, unless
+`MAKI_TEST_REQUIRE_NBD_HEADERS=1` (set in CI) makes a missing header or C
+compiler a failure.
 
 The last step of the `nightly-gates` job builds `maki` alone in release mode
 and requires `maki volume create` to refuse a configuration with
@@ -975,7 +993,7 @@ recorded in [local validation runs](qualification/local-validation-runs-2026-09.
 
 | Component | Purpose |
 |---|---|
-| `ReferenceBlockModel` | Oracle for acknowledged, durable, and crash-possible data |
+| `ReferenceBlockModel` | Oracle for acknowledged, durable, and crash-possible data. A write that returned an error (`write_failed`) may show live until a newer write to its unit is acknowledged, and after a crash until a newer one is durable; a live read is checked with `observe_live`. A crash is declared with `crash()` before each unit's observation is adopted with `crash_adopt`, which refuses to run otherwise; a unit left unadopted (it read as EIO) keeps every value it could hold, so a later FLUSH never makes a write recovery may have dropped required |
 | `CrashableBacking` | Samples unsynchronized operations, retains namespace dependencies, and can model tearing. Failure semantics follow Linux writeback: a failed `sync_data` marks its dirty operations clean with *unknown* persistence (the page cache keeps showing them, a retried sync writes nothing, a later power loss may keep any of them, whole or torn, and the worst-case crash loses them), a successful sync writes back every page a dirty write touched as a whole 4 KiB cached page, and the partial-write hook makes a `write_at` persist a prefix before failing. A power loss kills every process: file and lock handles opened before it are dead, and so is every process view started before it (`CrashableBacking::process()`), whose `Backing` operations (open, create, remove, rename, list, `sync_dir`, `try_lock`, ...) then fail with an I/O error and change nothing. Tests start the code under test on a view, one per process (`Volume::recover(backing.process(), ...)`, `Engine::attach(backing.process(), ...)`, an adapter built on one), so a volume, engine or checkpoint worker still alive at a crash cannot create or sync files afterwards; the backing the test created is never killed and is what the test itself inspects and damages. Its namespace refuses what Linux `FileBacking` refuses (a missing or non-directory parent; a directory name opened, locked, renamed over or removed as a file), checked by the table `MemBacking` and `FileBacking` also run (`maki-backing/tests/common/namespace_parity.rs`) |
 | `FakeCryptoProvider` | Deterministic crypto, latency, errors, and malformed provider responses. Refuses a batch over its declared `max_items` or `max_bytes` (plaintext bytes; one unit per decrypt item) with `NonRetryableRequest`, as a vendor endpoint would. With integrity off it behaves like an unauthenticated cipher: any ciphertext of the right length decrypts (to garbage when damaged) and only a wrong length is refused |
 | `ManualClock` | Deterministic retry, timeout, cache TTL, and breaker timing. Sleepers due in one `advance` are woken by deadline, then in creation order |
@@ -1025,7 +1043,7 @@ packaged configuration without installing services or creating users.
 | LVM scope of detach and grow | `maki-privileged/src/review_lvm_device_scope.rs`: an LVM model in the same simulated kernel resolves VG names over the volumes' NBD exports and another disk whose inactive VG carries pg's name, on hosts whose LVM scan includes or leaves out the NBD devices. Grow, detach, cleanup (also after the daemon died, through its fallback) and recovery act only on the recorded VG; the commands built from a proof, an intent, pins or an old record carry its devices, and its VG UUID in the deactivation where the record names one (`lvextend` takes no selection). The command forms were also run against LVM 2.03.16 on loop devices without device-mapper; no activation, NBD or real attachment is involved |
 | Golden vectors for every record | `maki-format/tests/review_golden_vectors.rs`: the allocation map, shard catalog, checkpoint state, durable proof, segment and journal record headers and the v2 and v3 superblock envelopes, each also assembled byte by byte from its documented layout and read back, and an inventory that fails for a record magic without a vector or a vector without a record; maki-backing's inline vectors for a populated manifest, a witness state with a descriptor and the local marker with a manifest slot |
 | Documented configurations | `maki-format/tests/review_docs_config_examples.rs`: every complete volume configuration in README.md, SPEC.md, docs/ (without the dated reports), examples/ and packaging/ passes `parse_config` and `validate` as written, every fragment loads merged into the quick-start example, blocks of another schema are listed, and the configuration guide names exactly the byte keys that take only plain integers |
-| Documents against their sources | `scripts/test_docs_accuracy_validation.py`: the refusals the rollback guide quotes for an interrupted creation are the strings maki-backing returns, and the guide tells the refusal of a claimed remote authority from the backing check that follows it; the `MAKI_LOG` fallback warning is described as both sinks print it, with a reason and never the value; the tier table above says where formatting runs; SPEC §11 lists every `packaging/` directory and the README names both package builders; no page says there is no tagged release; and in the guides sudo, which neither package depends on, never selects a user, wherever the option stands among its own, while each command that runs `runuser` (util-linux, which both require) in a code block or a code span has the form `runuser -u maki -- …`; `su`, which util-linux ships as well, is not checked. The prose pins look for an exact phrase: they keep a correction from being put back, and a page that says the same thing wrongly in other words passes. `scripts/test_docs_provisioning_validation.py` runs the quick start's creation block as written, with nothing on `PATH` but stand-ins for `install`, `maki` and `runuser`, and requires the provisioning guide to create its VG with autoactivation off |
+| Documents against their sources | `scripts/test_docs_accuracy_validation.py`: the refusals the rollback guide quotes for an interrupted creation are the strings maki-backing returns, and the guide tells the refusal of a claimed remote authority from the backing check that follows it; the `MAKI_LOG` fallback warning is described as both sinks print it, with a reason and never the value; the tier table above says where formatting runs; SPEC §11 lists every `packaging/` directory and the README names both package builders; no page says there is no tagged release; the removal paragraph of the operations guide stops each lifecycle target and does not drain first, as the Debian package notes and both packages' removal refusals say; and in the guides, which run as root, sudo, which neither package depends on, never selects a user, wherever the option stands among its own, and never runs `maki`, `maki-attach`, `maki-check`, `maki-witness`, `systemctl` or `journalctl` in a code block or a code span, while each command that runs `runuser` (util-linux, which both require) in a code block or a code span has the form `runuser -u maki -- …`; `su`, which util-linux ships as well, is not checked. The prose pins look for an exact phrase: they keep a correction from being put back, and a page that says the same thing wrongly in other words passes. `scripts/test_docs_provisioning_validation.py` runs the quick start's creation block as written, with nothing on `PATH` but stand-ins for `install`, `maki` and `runuser`, and requires the provisioning guide to create its VG with autoactivation off |
 | Remote GC progress | `maki-backing/tests/review_remote_gc_unreadable.rs`: GC goes on past a stale namespace it cannot open or examine (`skipped_unreadable`) and past a retirement stopped at a step that changes one namespace alone (`unfinished`), while a root it cannot read, a rename the root refuses and a failed authority still end the pass; the automatic pass logs both; a root takeover killed between `mkdirat` and `fchown`, and the immutable and append-only cases, need root |
 | Interrupted creation | `maki-backing/tests/review_interrupted_enrollment.rs` and `review_interrupted_local_create.rs`: a real remote or local creation and a real witness initialization in a child process, killed by a seccomp filter or failed with ENOSPC, then the command that must continue it, with controls that a published or committed state is never created over. The crash models `maki-backing/src/rollback/remote_creation_tests.rs`, `src/rollback/local_creation_tests.rs` and `src/remote_witness_init_tests.rs` end each creation before every backing operation as a process death, a power loss with torn writes and a failed operation, and require one documented command to continue it; the remote model also interrupts chains of creations and enrollment recoveries and starts from a binding left without its marker, and `maki-backing/tests/review_binding_without_marker.rs` requires `volume create` to continue such a root on a real directory, never to read a staged binding, and to refuse another creation's binding, an unreadable one, a staged entry it cannot write again and a claimed or activated authority with the root unchanged; `maki-witness/tests/review_interrupted_init.rs` runs the binary. A test whose seccomp filter cannot be installed skips unless `MAKI_TEST_REQUIRE_SECCOMP=1`, which makes it fail (`maki-backing/tests/review_seccomp_requirement.rs`) |
 | Rollback refusals that name their cause | `maki-backing/tests/review_remote_gc_foreign_root.rs`: GC refuses a remote root that does not hold the authority's current generation (the namespace missing, or holding an older generation) in the words attach uses, and changes neither the root nor the authority; `review_rollback_configured_dirs.rs`: a local backing root or witness directory that is missing, a regular file, a symbolic link, reached through one or below a file, or (for a user other than root) not openable is refused with its path, its setting and what is wrong, with the kind opening the pair gave before, and never created by opening, while `volume create` still creates a missing witness directory; `maki`'s `review_existing_repository.rs` and `maki-benchmark`'s `review_rollback_reuse.rs`: the backing-root checks of `check`, `inspect` and the benchmark word the same states; `review_unmarked_local_root.rs` and maki-format's `review_interrupted_volume_create.rs`: a root without its format marker is told that `volume create` continues it only when `create` does, otherwise which entries stop it (a reserved name that is not a regular file with one name among them, refused before anything is published), and nothing where its entries cannot all be listed; a staged marker the user may not open is replaced in one run, and an arena the user may not open is refused with the way out (for a user other than root); `review_root_staged_marker.rs` (root, re-executed as uid 65534): the root-owned staged marker and arena a root-run creation killed at its `fchown` leaves, as the daemon user's `volume create` meets them |

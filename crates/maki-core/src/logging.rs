@@ -10,7 +10,8 @@
 //! the journal.
 //!
 //! Events carry operation names, error classes and identifiers only. Keys,
-//! plaintext and credentials are never passed to a tracing macro (SPEC §36);
+//! plaintext and credentials are never passed to a tracing macro (SPEC §44;
+//! §50 for the HTTP transport's payloads);
 //! [`SecretBuffer`](maki_crypto::SecretBuffer) redacts itself in `Debug`.
 //!
 //! The sink also receives dependencies' `log` records (tracing-subscriber's

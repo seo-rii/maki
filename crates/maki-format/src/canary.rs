@@ -16,14 +16,29 @@
 
 use uuid::Uuid;
 
-use crate::ab::AbRecord;
+use crate::ab::{AbRecord, AbStore};
 use crate::codec::{strip_verify_crc, Reader, Writer};
 use crate::error::FormatError;
+use crate::geometry::Geometry;
 
 pub const CANARY_MAGIC: &[u8; 8] = b"MAKICNY1";
 pub const CANARY_VERSION: u32 = 1;
-/// Sanity cap on the stored ciphertext (a single crypto unit).
-pub const MAX_CANARY_CIPHERTEXT: u32 = 16 << 20;
+/// Sanity cap on the stored ciphertext (a single crypto unit): the journal's
+/// payload bound, which also bounds every geometry's `max_ciphertext_size`,
+/// so no volume has a unit whose canary this cap refuses.
+pub const MAX_CANARY_CIPHERTEXT: u32 = crate::journal::MAX_PAYLOAD;
+
+/// Room above the ciphertext in a canary copy: the 52 bytes of header and
+/// CRC, and bytes after the ciphertext, which decoding accepts.
+const CANARY_FRAME_ALLOWANCE: u64 = 4096;
+
+/// The A/B store of a volume's key canary, bounded by its geometry: a valid
+/// copy holds one unit's ciphertext, so a longer one is an invalid copy and
+/// is not read (MAKI-026, as the geometry bounds the maps and the catalog).
+pub fn key_canary_store(geometry: &Geometry) -> AbStore {
+    AbStore::new(crate::layout::KEY_CANARY_A, crate::layout::KEY_CANARY_B)
+        .with_max_len(KeyCanary::max_encoded_len(geometry.max_ciphertext_size))
+}
 
 /// Reserved unit index the canary is encrypted at. Above any unit a volume
 /// can address in practice (geometry creation and superblock decode refuse
@@ -65,6 +80,26 @@ pub struct KeyCanary {
 }
 
 impl KeyCanary {
+    /// The longest copy accepted for a canary of at most
+    /// `max_ciphertext_size` bytes of ciphertext.
+    pub const fn max_encoded_len(max_ciphertext_size: u32) -> u64 {
+        max_ciphertext_size as u64 + CANARY_FRAME_ALLOWANCE
+    }
+
+    /// Encode, refusing a ciphertext longer than [`MAX_CANARY_CIPHERTEXT`],
+    /// which [`KeyCanary::decode`] would never read back.
+    pub fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        if self.ciphertext.len() > MAX_CANARY_CIPHERTEXT as usize {
+            return Err(FormatError::Invalid(format!(
+                "key canary ciphertext length {} exceeds cap {MAX_CANARY_CIPHERTEXT}",
+                self.ciphertext.len()
+            )));
+        }
+        Ok(self.encode())
+    }
+
+    /// Encode without checking the ciphertext length; stores go through
+    /// [`KeyCanary::try_encode`].
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.bytes(CANARY_MAGIC)
@@ -115,7 +150,7 @@ impl KeyCanary {
 impl AbRecord for KeyCanary {
     // Header + one canary ciphertext (bounded by MAX_CANARY_CIPHERTEXT); a
     // longer copy is corruption and is rejected before it is read (MAKI-026).
-    const MAX_ENCODED_LEN: u64 = MAX_CANARY_CIPHERTEXT as u64 + 4096;
+    const MAX_ENCODED_LEN: u64 = KeyCanary::max_encoded_len(MAX_CANARY_CIPHERTEXT);
 
     fn generation(&self) -> u64 {
         self.generation
@@ -127,6 +162,10 @@ impl AbRecord for KeyCanary {
 
     fn encode(&self) -> Vec<u8> {
         KeyCanary::encode(self)
+    }
+
+    fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        KeyCanary::try_encode(self)
     }
 
     fn decode(data: &[u8]) -> Result<Self, FormatError> {

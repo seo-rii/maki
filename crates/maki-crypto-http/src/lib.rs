@@ -33,7 +33,9 @@ use maki_crypto::{
 };
 // Validation and the provider share one mapping parser and one RFC 6901
 // token decoder, so a validated mapping is exactly the one sent.
-use maki_format::config::{decode_pointer_token, HttpFieldSource, HttpPayloadEncoding};
+use maki_format::config::{
+    decode_pointer_token, is_valid_http_header_value, HttpFieldSource, HttpPayloadEncoding,
+};
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -275,7 +277,7 @@ impl PayloadEncoding {
             Self::Base64 => {
                 let written = base64::engine::general_purpose::STANDARD
                     .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(e.to_string()))?;
+                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
@@ -283,7 +285,7 @@ impl PayloadEncoding {
             Self::Base64Url => {
                 let written = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(e.to_string()))?;
+                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
@@ -303,6 +305,25 @@ impl PayloadEncoding {
             }
         }
         Ok(decoded)
+    }
+}
+
+/// What a base64 decode failure is, without the base64 crate's detail: its
+/// text names the offending byte and its offset, and the payload of a
+/// decrypt response is the unit's plaintext (a response in the other
+/// alphabet would report a plaintext sextet's value and position).
+fn base64_refusal(error: &base64::DecodeSliceError) -> &'static str {
+    use base64::{DecodeError, DecodeSliceError};
+    match error {
+        DecodeSliceError::DecodeError(DecodeError::InvalidByte(..)) => {
+            "a symbol outside the base64 alphabet, or misplaced padding"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLastSymbol(..)) => {
+            "non-zero trailing bits in the last base64 symbol"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLength(_)) => "invalid base64 length",
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => "invalid base64 padding",
+        DecodeSliceError::OutputSliceTooSmall => "decoded payload length mismatch",
     }
 }
 
@@ -551,8 +572,8 @@ pub fn read_tls_file(
     path: &str,
     may_hold_private_key: bool,
 ) -> Result<Vec<u8>, CryptoError> {
+    use maki_format::config::MAX_TLS_FILE_BYTES;
     use std::io::Read;
-    const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
     let fail =
         |message: String| fatal(format!("[crypto.{section}.tls] {what} {path:?}: {message}"));
     let opened = if may_hold_private_key {
@@ -987,15 +1008,6 @@ fn request_target(
     Ok((method, url))
 }
 
-/// The HeaderValue rule (visible ASCII, obs-text, SP, HTAB), checked in
-/// place: `HeaderValue::from_str` would copy a credential into an
-/// allocation that is never wiped.
-fn valid_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
-}
-
 impl HttpCryptoProvider {
     pub fn new(spec: HttpProviderSpec) -> Result<Self, CryptoError> {
         Self::with_client(spec, std::convert::identity)
@@ -1005,7 +1017,7 @@ impl HttpCryptoProvider {
     /// test can resolve the endpoint's host to addresses of its own
     /// (`connect_tests.rs`).
     fn with_client(
-        spec: HttpProviderSpec,
+        mut spec: HttpProviderSpec,
         adjust: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, CryptoError> {
         // Public callers can bypass config validation or override its URL.
@@ -1043,7 +1055,7 @@ impl HttpCryptoProvider {
             if let Some((name, _)) = op
                 .headers
                 .iter()
-                .find(|(_, value)| !valid_header_value(value))
+                .find(|(_, value)| !is_valid_http_header_value(value))
             {
                 return Err(fatal(format!(
                     "header {name:?} has an invalid HTTP header value (control character?)"
@@ -1092,6 +1104,10 @@ impl HttpCryptoProvider {
         // keeps no idle connection at all: each request opens its own, and
         // a failure on it is the endpoint's.
         let tls = client_tls_config(spec.tls.as_ref())?;
+        // The TLS material is read only here. Release it now, which wipes
+        // the identity PEM (`TlsSpec::drop`), rather than keep a copy of the
+        // private key for the life of the provider.
+        drop(spec.tls.take());
         let client = reqwest::Client::builder()
             .timeout(spec.timeout)
             .connect_timeout(spec.timeout)
@@ -1238,20 +1254,22 @@ impl HttpCryptoProvider {
         items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let mut out = Vec::with_capacity(items.len());
-        for (batch_index, &(unit_index, payload)) in items.iter().enumerate() {
+        for (position, &(unit_index, payload)) in items.iter().enumerate() {
             let payload_len = payload.len();
             let (body, json): (reqwest::Body, bool) = match &op.body {
                 BodySpec::Raw => (body_from(SecretBuffer::from_slice(payload)), false),
                 BodySpec::Json { fields, .. } => {
-                    let encoded =
-                        request::encode_single(fields, context, unit_index, batch_index, payload)?;
+                    // `batch_index` is the item's position in its request,
+                    // and this request carries this item alone: 0, however
+                    // the caller grouped the units of this call.
+                    let encoded = request::encode_single(fields, context, unit_index, 0, payload)?;
                     (body_from(encoded), true)
                 }
             };
             let response = self.send(op, body, json).await.map_err(|error| {
                 // Earlier units of this call were sent: a later unit's
                 // unsent request does not make the call unsent.
-                if batch_index > 0 {
+                if position > 0 {
                     error.maybe_sent()
                 } else {
                     error
@@ -1441,7 +1459,7 @@ impl HttpCryptoProvider {
                 };
                 // Likewise an invalid value; never echo a value that may be
                 // a credential.
-                if !valid_header_value(&resolved) {
+                if !is_valid_http_header_value(&resolved) {
                     return Err(fatal(format!(
                         "header {name:?} resolves to an invalid HTTP header value \
                          (control character?)"

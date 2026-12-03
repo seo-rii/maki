@@ -348,14 +348,15 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   additional response capacity. Remote responses still obey the hard
   runtime cap. A zero limit is rejected;
 - a zero `timeout` for any remote transport;
-- TLS material that does not exist or cannot be read, `client_key` without
-  `client_cert_file`, and `server_name` (unsupported: put the certificate's name
-  in the endpoint URL);
+- TLS material that does not exist, cannot be read or is larger than the
+  1 MiB the transports read, `client_key` without `client_cert_file`, and
+  `server_name` (unsupported: put the certificate's name in the endpoint URL);
 - the `keyring` credential source, which this build does not implement, the
   same credential name declared with different sources, a credential name the
   loaders cannot read or an `env` name no environment variable can have, and
   a credential `format` without exactly one `{}`
-  placeholder or on a reference that is not a header or metadata value (see
+  placeholder, with a control character other than tab, or on a reference
+  that is not a header or metadata value (see
   [credentials](#credentials-and-secrets)).
 
 The providers additionally refuse unreadable or invalid TLS material at
@@ -375,9 +376,16 @@ for configuration, batch accounting and security limits.
 
 `crypto_compatibility_id` identifies the cryptographic profile rather than a
 network endpoint. Every endpoint in a failover set must decrypt ciphertext from
-every other endpoint. Changing keys, algorithms, nonce layout, context binding,
-or payload encoding without a compatible migration requires a new identity and
-must not attach to an existing volume.
+every other endpoint. Two endpoints of one transport whose URLs name the same
+server (the same scheme, host, port, path and query, the scheme's default port
+and a trailing `/` included) are one server listed twice, not a failover set;
+they validate, but `maki volume create` and `maki check` print, and attach
+logs, the warning "[crypto.http] endpoints "a" and "b" have the same URL: they
+are one server, not a failover set, and the cross-endpoint check compares it
+with itself". Different names for one server are not detected. Changing keys,
+algorithms, nonce layout, context binding, or payload encoding without a
+compatible migration requires a new identity and must not attach to an
+existing volume.
 
 Maki stores the provider type, compatibility identity, and key name in the
 superblock and refuses attach when the configuration disagrees, before it
@@ -404,11 +412,18 @@ key material itself matches, which the self-test alone cannot.
 Sensitive values must be credential references. Literal authorization headers,
 API keys, tokens, and similar fields are rejected during validation. An HTTP
 header or gRPC metadata name counts as sensitive when it is one of the classic
-names (`Authorization`, `Cookie`, `X-Api-Key`, ...) or contains `auth`, `token`,
-`secret`, `passw`, `cookie`, `session`, `signature`, `credential`, `apikey`,
-`api_key`, `-key` or `_key`, which covers vendor headers such as
-`X-Vault-Token`, `X-Goog-Api-Key` and `Ocp-Apim-Subscription-Key`. Any other
-header may still use a credential reference, and every reference is validated.
+names (`Authorization`, `Cookie`, `X-Api-Key`, ...), ends in `key`, contains
+`auth`, `token`, `secret`, `passw`, `cookie`, `session`, `signature`,
+`credential`, `apikey`, `api_key`, `-key`, `_key`, `jwt`, `bearer` or
+`passcode`, or has `otp` as one of its `-` or `_` separated words, which
+covers vendor headers such as `X-Vault-Token`, `X-Goog-Api-Key`,
+`Ocp-Apim-Subscription-Key` and `X-AccessKey`. A literal value of any header
+or metadata entry that starts with an authorization scheme and whitespace
+(`Bearer `, `Basic `, `Token `, in any case) is refused as well; send such a
+value from a credential reference with `format = "Bearer {}"`. The check
+recognizes only these shapes: keep a credential under any other name or value
+out of the file too. Any other header may still use a credential reference,
+and every reference is validated.
 Query parameters (`[crypto.http.*.query]`) accept only literals, so never put a
 secret there. Production
 deployments should use systemd credentials; environment-backed credentials are
@@ -466,8 +481,10 @@ its token.
 A header or metadata reference may add `format`, a template with exactly one
 `{}` placeholder that the credential replaces (`format = "Bearer {}"`). The
 rest of the template is sent literally, so never put a secret there.
-Validation refuses a template with no placeholder or with several, and refuses
-`format` on `crypto.key` and `tls.client_key`, which are loaded as stored.
+Validation refuses a template with no placeholder or with several, a template
+that is not a valid header value (a control character other than tab, such as
+a pasted line end), and `format` on `crypto.key` and `tls.client_key`, which
+are loaded as stored.
 Within one volume configuration, references may reuse a name only when they
 declare the same source. For example, `name = "token"` in both the encrypt and
 decrypt mappings is valid with `source = "credential"` on both. Combining that
@@ -501,7 +518,7 @@ sources:
 | `volume_id` | the volume UUID, a lowercase hyphenated string |
 | `compatibility_id` | the crypto compatibility ID, a string |
 | `format_version` | the on-disk format version, an unsigned JSON integer |
-| `batch_index` | the item's position in its request, an unsigned JSON integer |
+| `batch_index` | the item's position in its request, an unsigned JSON integer (always 0 in a per-item request, which carries one item) |
 
 Every JSON request maps a per-item `payload`. Batch requests also map the volume
 `unit_index` so the server can echo it, including when context binding is disabled.
@@ -730,8 +747,10 @@ when reqwest reports a connect error (the TCP connection or the TLS handshake
 failed), gRPC when the connection, TLS handshake or channel readiness fails,
 or the request timeout expires, before the request is handed to the
 established connection, and WebSocket when the TCP connection, TLS, the
-upgrade or the send queue fails, or the request timeout expires, before the
-request frame reaches the connection. A timeout, reset or error status after
+upgrade or the send queue fails, or the request timeout expires or the
+connection is lost, before the connection's writer takes the request frame
+from its send queue (a frame waiting there behind one the writer is still
+writing is erased and never written). A timeout, reset or error status after
 that point counts as sent, as does a later unit of an HTTP per-item mapping
 once an earlier unit was sent. With
 `availability_policy = "bounded-error"`, `max_operation_time` is an absolute
@@ -769,7 +788,13 @@ endpoints, as the check's text calls them, and the one whose reply refused
 it: "cross-endpoint check of "<name>" (A) and "<name>" (B), refused by
 "<name>": …". The endpoint set lists its endpoints in configuration order,
 whatever their state at attach, and that order breaks ties between equally
-loaded endpoints. A lone
+loaded endpoints: a request goes to the serving endpoint with the fewest
+requests admitted, the earliest configured among equals, so with one request
+at a time every request goes to the first, and the others serve only
+overlapping requests and failover. List first the endpoint that should carry
+the load. A fault that a later endpoint develops after attach (an expired
+certificate, a wrong route) shows in `status` and opens its circuit only once
+a request reaches it. A lone
 endpoint is the exception when none of its attempts gave an endpoint
 failure and its probe request may be sent again: the provider is
 `retry_safe`, or every attempt failed before the request left Maki (a
@@ -1229,7 +1254,9 @@ An inline reclaim keeps what it frees for the write that ran it. From the
 moment a write is refused for the journal or overlay bound until it has
 appended, it holds a reclaim gate, and every other write or discard queues
 behind it in arrival order instead of appending; reads, FLUSH and the
-background worker do not wait. Only admitted requests queue, so
+background worker do not wait. The writes that queued go on one at a time in
+that order once it has appended; a later write that is within both bounds does
+not queue behind them. Only admitted requests queue, so
 `limits.max_active_callbacks` bounds the queue. Nothing is appended between
 the reclaiming write's journal sync and its retry, so its checkpoint covers
 every appended record, and ENOSPC means that the request does not fit even
@@ -1428,10 +1455,16 @@ required_memlock_bytes = "32MiB"
 requires at least that much remaining charged memory in the leaf and every
 visible finite ancestor, before hardening/recovery and again before returning
 the recovered engine. A smaller ancestor ceiling is rejected because it changes
-the configured envelope. Missing, malformed, unreadable or unlimited leaf
-limits fail attach. Ancestors may be unlimited; the real hierarchy root has no
-`memory.max`. Paths come from `/proc/self/cgroup` and `/proc/self/mountinfo`,
-including mountinfo escaping. Other mounts are compared with the cgroup-v2 mount
+the configured envelope. The kernel throttles and reclaims a group above its
+`memory.high` before `memory.max` is reached, so admission reads `memory.high`
+at the same levels: a finite `memory.high` below `max_bytes` in the leaf or a
+visible ancestor is rejected for the same reason, and the remaining memory of
+a level is measured to the lower of its finite `memory.max` and `memory.high`
+(leave `MemoryHigh=` unset, or at least `max_bytes`). Missing, malformed,
+unreadable or unlimited leaf `memory.max` limits fail attach, and so does a
+missing, malformed or unreadable `memory.high`. Ancestors may be unlimited; the
+real hierarchy root has neither file. Paths come from `/proc/self/cgroup` and
+`/proc/self/mountinfo`, including mountinfo escaping. Other mounts are compared with the cgroup-v2 mount
 by their exact path bytes, so one elsewhere whose path is not UTF-8, contains a
 newline or is deeply nested does not affect admission. Records are split by the
 kernel's field layout, so a mount whose source is empty (printed as an empty
@@ -1612,7 +1645,7 @@ described at the top of this guide.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `retry_ratio` | number | `0.20` | Retry tokens an endpoint earns per first attempt; finite and not negative |
-| `burst` | integer | `16` | Most tokens an endpoint holds |
+| `burst` | integer | `16` | Most tokens an endpoint holds; the bucket is filled when the endpoint's circuit closes (unless `retry_ratio` is 0), and until its next failure a retry that succeeds returns its token |
 | `minimum_probe_rate` | rate | `"1/s"` | Retries allowed with no token left; in `(0, 1000]` per second |
 
 ### `[crypto.circuit_breaker]`
@@ -1644,7 +1677,7 @@ described at the top of this guide.
 |---|---|---|---|
 | `method` | string | `"POST"` | `POST` or `PUT`, in any case |
 | `path` | string | required | Starts with `/`; appended to the endpoint URL's path |
-| `headers` | table | `{}` | Header name = string or credential reference; a sensitive name needs a reference ([credentials](#credentials-and-secrets)) |
+| `headers` | table | `{}` | Header name = string or credential reference; a sensitive name needs a reference ([credentials](#credentials-and-secrets)). The transport sets `Content-Length`, `Transfer-Encoding`, `Connection`, `TE`, `Upgrade`, `Expect` and `Trailer`, which are refused here; `Host` may be set |
 | `query` | table | `{}` | Parameter name = string; never a secret |
 | `body` | table | unset: a raw body | |
 | `response` | table | unset: a raw response | |
@@ -1707,14 +1740,14 @@ the array.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `name` | string | required | Unique within the transport |
-| `url` | string | required | A scheme the transport speaks; plaintext schemes only to loopback hosts |
+| `url` | string | required | A scheme the transport speaks; plaintext schemes only to loopback hosts; one already listed draws a warning |
 
 ### `[crypto.<transport>.tls]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `ca_file` | path | unset | Certificates added to the host's and the compiled-in roots |
-| `client_cert_file` | path | unset | Client certificate (over HTTP, also a combined certificate and key) |
+| `ca_file` | path | unset | Certificates added to the host's and the compiled-in roots; at most 1 MiB |
+| `client_cert_file` | path | unset | Client certificate (over HTTP, also a combined certificate and key); at most 1 MiB |
 | `client_key` | credential reference | unset | Client private key; WebSocket and gRPC require it with `client_cert_file` |
 | `server_name` | string | unset | Refused: put the certificate's name in the endpoint URL |
 
@@ -1728,7 +1761,7 @@ values ([credentials](#credentials-and-secrets)).
 |---|---|---|---|
 | `source` | string | required | `credential`, `file` or `env` (`keyring` is refused) |
 | `name` | string | required | The credential's name, or a `file` credential's absolute path |
-| `format` | string | unset | Header and metadata values only: a template with exactly one `{}` |
+| `format` | string | unset | Header and metadata values only: a template with exactly one `{}` and no control character but tab |
 
 ### `[limits]`
 

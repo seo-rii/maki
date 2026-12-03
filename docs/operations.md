@@ -156,6 +156,14 @@ remain supported by `volume create`. On Linux, a root the user running them may 
 as one on a read-only mount, is opened read-only, and what the check then
 reports means less ([checking a backing that cannot be written](#checking-a-backing-that-cannot-be-written)).
 
+The first line of the inspect output, `configured name`, is the
+configuration's volume name: the volume stores none, and inspect does not
+compare the configuration with the volume. The other lines come from the
+volume: `uuid`, `provider`, `compatibility`, `key identity` (the key name the
+volume was created with, quoted, or `none` for a volume a remote provider
+created), `crypto format`, `created` (UTC, then the stored Unix seconds), the
+geometry, `generation` and `metadata envelope`.
+
 The inspect output includes `maximum units`, `maximum shards`, `full slot span
 bytes`, `allocation map A/B bytes`, `discard map A/B bytes`, and `catalog A/B bytes`.
 The discard-map estimate is zero for v2 and equals the allocation-map estimate
@@ -753,6 +761,13 @@ maki drain --socket /run/maki-control/example/control.sock
 maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 268435456
 ```
 
+Each command prints the daemon's JSON answer on stdout. A request the daemon
+refuses (`"ok": false`) exits 1 and also prints `error: <command>: daemon
+refused: <reason>` on stderr, so a caller that discards stdout, or a journal
+that keeps only stderr, still has the reason. A command with no answer within
+its timeout exits 1 with `error: <command>: no response from <socket> ...`:
+the outcome is unknown, so read `status` before repeating it.
+
 `drain` permanently closes admission to reads, writes, flushes, checkpoints,
 and reloads for that attachment. It waits for already admitted callbacks,
 including writes still waiting for encryption, then flushes and checkpoints.
@@ -824,8 +839,12 @@ journal size, storage and provider, including a single slow operation that
 cannot report progress within the deadline.
 
 The packaged foreground process is the notification sender. A failed progress
-notification prevents `READY=1`, even if subsequent recovery completes. These
-messages do not persist a replay checkpoint across process termination or OOM;
+notification prevents `READY=1`, even if subsequent recovery completes, and no
+later extension is sent. It is logged when it happens, as "startup progress
+notification failed Ns into startup:" followed by the operating-system error
+(a full receiver queue, a refused connection and a missing socket read
+differently), and the refused readiness repeats that text. The
+notifications do not persist a replay checkpoint across process termination or OOM;
 repeated interrupted recovery still needs the target-profile campaign. Manual
 runs without `NOTIFY_SOCKET` initialize before accepting clients without sending
 service notifications.
@@ -1683,7 +1702,11 @@ root.
 Removing the package (`apt remove maki`) is refused by its `prerm` while any
 trusted attachment record exists or a `maki@`, `maki-attach@`,
 `maki-recover@` or `maki-workload@` unit is active: the helper being removed is what the
-lifecycle needs to detach. A failed `systemctl` query refuses the removal too. Drain and deactivate every volume first. Upgrades
+lifecycle needs to detach. A failed `systemctl` query refuses the removal too.
+Stop each volume's `maki-workload@<volume>.target` first and wait for its
+units to become inactive, as in the [planned stop](#privileged-helper). Do not
+drain before the unmount: the target stop unmounts while the daemon still
+accepts I/O, and daemon shutdown performs the final drain. Upgrades
 are not blocked and no maintainer script starts, stops or restarts a service
 ([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)).
 On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
@@ -1833,9 +1856,9 @@ calls.
   their proof publication succeeds. See [durability ordering and limits](durable-recovery.md).
 - A journal write that fails part-way leaves no torn bytes behind: the
   segment is truncated back to its last record before anything is appended
-  or the segment is sealed, and the cleanup stays pending until that
-  truncation is synced; while the truncation itself fails, writes and
-  barriers fail.
+  or the segment is sealed, and the segment is sealed only once a sync
+  covering that truncation has succeeded; while the truncation itself
+  fails, writes and barriers fail.
 - The NBD plugin advertises `nbd.minimum_io`, `preferred_io` and
   `maximum_io` through nbdkit's block-size negotiation. It refuses a
   misaligned or out-of-range request (EINVAL) before any plaintext is copied,
@@ -1900,7 +1923,12 @@ calls.
   reclaim. Other outstanding failure states can still prevent `ready`.
 - `maki reload` returns an error naming the section for any change the running
   daemon cannot apply; only `cache` is applied at runtime today. An error means
-  the change was not applied: restart the daemon.
+  the change was not applied: restart the daemon. A section other than
+  `cache`, `retry`, `circuit-breaker`, `batch`, `limits`, `timeouts`,
+  `semaphores`, `endpoints` and `credentials` is misuse: `maki` refuses it
+  with exit status 2 before it reads the configuration or contacts the
+  daemon. With `--socket`, that includes a forgotten section, which leaves
+  the configuration's path in its place.
 - `maki status`, `metrics`, `checkpoint`, `drain` and `reload` give up when the
   daemon does not answer within 60 s (600 s for `checkpoint` and `drain`); pass
   `--timeout <seconds>` to wait longer. A timeout means the daemon is stalled

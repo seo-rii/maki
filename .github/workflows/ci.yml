@@ -57,7 +57,7 @@ jobs:
     # Keep the security gate independent so an advisory cannot hide test results.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -124,7 +124,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -155,7 +155,7 @@ jobs:
       # failpoint smoke, retry/manual-clock, privilege unit, NBD protocol
       # smoke — all part of the default workspace suite. `--locked` keeps
       # the build reproducible against Cargo.lock (third review).
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       # The runner VM boots with systemd, so every process sits in a
@@ -285,7 +285,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -309,7 +309,7 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - name: workspace tests
@@ -323,7 +323,10 @@ jobs:
     # 9 is the public upstream of RHEL 9 (Rocky and Alma rebuild RHEL; UBI
     # lacks nbdkit-devel and CRB). The tag follows the stream on purpose. The
     # kernel is the runner's and nothing attaches a device, so RHEL's kernel,
-    # SELinux and the attach path are not covered here.
+    # SELinux and the attach path are not covered here. It installs the RPM
+    # el9-package built, the one the EL9 guests install, rather than building
+    # the release binaries and the package a second time.
+    needs: el9-package
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     timeout-minutes: 60
@@ -346,7 +349,7 @@ jobs:
           test -f /usr/include/nbdkit-plugin.h
           test -f /usr/include/linux/nbd.h
           test -f /usr/include/linux/nbd-netlink.h
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The steps run as root, but the workspace, RUNNER_TEMP and HOME belong
@@ -368,8 +371,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rhel9
-      - name: packaged binaries
-        run: cargo build --release --locked -p maki -p maki-attach -p maki-check -p maki-nbdkit
+      # A fixed path: in a container job the runner.temp and github.workspace
+      # contexts name the host's paths, not the container's.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: el9-package
+          path: /var/lib/maki-ci-package
       - name: nbdkit ABI against the EL9 header
         run: cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture
       # The container runs as root, so the root-only targets of these crates
@@ -381,13 +388,14 @@ jobs:
         run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast -p maki-privileged -p maki-attach -p maki-nbdkit
       - name: RPM package contract
         run: python3 -B -m unittest scripts.test_rpm_package -v
-      - name: build, install and remove the RPM
+      - name: install and remove the RPM
         run: |
           set -euo pipefail
-          package="$RUNNER_TEMP/maki.rpm"
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            python3 -B packaging/rpm/build-rpm.py --release-dir target/release \
-            --version 0.0.0~ci --architecture "$(rpm --eval '%{_arch}')" --output "$package"
+          package=/var/lib/maki-ci-package/maki.rpm
+          # The package job's artifact: its checksums hold and it was built
+          # from this commit.
+          (cd /var/lib/maki-ci-package && sha256sum --check --strict SHA256SUMS)
+          test "$(cat /var/lib/maki-ci-package/source-revision)" = "$(git rev-parse --verify 'HEAD^{commit}')"
           rpm -qp --requires "$package" | tee "$RUNNER_TEMP/requires"
           # The owner of the binaries' loader, and libraries of EL9's glibc.
           grep -qx glibc "$RUNNER_TEMP/requires"
@@ -473,7 +481,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -709,7 +717,7 @@ jobs:
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             build-essential dpkg-dev python3 git curl ca-certificates
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -748,9 +756,9 @@ jobs:
           retention-days: 7
 
   el9-package:
-    # The RPM the EL9 guests install, built from this commit in the CentOS
-    # Stream 9 container the release workflow builds the published RPM in:
-    # against glibc 2.34, with rpm's library requirements.
+    # The RPM the EL9 guests and rhel9 install, built from this commit in the
+    # CentOS Stream 9 container the release workflow builds the published
+    # RPM in: against glibc 2.34, with rpm's library requirements.
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     # Above the sum of the step limits.
@@ -764,7 +772,7 @@ jobs:
         run: |
           dnf install -y -q --setopt=install_weak_deps=False \
             gcc git-core python3 rpm-build cpio diffutils findutils gzip tar
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -828,7 +836,7 @@ jobs:
       GUEST: debian12
       SUITE: ${{ matrix.suite }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -873,7 +881,7 @@ jobs:
         id: image
         timeout-minutes: 1
         run: python3 -B scripts/booted-host-validation.py image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: image-cache
         timeout-minutes: 10
         with:
@@ -882,7 +890,7 @@ jobs:
       - name: guest image
         timeout-minutes: 15
         run: python3 -B scripts/booted-host-validation.py fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.image-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
         with:
@@ -958,7 +966,7 @@ jobs:
       GUEST: el9
       SUITE: ${{ matrix.suite }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -1003,7 +1011,7 @@ jobs:
         id: image
         timeout-minutes: 1
         run: python3 -B scripts/booted-host-validation.py image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: image-cache
         timeout-minutes: 10
         with:
@@ -1012,7 +1020,7 @@ jobs:
       - name: guest image
         timeout-minutes: 15
         run: python3 -B scripts/booted-host-validation.py fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.image-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
         with:
@@ -1073,7 +1081,7 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/integration-'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -1095,16 +1103,6 @@ jobs:
           # A defined text symbol named exactly plugin_init, not an import.
           nm -D --defined-only target/release/libmaki_nbdkit.so |
             grep -Eq '[[:space:]]T[[:space:]]plugin_init$'
-      # Third review F08: the hand-mirrored nbdkit_plugin struct and the
-      # NBDKIT_* constants are checked against the distribution's header by
-      # a C probe (tests/review_abi.rs), not by comments.
-      - name: nbdkit ABI check against the installed header
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q nbdkit-plugin-dev
-          test -f /usr/include/nbdkit-plugin.h
-          cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture
       # Review M-008: a release build must not accept the non-cryptographic
       # fake provider. (In `cargo test --workspace` feature unification turns
       # it on for the nbdkit crate's own tests, so this is checked here.)
@@ -1153,7 +1151,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -1212,7 +1210,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -1244,7 +1242,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

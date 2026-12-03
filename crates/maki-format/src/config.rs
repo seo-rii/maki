@@ -537,7 +537,8 @@ pub struct CredentialRef {
     pub source: String,
     pub name: String,
     /// Optional template for header and metadata values, e.g.
-    /// `"Bearer {}"`: exactly one `{}`, replaced by the credential.
+    /// `"Bearer {}"`: exactly one `{}`, replaced by the credential, and
+    /// otherwise a valid header value.
     #[serde(default)]
     pub format: Option<String>,
 }
@@ -940,16 +941,44 @@ const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "api_key",
     "-key",
     "_key",
+    "jwt",
+    "bearer",
+    "passcode",
 ];
 
+/// Words that mark a credential header only as a whole `-` or `_`
+/// separated part of its name: `X-Otp`, not `X-Footprint`.
+const SENSITIVE_HEADER_WORDS: &[&str] = &["otp"];
+
 /// Whether a header or gRPC metadata value must come from a credential
-/// reference rather than a literal (SPEC §9).
+/// reference rather than a literal (SPEC §9). A name ending in `key`
+/// counts too (`X-AccessKey`, `X-SubscriptionKey`).
 pub fn is_sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&name.as_str())
+        || name.ends_with("key")
         || SENSITIVE_HEADER_FRAGMENTS
             .iter()
             .any(|fragment| name.contains(fragment))
+        || name
+            .split(['-', '_'])
+            .any(|word| SENSITIVE_HEADER_WORDS.contains(&word))
+}
+
+/// HTTP authorization schemes whose literal value is a credential whatever
+/// header carries it (`X-Upstream = "Bearer eyJ..."`).
+const CREDENTIAL_VALUE_SCHEMES: &[&str] = &["bearer", "basic", "token"];
+
+/// Whether a literal header or metadata value starts with an authorization
+/// scheme followed by whitespace, and so carries a credential.
+fn is_credential_value(value: &str) -> bool {
+    let value = value.trim_start();
+    CREDENTIAL_VALUE_SCHEMES.iter().any(|scheme| {
+        value
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            && value[scheme.len()..].starts_with(|c: char| c.is_ascii_whitespace())
+    })
 }
 
 /// An HTTP provider `timeout` under this is accepted with a warning
@@ -972,6 +1001,11 @@ impl VolumeConfig {
     /// `crypto.capabilities.stateless = false`: nothing reads the
     /// declaration, so a provider declared stateful is retried, failed over
     /// and decrypted after a restart like a stateless one.
+    ///
+    /// Two endpoints of the active transport whose URLs name the same server
+    /// (scheme, host, effective port, path and query): they are one server
+    /// listed twice, not a failover set. A URL listed twice on purpose (a
+    /// load balancer's) stays valid, and aliases are not seen.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         let http_timeout = match (&self.crypto.provider[..], &self.crypto.http) {
@@ -995,6 +1029,19 @@ impl VolumeConfig {
                      can fail every connect"
                 ));
             }
+        }
+        let crypto = &self.crypto;
+        let endpoints = match &crypto.provider[..] {
+            "remote-http" => crypto.http.as_ref().map(|s| ("http", &s.endpoint)),
+            "remote-websocket" => crypto
+                .websocket
+                .as_ref()
+                .map(|s| ("websocket", &s.endpoint)),
+            "remote-grpc" => crypto.grpc.as_ref().map(|s| ("grpc", &s.endpoint)),
+            _ => None,
+        };
+        if let Some((transport, endpoints)) = endpoints {
+            warnings.extend(duplicate_endpoint_warnings(transport, endpoints));
         }
         warnings
     }
@@ -1409,6 +1456,14 @@ impl VolumeConfig {
 }
 
 fn validate_header_value(value: &str) -> Result<(), ConfigError> {
+    // Never quote the value: it may be the secret this check refuses.
+    if is_credential_value(value) {
+        return Err(invalid(
+            "a literal HTTP header or gRPC metadata value starting with an authorization \
+             scheme (Bearer, Basic, Token) is a credential; use a credential reference with \
+             `format` (SPEC §9)",
+        ));
+    }
     http::HeaderValue::from_str(value)
         .map(|_| ())
         .map_err(|_| invalid("invalid HTTP header or gRPC metadata value"))
@@ -1491,7 +1546,31 @@ fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
              replaced by the credential",
         ));
     }
+    // The rest of the template is sent as written. The provider applies the
+    // header value rule to the value it builds; a template that breaks it
+    // (a pasted line end) would otherwise be refused only at attach.
+    if c.format
+        .as_ref()
+        .is_some_and(|template| !is_valid_http_header_value(template))
+    {
+        return Err(invalid(
+            "credential format is not a valid header value: it must not contain control \
+             characters other than tab",
+        ));
+    }
     Ok(())
+}
+
+/// The HTTP field value rule (visible ASCII, obs-text, SP and HTAB) that the
+/// HTTP provider applies to every header value it sends, credentials
+/// included, and that validation applies to a credential `format`
+/// template. It is also `http::HeaderValue::from_str`'s rule, which the gRPC
+/// provider's metadata values go through. It reads the value in place: `http::HeaderValue::from_str`
+/// would copy a credential into an allocation that is never wiped.
+pub fn is_valid_http_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
 /// The name rule of the credential loaders (`valid_credential_name` in
@@ -1885,6 +1964,44 @@ pub fn check_grpc_metadata_keys<'a>(
 pub const DEFAULT_GRPC_ENCRYPT_PATH: &str = "/maki.CryptoService/EncryptBatch";
 pub const DEFAULT_GRPC_DECRYPT_PATH: &str = "/maki.CryptoService/DecryptBatch";
 
+/// One warning for each endpoint whose URL names the same server as an
+/// earlier endpoint's. Never quotes the URL: it can carry tokens.
+fn duplicate_endpoint_warnings(transport: &str, endpoints: &[EndpointConfig]) -> Vec<String> {
+    // The transports drop the fragment and a trailing slash of the path.
+    let server = |endpoint: &EndpointConfig| {
+        url::Url::parse(&endpoint.url).ok().map(|url| {
+            (
+                url.scheme().to_string(),
+                url.host_str().map(str::to_string),
+                url.port_or_known_default(),
+                url.path().trim_end_matches('/').to_string(),
+                url.query()
+                    .filter(|query| !query.is_empty())
+                    .map(str::to_string),
+            )
+        })
+    };
+    let servers: Vec<_> = endpoints.iter().map(server).collect();
+    let mut warnings = Vec::new();
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let Some(this) = &servers[index] else {
+            continue;
+        };
+        if let Some(earlier) = servers[..index]
+            .iter()
+            .position(|other| other.as_ref() == Some(this))
+        {
+            warnings.push(format!(
+                "[crypto.{transport}] endpoints {:?} and {:?} have the same URL: they are one \
+                 server, not a failover set, and the cross-endpoint check compares it with \
+                 itself",
+                endpoints[earlier].name, endpoint.name
+            ));
+        }
+    }
+    warnings
+}
+
 fn validate_endpoints(
     transport: &str,
     endpoints: &[EndpointConfig],
@@ -1957,6 +2074,11 @@ fn validate_endpoints(
     Ok(())
 }
 
+/// The largest TLS file (a CA bundle, a certificate or HTTP's combined
+/// identity PEM) the transports read (`maki_crypto_http::read_tls_file`),
+/// and validation admits.
+pub const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
+
 fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
     if tls.server_name.is_some() {
         return Err(invalid(format!(
@@ -1977,9 +2099,16 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
                 )));
             }
             // Check the type before opening: opening a FIFO would block.
-            if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            let Some(meta) = std::fs::metadata(path).ok().filter(|meta| meta.is_file()) else {
                 return Err(invalid(format!(
                     "[crypto.{section}.tls] {field} {path:?} is not readable (missing, or not a regular file)"
+                )));
+            };
+            // The transports refuse a larger file at every attach. Advisory:
+            // the file can still change before then.
+            if meta.len() > MAX_TLS_FILE_BYTES {
+                return Err(invalid(format!(
+                    "[crypto.{section}.tls] {field} {path:?} exceeds 1 MiB"
                 )));
             }
             std::fs::File::open(path).map_err(|e| {
@@ -2007,6 +2136,21 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Fields the HTTP transport sets itself: the body's framing and the
+/// connection's management. hyper respects a `Content-Length` the caller
+/// set and cuts the body to it, and `Transfer-Encoding` switches it to
+/// chunked framing, so a header table copied from a captured request would
+/// break every request. `Host` stays configurable, for virtual hosts.
+const HTTP_TRANSPORT_HEADERS: [&str; 7] = [
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "expect",
+    "trailer",
+];
+
 /// Check field names before resolving credentials or constructing the request.
 pub fn check_http_header_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
@@ -2015,6 +2159,12 @@ pub fn check_http_header_names<'a>(
     for name in names {
         let field = http::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| invalid("invalid HTTP header name"))?;
+        // `HeaderName` is lowercase.
+        if HTTP_TRANSPORT_HEADERS.contains(&field.as_str()) {
+            return Err(invalid(format!(
+                "HTTP header {name:?} is set by the HTTP transport and cannot be configured"
+            )));
+        }
         if !seen.insert(field) {
             return Err(invalid("duplicate HTTP header name"));
         }
