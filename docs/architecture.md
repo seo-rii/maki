@@ -233,7 +233,10 @@ has no new append. Data sync alone does not advance the public durable boundary
 or make those records checkpoint-eligible. Recovery publishes every accepted
 horizon to both proof copies before READY.
 
-Segment scanning uses fixed 64 KiB scratch, and neither volume attach nor the
+Segment scanning uses fixed 64 KiB scratch and reads records through one
+64 KiB read buffer, so a segment of bare discard tombstones costs one read per
+64 KiB, not one per 32-byte record; a payload that does not fit takes what the
+buffer holds of it and reads the rest separately. Neither volume attach nor the
 deep checker retains a payload while validating. Attach scans the accepted
 segments a second time and replays their records through a ciphertext batch
 with a 1 MiB grouping target (plus at most one record of up to

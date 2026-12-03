@@ -144,12 +144,18 @@ struct VerifiedPrefix {
     path: String,
     len: u64,
     fingerprint: u64,
+    /// The same scan's fingerprint of the record headers alone, which the
+    /// header-only rereads of checkpoint verification compare against.
+    header_fingerprint: u64,
 }
 
 impl JournalScan {
     /// Validate covered record effects before any recovery writes. The
     /// initial scan collected the first window. On larger journals, reread
     /// the verified prefixes with fixed memory to check further unit ranges.
+    /// The evidence is record metadata, so these rereads read headers only:
+    /// the initial scan checked every payload, and the verified rewrite
+    /// compares the full content fingerprint before anything is synced.
     fn verify_checkpoint_slots(
         &mut self,
         backing: &Arc<dyn Backing>,
@@ -188,14 +194,14 @@ impl JournalScan {
                     name: &prefix.path,
                     progress,
                 }
-                .scan_observing(false, |header, _| {
+                .scan_headers(|header| {
                     evidence.observe(header);
                     Ok(())
                 })?;
                 if !matches!(scan.outcome, ScanOutcome::Clean)
                     || scan.valid_body_bytes != body_len
                     || scan.record_count != segment.record_count
-                    || scan.fingerprint != prefix.fingerprint
+                    || scan.header_fingerprint != prefix.header_fingerprint
                 {
                     return Err(RecoveryError::Corrupt(format!(
                         "{} changed during checkpoint verification",
@@ -1094,6 +1100,7 @@ fn scan_journal_with_proof(
             path,
             len: size,
             fingerprint: scanned.fingerprint,
+            header_fingerprint: scanned.header_fingerprint,
         });
     }
 
