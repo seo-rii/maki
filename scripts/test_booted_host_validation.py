@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -513,6 +514,22 @@ class Boot(unittest.TestCase):
         self.assertTrue(ssh[3][-1].startswith("timeout --kill-after=30 "))
         self.assertTrue(ssh[3][-1].endswith(" cloud-init status --wait --long"))
         self.assertEqual(json.loads((self.work / "guest.json").read_text())["port"], port)
+
+    def test_the_host_key_and_the_seed_are_private_to_the_runner(self):
+        # user-data and seed.iso hold the guest's SSH host private key: no
+        # other user of the host may read them, whatever the umask.
+        self.stubs.set(qemu_pid=os.getpid())
+        previous = os.umask(0o022)
+        try:
+            self.boot()
+        finally:
+            os.umask(previous)
+        for path, mode in ((self.work, 0o700), (self.work / "seed", 0o700),
+                           (self.work / "seed" / "user-data", 0o600),
+                           (self.work / "seed.iso", 0o600)):
+            with self.subTest(path=path.name):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+        self.assertIn("ed25519_private", (self.work / "seed" / "user-data").read_text())
 
     def test_a_timed_out_probe_can_retry_before_the_boot_deadline(self):
         self.stubs.set(qemu_pid=os.getpid())
@@ -1051,8 +1068,13 @@ class GuestPhases(unittest.TestCase):
         quickstart.mkdir()
         for name in ("demo.toml", "maki.deb"):
             (quickstart / name).write_text("fixture\n")
-        for program, left, expected in (("echo stopping\nexit 3\n", [], 3), ("echo done\n", [], 0),
-                                        ("echo done\n", ["a mount at /srv/demo"], 1)):
+        # A program that ends with status 0 before its last step (a block
+        # that replaced the shell) never prints the completion line.
+        completion = f"echo done\nprintf '\\n%s\\n' '{self.guest.QUICKSTART_COMPLETION}'\n"
+        for program, left, expected in (("echo stopping\nexit 3\n", [], 3), (completion, [], 0),
+                                        (completion, ["a mount at /srv/demo"], 1),
+                                        ("echo done\n", [], 1),
+                                        (completion + "echo done\n", [], 1)):
             with self.subTest(program=program, left=left):
                 (quickstart / "quickstart.sh").write_text(program)
                 with mock.patch.object(self.guest, "QUICKSTART", quickstart), \
@@ -1060,6 +1082,10 @@ class GuestPhases(unittest.TestCase):
                         mock.patch.object(self.guest, "leftovers", return_value=left), quiet():
                     self.assertEqual(self.guest.guides("debian12"), expected)
                 self.assertIn(program.split("\n")[0].split()[1], (quickstart / "quickstart.log").read_text())
+
+    def test_the_guides_phase_requires_the_writers_completion_line(self):
+        writer = load(ROOT / "scripts/documented_quickstart.py", "documented_quickstart")
+        self.assertEqual(self.guest.QUICKSTART_COMPLETION, writer.COMPLETION)
 
     def test_the_runner_runs_as_ci_with_the_packages_binaries_on_nbd15(self):
         for name, install_missing in (("debian12", True), ("el9", False)):

@@ -741,6 +741,12 @@ impl WsCryptoProvider {
                 .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
             let addresses = self.dialer.resolve(&host, port).await?;
             let socket = dial_addresses(&*self.dialer, addresses, deadline).await?;
+            // Requests are pipelined on this connection, one small frame per
+            // write: with Nagle's algorithm on, each frame written while the
+            // previous one is unacknowledged waits for that acknowledgement
+            // (the previous response, or the peer's delayed ACK). The gRPC
+            // transport and reqwest disable it too.
+            socket.set_nodelay(true)?;
             tokio_tungstenite::client_async_tls_with_config(
                 request,
                 socket,

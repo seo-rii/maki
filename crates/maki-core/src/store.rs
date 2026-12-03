@@ -1056,6 +1056,35 @@ impl SlotStore {
     pub fn reserve_slot(&mut self, unit: u64) -> Result<(), CoreError> {
         self.validate_unit(unit)?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
+        self.reserve_in_shard(shard_idx, &[in_shard])
+    }
+
+    /// [`Self::reserve_slot`] for every unit of a request at once: each
+    /// contiguous run of slots not yet reserved is allocated in one call,
+    /// and each touched shard file takes one barrier, not one per slot.
+    /// Shards are reserved in ascending order; a shard's slots count as
+    /// reserved only once its barrier succeeded, so a failure leaves the
+    /// slots of that shard and of every later one to be reserved again.
+    pub fn reserve_slots(&mut self, units: &[u64]) -> Result<(), CoreError> {
+        let mut slots = Vec::with_capacity(units.len());
+        for &unit in units {
+            self.validate_unit(unit)?;
+            slots.push(self.geometry.shard_of_unit(unit));
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        let mut slots = slots.as_slice();
+        while let Some(&(shard_idx, _)) = slots.first() {
+            let len = slots.partition_point(|&(shard, _)| shard == shard_idx);
+            let in_shard: Vec<u64> = slots[..len].iter().map(|&(_, slot)| slot).collect();
+            self.reserve_in_shard(shard_idx, &in_shard)?;
+            slots = &slots[len..];
+        }
+        Ok(())
+    }
+
+    /// Reserve `in_shard` (ascending, without duplicates) in one shard.
+    fn reserve_in_shard(&mut self, shard_idx: u64, in_shard: &[u64]) -> Result<(), CoreError> {
         let prepared = self
             .ensure_shard(shard_idx)
             .and_then(|()| self.prove_data_file(shard_idx));
@@ -1068,13 +1097,32 @@ impl SlotStore {
                 error => error,
             });
         }
+        let slot_size = self.geometry.slot_size;
         let shard = self.shards.get_mut(&shard_idx).unwrap();
-        if shard.reserved.get(in_shard) {
-            return Ok(());
+        // Allocate each run of consecutive slots not yet reserved together.
+        let mut run: Option<(u64, u64)> = None;
+        for &slot in in_shard {
+            if shard.reserved.get(slot) {
+                continue;
+            }
+            match &mut run {
+                Some((first, count)) if *first + *count == slot => *count += 1,
+                _ => {
+                    if let Some((first, count)) = run.replace((slot, 1)) {
+                        shard
+                            .data
+                            .allocate_range(self.geometry.slot_offset(first), count * slot_size)?;
+                    }
+                }
+            }
         }
+        // Nothing new to reserve: every slot is covered by an earlier barrier.
+        let Some((first, count)) = run else {
+            return Ok(());
+        };
         shard
             .data
-            .allocate_range(self.geometry.slot_offset(in_shard), self.geometry.slot_size)?;
+            .allocate_range(self.geometry.slot_offset(first), count * slot_size)?;
         // EOF may already be durable while the unwritten extent reservation
         // is still volatile. Persist allocation metadata before any journal
         // append can publish/acknowledge work that depends on this space,
@@ -1088,7 +1136,9 @@ impl SlotStore {
                 .store(failures.saturating_add(1), Ordering::Release);
             return Err(error.into());
         }
-        shard.reserved.set(in_shard, true);
+        for &slot in in_shard {
+            shard.reserved.set(slot, true);
+        }
         Ok(())
     }
 

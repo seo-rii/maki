@@ -16,12 +16,21 @@ import threading
 import time
 
 
-_termination_requested = False
+_termination_requested = None
+
+# The campaign's children run in sessions of their own, so a closed terminal
+# (SIGHUP) or a Ctrl-C (SIGINT) reaches only the controller. Each of these
+# stops it like SIGTERM, through the close paths that kill those children.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 class CampaignTerminated(SystemExit):
+    def __init__(self, number):
+        super().__init__(128 + number)
+        self.number = signal.Signals(number)
+
     def __str__(self):
-        return "received SIGTERM"
+        return f"received {self.number.name}"
 
 
 @contextmanager
@@ -30,21 +39,25 @@ def handle_termination():
     # caller owns the child, or interrupt the final cleanup and report.
     global _termination_requested
 
-    def request_stop(_number, _frame):
+    def request_stop(number, _frame):
         global _termination_requested
-        _termination_requested = True
+        if _termination_requested is None:
+            _termination_requested = number
 
-    previous = signal.signal(signal.SIGTERM, request_stop)
+    previous = {}
     try:
+        for number in STOP_SIGNALS:
+            previous[number] = signal.signal(number, request_stop)
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
-        _termination_requested = False
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        _termination_requested = None
 
 
 def check_termination():
-    if _termination_requested:
-        raise CampaignTerminated(128 + signal.SIGTERM)
+    if _termination_requested is not None:
+        raise CampaignTerminated(_termination_requested)
 
 
 def save_json(path, value):
