@@ -30,10 +30,11 @@ GitHub from the tag; they are not part of `SHA256SUMS`.
 The assets are **not signed**, and there is no build attestation. Their
 integrity rests on `SHA256SUMS` alone, which is published beside them and so
 does not prove who published them. Download `SHA256SUMS` and the assets you
-need into one directory, then check them:
+need into one directory. For each asset, compute its checksum and match the
+complete line against the list. For the Debian package, run:
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS
+sha256sum -- "$deb" | grep -Fxf - SHA256SUMS
 ```
 
 ## Install
