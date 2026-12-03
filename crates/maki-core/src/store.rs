@@ -843,8 +843,10 @@ impl SlotStore {
             // older generation, which does not list the newest slots: audit
             // the shard's headers and repair the map in memory (persisted
             // by the next allocation persist). Healthy shards (both copies
-            // valid) skip this.
-            if valid_copies < 2 {
+            // valid) skip this, and so does a shard proven never written:
+            // the scan above found no written byte in any slot header below
+            // the end of its file, and an all-zero header lists no unit.
+            if valid_copies < 2 && !never_written {
                 let found = probe_shard(&geometry, &mut shard, shard_idx, in_device, progress)?;
                 if found > 0 {
                     tracing::warn!(
