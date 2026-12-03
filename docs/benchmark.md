@@ -52,6 +52,7 @@ maki-benchmark --json --concurrency 32 --access random --read-percent 70 \
 | `--fua` | Every measured write requests FUA. |
 | `--flush-every N` | Drain each cohort of N measured operations, then FLUSH; requires N > 0. Phased reads do not issue FLUSH. The last cohort always has a final FLUSH. |
 | `--concurrent-flush-every N` | Also request a FLUSH after every N submitted measured operations, issued from a task of its own while the cohort's other requests keep running; requires N > 0. See [FLUSH among in-flight requests](#flush-among-in-flight-requests). |
+| `--` | Ends the options: every later argument is positional, so a configuration path that starts with `-` can be named. |
 
 I/O size must fit the device and configured maximum request size and be a
 multiple of its device block size. Before opening a volume, the benchmark checks

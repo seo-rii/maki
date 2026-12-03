@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use latency::{Latencies, LatencyReport};
 
-const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--concurrent-flush-every operations]\n  [--seed integer] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
+const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--concurrent-flush-every operations]\n  [--seed integer] [--] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
 const MAX_OPERATIONS: u64 = 1_000_000_000;
 
 /// `eprintln!` that cannot panic. The macro panics when the write fails,
@@ -312,11 +312,11 @@ fn main() -> ExitCode {
         options.ops.min(slots) * io_size as u64
     });
     if let Err(error) = config.validate_fixed_io_working_set(io_size as u64, working_set_bytes) {
-        diagnostic!("{error}");
+        diagnostic!("error: {error}");
         return ExitCode::from(2);
     }
     if let Err(error) = workload::validate_oracle_capacity(working_set_bytes / io_size as u64) {
-        diagnostic!("{error}");
+        diagnostic!("error: {error}");
         return ExitCode::from(2);
     }
     // A refusal must not claim a remote writer or advance its fence. The actual
@@ -379,7 +379,7 @@ fn main() -> ExitCode {
         None => match runtime.block_on(maki_nbdkit::daemon::attach_from_config(config)) {
             Ok(engine) => engine,
             Err(error) => {
-                diagnostic!("attach failed: {error}");
+                diagnostic!("error: cannot attach the volume: {error}");
                 return ExitCode::FAILURE;
             }
         },
@@ -390,7 +390,7 @@ fn main() -> ExitCode {
     let actual_block = engine.geometry().device_block_size as usize;
     if slots == 0 || io_size as u64 > maximum_io || !io_size.is_multiple_of(actual_block) {
         diagnostic!(
-            "io-size {io_size} does not fit the attached volume: size {}, block {}, maximum I/O {}",
+            "error: io-size {io_size} does not fit the attached volume: size {}, block {}, maximum I/O {}",
             engine.size(),
             actual_block,
             maximum_io
@@ -459,7 +459,7 @@ fn main() -> ExitCode {
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            diagnostic!("benchmark failed: {error}");
+            diagnostic!("error: benchmark failed: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -467,9 +467,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "benchmark I/O and verification completed, but writing the report failed: {error}"
+            diagnostic!(
+                "error: benchmark I/O and verification completed, but writing the report \
+                 failed: {error}"
             );
             ExitCode::FAILURE
         }
