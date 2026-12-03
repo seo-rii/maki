@@ -74,7 +74,7 @@ impl Endpoint {
         let log = served.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
-            for connection in 0.. {
+            for connection in 0..=usize::MAX {
                 let (socket, _) = listener.accept().await.unwrap();
                 connections.spawn(serve(socket, connection, reused, log.clone()));
             }
