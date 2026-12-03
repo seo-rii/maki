@@ -1584,7 +1584,9 @@ impl VolumeConfig {
     /// Cross-field checks for the journal bound settings the engine enforces
     /// (review M-004/M-013): every bound must be positive, and the hard
     /// journal limit must leave room for at least one sealed segment plus
-    /// the active one, or the limit could never be honoured.
+    /// the active one, or the limit could never be honoured. Under rollback
+    /// protection the bound must also fit the capacity left after the
+    /// reserves.
     fn validate_journal_bounds(&self, units_per_request: u64) -> Result<(), ConfigError> {
         let seg = self.backing.journal_segment_size.0;
         let max = self.backing.journal_max_bytes.0;
@@ -1619,6 +1621,30 @@ impl VolumeConfig {
                  request ({units_per_request} records of {record} bytes), all segment headers \
                  and a retained active segment must fit after reclaim"
             )));
+        }
+        // A protected volume's journal shares the capacity with its slots and
+        // metadata, and only a full active segment rolls: a bound the journal
+        // cannot reach inside the capacity left after the two reserves lets
+        // the active segment grow until writes fail with ENOSPC, with nothing
+        // a checkpoint may delete until a restart seals it. The defaults
+        // (256 MiB segments, 4 GiB) are such a bound in any capacity.
+        if let Some(rollback) = &self.backing.rollback_protection {
+            let capacity = rollback.capacity.0;
+            let reserves = self
+                .backing
+                .checkpoint_reserve_bytes
+                .0
+                .saturating_add(self.backing.journal_emergency_reserve_bytes.0);
+            let usable = capacity.saturating_sub(reserves);
+            if max > usable {
+                return Err(ConfigError::Invalid(format!(
+                    "backing.journal_max_bytes {max} must be at most {usable} under rollback \
+                     protection: backing.rollback_protection.capacity {capacity} less the \
+                     checkpoint and journal emergency reserves ({reserves}) holds the journal, \
+                     whose segments are reclaimed only once one fills to \
+                     journal_segment_size {seg}"
+                )));
+            }
         }
         if self.limits.max_journal_pending_bytes.0 < record {
             return Err(ConfigError::Invalid(format!(
