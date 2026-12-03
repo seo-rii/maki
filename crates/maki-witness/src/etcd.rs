@@ -241,6 +241,14 @@ impl EtcdStore {
     /// Initialize only an absent key. Ambiguous enrollment errors require open
     /// and inspection; initialization never overwrites an existing value.
     pub fn create(options: EtcdOptions, identity: [u8; 16]) -> io::Result<Self> {
+        Self::create_with_record(options, identity).map(|(store, _)| store)
+    }
+
+    /// Return the exact initial record committed by the successful transaction.
+    pub fn create_with_record(
+        options: EtcdOptions,
+        identity: [u8; 16],
+    ) -> io::Result<(Self, Record)> {
         if identity != *options.storage_identity.as_bytes() {
             return Err(invalid(
                 "initialization identity differs from configured pin",
@@ -272,8 +280,7 @@ impl EtcdStore {
                 "etcd witness initialization comparison failed",
             ));
         }
-        remaining(deadline)?;
-        Ok(store)
+        Ok((store, state.record().clone()))
     }
 
     /// Serving performs a quorum read and refuses missing or mismatched state.
