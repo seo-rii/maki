@@ -340,6 +340,11 @@ attributes, extra blocks and trailing non-whitespace text are refused.
 Private-key PEM, base64 scratch and decoded DER are erased on drop; the pinned
 rustls/ring path owns the signer. Certificate bundles cannot contain private
 keys. Use absolute paths to avoid service-manager working-directory ambiguity.
+A file that cannot be used is named in the refusal with its role and path
+(`configuration`, `TLS CA bundle`, `TLS certificate`, `TLS private key`,
+`state_dir`, and `listen` for an address that cannot be bound), and a
+symlinked configuration or private key is refused as a symbolic link; `maki`
+puts `[backing.rollback_protection.remote]` before the client's refusal.
 
 The nbdkit process's opt-in memory admission policy is separate from the witness
 service. Choose service-manager memory and locked-memory limits for the

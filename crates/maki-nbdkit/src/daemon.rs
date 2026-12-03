@@ -112,16 +112,28 @@ pub fn remote_witness_client(
             })
         })
         .collect::<Result<Vec<_>, DaemonError>>()?;
+    // The client names the file it could not use (its role and path), as
+    // the transports' `read_tls_file` does; this names the section.
+    let in_section = |error: std::io::Error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("[backing.rollback_protection.remote] {error}"),
+        )
+    };
     if let Some(identity) = remote.storage_identity {
-        Ok(Arc::new(maki_witness::failover::FailoverClient::new(
-            options,
-            *identity.as_bytes(),
-            remote.timeout_ms,
-        )?))
+        Ok(Arc::new(
+            maki_witness::failover::FailoverClient::new(
+                options,
+                *identity.as_bytes(),
+                remote.timeout_ms,
+            )
+            .map_err(in_section)?,
+        ))
     } else if options.len() == 1 && remote.addresses.is_empty() {
-        Ok(Arc::new(maki_witness::Client::new(
-            options.into_iter().next().expect("checked singleton"),
-        )?))
+        Ok(Arc::new(
+            maki_witness::Client::new(options.into_iter().next().expect("checked singleton"))
+                .map_err(in_section)?,
+        ))
     } else {
         Err(DaemonError::Refused(
             "witness failover requires an explicit storage_identity".into(),
