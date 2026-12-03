@@ -503,7 +503,7 @@ sources:
 | `volume_id` | the volume UUID, a lowercase hyphenated string |
 | `compatibility_id` | the crypto compatibility ID, a string |
 | `format_version` | the on-disk format version, an unsigned JSON integer |
-| `batch_index` | the item's position in its request, an unsigned JSON integer |
+| `batch_index` | the item's position in its request, an unsigned JSON integer (always 0 in a per-item request, which carries one item) |
 
 Every JSON request maps a per-item `payload`. Batch requests also map the volume
 `unit_index` so the server can echo it, including when context binding is disabled.

@@ -115,26 +115,56 @@ fn client_key_credential_is_appended_to_the_identity() {
     }
 }
 
-/// O-06: a credential declared with `source = "credential"` is loaded from
-/// the systemd credentials directory and nowhere else. With that directory
-/// unset, a stray `MAKI_CREDENTIAL_*` environment variable must not let the
-/// daemon attach.
+/// Marks the copy of this test binary that runs
+/// [`STRAY_ENVIRONMENT_CHILD`] in the environment it needs.
+const STRAY_ENVIRONMENT: &str = "MAKI_REVIEW_SAMPLE_STRAY_ENVIRONMENT_CHILD";
+const STRAY_ENVIRONMENT_CHILD: &str = "child_builds_no_provider_from_a_stray_environment_variable";
+
+/// Runs only in the copy of this binary that the test below starts, whose
+/// environment has no credentials directory and a stray
+/// `MAKI_CREDENTIAL_CRYPTO_TOKEN` from its start: changing either here
+/// would change the environment of a process whose other tests run
+/// meanwhile.
 #[tokio::test]
-async fn credential_source_never_falls_back_to_the_environment() {
+async fn child_builds_no_provider_from_a_stray_environment_variable() {
+    if std::env::var_os(STRAY_ENVIRONMENT).is_none() {
+        return;
+    }
+    assert!(std::env::var_os("CREDENTIALS_DIRECTORY").is_none());
+    assert!(std::env::var_os("MAKI_CREDENTIAL_CRYPTO_TOKEN").is_some());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("vol").to_string_lossy().replace('\\', "/");
     let config = parse_and_validate(&sample_with_root(&root)).unwrap();
-    std::env::remove_var("CREDENTIALS_DIRECTORY");
-    std::env::set_var("MAKI_CREDENTIAL_CRYPTO_TOKEN", "stray-development-token");
     let err = maki_nbdkit::daemon::build_provider(&config)
         .await
         .err()
         .map(|e| e.to_string())
         .expect("attach must not proceed on an environment variable");
-    std::env::remove_var("MAKI_CREDENTIAL_CRYPTO_TOKEN");
     assert!(
         err.contains("CREDENTIALS_DIRECTORY") || err.contains("crypto-token"),
         "{err}"
+    );
+}
+
+/// O-06: a credential declared with `source = "credential"` is loaded from
+/// the systemd credentials directory and nowhere else. With that directory
+/// unset, a stray `MAKI_CREDENTIAL_*` environment variable must not let the
+/// daemon attach.
+#[test]
+fn credential_source_never_falls_back_to_the_environment() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", STRAY_ENVIRONMENT_CHILD, "--test-threads=1"])
+        .env(STRAY_ENVIRONMENT, "1")
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .env("MAKI_CREDENTIAL_CRYPTO_TOKEN", "stray-development-token")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains(&format!("test {STRAY_ENVIRONMENT_CHILD} ... ok")),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

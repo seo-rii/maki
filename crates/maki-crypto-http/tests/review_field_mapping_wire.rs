@@ -308,3 +308,39 @@ async fn non_payload_sources_have_a_fixed_json_representation() {
     assert_eq!(body["ordinal"], json!(0));
     assert_eq!(body["data"], json!("AB".repeat(4096)));
 }
+
+/// `batch_index` is the item's position in its request. A per-item mapping
+/// sends one request per unit, so every request carries 0, however many
+/// units the caller handed to one call: the value must not depend on how
+/// the caller grouped units, or a retry of the same unit in another group
+/// sends a different body.
+#[tokio::test]
+async fn a_per_item_request_carries_batch_index_zero_for_every_unit() {
+    let server = TestServer::start(keyed_handler()).await;
+    let config = config(
+        &server.url(),
+        "none",
+        &single(
+            "\"/data\" = { source = \"payload\", encoding = \"base64\" }\n\
+             \"/unit\" = { source = \"unit_index\" }\n\
+             \"/ordinal\" = { source = \"batch_index\" }\n",
+        ),
+    );
+    config.validate().unwrap();
+    let provider = build(&config, &server.url()).unwrap();
+    let units: Vec<PlaintextUnit> = [7u64, 9, 11]
+        .iter()
+        .map(|&unit_index| PlaintextUnit {
+            unit_index,
+            data: SecretBuffer::from_slice(&[0x3c; 4096]),
+        })
+        .collect();
+    provider.encrypt_batch(&context(), &units).await.unwrap();
+    let requests = server.requests.lock();
+    assert_eq!(requests.len(), 3);
+    for (request, unit) in requests.iter().zip([7u64, 9, 11]) {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["unit"], json!(unit));
+        assert_eq!(body["ordinal"], json!(0), "unit {unit}");
+    }
+}

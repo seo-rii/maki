@@ -1261,20 +1261,22 @@ impl HttpCryptoProvider {
         items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
         let mut out = Vec::with_capacity(items.len());
-        for (batch_index, &(unit_index, payload)) in items.iter().enumerate() {
+        for (position, &(unit_index, payload)) in items.iter().enumerate() {
             let payload_len = payload.len();
             let (body, json): (reqwest::Body, bool) = match &op.body {
                 BodySpec::Raw => (body_from(SecretBuffer::from_slice(payload)), false),
                 BodySpec::Json { fields, .. } => {
-                    let encoded =
-                        request::encode_single(fields, context, unit_index, batch_index, payload)?;
+                    // `batch_index` is the item's position in its request,
+                    // and this request carries this item alone: 0, however
+                    // the caller grouped the units of this call.
+                    let encoded = request::encode_single(fields, context, unit_index, 0, payload)?;
                     (body_from(encoded), true)
                 }
             };
             let response = self.send(op, body, json).await.map_err(|error| {
                 // Earlier units of this call were sent: a later unit's
                 // unsent request does not make the call unsent.
-                if batch_index > 0 {
+                if position > 0 {
                     error.maybe_sent()
                 } else {
                     error
