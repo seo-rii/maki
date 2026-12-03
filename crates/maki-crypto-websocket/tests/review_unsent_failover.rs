@@ -51,6 +51,9 @@ enum Connection {
     Serve,
     /// Upgrade, read one request frame, then drop the connection unanswered.
     DropAfterFrame,
+    /// Upgrade, answer the first request frame, read a second one, then
+    /// drop the connection unanswered.
+    DropAfterSecondFrame,
     /// Refuse the upgrade with this HTTP status.
     Refuse(u16),
 }
@@ -88,8 +91,9 @@ impl Peer {
                 tokio::spawn(async move {
                     match behaviour {
                         Connection::Refuse(status) => refuse(socket, status, &refusals).await,
-                        Connection::Serve => serve(socket, &frames, false).await,
-                        Connection::DropAfterFrame => serve(socket, &frames, true).await,
+                        Connection::Serve => serve(socket, &frames, None).await,
+                        Connection::DropAfterFrame => serve(socket, &frames, Some(1)).await,
+                        Connection::DropAfterSecondFrame => serve(socket, &frames, Some(2)).await,
                     }
                 });
             }
@@ -131,16 +135,20 @@ async fn refuse(mut socket: tokio::net::TcpStream, status: u16, refusals: &Atomi
         .await;
 }
 
-async fn serve(socket: tokio::net::TcpStream, frames: &AtomicUsize, drop_after_frame: bool) {
+/// Answer every request frame, or drop the connection unanswered at frame
+/// `drop_at` (from 1).
+async fn serve(socket: tokio::net::TcpStream, frames: &AtomicUsize, drop_at: Option<usize>) {
     let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
         return;
     };
+    let mut received = 0;
     while let Some(Ok(message)) = ws.next().await {
         let Ok(text) = message.into_text() else {
             continue;
         };
         frames.fetch_add(1, Ordering::SeqCst);
-        if drop_after_frame {
+        received += 1;
+        if drop_at == Some(received) {
             return;
         }
         let request: Value = serde_json::from_str(&text).unwrap();
@@ -310,30 +318,34 @@ async fn a_request_lost_after_its_frame_was_written_is_not_failed_over() {
 }
 
 /// The transport reconnects once on its own when its capabilities declare
-/// retry safety. If the first attempt's frame was written, the reconnect's
+/// retry safety and a connection an earlier request opened is lost under a
+/// request. If the first attempt's frame was written, the reconnect's
 /// refused upgrade must not make the whole call look unsent to a dispatcher
 /// configured as not retry-safe.
 #[tokio::test]
 async fn an_unsent_reconnect_after_a_written_frame_is_not_failed_over() {
     let lost = Peer::start(|connection| {
         if connection == 0 {
-            Connection::DropAfterFrame
+            Connection::DropAfterSecondFrame
         } else {
             Connection::Refuse(400)
         }
     })
     .await;
     let good = Peer::start(|_| Connection::Serve).await;
-    let set = not_retry_safe(vec![
-        ("lost", lost.provider(true)),
-        ("good", good.provider(true)),
-    ]);
+    let lost_provider = lost.provider(true);
+    // The request that opens the connection the next one finds.
+    lost_provider
+        .encrypt_batch(&context(), &input())
+        .await
+        .unwrap();
+    let set = not_retry_safe(vec![("lost", lost_provider), ("good", good.provider(true))]);
     let error = set
         .encrypt_batch(&context(), &input())
         .await
         .expect_err("a request that may have been delivered was sent again");
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error:?}");
-    assert_eq!(lost.frames.load(Ordering::SeqCst), 1);
+    assert_eq!(lost.frames.load(Ordering::SeqCst), 2);
     assert_eq!(
         lost.refusals.load(Ordering::SeqCst),
         1,

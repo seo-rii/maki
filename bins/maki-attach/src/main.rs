@@ -4,8 +4,8 @@
 //! `/etc/maki/attach/<volume>.toml` (review M-016), optionally overridden
 //! on the command line; every value is hygiene-checked before it reaches a
 //! system utility. Plans are printed for audit; execution runs on Linux
-//! only, with NBD device allocation, mount-identity verification and
-//! reverse rollback on failure.
+//! only, with NBD device allocation, mount-identity verification and, when
+//! an attach fails, a rollback of what is observed on the host.
 
 // Output goes through `diagnostic!` and the stdout helpers below: the
 // `print!` family panics when a write fails (a closed pipe, a full disk),
@@ -88,6 +88,20 @@ fn flag(args: &[OsString], name: &str) -> Option<String> {
     flag_value(args, name)?.to_str().map(str::to_owned)
 }
 
+/// The target of `grow --size-bytes`: plain decimal digits only.
+/// `u64::from_str` accepts a leading `+`, which turned an intended relative
+/// "+N" into an absolute target that an existing larger LV already met
+/// (BUG-116).
+fn size_bytes(value: &str) -> Result<u64, String> {
+    Some(value)
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|size| *size > 0)
+        .ok_or_else(|| {
+            format!("--size-bytes {value:?} is not a size: plain decimal bytes greater than 0")
+        })
+}
+
 /// Validate the complete command before reading configuration or printing a
 /// plan. Missing values, duplicates and flags belonging to another verb are
 /// usage errors; an omitted flag alone may select a default.
@@ -141,20 +155,27 @@ fn validate_arguments(args: &[OsString]) -> Result<(), String> {
                 // Only syntax is checked through this display view. The filesystem
                 // receives the original OS pathname, including non-Unicode bytes.
                 config::check_argument(argument, &value.to_string_lossy())
+                    .map_err(|error| error.to_string())?;
             } else {
                 let value = value.to_str().ok_or("option value must be valid UTF-8")?;
-                config::check_argument(argument, value).and_then(|()| match argument {
-                    // The name selects the configuration, the attachment
-                    // state and the units: a malformed one is misuse, refused
-                    // before any of them is read.
-                    "--volume" if matches!(verb, "attach" | "verify") => {
-                        config::check_volume_name(value)
-                    }
-                    "--volume" => config::check_instance_name(value),
-                    _ => Ok(()),
-                })
+                config::check_argument(argument, value)
+                    .and_then(|()| match argument {
+                        // The name selects the configuration, the attachment
+                        // state and the units: a malformed one is misuse, refused
+                        // before any of them is read.
+                        "--volume" if matches!(verb, "attach" | "verify") => {
+                            config::check_volume_name(value)
+                        }
+                        "--volume" => config::check_instance_name(value),
+                        _ => Ok(()),
+                    })
+                    .map_err(|error| error.to_string())?;
+                // Its syntax is misuse too, refused before any configuration
+                // is read; the alignment LVM requires is checked with the plan.
+                if argument == "--size-bytes" {
+                    size_bytes(value)?;
+                }
             }
-            .map_err(|error| error.to_string())?;
         }
     }
     if !seen.contains("--volume") {
@@ -182,25 +203,41 @@ fn raw_connection(args: &[OsString], connect: bool) -> Result<RawConnection, Ref
     let mut seen = std::collections::HashSet::new();
     let mut values = std::collections::HashMap::new();
     let mut arguments = args.iter();
+    let verb = if connect {
+        "nbd-connect"
+    } else {
+        "nbd-disconnect"
+    };
     while let Some(argument) = arguments.next() {
-        let argument = argument.to_str().ok_or(Refusal::Usage)?;
+        let argument = argument
+            .to_str()
+            .ok_or_else(|| Refusal::Usage("option must be valid UTF-8".into()))?;
         if !seen.insert(argument) {
-            return Err(Refusal::Usage);
+            return Err(Refusal::Usage(format!("duplicate option {argument}")));
         }
         match argument {
             "--plan" => continue,
             "--nbd-device" | "--identifier" => {}
             "--socket" | "--block-size" if connect => {}
-            _ => return Err(Refusal::Usage),
+            _ => {
+                return Err(Refusal::Usage(format!(
+                    "unsupported argument {argument:?} for {verb}"
+                )))
+            }
         }
         let value = arguments
             .next()
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.starts_with('-'))
-            .ok_or(Refusal::Usage)?;
+            .filter(|value| !value.as_encoded_bytes().starts_with(b"-"))
+            .ok_or_else(|| Refusal::Usage(format!("missing value for {argument}")))?
+            .to_str()
+            .ok_or_else(|| Refusal::Usage("option value must be valid UTF-8".into()))?;
         values.insert(argument, value.to_string());
     }
-    let mut take = |name: &str| values.remove(name).ok_or(Refusal::Usage);
+    let mut take = |name: &str| {
+        values
+            .remove(name)
+            .ok_or_else(|| Refusal::Usage(format!("missing {name}")))
+    };
     let device = take("--nbd-device")?;
     let identifier = take("--identifier")?;
     let socket = if connect {
@@ -252,7 +289,10 @@ fn raw_nbd(verb: &str, args: &[OsString]) -> ExitCode {
     let connect = verb == "nbd-connect";
     let raw = match raw_connection(args, connect) {
         Ok(raw) => raw,
-        Err(Refusal::Usage) => return usage(),
+        Err(Refusal::Usage(error)) => {
+            diagnostic!("error: {error}");
+            return usage();
+        }
         Err(Refusal::Invalid(error)) => {
             diagnostic!("error: {error}");
             return ExitCode::from(2);
@@ -343,10 +383,10 @@ fn attach_config(
         .map_err(|e| e.to_string())
 }
 
-/// Why a verb has no plan: misuse, answered with the usage, or a value that
-/// is refused for the reason given. Both exit with status 2.
+/// Why a verb has no plan: misuse, answered with its reason and the usage,
+/// or a value that is refused for the reason given. Both exit with status 2.
 enum Refusal {
-    Usage,
+    Usage(String),
     Invalid(String),
 }
 
@@ -383,16 +423,8 @@ fn verb_plan(
         "attach" => plan_attach(&request),
         "detach" | "recover" | "cleanup" => plan_detach(&request),
         "grow" => {
-            // Plain decimal digits only: `u64::from_str` accepts a leading
-            // `+`, which turned an intended relative "+N" into an absolute
-            // target that an existing larger LV already met (BUG-116).
-            let Some(target) = flag(args, "--size-bytes")
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|size| *size > 0)
-            else {
-                return Err(Refusal::Usage);
-            };
+            let target = size_bytes(&flag(args, "--size-bytes").unwrap_or_default())
+                .map_err(Refusal::Invalid)?;
             // LVM refuses a byte size that is not sector aligned, so such a
             // target would fail on every attempt, retries included.
             if target % 512 != 0 {
@@ -414,7 +446,7 @@ fn verb_plan(
                 mountpoint: request.mountpoint.clone(),
             })
         }
-        _ => return Err(Refusal::Usage),
+        _ => return Err(Refusal::Usage(format!("unknown command {verb:?}"))),
     };
     Ok((request, plan))
 }
@@ -555,7 +587,10 @@ fn main() -> ExitCode {
         plan_only,
     ) {
         Ok(planned) => planned,
-        Err(Refusal::Usage) => return usage(),
+        Err(Refusal::Usage(reason)) => {
+            diagnostic!("error: {reason}");
+            return usage();
+        }
         Err(Refusal::Invalid(reason)) => {
             diagnostic!("error: {reason}");
             return ExitCode::from(2);

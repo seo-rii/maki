@@ -34,9 +34,7 @@ use maki_format::durable_proof::DurableProof;
 use maki_format::journal::{DurableMark, SegmentHeader};
 use maki_format::slot::SlotHeader;
 use maki_format::superblock::{Superblock, VolumeSuperblock};
-use maki_privileged::probe::{
-    choose_free_nbd, nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices,
-};
+use maki_privileged::probe::{nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices};
 
 /// An entry function: the input, and whether the code accepted it.
 pub type Entry = fn(&[u8]) -> bool;
@@ -369,13 +367,6 @@ pub fn probe_parsers(data: &[u8]) -> bool {
     if let Some(start) = text.lines().next() {
         let _ = resolve_leaf_devices(start, &mut slaves);
     }
-
-    // choose_free_nbd over a device list derived from the lines.
-    let devices: Vec<(String, bool)> = text
-        .lines()
-        .map(|l| (l.to_string(), l.len() % 2 == 0))
-        .collect();
-    let _ = choose_free_nbd(&devices);
     mounted
 }
 

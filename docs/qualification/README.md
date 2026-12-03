@@ -47,9 +47,18 @@ in [background storage regression runs](../background-storage-validation.md).
 | 2026-09-05 | [Project review](historical-reviews/project-review-2026-09-05.md) (Korean) | Assessment of `8b06c53`: nine further defects, all fixed with TDD regressions ([log](../review-remediation.md#follow-up-review-2026-09-05)) |
 | 2026-09-08 → 09-20 | [Operational readiness review and R3 fix record](historical-reviews/production-readiness-review-2026-09-08.md) (Korean) | Running record of the R3 review, its fixes, snapshot verifications and the operational approval decision (still pending) |
 
+This table and the summary below end with the R3 record. Later reviews (the
+fourth on 2026-09-23, R5 on 2026-10-01, the October reviews and the audit
+rounds after them) are recorded only in the
+[remediation log](../review-remediation.md), section by section; the
+[2026-10-15 boundary review](../review-boundaries-2026-10-15.md) and the
+[2026-10-19 follow-up](../review-followup-2026-10-19.md) have pages of their
+own beside it.
+
 ## Review history in brief
 
-This section preserves the summary that used to open the project README.
+This section preserves the summary that used to open the project README. It
+stops at 2026-09-08; see the note above for the reviews after it.
 
 | Review | Outcome |
 |---|---|

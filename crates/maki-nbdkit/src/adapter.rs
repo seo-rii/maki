@@ -21,11 +21,25 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Instant;
 
 use maki_core::engine::Engine;
 use maki_core::CoreError;
 
 use crate::daemon;
+use crate::failure_log::FailureLog;
+
+/// Panics caught at the boundary. A panic that repeats per request is
+/// logged as request failures are, at most once per second.
+static CAUGHT_PANICS: FailureLog<()> = FailureLog::new();
+
+/// The `ERROR` line of a panic caught at `now`, unless `log` suppresses it;
+/// a line written counts the ones suppressed since the previous one.
+fn log_caught_panic(log: &FailureLog<()>, now: Instant, message: &str) {
+    if let Some(suppressed) = log.admit((), now) {
+        tracing::error!(suppressed, "panic caught at NBD boundary: {message}");
+    }
+}
 
 pub const EIO: i32 = 5;
 pub const EINVAL: i32 = 22;
@@ -296,7 +310,7 @@ impl NbdAdapter {
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "panic in engine".to_string());
-                tracing::error!("panic caught at NBD boundary: {msg}");
+                log_caught_panic(&CAUGHT_PANICS, Instant::now(), &msg);
                 Err(AdapterError::with_cause(
                     EIO,
                     "panic",
@@ -559,6 +573,72 @@ type BoxCoreFuture<'a, T> =
 mod tests {
     use super::*;
     use maki_crypto::CryptoError;
+
+    /// The level, message and `suppressed` field of every event.
+    struct Capture(parking_lot::Mutex<Vec<(tracing::Level, String, Option<u64>)>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct Fields(String, Option<u64>);
+            impl tracing::field::Visit for Fields {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    if field.name() == "suppressed" {
+                        self.1 = Some(value);
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .push((*event.metadata().level(), fields.0, fields.1));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A panic that repeats per request wrote one ERROR line each time,
+    /// outside the limit that request failures are logged under. The line
+    /// is written at most once per second, the next one counting those
+    /// suppressed in between.
+    #[test]
+    fn caught_panics_are_logged_at_most_once_per_second() {
+        use std::time::{Duration, Instant};
+        let capture = Arc::new(Capture(parking_lot::Mutex::new(Vec::new())));
+        let _default = tracing::subscriber::set_default(capture.clone());
+        let log = FailureLog::new();
+        let start = Instant::now();
+        for millis in [0, 100, 900, 1000, 1500] {
+            log_caught_panic(&log, start + Duration::from_millis(millis), "boom");
+        }
+        let lines = capture.0.lock().clone();
+        let expected = |suppressed| {
+            (
+                tracing::Level::ERROR,
+                "panic caught at NBD boundary: boom".to_string(),
+                Some(suppressed),
+            )
+        };
+        assert_eq!(lines, vec![expected(0), expected(2)]);
+    }
 
     /// The plugin's failure log is rate-limited per cause: a corrupt slot
     /// and a provider outage both answer EIO, so the cause must tell them

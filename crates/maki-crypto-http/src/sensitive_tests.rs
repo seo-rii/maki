@@ -8,12 +8,11 @@ use std::time::Duration;
 use std::{future::Future, task::Context};
 
 use super::{
-    append_response_chunk, pointer_set, zeroize_json, BodySpec, Direction, FieldSource,
-    HttpCryptoProvider, HttpProviderSpec, OpSpec, PayloadEncoding, RespKind, RespSpec,
+    append_response_chunk, BodySpec, Direction, FieldSource, HttpCryptoProvider, HttpProviderSpec,
+    OpSpec, PayloadEncoding, RespKind, RespSpec,
 };
 use maki_crypto::{BatchCapability, Capability, CryptoCapabilities, CryptoContext, SecretBuffer};
 use maki_crypto_local::keysource::MapKeySource;
-use serde_json::{json, Value};
 
 const PAYLOAD_LEN: usize = 257;
 const FILL: u8 = 0xa5;
@@ -370,65 +369,6 @@ fn response_owner_is_page_lock_capable_before_plaintext_is_written() {
     set_page_locking(false);
 }
 
-#[test]
-fn zeroize_json_erases_object_key_allocations() {
-    begin_inspection();
-    let mut root = Value::Object(serde_json::Map::from_iter([(
-        sensitive_string(),
-        Value::Null,
-    )]));
-    zeroize_json(&mut root);
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
-#[test]
-fn pointer_error_erases_the_incoming_value() {
-    begin_inspection();
-    let mut root = json!({});
-    let result = pointer_set(
-        &mut root,
-        "missing-leading-slash",
-        Value::String(sensitive_string()),
-    );
-    assert!(result.is_err());
-    drop(result);
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
-#[test]
-fn pointer_overwrite_erases_the_replaced_value() {
-    begin_inspection();
-    let mut root = Value::Object(serde_json::Map::from_iter([(
-        "secret".to_string(),
-        Value::String(sensitive_string()),
-    )]));
-    pointer_set(&mut root, "/secret", Value::Null).unwrap();
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
-#[test]
-fn pointer_descent_erases_a_replaced_intermediate_value() {
-    begin_inspection();
-    let mut root = Value::Object(serde_json::Map::from_iter([(
-        "secret".to_string(),
-        Value::String(sensitive_string()),
-    )]));
-    pointer_set(&mut root, "/secret/child", Value::Null).unwrap();
-    drop(root);
-    let inspection = finish_inspection();
-
-    assert_sensitive_allocations_wiped(inspection, 1);
-}
-
 fn test_context() -> CryptoContext {
     CryptoContext {
         volume_uuid: uuid::Uuid::nil(),
@@ -745,6 +685,26 @@ fn provider_construction_error_erases_owned_credentials() {
     let inspection = finish_inspection();
 
     assert_sensitive_allocations_wiped(inspection, 4);
+}
+
+/// The identity PEM is read once, into the client's TLS configuration. A
+/// provider kept it in its spec until it was dropped at shutdown, one
+/// unlocked copy of the private key per endpoint for the life of the
+/// process; it is now released, and wiped, as soon as the client is built.
+#[test]
+fn provider_releases_its_tls_material_once_the_client_is_built() {
+    let parts = identity_parts();
+    let spec = sensitive_credentials_spec(Some(super::TlsSpec {
+        ca_pem: None,
+        identity_pem: Some(format!("{}{}", parts.key_a, parts.certificate).into_bytes()),
+    }));
+
+    let provider = HttpCryptoProvider::new(spec).unwrap();
+
+    assert!(
+        provider.spec.tls.is_none(),
+        "the provider kept its TLS material after building the client"
+    );
 }
 
 #[test]
@@ -1294,4 +1254,21 @@ async fn http_request_copies_input_only_for_owned_raw_bodies() {
             );
         }
     }
+}
+
+#[test]
+fn zeroize_json_erases_object_key_allocations() {
+    use super::zeroize_json;
+    use serde_json::Value;
+
+    begin_inspection();
+    let mut root = Value::Object(serde_json::Map::from_iter([(
+        sensitive_string(),
+        Value::Null,
+    )]));
+    zeroize_json(&mut root);
+    drop(root);
+    let inspection = finish_inspection();
+
+    assert_sensitive_allocations_wiped(inspection, 1);
 }

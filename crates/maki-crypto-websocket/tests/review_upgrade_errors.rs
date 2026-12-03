@@ -1,4 +1,8 @@
 //! F04: HTTP upgrade failures retain their HTTP error class and retry policy.
+//! The transport asks for an upgrade once per call: a refusal, transient or
+//! not, goes back to the dispatcher, which spaces a retry by its backoff and
+//! charges it to the endpoint's retry budget; a retry-safe provider asked
+//! again at once (`review_transparent_resend.rs`).
 //!
 //! The upgrade is the same static GET on every connection and carries no
 //! crypto request, so a refusal is never the request's fault. A generic 4xx
@@ -101,17 +105,11 @@ async fn f04_upgrade_status_controls_class_and_retry_count() {
                 expected,
                 "HTTP {status}, retry_safe={retry_safe}"
             );
-            let attempts = if retry_safe
-                && matches!(expected, ErrorClass::Retryable | ErrorClass::Throttled)
-            {
-                2
-            } else {
-                1
-            };
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                attempts,
-                "HTTP {status}, retry_safe={retry_safe}"
+                1,
+                "HTTP {status}, retry_safe={retry_safe}: a refused upgrade is not asked again \
+                 outside the dispatcher's backoff and retry budget"
             );
             let diagnostic = format!("{error:?}");
             assert!(

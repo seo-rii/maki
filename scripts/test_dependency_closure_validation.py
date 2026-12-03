@@ -4,8 +4,10 @@ The root helper (`maki-attach`, built on `maki-privileged`) must never link
 code that can handle key material (SPEC §6, PRIV-010): no workspace crate
 but `maki-privileged`, and no cryptographic, hashing, random-number or TLS
 crate anywhere in its normal and build dependencies. The production graph
-keeps one `webpki-roots` line (`crates/maki-crypto/Cargo.toml`) and no
-`aws-lc` beside the ring backend (`crates/maki-crypto-grpc/Cargo.toml`).
+keeps one `webpki-roots` line (`crates/maki-crypto/Cargo.toml`), no
+`aws-lc` beside the ring backend, and none of the server side of tonic, whose
+default features the gRPC client does not take
+(`crates/maki-crypto-grpc/Cargo.toml`).
 """
 
 from pathlib import Path
@@ -143,6 +145,16 @@ class HelperClosureContract(unittest.TestCase):
             self.assert_clean(helper_closure(*packages), members)
 
 
+def features_of(package):
+    """The features of `package` enabled in the production graph."""
+    output = subprocess.check_output([
+        "cargo", "tree", "--locked", "--workspace", "--exclude", "maki-test-support",
+        "--target", "all", "--edges", "normal,build", "--invert", package,
+        "--depth", "0", "--prefix", "none", "--format", "{f}",
+    ], cwd=ROOT, text=True)
+    return {feature for line in output.splitlines() for feature in line.split(",") if feature}
+
+
 class ProductionTlsGraphContract(unittest.TestCase):
     def setUp(self):
         self.packages = cargo_tree("--workspace", "--exclude", "maki-test-support")
@@ -155,6 +167,19 @@ class ProductionTlsGraphContract(unittest.TestCase):
         self.assertIn("ring", {name for name, _ in self.packages})
         self.assertEqual(
             sorted(name for name, _ in self.packages if name.startswith("aws-lc")), [])
+
+    def test_no_grpc_server_in_the_client(self):
+        # tonic's default `router` and `server` features brought axum,
+        # matchit, a second socket2 line and hyper's server into every
+        # production build, which only ever uses the client channel.
+        names = {name for name, _ in self.packages}
+        self.assertIn("tonic", names)
+        self.assertEqual(sorted(names & {"axum", "axum-core", "matchit"}), [])
+        socket2 = sorted(version for name, version in self.packages if name == "socket2")
+        self.assertEqual(len(socket2), 1, socket2)
+        hyper = features_of("hyper")
+        self.assertIn("client", hyper)
+        self.assertNotIn("server", hyper)
 
 
 if __name__ == "__main__":
