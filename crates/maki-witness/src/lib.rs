@@ -4,8 +4,10 @@
 //! single client call never retries. Identity-pinned endpoint sets retry the
 //! same operation after transport failures, resolving possible durable commits.
 
-// Diagnostics go through `tracing`: the `print!` family panics when the
-// write fails (a closed pipe, a full disk). Tests may print.
+// Diagnostics go through `tracing` (`maki-witness serve` sends them to
+// stderr): the `print!` family panics when the write fails (a closed pipe,
+// a full disk). No request payload, credential or peer-provided text is
+// logged. Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod failover;
@@ -24,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub use maki_backing::remote_witness::Role;
-use maki_backing::remote_witness::{Record, Request, Rpc, StateStore};
+use maki_backing::remote_witness::{Action, Record, Request, Rpc, StateStore};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -492,13 +494,57 @@ pub fn state_handler(store: StateStore) -> Arc<Handler> {
 /// Return native records for direct serialization by the server.
 pub fn record_handler(store: StateStore) -> Arc<Handler<Record>> {
     let store = Mutex::new(store);
+    let reported = AtomicBool::new(false);
     Arc::new(move |role, request| {
         let request = operation(request)?;
-        let mut store = store
-            .lock()
-            .map_err(|_| io::Error::other("witness store poisoned"))?;
-        store.handle(role, &request)
+        let mut store = store.lock().map_err(|_| {
+            let error = io::Error::other("witness store poisoned");
+            report_poisoned(&reported, &error);
+            error
+        })?;
+        let result = store.handle(role, &request);
+        if let Err(error) = &result {
+            if store.is_poisoned() {
+                report_poisoned(&reported, error);
+            }
+        }
+        result
     })
+}
+
+/// Say once, with its cause, that the authority now answers every request
+/// as unavailable: each request's own line does not tell that it will last.
+fn report_poisoned(reported: &AtomicBool, cause: &io::Error) {
+    if !reported.swap(true, Ordering::AcqRel) {
+        tracing::error!(
+            error = %cause,
+            "the witness state is no longer known; every request is answered as unavailable \
+             until maki-witness serve is restarted"
+        );
+    }
+}
+
+/// The name of the action a request asks for, for the log: read as the
+/// handler reads it, so it is one of the known names, never peer text.
+fn action_name(request: &[u8]) -> &'static str {
+    match operation(request).map(|request| request.action) {
+        Ok(Action::Inspect) => "inspect",
+        Ok(Action::Claim) => "claim",
+        Ok(Action::Takeover) => "takeover",
+        Ok(Action::RecoverEnrollment) => "recover_enrollment",
+        Ok(Action::ClaimRestore { .. }) => "claim_restore",
+        Ok(Action::Activate { .. }) => "activate",
+        Ok(Action::Advance { .. }) => "advance",
+        Ok(Action::Release) => "release",
+        Err(_) => "unreadable",
+    }
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Writer => "writer",
+        Role::Admin => "admin",
+    }
 }
 
 /// A state handler's reading of the operation a request carries.
@@ -663,6 +709,40 @@ pub struct Server {
     timeout: Duration,
     max_connections: usize,
     active: Arc<AtomicUsize>,
+    connection_failures: Throttle,
+}
+
+/// The shortest time between two log lines of one throttled kind.
+const DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Lets one log line of a kind through per [`DIAGNOSTIC_INTERVAL`] and
+/// counts those it holds back. Whoever can reach the port can fail a
+/// connection (a port scan, a TCP health check), and a persistent accept
+/// failure repeats every [`ACCEPT_BACKOFF`].
+#[derive(Default)]
+struct Throttle(Mutex<ThrottleState>);
+
+#[derive(Default)]
+struct ThrottleState {
+    next: Option<Instant>,
+    omitted: u64,
+}
+
+impl Throttle {
+    /// `Some(lines held back since the last one)` when a line may be
+    /// logged at `now`.
+    fn admit(&self, now: Instant) -> Option<u64> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.next.is_some_and(|next| now < next) {
+            state.omitted += 1;
+            return None;
+        }
+        state.next = Some(now + DIAGNOSTIC_INTERVAL);
+        Some(std::mem::take(&mut state.omitted))
+    }
 }
 
 /// Connections that have not yet been given a worker slot, oldest first.
@@ -859,6 +939,7 @@ impl Server {
             timeout,
             max_connections: options.max_connections,
             active: Arc::new(AtomicUsize::new(0)),
+            connection_failures: Throttle::default(),
         })
     }
 
@@ -974,27 +1055,57 @@ impl Server {
         deadline: Instant,
         handler: &Handler<R>,
     ) -> io::Result<()> {
-        let frame = read_frame(&mut tls)?;
-        let request = parse_request(&frame)?;
-        remaining(deadline)?;
+        let peer = tls.sock.socket.peer_addr().ok();
+        let failed = |error: io::Error| {
+            self.connection_failed(peer, &error);
+            error
+        };
+        let frame = read_frame(&mut tls).map_err(failed)?;
+        let request = parse_request(&frame).map_err(failed)?;
+        remaining(deadline).map_err(failed)?;
+        let operation = request.request.get().as_bytes();
         let outcome = match role {
-            Some(role) => handler(role, request.request.get().as_bytes()),
+            Some(role) => handler(role, operation),
             None => Err(unlisted()),
         };
         let (response, error) = match outcome {
             Ok(response) => (Some(response), None),
-            Err(error) => (None, Some(wire_error(&error))),
+            Err(error) => {
+                log_refusal(&tls, role, operation, &error);
+                (None, Some(wire_error(&error)))
+            }
         };
-        remaining(deadline)?;
+        remaining(deadline).map_err(failed)?;
         let bytes = serialize_frame(&WireResponse {
             version: WIRE_VERSION,
             id: request.id,
             response,
             error,
         })
-        .map_err(|_| corrupt("witness response serialization failed"))?;
-        write_frame(&mut tls, bytes.expose())?;
+        .map_err(|_| corrupt("witness response serialization failed"))
+        .map_err(failed)?;
+        write_frame(&mut tls, bytes.expose()).map_err(failed)?;
         role.map(|_| ()).ok_or_else(unlisted)
+    }
+
+    /// Log a connection that ended without its answer, at most once per
+    /// [`DIAGNOSTIC_INTERVAL`] (see [`Throttle`]).
+    fn connection_failed(&self, peer: Option<SocketAddr>, error: &io::Error) {
+        let Some(omitted) = self.connection_failures.admit(Instant::now()) else {
+            return;
+        };
+        match peer {
+            Some(peer) => tracing::warn!(
+                %error,
+                omitted,
+                "witness connection from {peer} failed before it was answered"
+            ),
+            None => tracing::warn!(
+                %error,
+                omitted,
+                "a witness connection failed before it was answered"
+            ),
+        }
     }
 
     /// Serve connections, retrying accept and thread-creation failures.
@@ -1037,6 +1148,8 @@ impl Server {
         handshakes: Arc<Handshakes>,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> io::Result<()> {
+        let accept_failures = Throttle::default();
+        let spawn_failures = Throttle::default();
         for accepted in incoming {
             let socket = match accepted {
                 Ok(socket) => socket,
@@ -1047,14 +1160,26 @@ impl Server {
                 // freshness authority of every volume using it. Pause so a
                 // persistent failure does not spin, and keep accepting, as
                 // the control socket does (O-04).
-                Err(_) => {
+                Err(error) => {
+                    if let Some(omitted) = accept_failures.admit(Instant::now()) {
+                        tracing::warn!(
+                            %error,
+                            omitted,
+                            "accepting a witness connection failed; retrying"
+                        );
+                    }
                     std::thread::sleep(ACCEPT_BACKOFF);
                     continue;
                 }
             };
+            let peer = socket.peer_addr().ok();
             let deadline = Instant::now() + self.timeout;
-            let Ok(ticket) = handshakes.admit(&socket, deadline) else {
-                continue;
+            let ticket = match handshakes.admit(&socket, deadline) {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    self.connection_failed(peer, &error);
+                    continue;
+                }
             };
             let server = self.clone();
             let handler = handler.clone();
@@ -1062,10 +1187,11 @@ impl Server {
                 // Keep this outside the inner closure so TLS state is
                 // destroyed before the task's lifetime charge releases.
                 let ticket = ticket;
-                // No application payloads or remote error text are logged.
-                let _ = (|| {
+                // No application payloads or remote error text are logged;
+                // `respond` logs what happens to the request.
+                let accepted = (|| -> io::Result<_> {
                     let (tls, role) = server.authenticate(socket, deadline)?;
-                    let _permit = match role {
+                    let permit = match role {
                         Some(_) => {
                             let permit = server.reserve_until(deadline, &ticket)?;
                             ticket.worker_acquired()?;
@@ -1073,13 +1199,26 @@ impl Server {
                         }
                         None => None,
                     };
-                    server.respond(tls, role, deadline, handler.as_ref())
+                    Ok((tls, role, permit))
                 })();
+                match accepted {
+                    Ok((tls, role, _permit)) => {
+                        let _ = server.respond(tls, role, deadline, handler.as_ref());
+                    }
+                    Err(error) => server.connection_failed(peer, &error),
+                }
             }));
-            if spawned.is_err() {
+            if let Err(error) = spawned {
                 // Thread creation can hit the same transient resource
                 // pressure as accept. Dropping the failed task closes its
                 // socket and releases its ticket; keep the listener alive.
+                if let Some(omitted) = spawn_failures.admit(Instant::now()) {
+                    tracing::warn!(
+                        %error,
+                        omitted,
+                        "starting a witness connection thread failed; the connection was dropped"
+                    );
+                }
                 std::thread::sleep(ACCEPT_BACKOFF);
             }
         }
@@ -1112,6 +1251,57 @@ fn parse_request(frame: &SecretBuffer) -> io::Result<IncomingRequest<'_>> {
         return Err(corrupt("unsupported witness wire version"));
     }
     Ok(request)
+}
+
+/// Log why a request was refused, before the answer is sent. The error is
+/// the handler's own (or the allow-list's), never text from the peer.
+fn log_refusal(tls: &ServerStream, role: Option<Role>, operation: &[u8], error: &io::Error) {
+    let certificate = tls
+        .conn
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .map(|certificate| certificate_fingerprint(certificate))
+        .unwrap_or_default();
+    let Some(role) = role else {
+        tracing::warn!(
+            certificate_sha256 = %certificate,
+            "denied a witness request: the CA trusts the client certificate, but the \
+             allow-list does not name it"
+        );
+        return;
+    };
+    let role = role_name(role);
+    let action = action_name(operation);
+    match wire_error(error) {
+        WireError::PermissionDenied => tracing::warn!(
+            certificate_sha256 = %certificate,
+            role,
+            action,
+            %error,
+            "denied a witness request"
+        ),
+        WireError::Unavailable => tracing::warn!(
+            certificate_sha256 = %certificate,
+            role,
+            action,
+            %error,
+            "answered a witness request as unavailable"
+        ),
+        WireError::InvalidRequest => tracing::warn!(
+            certificate_sha256 = %certificate,
+            role,
+            action,
+            %error,
+            "rejected a witness request as invalid"
+        ),
+        WireError::Conflict => tracing::info!(
+            certificate_sha256 = %certificate,
+            role,
+            action,
+            %error,
+            "refused a witness request that does not match the current record"
+        ),
+    }
 }
 
 /// The refusal a handler's error is answered with.

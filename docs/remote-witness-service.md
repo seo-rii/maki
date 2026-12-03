@@ -124,6 +124,31 @@ The line includes the actual listening address. Service-manager integration,
 network policy and independently managed persistent storage are operator
 provisioning steps.
 
+### Server log
+
+After the listening line, `serve` logs to stderr (the service manager's
+journal) at `info`:
+
+- a refused request, before it is answered, with the client certificate's
+  SHA-256 fingerprint: a certificate the CA trusts but the allow-list does
+  not name (`WARN`, the fingerprint to add); and, with the role and the
+  action name, a denial, a request answered as unavailable or rejected as
+  invalid (`WARN`) and one that does not match the current record (`INFO`),
+  each with the server's own error;
+- once, as an `ERROR`, the moment a local authority's state can no longer be
+  trusted and every later request is answered as unavailable until a
+  restart, with its cause;
+- a connection that failed before it was answered (a client that hung up,
+  an untrusted or missing certificate, a timeout, an eviction from a full
+  handshake table),
+  a failed `accept` and a failed thread creation, each with its peer address
+  where there is one and the error. Anyone who can reach the port can fail a
+  connection, so each of these three kinds logs at most one line a minute;
+  `omitted` counts the lines of that kind held back since the last one.
+
+Requests that succeed are not logged. No request payload, credential or text
+a peer sent is logged.
+
 A local authority answers a change only after writing and syncing
 `remote.next`, renaming it over `remote.state` and syncing the directory. A
 failure before the rename (EMFILE, ENOSPC or EIO while opening, writing or
@@ -145,8 +170,10 @@ state it reads, and clients resolve their pending request against it. A
 makes it refuse the next request as invalid, which a client takes as final
 (it stops the session that sent it), and answer every later request as
 unavailable until a restart; one that disappears is answered as unavailable.
-`serve` logs nothing about either. The restart then serves whatever valid
-state the file holds: find out what changed it first.
+`serve` logs the request answered as unavailable or invalid and, once, that
+every later request is answered as unavailable until a restart, with the
+cause. The restart then serves whatever valid state the file holds: find out
+what changed it first.
 
 ## Initialize a replicated authority
 
@@ -736,7 +763,8 @@ waiting, framing and replies; slow fragments cannot extend it. A blocked local
 filesystem operation cannot be forcibly cancelled by the socket deadline, but
 workers remain bounded and clients time out.
 
-TLS/protocol failures do not log request payloads or peer-provided error text.
+TLS/protocol failures are logged without request payloads or peer-provided
+error text (see [Server log](#server-log)).
 Missing or untrusted certificates, unknown identities, wrong server names,
 wrong roles, unsupported versions, unknown fields, oversized or truncated
 frames, and mismatched response identities fail closed. Credential and

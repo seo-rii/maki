@@ -17,6 +17,13 @@ pub struct FailoverClient {
     preferred: AtomicUsize,
 }
 impl FailoverClient {
+    /// `timeout_ms` bounds the whole call, every attempt included. Each
+    /// attempt gets an equal share of the time left among the frontends not
+    /// yet tried, capped by that endpoint's own `ClientOptions::timeout_ms`.
+    /// The volume configuration has one `timeout_ms`, which the daemon passes
+    /// as both (`maki_nbdkit::daemon::remote_witness_client`): there the
+    /// share alone decides, and the cap matters only to a caller that gives
+    /// an endpoint less time than the call.
     pub fn new(
         endpoints: Vec<ClientOptions>,
         identity: [u8; 16],
