@@ -93,9 +93,10 @@ class DocumentedVolumes(unittest.TestCase):
             state = Path(directory)
             (state / "stop1.nbd").write_text(json.dumps({"device": "/dev/nbd2", "volume": "stop1"}))
             self.assertEqual(self.driver.device_of("stop1", state), "/dev/nbd2")
-            (state / "stop1.nbd").write_text(json.dumps({"device": "/dev/sda"}))
-            with self.assertRaisesRegex(RuntimeError, "names no NBD device"):
-                self.driver.device_of("stop1", state)
+            for device in ("/dev/sda", "/dev/nbd256", "/dev/nbd01"):
+                (state / "stop1.nbd").write_text(json.dumps({"device": device}))
+                with self.subTest(device=device), self.assertRaisesRegex(RuntimeError, "names no NBD device"):
+                    self.driver.device_of("stop1", state)
 
     def test_the_stop_times_are_the_journals_for_the_stop_job_after_the_request(self):
         # systemd forgets a unit that has stopped, and its timestamps with
@@ -187,6 +188,7 @@ class StopTogether(unittest.TestCase):
         # connection alone remains; one whose filesystem stays mounted.
         self.left = None
         self.left_backend = None
+        self.left_pid = None
         self.mounted = None
         self.stop_status = 0
         # As systemd does: `systemctl stop` of the targets returns once the
@@ -211,6 +213,8 @@ class StopTogether(unittest.TestCase):
                     (self.state / f"{name}.nbd").unlink()
                     if self.left_backend != name:
                         (self.sysfs / f"nbd{index}/backend").unlink()
+                    if self.left_pid == name:
+                        (self.sysfs / f"nbd{index}/pid").write_text("4242\n")
             return subprocess.CompletedProcess(argv, self.stop_status)
         if argv[0] == "journalctl":
             unit = next(word[len("UNIT="):] for word in argv if word.startswith("UNIT="))
@@ -303,6 +307,7 @@ class StopTogether(unittest.TestCase):
                  "opener": (3, "the opener of /dev/nbd0 exited with status 3"),
                  "left": ("stop2", "stop2: its attach record remains"),
                  "backend": ("stop2", "stop2: /dev/nbd1 still shows the connection maki-1"),
+                 "pid": ("stop2", "stop2: /dev/nbd1 still shows a connection's pid without a backend"),
                  "mounted": ("stop3", "stop3: /srv/stop3 is still mounted")}
         for name, (value, message) in cases.items():
             with self.subTest(case=name):
@@ -317,6 +322,8 @@ class StopTogether(unittest.TestCase):
                     opener = {"status": value}
                 elif name == "backend":
                     self.left_backend = value
+                elif name == "pid":
+                    self.left_pid = value
                 elif name == "mounted":
                     self.mounted = value
                 else:

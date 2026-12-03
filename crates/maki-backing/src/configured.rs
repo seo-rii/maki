@@ -1,17 +1,21 @@
-//! The directories a volume configuration names. A command that must open
-//! one and cannot refuses it with the directory, its path, the setting that
-//! names it and what to check, instead of the bare system error: a missing
-//! directory is often a typo, or a filesystem that is not mounted.
+//! The directories a volume configuration names, and the snapshot directory
+//! a command is given. A command that must open one and cannot refuses it
+//! with the directory, its path, the setting that names it (if one does) and
+//! what to check, instead of the bare system error: a missing directory is
+//! often a typo, or a filesystem that is not mounted.
 
 use std::io;
 use std::path::Path;
 
 use crate::FileBacking;
 
-/// A directory a configuration names, as its refusals describe it.
+/// A directory a configuration names, or a command, as its refusals
+/// describe it.
 pub struct ConfiguredDirectory {
     what: &'static str,
-    key: &'static str,
+    /// The setting that names the directory; `None` for one given on the
+    /// command line.
+    key: Option<&'static str>,
     /// Whether a path that, followed, is something other than a directory
     /// is refused as invalid input: the rollback witness has always refused
     /// one so (its own check follows the path). Every other path that is
@@ -22,15 +26,23 @@ pub struct ConfiguredDirectory {
 /// `backing.root`.
 pub const BACKING_ROOT: ConfiguredDirectory = ConfiguredDirectory {
     what: "backing root",
-    key: "backing.root",
+    key: Some("backing.root"),
     other_than_a_directory_is_input: false,
 };
 
 /// `backing.rollback_protection.witness_root`.
 pub const WITNESS_ROOT: ConfiguredDirectory = ConfiguredDirectory {
     what: "rollback witness directory",
-    key: "backing.rollback_protection.witness_root",
+    key: Some("backing.rollback_protection.witness_root"),
     other_than_a_directory_is_input: true,
+};
+
+/// The snapshot directory that `maki volume restore` is given, which
+/// `maki volume snapshot` wrote.
+pub const SNAPSHOT_DIRECTORY: ConfiguredDirectory = ConfiguredDirectory {
+    what: "snapshot directory",
+    key: None,
+    other_than_a_directory_is_input: false,
 };
 
 impl ConfiguredDirectory {
@@ -53,9 +65,12 @@ impl ConfiguredDirectory {
     }
 
     /// The directory at `path` as the refusals name it: "the backing root
-    /// <path> (`backing.root`)".
+    /// <path> (`backing.root`)", or "the snapshot directory <path>".
     pub fn named(&self, path: &Path) -> String {
-        format!("the {} {} (`{}`)", self.what, path.display(), self.key)
+        match self.key {
+            Some(key) => format!("the {} {} (`{key}`)", self.what, path.display()),
+            None => format!("the {} {}", self.what, path.display()),
+        }
     }
 
     /// `error`, met while reaching or reading the directory at `path`,
@@ -63,21 +78,25 @@ impl ConfiguredDirectory {
     /// kind is the one `error` has, but for what
     /// `other_than_a_directory_is_input` says.
     pub fn refusal(&self, path: &Path, error: io::Error) -> io::Error {
-        let Self { what, key, .. } = self;
-        let shown = path.display();
+        let named = self.named(path);
         let (kind, message) = match error.kind() {
             io::ErrorKind::NotFound => (
                 error.kind(),
                 format!(
-                    "the {what} {shown} (`{key}`) does not exist: check the configured path for \
-                     a typo and that the filesystem that holds it is mounted"
+                    "{named} does not exist: check the {}path for a typo and that the \
+                     filesystem that holds it is mounted",
+                    if self.key.is_some() {
+                        "configured "
+                    } else {
+                        ""
+                    }
                 ),
             ),
             io::ErrorKind::PermissionDenied => (
                 error.kind(),
                 format!(
-                    "this process may not open the {what} {shown} (`{key}`): {error}; check the \
-                     owner and mode of the directory and of the directories above it"
+                    "this process may not open {named}: {error}; check the owner and mode of \
+                     the directory and of the directories above it"
                 ),
             ),
             io::ErrorKind::NotADirectory => {
@@ -104,13 +123,10 @@ impl ConfiguredDirectory {
                     } else {
                         error.kind()
                     },
-                    format!("the {what} {shown} (`{key}`) {wrong}"),
+                    format!("{named} {wrong}"),
                 )
             }
-            _ => (
-                error.kind(),
-                format!("cannot open the {what} {shown} (`{key}`): {error}"),
-            ),
+            _ => (error.kind(), format!("cannot open {named}: {error}")),
         };
         io::Error::new(kind, message)
     }

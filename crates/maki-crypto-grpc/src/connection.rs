@@ -40,7 +40,10 @@ enum ConnectionFailure {
 
 impl ConnectionFailure {
     fn classify(error: &(dyn std::error::Error + 'static)) -> Self {
-        if error.is::<rustls::Error>() {
+        if error
+            .downcast_ref::<rustls::Error>()
+            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure)
+        {
             return Self::Tls;
         }
         // io::Error can hide the typed rustls error in get_ref() rather than
@@ -140,6 +143,12 @@ impl ConnectionCache {
             current: Mutex::new(None),
             initial_progress_timeout,
         }
+    }
+
+    /// The connector every connection of this cache is dialed with.
+    #[cfg(test)]
+    pub(super) fn connector(&self) -> HttpConnector {
+        self.connector.clone()
     }
 
     pub(super) fn exchange(&self) -> Exchange<'_> {
@@ -271,6 +280,21 @@ mod tests {
                 "endpoint fatal: grpc TLS authentication or protocol failure"
             );
         }
+    }
+
+    /// rustls refuses a write once this side's TLS 1.2 keys reach their
+    /// record limit: that ends the connection, not the endpoint.
+    #[test]
+    fn a_write_refused_at_the_tls12_record_limit_is_not_a_tls_failure() {
+        let error = WrappedFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::EncryptError,
+        )));
+        assert_eq!(
+            ConnectionFailure::classify(&error),
+            ConnectionFailure::Transport
+        );
+        assert!(tls_failure(&error).is_none());
     }
 
     #[test]

@@ -885,6 +885,7 @@ crypto_compatibility_id = "credential-wipe-test"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 [[crypto.http.endpoint]]
 name = "primary"
 url = "https://crypto.internal"

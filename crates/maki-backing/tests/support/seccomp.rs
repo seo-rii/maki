@@ -4,8 +4,28 @@
 //! call of that thread and of the threads it starts afterwards: it kills
 //! the process (a crash at that call) or makes the call fail with an errno
 //! (a full disk at that call) while the process goes on.
+//!
+//! Where a filter cannot be installed (a container policy that refuses
+//! nested filters), the test that needed it prints that it is skipped and
+//! passes, and a run that does not show passing tests' output never shows
+//! the notice. `MAKI_TEST_REQUIRE_SECCOMP=1`, which CI sets, makes it a
+//! failure instead ([`unavailable`]).
+
+/// Set to `1`, an interruption that cannot be arranged fails the test.
+pub const REQUIRE: &str = "MAKI_TEST_REQUIRE_SECCOMP";
+
+/// Report that `test` could not arrange `step` in its child process: a
+/// skip notice, or a panic where [`REQUIRE`] is `1`.
+pub fn unavailable(test: &str, step: &str) {
+    let reason = format!("cannot arrange `{step}` in a child process");
+    if std::env::var_os(REQUIRE).is_some_and(|value| value == "1") {
+        panic!("{test}: {reason}, and {REQUIRE}=1 requires it");
+    }
+    eprintln!("{test}: skipped: {reason}");
+}
 
 /// The filter action that makes the call fail with `errno`.
+#[allow(dead_code)] // not every test target uses it
 pub fn fails_with(errno: i32) -> u32 {
     libc::SECCOMP_RET_ERRNO | (errno as u32 & libc::SECCOMP_RET_DATA)
 }

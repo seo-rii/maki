@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
       - name: tag, workspace version and ref
@@ -73,7 +73,7 @@ jobs:
             build-essential dpkg-dev python3 git curl ca-certificates
       # Candidate versions count the commits below the source: the whole
       # history, which prepare_release.py refuses to do without.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -83,7 +83,9 @@ jobs:
       # here, so the rhel9 job's root-owned TMPDIR is not needed.
       - name: root in the runner-owned workspace
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
       - name: release candidate bundle
         run: |
           set -euo pipefail
@@ -94,7 +96,7 @@ jobs:
           set -euo pipefail
           (cd dist/deb && sha256sum --check --strict SHA256SUMS)
           dpkg-deb --info dist/deb/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: deb
           path: dist/deb
@@ -113,13 +115,15 @@ jobs:
         run: |
           dnf install -y -q --setopt=install_weak_deps=False \
             gcc git-core python3 python3.11 rpm-build findutils diffutils
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
       - name: root in the runner-owned workspace
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
       - name: packaged binaries
         run: |
           set -euo pipefail
@@ -146,7 +150,7 @@ jobs:
           set -euo pipefail
           (cd dist/rpm && sha256sum --check --strict SHA256SUMS)
           rpm -qip dist/rpm/*.rpm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: rpm
           path: dist/rpm
@@ -160,14 +164,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: deb
           path: dist/deb
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: rpm
           path: dist/rpm

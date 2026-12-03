@@ -907,8 +907,16 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
         }
         RemoteVolume::Snapshot { directory: target } => {
             RollbackBacking::check_snapshot_destination(target).map_err(|e| e.to_string())?;
-            let backing = RollbackBacking::open_remote(Path::new(&cfg.backing.root), rpc.clone())
-                .map_err(|e| e.to_string())?;
+            // Only read the volume: the view authenticates the authority's
+            // current generation where it is and holds the locks that keep
+            // a writer and every operation that changes the root out until
+            // it is dropped, after the descriptor is durable. Nothing is
+            // claimed, forked or released.
+            let backing = maki_backing::ReadOnlyRollbackBacking::open_remote(
+                Path::new(&cfg.backing.root),
+                rpc.clone(),
+            )
+            .map_err(|e| e.to_string())?;
             let descriptor = backing.snapshot_remote(target).map_err(|e| e.to_string())?;
             let bytes = serde_json::to_vec(&descriptor).map_err(|e| e.to_string())?;
             if bytes.len() as u64 > SNAPSHOT_DESCRIPTOR_LIMIT {
@@ -928,10 +936,6 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<String, Str
             file.sync_data().map_err(|e| e.to_string())?;
             disk.sync_dir("").map_err(|e| e.to_string())?;
             drop(backing);
-            let released = witness_record(rpc.as_ref())?;
-            if released.phase != Phase::Released || released.current.as_ref() != Some(&descriptor) {
-                return Err("snapshot was copied but writer release could not be confirmed".into());
-            }
             serde_json::to_string(&descriptor).map_err(|e| e.to_string())?
         }
         RemoteVolume::Takeover { approval } => {

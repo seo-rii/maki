@@ -21,6 +21,9 @@ use maki_backing::{Backing, RollbackBacking};
 use maki_witness::{Client, ClientOptions, Principal, Server, ServerOptions, TlsFiles};
 
 const KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+/// The protected capacity of the fixture's volume: room for its 2 MiB journal
+/// bound, which a protected configuration must fit in.
+const CAPACITY: u64 = 2 << 20;
 
 struct Service {
     address: SocketAddr,
@@ -255,7 +258,7 @@ journal_max_bytes="2MiB"
 checkpoint_reserve_bytes="0B"
 journal_emergency_reserve_bytes="0B"
 [backing.rollback_protection]
-capacity="64KiB"
+capacity="2MiB"
 [backing.rollback_protection.remote]
 address="{address}"
 server_name="localhost"
@@ -309,7 +312,7 @@ client_key_file={key:?}
         }
     }
     fn create(&self) -> RollbackBacking {
-        RollbackBacking::create_remote(&self.root, self.writer.clone(), 64 * 1024).unwrap()
+        RollbackBacking::create_remote(&self.root, self.writer.clone(), CAPACITY).unwrap()
     }
     /// A configuration `name` of the writer for a volume that holds data:
     /// a key in a file, a capacity the data fits in and a control socket of
@@ -326,7 +329,7 @@ client_key_file={key:?}
                 r#"key={source="env",name="unused-admin-key"}"#,
                 &format!("key={{source=\"file\",name={:?}}}", key.to_str().unwrap()),
             )
-            .replace(r#"capacity="64KiB""#, r#"capacity="8MiB""#)
+            .replace(r#"capacity="2MiB""#, r#"capacity="8MiB""#)
             + &format!("[control]\nsocket={:?}\n", socket.to_str().unwrap());
         assert!(text.contains(edit.0), "{edit:?}");
         let path = self.dir.path().join(name);
@@ -396,6 +399,10 @@ fn snapshot_is_durable_canonical_and_refuses_live_writer_or_existing_target() {
     .success());
     assert!(!target.exists());
     drop(backing);
+    // The snapshot only reads the volume: it claims no writer, so the
+    // authority's record (its fence included) and the live root stay as
+    // they were, and the descriptor is the authority's current generation.
+    let (record, live) = (inspect(fixture.writer.as_ref()), tree(&fixture.root));
     let output = success(&[
         "volume",
         "snapshot",
@@ -407,6 +414,16 @@ fn snapshot_is_durable_canonical_and_refuses_live_writer_or_existing_target() {
     assert_eq!(bytes, serde_json::to_vec(&descriptor).unwrap());
     let before = inspect(fixture.writer.as_ref());
     assert_eq!(before.phase, Phase::Released);
+    assert_eq!(
+        before, record,
+        "the snapshot changed the authority's record"
+    );
+    assert_eq!(before.current.as_ref(), Some(&descriptor));
+    assert_eq!(
+        tree(&fixture.root),
+        live,
+        "the snapshot changed the live root"
+    );
     assert!(!run(&[
         "volume",
         "snapshot",
@@ -1069,7 +1086,7 @@ fn resume_enrollment_requires_admin_identity_fence_and_completes_volume_initiali
         assert!(RollbackBacking::create_remote(
             &f.root,
             Arc::new(LoseClaims(f.writer.clone())),
-            64 * 1024
+            CAPACITY
         )
         .is_err());
         let before = inspect(f.writer.as_ref());
@@ -1247,7 +1264,7 @@ fn resume_enrollment_refuses_a_provider_this_build_cannot_construct() {
     assert!(RollbackBacking::create_remote(
         &f.root,
         Arc::new(LoseClaims(f.writer.clone())),
-        64 * 1024
+        CAPACITY
     )
     .is_err());
     let before = inspect(f.writer.as_ref());
@@ -1693,10 +1710,14 @@ fn a_configuration_pointed_at_a_snapshot_destination_is_refused_read_only() {
     .unwrap();
     let path = config.to_str().unwrap();
     let (root_tree, target_tree) = (tree(&fixture.root), tree(&target));
+    // A snapshot only reads its source, through the same view: it is
+    // refused so too, and creates nothing.
+    let again = fixture.dir.path().join("backup-of-backup");
     for args in [
         vec!["volume", "inspect", path],
         vec!["check", path],
         vec!["check", path, "--deep"],
+        vec!["volume", "snapshot", path, again.to_str().unwrap()],
     ] {
         fixture.clear();
         let output = run(&args);
@@ -1722,6 +1743,10 @@ fn a_configuration_pointed_at_a_snapshot_destination_is_refused_read_only() {
     assert_eq!(inspect(fixture.writer.as_ref()), record);
     assert_eq!(tree(&fixture.root), root_tree);
     assert_eq!(tree(&target), target_tree);
+    assert!(
+        !again.exists(),
+        "a refused snapshot created its destination"
+    );
     // Once the volume has been opened to write again, the authority names a
     // namespace the snapshot does not hold, and the refusal says so.
     drop(RollbackBacking::open_remote(&fixture.root, fixture.writer.clone()).unwrap());
@@ -1800,7 +1825,7 @@ fn an_authority_that_changes_before_a_command_fails_is_reported_instead() {
         &capacity,
         std::fs::read_to_string(&fixture.writer_config)
             .unwrap()
-            .replace(r#"capacity="64KiB""#, r#"capacity="128KiB""#),
+            .replace(r#"capacity="2MiB""#, r#"capacity="4MiB""#),
     )
     .unwrap();
     let (path, capacity) = (fixture.path(false), capacity.to_str().unwrap());
@@ -1818,7 +1843,7 @@ fn an_authority_that_changes_before_a_command_fails_is_reported_instead() {
     for args in every(capacity) {
         cases.push((
             args,
-            "protected backing capacity mismatch: configuration 131072, stored 65536".into(),
+            "protected backing capacity mismatch: configuration 4194304, stored 2097152".into(),
         ));
     }
     let failed = |cases: &[(Vec<&str>, String)]| {

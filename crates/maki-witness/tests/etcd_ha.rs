@@ -115,17 +115,53 @@ type Gateway = (
     std::thread::JoinHandle<()>,
 );
 
+/// What the gateway does with one request.
+enum Reply {
+    /// Answer `200 OK` with this JSON body.
+    Answer(Value),
+    /// Answer with this status line (code and reason) and these extra
+    /// header lines, without a body.
+    Status(&'static str, Vec<String>),
+    /// Take the request and close the connection without an answer: the
+    /// request may have been carried out.
+    Lost,
+}
+
+impl From<Option<Value>> for Reply {
+    fn from(reply: Option<Value>) -> Self {
+        reply.map_or(Reply::Lost, Reply::Answer)
+    }
+}
+
 /// One HTTP request per TLS connection; None commits then loses its reply.
-fn gateway(credentials: &Credentials, replies: Vec<Option<Value>>) -> Gateway {
+fn gateway<R: Into<Reply>>(credentials: &Credentials, replies: Vec<R>) -> Gateway {
     gateway_connections(
         credentials,
         replies.into_iter().map(|reply| vec![reply]).collect(),
     )
 }
 
-fn gateway_connections(credentials: &Credentials, connections: Vec<Vec<Option<Value>>>) -> Gateway {
+fn gateway_connections<R: Into<Reply>>(
+    credentials: &Credentials,
+    connections: Vec<Vec<R>>,
+) -> Gateway {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let (requests, worker) = serve(listener, credentials, connections);
+    (address, requests, worker)
+}
+
+/// Serve `connections` on `listener`, one after another, and then drop the
+/// listener (a caller that must see later connection attempts keeps a clone).
+fn serve<R: Into<Reply>>(
+    listener: TcpListener,
+    credentials: &Credentials,
+    connections: Vec<Vec<R>>,
+) -> (mpsc::Receiver<(String, Value)>, std::thread::JoinHandle<()>) {
+    let connections: Vec<Vec<Reply>> = connections
+        .into_iter()
+        .map(|replies| replies.into_iter().map(Into::into).collect())
+        .collect();
     let config = credentials.server.clone();
     let (sender, requests) = mpsc::channel();
     let worker = std::thread::spawn(move || {
@@ -167,23 +203,35 @@ fn gateway_connections(credentials: &Credentials, connections: Vec<Vec<Option<Va
                         serde_json::from_slice(&body).unwrap(),
                     ))
                     .unwrap();
-                if let Some(reply) = reply {
-                    let body = serde_json::to_vec(&reply).unwrap();
-                    let connection = if replies.peek().is_some() {
-                        "keep-alive"
-                    } else {
-                        "close"
-                    };
-                    write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", body.len()).unwrap();
-                    let result = tls.write_all(&body).and_then(|()| tls.flush());
-                    if body.len() <= 256 * 1024 {
-                        result.unwrap();
+                let connection = if replies.peek().is_some() {
+                    "keep-alive"
+                } else {
+                    "close"
+                };
+                match reply {
+                    Reply::Answer(reply) => {
+                        let body = serde_json::to_vec(&reply).unwrap();
+                        write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", body.len()).unwrap();
+                        let result = tls.write_all(&body).and_then(|()| tls.flush());
+                        if body.len() <= 256 * 1024 {
+                            result.unwrap();
+                        }
                     }
+                    Reply::Status(status, headers) => {
+                        write!(tls, "HTTP/1.1 {status}\r\n").unwrap();
+                        for header in headers {
+                            write!(tls, "{header}\r\n").unwrap();
+                        }
+                        write!(tls, "Content-Length: 0\r\nConnection: {connection}\r\n\r\n")
+                            .unwrap();
+                        tls.flush().unwrap();
+                    }
+                    Reply::Lost => {}
                 }
             }
         }
     });
-    (address, requests, worker)
+    (requests, worker)
 }
 
 fn range(state: &CanonicalState, revision: u64) -> Value {
@@ -209,6 +257,61 @@ fn sequential_inspects_reuse_a_gateway_connection() {
     }
     worker.join().unwrap();
     assert_eq!(requests.into_iter().count(), 3);
+}
+
+/// A gateway's session cache that counts the sessions a client resumed.
+#[derive(Debug)]
+struct CountedResumptions {
+    cache: Arc<rustls::server::ServerSessionMemoryCache>,
+    resumed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl rustls::server::StoresServerSessions for CountedResumptions {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.cache.put(key, value)
+    }
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.cache.get(key)
+    }
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let value = self.cache.take(key);
+        if value.is_some() {
+            self.resumed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        value
+    }
+    fn can_cache(&self) -> bool {
+        true
+    }
+}
+
+/// A resumed handshake restores the gateway's certificate chain without
+/// verifying it again, so a gateway certificate past its notAfter would keep
+/// authenticating for as long as the store kept a ticket. The store's
+/// connections are pooled, so it verifies the chain on each new one instead.
+#[test]
+fn a_new_gateway_connection_verifies_the_certificate_again() {
+    let mut credentials = Credentials::new();
+    let resumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gateway_config = Arc::get_mut(&mut credentials.server).unwrap();
+    gateway_config.session_storage = Arc::new(CountedResumptions {
+        cache: rustls::server::ServerSessionMemoryCache::new(16),
+        resumed: resumed.clone(),
+    });
+    let state = CanonicalState::initial(IDENTITY).unwrap();
+    // Each reply closes its connection, so every request connects again.
+    let (address, requests, worker) = gateway(&credentials, vec![Some(range(&state, 1)); 3]);
+    let store = EtcdStore::open(credentials.options(address)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.handle(Role::Writer, &inspect()).unwrap(),
+            *state.record()
+        );
+    }
+    worker.join().unwrap();
+    assert_eq!(requests.into_iter().count(), 3);
+    assert_eq!(resumed.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -540,6 +643,287 @@ fn json_response_body_limit_is_enforced_before_large_body_allocation() {
     );
     worker.join().unwrap();
     assert_eq!(requests.into_iter().count(), 1);
+}
+
+/// Options for one store over these gateways, in this order. The budget is
+/// generous: these tests count requests, not time.
+fn members(credentials: &Credentials, addresses: &[SocketAddr]) -> EtcdOptions {
+    let mut options = credentials.options(addresses[0]);
+    options.timeout_ms = 10_000;
+    options.endpoints = addresses
+        .iter()
+        .map(|&address| EtcdEndpoint {
+            address,
+            server_name: "localhost".into(),
+        })
+        .collect();
+    options
+}
+
+/// A listener served by a gateway, kept listening after the gateway is done
+/// so that a later connection attempt waits in its queue and can be seen.
+fn member<R: Into<Reply>>(
+    credentials: &Credentials,
+    connections: Vec<Vec<R>>,
+) -> (
+    TcpListener,
+    mpsc::Receiver<(String, Value)>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (requests, worker) = serve(listener.try_clone().unwrap(), credentials, connections);
+    (listener, requests, worker)
+}
+
+/// Fails if anything connected to `listener` that its gateway did not serve.
+fn assert_not_contacted(listener: &TcpListener, what: &str) {
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "{what} was contacted"
+    );
+}
+
+/// The first `count` requests a gateway received, each as its kind and
+/// body. A store that sent fewer fails here rather than leaving the test
+/// waiting for its gateway, which still waits for them.
+fn received(
+    requests: &mpsc::Receiver<(String, Value)>,
+    count: usize,
+) -> Vec<(&'static str, Value)> {
+    (0..count)
+        .map(|index| {
+            let (line, body) = requests
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("request {index} of {count} never arrived"));
+            let kind = if line.contains("/v3/kv/range") {
+                "range"
+            } else if line.contains("/v3/kv/txn") {
+                "txn"
+            } else {
+                panic!("unexpected request {line}")
+            };
+            (kind, body)
+        })
+        .collect()
+}
+
+/// The kinds of the `count` requests a gateway received.
+fn kinds(requests: &mpsc::Receiver<(String, Value)>, count: usize) -> Vec<&'static str> {
+    received(requests, count)
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect()
+}
+
+fn claim() -> Request {
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    Request {
+        authorization: Some(
+            maki_backing::remote_witness::SessionAuthorization::from_bytes([2; 32]),
+        ),
+        operation_id: [2; 16],
+        expected: Some(initial.record().clone()),
+        action: Action::Claim,
+    }
+}
+
+fn unavailable() -> Reply {
+    Reply::Status("503 Service Unavailable", Vec::new())
+}
+
+/// An authentication refusal, a request the gateway rejects and a redirect
+/// are verdicts that every member would give alike: each is returned with
+/// its kind, at open and on a transaction, and no other member is asked.
+/// A redirect is never followed either: its target is a member's address.
+#[test]
+fn final_gateway_answers_keep_their_kind_and_are_not_tried_elsewhere() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    for (status, kind) in [
+        ("401 Unauthorized", std::io::ErrorKind::PermissionDenied),
+        ("403 Forbidden", std::io::ErrorKind::PermissionDenied),
+        ("400 Bad Request", std::io::ErrorKind::InvalidInput),
+        ("307 Temporary Redirect", std::io::ErrorKind::InvalidData),
+        ("308 Permanent Redirect", std::io::ErrorKind::InvalidData),
+    ] {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_address = other.local_addr().unwrap();
+        let answer = || {
+            Reply::Status(
+                status,
+                vec![format!("Location: https://{other_address}/v3/kv/range")],
+            )
+        };
+
+        let (first, requests, worker) = member(&credentials, vec![vec![answer()]]);
+        let options = members(&credentials, &[first.local_addr().unwrap(), other_address]);
+        let error = EtcdStore::open(options.clone()).err().unwrap();
+        assert_eq!(error.kind(), kind, "{status} at open");
+        assert_eq!(kinds(&requests, 1), ["range"], "{status} at open");
+        worker.join().unwrap();
+        assert_not_contacted(&first, "the refusing member");
+
+        let (first, requests, worker) = member(
+            &credentials,
+            vec![
+                vec![Reply::Answer(range(&initial, 1))],
+                vec![Reply::Answer(range(&initial, 1))],
+                vec![answer()],
+            ],
+        );
+        let options = members(&credentials, &[first.local_addr().unwrap(), other_address]);
+        let store = EtcdStore::open(options).unwrap();
+        let error = store.handle(Role::Writer, &claim()).unwrap_err();
+        assert_eq!(error.kind(), kind, "{status} on the transaction");
+        assert_eq!(
+            kinds(&requests, 3),
+            ["range", "range", "txn"],
+            "{status} on the transaction"
+        );
+        worker.join().unwrap();
+        assert_not_contacted(&first, "the refusing member");
+        assert_not_contacted(&other, "another member");
+    }
+}
+
+/// A member that cannot serve now, whose gateway answers 503 or whose
+/// address refuses connections, is passed over for the next one; the store
+/// remembers the member that answered and starts its next call there.
+#[test]
+fn an_unavailable_member_is_passed_over_and_the_next_call_starts_after_it() {
+    let credentials = Credentials::new();
+    let state = CanonicalState::initial(IDENTITY).unwrap();
+
+    let (first, first_requests, first_worker) = member(&credentials, vec![vec![unavailable()]]);
+    let (second, second_requests, second_worker) =
+        member(&credentials, vec![vec![Some(range(&state, 1)); 3]]);
+    let store = EtcdStore::open(members(
+        &credentials,
+        &[first.local_addr().unwrap(), second.local_addr().unwrap()],
+    ))
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store.handle(Role::Writer, &inspect()).unwrap(),
+            *state.record()
+        );
+    }
+    assert_eq!(kinds(&first_requests, 1), ["range"]);
+    assert_eq!(kinds(&second_requests, 3), ["range"; 3]);
+    first_worker.join().unwrap();
+    second_worker.join().unwrap();
+    assert_not_contacted(&first, "the unavailable member");
+    assert_not_contacted(&second, "the answering member");
+
+    // Bound and never listening, for the whole test: the connect is
+    // refused, and a test beside this one cannot be given the port.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (second, second_requests, second_worker) =
+        member(&credentials, vec![vec![Some(range(&state, 1)); 2]]);
+    let store = EtcdStore::open(members(
+        &credentials,
+        &[closed.local_addr().unwrap(), second.local_addr().unwrap()],
+    ))
+    .unwrap();
+    assert_eq!(
+        store.handle(Role::Writer, &inspect()).unwrap(),
+        *state.record()
+    );
+    assert_eq!(kinds(&second_requests, 2), ["range"; 2]);
+    second_worker.join().unwrap();
+}
+
+/// A transaction answered with 503 may or may not have been carried out:
+/// the store moves to the next member, reads the key there again and,
+/// finding it unchanged, sends the identical transaction there. The member
+/// that failed it is not asked again.
+#[test]
+fn an_unanswered_transaction_is_retried_through_a_fresh_range_on_the_next_member() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    let claimed = initial.apply(Role::Writer, &claim()).unwrap();
+    let (first, first_requests, first_worker) = member(
+        &credentials,
+        vec![
+            vec![Reply::Answer(range(&initial, 1))],
+            vec![Reply::Answer(range(&initial, 1))],
+            vec![unavailable()],
+        ],
+    );
+    let (second, second_requests, second_worker) = member(
+        &credentials,
+        vec![
+            vec![Reply::Answer(range(&initial, 1))],
+            vec![Reply::Answer(
+                json!({"header":{"cluster_id":"42"},"succeeded":true}),
+            )],
+        ],
+    );
+    let store = EtcdStore::open(members(
+        &credentials,
+        &[first.local_addr().unwrap(), second.local_addr().unwrap()],
+    ))
+    .unwrap();
+    assert_eq!(
+        store.handle(Role::Writer, &claim()).unwrap(),
+        *claimed.record()
+    );
+    let first_requests = received(&first_requests, 3);
+    let second_requests = received(&second_requests, 2);
+    first_worker.join().unwrap();
+    second_worker.join().unwrap();
+    assert_eq!(first_requests[2].0, "txn");
+    assert_eq!(second_requests[0].0, "range");
+    assert_eq!(second_requests[1].0, "txn");
+    assert_eq!(
+        second_requests[1].1, first_requests[2].1,
+        "the retried transaction differs from the unanswered one"
+    );
+    assert_not_contacted(&first, "the member that failed the transaction");
+    assert_not_contacted(&second, "the member that committed it");
+}
+
+/// When no attempt's transaction is answered, the store gives up after two
+/// rounds over the members and two more attempts, alternating between them,
+/// and returns the uncertain outcome as an error, never as success, with
+/// the kind of an outage rather than of a verdict.
+#[test]
+fn a_transaction_that_stays_unanswered_returns_the_uncertain_error() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    let attempt = || vec![vec![Reply::Answer(range(&initial, 1))], vec![unavailable()]];
+    // Two members: 2 × 2 + 2 = 6 attempts, starting at the first, which
+    // also answers the open.
+    let mut first_connections = vec![vec![Reply::Answer(range(&initial, 1))]];
+    let mut second_connections = Vec::new();
+    for _ in 0..3 {
+        first_connections.extend(attempt());
+        second_connections.extend(attempt());
+    }
+    let (first, first_requests, first_worker) = member(&credentials, first_connections);
+    let (second, second_requests, second_worker) = member(&credentials, second_connections);
+    let store = EtcdStore::open(members(
+        &credentials,
+        &[first.local_addr().unwrap(), second.local_addr().unwrap()],
+    ))
+    .unwrap();
+    let error = store.handle(Role::Writer, &claim()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+    assert_eq!(
+        kinds(&first_requests, 7),
+        ["range", "range", "txn", "range", "txn", "range", "txn"]
+    );
+    assert_eq!(
+        kinds(&second_requests, 6),
+        ["range", "txn", "range", "txn", "range", "txn"]
+    );
+    first_worker.join().unwrap();
+    second_worker.join().unwrap();
+    assert_not_contacted(&first, "the first member after the last attempt");
+    assert_not_contacted(&second, "the second member after the last attempt");
 }
 
 #[cfg(all(unix, feature = "etcd-qualification"))]

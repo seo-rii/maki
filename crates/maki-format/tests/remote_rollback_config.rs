@@ -16,6 +16,8 @@ supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
 [backing]
 root = "/var/lib/maki/remote"
+journal_segment_size = "1MiB"
+journal_max_bytes = "8MiB"
 checkpoint_reserve_bytes = "64KiB"
 journal_emergency_reserve_bytes = "64KiB"
 [backing.rollback_protection]

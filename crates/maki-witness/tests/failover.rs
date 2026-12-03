@@ -372,23 +372,27 @@ fn terminal_error_on_preferred_frontend_does_not_retry_a_former_peer() {
     }
 }
 
+/// Two frontends that accept and never answer, each with a 30 s timeout of
+/// its own: a call that gave each its own timeout would take a minute. The
+/// call's 80 ms deadline is shared, so it ends long before even one
+/// frontend's timeout, however loaded the host is.
 #[test]
 fn all_stalled_frontends_share_one_bounded_deadline() {
     let f = Fixture::new();
     let one = TcpListener::bind("127.0.0.1:0").unwrap();
     let two = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = FailoverClient::new(
-        vec![
-            f.options(one.local_addr().unwrap()),
-            f.options(two.local_addr().unwrap()),
-        ],
-        [1; 16],
-        80,
-    )
-    .unwrap();
+    let stalled = |listener: &TcpListener| ClientOptions {
+        timeout_ms: 30_000,
+        ..f.options(listener.local_addr().unwrap())
+    };
+    let client = FailoverClient::new(vec![stalled(&one), stalled(&two)], [1; 16], 80).unwrap();
     let before = Instant::now();
     assert!(client.call(&inspect()).is_err());
-    assert!(before.elapsed() < Duration::from_secs(1));
+    assert!(
+        before.elapsed() < Duration::from_secs(10),
+        "the call waited {:?}",
+        before.elapsed()
+    );
 }
 
 #[test]

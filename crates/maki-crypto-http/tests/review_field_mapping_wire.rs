@@ -67,6 +67,7 @@ crypto_compatibility_id = "{PROFILE}"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4096
+retry_safe = true
 context_binding = "{context_binding}"
 [crypto.http]
 timeout = "5s"

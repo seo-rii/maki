@@ -44,6 +44,14 @@ AmbientCapabilities=
 # PRIV-015: never write core dumps (plaintext/key material may be mapped).
 LimitCORE=0
 LimitMEMLOCK=512M
+# The daemon is the server of a kernel block device with a filesystem on it,
+# and its page-locked buffers count toward its OOM badness. Killed under host
+# memory pressure it fails every write in flight and maki-recover@ tears the
+# workload down, so the kernel should pick the workload's process first.
+# systemd sets this before it drops to User=; it is not -1000 (never kill), so
+# a runaway daemon stays killable, and MemoryMax= in the memory drop-in
+# remains the bound on the daemon itself.
+OOMScoreAdjust=-900
 
 ProtectSystem=strict
 ProtectHome=yes

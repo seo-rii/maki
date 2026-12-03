@@ -390,6 +390,7 @@ crypto_compatibility_id = "{profile}"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = {cipher_len}
+retry_safe = true
 context_binding = "verified"
 [crypto.batch]
 max_items = 1

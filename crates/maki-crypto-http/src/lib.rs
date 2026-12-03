@@ -850,8 +850,12 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
         }
         // EOF/reset during a handshake is still a transport failure. Only
         // rustls's typed authentication/protocol errors prove the endpoint
-        // unusable; the connector's generic "handshake" text does not.
-        tls_failure |= cause.is::<rustls::Error>();
+        // unusable; the connector's generic "handshake" text does not. A
+        // write refused at the TLS 1.2 record limit is not one: it ends only
+        // this connection, and the request it carried counts as sent.
+        tls_failure |= cause
+            .downcast_ref::<rustls::Error>()
+            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure);
         // io::Error::source() forwards to its custom owner's source, skipping
         // the owner itself. Inspect that owner too so the body parser's typed
         // error or a rustls error is not lost inside an io::Error.
@@ -1010,8 +1014,8 @@ impl HttpCryptoProvider {
         // 300 ms, which reqwest (0.12.28, and 0.13.5 too) does not expose
         // and neither a resolver nor a connector layer can shorten; a
         // shorter connect timeout would, but would also cut a host's only
-        // address and the TLS handshake (docs/configuration.md, remote HTTP
-        // mapping).
+        // address and the TLS handshake (docs/architecture.md, provider
+        // boundary).
         let tls = client_tls_config(spec.tls.as_ref())?;
         let client = reqwest::Client::builder()
             .timeout(spec.timeout)

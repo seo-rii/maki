@@ -82,6 +82,21 @@ def fake_systemctl(path, active_units=()):
     return path
 
 
+# The host paths the shipped removal guard reads. The guard takes neither
+# from the environment, so the tests run a copy of it with both moved into
+# their own directory, and find their stand-in `systemctl` first on PATH.
+GUARD_PATHS = ("/run/maki-attach", "/run/systemd/system")
+
+
+def guard_under_test(script, state_dir, systemd_dir):
+    """The removal guard `script` with its state directory and its "systemd
+    is running" directory replaced by the test's own."""
+    for shipped, replacement in zip(GUARD_PATHS, (state_dir, systemd_dir)):
+        assert script.count(shipped) == 1, (shipped, script)
+        script = script.replace(shipped, str(replacement))
+    return script
+
+
 class DebianPackageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -146,11 +161,19 @@ class DebianPackageTests(unittest.TestCase):
         return result.stderr
 
     def run_prerm(self, control, action, state_dir, systemctl, extra_args=()):
+        """Run the package's prerm against `state_dir` on a host where
+        systemd runs and `systemctl` is the given stand-in."""
+        scratch = pathlib.Path(tempfile.mkdtemp(dir=self.work))
+        (scratch / "bin").mkdir()
+        (scratch / "bin/systemctl").symlink_to(systemctl)
+        (scratch / "systemd").mkdir()
+        script = scratch / "prerm"
+        script.write_text(guard_under_test((control / "prerm").read_text(), state_dir,
+                                           scratch / "systemd"))
         environment = os.environ.copy()
-        environment["MAKI_ATTACH_STATE_DIR"] = str(state_dir)
-        environment["MAKI_SYSTEMCTL"] = str(systemctl)
+        environment["PATH"] = str(scratch / "bin") + os.pathsep + environment["PATH"]
         return subprocess.run(
-            ["sh", str(control / "prerm"), action, *extra_args],
+            ["sh", str(script), action, *extra_args],
             env=environment,
             capture_output=True,
             text=True,
@@ -242,7 +265,9 @@ class DebianPackageTests(unittest.TestCase):
         dependencies = self.field(package, "Depends")
         # The helper negotiates and connects NBD devices itself.
         self.assertNotIn("nbd-client", dependencies)
-        for dependency in ("nbdkit", "lvm2", "xfsprogs", "systemd (>= 249)", "kmod"):
+        # nbdkit 1.32.5 is the oldest server the handshake and the plugin's
+        # capability answers were checked against.
+        for dependency in ("nbdkit (>= 1.32.5)", "lvm2", "xfsprogs", "systemd (>= 249)", "kmod"):
             self.assertIn(dependency, dependencies)
 
         root, control = self.extract(package)
@@ -281,7 +306,7 @@ class DebianPackageTests(unittest.TestCase):
             for unsafe_action in ("enable", "start", "stop", "restart", "try-restart"):
                 self.assertNotRegex(
                     text,
-                    rf'(?m)^\s*(?:systemctl|"\$systemctl_bin")\s+{unsafe_action}\b',
+                    rf'(?m)^\s*systemctl\s+{unsafe_action}\b',
                     f"{script} must not run systemctl {unsafe_action}",
                 )
 
@@ -432,6 +457,21 @@ class DebianPackageTests(unittest.TestCase):
         # Upgrades stay exempt even then.
         upgrade = self.run_prerm(control, "upgrade", state, broken, ["0.1.0+next"])
         self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+
+    def test_prerm_reads_its_paths_and_systemctl_from_no_environment_variable(self):
+        # dpkg passes the invoking environment to maintainer scripts. The
+        # guard used to take its state directory and its systemctl from
+        # MAKI_ATTACH_STATE_DIR and MAKI_SYSTEMCTL, which switched it off
+        # (`MAKI_SYSTEMCTL=true MAKI_ATTACH_STATE_DIR=/nonexistent apt
+        # remove maki` removed the helper under live attachments).
+        package = self.build()
+        _, control = self.extract(package, "prerm-environment")
+        prerm = (control / "prerm").read_text()
+        self.assertNotIn("MAKI_", prerm)
+        self.assertNotIn("${", prerm)
+        self.assertIn("for record in /run/maki-attach/*.nbd; do", prerm)
+        self.assertIn("if [ -d /run/systemd/system ]; then", prerm)
+        self.assertIn("if listed=$(systemctl list-units", prerm)
 
     def test_prerm_allows_idle_removal_and_never_blocks_an_upgrade(self):
         package = self.build()
@@ -805,7 +845,7 @@ class DebianPackageTests(unittest.TestCase):
         self.assertIn("native library dependencies", result.stderr)
         self.assertEqual(
             self.field(output, "Depends"),
-            "nbdkit, lvm2, xfsprogs, util-linux, systemd (>= 249), kmod",
+            "nbdkit (>= 1.32.5), lvm2, xfsprogs, util-linux, systemd (>= 249), kmod",
         )
 
     def test_unspecified_epoch_also_applies_to_archive_headers(self):

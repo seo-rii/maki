@@ -22,9 +22,13 @@ import errno
 import mmap
 import os
 from pathlib import Path
-import re
 import sys
 import time
+
+try:
+    import privileged_validation_nbd as nbd
+except ModuleNotFoundError:
+    from scripts import privileged_validation_nbd as nbd
 
 
 SYSFS = Path("/sys/block")
@@ -33,15 +37,6 @@ INTERVAL = 0.05
 HOLD = 2.0
 RELEASE = 5.0
 DEADLINE = 90.0
-
-
-def backend(path):
-    """The backend identifier the device shows, or None for no connection."""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as source:
-            return source.read(4097).strip() or None
-    except FileNotFoundError:
-        return None
 
 
 class Device:
@@ -150,15 +145,16 @@ def main(argv=None):
     parser.add_argument("--hold", type=hold_time, default=HOLD,
                         help=f"seconds to hold the device after the disconnect (default {HOLD:.0f})")
     args = parser.parse_args(argv)
-    if not re.fullmatch(r"/dev/nbd(?:0|[1-9][0-9]{0,2})", args.device) or int(args.device[8:]) > 255:
+    if nbd.device_index(args.device) is None:
         parser.error("device must be a canonical /dev/nbdN with N <= 255")
-    attribute = SYSFS / args.device.removeprefix("/dev/") / "backend"
+    target = args.device.removeprefix("/dev/")
     try:
         device = Device(args.device)
     except OSError as error:
         print(f"cannot open {args.device}: {error}", flush=True)
         return 2
-    return hold(device, lambda: backend(attribute), args.stop_file.exists,
+    # The backend identifier the device shows, or None for no connection.
+    return hold(device, lambda: nbd.connection(target, SYSFS)[0], args.stop_file.exists,
                 say=lambda message: print(message, flush=True), hold_seconds=args.hold)
 
 

@@ -121,12 +121,10 @@ response within the default cap to three times its body size, which covers
 the guarded body and its growth while chunks arrive; a body of empty arrays
 previously held 43 times its size as tree nodes.
 
-The 2026-09-20 follow-up passed the complete `maki-crypto` and
-`maki-crypto-http` suites (175 passing invocations, two ignored) and strict
-all-target Clippy. Linux page-lifetime tests verify that spare-capacity pages
-remain locked, that shared-page owners retain their locks, and that memory is
-erased before deallocation. Evidence:
-`~/logs/maki-http-memory-20260920T084013Z/` (`exit.status` 0).
+Linux page-lifetime tests verify that spare-capacity pages remain locked, that
+shared-page owners retain their locks, and that memory is erased before
+deallocation. The local run of 2026-09-20 is recorded in
+[local validation runs](qualification/local-validation-runs-2026-09.md#transport-memory-2026-09-12-and-2026-09-20).
 
 ## WebSocket requests
 
@@ -278,12 +276,9 @@ a total resident-memory cap.
 Fourteen focused regressions cover full-capacity deallocation, duplicate and
 malformed fields, partial nested decoding, public wire compatibility, actual
 tonic encoding and cancellation before encoding or while awaiting trailers,
-and real loopback RPC rejection/success. The complete gRPC package passed
-31 tests and all-targets strict Clippy on 2026-09-12.
-
-The 2026-09-20 page-lock ownership follow-up passed all 32 gRPC package tests
-and strict all-target Clippy in isolation from the separate TLS feature.
-Evidence: `~/logs/maki-grpc-memory-20260920T085835Z/` (`exit.status` 0).
+and real loopback RPC rejection/success. The local runs of 2026-09-12 and
+2026-09-20 are recorded in
+[local validation runs](qualification/local-validation-runs-2026-09.md#transport-memory-2026-09-12-and-2026-09-20).
 
 ## Local providers and key material
 
@@ -319,12 +314,16 @@ through encryption, decryption and key loading.
 The cipher objects holding the expanded AES key schedules (`Aes256GcmSiv`,
 the XTS pair of `Aes256` instances) live in a `maki_crypto::SecretBox`: a heap
 allocation that is page-locked under `secure-buffers` before the cipher is
-moved into it and stays locked until the cipher has been dropped, which
-zeroizes the schedule (the AES crate's `zeroize` feature). The box also erases
-the staging copy the move leaves behind. Lock failures are counted with every
-other `SecretBuffer` failure. `AesGcmSivProvider::key_schedule_locked()` and
-`AesXtsProvider::key_schedule_locked()` report the state;
-`key_schedules_are_page_locked_under_secure_buffers` requires it.
+moved into it and stays locked until the cipher has been dropped and the
+allocation erased. The box zeroizes every byte of the allocation itself after
+the cipher's own `Drop` (which, with the AES crate's `zeroize` feature, erases
+the schedule too), so the erasure does not depend on a crate feature; it also
+erases the staging copy the move leaves behind. Lock failures are counted with
+every other `SecretBuffer` failure. `AesGcmSivProvider::key_schedule_locked()`
+and `AesXtsProvider::key_schedule_locked()` report the state;
+`key_schedules_are_page_locked_under_secure_buffers` requires it, and
+`review_key_schedule_erasure.rs` requires each provider's cipher block to be
+all zeros when it is freed.
 
 **Residual.** Temporaries the cipher crates create on the stack while
 expanding the key, and stack or register state during encryption and the

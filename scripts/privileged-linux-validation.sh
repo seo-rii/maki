@@ -24,6 +24,11 @@ readonly MIN_WORK_FREE_BYTES=$((768 * 1024 * 1024))
 # How often a release by hand looks, 100 ms apart, for the connection to go:
 # the helper's own wait, 15 s.
 readonly RELEASE_LOOKS=150
+# How long, in seconds, the run waits for the opener of the device to exit
+# once it has closed the device or been asked to stop: it then takes at most
+# its hold and its 5 s release check. A read the daemon never answers keeps
+# it until the device is disconnected, so no wait for it is unbounded.
+readonly OPENER_WAIT=30
 
 device="/dev/nbd15"
 confirmed_device=""
@@ -81,8 +86,10 @@ die() {
     exit 1
 }
 
+# A lost log reader must not end the run's cleanup: finish() ignores SIGPIPE,
+# and a line that can no longer be written is dropped.
 log() {
-    printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*"
+    printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*" || true
 }
 
 pass_count=0
@@ -269,7 +276,10 @@ if [[ -z "$run_dir" ]]; then
     [[ -z "$prebuilt_dir" ]] || child_args+=(--prebuilt "$prebuilt_dir")
     snapshot_runner="$run_dir/source/scripts/privileged-linux-validation.sh"
     if [[ "$background" == false ]]; then
-        exec > >(tee -a "$run_dir/run.log") 2>&1
+        # The terminal's Ctrl-C and timeout's signal reach the whole process
+        # group, this tee too: it ignores them and ends when the worker has
+        # closed its output, so cleanup's lines still reach the log.
+        exec > >(trap '' INT TERM HUP; exec tee -a "$run_dir/run.log") 2>&1
         exec "$snapshot_runner" "${child_args[@]}"
     fi
     nohup "$snapshot_runner" "${child_args[@]}" >"$run_dir/run.log" 2>&1 </dev/null &
@@ -301,6 +311,7 @@ attach_config_path=""
 nbdkit_pid=""
 duplicate_pid=""
 opener_pid=""
+opener_status=""
 sudo_keeper_pid=""
 nbd_connection_id=""
 helper_cleanup_needed=false
@@ -386,17 +397,29 @@ remove_stale_test_socket() {
     fi
 }
 
+# Stop the loop that keeps the sudo credential fresh, if it was started.
+stop_sudo_keeper() {
+    if [[ -n "$sudo_keeper_pid" ]]; then
+        : >"$run_dir/stop-sudo-keeper"
+        kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
+        wait "$sudo_keeper_pid" 2>/dev/null || true
+    fi
+}
+
 cleanup() {
     local cleanup_rc=0 previous_connection_id
     set +e
 
     # An opener of the device that is still holding it would keep a
     # disconnect below from completing: ask it to let go, and wait for it.
+    # It looks at the stop file between reads only: one whose read waits on
+    # a daemon that does not answer lets go once the helper's cleanup below
+    # has disconnected the device.
     if [[ -n "${opener_pid:-}" ]]; then
         log "cleanup: asking the opener of $device (PID $opener_pid) to close it"
         : >"$run_dir/stop-opener"
-        wait "$opener_pid" 2>/dev/null
-        opener_pid=""
+        await_opener "$OPENER_WAIT" ||
+            log "cleanup warning: the opener of $device did not exit within $OPENER_WAIT s; going on to the helper's cleanup, whose disconnect ends its read"
     fi
 
     # The helper's trusted record, not the raw connection identifier, owns this
@@ -412,6 +435,11 @@ cleanup() {
             cleanup_rc=1
         fi
     fi
+    if [[ -n "${opener_pid:-}" ]] && ! await_opener "$OPENER_WAIT"; then
+        log "cleanup warning: the opener of $device still runs after the helper's cleanup; preserving nbdkit, the backing and the work tree"
+        cleanup_safe=false
+        cleanup_rc=1
+    fi
 
     if [[ "$cleanup_safe" == true ]] && { [[ "$mount_active" == true ]] ||
         { [[ -n "$mountpoint" ]] && findmnt -rn -M "$mountpoint" >/dev/null 2>&1; }; }; then
@@ -426,11 +454,7 @@ cleanup() {
     fi
 
     if [[ "$cleanup_safe" == false ]]; then
-        if [[ -n "$sudo_keeper_pid" ]]; then
-            : >"$run_dir/stop-sudo-keeper"
-            kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
-            wait "$sudo_keeper_pid" 2>/dev/null || true
-        fi
+        stop_sudo_keeper
         return "$cleanup_rc"
     fi
 
@@ -492,11 +516,7 @@ cleanup() {
     fi
 
     if [[ "$cleanup_safe" == false ]]; then
-        if [[ -n "$sudo_keeper_pid" ]]; then
-            : >"$run_dir/stop-sudo-keeper"
-            kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
-            wait "$sudo_keeper_pid" 2>/dev/null || true
-        fi
+        stop_sudo_keeper
         return "$cleanup_rc"
     fi
 
@@ -589,18 +609,26 @@ cleanup() {
         log "cleanup warning: preserved $work_dir because nbdkit is still running"
     fi
 
-    if [[ -n "$sudo_keeper_pid" ]]; then
-        : >"$run_dir/stop-sudo-keeper"
-        kill -TERM "$sudo_keeper_pid" 2>/dev/null || true
-        wait "$sudo_keeper_pid" 2>/dev/null || true
-    fi
+    stop_sudo_keeper
     return "$cleanup_rc"
 }
 
 finish() {
     local run_rc=$?
-    trap - EXIT INT TERM HUP ERR
+    # A signal now would end the run in the middle of its cleanup and leave
+    # what is not undone yet (the helper's attachment, nbdkit, the /run
+    # directories, the work tree with the key, the sudo keeper) behind
+    # with no verdict: cleanup ignores them, and so do the commands it
+    # starts. The status says that it is cleaning up, so that a cleanup
+    # cut short by SIGKILL is told from a run that never got there. A status
+    # that cannot be written (a full log file system) must not keep cleanup
+    # from running: set -e would end the trap here.
+    trap - EXIT ERR
+    trap '' INT TERM HUP
+    trap '' PIPE
     local cleanup_rc=0
+    printf 'state=cleaning\npid=%s\n' "$$" >"$status_path" ||
+        log "cleanup warning: could not write state=cleaning to $status_path"
     cleanup || cleanup_rc=$?
     if ((run_rc == 0 && cleanup_rc != 0)); then
         run_rc=$cleanup_rc
@@ -843,17 +871,24 @@ volume_uuid="$(awk '$1 == "uuid:" { print $2 }' "$run_dir/volume-inspect.txt")"
     die "volume inspect returned an invalid UUID"
 pass "disposable Maki volume created and inspected"
 
+# Launch nbdkit on the backing in the background, its output appended to
+# nbdkit.log, and wait for its socket ($1: what to call it in a failure).
+launch_nbdkit() {
+    "${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path" \
+        config="$config_path" >>"$run_dir/nbdkit.log" 2>&1 &
+    nbdkit_pid=$!
+    for _ in $(seq 1 200); do
+        [[ -S "$socket_path" ]] && break
+        kill -0 "$nbdkit_pid" 2>/dev/null || die "$1 exited before creating its socket"
+        sleep 0.05
+    done
+    [[ -S "$socket_path" ]] || die "the socket of $1 did not become ready"
+}
+
 log "starting nbdkit as unprivileged user $(id -un) with no-new-privileges"
 nbdkit_launcher=(setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all)
-"${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path" \
-    config="$config_path" >"$run_dir/nbdkit.log" 2>&1 &
-nbdkit_pid=$!
-for _ in $(seq 1 200); do
-    [[ -S "$socket_path" ]] && break
-    kill -0 "$nbdkit_pid" 2>/dev/null || die "nbdkit exited before creating its socket"
-    sleep 0.05
-done
-[[ -S "$socket_path" ]] || die "nbdkit socket did not become ready"
+: >"$run_dir/nbdkit.log"
+launch_nbdkit nbdkit
 nbd_uri="nbd+unix:///?socket=$socket_path"
 nbdinfo "$nbd_uri" >"$run_dir/nbdinfo-userspace.txt"
 pass "nbdkit/libnbd negotiation over Unix socket"
@@ -1216,6 +1251,20 @@ process_running() {
     [[ "${stat##*) }" != Z* ]]
 }
 
+# Wait up to $1 seconds for the opener to exit, and reap it: its status is
+# then in opener_status and opener_pid is cleared. Fails, keeping
+# opener_pid, while it still runs.
+await_opener() {
+    local looks=$(($1 * 10))
+    while process_running "$opener_pid"; do
+        ((looks-- > 0)) || return 1
+        sleep 0.1
+    done
+    opener_status=0
+    wait "$opener_pid" 2>/dev/null || opener_status=$?
+    opener_pid=""
+}
+
 # Start an opener of the device (privileged_validation_opener.py) and wait
 # until it holds the device.
 hold_device_open() {
@@ -1239,12 +1288,13 @@ hold_device_open() {
 # The opener's verdict: it saw the disconnect while it held the device, and
 # the device kept showing the connection until it closed.
 finish_opener() {
-    local status=0
-    wait "$opener_pid" || status=$?
-    opener_pid=""
+    if ! await_opener "$OPENER_WAIT"; then
+        cat "$run_dir/detach-opener.txt"
+        die "the opener of $device did not exit within $OPENER_WAIT s; see detach-opener.txt above"
+    fi
     cat "$run_dir/detach-opener.txt"
-    [[ "$status" == 0 ]] ||
-        die "the opener of $device exited with status $status; see detach-opener.txt above"
+    [[ "$opener_status" == 0 ]] ||
+        die "the opener of $device exited with status $opener_status; see detach-opener.txt above"
 }
 
 # The files written before the first detach must read back unchanged ($1:
@@ -1298,15 +1348,7 @@ start_nbdkit() {
     log "starting a new nbdkit on the same backing, $1"
     remove_stale_test_socket "$socket_path"
     printf '\n--- a new nbdkit %s ---\n' "$1" >>"$run_dir/nbdkit.log"
-    "${nbdkit_launcher[@]}" nbdkit --foreground -U "$socket_path" "$plugin_path" \
-        config="$config_path" >>"$run_dir/nbdkit.log" 2>&1 &
-    nbdkit_pid=$!
-    for _ in $(seq 1 200); do
-        [[ -S "$socket_path" ]] && break
-        kill -0 "$nbdkit_pid" 2>/dev/null || die "the new nbdkit exited before creating its socket"
-        sleep 0.05
-    done
-    [[ -S "$socket_path" ]] || die "the new nbdkit's socket did not become ready"
+    launch_nbdkit "the new nbdkit"
     nbdinfo "$nbd_uri" >"$run_dir/$2.txt"
     pass "a new nbdkit recovered the volume and negotiates, $1"
 }

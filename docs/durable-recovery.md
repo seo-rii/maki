@@ -189,10 +189,15 @@ check reports them and also verifies slot ciphertext separately.
 
 The comparison keeps at most 65,536 units' record metadata in memory at a
 time. Larger surviving ranges require additional read-only scans of the
-validated journal prefixes that can affect those units. Pruning can remove
-the records needed for this comparison. Older records across a gap can have
-been superseded by pruned records and provide no independent evidence of
-what their slots should hold.
+validated journal prefixes that can affect those units. These scans read
+record headers only and must find exactly the headers the first scan
+accepted; that scan already checked every payload, and recovery's rewrite of
+each accepted prefix checks the whole content again before it is synced. The
+number of such scans still grows with the number of distinct covered units,
+so a covered suffix of millions of discard tombstones is read once per
+65,536 of its units. Pruning can remove the records needed for this
+comparison. Older records across a gap can have been superseded by pruned
+records and provide no independent evidence of what their slots should hold.
 
 Unproven final-tail bytes may be discarded after a crash. Intact later records
 do not prove that earlier damaged bytes were durable: unsynced sectors may
@@ -276,56 +281,38 @@ The `review_f06_large_ciphertexts_do_not_overlap_in_replay_or_slot_encoding`
 allocator regression covers records just below, at and above the batching
 boundary and two consecutive 16 MiB records, including recovered data checks.
 
-The controlled real-file tests compare 1 MiB and 64 MiB journal histories:
+The controlled real-file regressions in `review_r3_recovery_memory.rs`
+compare 1 MiB and 64 MiB journal histories and assert bounds on the heap
+peaks of volume recovery, the checkpoint-covered public scan and the deep
+checker, none of which grows with the history. They measure allocations made
+by the recovery thread, not process RSS or filesystem cache; fixed stack
+scratch is separate.
 
-| Measured heap peak | 1 MiB history | 64 MiB history |
-|---|---:|---:|
-| Volume recovery before latest-record retention, four overwritten units | 1,060,000 bytes | 67,765,408 bytes |
-| Volume recovery with latest-record retention, before overlay sharing, the same four units | 33,988 bytes | 33,988 bytes |
-| Volume recovery with latest-record retention and shared overlay, the same four units | 21,280 bytes | 21,280 bytes |
-| Checkpoint-covered public scan, including v2 metadata loading | 8,260 bytes | 8,260 bytes |
-| Deep checker before discarding validated replay payloads | 1,060,242 bytes | 67,765,650 bytes |
-| Deep checker with report-only retention, the same four units | 9,176 bytes | 9,176 bytes |
-
-These are allocations made by the measured recovery thread, not process RSS or
-filesystem cache. Fixed stack scratch is separate. The earlier 488-byte
-covered-scan result in `133d36d` predates v2 envelope/proof loading and is a
-historical intermediate result. So are the three volume-recovery rows: attach
-no longer retains the latest record per unit, and the bounded replay of
-revision `733833c` below replaced that. The regressions in
-`review_r3_recovery_memory.rs` assert bounds on these peaks, not the measured
-values.
-
-An unchanged latest/durable overlay version now shares its immutable
+An unchanged latest/durable overlay version shares its immutable
 ciphertext, including the internal checkpoint snapshot. A newer volatile
 overwrite and its older durable predecessor still have separate storage.
 Public `OverlayVersion` and `collect_durable` keep their independently owned
 vector contract. `overlay.bytes()` also retains the conservative logical charge
 for both latest and durable versions, even when they share one allocation.
 
-With 64 units of 64 KiB ciphertext, the measured additional allocation peak
-for promotion fell from 4,192,480 to 0 bytes. The real-file checkpoint peak
-fell from 4,262,528 to 66,688 bytes; its per-slot encoding allocation remains.
-These are controlled thread-local heap measurements, not total resident memory
-or a new maximum supported overlay size.
-
-Revision `733833c` removes the attach-time replay payload set: controlled
-real-file recovery peaked at 1,079,060 bytes for 4,096 distinct 4 KiB records,
-and at 1,068,272 bytes for 16,384 overwrites, while advancing the checkpoint
-and pruning every covered segment. A crash injected while syncing replayed
-slot data refused attach; the next recovery reproduced the exact state from
-the journal. These measurements bound the replay payload batch, not the total
-process. Segment metadata, shard catalogs, allocation maps, runtime/provider
-state and filesystem cache still consume memory. The public `scan_journal` and
+Attach keeps no replay payload set: the bounded batch above is all the
+replay payload it holds, also over many distinct units or many overwrites of
+one, while it advances the checkpoint and prunes every covered segment. A
+crash while replayed slot data is synced refuses attach, and the next
+recovery reproduces the exact state from the journal
+(`crash_during_batched_replay_restarts_from_the_durable_journal`). The bound
+covers the replay payload batch, not the total process. Segment metadata,
+shard catalogs, allocation maps, runtime/provider state and filesystem cache
+still consume memory. The public `scan_journal` and
 `recovery::recover` APIs retain their all-record return contract. The deep
 checker continues to discard payloads immediately and does not apply repairs.
 No arbitrary RAM refusal limit has been applied to existing readable volumes.
 
-The MAKI-020 integration in `1bc0ab5` passed 768 workspace tests (10 ignored),
-all nine selected release gates, and Linux/Windows CI. The subsequent latest-
-record retention change is tracked separately. These results do not establish
-actual DB or hardware power-loss qualification. See the
-[readiness record](qualification/historical-reviews/production-readiness-review-2026-09-08.md) for exact revisions
+These suites do not establish actual DB or hardware power-loss
+qualification. The heap peaks measured at each revision, and the MAKI-020
+integration run, are recorded in
+[local validation runs](qualification/local-validation-runs-2026-09.md#durable-recovery-memory).
+See the [readiness record](qualification/historical-reviews/production-readiness-review-2026-09-08.md) for exact revisions
 and completed versus pending validation, and
 [storage recovery](storage-recovery.md) for the separate NBD/LVM/mount cleanup
 limitations.
