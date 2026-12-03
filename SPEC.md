@@ -1375,6 +1375,17 @@ and counts as sent. A TLS 1.3 server's refusal of the client certificate,
 which arrives after the client has finished its side of the handshake,
 reaches a gRPC call this way.
 
+A write that rustls refuses because this side's traffic keys of a TLS 1.2
+connection have encrypted as many records as the cipher suite's
+confidentiality limit allows (2^24 for AES-GCM; rustls `EncryptError`) is not
+a TLS failure of the endpoint: it is a local limit that ends only that
+connection, which rustls closes with `close_notify`. The transport MUST NOT
+report such a write as written, MUST fail the requests in flight on that
+connection as lost with it (`Retryable`, counted as sent; over gRPC, by the
+status the gRPC library derives, as for a TLS failure on an established gRPC
+connection above) and MUST NOT use the connection again. TLS 1.3 connections
+update their keys instead and never reach this limit.
+
 ---
 
 # 19. HTTP Configuration Example
