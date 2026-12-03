@@ -33,8 +33,10 @@ NBD_MODULE = """      - name: load the NBD kernel module (Linux)
         if: runner.os == 'Linux'
 """
 REQUIRED_TOOLS = ("MAKI_TEST_REQUIRE_NBDKIT", "MAKI_TEST_REQUIRE_NBD_HEADERS")
+# The kernel facilities the interrupted-command and hole-punch tests need.
+REQUIRED_FACILITIES = ("MAKI_TEST_REQUIRE_SECCOMP", "MAKI_TEST_REQUIRE_PUNCH_HOLE")
 # What the root runner passes on to the tests it starts as root.
-REQUIRED_ENVIRONMENT = ("MAKI_TEST_REQUIRE_NBD", *REQUIRED_TOOLS)
+REQUIRED_ENVIRONMENT = ("MAKI_TEST_REQUIRE_NBD", *REQUIRED_TOOLS, *REQUIRED_FACILITIES)
 WORKSPACE_TESTS = "        run: python scripts/run_cargo_tests.py --workspace --locked\n"
 
 # How a test finds out, or says, that it lacks a privilege:
@@ -273,6 +275,15 @@ class RootOnlyTargetsAreNotForgotten(unittest.TestCase):
         environment = workflow[workflow.index("\nenv:\n"):workflow.index("\njobs:\n")]
         self.assertIn('  MAKI_TEST_REQUIRE_IPV6: "1"\n', environment)
         self.assertEqual(workflow.count("MAKI_TEST_REQUIRE_IPV6:"), 1)
+
+    def test_every_job_requires_seccomp_filters_and_hole_punching(self):
+        # The interrupted-command tests (a seccomp filter kills or fails their
+        # child) and the hole-punch tests pass unseen without them.
+        workflow = WORKFLOW.read_text()
+        environment = workflow[workflow.index("\nenv:\n"):workflow.index("\njobs:\n")]
+        for name in REQUIRED_FACILITIES:
+            self.assertIn(f'  {name}: "1"\n', environment)
+            self.assertEqual(workflow.count(f"{name}:"), 1)
 
 
 TEST_BINARY = '''#!{python} -B

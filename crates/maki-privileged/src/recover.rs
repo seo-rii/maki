@@ -385,7 +385,7 @@ pub(super) fn deactivate_connected_from_proof(record: &BoundDeviceRecord) -> Res
         return Err(ExecError::StepFailed {
             step: format!("dmsetup remove {name}"),
             status: output.status.code(),
-            stderr: "external command output omitted".into(),
+            detail: super::stderr_excerpt(&output.stderr),
         });
     }
 

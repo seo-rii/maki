@@ -158,6 +158,87 @@ fn real_concurrency_random_mixed_fua_and_periodic_flush_are_verified_and_reporte
 }
 
 #[test]
+fn concurrent_flushes_are_issued_among_in_flight_requests_and_reported() {
+    for concurrency in ["1", "8"] {
+        let (_directory, config) = fixture();
+        let output = run(
+            &config,
+            &[
+                "--json",
+                "--concurrency",
+                concurrency,
+                "--read-percent",
+                "50",
+                "--working-set",
+                "16KiB",
+                "--concurrent-flush-every",
+                "4",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["workload"]["concurrent_flush_every_operations"], 4);
+        assert!(report["workload"]["flush_every_operations"].is_null());
+        // Eight requests, coalesced while one waits: at least one, at most eight.
+        let issued = report["concurrent_flush"]["latency"]["samples"]
+            .as_u64()
+            .unwrap();
+        assert!((1..=8).contains(&issued), "{issued}");
+        // The drained FLUSH that ends the run is still reported on its own.
+        assert_eq!(report["flush"]["latency"]["samples"], 1);
+        let overlap = &report["barrier_overlap"];
+        for (class, total) in [("write", 16), ("read", 16)] {
+            let during = overlap[format!("{class}_during_flush")]["samples"]
+                .as_u64()
+                .unwrap();
+            let without = overlap[format!("{class}_without_flush")]["samples"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(during + without, total, "{class}");
+            assert_eq!(report[class]["latency"]["samples"], total);
+        }
+        assert_eq!(report["verification"]["final_sweep_verified_slots"], 4);
+    }
+    // Text output names the mode and the split.
+    let (_directory, config) = fixture();
+    let output = run(&config, &["--concurrent-flush-every", "4"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("concurrent FLUSH every 4 operations:"),
+        "{text}"
+    );
+    assert!(text.contains("write p99 during FLUSH <="), "{text}");
+    assert!(text.contains("read p99 during FLUSH <="), "{text}");
+}
+
+#[test]
+fn reports_without_concurrent_flushes_have_an_empty_overlap_split() {
+    let (_directory, config) = fixture();
+    let output = run(&config, &["--json", "--flush-every", "8"]);
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["workload"]["concurrent_flush_every_operations"].is_null());
+    assert_eq!(report["concurrent_flush"]["latency"]["samples"], 0);
+    assert_eq!(report["flush"]["latency"]["samples"], 4);
+    let overlap = &report["barrier_overlap"];
+    assert_eq!(overlap["write_during_flush"]["samples"], 0);
+    assert_eq!(overlap["read_during_flush"]["samples"], 0);
+    assert_eq!(overlap["write_without_flush"]["samples"], 32);
+    assert_eq!(overlap["read_without_flush"]["samples"], 32);
+    let output = run(&config, &["--destroy-data", "--flush-every", "8"]);
+    assert!(output.status.success());
+    assert!(!String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("concurrent FLUSH"));
+}
+
+#[test]
 fn oracle_budget_is_rejected_before_backing_creation() {
     let (directory, config) = fixture();
     let raw = std::fs::read_to_string(&config).unwrap();
@@ -166,6 +247,10 @@ fn oracle_budget_is_rejected_before_backing_creation() {
         raw.replace(
             "max_virtual_size = \"1MiB\"",
             "max_virtual_size = \"64GiB\"",
+        )
+        .replace(
+            "shard_logical_size = \"64KiB\"",
+            "shard_logical_size = \"1MiB\"",
         ),
     )
     .unwrap();
@@ -319,6 +404,8 @@ fn invalid_workload_controls_are_rejected_before_backing_changes() {
         vec!["--working-set", "0B"],
         vec!["--working-set", "513B"],
         vec!["--flush-every", "0"],
+        vec!["--concurrent-flush-every", "0"],
+        vec!["--concurrent-flush-every"],
         vec!["--seed", "nope"],
         vec!["--concurrency", "2", "--concurrency", "4"],
     ] {

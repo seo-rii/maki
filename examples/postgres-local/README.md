@@ -7,7 +7,7 @@ volume named `postgres`, encrypted with the local AES-256-GCM-SIV provider.
 | File | Installs as | Owner and mode |
 |---|---|---|
 | [`volume.toml`](volume.toml) | `/etc/maki/volumes/postgres.toml` | `root:maki 0640` |
-| [`attach.toml`](attach.toml) | `/etc/maki/attach/postgres.toml` | `root:root 0600` |
+| [`attach.toml`](attach.toml) | Not installed: the bootstrap writes `/etc/maki/attach/postgres.toml`; review that file against this one | `root:root 0600` |
 | [`postgresql.service.d/10-maki.conf`](postgresql.service.d/10-maki.conf) | `/etc/systemd/system/postgresql@15-main.service.d/10-maki.conf` | `root:root 0644` |
 | [`checklist.md`](checklist.md) | — | Tick before go-live |
 
@@ -21,7 +21,8 @@ deleting it to retry. Keep a copy in the deployment's secret store.
 The order in which to use these files, the decisions each `decide` marker
 asks for, and the planned-stop and recovery runbooks are in the
 [PostgreSQL deployment guide](../../docs/deployment/postgres.md). The
-one-time LVM/XFS bootstrap that yields the UUIDs for `attach.toml` is in
+one-time LVM/XFS bootstrap, which writes the attach configuration with the
+UUIDs it observed, is in
 [provisioning the first volume](../../docs/getting-started/first-volume.md).
 
 For a remote HTTP provider, replace the `[crypto]` sections with

@@ -41,6 +41,7 @@ maki-benchmark --json --concurrency 32 --access random --read-percent 70 \
 | `--working-set SIZE` | Positive multiple of I/O size within the volume, accepting bytes or KiB/MiB/GiB suffixes. Default is `min(ops, volume I/O slots) × io-size`. |
 | `--fua` | Every measured write requests FUA. |
 | `--flush-every N` | Drain each cohort of N measured operations, then FLUSH; requires N > 0. Phased reads do not issue FLUSH. The last cohort always has a final FLUSH. |
+| `--concurrent-flush-every N` | Also request a FLUSH after every N submitted measured operations, issued from a task of its own while the cohort's other requests keep running; requires N > 0. See [FLUSH among in-flight requests](#flush-among-in-flight-requests). |
 
 I/O size must fit the device and configured maximum request size and be a
 multiple of its device block size. Before opening a volume, the benchmark checks
@@ -93,6 +94,36 @@ Jobs finish and refill in completion order while request memory remains bounded
 by concurrency and I/O size. Periodic FLUSH drains a cohort before its barrier; if
 the cohort is smaller than concurrency it also limits effective parallelism.
 
+## FLUSH among in-flight requests
+
+A FLUSH holds the volume's exclusive lock while it syncs the journal (see
+[read and write semantics](architecture.md#read-and-write-semantics)), so no
+read and no write's journal append proceeds during the barrier. The drained FLUSH of
+`--flush-every` never overlaps a measured request and cannot show that cost.
+`--concurrent-flush-every N` reproduces the pattern of a database that commits
+while other requests are outstanding: after every N submitted measured
+operations of the write phase or the mixed workload (counted across cohorts,
+reads included), it requests a FLUSH from a separate task while the cohort keeps
+submitting. One such FLUSH runs at a time and at most one more waits; a request
+that arrives while one waits joins it. Each cohort's concurrent FLUSHes end
+before its drained FLUSH starts, so `flush` and `flush_us` keep their meaning.
+Phased reads issue none. The data oracle does not depend on FLUSH, so
+verification is unchanged.
+
+The report's `concurrent_flush` section has the same shape as `flush` and
+covers these barriers only. `barrier_overlap` splits the measured read and write
+latencies, without changing the `read` and `write` sections, into
+`write_during_flush`, `write_without_flush`, `read_during_flush` and
+`read_without_flush` (count, mean, p50, p95, p99 and maximum, as in each
+`latency`). A request counts as during a FLUSH when a concurrent FLUSH call was
+in progress at any time during its engine call, waiting for the lock included.
+The barrier a FUA write runs inside its own request, and the drained FLUSH, do
+not count. Without this option every request is in the `without` classes and
+`concurrent_flush` has no samples. Text output adds one line with the FLUSH
+count, its latency and the p99 of each class. Compare the `during` and `without`
+classes of one run, and runs with and without the option, at the same
+concurrency.
+
 ## Reading the report
 
 Each `write`, `read` and new `flush` section includes `latency.samples`, mean,
@@ -106,7 +137,8 @@ latencies/throughput. `flush_us` is the last measured barrier latency; the
 `flush` histogram covers all measured barriers and excludes setup.
 
 `workload` records access, phase/mixed mode, read ratio, working-set bytes,
-barrier spacing and seed. The additive `verification` section reports distinct
+barrier spacing (`flush_every_operations` and
+`concurrent_flush_every_operations`, `null` when not selected) and seed. The additive `verification` section reports distinct
 slot coverage separately from the measured operation counts:
 
 | Field | Meaning |

@@ -5,8 +5,9 @@ The fuzz targets `helper_reports` and `helper_sysfs` feed the readers of
 `maki-attach` with command output and block topology made up from what the
 code expects. This runs, as root and read-only, the commands those readers
 are handed, as the helper runs them: the same arguments, an environment of
-only `PATH` (systemd's default) and `LC_ALL=C`, no standard input and no
-inherited descriptors, and a probe's 15 seconds. The helper also refuses
+only `PATH` (systemd's default), `LC_ALL=C` and
+`LVM_SUPPRESS_FD_WARNINGS=1`, no standard input and no inherited
+descriptors, and a probe's 15 seconds. The helper also refuses
 output beyond 64 KiB as it reads it; this reads each command's whole output
 and keeps the first 64 KiB of each stream, marking a longer one truncated.
 The mount table and the sysfs attributes are read whole (an attribute is at
@@ -39,7 +40,7 @@ SYSFS = Path("/sys/class/block")
 MOUNTINFO = Path("/proc/self/mountinfo")
 # What `command::controlled` gives every command the helper runs.
 ENVIRONMENT = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-               "LC_ALL": "C"}
+               "LC_ALL": "C", "LVM_SUPPRESS_FD_WARNINGS": "1"}
 # `command::Policy::PROBE`.
 TIMEOUT = 15
 MAX_OUTPUT = 64 * 1024
@@ -56,7 +57,7 @@ def lvm_report(devices):
             "vg_name,vg_uuid,vg_seqno,pv_count,vg_missing_pv_count,vg_partial,vg_exported,"
             "vg_systemid,vg_lock_type",
             "--configreport", "pv", "--options", "pv_name,pv_uuid,vg_uuid,pv_missing,pv_duplicate",
-            "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout",
+            "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout,lv_role",
             "--configreport", "pvseg", "--options", "pv_uuid",
             "--configreport", "seg", "--options", "lv_uuid"]
 

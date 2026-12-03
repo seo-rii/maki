@@ -13,8 +13,9 @@ use std::sync::Arc;
 use maki_control::server::ControlBackend;
 use maki_core::engine::{Engine, EngineState};
 use maki_crypto::breaker::CircuitState;
-use maki_crypto::endpoint::EndpointSet;
+use maki_crypto::endpoint::{EndpointFailure, EndpointSet, EndpointStatus};
 use maki_crypto::scheduler::SchedulerStats;
+use maki_crypto::ErrorClass;
 
 pub struct EngineControlBackend {
     engine: Engine,
@@ -81,13 +82,12 @@ impl EngineControlBackend {
         }
     }
 
-    /// One entry per endpoint: circuit, validation, inflight, budget.
+    /// One entry per endpoint: circuit, validation, inflight, budget and
+    /// the last failure charged to it.
     fn endpoints_json(&self) -> Value {
         let Some(set) = &self.endpoints else {
             return json!([]);
         };
-        let tokens: std::collections::HashMap<String, f64> =
-            set.endpoint_budget_tokens().into_iter().collect();
         Value::Array(
             set.endpoint_status()
                 .into_iter()
@@ -95,22 +95,82 @@ impl EngineControlBackend {
                     json!({
                         "name": e.name,
                         "circuit": circuit_label(e.circuit),
+                        "circuit_opened_total": e.circuit_opened_total,
                         "validated": e.validated,
                         "rejected": e.rejected,
                         "inflight": e.inflight,
-                        "retry_budget_tokens": tokens.get(&e.name).copied().unwrap_or(0.0),
+                        "retry_budget_tokens": e.retry_budget_tokens,
+                        "last_failure": e.last_failure.as_ref().map(failure_json),
                     })
                 })
                 .collect(),
         )
     }
+}
 
-    /// Per-endpoint gauges keyed by endpoint name (a bounded label set).
-    fn per_endpoint(&self, f: impl Fn(&EndpointSet) -> Vec<(String, Value)>) -> Value {
-        match &self.endpoints {
-            None => json!({}),
-            Some(set) => Value::Object(f(set).into_iter().collect()),
+/// Per-endpoint gauges keyed by endpoint name (a bounded label set), all
+/// read in the one walk that `statuses` came from.
+fn per_endpoint(
+    statuses: Option<&[EndpointStatus]>,
+    value: impl Fn(&EndpointStatus) -> Value,
+) -> Value {
+    Value::Object(
+        statuses
+            .unwrap_or_default()
+            .iter()
+            .map(|status| (status.name.clone(), value(status)))
+            .collect(),
+    )
+}
+
+/// The longest JSON encoding of a failure's text in a status entry. The
+/// control response holds every endpoint's entry within a budget that
+/// configuration validation checks against the endpoint names
+/// (`maki_format::endpoint_limits`), and an error's text is not bounded.
+const FAILURE_MESSAGE_BYTES: usize = 96;
+
+fn failure_json(failure: &EndpointFailure) -> Value {
+    json!({
+        "class": class_label(failure.class),
+        "message": bounded_message(&failure.message),
+        "age_ms": failure.age.as_millis().min(u64::MAX as u128) as u64,
+    })
+}
+
+/// `message` cut so that its JSON encoding takes at most
+/// [`FAILURE_MESSAGE_BYTES`], with an ellipsis where it was cut.
+fn bounded_message(message: &str) -> String {
+    fn encoded(c: char) -> usize {
+        match c {
+            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
         }
+    }
+    if message.chars().map(encoded).sum::<usize>() <= FAILURE_MESSAGE_BYTES {
+        return message.to_string();
+    }
+    let ellipsis = '…';
+    let mut used = ellipsis.len_utf8();
+    let mut bounded = String::new();
+    for c in message.chars() {
+        used += encoded(c);
+        if used > FAILURE_MESSAGE_BYTES {
+            break;
+        }
+        bounded.push(c);
+    }
+    bounded.push(ellipsis);
+    bounded
+}
+
+fn class_label(class: ErrorClass) -> &'static str {
+    match class {
+        ErrorClass::Retryable => "retryable",
+        ErrorClass::Throttled => "throttled",
+        ErrorClass::NonRetryableRequest => "non-retryable-request",
+        ErrorClass::EndpointFatal => "endpoint-fatal",
+        ErrorClass::ProviderFatal => "provider-fatal",
     }
 }
 
@@ -192,6 +252,8 @@ impl ControlBackend for EngineControlBackend {
             .as_ref()
             .map(|set| set.global_inflight())
             .unwrap_or((0, 0));
+        let statuses = self.endpoints.as_ref().map(|set| set.endpoint_status());
+        let statuses = statuses.as_deref();
         // SPEC §40 required gauges and counters (built as its own document:
         // one `json!` with every key exceeds the macro recursion limit).
         let spec = json!({
@@ -203,12 +265,7 @@ impl ControlBackend for EngineControlBackend {
             "maki_submission_queue_bytes": pending_bytes,
             "maki_crypto_inflight_batches": self.crypto_stats.as_ref().map(|s| s.inflight_batches()).unwrap_or(inflight_rpcs),
             "maki_crypto_inflight_bytes": inflight_bytes,
-            "maki_endpoint_inflight": self.per_endpoint(|set| {
-                set.endpoint_inflight()
-                    .into_iter()
-                    .map(|(name, n)| (name, json!(n)))
-                    .collect()
-            }),
+            "maki_endpoint_inflight": per_endpoint(statuses, |e| json!(e.inflight)),
             "maki_crypto_latency_seconds_sum": rpc_seconds,
             "maki_crypto_latency_seconds_count": rpc_count,
             "maki_crypto_retries_total": dispatch.map(|m| m.retries_total()).unwrap_or(0),
@@ -218,18 +275,9 @@ impl ControlBackend for EngineControlBackend {
             "maki_crypto_deadline_exceeded_total": self.crypto_stats.as_ref()
                 .map(|s| s.deadline_exceeded_total())
                 .unwrap_or_else(|| dispatch.map(|m| m.deadline_exceeded_total()).unwrap_or(0)),
-            "maki_retry_budget_tokens": self.per_endpoint(|set| {
-                set.endpoint_budget_tokens()
-                    .into_iter()
-                    .map(|(name, tokens)| (name, json!(tokens)))
-                    .collect()
-            }),
-            "maki_circuit_state": self.per_endpoint(|set| {
-                set.endpoint_states()
-                    .into_iter()
-                    .map(|(name, state)| (name, json!(circuit_code(state))))
-                    .collect()
-            }),
+            "maki_retry_budget_tokens": per_endpoint(statuses, |e| json!(e.retry_budget_tokens)),
+            "maki_circuit_state": per_endpoint(statuses, |e| json!(circuit_code(e.circuit))),
+            "maki_circuit_opened_total": per_endpoint(statuses, |e| json!(e.circuit_opened_total)),
             "maki_endpoint_failover_total": dispatch.map(|m| m.failovers_total()).unwrap_or(0),
             "maki_flush_seconds_sum": stats.flush_latency.seconds_sum,
             "maki_flush_seconds_count": stats.flush_latency.count,

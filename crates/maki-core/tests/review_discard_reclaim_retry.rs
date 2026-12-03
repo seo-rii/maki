@@ -156,24 +156,69 @@ fn recovered_discard_does_not_release_a_newer_write_reservation() {
     assert!(raw_slot(&backing, &geometry, 1).iter().all(|b| *b == 0));
 }
 
-#[test]
-fn reclamation_scans_a_bounded_number_of_slots_per_checkpoint() {
+/// Discard `units`, checkpointed and then consumed by recovery, so their
+/// slots are left to the reclamation sweep of the reopened volume.
+fn recovered_discards(units: &[u64]) -> (Arc<CrashableBacking>, Volume, Geometry) {
     let (backing, mut volume, geometry) = fixture(true);
-    // Both units belong to one shard, on opposite sides of the scan budget.
-    for unit in [1, 4097] {
-        volume.write_ct(unit, &[0x51; 1032], true).unwrap();
+    for unit in units {
+        volume.write_ct(*unit, &[0x51; 1032], false).unwrap();
     }
+    volume.flush().unwrap();
     volume.checkpoint().unwrap();
-    for unit in [1, 4097] {
-        volume.discard_ct(unit, true).unwrap();
+    for unit in units {
+        volume.discard_ct(*unit, false).unwrap();
     }
+    volume.flush().unwrap();
     drop(volume);
-    let mut recovered = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    let recovered = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    for unit in units {
+        assert!(raw_slot(&backing, &geometry, *unit).iter().any(|b| *b != 0));
+    }
+    (backing, recovered, geometry)
+}
+
+/// A pass is bounded by the discarded slots it releases, not by slot
+/// positions: 4,096 discarded slots spread over 8,192 positions are released
+/// by one checkpoint, and the 4,097th waits for the next.
+#[test]
+fn reclamation_releases_a_bounded_number_of_discarded_slots_per_checkpoint() {
+    let units: Vec<u64> = (0..=4096).map(|n| n * 2).collect();
+    let (backing, mut recovered, geometry) = recovered_discards(&units);
     recovered.checkpoint().unwrap();
-    assert!(raw_slot(&backing, &geometry, 1).iter().all(|b| *b == 0));
-    assert!(raw_slot(&backing, &geometry, 4097).iter().any(|b| *b != 0));
+    for unit in &units[..4096] {
+        assert!(
+            raw_slot(&backing, &geometry, *unit).iter().all(|b| *b == 0),
+            "unit {unit} was not released by the first pass"
+        );
+    }
+    let last = units[4096];
+    assert!(raw_slot(&backing, &geometry, last).iter().any(|b| *b != 0));
     recovered.checkpoint().unwrap();
-    assert!(raw_slot(&backing, &geometry, 4097).iter().all(|b| *b == 0));
+    assert!(raw_slot(&backing, &geometry, last).iter().all(|b| *b == 0));
+}
+
+/// Positions with no discard bit cost a sweep no pass of their own: one
+/// checkpoint releases discarded slots 16,000 positions apart in one shard,
+/// and the next one the slot of the next shard, where a positional window
+/// took one checkpoint per 4,096 positions.
+#[test]
+fn reclamation_skips_positions_without_a_discard_bit() {
+    let units = [1, 16_000, 16_384 + 9_000];
+    let (backing, mut recovered, geometry) = recovered_discards(&units);
+    recovered.checkpoint().unwrap();
+    for unit in &units[..2] {
+        assert!(
+            raw_slot(&backing, &geometry, *unit).iter().all(|b| *b == 0),
+            "unit {unit} was not released by the first pass"
+        );
+    }
+    recovered.checkpoint().unwrap();
+    assert!(
+        raw_slot(&backing, &geometry, units[2])
+            .iter()
+            .all(|b| *b == 0),
+        "the next shard's unit was not released by the second pass"
+    );
 }
 
 #[tokio::test]

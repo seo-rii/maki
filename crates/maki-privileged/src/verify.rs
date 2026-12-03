@@ -30,7 +30,9 @@ pub struct MountObservation {
     /// Volume UUID read from `<mountpoint>/.maki-sentinel`.
     pub sentinel_volume_uuid: Option<String>,
     pub nbd_connected: bool,
-    pub rw_probe_ok: bool,
+    /// `Ok` when the read/write probe wrote, synced and read back its
+    /// file; otherwise why it failed, or that it was not run.
+    pub rw_probe: Result<(), String>,
     /// The block devices the mounted filesystem ultimately lives on: the
     /// leaves of the sysfs `slaves` walk from the mount source, as
     /// `/dev/...` names (partitions folded into their NBD device). Empty
@@ -149,8 +151,10 @@ pub fn verify_mount_identity(
     if !observed.nbd_connected {
         return Err(MountVerifyError("NBD connection is not active".to_string()));
     }
-    if !observed.rw_probe_ok {
-        return Err(MountVerifyError("read/write probe failed".to_string()));
+    if let Err(reason) = &observed.rw_probe {
+        return Err(MountVerifyError(format!(
+            "read/write probe failed: {reason}"
+        )));
     }
     Ok(())
 }

@@ -4,8 +4,8 @@
 //!
 //! The view refused namespace changes, but its files carried no read-only
 //! state: a sync flushed whatever another writer had left dirty and
-//! succeeded, `set_owner` changed the owner (`fchown` needs no write access
-//! on the descriptor), and a write, a truncation, an allocation and a hole
+//! succeeded, and `set_owner` could change ownership through a read-only
+//! descriptor. A write, a truncation, an allocation and a hole
 //! punch failed with whatever the kernel answered for a read-only
 //! descriptor (EBADF, EINVAL), not `ReadOnlyFilesystem`.
 #![cfg(unix)]

@@ -178,7 +178,7 @@ pub fn report() -> String {
               ]
               ,
               "lv": [
-                  {{"lv_name":"{LV}", "lv_uuid":"{LV_UUID}", "vg_uuid":"{VG_UUID}", "lv_layout":"linear"}}
+                  {{"lv_name":"{LV}", "lv_uuid":"{LV_UUID}", "vg_uuid":"{VG_UUID}", "lv_layout":"linear", "lv_role":"public"}}
               ]
               ,
               "pvseg": [
@@ -646,7 +646,7 @@ pub fn report_seeds() -> Vec<(String, Vec<u8>)> {
             &changed(
                 r#""lv": ["#,
                 &format!(
-                    r#""lv": [{{"lv_name":"[data_tmeta]", "lv_uuid":"Ab1cD2-eF3g-hI4j-kL5m-nO6p-qR7s-tU8vW9", "vg_uuid":"{VG_UUID}", "lv_layout":"linear"}},"#
+                    r#""lv": [{{"lv_name":"[data_tmeta]", "lv_uuid":"Ab1cD2-eF3g-hI4j-kL5m-nO6p-qR7s-tU8vW9", "vg_uuid":"{VG_UUID}", "lv_layout":"linear", "lv_role":"private,thin,pool,metadata"}},"#
                 ),
             ),
         ),
@@ -714,6 +714,23 @@ pub fn report_seeds() -> Vec<(String, Vec<u8>)> {
         input(
             LVM_REPORT,
             &changed(r#""lv_layout":"linear""#, r#""lv_layout":"cache,cachevol""#),
+        ),
+    );
+    add(
+        "refused-lvm-report-thin",
+        input(
+            LVM_REPORT,
+            &changed(r#""lv_layout":"linear""#, r#""lv_layout":"thin,sparse""#),
+        ),
+    );
+    add(
+        "refused-lvm-report-snapshot-origin",
+        input(
+            LVM_REPORT,
+            &changed(
+                r#""lv_role":"public""#,
+                r#""lv_role":"public,origin,thickorigin""#,
+            ),
         ),
     );
     add(

@@ -19,6 +19,8 @@
 //! may not rename (its directory is immutable).
 #![cfg(target_os = "linux")]
 
+#[path = "support/seccomp.rs"]
+mod seccomp;
 #[path = "support/shared_dir.rs"]
 mod shared_dir;
 
@@ -872,43 +874,7 @@ impl Rpc for FileAuthority {
 /// new namespace directory and then gives it to the daemon user with that
 /// call. False where seccomp filters are unavailable.
 fn die_at_fchown() -> bool {
-    let statement = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
-        code: code as u16,
-        jt,
-        jf,
-        k,
-    };
-    let filter = [
-        // seccomp_data.nr
-        statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
-        statement(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            libc::SYS_fchown as u32,
-            0,
-            1,
-        ),
-        statement(
-            libc::BPF_RET | libc::BPF_K,
-            libc::SECCOMP_RET_KILL_PROCESS,
-            0,
-            0,
-        ),
-        statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
-    ];
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr() as *mut libc::sock_filter,
-    };
-    // SAFETY: both calls affect only this thread, which runs the takeover;
-    // the program outlives them.
-    unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            && libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &program as *const libc::sock_fprog,
-            ) == 0
-    }
+    seccomp::on(libc::SYS_fchown, None, seccomp::KILLS)
 }
 
 /// One command of the volume's life, in the process and as the user the
@@ -1036,7 +1002,7 @@ fn gc_as_the_daemon_reclaims_past_the_namespace_a_killed_root_takeover_left() {
     must(top.path(), "create", true);
     let killed = run(top.path(), "killed-takeover", false).unwrap();
     if killed.status.code() == Some(NO_SECCOMP) {
-        eprintln!("{KILLED_TAKEOVER}: skipped: seccomp filters are unavailable");
+        seccomp::unavailable(KILLED_TAKEOVER, "killed-takeover");
         return;
     }
     assert_eq!(

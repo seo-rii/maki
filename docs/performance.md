@@ -61,7 +61,11 @@ cost separately. Reports add per-class counts/barrier latency, exact submitted
 pending-work peaks, sampled engine resource peaks and optional Linux process
 RSS high-water evidence. See [benchmark options and report boundaries](benchmark.md)
 for read/write ratios, random-address verification, cohort barriers, unavailable
-RSS and the repeatable virtual-time endpoint outage/recovery scenario. Virtual
+RSS and the repeatable virtual-time endpoint outage/recovery scenario.
+A FLUSH holds the volume's exclusive lock for its journal sync; to measure what
+that costs reads and writes that are in flight, add
+`--concurrent-flush-every N` and compare the report's `barrier_overlap`
+classes ([FLUSH among in-flight requests](benchmark.md#flush-among-in-flight-requests)). Virtual
 time is behavioral evidence, not real throughput.
 
 `p50_upper_us`, `p95_upper_us` and `p99_upper_us` are nearest-rank histogram

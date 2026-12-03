@@ -14,7 +14,7 @@ use std::process::{Command, Output};
 
 use serde::{Deserialize, Serialize};
 
-use super::{command, identity_error, verify_connection, ExecError, LinuxSystem};
+use super::{command, identity_error, stderr_excerpt, verify_connection, ExecError, LinuxSystem};
 use crate::detach::device_number;
 use crate::plan::LvmIdentityPins;
 use crate::state::BoundDeviceRecord;
@@ -307,7 +307,13 @@ fn probe_label(output: &Output) -> io::Result<Option<String>> {
     // blkid status 2 conflates no signature with failures to gather data.
     // In particular, never treat that status as proof of an absent PV label.
     if !output.status.success() || !output.stderr.is_empty() || output.stdout.len() > MAX_REPORT {
-        return Err(invalid("LVM candidate label probe failed or was ambiguous"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "LVM candidate label probe failed or was ambiguous: {}",
+                stderr_excerpt(&output.stderr)
+            ),
+        ));
     }
     let text =
         std::str::from_utf8(&output.stdout).map_err(|_| invalid("invalid block label report"))?;
@@ -390,7 +396,7 @@ fn report_command(devices: &[Device]) -> Command {
         "--devices", &device_list(devices), "--config", r#"report { list_item_separator="," }"#,
         "--configreport", "vg", "--options", "vg_name,vg_uuid,vg_seqno,pv_count,vg_missing_pv_count,vg_partial,vg_exported,vg_systemid,vg_lock_type",
         "--configreport", "pv", "--options", "pv_name,pv_uuid,vg_uuid,pv_missing,pv_duplicate",
-        "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout",
+        "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout,lv_role",
         "--configreport", "pvseg", "--options", "pv_uuid",
         "--configreport", "seg", "--options", "lv_uuid"]);
     command
@@ -432,6 +438,24 @@ struct Lv {
     lv_uuid: String,
     vg_uuid: String,
     lv_layout: String,
+    lv_role: String,
+}
+
+/// One `lv_layout` or `lv_role` list, as LVM reports it with the report's
+/// fixed `,` separator: lowercase keywords, none empty or repeated.
+fn report_tokens(list: &str) -> io::Result<BTreeSet<String>> {
+    let mut tokens = BTreeSet::new();
+    for token in list.split(',').map(str::trim) {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            || !tokens.insert(token.to_owned())
+        {
+            return Err(invalid("invalid or unsupported LVM layout report"));
+        }
+    }
+    Ok(tokens)
 }
 
 pub(super) fn validate(
@@ -548,23 +572,32 @@ pub(super) fn validate(
                 return Err(invalid("configured LV is hidden in the LVM report"));
             }
             let id = uuid(&lv.lv_uuid)?;
-            let mut layout = BTreeSet::new();
-            for token in lv.lv_layout.split(',').map(str::trim) {
-                if token.is_empty()
-                    || !token.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-                    })
-                    || !layout.insert(token.to_owned())
-                {
-                    return Err(invalid("invalid or unsupported LVM layout report"));
-                }
-            }
+            let layout = report_tokens(&lv.lv_layout)?;
+            let role = report_tokens(&lv.lv_role)?;
             // LVM cachevol format 2 can synthesize cdata/cmeta IDs that are
             // not LV UUIDs in fullreport. Refuse before creating mappings that
             // this unit could not verify or safely roll back afterwards.
             if layout.contains("cache") && layout.contains("cachevol") {
                 return Err(invalid(
                     "cachevol synthetic mapping UUIDs are not supported by preflight",
+                ));
+            }
+            // LVM activates a used thin pool, a VDO pool, a classic snapshot
+            // and its origin as two devices, the lower one named
+            // `<vg>-<lv>-<layer>` (`-tpool`, `-vpool`, `-cow`, `-real`).
+            // `verify_mappings` owns only `<vg>-<lv>`, so such a VG would be
+            // activated, refused by the identity check, and left active by a
+            // rollback that refuses the same mapping. A thin volume implies
+            // its pool, and a pool that has held one keeps its layer after
+            // its volumes are gone, so every thin LV is refused. Cache and
+            // writecache origins keep their plain name.
+            if layout.contains("thin")
+                || layout.contains("vdo")
+                || role.contains("thickorigin")
+                || role.contains("thicksnapshot")
+            {
+                return Err(invalid(
+                    "thin, VDO and snapshot layered mappings are not supported by preflight",
                 ));
             }
             layouts.insert(id.clone(), layout);
@@ -611,9 +644,10 @@ pub(super) fn prepare(record: &BoundDeviceRecord) -> Result<VerifiedLvm, ExecErr
     let labels = read_labels(&devices)?;
     let output = command::capture(&mut report_command(&devices), command::Policy::PROBE)?;
     if !output.status.success() || !output.stderr.is_empty() {
-        return Err(identity_error(
-            "LVM read-only report failed or reported warnings",
-        ));
+        return Err(identity_error(format!(
+            "LVM read-only report failed or reported warnings: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(validate(
         &output.stdout,
@@ -678,7 +712,10 @@ pub(super) fn activate(
     *attempted = true;
     let output = command::capture(&mut activation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM activation failed"));
+        return Err(identity_error(format!(
+            "scoped LVM activation failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }
@@ -879,7 +916,10 @@ pub(super) fn deactivate(
     verify_connection(record, &LinuxSystem)?;
     let output = command::capture(&mut deactivation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM rollback failed"));
+        return Err(identity_error(format!(
+            "scoped LVM rollback failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }
@@ -1036,7 +1076,10 @@ pub(super) fn deactivate_recovery(
     }
     let output = command::capture(&mut deactivation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM recovery deactivation failed"));
+        return Err(identity_error(format!(
+            "scoped LVM recovery deactivation failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }

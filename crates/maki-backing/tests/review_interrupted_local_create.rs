@@ -113,7 +113,8 @@ fn child() {
 }
 
 /// Run `step` in a child process that re-enters `test`. `None`, with the
-/// reason printed, where the interruption cannot be arranged.
+/// reason printed, where the interruption cannot be arranged (a failure
+/// under `MAKI_TEST_REQUIRE_SECCOMP=1`).
 fn interrupted(
     test: &str,
     step: &str,
@@ -128,7 +129,7 @@ fn interrupted(
         .output()
         .unwrap();
     if output.status.code() == Some(UNAVAILABLE) {
-        eprintln!("{test}: skipped: cannot arrange `{step}` in a child process");
+        seccomp::unavailable(test, step);
         return None;
     }
     Some(output)
