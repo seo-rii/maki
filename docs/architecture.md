@@ -521,9 +521,12 @@ included; quarantined and excluded endpoints do not count). While another
 validated endpoint remains, even one that failed transiently or whose circuit is
 cooling, the operation stays in the normal backoff loop whatever order the
 endpoints were tried in: under `stall` it stays pending, and under
-`bounded-error` it ends at `max_operation_time`. Retry budgets, circuit
-breakers, endpoint limits, and global byte and request semaphores prevent a
-failing provider from causing unbounded work.
+`bounded-error` it ends at `max_operation_time`. A provider call that panics
+is caught by the dispatcher and charged to its endpoint as a retryable failure
+that may have been sent: its breaker counts it, `maki status` shows it as the
+endpoint's last failure, and only a retry-safe request fails over. Retry
+budgets, circuit breakers, endpoint limits, and global byte and request
+semaphores prevent a failing provider from causing unbounded work.
 
 An endpoint's retry budget is earned by first attempts and spent by repeat
 attempts on that endpoint, with the minimum probe rate as the floor. A long
