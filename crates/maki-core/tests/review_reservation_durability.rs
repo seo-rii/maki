@@ -501,6 +501,7 @@ fn a_failed_request_barrier_reserves_nothing_and_is_retried() {
 fn a_request_reservation_refuses_oversized_records_before_touching_storage() {
     let (backing, mut volume) = two_shard_fixture();
     assert!(volume.reserve_writes(&[(0, 4096), (1, 4105)]).is_err());
+    assert!(volume.reserve_writes(&[(0, usize::MAX)]).is_err());
     assert!(volume.reserve_writes(&[(256, 4096)]).is_err());
     assert_eq!(backing.counts(), (0, 0));
 }

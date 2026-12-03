@@ -364,14 +364,14 @@ impl Volume {
     /// then finds it reserved; a failure here leaves nothing appended.
     pub fn reserve_writes(&mut self, writes: &[(u64, usize)]) -> Result<(), CoreError> {
         self.check_freshness()?;
-        self.journal
-            .check_appends(writes.iter().map(|&(_, len)| len))?;
         let max = self.superblock.geometry.max_ciphertext_size;
         if let Some(&(_, len)) = writes.iter().find(|&&(_, len)| len > max as usize) {
             return Err(CoreError::Corrupt(format!(
                 "ciphertext {len} exceeds max {max}"
             )));
         }
+        self.journal
+            .check_appends(writes.iter().map(|&(_, len)| len))?;
         let units: Vec<u64> = writes.iter().map(|&(unit, _)| unit).collect();
         self.store.reserve_slots(&units)?;
         self.sanitize();
