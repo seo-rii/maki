@@ -301,3 +301,75 @@ async fn status_and_metrics_report_the_last_failure_and_the_circuit_openings() {
         json!({ "primary": 1, "secondary": 0 })
     );
 }
+
+/// `maki_ciphertext_bytes` reports what `limits.max_ciphertext_bytes`
+/// bounds, the ciphertext queued in the scheduler's decrypt lane. It
+/// reported the overlay's ciphertext, `maki_overlay_bytes` again, which with
+/// the default limits may legitimately exceed `limits.max_ciphertext_bytes`.
+#[tokio::test]
+async fn ciphertext_bytes_report_the_queued_ciphertext_not_the_overlay() {
+    let provider = Arc::new(FakeCryptoProvider::new(UNIT));
+    let engine = engine(provider.clone()).await;
+    engine.write(0, &[9u8; UNIT as usize], false).await.unwrap();
+    let backend = EngineControlBackend::new(engine.clone(), "vol");
+    let metrics = backend.metrics().await;
+    assert_ne!(metrics["maki_overlay_bytes"], json!(0), "{metrics}");
+    assert_eq!(metrics["maki_ciphertext_bytes"], json!(0), "{metrics}");
+
+    // A decrypt waiting for a second request to coalesce with stays queued.
+    let clock = Arc::new(maki_test_support::ManualClock::new());
+    let scheduler = Arc::new(maki_crypto::scheduler::BatchScheduler::new(
+        provider.clone(),
+        maki_crypto::scheduler::SchedulerConfig {
+            target_items: 2,
+            max_wait: Duration::from_secs(60),
+            ..Default::default()
+        },
+        clock.clone(),
+    ));
+    let context = maki_crypto::CryptoContext {
+        volume_uuid: Uuid::from_u128(0x41),
+        format_version: 1,
+        crypto_compatibility_id: "test-profile-v1".into(),
+    };
+    let ciphertext = provider
+        .encrypt_batch(
+            &context,
+            &[maki_crypto::PlaintextUnit {
+                unit_index: 0,
+                data: maki_crypto::SecretBuffer::zeroed(UNIT as usize),
+            }],
+        )
+        .await
+        .unwrap();
+    let queued = ciphertext[0].data.len() as u64;
+    let decrypt = {
+        let scheduler = scheduler.clone();
+        tokio::spawn(async move { scheduler.decrypt_batch(&context, &ciphertext).await })
+    };
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    let backend =
+        EngineControlBackend::new(engine, "vol").with_crypto_stats(Some(scheduler.stats()));
+    let metrics = backend.metrics().await;
+    assert_eq!(metrics["maki_ciphertext_bytes"], json!(queued), "{metrics}");
+    assert_eq!(metrics["maki_crypto_pending_bytes"], json!(queued));
+    assert_eq!(metrics["maki_submission_queue_bytes"], json!(queued));
+    clock.advance(Duration::from_secs(60));
+    decrypt.await.unwrap().unwrap();
+    assert_eq!(backend.metrics().await["maki_ciphertext_bytes"], json!(0));
+}
+
+/// Packages restart no service on upgrade, so a volume keeps running the
+/// plugin it was started with: `status` says which build that is.
+#[tokio::test]
+async fn status_reports_the_running_build_version() {
+    let engine = engine(Arc::new(FakeCryptoProvider::new(UNIT))).await;
+    let status = EngineControlBackend::new(engine, "vol").status().await;
+    assert_eq!(
+        status["version"],
+        json!(env!("CARGO_PKG_VERSION")),
+        "{status}"
+    );
+}

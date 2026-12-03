@@ -459,7 +459,7 @@ mod linux {
             // SAFETY: plain prctl/setrlimit calls with constant arguments.
             unsafe {
                 if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "security.disable_core_dump: PR_SET_DUMPABLE failed: {}",
                         std::io::Error::last_os_error()
                     )));
@@ -469,13 +469,13 @@ mod linux {
                     rlim_max: 0,
                 };
                 if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "security.disable_core_dump: RLIMIT_CORE=0 failed: {}",
                         std::io::Error::last_os_error()
                     )));
                 }
                 if libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                    return Err(DaemonError::Unsupported(
+                    return Err(DaemonError::Refused(
                         "security.disable_core_dump: process is still dumpable".to_string(),
                     ));
                 }
@@ -489,7 +489,7 @@ mod linux {
             "all" => {
                 // SAFETY: mlockall with constant flags.
                 if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "security.memory_lock_mode = \"all\": mlockall failed: {} \
                          (raise LimitMEMLOCK / RLIMIT_MEMLOCK or use secure-buffers)",
                         std::io::Error::last_os_error()
@@ -511,13 +511,13 @@ mod linux {
             // garbled /proc/swaps refuses attach instead of reading as
             // "no swap" (F05).
             let text = std::fs::read_to_string("/proc/swaps").map_err(|e| {
-                DaemonError::Unsupported(format!(
+                DaemonError::Refused(format!(
                     "security.require_secure_swap_policy: cannot read /proc/swaps ({e}); \
                      the swap layout is unknown, refusing to assume it is safe"
                 ))
             })?;
             let entries = parse_proc_swaps(&text).map_err(|e| {
-                DaemonError::Unsupported(format!(
+                DaemonError::Refused(format!(
                     "security.require_secure_swap_policy: {e}; refusing to assume it is safe"
                 ))
             })?;
@@ -527,9 +527,7 @@ mod linux {
                 .map(|entry| entry.name.clone())
                 .collect();
             if !unsafe_entries.is_empty() {
-                return Err(DaemonError::Unsupported(unsafe_swap_refusal(
-                    &unsafe_entries,
-                )));
+                return Err(DaemonError::Refused(unsafe_swap_refusal(&unsafe_entries)));
             }
             if entries.is_empty() {
                 "enforced: no swap".to_string()

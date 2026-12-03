@@ -265,6 +265,23 @@ impl NbdAdapter {
         })
     }
 
+    /// A control backend for this adapter's engine whose `drain` closes the
+    /// adapter's own I/O admission, as the daemon's control socket does:
+    /// once it acknowledges a drain, NBD callbacks fail with `ESHUTDOWN`.
+    /// `None` once [`Self::shutdown`] has released the engine. The backend
+    /// holds a clone of the engine, so the volume lock outlives a shutdown
+    /// until the backend is dropped too, as for a control session (BUG-015).
+    pub fn control_backend(
+        &self,
+        volume_name: impl Into<String>,
+    ) -> Option<crate::control::EngineControlBackend> {
+        let state = self.state.read().clone()?;
+        Some(
+            crate::control::EngineControlBackend::new(state.engine.clone(), volume_name)
+                .with_admission(self.admission.clone()),
+        )
+    }
+
     /// Path of the served control socket, if one is running.
     #[cfg(unix)]
     pub fn control_socket_path(&self) -> Option<std::path::PathBuf> {

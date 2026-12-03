@@ -1663,7 +1663,10 @@ trusted attachment record exists or a `maki@`, `maki-attach@`,
 `maki-recover@` or `maki-workload@` unit is active: the helper being removed is what the
 lifecycle needs to detach. A failed `systemctl` query refuses the removal too. Drain and deactivate every volume first. Upgrades
 are not blocked and no maintainer script starts, stops or restarts a service
-([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)).
+([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)),
+so every attached volume keeps running the plugin it started with until its
+`maki@` unit is restarted. `maki status` reports that build as `version`,
+which tells the volumes still running the earlier release from the others.
 On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
 in the same cases. `dnf remove maki` is always refused: rpm cannot stop a
 transaction from `%preun`, so the package is protected from dnf, which would
@@ -1742,8 +1745,11 @@ fields must not be interpreted as current readiness or zero counters; see
 [observation freshness and failure limits](observability.md).
 
 `maki metrics` carries every metric SPEC §40 names: request and byte admission
-(`maki_active_callbacks`, `maki_plaintext_bytes`), ciphertext held in memory,
-the crypto submission queue and inflight batches and bytes, per-endpoint
+(`maki_active_callbacks`, `maki_plaintext_bytes`), ciphertext queued for
+decryption (`maki_ciphertext_bytes`, which `limits.max_ciphertext_bytes`
+bounds; the overlay's ciphertext is `maki_overlay_bytes`), the crypto
+submission queue (`maki_submission_queue_*`, aliases of
+`maki_crypto_pending_*`) and inflight batches and bytes, per-endpoint
 inflight work, crypto latency (`_sum`/`_count`), retries, retry-budget tokens,
 circuit state (0 closed, 1 open, 2 half-open) and how often each circuit
 opened (`maki_circuit_opened_total`, which also counts a circuit that opened
