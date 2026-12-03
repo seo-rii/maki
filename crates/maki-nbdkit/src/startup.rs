@@ -161,13 +161,28 @@ fn notify(destination: Option<&OsStr>, message: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// What one listening descriptor of this process listens on.
+#[derive(Debug, PartialEq, Eq)]
+enum Listener {
+    /// A Unix socket with a filesystem name, which only the permissions of
+    /// its directories open (SPEC §8: the NBD socket's restrictive ancestor).
+    Pathname(String),
+    /// Anything else, described for the refusal: a TCP or vsock listener
+    /// reaches every host that reaches the address, and an abstract Unix
+    /// socket every process of the network namespace, whatever the
+    /// permissions of a directory.
+    Other(String),
+}
+
 /// nbdkit binds its listener before after_fork. Inspect owned listening FDs,
 /// rather than treating a pathname's existence as evidence of this listener.
 /// See https://github.com/libguestfs/nbdkit/blob/master/server/main.c
+///
+/// Every listener must be a Unix pathname socket: nbdkit started without
+/// `-U` listens on TCP (port 10809 on every interface by default), and one
+/// started by socket activation serves each descriptor it was handed, so a
+/// TCP listener beside the configured pathname listener is served too.
 pub(super) fn effective_nbd_socket(configured: Option<&str>) -> io::Result<Option<String>> {
-    use std::mem::{size_of, zeroed};
-    use std::path::Path;
-
     let mut listeners = Vec::new();
     for entry in std::fs::read_dir("/proc/self/fd")? {
         let entry = entry?;
@@ -178,62 +193,40 @@ pub(super) fn effective_nbd_socket(configured: Option<&str>) -> io::Result<Optio
         else {
             continue;
         };
-        let mut accepting: libc::c_int = 0;
-        let mut option_len = size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: both output pointers refer to initialized, correctly sized
-        // storage. ENOTSOCK/EBADF also covers the iterator's own closed FD.
-        if unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_ACCEPTCONN,
-                (&mut accepting as *mut libc::c_int).cast(),
-                &mut option_len,
-            )
-        } != 0
-            || accepting != 1
-        {
-            continue;
+        if let Some(listener) = listener(fd)? {
+            listeners.push((fd, listener));
         }
-        // SAFETY: a sockaddr_un is large enough for all supported listener
-        // addresses; inspect its family and returned length before sun_path.
-        let mut address: libc::sockaddr_un = unsafe { zeroed() };
-        let mut address_len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        if unsafe {
-            libc::getsockname(
-                fd,
-                (&mut address as *mut libc::sockaddr_un).cast(),
-                &mut address_len,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if address.sun_family != libc::AF_UNIX as libc::sa_family_t {
-            continue;
-        }
-        let path_len = (address_len as usize)
-            .saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path))
-            .min(address.sun_path.len());
-        let bytes: Vec<u8> = address.sun_path[..path_len]
-            .iter()
-            .map(|byte| *byte as u8)
-            .take_while(|byte| *byte != 0)
-            .collect();
-        // Abstract/unnamed sockets cannot satisfy a pathname used by helper.
-        if bytes.is_empty() {
-            continue;
-        }
-        let path = String::from_utf8(bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "native NBD listener is not a UTF-8 pathname",
-            )
-        })?;
-        listeners.push(path);
     }
-    let actual = if listeners.len() == 1 {
-        listeners.pop()
+    select_nbd_socket(configured, listeners)
+}
+
+/// The pathname of the one listener, refusing any listener that is not a
+/// Unix pathname socket and, when `nbd.socket` is set, any other pathname.
+fn select_nbd_socket(
+    configured: Option<&str>,
+    listeners: Vec<(i32, Listener)>,
+) -> io::Result<Option<String>> {
+    use std::path::Path;
+
+    let mut pathnames = Vec::new();
+    for (fd, listener) in listeners {
+        match listener {
+            Listener::Pathname(path) => pathnames.push(path),
+            Listener::Other(address) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "nbdkit listens on {address} (descriptor {fd}), which is not a Unix \
+                         pathname socket and would serve the volume's plaintext beyond the \
+                         socket directory's permissions; start nbdkit with -U <path> only \
+                         (no -p, -i or --vsock, and no other socket-activated listener)"
+                    ),
+                ))
+            }
+        }
+    }
+    let actual = if pathnames.len() == 1 {
+        pathnames.pop()
     } else {
         None
     };
@@ -247,6 +240,105 @@ pub(super) fn effective_nbd_socket(configured: Option<&str>) -> io::Result<Optio
         }
     }
     Ok(actual)
+}
+
+/// What `fd` listens on, or `None` when it is not a listening socket.
+fn listener(fd: i32) -> io::Result<Option<Listener>> {
+    use std::mem::{size_of, zeroed};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    let mut accepting: libc::c_int = 0;
+    let mut option_len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: both output pointers refer to initialized, correctly sized
+    // storage. ENOTSOCK/EBADF also covers the iterator's own closed FD.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut accepting as *mut libc::c_int).cast(),
+            &mut option_len,
+        )
+    } != 0
+        || accepting != 1
+    {
+        return Ok(None);
+    }
+    // SAFETY: a sockaddr_storage is large enough for every address family;
+    // inspect its family and returned length before the address itself.
+    let mut storage: libc::sockaddr_storage = unsafe { zeroed() };
+    let mut address_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockname(
+            fd,
+            (&mut storage as *mut libc::sockaddr_storage).cast(),
+            &mut address_len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let address_len = (address_len as usize).min(size_of::<libc::sockaddr_storage>());
+    let listener = match libc::c_int::from(storage.ss_family) {
+        libc::AF_UNIX => {
+            // SAFETY: the family says the storage holds a sockaddr_un, which
+            // fits in a sockaddr_storage.
+            let address = unsafe {
+                &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_un>()
+            };
+            let path_len = address_len
+                .saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path))
+                .min(address.sun_path.len());
+            let path = &address.sun_path[..path_len];
+            let bytes: Vec<u8> = path
+                .iter()
+                .map(|byte| *byte as u8)
+                .take_while(|byte| *byte != 0)
+                .collect();
+            if bytes.is_empty() {
+                // Abstract (a leading NUL) or unnamed: no directory guards it.
+                Listener::Other(if path.is_empty() {
+                    "an unnamed Unix socket".into()
+                } else {
+                    "an abstract Unix socket".into()
+                })
+            } else {
+                Listener::Pathname(String::from_utf8(bytes).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "native NBD listener is not a UTF-8 pathname",
+                    )
+                })?)
+            }
+        }
+        libc::AF_INET => {
+            // SAFETY: the family says the storage holds a sockaddr_in.
+            let address = unsafe {
+                &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>()
+            };
+            let address = SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
+                u16::from_be(address.sin_port),
+            );
+            Listener::Other(format!("TCP address {address}"))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the family says the storage holds a sockaddr_in6.
+            let address = unsafe {
+                &*(&storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
+            let address = SocketAddrV6::new(
+                Ipv6Addr::from(address.sin6_addr.s6_addr),
+                u16::from_be(address.sin6_port),
+                address.sin6_flowinfo,
+                address.sin6_scope_id,
+            );
+            Listener::Other(format!("TCP address {address}"))
+        }
+        libc::AF_VSOCK => Listener::Other("a vsock address".into()),
+        family => Listener::Other(format!("a socket of address family {family}")),
+    };
+    Ok(Some(listener))
 }
 
 #[cfg(test)]
@@ -501,6 +593,88 @@ mod tests {
             let count = socket.recv(&mut bytes).unwrap();
             assert_eq!(&bytes[..count], b"READY=1\nSTATUS=Ready");
         }
+    }
+
+    /// Each kind of listening socket is told apart by its address; a socket
+    /// that does not listen is no listener at all.
+    #[test]
+    fn listeners_are_classified_by_their_address() {
+        use std::os::fd::AsRawFd;
+
+        let dir = crate::short_dir::tempdir().unwrap();
+        let path = dir.path().join("nbd.sock");
+        let pathname = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            listener(pathname.as_raw_fd()).unwrap(),
+            Some(Listener::Pathname(path.to_str().unwrap().into()))
+        );
+        let name = format!(
+            "maki-listener-{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap().to_str().unwrap()
+        );
+        let abstract_listener = std::os::unix::net::UnixListener::bind_addr(
+            &SocketAddr::from_abstract_name(name.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            listener(abstract_listener.as_raw_fd()).unwrap(),
+            Some(Listener::Other("an abstract Unix socket".into()))
+        );
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(
+            listener(tcp.as_raw_fd()).unwrap(),
+            Some(Listener::Other(format!(
+                "TCP address {}",
+                tcp.local_addr().unwrap()
+            )))
+        );
+        let datagram = UnixDatagram::bind(dir.path().join("datagram.sock")).unwrap();
+        assert_eq!(listener(datagram.as_raw_fd()).unwrap(), None);
+        let file = std::fs::File::open(dir.path()).unwrap();
+        assert_eq!(listener(file.as_raw_fd()).unwrap(), None);
+    }
+
+    /// Any listener that is not a Unix pathname socket refuses startup,
+    /// with `nbd.socket` unset as well as beside the pathname it names.
+    #[test]
+    fn a_listener_other_than_a_unix_pathname_refuses_startup() {
+        let tcp = || Listener::Other("TCP address 0.0.0.0:10809".into());
+        let pathname = || Listener::Pathname("/run/maki/example/nbd.sock".into());
+        for (configured, listeners) in [
+            (None, vec![(4, tcp())]),
+            (None, vec![(3, pathname()), (4, tcp())]),
+            (
+                Some("/run/maki/example/nbd.sock"),
+                vec![(3, pathname()), (4, tcp())],
+            ),
+            (
+                None,
+                vec![(3, Listener::Other("an abstract Unix socket".into()))],
+            ),
+        ] {
+            let error = select_nbd_socket(configured, listeners).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            let message = error.to_string();
+            assert!(
+                message.contains("not a Unix pathname socket") && message.contains("-U"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            select_nbd_socket(Some("/run/maki/example/nbd.sock"), vec![(3, pathname())])
+                .unwrap()
+                .as_deref(),
+            Some("/run/maki/example/nbd.sock")
+        );
+        assert_eq!(
+            select_nbd_socket(None, vec![(3, pathname())])
+                .unwrap()
+                .as_deref(),
+            Some("/run/maki/example/nbd.sock")
+        );
+        // nbdkit -s serves its standard input and listens on nothing.
+        assert_eq!(select_nbd_socket(None, Vec::new()).unwrap(), None);
     }
 
     #[test]

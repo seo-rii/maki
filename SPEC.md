@@ -612,6 +612,10 @@ The NBD Unix Domain Socket:
 
 MUST be created behind a restrictive runtime ancestor.
 Administrative control access MUST NOT grant access to the NBD socket.
+The native plugin MUST refuse to start, before recovery and readiness, when
+any listener of its nbdkit process is not a Unix pathname socket (a TCP or
+vsock listener, or an abstract Unix socket): no directory permission guards
+those.
 
 An administrative command run as root on a volume the daemon user owns (an
 offline check or inspect, a creation into existing directories, a remote
