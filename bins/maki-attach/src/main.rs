@@ -4,8 +4,8 @@
 //! `/etc/maki/attach/<volume>.toml` (review M-016), optionally overridden
 //! on the command line; every value is hygiene-checked before it reaches a
 //! system utility. Plans are printed for audit; execution runs on Linux
-//! only, with NBD device allocation, mount-identity verification and
-//! reverse rollback on failure.
+//! only, with NBD device allocation, mount-identity verification and, when
+//! an attach fails, a rollback of what is observed on the host.
 
 // Output goes through `diagnostic!` and the stdout helpers below: the
 // `print!` family panics when a write fails (a closed pipe, a full disk),
