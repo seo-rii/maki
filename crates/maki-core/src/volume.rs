@@ -575,6 +575,17 @@ impl Volume {
         !self.store.has_shard_for_unit(unit) && self.overlay.get(unit).is_none()
     }
 
+    /// [`Self::is_unmaterialized`] for every unit of `first..end`, which lie
+    /// in one shard: one shard lookup and one overlay range query.
+    pub(crate) fn is_unmaterialized_span(&self, first: u64, end: u64) -> bool {
+        debug_assert!(first < end);
+        debug_assert_eq!(
+            self.superblock.geometry.shard_of_unit(first).0,
+            self.superblock.geometry.shard_of_unit(end - 1).0
+        );
+        !self.store.has_shard_for_unit(first) && !self.overlay.holds_any(first..end)
+    }
+
     /// Read one unit's ciphertext: overlay first, then slots.
     /// `None` = unwritten zeros.
     pub fn read_ct(&self, unit: u64) -> Result<Option<(u64, Vec<u8>)>, CoreError> {

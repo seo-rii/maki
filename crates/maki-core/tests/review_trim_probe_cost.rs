@@ -1,0 +1,259 @@
+//! A trim's cost follows what the volume stores, not the range it names.
+//!
+//! A unit in a shard that has no data file and no overlay record is a known
+//! hole: a trim of a mostly empty volume (`mkfs`, `blkdiscard`, `fstrim`)
+//! used to classify every such unit one by one, each with a freshness check,
+//! a unit lock and a pass through the exclusive volume lock. And a trim
+//! whose journal admission had to wait or reclaim read every unit's slot
+//! header again on each further pass, although the unit locks it holds keep
+//! each unit's class from changing in between.
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
+use maki_core::engine::{CheckpointPolicy, Engine, EngineLimits, EngineOptions};
+use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
+use maki_test_support::FakeCryptoProvider;
+
+const UNIT: u64 = 1024;
+const UNITS_PER_SHARD: u64 = 8;
+const SHARDS: u64 = 128;
+const SIZE: u64 = UNIT * UNITS_PER_SHARD * SHARDS;
+
+/// Counts freshness checks and slot-header reads of shard 0, and declares
+/// a freshness authority, as a rollback-protected backing does.
+#[derive(Default)]
+struct Counting {
+    inner: MemBacking,
+    counts: Arc<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    freshness: AtomicU64,
+    /// Reads at the start of each of shard 0's slots, by unit.
+    header_reads: [AtomicU64; UNITS_PER_SHARD as usize],
+}
+
+struct CountingFile {
+    inner: Arc<dyn BackingFile>,
+    counts: Arc<Counts>,
+    shard_zero: bool,
+}
+
+fn slot_size() -> u64 {
+    geometry().slot_size
+}
+
+impl BackingFile for CountingFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if self.shard_zero && offset.is_multiple_of(slot_size()) {
+            if let Some(reads) = self
+                .counts
+                .header_reads
+                .get((offset / slot_size()) as usize)
+            {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.allocate_range(offset, len)
+    }
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.punch_hole(offset, len)
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        self.inner.sync_data()
+    }
+}
+
+impl Backing for Counting {
+    fn check_freshness(&self) -> io::Result<()> {
+        self.counts.freshness.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
+        Ok(Arc::new(CountingFile {
+            inner: self.inner.open(path, create)?,
+            counts: self.counts.clone(),
+            shard_zero: path == layout::shard_data(0),
+        }))
+    }
+    fn exists(&self, path: &str) -> io::Result<bool> {
+        self.inner.exists(path)
+    }
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.inner.remove(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn create_dir_all(&self, path: &str) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn list(&self, path: &str) -> io::Result<Vec<String>> {
+        self.inner.list(path)
+    }
+    fn sync_dir(&self, path: &str) -> io::Result<()> {
+        self.inner.sync_dir(path)
+    }
+    fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
+        self.inner.try_lock(path)
+    }
+}
+
+fn geometry() -> Geometry {
+    Geometry::compute(512, 1024, 512, 1032, SIZE, UNIT * UNITS_PER_SHARD).unwrap()
+}
+
+async fn fixture(limits: EngineLimits) -> (Arc<Counting>, Engine) {
+    let backing = Arc::new(Counting::default());
+    init::create_volume_with_discard(
+        backing.as_ref(),
+        Superblock {
+            generation: 0,
+            volume_uuid: uuid::Uuid::from_u128(0x7e1),
+            provider_type: "fake".into(),
+            crypto_compatibility_id: "test-profile-v1".into(),
+            key_identity: "k".into(),
+            geometry: geometry(),
+            format_version: 1,
+            created_unix: 0,
+        },
+    )
+    .unwrap();
+    let engine = Engine::attach(
+        backing.clone(),
+        Arc::new(FakeCryptoProvider::new(1024)),
+        EngineOptions {
+            checkpoint: CheckpointPolicy {
+                journal_high_watermark_bytes: u64::MAX,
+                emergency_reserve_bytes: 0,
+                low_space_checkpoint_bytes: 0,
+                interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            limits: EngineLimits {
+                max_request_bytes: 4096,
+                ..limits
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    engine.stop_checkpoint_worker().await;
+    (backing, engine)
+}
+
+/// One materialized shard among 128: a whole-device trim checks freshness
+/// a number of times bounded by that shard, not by the 1024 units it names,
+/// discards the one written unit, and still honours FUA when the range ends
+/// in shards it skipped.
+#[tokio::test]
+async fn a_trim_skips_unmaterialized_shards_in_one_step() {
+    let (backing, engine) = fixture(EngineLimits::default()).await;
+    let written = 3 * UNITS_PER_SHARD + 2;
+    engine
+        .write(written * UNIT, &[0x31; UNIT as usize], true)
+        .await
+        .unwrap();
+    engine.checkpoint().await.unwrap();
+
+    let before = engine.stats().await.appended_sequence;
+    backing.counts.freshness.store(0, Ordering::SeqCst);
+    engine.trim(0, SIZE as usize, false).await.unwrap();
+    let checks = backing.counts.freshness.load(Ordering::SeqCst);
+    // The materialized shard alone costs a chunk check and one probe per
+    // unit; every other shard is skipped under one shared check.
+    assert!(
+        checks <= 2 * UNITS_PER_SHARD + 4,
+        "{checks} freshness checks for a trim of one materialized shard"
+    );
+    assert_eq!(engine.stats().await.appended_sequence, before + 1);
+    assert_eq!(
+        engine.read(written * UNIT, UNIT as usize).await.unwrap(),
+        vec![0; UNIT as usize]
+    );
+
+    // A trim of holes alone is answered by the same single check.
+    backing.counts.freshness.store(0, Ordering::SeqCst);
+    engine
+        .trim(16 * UNITS_PER_SHARD * UNIT, (SIZE / 2) as usize, false)
+        .await
+        .unwrap();
+    assert!(backing.counts.freshness.load(Ordering::SeqCst) <= 2);
+
+    // The last chunk is skipped, yet FUA still syncs the earlier writes.
+    engine
+        .write(written * UNIT, &[0x32; UNIT as usize], false)
+        .await
+        .unwrap();
+    let before = engine.stats().await;
+    assert!(before.durable_sequence < before.appended_sequence);
+    engine.trim(0, SIZE as usize, true).await.unwrap();
+    let after = engine.stats().await;
+    assert_eq!(after.appended_sequence, before.appended_sequence + 1);
+    assert_eq!(after.durable_sequence, after.appended_sequence);
+    assert_eq!(after.fua_latency.count, before.fua_latency.count + 1);
+    assert_eq!(after.flush_latency.count, before.flush_latency.count);
+    for offset in (0..SIZE).step_by(4096) {
+        assert_eq!(engine.read(offset, 4096).await.unwrap(), vec![0; 4096]);
+    }
+}
+
+/// A trim whose admission reclaims first classifies its units once: the
+/// held unit locks keep a written unit written and a hole a hole across the
+/// checkpoint between its passes, so the second pass reads no slot header.
+#[tokio::test]
+async fn a_trim_that_reclaims_reads_each_slot_header_once() {
+    let (backing, engine) = fixture(EngineLimits {
+        max_overlay_entries: 4,
+        ..Default::default()
+    })
+    .await;
+    // Units 0..4 checkpointed into their slots; two journaled units of
+    // another shard fill the overlay to its limit.
+    engine.write(0, &[0x31; 4096], true).await.unwrap();
+    engine.checkpoint().await.unwrap();
+    engine
+        .write(UNITS_PER_SHARD * UNIT, &[0x41; 2048], true)
+        .await
+        .unwrap();
+    for reads in &backing.counts.header_reads {
+        reads.store(0, Ordering::SeqCst);
+    }
+    let checkpoints = engine.stats().await.checkpoints_total;
+
+    engine.trim(0, 4096, false).await.unwrap();
+
+    assert!(
+        engine.stats().await.checkpoints_total > checkpoints,
+        "the trim must have reclaimed to be admitted"
+    );
+    let reads: Vec<u64> = backing
+        .counts
+        .header_reads
+        .iter()
+        .map(|reads| reads.load(Ordering::SeqCst))
+        .collect();
+    assert_eq!(reads, [1, 1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(engine.read(0, 4096).await.unwrap(), vec![0; 4096]);
+    assert_eq!(
+        engine.read(UNITS_PER_SHARD * UNIT, 2048).await.unwrap(),
+        vec![0x41; 2048]
+    );
+}
