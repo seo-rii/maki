@@ -249,17 +249,17 @@ impl ReplayRecords {
         match self {
             Self::All(records) | Self::ScanOnly(records) => records.push(JournalRecord {
                 sequence: header.sequence,
-                unit_index: header.unit,
+                unit_index: header.unit_index,
                 payload: payload.expect("uncovered replay payload requested"),
             }),
             Self::Discard => {}
             Self::Units { units, written } => {
-                units.insert(header.unit);
+                units.insert(header.unit_index);
                 // Records arrive in sequence order: the newest one decides.
                 if header.payload_len == 0 {
-                    written.remove(&header.unit);
+                    written.remove(&header.unit_index);
                 } else {
-                    written.insert(header.unit);
+                    written.insert(header.unit_index);
                 }
             }
         }

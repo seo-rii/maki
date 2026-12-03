@@ -55,7 +55,8 @@ use uuid::Uuid;
 use maki_backing::{Backing, BackingFile};
 use maki_format::durable_proof::{DurableProof, DurableProofSession, DurableProofStore};
 use maki_format::journal::{
-    checked_append_footprint, encode_record_parts, DurableMark, SegmentHeader, SEGMENT_HEADER_SIZE,
+    checked_append_footprint, encode_record_parts, DurableMark, SegmentHeader, RECORD_HEADER_SIZE,
+    SEGMENT_HEADER_SIZE,
 };
 use maki_format::layout;
 
@@ -581,7 +582,8 @@ impl JournalWriter {
             }
             let (record_count, write_offset) = active.as_mut().expect("active after roll");
             *record_count += 1;
-            *write_offset = write_offset.saturating_add(32 + payload_len as u64);
+            *write_offset =
+                write_offset.saturating_add(RECORD_HEADER_SIZE as u64 + payload_len as u64);
         }
         Ok(())
     }
@@ -589,7 +591,7 @@ impl JournalWriter {
     /// Whether an append of `payload_len` to a segment holding
     /// `(record_count, write_offset)`, or to none, must roll first.
     fn needs_roll(&self, active: Option<(u64, u64)>, payload_len: usize) -> bool {
-        let record_len = 32 + payload_len as u64;
+        let record_len = RECORD_HEADER_SIZE as u64 + payload_len as u64;
         match active {
             None => true,
             Some((record_count, write_offset)) => {

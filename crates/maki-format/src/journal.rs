@@ -18,16 +18,16 @@
 //! acknowledged durable. The writer records the fdatasync'd prefix in the
 //! [`DurableMark`] (`journal/durable-mark`) after every sync.
 //!
-//! This module provides the record and segment codecs, the durable mark and
-//! two in-memory scanners used by tests, fuzzing and differential checks:
-//! [`scan_segment_bounded`] classifies against a known durable prefix, and
-//! [`scan_segment`] (no prefix) uses a heuristic: a failed payload CRC
-//! immediately followed by a valid successor record is treated as
-//! corruption. Recovery uses neither. It streams segments through its own
-//! scanner (`maki-core`'s `recovery_scan`), takes the durable prefix from the
-//! durable proof and mark, and never falls back to the heuristic: without
-//! either for the final segment only its header is proven, so damage after
-//! it is a torn tail (M-007, S-04).
+//! This module provides the record and segment codecs, the record header
+//! decoder both scanners share ([`RecordHeader`]), the durable mark and,
+//! behind the `reference-scanner` feature, an in-memory scanner used by
+//! tests, fuzzing and differential checks: [`scan_segment_bounded`]
+//! classifies against a known durable prefix. Recovery does not use it. It
+//! streams segments through its own scanner (`maki-core`'s
+//! `recovery_scan`), takes the durable prefix from the durable proof and
+//! mark, and never classifies damage by what follows it: without either for
+//! the final segment only its header is proven, so damage after it is a
+//! torn tail (M-007, S-04).
 
 use uuid::Uuid;
 
@@ -208,53 +208,59 @@ pub enum ScanOutcome {
     Corrupt { at: usize, reason: String },
 }
 
-struct ParsedHeader {
-    sequence: u64,
-    unit_index: u64,
-    payload_len: u32,
-    payload_crc: u32,
+/// A journal record header (the first [`RECORD_HEADER_SIZE`] bytes of a
+/// record) whose magic and CRC are intact. The one decoder of the layout
+/// [`encode_record_parts`] writes; both scanners use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordHeader {
+    pub sequence: u64,
+    pub unit_index: u64,
+    pub payload_len: u32,
+    pub payload_crc: u32,
 }
 
-/// Parse a record header if its magic+CRC are intact.
-fn parse_header(buf: &[u8]) -> Option<ParsedHeader> {
-    if buf.len() < RECORD_HEADER_SIZE {
-        return None;
+impl RecordHeader {
+    /// The header these bytes hold, or `None` when its magic or CRC fails.
+    /// Nothing else is checked: the payload length cap and the sequence
+    /// order are the scanner's to judge.
+    pub fn decode(bytes: &[u8; RECORD_HEADER_SIZE]) -> Option<Self> {
+        if &bytes[0..4] != RECORD_MAGIC {
+            return None;
+        }
+        let payload = strip_verify_crc(bytes, "journal record header").ok()?;
+        let mut r = Reader::new(payload);
+        r.take(4).ok()?;
+        Some(Self {
+            sequence: r.u64().ok()?,
+            unit_index: r.u64().ok()?,
+            payload_len: r.u32().ok()?,
+            payload_crc: r.u32().ok()?,
+        })
     }
-    let hdr = &buf[..RECORD_HEADER_SIZE];
-    if &hdr[0..4] != RECORD_MAGIC {
-        return None;
+
+    /// The header at the start of `buf`, if `buf` holds a whole one.
+    #[cfg(feature = "reference-scanner")]
+    fn decode_prefix(buf: &[u8]) -> Option<Self> {
+        Self::decode(buf.get(..RECORD_HEADER_SIZE)?.try_into().ok()?)
     }
-    let payload = strip_verify_crc(hdr, "journal record header").ok()?;
-    let mut r = Reader::new(payload);
-    r.take(4).ok()?;
-    Some(ParsedHeader {
-        sequence: r.u64().ok()?,
-        unit_index: r.u64().ok()?,
-        payload_len: r.u32().ok()?,
-        payload_crc: r.u32().ok()?,
-    })
 }
 
-/// Scan a segment body (after the segment header) expecting sequences to
-/// start at `first_sequence` and increase by one per record, with no
-/// knowledge of the durable prefix (heuristic mode — see module docs).
-pub fn scan_segment(buf: &[u8], first_sequence: u64) -> (Vec<JournalRecord>, ScanOutcome) {
-    scan_segment_bounded(buf, first_sequence, None)
-}
-
-/// Scan a segment body whose first `durable_len` bytes are known to have
-/// been fdatasync'd: damage inside that prefix is corruption, damage after
-/// it is a torn tail. `None` selects the heuristic mode of
-/// [`scan_segment`].
+/// Scan a segment body (after the segment header) whose first `durable_len`
+/// bytes are known to have been fdatasync'd, expecting sequences to start
+/// at `first_sequence` and increase by one per record: damage inside that
+/// prefix is corruption, damage after it is a torn tail, whatever follows
+/// it. The in-memory reference for recovery's streaming scanner, for tests,
+/// fuzzing and differential checks only: it holds every payload in memory.
+#[cfg(feature = "reference-scanner")]
 pub fn scan_segment_bounded(
     buf: &[u8],
     first_sequence: u64,
-    durable_len: Option<usize>,
+    durable_len: usize,
 ) -> (Vec<JournalRecord>, ScanOutcome) {
     let mut records = Vec::new();
     let mut pos = 0usize;
     let mut expected = first_sequence;
-    let in_durable = |pos: usize| durable_len.map(|d| pos < d).unwrap_or(false);
+    let in_durable = |pos: usize| pos < durable_len;
 
     loop {
         if pos == buf.len() {
@@ -270,7 +276,7 @@ pub fn scan_segment_bounded(
         }
         let rem = &buf[pos..];
 
-        let header = match parse_header(rem) {
+        let header = match RecordHeader::decode_prefix(rem) {
             Some(h) => h,
             None => {
                 if rem.iter().all(|b| *b == 0) {
@@ -337,20 +343,7 @@ pub fn scan_segment_bounded(
         }
         let payload = &buf[pos + RECORD_HEADER_SIZE..payload_end];
         if crc32fast::hash(payload) != header.payload_crc {
-            let corrupt = match durable_len {
-                Some(_) => in_durable(pos),
-                // Heuristic: a torn payload at the tail is normal; a valid
-                // record *after* the damaged one suggests durable damage.
-                None => parse_header(&buf[payload_end..])
-                    .map(|h| match expected.checked_add(1) {
-                        Some(next) => h.sequence == next,
-                        // MAX has no legitimate successor; a following
-                        // valid header must never be accepted via wraparound.
-                        None => true,
-                    })
-                    .unwrap_or(false),
-            };
-            return if corrupt {
+            return if in_durable(pos) {
                 (
                     records,
                     ScanOutcome::Corrupt {

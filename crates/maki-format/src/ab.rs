@@ -15,9 +15,84 @@
 //! error: it says nothing about the copy's validity, and treating it as
 //! "invalid" could silently select an older generation.
 
-use maki_backing::Backing;
+use std::sync::Arc;
+
+use maki_backing::{Backing, BackingFile};
 
 use crate::error::FormatError;
+
+/// Open one metadata copy for reading: `None` when it does not exist. Any
+/// other failure is a hard error, never an invalid copy (see the module
+/// docs).
+pub(crate) fn open_copy(
+    backing: &dyn Backing,
+    path: &str,
+) -> Result<Option<Arc<dyn BackingFile>>, FormatError> {
+    match backing.open(path, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(FormatError::Io(error)),
+    }
+}
+
+/// Fill `buf` from the start of a metadata copy: `false` when the file
+/// ended first (it shrank under us or is shorter than its size claims), a
+/// torn copy rather than an I/O fault. Any other failure is a hard error.
+pub(crate) fn read_copy_prefix(
+    file: &dyn BackingFile,
+    buf: &mut [u8],
+) -> Result<bool, FormatError> {
+    match file.read_at(0, buf) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(FormatError::Io(error)),
+    }
+}
+
+/// The strict reader of a fixed-size, single-version-per-length record
+/// copy (the superblock, the durable proof), for loaders that must not
+/// treat a future format as an invalid copy and overwrite it from an older
+/// valid side, as the lenient [`AbStore::load`] would.
+///
+/// `Ok(None)` is an invalid copy: missing, torn, or of another length. A
+/// copy of another length whose 12-byte header carries `magic` and a
+/// version `supported` refuses is a future envelope whose checksum location
+/// is unknown, and fails with [`FormatError::Unsupported`] naming `what`;
+/// its payload is never read, so an untrusted length never sizes an
+/// allocation. The caller decodes the bytes, and must also refuse a decode
+/// that fails with `Unsupported` rather than fall back to the other copy.
+pub(crate) fn read_fixed_copy<const N: usize>(
+    backing: &dyn Backing,
+    path: &str,
+    magic: &[u8; 8],
+    supported: impl Fn(u32) -> bool,
+    what: &str,
+) -> Result<Option<[u8; N]>, FormatError> {
+    let Some(file) = open_copy(backing, path)? else {
+        return Ok(None);
+    };
+    let length = file.len()?;
+    if length != N as u64 {
+        if length >= 12 {
+            let mut header = [0; 12];
+            if !read_copy_prefix(file.as_ref(), &mut header)? {
+                return Ok(None);
+            }
+            let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+            if &header[..8] == magic && !supported(version) {
+                return Err(FormatError::Unsupported(format!(
+                    "{what} version {version}"
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    let mut bytes = [0; N];
+    if !read_copy_prefix(file.as_ref(), &mut bytes)? {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
 
 /// Last-resort cap on a metadata record file; larger is an invalid copy. Each
 /// record type tightens this with `MAX_ENCODED_LEN` so a corrupt or tampered
@@ -119,10 +194,8 @@ impl AbStore {
         backing: &dyn Backing,
         path: &str,
     ) -> Result<Option<Vec<u8>>, FormatError> {
-        let file = match backing.open(path, false) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(FormatError::Io(e)),
+        let Some(file) = open_copy(backing, path)? else {
+            return Ok(None);
         };
         let len = file.len()?;
         // Reject an over-long copy by its size before allocating for it: a
@@ -131,12 +204,8 @@ impl AbStore {
             return Ok(None);
         }
         let mut buf = vec![0u8; len as usize];
-        match file.read_at(0, &mut buf) {
-            Ok(()) => {}
-            // The file shrank under us or is shorter than its size claims:
-            // a torn copy, not an I/O fault.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(FormatError::Io(e)),
+        if !read_copy_prefix(file.as_ref(), &mut buf)? {
+            return Ok(None);
         }
         Ok(Some(buf))
     }
