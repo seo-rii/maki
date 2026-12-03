@@ -184,7 +184,7 @@ impl Volume {
 
     fn publish_record(&mut self, unit: u64, sequence: u64, payload: Vec<u8>) {
         self.uncheckpointed_record_bytes += RECORD_HEADER_SIZE as u64 + payload.len() as u64;
-        self.overlay.publish(unit, sequence, payload);
+        self.overlay.publish_after_barrier(unit, sequence, payload);
     }
 
     pub fn journal_durable_sequence(&self) -> u64 {

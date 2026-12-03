@@ -28,7 +28,8 @@ pub struct Overlay {
     units: BTreeMap<u64, UnitOverlay>,
     /// sequence -> unit, promoted (moved into `durable`) once the journal
     /// reports the sequence durable. Processed strictly in sequence order.
-    pending_promotion: BTreeMap<u64, u64>,
+    // An overwritten version remains here only if it might still become durable.
+    pending_promotion: BTreeMap<u64, (u64, Option<Arc<OverlayVersion>>)>,
     bytes: u64,
     /// Sum of every unit's *latest* version length. Every unit eventually
     /// holds a durable copy equal to its latest version, so `2 * latest_bytes`
@@ -54,7 +55,7 @@ impl Overlay {
         self.units.is_empty()
     }
 
-    /// Logical ciphertext charge (latest + durable), counting a shared
+    /// Logical ciphertext charge (latest, durable and retained intermediate versions), counting a shared
     /// version twice. This preserves conservative admission accounting;
     /// it is not a measurement of physical allocations or process RSS.
     pub fn bytes(&self) -> u64 {
@@ -92,6 +93,16 @@ impl Overlay {
 
     /// Publish a freshly journaled version (after successful append).
     pub fn publish(&mut self, unit: u64, sequence: u64, ciphertext: Vec<u8>) {
+        self.publish_version(unit, sequence, ciphertext, true);
+    }
+
+    /// The journal has already promoted every older write that can become durable
+    /// without the new one. An overwritten volatile version can be dropped.
+    pub(crate) fn publish_after_barrier(&mut self, unit: u64, sequence: u64, ciphertext: Vec<u8>) {
+        self.publish_version(unit, sequence, ciphertext, false);
+    }
+
+    fn publish_version(&mut self, unit: u64, sequence: u64, ciphertext: Vec<u8>, retain: bool) {
         self.bytes += ciphertext.len() as u64;
         self.latest_bytes += ciphertext.len() as u64;
         let latest = Arc::new(OverlayVersion {
@@ -108,12 +119,21 @@ impl Overlay {
             Entry::Occupied(mut entry) => {
                 let entry = entry.get_mut();
                 let old_len = entry.latest.ciphertext.len() as u64;
-                self.bytes -= old_len;
                 self.latest_bytes -= old_len;
-                entry.latest = latest;
+                let old = std::mem::replace(&mut entry.latest, latest);
+                if let Some((_, version)) = self
+                    .pending_promotion
+                    .get_mut(&old.sequence)
+                    .filter(|_| retain)
+                {
+                    *version = Some(old);
+                } else {
+                    self.pending_promotion.remove(&old.sequence);
+                    self.bytes -= old_len;
+                }
             }
         }
-        self.pending_promotion.insert(sequence, unit);
+        self.pending_promotion.insert(sequence, (unit, None));
         self.sanitize();
     }
 
@@ -126,30 +146,21 @@ impl Overlay {
     /// `durable_sequence` become checkpointable.
     pub fn promote(&mut self, durable_sequence: u64) {
         self.durable_boundary = self.durable_boundary.max(durable_sequence);
-        while let Some((&seq, &unit)) = self.pending_promotion.first_key_value() {
-            if seq > durable_sequence {
+        while let Some(entry) = self.pending_promotion.first_entry() {
+            if *entry.key() > durable_sequence {
                 break;
             }
-            self.pending_promotion.remove(&seq);
-            if let Some(entry) = self.units.get_mut(&unit) {
-                // Only promote if this is still the unit's newest sequence at
-                // or below the durable boundary; a superseded version's data
-                // is gone, but its successor is either also <= durable (its
-                // own queue entry promotes it) or still volatile (the old
-                // durable copy, if any, stays).
-                if entry.latest.sequence == seq
-                    && entry
-                        .durable
-                        .as_ref()
-                        .map(|d| d.sequence < seq)
-                        .unwrap_or(true)
-                {
-                    if let Some(old) = entry.durable.take() {
-                        self.bytes = self.bytes.saturating_sub(old.ciphertext.len() as u64);
-                    }
-                    self.bytes += entry.latest.ciphertext.len() as u64;
-                    entry.durable = Some(Arc::clone(&entry.latest));
-                }
+            let (_, (unit, superseded)) = entry.remove_entry();
+            let entry = self.units.get_mut(&unit).expect("pending unit exists");
+            let version = if let Some(version) = superseded {
+                // Transfer the existing charge from pending to durable.
+                version
+            } else {
+                self.bytes += entry.latest.ciphertext.len() as u64;
+                Arc::clone(&entry.latest)
+            };
+            if let Some(old) = entry.durable.replace(version) {
+                self.bytes -= old.ciphertext.len() as u64;
             }
         }
         self.sanitize();
@@ -213,8 +224,15 @@ impl Overlay {
         for unit in remove {
             self.units.remove(&unit);
         }
-        self.pending_promotion
-            .retain(|seq, _| *seq > checkpoint_sequence);
+        self.pending_promotion.retain(|seq, (_, superseded)| {
+            if *seq > checkpoint_sequence {
+                return true;
+            }
+            if let Some(version) = superseded {
+                self.bytes -= version.ciphertext.len() as u64;
+            }
+            false
+        });
         self.sanitize();
     }
 
@@ -236,10 +254,10 @@ impl Overlay {
 
     /// Structural invariants of the overlay (SPEC §23). Panics on violation.
     ///
-    /// * `bytes` equals the size of every live version (latest + durable).
+    /// * `bytes` equals the size of every live version (latest, durable and retained intermediate versions).
     /// * A unit's durable version never leads its latest version, and an
     ///   equal sequence means identical bytes.
-    /// * Every version at or below the promoted boundary has been promoted:
+    /// * Every latest version at or below the promoted boundary has been promoted:
     ///   a latest version below the boundary *is* the durable version.
     /// * Durable versions never exceed the boundary.
     /// * Pending promotions are all above the boundary and name a unit
@@ -288,14 +306,14 @@ impl Overlay {
             }
         }
         assert_eq!(
-            self.bytes, expected,
-            "overlay sanitizer: byte accounting drifted"
-        );
-        assert_eq!(
             self.latest_bytes, expected_latest,
             "overlay sanitizer: latest-byte accounting drifted"
         );
-        for (seq, unit) in &self.pending_promotion {
+        for (seq, (unit, superseded)) in &self.pending_promotion {
+            if let Some(version) = superseded {
+                assert_eq!(*seq, version.sequence);
+                expected += version.ciphertext.len() as u64;
+            }
             assert!(
                 *seq > self.durable_boundary,
                 "overlay sanitizer: pending {seq} at or below boundary {}",
@@ -313,6 +331,10 @@ impl Overlay {
                 "overlay sanitizer: pending {seq} newer than unit {unit} latest {latest}"
             );
         }
+        assert_eq!(
+            self.bytes, expected,
+            "overlay sanitizer: byte accounting drifted"
+        );
     }
 }
 
@@ -320,6 +342,23 @@ impl Overlay {
 mod tests {
     use super::Overlay;
     use std::sync::Arc;
+
+    #[test]
+    fn delayed_promotion_preserves_each_intermediate_boundary() {
+        let mut overlay = Overlay::new();
+        for sequence in 1..=3 {
+            overlay.publish(0, sequence, vec![sequence as u8]);
+        }
+        assert_eq!(overlay.bytes(), 3);
+        for sequence in 1..=3 {
+            overlay.promote(sequence);
+            let durable = overlay.collect_durable(sequence);
+            assert_eq!(durable[0].1.ciphertext, [sequence as u8]);
+            assert_eq!(overlay.get(0).unwrap().ciphertext, [3]);
+            overlay.retire(sequence);
+        }
+        assert_eq!(overlay.bytes(), 0);
+    }
 
     #[test]
     fn shared_checkpoint_snapshot_survives_overwrite_promotion_and_retirement() {
