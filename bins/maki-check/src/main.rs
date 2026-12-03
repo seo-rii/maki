@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use maki_backing::Backing;
+use maki_format::journal::MAX_JOURNAL_SEGMENT_SIZE;
 
 const USAGE: &str =
     "usage: maki-check <volume-backing-root> [--deep] [--journal-segment-size <bytes>]";
@@ -85,8 +86,19 @@ fn main() -> ExitCode {
             Some("--deep") => deep = true,
             Some("--journal-segment-size") => {
                 i += 1;
-                match args.get(i).and_then(|v| v.to_str()?.parse().ok()) {
-                    Some(v) => segment_size = v,
+                // Only a size a configuration can hold: the deep check bounds
+                // segment files by the largest any of them produces, and a
+                // larger value would lift that bound and pass a segment that
+                // attach refuses as corrupt.
+                match args.get(i).and_then(|v| v.to_str()?.parse::<u64>().ok()) {
+                    Some(v) if (1..=MAX_JOURNAL_SEGMENT_SIZE).contains(&v) => segment_size = v,
+                    Some(v) => {
+                        diagnostic!(
+                            "error: --journal-segment-size {v} is out of range: it must be \
+                             1 to {MAX_JOURNAL_SEGMENT_SIZE} bytes (1 GiB)"
+                        );
+                        return usage();
+                    }
                     None => return usage(),
                 }
             }
