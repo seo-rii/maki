@@ -217,7 +217,11 @@ jobs:
           done
           gh api "$release_api" > dist/uploaded.json
           python3 -B scripts/release_assets.py uploaded --view dist/uploaded.json --assets dist/release
-          gh api "$release_api" --method PATCH -F draft=false --silent
+          jq -e --arg tag "$TAG" --arg sha "$GITHUB_SHA" \
+            '.draft == true and .prerelease == true and .tag_name == $tag and .target_commitish == $sha' \
+            dist/uploaded.json >/dev/null
+          gh api "$release_api" --method PATCH -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+            -F draft=false -F prerelease=true -f make_latest=false --silent
           after="$(state)"
           if [ "$after" != "$(printf 'release=prerelease\ntag=%s' "$GITHUB_SHA")" ]; then
             echo "after publishing $TAG:" $after "(expected a pre-release and the tag at $GITHUB_SHA)" >&2
