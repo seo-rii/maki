@@ -1276,6 +1276,13 @@ class GuestPhases(unittest.TestCase):
         self.guest.pack(archive, [(logs, "logs", ())])
         self.assertTrue(archive.exists())
 
+    def test_failed_pack_preserves_previous_archive(self):
+        archive = self.root / "diagnostics.tar.gz"
+        archive.write_bytes(b"previous")
+        with mock.patch("tarfile.TarFile.add", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.guest.pack(archive, [(self.root / "diagnostics.tar.gz", "fixture", ())])
+        self.assertEqual(archive.read_bytes(), b"previous")
+
     def test_a_failed_journal_is_packed_and_fails_collection(self):
         archive = self.root / "diagnostics.tar.gz"
         with quiet(), mock.patch.object(self.guest, "ARCHIVE", archive), \

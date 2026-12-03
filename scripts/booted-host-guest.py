@@ -54,6 +54,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 
 
@@ -552,8 +553,10 @@ def pack(archive, members):
     """Write `archive` from (path, name in archive, excluded names) triples.
     A file that holds a private key (a PEM or OpenSSH armour line) stops the
     packing, and no archive is left: the logs must never carry one."""
+    with tempfile.NamedTemporaryFile(dir=archive.parent, prefix=archive.name + ".", delete=False) as temp:
+        partial = Path(temp.name)
     try:
-        with tarfile.open(archive, "w:gz") as output:
+        with tarfile.open(partial, "w:gz") as output:
             for path, arcname, leave_out in members:
                 if not path.exists():
                     continue
@@ -568,11 +571,13 @@ def pack(archive, members):
                     return info
 
                 output.add(str(path), arcname=arcname, filter=keep)
-    except BaseException:
-        if archive.exists():
-            archive.unlink()
+        partial.chmod(0o644)
+        partial.replace(archive)
+    except SystemExit:
+        archive.unlink(missing_ok=True)
         raise
-    archive.chmod(0o644)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def collect_members():
