@@ -323,7 +323,9 @@ pub struct CapabilitiesSection {
     pub max_ciphertext_size: u32,
     #[serde(default = "d_true")]
     pub stateless: bool,
-    #[serde(default = "d_true")]
+    /// Undeclared means not retry-safe: each request is sent at most once
+    /// (SPEC §18), like the security capabilities, which default to `none`.
+    #[serde(default)]
     pub retry_safe: bool,
     #[serde(default = "d_none")]
     pub integrity: String,

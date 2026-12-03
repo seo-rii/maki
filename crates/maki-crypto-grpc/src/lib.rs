@@ -62,6 +62,8 @@ mod tls_tests;
 // accept queue is full drops the SYNs sent to it.
 #[cfg(all(test, target_os = "linux"))]
 mod connect_tests;
+#[cfg(test)]
+mod keepalive_tests;
 
 /// The TCP connector's name resolution: the system's. Tests substitute
 /// [`test_resolver::TestResolver`], which resolves to addresses of their
@@ -689,6 +691,32 @@ fn other_family_delay(timeout: Duration) -> Duration {
     OTHER_FAMILY_DELAY.min(timeout / 2)
 }
 
+/// TCP keepalive, set on every connection the connector makes. A cached
+/// channel is idle between requests and sends nothing meanwhile, so a
+/// connection whose peer lost power, or whose mapping a NAT gateway or load
+/// balancer dropped after its idle timeout, would stay in the cache: the
+/// next requests are handed to it, wait their whole `timeout` and count as
+/// sent. The kernel sends a probe after this long without traffic, then one
+/// every `KEEPALIVE_INTERVAL`, and closes the connection when
+/// `KEEPALIVE_PROBES` of them have gone unanswered, 30 s after the peer's
+/// last answer. The next request then makes the gRPC library reconnect
+/// instead of waiting on the dead connection. The probes are also traffic
+/// to whatever counts idle time on the path, far inside the idle timeout of
+/// an established flow, so such a mapping is kept in the first place
+/// (`keepalive_tests.rs` reads the options back from a connected socket).
+///
+/// A server cannot see or refuse TCP probes. HTTP/2 PING frames it can: a
+/// gRPC server's keepalive policy answers pings that come more often than
+/// it allows (five minutes by default) with GOAWAY `ENHANCE_YOUR_CALM`, so
+/// none are sent.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+/// The time between two keepalive probes of a connection that has not
+/// answered the last one.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// The unanswered probes after which the kernel closes the connection.
+/// Windows has no such setting and keeps its own count.
+const KEEPALIVE_PROBES: u32 = 3;
+
 #[cfg(test)]
 mod other_family_delay_tests {
     use super::{other_family_delay, Duration};
@@ -943,10 +971,15 @@ impl GrpcCryptoProvider {
         // after `other_family_delay`, so an unreachable first address
         // (`localhost` as `::1` on Windows) leaves time for the next
         // (`connect_tests.rs`).
+        // tonic applies `Endpoint::tcp_keepalive` only to the connector it
+        // builds itself, so keepalive is set here (`KEEPALIVE_IDLE`).
         let mut tcp =
             hyper_util::client::legacy::connect::HttpConnector::new_with_resolver(resolver);
         tcp.enforce_http(false);
         tcp.set_nodelay(true);
+        tcp.set_keepalive(Some(KEEPALIVE_IDLE));
+        tcp.set_keepalive_interval(Some(KEEPALIVE_INTERVAL));
+        tcp.set_keepalive_retries(Some(KEEPALIVE_PROBES));
         tcp.set_connect_timeout(Some(spec.timeout));
         tcp.set_happy_eyeballs_timeout(Some(other_family_delay(spec.timeout)));
         let endpoint = endpoint

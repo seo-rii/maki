@@ -86,6 +86,21 @@ a retry after an insufficient-buffer error. The queued KeyUpdate contributes
 to the required buffer size; the retry preserves the wire order. These tests
 retain upstream record encryption and output behavior.
 
+`common_state.rs`, `conn.rs`, `client/client_conn.rs` and `error.rs` also carry
+the TLS 1.2 record-limit fix of upstream 0.23.47. In 0.23.46, a TLS 1.2
+connection whose traffic keys had encrypted as many records as the cipher
+suite's confidentiality limit allows (2^24 for AES-GCM) queued a
+`close_notify` and then reported the refused write, and every later one, as
+written although none of it was encrypted. As in 0.23.47, that write now
+fails with `Error::EncryptError` inside an `io::Error` and sends none of its
+bytes, and every later write fails the same way; Maki's transports classify
+it as a lost connection, not an endpoint failure. The rest of 0.23.47 changes
+the QUIC handshake and a TLS 1.3 server's handling of `EndOfEarlyData`; Maki
+uses neither QUIC nor early data, and that part is not taken. The tests in
+`conn/maki_tls12_record_limit_tests.rs` lower the limit of every TLS 1.2 suite
+and verify the refusal, the `close_notify` and a write that would cross the
+limit.
+
 `bytes` erases discarded exclusive `BytesMut` regions and retired backing
 allocations, including growth and compaction. Shared backing storage is erased
 before its last owner releases it. Live immutable `Bytes` aliases keep their

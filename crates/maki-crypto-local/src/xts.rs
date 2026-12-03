@@ -9,7 +9,7 @@
 //! verifiable at decrypt time (`context_binding: Absent`).
 //!
 //! Both AES key schedules live in one [`SecretBox`]: page-locked under
-//! `secure-buffers` and zeroized on drop.
+//! `secure-buffers` and zeroized on drop by the box itself.
 
 use aes::cipher::KeyInit;
 use aes::Aes256;
