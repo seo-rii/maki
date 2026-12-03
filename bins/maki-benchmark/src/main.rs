@@ -254,7 +254,8 @@ fn main() -> ExitCode {
     };
     let answer = match sole.as_deref() {
         Some("--help" | "-h") => Some(format!(
-            "{USAGE}\nOverwrites a disposable volume; reports verified I/O and latency.\n"
+            "{USAGE}\nOverwrites a disposable volume; reports verified I/O and latency.\n\
+             Text output is a summary; --json prints the complete report.\n"
         )),
         Some("--version" | "-V") => Some(format!("maki-benchmark {}\n", env!("CARGO_PKG_VERSION"))),
         _ => None,
@@ -404,9 +405,11 @@ fn main() -> ExitCode {
             flush_us: measured.final_flush_us,
             write: OperationReport::new(measured.write_elapsed, io_size, &measured.writes),
             read,
-            flush: OperationReport::new(measured.elapsed, 0, &measured.flushes),
+            // Barriers are issued only while writes are: a phased run's
+            // read phase would dilute their rate.
+            flush: OperationReport::new(measured.write_elapsed, 0, &measured.flushes),
             concurrent_flush: OperationReport::new(
-                measured.elapsed,
+                measured.write_elapsed,
                 0,
                 &measured.concurrent_flushes,
             ),
@@ -488,6 +491,28 @@ fn write_report(out: &mut impl Write, report: &Report, json: bool) -> io::Result
         writeln!(out, "concurrency: {}; access: {}; mode: {}; working set: {}B; peak pending: {}; process peak RSS: {rss}",
             report.concurrency, report.workload.access, report.workload.mode,
             report.workload.working_set_bytes, report.resources.peak_pending_operations)?;
+        let read_percent = report
+            .workload
+            .read_percent
+            .map(|percent| percent.to_string())
+            .unwrap_or_else(|| "none".into());
+        let flush_every = report
+            .workload
+            .flush_every_operations
+            .map(|every| format!("{every} operations"))
+            .unwrap_or_else(|| "final only".into());
+        writeln!(
+            out,
+            "provider: {}; seed: {}; read percent: {read_percent}; FLUSH every: {flush_every}",
+            report.provider, report.workload.seed,
+        )?;
+        if report.workload.read_percent.is_some() {
+            writeln!(
+                out,
+                "setup (excluded from measurement): {} writes and {} FLUSH in {:.3}s",
+                report.setup.writes, report.setup.flushes, report.setup.elapsed_seconds,
+            )?;
+        }
         writeln!(
             out,
             "FUA: {}; final FLUSH: {:.1} us (included in write throughput); read verification: {}",
@@ -498,6 +523,12 @@ fn write_report(out: &mut impl Write, report: &Report, json: bool) -> io::Result
             } else {
                 "skipped: no read operations"
             }
+        )?;
+        let flush = &report.flush.latency;
+        writeln!(
+            out,
+            "FLUSH barriers: {} issued, latency us: mean {:.1}, p99 <= {}, max {}",
+            flush.samples, flush.mean_us, flush.p99_upper_us, flush.max_us,
         )?;
         if let Some(every) = report.workload.concurrent_flush_every_operations {
             let flush = &report.concurrent_flush.latency;
