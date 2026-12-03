@@ -164,7 +164,8 @@ fn child() {
 }
 
 /// Run `create` in a child process that is killed at `step`. `false`, with
-/// the reason printed, where the interruption cannot be arranged.
+/// the reason printed, where the interruption cannot be arranged (a failure
+/// under `MAKI_TEST_REQUIRE_SECCOMP=1`).
 fn killed(test: &str, step: &str, pair: &Pair) -> bool {
     let config = pair.directory.path().join("volume.toml");
     std::fs::write(&config, &pair.raw).unwrap();
@@ -175,7 +176,7 @@ fn killed(test: &str, step: &str, pair: &Pair) -> bool {
         .output()
         .unwrap();
     if output.status.code() == Some(UNAVAILABLE) {
-        eprintln!("{test}: skipped: cannot arrange `{step}` in a child process");
+        seccomp::unavailable(test, step);
         return false;
     }
     assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{output:?}");

@@ -7,9 +7,10 @@ around them. The profile is spread across several reference documents; this
 page puts it in one order and links to each rule.
 
 The complete file set is in [`examples/postgres-local/`](../../examples/postgres-local/README.md).
-Read the [status page](../status.md) first: one scoped PostgreSQL 15 crash
-campaign passed, and production approval is still pending. Treat this guide as
-the qualified *shape*, not as an approval.
+Read the [status page](../status.md#databases-and-workloads) first: it lists
+the scoped PostgreSQL campaigns that passed and what none of them covered, and
+production approval is still pending. Treat this guide as the qualified
+*shape*, not as an approval.
 
 ## What "production profile" means
 
@@ -106,12 +107,34 @@ not a file replacement.
 
 ## 4. Storage layout and attach configuration
 
-Provision the first layout as described in
-[provisioning the first volume](../getting-started/first-volume.md), then fill
-[`attach.toml`](../../examples/postgres-local/attach.toml) with the observed
-identities and install it as `/etc/maki/attach/postgres.toml`
-(`root:root 0600`). Keep `init_sentinel = true` only for the very first
-attach.
+Provision the layout with the bootstrap block of
+[provisioning the first volume](../getting-started/first-volume.md#1-provision-and-record-the-layout).
+That block is written for `demo`; set its variables together for this volume
+before running it:
+
+| Variable | Value for `postgres` |
+|---|---|
+| `volume` | `postgres` |
+| `dev` | an unused NBD device (`/dev/nbd0` when it is free) |
+| `expected_bytes` | `volume.max_virtual_size` in bytes: `1099511627776` for the example's `1TiB` |
+| `block_size` | `volume.device_block_size`: `4096` |
+| `vg`, `lv` | `vg_maki_postgres`, `data` |
+| `lv_size` | the data LV's size, which must fit the exported device (the `demo` block makes 6G of 8 GiB) |
+| `mountpoint` | `/srv/postgres` |
+| `config` | `/etc/maki/volumes/postgres.toml` |
+| `socket` | the configuration's `nbd.socket`: `/run/maki/postgres/nbd.sock` |
+| `attach_config` | `/etc/maki/attach/postgres.toml` |
+| `record` | `/etc/maki/attach/postgres.bootstrap` |
+
+The bootstrap writes `/etc/maki/attach/postgres.toml` itself (`root:root
+0600`) from the identities it observed, with `init_sentinel = true`, and
+refuses to start when that file already exists. Keep the file it writes: do
+not install [`attach.toml`](../../examples/postgres-local/attach.toml) before
+it or over it. The example shows the same keys with placeholders and serves
+only to review the generated file. Review that file and the plan as the
+bootstrap page's step 2 describes, but skip its step 3, which starts the
+`demo` target: this volume's first attach is the target start in step 5
+below, after which `init_sentinel` is set to `false`.
 
 Mountpoint: `/srv/postgres`. The PostgreSQL data directory and `pg_wal` both
 live on this filesystem; do not split WAL onto unencrypted storage.
@@ -148,6 +171,15 @@ cluster's files on the host filesystem. Afterwards `pg_lsclusters` must show
 `/srv/postgres/15/main` as the data directory of `15 main`; any other
 directory there means the next step would register a cluster that is not on
 the volume.
+
+That target start was the volume's first attach, which created the sentinel.
+Check it and turn sentinel creation off, so a later attach on a wrong or
+empty filesystem cannot plant a new one:
+
+```bash
+cat /srv/postgres/.maki-sentinel          # the volume UUID
+sed -i 's/^init_sentinel = true/init_sentinel = false/' /etc/maki/attach/postgres.toml
+```
 
 Then install the drop-in
 [`postgresql.service.d/10-maki.conf`](../../examples/postgres-local/postgresql.service.d/10-maki.conf)
@@ -270,7 +302,13 @@ alone do not reload the provider.
 
 ## 8. Backup and restore
 
-Two supported shapes, both qualified once on Debian 12:
+Two supported shapes. Each was qualified once on Debian 12 with an SQLite
+workload, never with PostgreSQL: no unchanged-backing restore, `pg_dump` or
+`pg_basebackup` of a PostgreSQL cluster on Maki has been run
+([fresh-host restore](../qualification/fresh-host-restore-validation-2026-09-17.md),
+[package and migration campaign](../qualification/package-topology-migration-validation-2026-09-19.md)).
+Rehearse the shape you choose with this cluster, and check the restored
+database, before relying on it.
 
 1. **Unchanged backing restore**: quiesce, unmount, acknowledge drain, stop the
    target and wait for every unit to be inactive, then capture `/var/lib/maki/postgres`,

@@ -21,8 +21,9 @@ run fails before anything is compiled.
 
 Each executable starts in its package directory with a minimal environment
 (PATH, the Rust runtime library directories, the harness settings and the MAKI_TEST_REQUIRE_* switches that
-turn a missing second filesystem, nbdkit, NBD headers, kernel NBD or IPv6
-loopback address from a skip into a failure) and a scratch TMPDIR under /tmp that other users can
+turn a missing second filesystem, nbdkit, NBD headers, kernel NBD, IPv6
+loopback address, seccomp filter or hole punching from a skip into a
+failure) and a scratch TMPDIR under /tmp that other users can
 search (the fixtures hand files to uid 65534) and that is removed as root
 afterwards. Some of
 the targets run a built binary (`maki`, `maki-check`) as that user, so other
@@ -302,7 +303,9 @@ def run(arguments):
                         for name in ("RUST_BACKTRACE", "RUST_TEST_THREADS",
                                      "MAKI_TEST_REQUIRE_OTHER_FILESYSTEM",
                                      "MAKI_TEST_REQUIRE_NBD", "MAKI_TEST_REQUIRE_NBDKIT",
-                                     "MAKI_TEST_REQUIRE_NBD_HEADERS", "MAKI_TEST_REQUIRE_IPV6")
+                                     "MAKI_TEST_REQUIRE_NBD_HEADERS", "MAKI_TEST_REQUIRE_IPV6",
+                                     "MAKI_TEST_REQUIRE_SECCOMP",
+                                     "MAKI_TEST_REQUIRE_PUNCH_HOLE")
                         if name in os.environ]
         try:
             libdirs = target_libdirs(compile_command[0], cargo_arguments, scratch)
