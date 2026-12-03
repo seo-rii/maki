@@ -8,6 +8,48 @@
 //! root, sockets, witness TLS files) already has to be absolute.
 
 use maki_format::config::parse_config;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// The working directory belongs to the whole process, and libtest runs this
+/// file's tests on several threads. Every test here that changes it, or that
+/// resolves a relative path, must hold a [`WorkingDirectory`] for as long as
+/// it depends on the directory.
+static WORKING_DIRECTORY: Mutex<()> = Mutex::new(());
+
+/// Moves the process into a directory and back again on drop, also when the
+/// test panics, so no other test runs inside a removed temporary directory.
+struct WorkingDirectory {
+    previous: PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl WorkingDirectory {
+    fn enter(dir: &Path) -> Self {
+        // A test that panicked while holding the lock has restored the
+        // directory already; its poison says nothing about the state.
+        let lock = WORKING_DIRECTORY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for WorkingDirectory {
+    // Runs before the fields drop, so the lock is released only after the
+    // directory is back.
+    fn drop(&mut self) {
+        let restored = std::env::set_current_dir(&self.previous);
+        if !std::thread::panicking() {
+            restored.unwrap();
+        }
+    }
+}
 
 fn local(key_name: &str) -> String {
     format!(
@@ -83,10 +125,10 @@ fn tls_files_must_be_absolute_paths() {
     std::fs::write(dir.path().join("ca.pem"), b"pem").unwrap();
     // The relative name exists in this process's working directory; the
     // daemon would look elsewhere.
-    let previous = std::env::current_dir().unwrap();
-    std::env::set_current_dir(dir.path()).unwrap();
-    let error = validate(&http_with_ca("ca.pem"));
-    std::env::set_current_dir(previous).unwrap();
+    let error = {
+        let _cwd = WorkingDirectory::enter(dir.path());
+        validate(&http_with_ca("ca.pem"))
+    };
     let error = error.expect_err("a relative ca_file was accepted");
     assert!(error.contains("absolute"), "{error}");
     // Forward slashes keep a Windows path valid inside a TOML basic string.
