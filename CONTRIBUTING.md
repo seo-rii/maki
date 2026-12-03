@@ -19,7 +19,11 @@ python3 -B scripts/check_docs_links.py                    # documentation links
 CI uses Rust 1.94.0 as its reproducible baseline on Linux and Windows. A
 separate job checks the latest stable compiler on both platforms, with strict
 Clippy and the workspace tests. Matrix jobs do not cancel one another after a
-failure. Use `cargo +1.94.0` for the baseline and `cargo +stable` after updating
+failure. The workspace declares the baseline as its `rust-version` (every
+member inherits it), so an older Cargo refuses the build and Clippy's
+`incompatible_msrv` lint reports, on a newer stable, a standard library API
+the baseline lacks; change it together with the workflows' pins. Use
+`cargo +1.94.0` for the baseline and `cargo +stable` after updating
 the local stable toolchain for compatibility checks. The workspace test runner
 uses the active Cargo executable; set `RUSTUP_TOOLCHAIN=1.94.0` or `stable`
 when selecting its toolchain. On Linux it passes the exact compiler-reported
