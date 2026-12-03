@@ -45,7 +45,7 @@ Versions are those of CentOS Stream 9 on 2026-11-24.
 
 | Component | Requirement | RHEL 9 package (repository) | Version seen |
 |---|---|---|---|
-| nbdkit | API v2, as `/usr/sbin/nbdkit` | `nbdkit-server` (AppStream) | 1.38.5 |
+| nbdkit | 1.32.5 or later, as `/usr/sbin/nbdkit`; the package refuses an older one | `nbdkit-server` (AppStream) | 1.38.5 |
 | Kernel NBD module | `nbd` with the sysfs backend identifier | `kernel-modules-core` (BaseOS), installed with the kernel | 5.14.0-765 |
 | kmod | `modprobe` to load the module | `kmod` (BaseOS) | 31 |
 | LVM2 | `fullreport`, `--devices` and UUID-scoped activation | `lvm2` (BaseOS) | 2.03.33 |
@@ -62,7 +62,7 @@ The RPM declares these dependencies; rpm adds the binaries' shared-library
 requirements and the builder the owner of their ELF loader (`glibc`):
 
 ```text
-Requires: nbdkit-server, lvm2, xfsprogs, util-linux, systemd >= 249, kmod
+Requires: nbdkit-server >= 1.32.5, lvm2, xfsprogs, util-linux, systemd >= 249, kmod
 Conflicts: nbdkit-selinux, nbdkit
 Provides: user(maki), group(maki), group(maki-admin)
 ```

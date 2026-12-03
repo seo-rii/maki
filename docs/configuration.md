@@ -1310,6 +1310,14 @@ reservation or a promise against OOM. Keep service membership and limits fixed
 while attached; kernel enforcement continues after admission. Choose swap policy
 separately. See the [measurement procedure](performance.md#establish-a-memory-and-capacity-envelope).
 
+`maki@.service` sets `OOMScoreAdjust=-900`, so under host-wide memory pressure
+the kernel's OOM killer picks processes at the default score, the workload's
+among them, well before the daemon, whose death fails every write in flight and
+starts `maki-recover@`. It is not
+`-1000`: a daemon that grows without bound can still be killed. The score does
+not bound the daemon's own memory; `MemoryMax` in the drop-in does, and an OOM
+inside the daemon's own cgroup still kills the daemon.
+
 ## Capacity and limits
 
 `volume.max_virtual_size`, `crypto_unit_size`, provider ciphertext bounds, slot
