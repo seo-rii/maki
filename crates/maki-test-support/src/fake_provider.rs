@@ -1,6 +1,10 @@
 //! `FakeCryptoProvider` — deterministic crypto fake (SPEC §42).
 //!
 //! Ciphertext layout: `MAGIC(4) || crc32(plaintext)(4) || plaintext ⊕ keystream || pad`.
+//! The pad fills every ciphertext to `unit_size + overhead` bytes, or, with
+//! [`FakeCryptoProvider::with_variable_ciphertext`], to a length the seed,
+//! the unit and its content choose, as a provider that returns shorter
+//! ciphertext than its maximum does.
 //! The keystream is seeded from the provider key and (when context binding is
 //! enabled) the volume UUID, compatibility ID and unit index — so ciphertext
 //! moved to another unit or volume fails integrity, like a real bound AEAD.
@@ -53,6 +57,8 @@ pub struct FakeCryptoProvider {
     key_seed: u64,
     compat_id: String,
     integrity_check: bool,
+    /// Seed of the per-unit ciphertext length, when it varies.
+    variable_ciphertext: Option<u64>,
     max_batch_items: u32,
     max_batch_bytes: u64,
     fail_queue: Mutex<VecDeque<CryptoError>>,
@@ -94,6 +100,7 @@ impl FakeCryptoProvider {
             key_seed: 0x6d616b69,
             compat_id: "test-profile-v1".to_string(),
             integrity_check: true,
+            variable_ciphertext: None,
             max_batch_items: 128,
             max_batch_bytes: 1 << 20,
             fail_queue: Mutex::new(VecDeque::new()),
@@ -135,6 +142,24 @@ impl FakeCryptoProvider {
     /// `Absent`.
     pub fn with_integrity_check(mut self, on: bool) -> Self {
         self.integrity_check = on;
+        self
+    }
+
+    /// Return ciphertext of varying length: each unit's pad is between none
+    /// and `overhead - 8` bytes (filled from the keystream), chosen by
+    /// `seed`, the unit index and the plaintext's CRC, so the same write
+    /// gives the same ciphertext again and a rewrite of a unit usually
+    /// another length. The maximum it reports stays `unit_size + overhead`;
+    /// give it room with [`with_overhead`](Self::with_overhead), or every
+    /// length is the same.
+    ///
+    /// Decrypt accepts the lengths in that range only. With integrity on it
+    /// also refuses a ciphertext whose length is not the one its CRC and
+    /// unit chose, so a caller that stores or reads back the wrong length
+    /// is caught rather than served the prefix; with integrity off, like an
+    /// unauthenticated cipher, any length in the range decrypts.
+    pub fn with_variable_ciphertext(mut self, seed: u64) -> Self {
+        self.variable_ciphertext = Some(seed);
         self
     }
 
@@ -195,6 +220,20 @@ impl FakeCryptoProvider {
         self.unit_size.checked_add(self.overhead).ok_or_else(|| {
             CryptoError::ProviderFatal("fake provider ciphertext size exceeds u32".into())
         })
+    }
+
+    /// The length of the ciphertext of `unit_index` whose plaintext has
+    /// `crc`: the maximum, or with variable ciphertext a length between the
+    /// framed unit and the maximum.
+    fn ciphertext_len(&self, unit_index: u64, crc: u32) -> Result<usize, CryptoError> {
+        let max = self.ciphertext_size()? as usize;
+        let Some(seed) = self.variable_ciphertext else {
+            return Ok(max);
+        };
+        let min = 8 + self.unit_size as usize;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (seed, unit_index, crc).hash(&mut hasher);
+        Ok(min + (hasher.finish() % (max - min + 1) as u64) as usize)
     }
 
     /// Checks every call makes before doing work. `plaintext_bytes` is what
@@ -302,7 +341,8 @@ impl CryptoProvider for FakeCryptoProvider {
             .iter()
             .fold(0u64, |sum, item| sum.saturating_add(item.data.len() as u64));
         self.common(context, items.len(), plaintext_bytes).await?;
-        let ciphertext_size = self.ciphertext_size()? as usize;
+        // An unrepresentable geometry fails the call even with no item.
+        self.ciphertext_size()?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let pt = item.data.expose();
@@ -312,12 +352,22 @@ impl CryptoProvider for FakeCryptoProvider {
                     pt.len()
                 )));
             }
-            let ks = self.keystream(context, item.unit_index, pt.len());
-            let mut data = Vec::with_capacity(ciphertext_size);
+            let crc = crc32fast::hash(pt);
+            let len = self.ciphertext_len(item.unit_index, crc)?;
+            let mut data = Vec::with_capacity(len);
             data.extend_from_slice(MAGIC);
-            data.extend_from_slice(&crc32fast::hash(pt).to_le_bytes());
-            data.extend(pt.iter().zip(ks.iter()).map(|(p, k)| p ^ k));
-            data.resize(ciphertext_size, 0);
+            data.extend_from_slice(&crc.to_le_bytes());
+            if self.variable_ciphertext.is_some() {
+                // The pad is keystream, not zeros: a shorter rewrite leaves
+                // bytes of the longer one behind it in a slot.
+                let ks = self.keystream(context, item.unit_index, len - 8);
+                data.extend(pt.iter().zip(ks.iter()).map(|(p, k)| p ^ k));
+                data.extend_from_slice(&ks[pt.len()..]);
+            } else {
+                let ks = self.keystream(context, item.unit_index, pt.len());
+                data.extend(pt.iter().zip(ks.iter()).map(|(p, k)| p ^ k));
+                data.resize(len, 0);
+            }
             out.push(CiphertextUnit {
                 unit_index: item.unit_index,
                 data,
@@ -345,21 +395,31 @@ impl CryptoProvider for FakeCryptoProvider {
         self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
         let plaintext_bytes = (items.len() as u64).saturating_mul(u64::from(self.unit_size));
         self.common(context, items.len(), plaintext_bytes).await?;
-        let expected_len = self.ciphertext_size()? as usize;
+        let max_len = self.ciphertext_size()? as usize;
+        let min_len = if self.variable_ciphertext.is_some() {
+            8 + self.unit_size as usize
+        } else {
+            max_len
+        };
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let ct = &item.data;
-            if ct.len() != expected_len {
+            if ct.len() < min_len || ct.len() > max_len {
                 return Err(CryptoError::Integrity(format!(
-                    "ciphertext length {} != {}",
+                    "ciphertext length {} outside {min_len}..={max_len}",
                     ct.len(),
-                    expected_len
                 )));
             }
             if self.integrity_check && &ct[0..4] != MAGIC {
                 return Err(CryptoError::Integrity("bad magic".to_string()));
             }
             let crc = u32::from_le_bytes(ct[4..8].try_into().unwrap());
+            if self.integrity_check && ct.len() != self.ciphertext_len(item.unit_index, crc)? {
+                return Err(CryptoError::Integrity(format!(
+                    "ciphertext length {} is not the one encrypt chose",
+                    ct.len()
+                )));
+            }
             let body = &ct[8..8 + self.unit_size as usize];
             let ks = self.keystream(context, item.unit_index, body.len());
             let pt: Vec<u8> = body.iter().zip(ks.iter()).map(|(c, k)| c ^ k).collect();

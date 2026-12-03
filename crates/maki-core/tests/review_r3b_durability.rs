@@ -20,6 +20,11 @@
 //! A second sweep injects random `fdatasync` failures (Linux semantics: the
 //! dirty writes are lost) during the workload; acknowledged data must still
 //! obey the oracle and a failed write may surface but never a foreign value.
+//!
+//! A third runs both with a provider whose ciphertext length varies from
+//! write to write (`Ciphertext::Varying`), as a remote provider's may: a
+//! unit rewritten shorter leaves the longer ciphertext's tail in its slot,
+//! and the journal holds records of mixed lengths.
 
 // Every test holds the process-global failpoint lock for its whole body:
 // even a sweep that installs no global fault can consume another test's
@@ -152,7 +157,43 @@ fn newest_segment(backing: &CrashableBacking) -> Option<u64> {
         .max()
 }
 
+/// The ciphertext the sweep's provider returns.
+#[derive(Clone, Copy, Debug)]
+enum Ciphertext {
+    /// Always `UNIT + 8` bytes, the volume's maximum.
+    Fixed,
+    /// From `UNIT + 8` to `UNIT + 8 + PADDING` bytes, chosen per write by
+    /// the seed, the unit and its content; the volume's maximum is the
+    /// longest.
+    Varying(u64),
+}
+
+/// The most a varying ciphertext is longer than a fixed one.
+const PADDING: u32 = 256;
+
+impl Ciphertext {
+    fn max_size(self) -> u32 {
+        match self {
+            Self::Fixed => UNIT + 8,
+            Self::Varying(_) => UNIT + 8 + PADDING,
+        }
+    }
+
+    fn provider(self) -> FakeCryptoProvider {
+        match self {
+            Self::Fixed => FakeCryptoProvider::new(UNIT),
+            Self::Varying(seed) => FakeCryptoProvider::new(UNIT)
+                .with_overhead(8 + PADDING)
+                .with_variable_ciphertext(seed),
+        }
+    }
+}
+
 fn superblock() -> Superblock {
+    superblock_for(Ciphertext::Fixed)
+}
+
+fn superblock_for(ciphertext: Ciphertext) -> Superblock {
     Superblock {
         generation: 0,
         volume_uuid: Uuid::from_u128(0x5EED),
@@ -163,7 +204,7 @@ fn superblock() -> Superblock {
             UNIT,
             UNIT,
             512,
-            UNIT + 8,
+            ciphertext.max_size(),
             DEVICE_UNITS * UNIT as u64,
             SHARD_BYTES,
         )
@@ -181,6 +222,7 @@ async fn try_attach(backing: &Arc<CrashableBacking>) -> Result<Engine, AttachErr
         backing,
         false,
         VolumeOptions::default().journal_segment_size,
+        Ciphertext::Fixed,
     )
     .await
 }
@@ -210,13 +252,14 @@ async fn try_attach_with(
     backing: &Arc<CrashableBacking>,
     cache: bool,
     segment: u64,
+    ciphertext: Ciphertext,
 ) -> Result<Engine, AttachError> {
     if !backing.exists("superblock.a").unwrap() {
-        init::create_volume(backing.as_ref(), superblock()).unwrap();
+        init::create_volume(backing.as_ref(), superblock_for(ciphertext)).unwrap();
     }
     Engine::attach(
         backing.process(),
-        Arc::new(FakeCryptoProvider::new(UNIT)),
+        Arc::new(ciphertext.provider()),
         cache_options(UNIT, cache, segment),
     )
     .await
@@ -450,13 +493,35 @@ struct Ran {
 /// One seeded workload → crash/restart → recovery → oracle cycle set.
 /// Returns what its workloads did to the journal.
 async fn sweep(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
-    sweep_verbose(seed, cycles, sync_fault_permille, None, false)
-        .await
-        .journal
+    sweep_verbose(
+        seed,
+        cycles,
+        sync_fault_permille,
+        None,
+        false,
+        Ciphertext::Fixed,
+    )
+    .await
+    .journal
 }
 
 async fn sweep_cached(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
-    sweep_verbose(seed, cycles, sync_fault_permille, None, true)
+    sweep_verbose(
+        seed,
+        cycles,
+        sync_fault_permille,
+        None,
+        true,
+        Ciphertext::Fixed,
+    )
+    .await
+    .journal
+}
+
+/// `sweep` with a provider whose ciphertext length varies per write.
+async fn sweep_varying(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
+    let ciphertext = Ciphertext::Varying(seed ^ 0xC1_9E47);
+    sweep_verbose(seed, cycles, sync_fault_permille, None, false, ciphertext)
         .await
         .journal
 }
@@ -467,6 +532,7 @@ async fn sweep_verbose(
     sync_fault_permille: u32,
     verbose: Option<&'static str>,
     cache: bool,
+    ciphertext: Ciphertext,
 ) -> Ran {
     let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x9E37_79B9).wrapping_add(0x1234));
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
@@ -474,8 +540,12 @@ async fn sweep_verbose(
     let mut maybe = Maybe::default();
     let mut stamp: u32 = 0;
     let mut trace = Trace::default();
-    let segment = segment_for(seed, UNIT);
-    let mut engine = try_attach_with(&backing, cache, segment).await.unwrap();
+    // Sized for records of the longest ciphertext: a segment of three holds
+    // no more than three records of any length, as with fixed ciphertext.
+    let segment = segment_for(seed, ciphertext.max_size() - 8);
+    let mut engine = try_attach_with(&backing, cache, segment, ciphertext)
+        .await
+        .unwrap();
 
     // With `verbose` the hook only records the operations it is asked about
     // (a permille of 0 never injects).
@@ -613,7 +683,7 @@ async fn sweep_verbose(
             trace.op("restart".into());
             format!("seed {seed} cycle {cycle_index} (restart)")
         };
-        engine = match try_attach_with(&backing, cache, segment).await {
+        engine = match try_attach_with(&backing, cache, segment, ciphertext).await {
             Ok(engine) => engine,
             Err(e) => panic!(
                 "{what}: recovery refused the volume: {e}\n{}",
@@ -654,8 +724,12 @@ async fn sweep_verbose(
 async fn a_sync_fault_sweep_runs_the_same_way_twice_from_one_seed() {
     let _serial = maki_test_support::failpoints::test_lock();
     for seed in 0..24u64 {
-        let first = sweep_verbose(seed, 4, 150, None, false).await.trace;
-        let second = sweep_verbose(seed, 4, 150, None, false).await.trace;
+        let first = sweep_verbose(seed, 4, 150, None, false, Ciphertext::Fixed)
+            .await
+            .trace;
+        let second = sweep_verbose(seed, 4, 150, None, false, Ciphertext::Fixed)
+            .await
+            .trace;
         if let Some((line, (a, b))) = first
             .lines()
             .zip(second.lines())
@@ -697,6 +771,24 @@ async fn random_workloads_with_sync_failures_never_show_foreign_data() {
     // Measured: 247 rolls, 88 power losses and 29 restarts with a long
     // tail, the longest 38 records.
     journal.assert_at_least(150, 60, 18);
+}
+
+/// A remote provider may return any ciphertext length up to its maximum,
+/// and the engine records each one per slot and per journal record. With
+/// the fake's fixed length no sweep ever rewrote a unit with a shorter
+/// ciphertext over the longer one's bytes, or recovered a journal of mixed
+/// lengths after a power loss, a restart or a failed sync.
+#[tokio::test]
+async fn random_workloads_with_varying_ciphertext_lengths_keep_the_oracle() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    let mut journal = Journal::default();
+    for seed in 0..60u64 {
+        let faults = if seed % 2 == 0 { 0 } else { 150 };
+        journal += sweep_varying(seed, 4, faults).await;
+    }
+    // Measured: 636 rolls, 53 power losses and 19 restarts with a long
+    // tail, the longest 32 records.
+    journal.assert_at_least(480, 40, 14);
 }
 
 /// Restart-then-power-loss with no FLUSH in between is the K-01 shape: the
@@ -764,6 +856,14 @@ async fn phase_r3b_durability_gate_full() {
     // Measured: 2738 rolls, 885 power losses and 349 restarts with a long
     // tail, the longest 70 records.
     journal.assert_at_least(1800, 600, 240);
+    let mut journal = Journal::default();
+    for seed in 0..400u64 {
+        let faults = if seed % 2 == 0 { 0 } else { 150 };
+        journal += sweep_varying(seed, 6, faults).await;
+    }
+    // Measured: 6367 rolls, 437 power losses and 210 restarts with a long
+    // tail, the longest 63 records.
+    journal.assert_at_least(4800, 300, 150);
 }
 
 /// A failed pre-journal reservation can leave an orphan shard file. Creating

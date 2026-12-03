@@ -414,7 +414,10 @@ fn read_only_inspection_never_writes() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let seen = writes.clone();
     backing.set_fault_hook(Some(Arc::new(move |op: &FaultOp<'_>| {
-        if !matches!(op, FaultOp::Open { create: false, .. }) {
+        if !matches!(
+            op,
+            FaultOp::Open { create: false, .. } | FaultOp::Lock { create: false, .. }
+        ) {
             seen.lock().unwrap().push(format!("{op:?}"));
         }
         None
