@@ -171,6 +171,24 @@ class DebianPackageTests(unittest.TestCase):
         subprocess.run(["dpkg-deb", "--control", package, control], check=True)
         return root, control
 
+    def test_release_input_replaced_during_copy_is_checked(self):
+        import runpy
+        import sys
+        from unittest.mock import patch
+
+        output, command = self.builder_command("replaced.deb", "1", extra=["--no-shlibdeps"])
+        original = shutil.copyfile
+
+        def copyfile(source, destination):
+            if source == self.release / "maki-check":
+                source.write_bytes(b"broken executable")
+            return original(source, destination)
+
+        with patch.object(sys, "argv", command[1:]), patch.object(shutil, "copyfile", copyfile):
+            with self.assertRaisesRegex(SystemExit, "ELF"):
+                runpy.run_path(str(self.builder), run_name="__main__")
+        self.assertFalse(output.exists())
+
     def test_checkout_extras_do_not_change_the_packaged_units_or_examples(self):
         checkout = self.work / "checkout"
         shutil.copytree(ROOT / "packaging", checkout / "packaging")

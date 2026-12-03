@@ -232,7 +232,7 @@ def describe(e_machine, elf_class, endian):
     return f"{name}, {elf_class}-bit {endian}-endian"
 
 
-def validate_release_files(args):
+def validate_release_files(args, release_dir):
     expected = ELF_ARCHITECTURES.get(args.architecture)
     if expected is None:
         fail(
@@ -242,7 +242,7 @@ def validate_release_files(args):
     machine, elf_class, endian = expected
     interpreters = {}
     for source_name in RELEASE_FILES:
-        path = args.release_dir / source_name
+        path = release_dir / source_name
         if not path.is_file() or path.is_symlink():
             fail(f"required regular file is missing: {source_name}")
         e_type, e_machine, file_class, file_endian, e_flags = inspect_elf(path)
@@ -358,7 +358,6 @@ def shared_library_dependencies(package_root):
 def install_file(source, destination, mode):
     if not source.is_file() or source.is_symlink():
         fail(f"required regular file is missing: {source.name}")
-    # Release binaries were validated in validate_release_files.
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, destination)
     destination.chmod(mode)
@@ -386,7 +385,6 @@ def validate(args):
         fail(version.stderr.strip() or "invalid Debian version")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.architecture):
         fail(f"invalid Debian architecture: {args.architecture}")
-    interpreters = validate_release_files(args)
     if args.shlibdeps and shutil.which("dpkg-shlibdeps") is None:
         fail(
             "computing native library dependencies requires dpkg-shlibdeps "
@@ -405,8 +403,7 @@ def validate(args):
         fail("SOURCE_DATE_EPOCH must be an integer")
     if epoch < 0:
         fail("SOURCE_DATE_EPOCH must not be negative")
-    runtimes = interpreter_dependencies(interpreters, args.architecture) if args.shlibdeps else set()
-    return epoch, runtimes
+    return epoch
 
 
 def install_gzip(contents, destination):
@@ -417,13 +414,16 @@ def install_gzip(contents, destination):
     destination.chmod(0o644)
 
 
-def create_tree(package_root, args, runtimes, epoch):
+def create_tree(package_root, args, epoch):
+    staged = package_root.parent / "release"
+    for source_name in RELEASE_FILES:
+        install_file(args.release_dir / source_name, staged / source_name, 0o755)
+    interpreters = validate_release_files(args, staged)
+    runtimes = interpreter_dependencies(interpreters, args.architecture) if args.shlibdeps else set()
     for source_name, installed_name in RELEASE_FILES.items():
-        install_file(
-            args.release_dir / source_name,
-            package_root / installed_name,
-            0o755,
-        )
+        destination = package_root / installed_name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        (staged / source_name).rename(destination)
 
     for unit in SYSTEMD_UNITS:
         install_file(ROOT / "packaging/systemd" / unit, package_root / "usr/lib/systemd/system" / unit, 0o644)
@@ -572,13 +572,13 @@ def normalize_directory_permissions(root):
 
 def main():
     args = parse_args()
-    epoch, runtimes = validate(args)
+    epoch = validate(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="maki-deb-") as temporary:
         package_root = pathlib.Path(temporary) / "root"
         package_root.mkdir(mode=0o755)
         (package_root / "DEBIAN").mkdir(mode=0o755)
-        create_tree(package_root, args, runtimes, epoch)
+        create_tree(package_root, args, epoch)
         normalize_directory_permissions(package_root)
         normalize_timestamps(package_root, epoch)
         with tempfile.TemporaryDirectory(prefix=".maki-deb-", dir=args.output.parent) as staging:
