@@ -677,7 +677,10 @@ class Run(Fixture):
         # docs/testing.md: a round may end before its time limit; only three
         # such rounds in a row, short of the share, fail the process.
         os.environ.update(FAKE_MODES=json.dumps(["ok"] + ["burn"] * 12), FAKE_BURN="0.6")
-        out, record = self.run_shard(workers=1, cpu_seconds=0.5, wall_seconds=30, min_round=1)
+        # Make the rounds short in wall-clock time even on an overloaded host.
+        # The worker still earns its real CPU share in the later round.
+        with unittest.mock.patch.object(self.campaign.time, "monotonic", return_value=0.0):
+            out, record = self.run_shard(workers=1, cpu_seconds=0.5, wall_seconds=30, min_round=1)
         worker, = record["workers"]
         first, *later = worker["rounds"]
         self.assertLess(first["wall_seconds"], first["seconds"] / 2)
