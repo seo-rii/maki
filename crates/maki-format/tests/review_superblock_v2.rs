@@ -154,6 +154,32 @@ fn same_generation_conflicting_superblocks_refuse_loading() {
 }
 
 #[test]
+fn ab_store_refuses_unreadable_superblocks_before_updating_either_copy() {
+    let backing = MemBacking::new();
+    let store = AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B);
+    let mut good = superblock();
+    store.store(&backing, &mut good).unwrap();
+    let mut bad = good.clone();
+    bad.provider_type = "x".repeat(129);
+    assert!(store.store(&backing, &mut bad).is_err());
+    assert_eq!(bad.generation, good.generation);
+    bad = good.clone();
+    bad.format_version = 8;
+    assert!(store.store(&backing, &mut bad).is_err());
+    assert_eq!(bad.generation, good.generation);
+    let mut envelope = VolumeSuperblock {
+        superblock: good.clone(),
+        metadata_version: 12,
+    };
+    assert!(store.store(&backing, &mut envelope).is_err());
+    assert_eq!(envelope.superblock.generation, good.generation);
+    assert_eq!(
+        store.load_with_copy_count::<Superblock>(&backing).unwrap(),
+        (Some(good), 1)
+    );
+}
+
+#[test]
 fn explicit_envelopes_roundtrip_through_ab_storage_without_changing_crypto_context() {
     for metadata_version in [1, SUPERBLOCK_VERSION_V2] {
         let backing = MemBacking::new();
