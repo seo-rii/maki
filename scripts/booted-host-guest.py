@@ -50,6 +50,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -138,7 +139,8 @@ def os_release(path=Path("/etc/os-release")):
     for line in path.read_text(encoding="utf-8").splitlines():
         name, separator, value = line.partition("=")
         if separator:
-            values[name.strip()] = value.strip().strip('"')
+            fields = shlex.split(value, comments=True)
+            values[name.strip()] = " ".join(fields)
     return values
 
 
@@ -290,11 +292,17 @@ def tee(argv, log, cwd):
     with open(log, "w", encoding="utf-8") as output:
         process = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, errors="replace")
-        for line in process.stdout:
-            sys.stdout.write(line)
-            output.write(line)
-        sys.stdout.flush()
-        return process.wait()
+        try:
+            with process.stdout:
+                for line in process.stdout:
+                    sys.stdout.write(line)
+                    output.write(line)
+            sys.stdout.flush()
+            return process.wait()
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
@@ -361,9 +369,8 @@ def prebuilt_from(root, prebuilt):
     """The runner's --prebuilt layout, from the package's files."""
     prebuilt.mkdir(mode=0o755)
     for source, name, mode in PACKAGED_BINARIES:
-        data = (root / source).read_bytes()
         target = prebuilt / name
-        target.write_bytes(data)
+        shutil.copyfile(root / source, target)
         target.chmod(mode)
         say(f"{target} from the package's /{source}")
     return prebuilt
