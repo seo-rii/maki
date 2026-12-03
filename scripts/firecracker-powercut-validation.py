@@ -310,7 +310,10 @@ def campaign(args):
             try:
                 with process:
                     ready = process.expect("ready", args.timeout)
-                    if not ready.get("fs_uuid") or ready.get("write_cache") != "write back":
+                    identity = ready.get("fs_uuid")
+                    if (not isinstance(identity, str)
+                            or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", identity)
+                            or ready.get("write_cache") != "write back"):
                         raise ValueError("missing filesystem identity or guest writeback advertisement")
                     if ready.get("native_fua") is not True:
                         raise ValueError("guest did not confirm native FUA")
@@ -330,7 +333,7 @@ def campaign(args):
                             actual.append(frame["record"])
                         done = process.expect("verified", max(0, until - time.monotonic()), command)
                         verify_readbacks(expected, actual)
-                        if done.get("count") != len(expected):
+                        if type(done.get("count")) is not int or done["count"] != len(expected):
                             raise ValueError("incomplete verification")
                         entry["verified_units"] = len(actual)
                     if boot < args.cycles:
