@@ -529,6 +529,66 @@ fn external_state_change_permanently_poisons_open_handle() {
     assert!(store.handle(Role::Writer, &request).is_err());
 }
 
+/// Every request compares the published file with the state the handle
+/// published. A complete, checksummed earlier state put back under the lock
+/// (a restored backup of the directory) is an external change: it poisons
+/// the handle for good, also once the newer bytes are back.
+#[test]
+fn an_earlier_valid_state_put_back_while_locked_poisons_permanently() {
+    let dir = tempdir().unwrap();
+    let mut store = StateStore::create(dir.path(), ID).unwrap();
+    let path = dir.path().join("remote.state");
+    let earlier = std::fs::read(&path).unwrap();
+    let claimed = claim(&mut store, 1);
+    let newer = std::fs::read(&path).unwrap();
+    assert_ne!(earlier, newer);
+    std::fs::write(&path, &earlier).unwrap();
+    let error = store
+        .handle(Role::Writer, &op(2, &claimed, Action::Release))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(store.is_poisoned());
+    std::fs::write(&path, &newer).unwrap();
+    assert!(store
+        .handle(Role::Writer, &op(2, &claimed, Action::Release))
+        .is_err());
+}
+
+/// The same record under another, correctly checksummed encoding is not the
+/// published state either: the authority writes only canonical bytes, so
+/// anything else in the file was put there by someone else.
+#[test]
+fn the_same_record_reencoded_while_locked_poisons_permanently() {
+    use sha2::{Digest, Sha256};
+    let dir = tempdir().unwrap();
+    let mut store = StateStore::create(dir.path(), ID).unwrap();
+    let before = inspect(&mut store);
+    let path = dir.path().join("remote.state");
+    let bytes = std::fs::read(&path).unwrap();
+    let body = &bytes[12..bytes.len() - 32];
+    let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+    let pretty = serde_json::to_vec_pretty(&value).unwrap();
+    assert_ne!(pretty, body);
+    let mut rewritten = bytes[..8].to_vec();
+    rewritten.extend_from_slice(&(pretty.len() as u32).to_le_bytes());
+    rewritten.extend_from_slice(&pretty);
+    let checksum = Sha256::new()
+        .chain_update(b"maki-remote-witness-state-v2\0")
+        .chain_update(&rewritten)
+        .finalize();
+    rewritten.extend_from_slice(&checksum);
+    std::fs::write(&path, &rewritten).unwrap();
+    let error = store
+        .handle(Role::Writer, &op(1, &before, Action::Claim))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(store.is_poisoned());
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(store
+        .handle(Role::Writer, &op(1, &before, Action::Claim))
+        .is_err());
+}
+
 #[test]
 fn independent_service_processes_cannot_share_one_authority_lock() {
     let dir = tempdir().unwrap();
