@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use rand::RngCore;
 
 use maki_crypto::{
-    BatchCapability, Capability, CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError,
-    CryptoProvider, PlaintextUnit, SecretBox, SecretBuffer,
+    secret::ScratchPool, BatchCapability, Capability, CiphertextUnit, CryptoCapabilities,
+    CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBox, SecretBuffer,
 };
 
 use crate::keysource::KeySource;
@@ -31,6 +31,8 @@ pub const GCM_SIV_OVERHEAD: u32 = (NONCE_LEN + TAG_LEN) as u32;
 
 pub struct AesGcmSivProvider {
     cipher: SecretBox<Aes256GcmSiv>,
+    /// Page-locked frames encryption works in, reused across units.
+    frames: ScratchPool,
     unit_size: u32,
     max_ciphertext_size: u32,
     compatibility_id: String,
@@ -75,6 +77,7 @@ impl AesGcmSivProvider {
         );
         Ok(Self {
             cipher,
+            frames: ScratchPool::new(max_ciphertext_size as usize),
             unit_size,
             max_ciphertext_size,
             compatibility_id: compatibility_id.to_string(),
@@ -159,9 +162,11 @@ impl CryptoProvider for AesGcmSivProvider {
             let mut nonce = [0u8; NONCE_LEN];
             rng.fill_bytes(&mut nonce);
             let aad = Self::aad_for_unit(context, item.unit_index, &mut batch_aad);
-            // Guard the final frame before copying plaintext into its body.
-            // Transfer the allocation only after successful encryption.
-            let mut frame = SecretBuffer::zeroed(self.max_ciphertext_size as usize);
+            // Build the frame in a guarded working buffer before copying
+            // plaintext into its body, and copy out only the ciphertext. The
+            // working buffer is erased and kept for the next unit, so a warm
+            // provider locks and unlocks no pages per unit.
+            let mut frame = self.frames.take();
             let (nonce_field, rest) = frame.expose_mut().split_at_mut(NONCE_LEN);
             nonce_field.copy_from_slice(&nonce);
             let (body, tag_field) = rest.split_at_mut(pt.len());
@@ -173,7 +178,7 @@ impl CryptoProvider for AesGcmSivProvider {
             tag_field.copy_from_slice(&tag);
             out.push(CiphertextUnit {
                 unit_index: item.unit_index,
-                data: frame.into_vec(),
+                data: frame.expose().to_vec(),
             });
         }
         Ok(out)

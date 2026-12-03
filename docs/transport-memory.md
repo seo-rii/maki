@@ -292,6 +292,21 @@ unlocked copy of the plaintext exists at any point. `local-aes-xts` follows
 the same pattern. The earlier implementation used the allocating AEAD API,
 which decrypted into an ordinary vector and wrapped it afterwards.
 
+The encryption working buffer (the GCM-SIV frame, the XTS working copy) holds
+secret bytes for one cipher pass only, and the ciphertext is copied out of it.
+Each provider keeps these buffers in a `maki_crypto::secret::ScratchPool`: a
+buffer is erased when its unit is done and handed to the next unit, so a warm
+provider makes no `mlock`/`munlock` call, and takes no process-wide page-lock
+registry lock, per encrypted unit. Only buffers whose lock succeeded are kept,
+at most one per available CPU (64 at most) for each provider, so they add up to
+that many frames of locked memory while idle; they are unlocked when the
+provider is dropped. A buffer whose lock failed is dropped as before, so the
+next unit tries again. Decryption output and the engine's own plaintext buffers
+outlive the provider call and are still locked and unlocked one by one;
+`maki_crypto::secret::page_lock_attempts()` counts every lock attempted, and
+`review_scratch_page_locks.rs` (maki-crypto-local) requires a warm provider's
+encryption to attempt none.
+
 Before an encrypt result is accepted, the caller searches it for its own
 plaintext (`CheckedProvider`, each `EndpointSet` endpoint and the self-test).
 The search is two-way string matching: it allocates nothing, and its only
