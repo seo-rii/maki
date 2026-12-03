@@ -828,6 +828,12 @@ class GuestPhases(unittest.TestCase):
         results.start()
         self.addCleanup(results.stop)
 
+    def test_single_quoted_os_release_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            release = Path(folder) / "os-release"
+            release.write_text("ID='debian'\nVERSION_ID='12'\n")
+            self.assertEqual(self.guest.guest_of(self.guest.os_release(release)), "debian12")
+
     def test_the_guest_is_told_apart_by_its_os_release(self):
         cases = (({"ID": "debian", "VERSION_ID": "12"}, "debian12"),
                  ({"ID": "rocky", "ID_LIKE": "rhel centos fedora", "VERSION_ID": "9.9"}, "el9"),

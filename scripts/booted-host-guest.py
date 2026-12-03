@@ -139,7 +139,8 @@ def os_release(path=Path("/etc/os-release")):
     for line in path.read_text(encoding="utf-8").splitlines():
         name, separator, value = line.partition("=")
         if separator:
-            values[name.strip()] = value.strip().strip('"')
+            fields = shlex.split(value, comments=True)
+            values[name.strip()] = " ".join(fields)
     return values
 
 
