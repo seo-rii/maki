@@ -15,16 +15,16 @@ use std::sync::Arc;
 
 use maki_backing::{Backing, VolumeLock};
 use maki_format::ab::AbStore;
-use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
+use maki_format::checkpoint::{CHECKPOINT_STATE_A, CHECKPOINT_STATE_B, CheckpointState};
 use maki_format::journal::RECORD_HEADER_SIZE;
 use maki_format::layout;
 use maki_format::superblock::Superblock;
 
 use crate::error::CoreError;
 use crate::fp;
-use crate::journal::{effective_segment_size, JournalWriter};
+use crate::journal::{JournalWriter, effective_segment_size};
 use crate::overlay::Overlay;
-use crate::recovery::{recover_bounded, Recovered, RecoveryError, RecoveryProgress};
+use crate::recovery::{Recovered, RecoveryError, RecoveryProgress, recover_bounded};
 use crate::store::{CheckpointSlotPlan, SlotStore};
 
 #[derive(Debug, Clone)]
@@ -184,7 +184,7 @@ impl Volume {
 
     fn publish_record(&mut self, unit: u64, sequence: u64, payload: Vec<u8>) {
         self.uncheckpointed_record_bytes += RECORD_HEADER_SIZE as u64 + payload.len() as u64;
-        self.overlay.publish(unit, sequence, payload);
+        self.overlay.publish_after_barrier(unit, sequence, payload);
     }
 
     pub fn journal_durable_sequence(&self) -> u64 {
@@ -797,8 +797,8 @@ mod discard_tests {
     use maki_format::geometry::Geometry;
     use maki_format::init::create_volume_with_discard;
     use maki_format::superblock::Superblock;
-    use maki_test_support::crash_backing::FaultOp;
     use maki_test_support::CrashableBacking;
+    use maki_test_support::crash_backing::FaultOp;
 
     use super::{Volume, VolumeOptions};
 
@@ -920,8 +920,8 @@ mod discard_tests {
 mod reservation_barrier_tests {
     use super::{CompletedCheckpoint, Volume, VolumeOptions};
     use maki_format::{geometry::Geometry, init, superblock::Superblock};
-    use maki_test_support::crash_backing::FaultOp;
     use maki_test_support::CrashableBacking;
+    use maki_test_support::crash_backing::FaultOp;
     use std::io;
     use std::sync::Arc;
 
@@ -982,8 +982,8 @@ mod reservation_barrier_tests {
 #[cfg(test)]
 mod volume_tests {
     use std::io;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
     use maki_format::{geometry::Geometry, init, superblock::Superblock};
