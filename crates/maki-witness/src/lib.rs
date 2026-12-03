@@ -40,7 +40,7 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_TLS_FILE_BYTES: usize = 1024 * 1024;
 const WIRE_VERSION: u32 = 2;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TlsFiles {
     pub ca_file: PathBuf,
@@ -317,20 +317,32 @@ impl std::fmt::Debug for Client {
 
 impl Client {
     pub fn new(options: ClientOptions) -> io::Result<Self> {
-        let timeout = timeout(options.timeout_ms)?;
-        let server_name = ServerName::try_from(options.server_name).map_err(tls_error)?;
+        Self::with_tls(options, Self::tls_config)
+    }
+
+    fn tls_config(files: &TlsFiles) -> io::Result<Arc<rustls::ClientConfig>> {
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_error)?
-        .with_root_certificates(roots(&options.tls.ca_file)?)
-        .with_client_cert_resolver(identity(&options.tls)?);
+        .with_root_certificates(roots(&files.ca_file)?)
+        .with_client_cert_resolver(identity(files)?);
+        Ok(Arc::new(config))
+    }
+
+    fn with_tls(
+        options: ClientOptions,
+        load: impl FnOnce(&TlsFiles) -> io::Result<Arc<rustls::ClientConfig>>,
+    ) -> io::Result<Self> {
+        let timeout = timeout(options.timeout_ms)?;
+        let server_name = ServerName::try_from(options.server_name).map_err(tls_error)?;
+        let config = load(&options.tls)?;
         Ok(Self {
             address: options.address,
             server_name,
             timeout,
-            config: Arc::new(config),
+            config,
         })
     }
 
