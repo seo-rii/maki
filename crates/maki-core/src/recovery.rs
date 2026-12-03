@@ -1010,6 +1010,15 @@ fn scan_journal_with_proof(
             )));
         }
 
+        // Sequences start at 1 (SPEC §23): no writer creates a segment
+        // based at 0, although such a header bridges a checkpoint of 0.
+        if header.base_sequence == 0 {
+            return Err(RecoveryError::Corrupt(format!(
+                "journal segment {name}: base sequence 0; the first record of a volume has \
+                 sequence 1"
+            )));
+        }
+
         // The oldest surviving segment must connect to the checkpoint
         // boundary; a later base means an uncheckpointed segment is gone.
         if prev_last_seq.is_none() && header.base_sequence > after_checkpoint {
@@ -1123,11 +1132,15 @@ fn scan_journal_with_proof(
         // unlinks and not others, so a *covered* prefix may have holes.
         // Only records above the checkpoint must be contiguous, and the
         // first uncovered segment must bridge the checkpoint (checked
-        // below).
+        // below). Deleting files only skips sequences: a base at or below
+        // the previous segment's last record repeats them, which no writer
+        // or crash produces (a stale or foreign file under a canonical
+        // name), and is refused like any other discontinuity.
         if let Some(prev) = prev_last_seq {
             if header.base_sequence != prev + 1 {
-                let hole_is_covered =
-                    prev <= checkpoint_sequence && header.base_sequence <= after_checkpoint;
+                let hole_is_covered = header.base_sequence > prev
+                    && prev <= checkpoint_sequence
+                    && header.base_sequence <= after_checkpoint;
                 if !hole_is_covered {
                     return Err(RecoveryError::Corrupt(format!(
                         "journal segment {name}: base sequence {} does not follow {}",

@@ -187,14 +187,18 @@ and, once the checks and repairs below succeed, replays the records newer than
 the checkpoint into their slots in bounded batches, advances the checkpoint and
 removes the segments it then covers. The volume starts with an empty overlay.
 Recovery fails closed: the oldest surviving segment must bridge from the checkpoint
-boundary, segments must be contiguous and carry the volume's UUID, a segment
+boundary, segments must be contiguous and carry the volume's UUID, base
+sequences start at 1 and only grow (a checkpoint-covered prefix may skip the
+sequences of segments whose deletion was lost, never repeat them), a segment
 larger than the writer can produce is rejected before it is read, and a
 complete-but-invalid segment header is treated as damage rather than as a
-creation crash. The writer never extends a new segment before its header
-write, so a header write that persists only a prefix leaves a final file
-shorter than a header (or all zero), which recovery discards as a creation that
-never completed. Writers that preallocated the header could instead leave a
-final segment exactly one header long whose header fails its checksum; recovery
+creation crash. The writer never reuses a segment index: a file already under
+the next index fails the roll and is left as it is, never truncated. It never
+extends a new segment before its header write, so a header write that persists
+only a prefix leaves a final file shorter than a header (or all zero), which
+recovery discards as a creation that never completed. Writers that
+preallocated the header could instead leave a final segment exactly one header
+long whose header fails its checksum; recovery
 discards that too, but only at an index above every segment the durable proof
 and mark name. The proof names the segment of the newest acknowledged record
 and the mark names a segment only once its creation completed, so such a file
@@ -276,7 +280,8 @@ including writes to the same unit or a new shard. A separate checkpoint gate
 serializes this whole sequence. Publication reacquires the volume lock, updates
 the current allocation metadata, fsyncs the data directory before clearing any
 dirty flag, commits the captured checkpoint horizon, and only then deletes
-covered journal segments and retires overlay versions through that horizon.
+covered journal segments (one already gone counts as deleted) and retires
+overlay versions through that horizon.
 Newer versions remain pending for a later checkpoint. A checkpoint that fails
 part-way retains the journal and incomplete steps needed for retry.
 
