@@ -383,4 +383,5 @@ successful contract tests are not a full candidate-build or installation result.
 structure, the tag and bundle checks of `scripts/release_assets.py`, the notes,
 and the publish and cleanup steps against a stand-in `gh`, also when its
 queries of the releases or of the tag fail, are cut off between pages or
-answer with an error; it needs `rpm` and `rpmbuild` for a fixture RPM.
+answer with an error; it needs `dpkg-deb` to build and inspect fixture Debian packages and `rpm` and
+`rpmbuild` for a fixture RPM.

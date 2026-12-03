@@ -600,7 +600,7 @@ class Assembly(unittest.TestCase):
         self.deb_name = f"maki_{self.version}_amd64.deb"
         self.source_name = f"maki-{self.version}-source.tar.gz"
         self.rpm_name = f"maki-{self.version}-1.x86_64.rpm"
-        self.deb_files = {self.deb_name: b"debian package\n", self.source_name: b"source archive\n"}
+        self.deb_files = {self.deb_name: self.package_bytes(self.version), self.source_name: b"source archive\n"}
         self.rpm_files = {self.rpm_name: b"rpm package\n"}
         self.deb_manifest = {
             "workspace_version": "0.1.0",
@@ -609,7 +609,7 @@ class Assembly(unittest.TestCase):
             "build_host": {"distribution": {"id": "debian", "version_id": "12", "version_codename": "bookworm"},
                            "architecture": "amd64"},
             "package": {"filename": self.deb_name, "version": self.version,
-                        "sha256": hashlib.sha256(b"debian package\n").hexdigest()},
+                        "sha256": hashlib.sha256(self.deb_files[self.deb_name]).hexdigest()},
         }
         self.rpm_manifest = {
             "source": {"commit": self.commit},
@@ -618,6 +618,27 @@ class Assembly(unittest.TestCase):
             "package": {"filename": self.rpm_name, "version": self.version, "release": "1",
                         "sha256": hashlib.sha256(b"rpm package\n").hexdigest()},
         }
+
+    def package_bytes(self, version):
+        control = self.work / "package/DEBIAN/control"
+        control.parent.mkdir(parents=True, exist_ok=True)
+        control.parent.chmod(0o755)
+        control.write_text(f"Package: maki\nVersion: {version}\nArchitecture: amd64\n"
+                           "Maintainer: Fixture <fixture@example.org>\nDescription: Release fixture\n")
+        package = self.work / "fixture.deb"
+        subprocess.run(["dpkg-deb", "--build", str(control.parent.parent), str(package)],
+                       check=True, capture_output=True)
+        return package.read_bytes()
+
+    def test_wrong_version_inside_the_debian_package_is_refused(self):
+        contents = self.package_bytes("0.0.1")
+        self.deb_files[self.deb_name] = contents
+        self.deb_manifest["package"]["sha256"] = hashlib.sha256(contents).hexdigest()
+        result, output, notes, *_ = self.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Debian package header", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
 
     def assemble(self, tag="v0.1.0-rc.1", commit=None, name="out"):
         if commit is None:
