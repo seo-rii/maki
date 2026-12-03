@@ -57,6 +57,9 @@ MAX_LEN = {
     # decoder.
     "format_decoders": 8192,
     "format_records": 8192,
+    # The journal scanner reads a payload in chunks of 64 KiB: the target's
+    # 18 bytes and one record whose payload is one byte longer.
+    "journal_scan": 70000,
     # A gRPC method path is at most 65,534 bytes long.
     "config_parse": 70000,
     # The handshake client reads at most 64 KiB.

@@ -17,9 +17,12 @@ use maki_format::allocation::AllocationMap;
 use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
+use maki_format::config::MAX_GRPC_METHOD_PATH_BYTES;
 use maki_format::durable_proof::DurableProof;
 use maki_format::geometry::Geometry;
-use maki_format::journal::{encode_record, DurableMark, JournalRecord, SegmentHeader};
+use maki_format::journal::{
+    encode_record, DurableMark, JournalRecord, SegmentHeader, MAX_PAYLOAD, RECORD_HEADER_SIZE,
+};
 use maki_format::slot::SlotHeader;
 use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V3};
 use uuid::Uuid;
@@ -293,56 +296,148 @@ fn journal_records(first: u64, count: u64) -> (Vec<u8>, Vec<usize>) {
     (body, ends)
 }
 
-/// The scanner's input: the base sequence, the knob that sets the durable
-/// prefix (an odd knob makes `knob * 7 % (len + 1)` bytes durable), then
-/// the segment body.
-fn scan_input(first: u64, knob: u8, body: &[u8]) -> Vec<u8> {
-    let mut input = first.to_le_bytes().to_vec();
-    input.push(knob);
-    input.extend_from_slice(body);
-    input
-}
-
-/// An odd knob whose durable prefix covers byte `at` of a `len`-byte body.
-fn durable_over(at: usize, len: usize) -> u8 {
-    (1..=255u8)
-        .step_by(2)
-        .find(|knob| usize::from(*knob) * 7 % (len + 1) > at)
-        .expect("a knob whose durable prefix covers the byte")
+/// A record of `payload_len` bytes at `sequence`, which `encode_record`
+/// refuses to write at `u64::MAX`: the target repairs its CRCs.
+fn raw_record(sequence: u64, unit: u64, payload_len: usize) -> Vec<u8> {
+    let mut record = encode_record(&JournalRecord {
+        sequence: 0,
+        unit_index: unit,
+        payload: (0..payload_len).map(|i| (i % 251) as u8).collect(),
+    })
+    .expect("a sample journal record");
+    record[4..12].copy_from_slice(&sequence.to_le_bytes());
+    record
 }
 
 fn journal_scan() -> Vec<(String, Vec<u8>)> {
+    use crate::journal::{
+        repair_records, Input, REPAIR_ALL, REQUIRED_BOUNDARY, SCANNER_READ_CHUNK,
+    };
+
     let (body, ends) = journal_records(10, 3);
+    let input = |body: &[u8]| Input::new(10, body.to_vec());
+    let durable = |body: &[u8], durable: usize| Input {
+        durable: durable as u32,
+        ..input(body)
+    };
     let mut zero_tail = body.clone();
     zero_tail.extend_from_slice(&[0; 64]);
     let mut damaged = body.clone();
     damaged[ends[0] + 40] ^= 0x01;
     let (gap, _) = journal_records(13, 1);
     let mut noise = Noise::new(0x0005_ca75);
-    vec![
-        ("valid-three-records".into(), scan_input(10, 0, &body)),
+    let boundary = |sequence: u64, durable_end: usize, back: u8| Input {
+        flags: 1 | REQUIRED_BOUNDARY,
+        boundary_record: (sequence - 10) as u8,
+        boundary_back: back,
+        ..durable(&body, durable_end)
+    };
+    // The sample records name units 30, 33 and 36 and carry 50 to 52 bytes.
+    let mut oversized = body.clone();
+    oversized.extend(raw_record(13, 0, 600));
+    let mut beyond_cap = raw_record(10, 0, 0);
+    beyond_cap[20..24].copy_from_slice(&(MAX_PAYLOAD + 1).to_le_bytes());
+    let header_crc = crc32fast::hash(&beyond_cap[..28]);
+    beyond_cap[28..32].copy_from_slice(&header_crc.to_le_bytes());
+    let at_maximum = |body: Vec<u8>| Input {
+        repair: REPAIR_ALL,
+        ..Input::new(u64::MAX, body)
+    };
+    // One payload one byte longer than the scanner's read chunk, under a
+    // geometry that allows it.
+    let mut long = raw_record(10, 1, SCANNER_READ_CHUNK + 1);
+    repair_records(&mut long, REPAIR_ALL);
+    let long_input = |body: &[u8]| Input {
+        flags: 2,
+        repair: REPAIR_ALL,
+        ..Input::new(10, body.to_vec())
+    };
+    let mut long_damaged = long.clone();
+    long_damaged[RECORD_HEADER_SIZE + SCANNER_READ_CHUNK] ^= 0x01;
+    let inputs = vec![
+        ("valid-three-records", input(&body)),
+        ("valid-three-records-durable", durable(&body, body.len())),
         (
-            "valid-three-records-durable".into(),
-            scan_input(10, durable_over(body.len() - 1, body.len()), &body),
+            "valid-three-records-checkpointed",
+            Input {
+                checkpoint: 2,
+                ..input(&body)
+            },
         ),
-        ("valid-zero-tail".into(), scan_input(10, 0, &zero_tail)),
+        ("valid-zero-tail", input(&zero_tail)),
+        ("refused-torn-tail", input(&body[..ends[2] - 5])),
         (
-            "refused-torn-tail".into(),
-            scan_input(10, 0, &body[..ends[2] - 5]),
-        ),
-        (
-            "refused-damage-in-durable-prefix".into(),
-            scan_input(10, durable_over(ends[0] + 40, damaged.len()), &damaged),
-        ),
-        (
-            "refused-sequence-gap".into(),
-            scan_input(10, 0, &[&body[..ends[1]], gap.as_slice()].concat()),
+            "refused-damage-in-durable-prefix",
+            durable(&damaged, damaged.len()),
         ),
         (
-            "noise-three-records".into(),
-            scan_input(10, 3, &noise.changed(&body, 0)),
+            "refused-sequence-gap",
+            input(&[&body[..ends[1]], gap.as_slice()].concat()),
         ),
-    ]
+        ("valid-required-boundary", boundary(11, ends[1], 0)),
+        (
+            "valid-required-boundary-before-the-mark",
+            boundary(11, ends[2], (ends[2] - ends[1]) as u8),
+        ),
+        (
+            "refused-required-boundary-misplaced",
+            boundary(11, ends[2], 0),
+        ),
+        (
+            "refused-required-boundary-missing",
+            boundary(15, ends[2], 0),
+        ),
+        (
+            "refused-unit-beyond-the-device",
+            Input {
+                units: 30 - 1,
+                ..input(&body)
+            },
+        ),
+        (
+            "refused-payload-beyond-the-ciphertext-size",
+            Input {
+                flags: 0,
+                repair: REPAIR_ALL,
+                ..input(&oversized)
+            },
+        ),
+        ("refused-payload-length-beyond-the-cap", input(&beyond_cap)),
+        (
+            "refused-sequence-at-the-maximum",
+            at_maximum(raw_record(u64::MAX, 1, 40)),
+        ),
+        (
+            "refused-record-after-the-maximum",
+            at_maximum([raw_record(u64::MAX, 1, 40), raw_record(0, 1, 40)].concat()),
+        ),
+        ("valid-payload-across-read-chunks", long_input(&long)),
+        (
+            "valid-payload-across-read-chunks-checkpointed",
+            Input {
+                checkpoint: 1,
+                ..long_input(&long)
+            },
+        ),
+        (
+            "refused-payload-across-read-chunks-torn",
+            Input {
+                repair: 0,
+                ..long_input(&long_damaged)
+            },
+        ),
+        (
+            "noise-three-records",
+            Input {
+                durable: 70,
+                ..input(&noise.changed(&body, 0))
+            },
+        ),
+    ];
+    inputs
+        .into_iter()
+        .map(|(name, input)| (name.into(), input.encode()))
+        .collect()
 }
 
 /// A local-provider volume: the smallest configuration that validates. The
@@ -371,13 +466,220 @@ max_ciphertext_size = 4384
 root = "/var/lib/maki/seed"
 "#;
 
+/// The volume section every configuration seed shares.
+const VOLUME_CONFIG: &str = r#"config_schema_version = 1
+
+[volume]
+name = "seed"
+max_virtual_size = "1GiB"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "64MiB"
+"#;
+
+/// What a remote provider declares: the contract the documented vendor
+/// sample (packaging/examples/postgres-prod.toml) declares.
+const REMOTE_CAPABILITIES: &str = r#"
+[crypto.capabilities]
+mode = "declared"
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+stateless = true
+retry_safe = true
+integrity = "contractual"
+context_binding = "contractual"
+replay_protection = "none"
+"#;
+
+/// A transport's TLS section (`transport` is `http`, `websocket` or
+/// `grpc`) holding `fields`. Validation opens a configured CA or certificate
+/// file, so a valid seed names none (the section is optional) and the TLS
+/// seeds are refused by rules that do not depend on the host's files.
+fn tls(transport: &str, fields: &str) -> String {
+    format!("\n[crypto.{transport}.tls]\n{fields}")
+}
+
+/// A client key, a credential reference, without its certificate.
+const CLIENT_KEY: &str = "client_key = { source = \"credential\", name = \"crypto-client-key\" }\n";
+
+/// One direction of the HTTP provider's batch mapping (`encrypt` or
+/// `decrypt`), as in the vendor sample.
+fn http_operation(operation: &str) -> String {
+    format!(
+        r#"
+[crypto.http.{operation}]
+method = "POST"
+path = "/v1/{operation}"
+
+[crypto.http.{operation}.headers]
+Authorization = {{ source = "credential", name = "crypto-token", format = "Bearer {{}}" }}
+
+[crypto.http.{operation}.body]
+type = "json"
+items_path = "/items"
+
+[crypto.http.{operation}.body.fields]
+"/volume" = {{ source = "volume_id" }}
+"/profile" = {{ source = "compatibility_id" }}
+"/format" = {{ source = "format_version" }}
+
+[crypto.http.{operation}.body.item_fields]
+"/unit" = {{ source = "unit_index" }}
+"/data" = {{ source = "payload", encoding = "base64" }}
+
+[crypto.http.{operation}.response]
+type = "json"
+items_path = "/items"
+item_index_path = "/unit"
+data_path = "/data"
+encoding = "base64"
+"#
+    )
+}
+
+/// The resource limits and batching of the vendor sample.
+const LIMITS: &str = r#"
+[crypto.batch]
+target_items = 64
+target_bytes = "256KiB"
+max_items = 128
+max_bytes = "1MiB"
+max_wait = "150us"
+
+[limits]
+max_active_callbacks = 64
+max_plaintext_bytes = "128MiB"
+max_ciphertext_bytes = "160MiB"
+max_pending_crypto_items = 4096
+max_pending_crypto_bytes = "128MiB"
+max_crypto_inflight_batches = 32
+max_crypto_inflight_bytes = "32MiB"
+max_inflight_per_endpoint = 8
+max_inflight_bytes_per_endpoint = "8MiB"
+max_journal_pending_bytes = "64MiB"
+"#;
+
+const BACKING: &str = r#"
+[backing]
+root = "/var/lib/maki/seed"
+"#;
+
+/// A remote-http volume with two endpoints, both mappings, the sample's
+/// limits and `tls`.
+fn remote_http(tls: &str) -> String {
+    format!(
+        r#"{VOLUME_CONFIG}
+[crypto]
+provider = "remote-http"
+crypto_compatibility_id = "vendor-profile-v1"
+availability_policy = "stall"
+{REMOTE_CAPABILITIES}
+[[crypto.http.endpoint]]
+name = "crypto-a"
+url = "https://crypto-a.internal"
+
+[[crypto.http.endpoint]]
+name = "crypto-b"
+url = "https://192.0.2.10:8443"
+{tls}{encrypt}{decrypt}{LIMITS}{BACKING}"#,
+        encrypt = http_operation("encrypt"),
+        decrypt = http_operation("decrypt"),
+    )
+}
+
+/// A remote-websocket volume with `tls`.
+fn remote_websocket(tls: &str) -> String {
+    format!(
+        r#"{VOLUME_CONFIG}
+[crypto]
+provider = "remote-websocket"
+crypto_compatibility_id = "vendor-profile-v1"
+{REMOTE_CAPABILITIES}
+[crypto.websocket]
+timeout = "5s"
+max_frame_bytes = "1MiB"
+
+[[crypto.websocket.endpoint]]
+name = "primary"
+url = "wss://crypto.example:8443"
+{tls}{BACKING}"#
+    )
+}
+
+/// A remote-grpc volume with a credential in its metadata, `encrypt_path`
+/// as its method path and `tls`.
+fn remote_grpc(encrypt_path: &str, tls: &str) -> String {
+    format!(
+        r#"{VOLUME_CONFIG}
+[crypto]
+provider = "remote-grpc"
+crypto_compatibility_id = "vendor-profile-v1"
+{REMOTE_CAPABILITIES}
+[crypto.grpc]
+timeout = "5s"
+max_message_bytes = "4MiB"
+encrypt_path = "{encrypt_path}"
+decrypt_path = "/maki.CryptoService/DecryptBatch"
+
+[crypto.grpc.metadata]
+authorization = {{ source = "credential", name = "crypto-token", format = "Bearer {{}}" }}
+
+[[crypto.grpc.endpoint]]
+name = "primary"
+url = "https://crypto.example:7443"
+{tls}{BACKING}"#
+    )
+}
+
+/// A gRPC method path of `len` bytes.
+fn method_path(len: usize) -> String {
+    format!("/{}", "a".repeat(len - 1))
+}
+
+/// The local-provider volume with rollback protection: `witness` is the
+/// section that selects its witness. The capacity (at most 1 GiB) must
+/// exceed the checkpoint and emergency reserves and hold the journal's
+/// bound after them, so all three are lowered.
+fn rollback(witness: &str) -> String {
+    format!(
+        "{LOCAL_CONFIG}checkpoint_reserve_bytes = \"256MiB\"\n\
+         journal_emergency_reserve_bytes = \"64MiB\"\n\
+         journal_segment_size = \"64MiB\"\n\
+         journal_max_bytes = \"512MiB\"\n\n\
+         [backing.rollback_protection]\ncapacity = \"1GiB\"\n{witness}"
+    )
+}
+
+/// A remote witness behind two frontends. Its TLS files must be absolute
+/// paths, which `Path::is_absolute` decides by the host's rules, so a Unix
+/// path is refused on Windows, where the replay runs too: every seed of it
+/// is refused on both, by a rule that does not depend on the host.
+fn remote_witness(storage_identity: &str, ca_file: &str) -> String {
+    rollback(&format!(
+        r#"
+[backing.rollback_protection.remote]
+addresses = ["192.0.2.10:9443", "192.0.2.11:9443"]
+{storage_identity}server_name = "witness.example.test"
+timeout_ms = 5000
+ca_file = "{ca_file}"
+client_cert_file = "/etc/maki/writer.cert.pem"
+client_key_file = "/etc/maki/witness/writer.key.pem"
+"#
+    ))
+}
+
 fn config_parse() -> Vec<(String, Vec<u8>)> {
     let literal_key = LOCAL_CONFIG.replace(
         r#"key = { source = "credential", name = "crypto-token" }"#,
         r#"key = "not-a-real-key""#,
     );
     let mut noise = Noise::new(0x00c0_f1a5);
-    vec![
+    let http = remote_http("");
+    let websocket = remote_websocket("");
+    let encrypt_path = "/maki.CryptoService/EncryptBatch";
+    let grpc = remote_grpc(encrypt_path, "");
+    let identity = "storage_identity = \"01234567-89ab-cdef-0123-456789abcdef\"\n";
+    let mut seeds = vec![
         ("valid-local-provider".into(), LOCAL_CONFIG.into()),
         (
             "refused-unknown-field".into(),
@@ -400,7 +702,91 @@ fn config_parse() -> Vec<(String, Vec<u8>)> {
             "noise-local-provider".into(),
             noise.changed(LOCAL_CONFIG.as_bytes(), 0),
         ),
-    ]
+        ("valid-remote-http".into(), http.clone().into()),
+        (
+            "refused-remote-http-without-decrypt".into(),
+            http.replace(&http_operation("decrypt"), "").into(),
+        ),
+        (
+            "refused-remote-http-literal-token".into(),
+            http.replacen(
+                r#"{ source = "credential", name = "crypto-token", format = "Bearer {}" }"#,
+                r#""Bearer not-a-real-token""#,
+                1,
+            )
+            .into(),
+        ),
+        (
+            "refused-remote-http-relative-ca-file".into(),
+            remote_http(&tls("http", "ca_file = \"crypto-ca.pem\"\n")).into(),
+        ),
+        (
+            "refused-remote-http-plain-endpoint-with-tls".into(),
+            remote_http(&tls("http", ""))
+                .replace("https://crypto-a.internal", "http://crypto-a.internal")
+                .into(),
+        ),
+        (
+            "noise-remote-http".into(),
+            noise.changed(http.as_bytes(), 0),
+        ),
+        ("valid-remote-websocket".into(), websocket.clone().into()),
+        (
+            "refused-remote-websocket-key-without-certificate".into(),
+            remote_websocket(&tls("websocket", CLIENT_KEY)).into(),
+        ),
+        (
+            "noise-remote-websocket".into(),
+            noise.changed(websocket.as_bytes(), 0),
+        ),
+        ("valid-remote-grpc".into(), grpc.clone().into()),
+        (
+            "refused-remote-grpc-method-path-with-fragment".into(),
+            remote_grpc("/maki.CryptoService/EncryptBatch#x", "").into(),
+        ),
+        (
+            "refused-remote-grpc-tls-server-name".into(),
+            remote_grpc(
+                encrypt_path,
+                &tls("grpc", "server_name = \"crypto.example\"\n"),
+            )
+            .into(),
+        ),
+        (
+            "noise-remote-grpc".into(),
+            noise.changed(grpc.as_bytes(), 0),
+        ),
+        (
+            "valid-local-witness".into(),
+            rollback("witness_root = \"/var/lib/maki-witness/seed\"\n").into(),
+        ),
+        (
+            "refused-local-witness-inside-the-root".into(),
+            rollback("witness_root = \"/var/lib/maki/seed/witness\"\n").into(),
+        ),
+        (
+            "refused-remote-witness-relative-ca-file".into(),
+            remote_witness(identity, "witness-ca.pem").into(),
+        ),
+        (
+            "refused-remote-witness-set-without-storage-identity".into(),
+            remote_witness("", "/etc/maki/witness-ca.pem").into(),
+        ),
+    ];
+    // The longest method path the gRPC client can send, and one byte more.
+    for (name, len) in [
+        (
+            "valid-remote-grpc-method-path-at-the-limit",
+            MAX_GRPC_METHOD_PATH_BYTES,
+        ),
+        (
+            "refused-remote-grpc-method-path-beyond-the-limit",
+            MAX_GRPC_METHOD_PATH_BYTES + 1,
+        ),
+    ] {
+        seeds.push((name.into(), remote_grpc(&method_path(len), "").into()));
+    }
+    seeds
 }
 
 fn endpoint_url() -> Vec<(String, Vec<u8>)> {

@@ -15,6 +15,9 @@
 pub mod check;
 pub mod engine;
 pub mod error;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod journal;
 pub mod logging;
 pub mod overlay;

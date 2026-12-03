@@ -1363,3 +1363,99 @@ pub(crate) fn check_metadata_generations(
     )?;
     store.check_metadata_generations()
 }
+
+/// The scanner's entry for the fuzz harness (`crate::fuzzing`): one segment,
+/// in a file that holds its header and body, scanned with the arguments
+/// `scan_journal_with_proof` passes for a segment.
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing {
+    use std::io;
+
+    use maki_backing::BackingFile;
+    use maki_format::journal::{SegmentHeader, SEGMENT_HEADER_SIZE};
+    use uuid::Uuid;
+
+    use super::scan::SegmentScanner;
+    use super::RecoveryError;
+    use crate::fuzzing::{Scanned, Segment};
+
+    /// A segment file the scanner may only read, and only within the file.
+    struct SegmentFile {
+        bytes: Vec<u8>,
+    }
+
+    impl BackingFile for SegmentFile {
+        fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            let bytes = usize::try_from(offset)
+                .ok()
+                .and_then(|start| self.bytes.get(start..start.checked_add(out.len())?))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the scanner read {} bytes at {offset} of a {}-byte segment",
+                        out.len(),
+                        self.bytes.len()
+                    )
+                });
+            out.copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn write_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+            panic!("the read-only scanner wrote to the segment")
+        }
+
+        fn set_len(&self, _: u64) -> io::Result<()> {
+            panic!("the read-only scanner truncated the segment")
+        }
+
+        fn len(&self) -> io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+
+        fn sync_data(&self) -> io::Result<()> {
+            panic!("the read-only scanner synced the segment")
+        }
+    }
+
+    pub(crate) fn scan_segment(segment: &Segment<'_>) -> Result<Scanned, RecoveryError> {
+        assert!(
+            segment.durable_len <= segment.body.len() as u64,
+            "recovery refuses a durable length beyond the segment before it scans"
+        );
+        let header: [u8; SEGMENT_HEADER_SIZE] = SegmentHeader {
+            segment_index: 0,
+            volume_uuid: Uuid::nil(),
+            base_sequence: segment.first_sequence,
+        }
+        .encode()
+        .try_into()
+        .expect("a segment header is SEGMENT_HEADER_SIZE bytes");
+        let mut bytes = Vec::with_capacity(SEGMENT_HEADER_SIZE + segment.body.len());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(segment.body);
+        let file = SegmentFile { bytes };
+        let mut replay = Vec::new();
+        let scanned = SegmentScanner {
+            file: &file,
+            header: &header,
+            body_len: segment.body.len() as u64,
+            first_sequence: segment.first_sequence,
+            durable_len: segment.durable_len,
+            required_boundary: segment.required_boundary,
+            geometry: segment.geometry,
+            checkpoint_sequence: segment.checkpoint_sequence,
+            name: "seg-0000000000000000",
+            progress: &|| {},
+        }
+        .scan(|record| {
+            replay.push(record);
+            Ok(())
+        })?;
+        Ok(Scanned {
+            record_count: scanned.record_count,
+            valid_body_bytes: scanned.valid_body_bytes,
+            outcome: scanned.outcome,
+            replay,
+        })
+    }
+}

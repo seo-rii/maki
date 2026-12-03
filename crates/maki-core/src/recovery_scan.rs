@@ -1,5 +1,6 @@
 //! Streaming counterpart of the format scanner's durable-prefix policy.
-//! Differential regressions keep its clean/torn/corrupt outcomes aligned.
+//! Differential regressions and the `journal_scan` fuzz target keep its
+//! clean/torn/corrupt outcomes aligned.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;

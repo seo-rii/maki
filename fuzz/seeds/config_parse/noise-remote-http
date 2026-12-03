@@ -1,0 +1,107 @@
+config_schema_version = 1
+
+[volume]
+name = "seed"
+max_virtual_size = "1GiB"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "64MiB"
+
+[crypto]
+provider = "remote-http"
+crypto_compatibility_id = "vendor-profile-v1"
+availability_policy = "stall"
+
+[crypto.capabilities]
+mode = "declared"
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+stateless = true
+retry_safe = true
+integrity = "contractual"
+context_binding = "contractual"
+replay_protection = "none"
+
+[[crypto.http.endpoint]]
+name = "crypto-a"
+url = "https://crypto-a.internal"
+
+[[crypto.http.endpoint]]
+name = "crypto-b"
+url = "https://192.0.2.10:8443"
+
+[crypto.http.encrypt]
+method = "POST"
+path = "/v1/encrypt"
+
+[crypto.http.encrypt.headers]
+Authorization = { source = "credential", name = "crypto-token", format = "Bearer {}" }
+
+[crypto.http.encrypt.body]
+type = "json"
+items_path = "/items"
+
+[crypto.http.encrypt.body.fields]
+"/volume" = { source = "volume_id" }
+"/profile" = { source = "compatibility_id" }
+"/format" = { source = "format_version" }
+
+[crypto.http.encrypt.body.item_fields]
+"/unit" = { source = "unit_index" }
+"/data" = { source = "payload", encoding = "base64" }
+
+[crypto.http.encrypt.response]
+type = "json"
+items_path = "/items"
+item_index_path = "/unit"
+data_path = "/data"
+encoding = "base64"
+
+[crypto.http.decrypt]
+method = "POST"
+path = "/v1/decrypt"
+
+[crypto.http.decrypt.headers]
+Authorization = { source = "credential", name = "crypto-token", format = "Bearer {}" }
+
+[crypto.http.decrypt.body]
+type = "json"
+items_path = "/items"
+
+[cryp”o.http.decrypt.body.fields]
+"/volume" = { source = "volume_id" }
+"/profile" = { source = "compatibility_id" }
+"/format" = { source = "format_version" }
+
+[crypto.http.decrypt.body.item_fields]
+"/unit" = { source = "unit_index" }
+"/data" = { source = "payload", encoding = "base64" }
+
+[crypto.http.decrypt.response]
+type = "json"
+items_path = "/items"
+item_index_path = "/unit"
+data_path = "/data"
+encoding = "base64"
+
+[crypto.batch]
+target_items = 64
+target_bytes = "256KiB"
+max_items = 128
+max_bytes = "1MiB"
+max_wait = "150us"
+
+[limits]
+max_active_callbacks = 64
+max_plaintext_bytes = "128MiB"
+max_ciphertext_bytes = "160MiB"
+max_pending_crypto_items = 4096
+max_pending_crypto_bytes = "128MiB"
+max_crypto_inflight_batches = 32
+max_crypto_inflight_bytes = "32MiB"
+max_inflight_per_endpoint = 8
+max_inflight_bytes_per_endpoint = "8MiB"
+max_journal_pending_bytes = "64MiB"
+
+[backing]
+root = "/var/lib/maki/seed"

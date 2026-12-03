@@ -16,6 +16,7 @@
 //! when that run ends so too, checks the process for leaks, and after 1,000
 //! such checks it stops looking for leaks per input.
 
+pub mod journal;
 #[cfg(target_os = "linux")]
 mod nbd;
 pub mod seeds;
@@ -30,7 +31,7 @@ use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
 use maki_format::config::{parse_config, parse_endpoint_url};
 use maki_format::durable_proof::DurableProof;
-use maki_format::journal::{scan_segment_bounded, DurableMark, ScanOutcome, SegmentHeader};
+use maki_format::journal::{DurableMark, SegmentHeader};
 use maki_format::slot::SlotHeader;
 use maki_format::superblock::{Superblock, VolumeSuperblock};
 use maki_privileged::probe::{
@@ -300,26 +301,12 @@ pub fn format_records(data: &[u8]) -> bool {
     }
 }
 
-/// The journal segment scanner. On any input it must terminate with a
-/// classification (Clean / TornTail / Corrupt) and never panic, over-read,
-/// or loop. The leading bytes seed the base sequence and the durable-length
-/// hint the scanner uses to tell durable corruption from a torn tail. An
-/// input is accepted when the segment scans clean.
+/// The journal segment scanner recovery uses, checked against the format
+/// crate's ([`journal`]). Panics where the two disagree beyond the
+/// streaming scanner's own rules; accepts an input when the segment scans
+/// clean.
 pub fn journal_scan(data: &[u8]) -> bool {
-    if data.len() < 9 {
-        return false;
-    }
-    let first_sequence = u64::from_le_bytes(data[0..8].try_into().unwrap());
-    let knob = data[8];
-    let buf = &data[9..];
-    let durable_len = if knob & 1 == 0 {
-        None
-    } else {
-        // A durable prefix anywhere in [0, buf.len()].
-        Some((knob as usize).wrapping_mul(7) % (buf.len() + 1))
-    };
-    let (_, outcome) = scan_segment_bounded(buf, first_sequence, durable_len);
-    outcome == ScanOutcome::Clean
+    journal::scan(data)
 }
 
 /// TOML config parsing, validation, and geometry derivation. Any input must
