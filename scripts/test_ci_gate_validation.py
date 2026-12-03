@@ -4,9 +4,9 @@ build, the native suites and the RPM in a RHEL 9 userspace, the kernel
 lifecycle job a whole attachment and the documented quick start on the
 runner's kernel, the booted-host jobs the guides and the privileged runner in
 booted Debian 12 and EL9 guests, the fuzz job every fuzz target from its
-committed seeds, the big-endian job the replay of those seeds on s390x, and
-the fuzz qualification workflow the CPU-hours of SPEC §56 per target,
-recorded."""
+committed seeds, the big-endian job the replay of those seeds on s390x, the
+fuzz qualification workflow the CPU-hours of SPEC §56 per target, recorded,
+and the workspace manifest the baseline toolchain the jobs pin."""
 
 import fnmatch
 import importlib.util
@@ -179,6 +179,43 @@ class ReleaseGateContract(unittest.TestCase):
         ])
         gate = ETCD_GATE.read_text()
         self.assertGreaterEqual(gate.count("#[ignore = \"requires verified MAKI_ETCD_BIN"), 2)
+
+
+class WorkspaceRustVersion(unittest.TestCase):
+    """The workspace declares the baseline toolchain the jobs pin, so an older
+    Cargo refuses the build in one line and Clippy's `incompatible_msrv`
+    reports, on a newer stable, a standard library API the baseline lacks."""
+
+    @staticmethod
+    def manifest():
+        import tomllib
+        return tomllib.loads((ROOT / "Cargo.toml").read_text())
+
+    def test_every_pinned_baseline_toolchain_is_the_workspace_rust_version(self):
+        declared = self.manifest()["workspace"]["package"].get("rust-version")
+        self.assertIsNotNone(declared, "[workspace.package] declares no rust-version")
+        pins = []
+        for workflow in (WORKFLOW, ROOT / ".github" / "workflows" / "release.yml"):
+            for line in workflow.read_text().splitlines():
+                match = re.fullmatch(r"\s+toolchain: (\S+)", line)
+                if match and match.group(1) != "stable" \
+                        and not match.group(1).startswith("nightly-"):
+                    pins.append((workflow.name, match.group(1)))
+        self.assertGreater(len(pins), 0)
+        for workflow, pin in pins:
+            with self.subTest(workflow=workflow):
+                self.assertEqual(pin, declared)
+
+    def test_every_member_inherits_the_rust_version_and_is_not_published(self):
+        import tomllib
+        members = self.manifest()["workspace"]["members"]
+        self.assertGreater(len(members), 0)
+        for member in members:
+            with self.subTest(member=member):
+                package = tomllib.loads((ROOT / member / "Cargo.toml").read_text())["package"]
+                for key in ("version", "edition", "license", "authors", "rust-version"):
+                    self.assertEqual(package.get(key), {"workspace": True}, key)
+                self.assertIs(package.get("publish"), False)
 
 
 class PythonSuites(unittest.TestCase):

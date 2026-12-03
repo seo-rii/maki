@@ -427,3 +427,180 @@ async fn queued_singleton_waits_only_the_remaining_original_window() {
     );
     assert_eq!(third.await.unwrap().unwrap(), vec![20]);
 }
+
+/// Groups that queued behind a full lane past their `max_wait` join one
+/// batch once a slot frees: an expired deadline ends only the waiting for
+/// new arrivals, not the merge of groups the lane already holds.
+async fn assert_expired_backlog_coalesces(decrypt: bool) {
+    let clock = Arc::new(ManualClock::new());
+    let provider = Provider::new(None);
+    let scheduler = Arc::new(BatchScheduler::with_unit_size(
+        provider.clone(),
+        SchedulerConfig {
+            target_items: 3,
+            target_bytes: (3 * UNIT) as u64,
+            ..config()
+        },
+        clock.clone(),
+        UNIT as u32,
+    ));
+    // Unit 0 blocks the provider, so this call holds the only lane slot.
+    let blocked = request(&scheduler, context(), 0, 3, decrypt);
+    settle().await;
+    assert_eq!(provider.calls(), vec![vec![0, 1, 2]]);
+    // At its target: formed at once, then waits for the slot.
+    let full = request(&scheduler, context(), 5, 3, decrypt);
+    settle().await;
+    let mut singletons = Vec::new();
+    for start in [10, 20, 30] {
+        singletons.push(request(&scheduler, context(), start, 1, decrypt));
+        settle().await;
+    }
+    clock.advance(MAX_WAIT * 3);
+    settle().await;
+    assert_eq!(provider.calls().len(), 1);
+
+    provider.release.notify_one();
+    settle().await;
+    assert_eq!(blocked.await.unwrap().unwrap(), vec![0, 1, 2]);
+    assert_eq!(full.await.unwrap().unwrap(), vec![5, 6, 7]);
+    for (caller, start) in singletons.into_iter().zip([10, 20, 30]) {
+        assert!(caller.is_finished(), "expired groups dispatch at once");
+        assert_eq!(caller.await.unwrap().unwrap(), vec![start]);
+    }
+    assert_eq!(
+        provider.calls(),
+        vec![vec![0, 1, 2], vec![5, 6, 7], vec![10, 20, 30]],
+        "compatible expired groups already queued share one provider call"
+    );
+    assert_eq!(scheduler.stats().pending_items(), 0);
+}
+
+#[tokio::test]
+async fn encrypt_expired_queued_groups_share_one_call() {
+    assert_expired_backlog_coalesces(false).await;
+}
+
+#[tokio::test]
+async fn decrypt_expired_queued_groups_share_one_call() {
+    assert_expired_backlog_coalesces(true).await;
+}
+
+#[tokio::test]
+async fn expired_queued_groups_stop_at_the_target() {
+    let clock = Arc::new(ManualClock::new());
+    let provider = Provider::new(None);
+    let scheduler = Arc::new(BatchScheduler::new(
+        provider.clone(),
+        SchedulerConfig {
+            target_items: 3,
+            target_bytes: (3 * UNIT) as u64,
+            ..config()
+        },
+        clock.clone(),
+    ));
+    let blocked = request(&scheduler, context(), 0, 3, false);
+    settle().await;
+    // Formed below its target; the window ends while it waits for the slot.
+    let formed = request(&scheduler, context(), 5, 1, false);
+    settle().await;
+    clock.advance(MAX_WAIT);
+    settle().await;
+    let mut queued = Vec::new();
+    for start in [10, 20, 30, 40] {
+        queued.push(request(&scheduler, context(), start, 1, false));
+        settle().await;
+    }
+    clock.advance(MAX_WAIT);
+    provider.release.notify_one();
+    settle().await;
+    assert_eq!(blocked.await.unwrap().unwrap(), vec![0, 1, 2]);
+    assert_eq!(formed.await.unwrap().unwrap(), vec![5]);
+    for (caller, start) in queued.into_iter().zip([10, 20, 30, 40]) {
+        assert!(caller.is_finished(), "expired groups dispatch at once");
+        assert_eq!(caller.await.unwrap().unwrap(), vec![start]);
+    }
+    assert_eq!(
+        provider.calls(),
+        vec![vec![0, 1, 2], vec![5], vec![10, 20, 30], vec![40]]
+    );
+}
+
+#[tokio::test]
+async fn expired_queued_group_does_not_join_a_duplicate_unit() {
+    let clock = Arc::new(ManualClock::new());
+    let provider = Provider::new(None);
+    let scheduler = Arc::new(BatchScheduler::new(
+        provider.clone(),
+        SchedulerConfig {
+            target_items: 3,
+            target_bytes: (3 * UNIT) as u64,
+            ..config()
+        },
+        clock.clone(),
+    ));
+    let blocked = request(&scheduler, context(), 0, 3, false);
+    settle().await;
+    let full = request(&scheduler, context(), 5, 3, false);
+    settle().await;
+    let mut queued = Vec::new();
+    for start in [10, 10, 20] {
+        queued.push(request(&scheduler, context(), start, 1, false));
+        settle().await;
+    }
+    clock.advance(MAX_WAIT);
+    provider.release.notify_one();
+    settle().await;
+    assert_eq!(blocked.await.unwrap().unwrap(), vec![0, 1, 2]);
+    assert_eq!(full.await.unwrap().unwrap(), vec![5, 6, 7]);
+    for (caller, start) in queued.into_iter().zip([10, 10, 20]) {
+        assert!(caller.is_finished(), "expired groups dispatch at once");
+        assert_eq!(caller.await.unwrap().unwrap(), vec![start]);
+    }
+    assert_eq!(
+        provider.calls(),
+        vec![vec![0, 1, 2], vec![5, 6, 7], vec![10], vec![10, 20]]
+    );
+}
+
+/// Groups that have arrived but that the lane has not read yet join an
+/// expired batch too: a lane that takes a freed slot before it reads its
+/// inbox must not dispatch the expired group alone and leave them for the
+/// next call.
+#[tokio::test]
+async fn expired_group_takes_arrivals_the_lane_has_not_read() {
+    let clock = Arc::new(ManualClock::new());
+    let provider = Provider::new(None);
+    let scheduler = Arc::new(BatchScheduler::new(
+        provider.clone(),
+        SchedulerConfig {
+            target_items: 3,
+            target_bytes: (3 * UNIT) as u64,
+            ..config()
+        },
+        clock.clone(),
+    ));
+    let blocked = request(&scheduler, context(), 0, 3, false);
+    settle().await;
+    let full = request(&scheduler, context(), 5, 3, false);
+    settle().await;
+    let expired = request(&scheduler, context(), 10, 1, false);
+    settle().await;
+    clock.advance(MAX_WAIT);
+    // Both arrive in the same turn as the release: the lane takes the freed
+    // slot first and finds them still in its inbox.
+    let arrivals = [20, 30].map(|start| request(&scheduler, context(), start, 1, false));
+    provider.release.notify_one();
+    settle().await;
+    assert_eq!(blocked.await.unwrap().unwrap(), vec![0, 1, 2]);
+    assert_eq!(full.await.unwrap().unwrap(), vec![5, 6, 7]);
+    assert_eq!(expired.await.unwrap().unwrap(), vec![10]);
+    for (caller, start) in arrivals.into_iter().zip([20, 30]) {
+        assert!(caller.is_finished(), "they joined the expired batch");
+        assert_eq!(caller.await.unwrap().unwrap(), vec![start]);
+    }
+    assert_eq!(
+        provider.calls(),
+        vec![vec![0, 1, 2], vec![5, 6, 7], vec![10, 20, 30]]
+    );
+}

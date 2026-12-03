@@ -55,16 +55,52 @@ fn a_blank_credential_file_fails_closed() {
     }
 }
 
+/// Marks the copy of this test binary that runs [`BLANK_ENVIRONMENT_CHILD`]
+/// with the blank variables set.
+const BLANK_ENVIRONMENT: &str = "MAKI_REVIEW_BLANK_ENVIRONMENT_CHILD";
+const BLANK_ENVIRONMENT_CHILD: &str = "child_refuses_blank_environment_credentials";
+
+fn blank_variable(index: usize) -> String {
+    format!("MAKI_CREDENTIAL_REVIEW_BLANK_ENV_{index}")
+}
+
+/// Runs only in the copy of this binary that the test below starts, whose
+/// environment holds the blank variables from its start: setting them here
+/// would change the environment of a process whose other tests run
+/// meanwhile.
 #[test]
-fn a_blank_environment_credential_fails_closed() {
+fn child_refuses_blank_environment_credentials() {
+    if std::env::var_os(BLANK_ENVIRONMENT).is_none() {
+        return;
+    }
     for (index, content) in BLANK.iter().enumerate() {
         let name = format!("review-blank-env-{index}");
-        let var = format!("MAKI_CREDENTIAL_REVIEW_BLANK_ENV_{index}");
-        std::env::set_var(&var, std::str::from_utf8(content).unwrap());
+        assert_eq!(
+            std::env::var(blank_variable(index)).unwrap().as_bytes(),
+            *content
+        );
         assert_refused("load_text", &name, EnvKeySource.load_text(&name));
         assert_refused("load", &name, EnvKeySource.load(&name));
-        std::env::remove_var(&var);
     }
+}
+
+#[test]
+fn a_blank_environment_credential_fails_closed() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", BLANK_ENVIRONMENT_CHILD, "--test-threads=1"])
+        .env(BLANK_ENVIRONMENT, "1");
+    for (index, content) in BLANK.iter().enumerate() {
+        child.env(blank_variable(index), std::str::from_utf8(content).unwrap());
+    }
+    let output = child.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains(&format!("test {BLANK_ENVIRONMENT_CHILD} ... ok")),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

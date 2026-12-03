@@ -110,8 +110,9 @@ The full index is [`docs/README.md`](docs/README.md).
 
 ## Development
 
-The Rust workspace builds on Linux, macOS and Windows; the nbdkit plugin and
-the privileged helper are Linux-only.
+CI builds and tests the Rust workspace on Linux and Windows; the nbdkit plugin
+and the privileged helper are Linux-only. Nothing is built or tested on macOS:
+its portable crates are expected to build there, but no run has shown it.
 
 ```bash
 cargo fmt --all --check

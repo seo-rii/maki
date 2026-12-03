@@ -82,6 +82,40 @@ fn v2_empty_ciphertext_keeps_legacy_slot_semantics_across_checkpoint() {
     assert_eq!(recovered.read_ct(0).unwrap(), Some((1, Vec::new())));
 }
 
+/// On a v3 volume a zero-length record is a discard to every reader, so an
+/// empty ciphertext is refused before anything is reserved or journaled:
+/// a caller that means a discard uses `discard_ct`, which creates no shard
+/// for a unit that is already zero.
+#[test]
+fn v3_empty_ciphertext_is_refused_without_reserving_storage() {
+    let backing = Arc::new(MemBacking::new());
+    create_volume_with_discard(backing.as_ref(), superblock(0xe048)).unwrap();
+    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    assert!(volume.supports_discard());
+
+    let error = volume.write_ct(0, &[], true).unwrap_err();
+    assert!(
+        matches!(error, maki_core::CoreError::Invalid(_)),
+        "{error:?}"
+    );
+    let error = volume.reserve_writes(&[(0, 0)]).unwrap_err();
+    assert!(
+        matches!(error, maki_core::CoreError::Invalid(_)),
+        "{error:?}"
+    );
+    assert!(
+        volume.is_pristine(),
+        "a refused empty write touched storage"
+    );
+    assert!(!backing.exists(&layout::shard_data(0)).unwrap());
+    assert!(!backing.exists(&layout::shard_alloc_a(0)).unwrap());
+    drop(volume);
+
+    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
+    assert!(recovered.is_pristine());
+    assert!(recovered.read_ct(0).unwrap().is_none());
+}
+
 /// Slots are punched only after the checkpoint is published (R5-008): a
 /// failed punch completes the checkpoint and leaves the release to the
 /// reclamation scan, which a later checkpoint runs.

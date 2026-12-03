@@ -915,6 +915,56 @@ async fn scheduler_callers_resent_alone_report_their_own_dispatch() {
     assert_eq!(scheduler.stats().deadline_exceeded_total(), 2);
 }
 
+/// The coalesced batch fails on the first endpoint with a throttle, fails
+/// over and is rejected as a request by the second, so each request is
+/// re-sent alone. The lane has one slot: the first re-send hangs in it and
+/// the second still waits for the slot at the callers' deadline. That
+/// caller's batch call has ended and no re-send of its own has started, so
+/// no RPC batch of its request is in progress: it leaves with the deadline
+/// error, not with the throttle the ended batch call had seen.
+#[tokio::test]
+async fn a_scheduler_caller_whose_resend_waits_for_a_slot_reports_no_endpoint_error() {
+    let clock = Arc::new(ManualClock::new());
+    let first = scripted(FakeCryptoProvider::new(UNIT), vec![Step::Fail, Step::Hang]);
+    let second = scripted(FakeCryptoProvider::new(UNIT), vec![Step::Reject]);
+    let set = set_of(
+        vec![("first", first.clone()), ("second", second.clone())],
+        cfg(),
+        clock.clone(),
+    );
+    let scheduler = Arc::new(BatchScheduler::new(
+        set.clone(),
+        SchedulerConfig {
+            target_items: 8,
+            max_wait: Duration::from_millis(40),
+            max_inflight_batches: 1,
+            ..SchedulerConfig::default()
+        },
+        clock.clone(),
+    ));
+    let callers = [
+        spawn_encrypt(scheduler.clone(), COMPAT, 1, UNIT),
+        spawn_encrypt(scheduler.clone(), COMPAT, 2, UNIT),
+    ];
+    settle().await;
+    clock.advance(Duration::from_millis(40));
+    settle().await;
+    assert_eq!(first.steps_left(), 0, "the first re-send is not in flight");
+    assert_eq!(second.steps_left(), 0, "the batch did not fail over");
+    assert_eq!(scheduler.stats().coalesced_batches_total(), 1);
+    assert_eq!(
+        scheduler.stats().batches_total(),
+        2,
+        "the second re-send must still wait for the lane's slot"
+    );
+    clock.advance(DEADLINE - Duration::from_millis(40));
+    settle().await;
+    for caller in callers {
+        assert_deadline_error(finished(caller).await);
+    }
+    assert_eq!(scheduler.stats().deadline_exceeded_total(), 2);
+}
+
 // ---------- nested sets ----------
 
 /// An inner set used as one peer of an outer set, with its own short

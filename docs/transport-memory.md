@@ -98,7 +98,9 @@ behavior, number validation and recursion limits are unchanged.
 Request mapping keys, credential-value strings and combined identity PEMs still
 have zeroizing ownership without per-allocation page locks. The HTTP provider
 splits a combined identity PEM itself and erases a decoded private key that
-rustls does not take. Plain source configuration strings, the PEM decoder's
+rustls does not take; it releases and erases the identity PEM once its client
+is built, while rustls keeps the decoded key in the client's configuration for
+the life of the provider. Plain source configuration strings, the PEM decoder's
 scratch buffer and copies made inside reqwest, hyper, rustls or the kernel
 remain separate owners. The pinned parser and TLS patches described below
 extend erasure to their application-data heap buffers, including unfinished
@@ -291,6 +293,21 @@ caller's plaintext into a guarded working buffer and encrypts in place, so no
 unlocked copy of the plaintext exists at any point. `local-aes-xts` follows
 the same pattern. The earlier implementation used the allocating AEAD API,
 which decrypted into an ordinary vector and wrapped it afterwards.
+
+The encryption working buffer (the GCM-SIV frame, the XTS working copy) holds
+secret bytes for one cipher pass only, and the ciphertext is copied out of it.
+Each provider keeps these buffers in a `maki_crypto::secret::ScratchPool`: a
+buffer is erased when its unit is done and handed to the next unit, so a warm
+provider makes no `mlock`/`munlock` call, and takes no process-wide page-lock
+registry lock, per encrypted unit. Only buffers whose lock succeeded are kept,
+at most one per available CPU (64 at most) for each provider, so they add up to
+that many frames of locked memory while idle; they are unlocked when the
+provider is dropped. A buffer whose lock failed is dropped as before, so the
+next unit tries again. Decryption output and the engine's own plaintext buffers
+outlive the provider call and are still locked and unlocked one by one;
+`maki_crypto::secret::page_lock_attempts()` counts every lock attempted, and
+`review_scratch_page_locks.rs` (maki-crypto-local) requires a warm provider's
+encryption to attempt none.
 
 Before an encrypt result is accepted, the caller searches it for its own
 plaintext (`CheckedProvider`, each `EndpointSet` endpoint and the self-test).

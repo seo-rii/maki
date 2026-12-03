@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 [dependencies]
 maki-crypto.workspace = true
-thiserror.workspace = true
 async-trait.workspace = true
 zeroize.workspace = true
-uuid.workspace = true
 rand.workspace = true
 aes-gcm-siv = "0.11"
 aes = { version = "0.8", features = ["zeroize"] }
@@ -23,3 +23,4 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile.workspace = true
+uuid.workspace = true

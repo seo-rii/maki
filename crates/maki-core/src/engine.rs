@@ -2,11 +2,13 @@
 //! ciphertext volume (SPEC §23 write path, §28 per-unit concurrency, §46).
 //!
 //! - Reads take a consistent per-unit ciphertext snapshot (shared volume
-//!   lock), decrypt in one batch, and never require unit locks: a racing
-//!   read sees a unit's old or new content, never a mix.
+//!   lock), decrypt in provider-sized batches run concurrently, and never
+//!   require unit locks: a racing read sees a unit's old or new content,
+//!   never a mix.
 //! - Writes lock their units in ascending order (no deadlocks), perform
-//!   read-modify-write for partial units, encrypt as one batch *outside* the
-//!   volume lock, then append + publish under the exclusive volume lock.
+//!   read-modify-write for partial units, encrypt in provider-sized batches
+//!   run concurrently *outside* the volume lock, then append + publish under
+//!   the exclusive volume lock.
 //! - FUA syncs after all of the request's records are appended (SPEC §24);
 //!   FLUSH is the journal barrier (SPEC §25).
 //! - Attach refuses crypto-profile mismatches and providers whose contract
@@ -42,10 +44,9 @@ use maki_crypto::{
     CiphertextUnit, Clock, CryptoContext, CryptoError, CryptoProvider, ErrorClass, PlaintextUnit,
     SecretBuffer, SystemClock,
 };
-use maki_format::ab::AbStore;
-use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::canary::{canary_plaintext, key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::geometry::Geometry;
-use maki_format::{layout, FormatError};
+use maki_format::FormatError;
 
 use crate::error::CoreError;
 use crate::recovery::RecoveryError;
@@ -685,14 +686,16 @@ impl Engine {
                 geometry.num_units()
             )));
         }
-        // The NBD adapter advertises and enforces this size, so a bound that is
-        // not a block multiple would make every large request fail as
-        // misaligned instead of being served.
+        // Every request is charged whole crypto units, so a budget below one
+        // unit could admit no request at all.
         if options.limits.max_plaintext_bytes < u64::from(geometry.crypto_unit_size) {
             return Err(AttachError::Config(
                 "max_plaintext_bytes must hold at least one crypto unit".into(),
             ));
         }
+        // The NBD adapter advertises and enforces this size, so a bound that is
+        // not a block multiple would make every large request fail as
+        // misaligned instead of being served.
         let block = geometry.device_block_size as u64;
         if options.limits.max_request_bytes == 0
             || !options.limits.max_request_bytes.is_multiple_of(block)
@@ -1689,10 +1692,10 @@ impl Engine {
             .try_enter()
     }
 
-    /// Hot-resize the plaintext read cache (SPEC §20; 0 disables).
-    /// Resize the plaintext read cache. Returns `false` when the engine runs
-    /// without a cache (`cache.mode = off`): there is nothing to apply, and
-    /// a caller must not report the change as applied (O-09).
+    /// Hot-resize the plaintext read cache (SPEC §20; 0 disables). Returns
+    /// `false` when the engine runs without a cache (`cache.mode = off`):
+    /// there is nothing to apply, and a caller must not report the change as
+    /// applied (O-09).
     pub fn resize_cache(&self, max_bytes: u64) -> bool {
         self.configure_cache(max_bytes, None)
     }
@@ -2435,10 +2438,10 @@ pub async fn verify_key_canary(
     let superblock = volume.superblock().clone();
     let unit_size = superblock.geometry.crypto_unit_size as usize;
     let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
-    let loading = volume.clone();
-    let existing = storage_task(move || {
-        AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B)
-            .load::<KeyCanary>(loading.backing().as_ref())
+    let canary_ab = key_canary_store(&superblock.geometry);
+    let existing = storage_task({
+        let loading = volume.clone();
+        move || canary_ab.load::<KeyCanary>(loading.backing().as_ref())
     })
     .await??;
 
@@ -2559,7 +2562,7 @@ pub async fn verify_key_canary(
 async fn persist_key_canary(volume: Arc<Volume>, mut record: KeyCanary) -> Result<(), AttachError> {
     storage_task(move || {
         let backing = volume.backing();
-        let ab = AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B);
+        let ab = key_canary_store(&volume.superblock().geometry);
         ab.store(backing.as_ref(), &mut record)?;
         ab.store(backing.as_ref(), &mut record)?;
         backing.sync_dir("")?;

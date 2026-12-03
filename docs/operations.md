@@ -277,7 +277,8 @@ like recovery, it bounds each journal segment file by the largest file a
 writer can produce under any valid `journal_segment_size` (at most 1 GiB), so
 segments written before the setting was lowered stay readable. Its
 `--journal-segment-size` flag is still accepted, but no value within that
-limit changes the verdict.
+limit changes the verdict; a value outside 1 byte to 1 GiB, which would lift
+the bound, is refused as invalid usage (status 2).
 
 A deep check that runs to its end states one of three verdicts as an
 `info: deep check verdict:` line, printed before any `warning:` and `ERROR:`
@@ -523,6 +524,24 @@ be distinguished in sysfs; do not use one for swap.
 Keep swap and its dependency topology fixed while the attachment is running;
 this is an attach-time check, not a watcher of privileged device changes.
 
+## Hibernation
+
+Suspend to disk writes all of memory to the hibernation image, Maki's locked
+secret buffers and key material included. Maki does not check whether the
+host can hibernate (SPEC §36): disable it on every host that runs a volume.
+Boot with the kernel parameter `nohibernate` (`/sys/power/state` then no
+longer lists `disk`), or mask systemd's hibernation targets:
+
+```bash
+systemctl mask hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+```
+
+The kernel writes its hibernation image to a swap device, so a host whose
+swap passes the [swap dependency checks](#swap-dependency-checks) writes no
+plaintext image there; those checks run only with
+`security.require_secure_swap_policy` and only at attach, and they do not
+replace disabling hibernation.
+
 ## Key binding at first attach
 
 The first attach of a freshly created volume binds the configured provider and
@@ -556,7 +575,9 @@ Consequences for operations:
   the volume detached.
 - A volume written before canaries existed is bound on its next attach after
   one existing unit is decrypted with an integrity-capable provider
-  (`local-aes-gcm-siv`, or a remote provider declaring integrity). Such a
+  (`local-aes-gcm-siv`, or a remote provider declaring integrity); damaged
+  slots, which read EIO, are passed over for the first one that reads, with a
+  warning counting them. Such a
   volume cannot be attached with `local-aes-xts` until it has a canary.
 
 ## Run nbdkit
@@ -609,7 +630,7 @@ Events that matter operationally:
 | Level | Event |
 |---|---|
 | `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary; `maki-attach` rollback halted (attach record kept) |
-| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; allocation map repaired from slot headers; adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
+| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
 | `DEBUG` | free-space query failures, control session lifecycle |
 
@@ -1661,7 +1682,11 @@ root.
 Removing the package (`apt remove maki`) is refused by its `prerm` while any
 trusted attachment record exists or a `maki@`, `maki-attach@`,
 `maki-recover@` or `maki-workload@` unit is active: the helper being removed is what the
-lifecycle needs to detach. A failed `systemctl` query refuses the removal too. Drain and deactivate every volume first. Upgrades
+lifecycle needs to detach. A failed `systemctl` query refuses the removal too.
+Stop each volume's `maki-workload@<volume>.target` first and wait for its
+units to become inactive, as in the [planned stop](#privileged-helper). Do not
+drain before the unmount: the target stop unmounts while the daemon still
+accepts I/O, and daemon shutdown performs the final drain. Upgrades
 are not blocked and no maintainer script starts, stops or restarts a service
 ([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)).
 On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
@@ -1811,9 +1836,9 @@ calls.
   their proof publication succeeds. See [durability ordering and limits](durable-recovery.md).
 - A journal write that fails part-way leaves no torn bytes behind: the
   segment is truncated back to its last record before anything is appended
-  or the segment is sealed, and the cleanup stays pending until that
-  truncation is synced; while the truncation itself fails, writes and
-  barriers fail.
+  or the segment is sealed, and the segment is sealed only once a sync
+  covering that truncation has succeeded; while the truncation itself
+  fails, writes and barriers fail.
 - The NBD plugin advertises `nbd.minimum_io`, `preferred_io` and
   `maximum_io` through nbdkit's block-size negotiation. It refuses a
   misaligned or out-of-range request (EINVAL) before any plaintext is copied,

@@ -40,25 +40,13 @@ enum ConnectionFailure {
 
 impl ConnectionFailure {
     fn classify(error: &(dyn std::error::Error + 'static)) -> Self {
-        if error
-            .downcast_ref::<rustls::Error>()
-            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure)
-        {
-            return Self::Tls;
+        // The typed rustls error, inside an io::Error too; never classify by
+        // parsing an untrusted error message.
+        if maki_crypto::tls_trust::endpoint_tls_error(error).is_some() {
+            Self::Tls
+        } else {
+            Self::Transport
         }
-        // io::Error can hide the typed rustls error in get_ref() rather than
-        // exposing it directly through Error::source(). Inspect both wrapper
-        // forms; never classify by parsing an untrusted error message.
-        if let Some(inner) = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-        {
-            return Self::classify(inner);
-        }
-        error
-            .source()
-            .map(Self::classify)
-            .unwrap_or(Self::Transport)
     }
 
     fn into_crypto_error(self) -> CryptoError {

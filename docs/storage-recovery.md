@@ -5,12 +5,16 @@ the NBD backend has disappeared. It never disconnects an active NBD backend,
 starts a database, repairs a filesystem, or declares database recovery complete.
 Use normal `detach` while the recorded backend is still connected.
 
+Run every command on this page as root, in the host mount namespace. A
+`cleanup` or `recover` `--plan` changes nothing, but it still reads the attach
+configuration, which only root can open below `/etc/maki/attach`.
+
 The packaged services call the convergent selector instead of choosing those
 paths themselves:
 
 ```sh
 maki-attach cleanup --volume pg --config /etc/maki/attach/pg.toml --plan
-sudo maki-attach cleanup --volume pg --config /etc/maki/attach/pg.toml
+maki-attach cleanup --volume pg --config /etc/maki/attach/pg.toml
 ```
 
 Under the attach lock, `cleanup` treats a missing trusted record as success,
@@ -53,7 +57,7 @@ Use the same root-controlled attachment configuration as the original attach:
 
 ```sh
 maki-attach recover --volume pg --config /etc/maki/attach/pg.toml --plan
-sudo maki-attach recover --volume pg --config /etc/maki/attach/pg.toml
+maki-attach recover --volume pg --config /etc/maki/attach/pg.toml
 ```
 
 The plan lists conditional cleanup steps. Execution requires a trusted attach
@@ -204,7 +208,7 @@ root-controlled configuration as attach:
 
 ```sh
 maki-attach verify --volume pg --config /etc/maki/attach/pg.toml --plan
-sudo maki-attach verify --volume pg --config /etc/maki/attach/pg.toml
+maki-attach verify --volume pg --config /etc/maki/attach/pg.toml
 ```
 
 `--plan` prints the required checks only. It does not read the configuration
