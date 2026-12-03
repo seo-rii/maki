@@ -174,7 +174,7 @@ impl CheckpointSlotPlan {
         };
         // Header and payload are journal-protected until the shard barrier;
         // keeping them separate avoids a second ciphertext-sized allocation.
-        target.data.write_at(target.offset, &header.encode())?;
+        target.data.write_at(target.offset, &header.try_encode()?)?;
         target.data.write_at(target.offset + 64, ciphertext)?;
         Ok(())
     }
@@ -1332,7 +1332,7 @@ impl SlotStore {
         };
         let shard = self.shards.get_mut(&shard_idx).unwrap();
         let offset = self.geometry.slot_offset(in_shard);
-        shard.data.write_at(offset, &header.encode())?;
+        shard.data.write_at(offset, &header.try_encode()?)?;
         shard.data.write_at(offset + 64, ciphertext)?;
         if self.discard_enabled {
             self.set_discarded(unit, false)?;

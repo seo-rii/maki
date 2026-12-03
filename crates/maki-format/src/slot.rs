@@ -16,7 +16,20 @@ pub struct SlotHeader {
 }
 
 impl SlotHeader {
+    /// Encode a header whose write sequence is known to be positive.
+    ///
+    /// # Panics
+    /// Panics on a zero write sequence. Use `try_encode` for unvalidated input.
     pub fn encode(&self) -> [u8; SLOT_HEADER_SIZE as usize] {
+        self.try_encode().expect("validated slot write sequence")
+    }
+
+    pub fn try_encode(&self) -> Result<[u8; SLOT_HEADER_SIZE as usize], FormatError> {
+        if self.write_sequence == 0 {
+            return Err(FormatError::Invalid(
+                "slot write sequence must be positive".into(),
+            ));
+        }
         let mut w = Writer::new();
         w.bytes(SLOT_MAGIC)
             .u64(self.unit_index)
@@ -26,7 +39,7 @@ impl SlotHeader {
             .u32(self.ciphertext_crc)
             .bytes(&[0u8; 24]); // reserved
         let out = w.finish_with_crc();
-        out.try_into().expect("slot header is 64 bytes")
+        Ok(out.try_into().expect("slot header is 64 bytes"))
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
