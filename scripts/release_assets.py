@@ -335,6 +335,8 @@ def releases_from(path):
     for page in answers(path, "releases"):
         if not isinstance(page, list) or not all(isinstance(release, dict) for release in page):
             fail(f"{path} is not a list of releases")
+        if any(not isinstance(release.get("tag_name"), str) or not release["tag_name"] for release in page):
+            fail(f"{path} contains a release without a tag name")
         releases.extend(page)
     return releases
 
@@ -344,6 +346,8 @@ def refs_from(path):
     pages = answers(path, "tags")
     if len(pages) != 1 or not isinstance(pages[0], list) or not all(isinstance(ref, dict) for ref in pages[0]):
         fail(f"{path} is not one list of refs")
+    if any(not isinstance(ref.get("ref"), str) or not ref["ref"] for ref in pages[0]):
+        fail(f"{path} contains an unnamed ref")
     return pages[0]
 
 
@@ -354,7 +358,9 @@ def state(tag, releases, refs):
     published release that is not marked as a pre-release. Nothing is printed
     unless both files hold a complete answer."""
     matching = [release for release in releases_from(releases) if release.get("tag_name") == tag]
-    published = [release for release in matching if not release.get("draft")]
+    if any(type(entry.get(key)) is not bool for entry in matching for key in ("draft", "prerelease")):
+        fail(f"{releases} does not record the publication state of {tag}")
+    published = [release for release in matching if not release["draft"]]
     if not matching:
         release = "none"
     elif not published:
