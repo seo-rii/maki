@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use maki_backing::Backing;
 use maki_format::ab::AbStore;
-use maki_format::canary::KeyCanary;
+use maki_format::canary::{KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::checker::CheckReport;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::layout;
@@ -155,12 +155,16 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     let canary_ab = AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B);
     let mut missing_canary = None;
     match canary_ab.load::<KeyCanary>(backing.as_ref()) {
-        Ok(Some(canary)) if canary.volume_uuid == superblock.volume_uuid => {
-            report.info.push("key canary: present".to_string());
-        }
-        Ok(Some(_)) => report
+        Ok(Some(canary)) if canary.volume_uuid != superblock.volume_uuid => report
             .errors
             .push("key canary belongs to a different volume".to_string()),
+        // Attach refuses a canary at any other index (SPEC §27).
+        Ok(Some(canary)) if canary.unit_index != CANARY_UNIT_INDEX => report.errors.push(format!(
+            "key canary names unit index {:#x}, not the reserved unit index \
+             {CANARY_UNIT_INDEX:#x}",
+            canary.unit_index
+        )),
+        Ok(Some(_)) => report.info.push("key canary: present".to_string()),
         // A copy that fails validation loads exactly like a missing one.
         Ok(None) => {
             let damaged =

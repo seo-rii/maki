@@ -13,6 +13,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use maki_core::check::deep_check;
 use maki_core::engine::{AttachError, AttachIdentity, CheckpointPolicy, Engine, EngineOptions};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_crypto::{
@@ -21,7 +22,7 @@ use maki_crypto::{
 };
 use maki_format::ab::AbStore;
 use maki_format::allocation::AllocationMap;
-use maki_format::canary::{KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
@@ -351,6 +352,48 @@ async fn canary_from_another_volume_is_rejected() {
         attach(&backing, key(KEY_A)).await,
         Err(AttachError::KeyMismatch(_))
     ));
+}
+
+/// SPEC §27 fixes the canary's unit index. A record naming another index
+/// (here a data unit's) was accepted whenever its ciphertext decrypted to the
+/// public canary plaintext at that index, and attach then published it to
+/// both copies again; the deep check did not look at the index either.
+#[tokio::test]
+async fn a_canary_at_another_unit_index_is_refused() {
+    let backing = fresh();
+    drop(attach(&backing, key(KEY_A)).await.unwrap());
+    let ab = AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B);
+    let mut moved = ab.load::<KeyCanary>(backing.as_ref()).unwrap().unwrap();
+    assert_eq!(moved.unit_index, CANARY_UNIT_INDEX);
+    let plaintext = canary_plaintext(&superblock().volume_uuid, UNIT as usize);
+    let ct = key(KEY_A)
+        .encrypt_batch(
+            &context(),
+            &[PlaintextUnit {
+                unit_index: 5,
+                data: SecretBuffer::from_vec(plaintext),
+            }],
+        )
+        .await
+        .unwrap();
+    moved.unit_index = 5;
+    moved.ciphertext = ct[0].data.clone();
+    ab.store(backing.as_ref(), &mut moved).unwrap();
+    ab.store(backing.as_ref(), &mut moved).unwrap();
+
+    match attach(&backing, key(KEY_A)).await {
+        Err(AttachError::KeyMismatch(msg)) => assert!(msg.contains("unit index"), "{msg}"),
+        other => panic!("expected a key mismatch, got {:?}", other.map(|_| ())),
+    }
+    let report = deep_check(backing.clone(), 1 << 20).unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|line| line.contains("key canary") && line.contains("unit index")),
+        "{:?}",
+        report.errors
+    );
 }
 
 // ---------- Follow-up review 2026-09-08: FUP-010 ----------

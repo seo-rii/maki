@@ -1325,9 +1325,10 @@ impl Engine {
     ///
     /// A trim may be longer than `nbd.maximum_io` (the kernel sends
     /// discards far beyond the advertised maximum block size); it is
-    /// journaled in unit-aligned chunks of at most that size, each with its
-    /// own admission and unit locks. FUA applies to the last chunk, whose
-    /// journal sync also makes every earlier chunk durable (R5-010).
+    /// journaled in unit-aligned chunks of at most that size and at most the
+    /// plaintext admission budget, each with its own admission and unit
+    /// locks. FUA applies to the last chunk, whose journal sync also makes
+    /// every earlier chunk durable (R5-010).
     pub async fn trim(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Trim, fua, self.trim_inner(offset, len, fua))
             .await
@@ -1351,7 +1352,14 @@ impl Engine {
                 self.check_freshness(admission).await
             };
         }
-        let per_chunk = (self.inner.max_request_bytes / unit_size).max(1);
+        // Each chunk is admitted on its own and charged its units in full,
+        // so it must fit the plaintext budget as well as the request bound
+        // (attach guarantees the budget holds one unit).
+        let chunk_bytes = self
+            .inner
+            .max_request_bytes
+            .min(self.inner.admission.max_bytes());
+        let per_chunk = (chunk_bytes / unit_size).max(1);
         let mut start = first;
         while start < end {
             let stop = start.saturating_add(per_chunk).min(end);
@@ -2439,6 +2447,13 @@ pub async fn verify_key_canary(
             return Err(AttachError::KeyMismatch(
                 "canary belongs to a different volume".to_string(),
             ));
+        }
+        // SPEC §27 fixes the index; only establishment below writes one.
+        if canary.unit_index != CANARY_UNIT_INDEX {
+            return Err(AttachError::KeyMismatch(format!(
+                "canary names unit index {:#x}, not the reserved unit index {CANARY_UNIT_INDEX:#x}",
+                canary.unit_index
+            )));
         }
         let plain = decrypt_probe(
             provider,

@@ -140,6 +140,9 @@ pub struct JournalWriter {
     holes_allowed_below: u64,
     /// Segment syncs that failed since the writer resumed (observability).
     sync_failures: u64,
+    /// The last attempt to open or write the durable mark failed. Its
+    /// failures are logged when they start and end, not once per barrier.
+    mark_failing: bool,
 }
 
 impl JournalWriter {
@@ -171,6 +174,7 @@ impl JournalWriter {
             proof_session: DurableProofSession::default(),
             holes_allowed_below: 0,
             sync_failures: 0,
+            mark_failing: false,
         }
     }
 
@@ -369,22 +373,42 @@ impl JournalWriter {
     }
 
     /// Best-effort, never fsync'd (see module docs): a mark can only make
-    /// recovery *stricter* about bytes that are provably durable.
+    /// recovery *stricter* about bytes that are provably durable. It is
+    /// written after every barrier, so a persistent fault on its file is
+    /// logged when it starts and when the mark is written again, not on
+    /// every barrier.
     fn write_mark(&mut self, mark: DurableMark) {
-        if self.mark.is_none() {
-            match self.backing.open(layout::JOURNAL_DURABLE_MARK, true) {
-                Ok(file) => self.mark = Some(file),
-                Err(e) => {
-                    tracing::warn!("journal durable mark unavailable: {e}");
-                    return;
-                }
+        match self.store_mark(&mark) {
+            Err((what, error)) if !self.mark_failing => {
+                self.mark_failing = true;
+                tracing::warn!(
+                    segment = mark.segment_index,
+                    "journal durable mark {what}: {error}; recovery may have an older mark \
+                     or no mark for this segment"
+                );
             }
-        }
-        if let Some(file) = &self.mark {
-            if let Err(e) = file.write_at(0, &mark.encode()) {
-                tracing::warn!("journal durable mark write failed: {e}");
+            Ok(()) if self.mark_failing => {
+                self.mark_failing = false;
+                tracing::info!(
+                    segment = mark.segment_index,
+                    "journal durable mark written again"
+                );
             }
+            _ => {}
         }
+    }
+
+    fn store_mark(&mut self, mark: &DurableMark) -> Result<(), (&'static str, std::io::Error)> {
+        let file = match &self.mark {
+            Some(file) => file,
+            None => self.mark.insert(
+                self.backing
+                    .open(layout::JOURNAL_DURABLE_MARK, true)
+                    .map_err(|error| ("unavailable", error))?,
+            ),
+        };
+        file.write_at(0, &mark.encode())
+            .map_err(|error| ("write failed", error))
     }
 
     /// Sync the active segment (if it has pending records) and retire it to

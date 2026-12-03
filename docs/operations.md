@@ -233,8 +233,8 @@ recovery would make and checks every allocated slot's stored structure and
 checksums. A successful deep check
 does not decrypt data, authenticate its ciphertext, establish freshness, or
 prove filesystem or database consistency. Canary checking here validates its
-stored structure and volume identity; actual key verification happens at
-attach. Combine these checks with provider authentication and application
+stored structure, volume identity and reserved unit index; actual key
+verification happens at attach. Combine these checks with provider authentication and application
 recovery/backup verification before accepting recovered data.
 
 `maki check` and `maki check --deep` also compare the configuration with the
