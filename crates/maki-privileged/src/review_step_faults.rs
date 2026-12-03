@@ -462,7 +462,7 @@ impl World {
             "pv": [{"pv_name": record.device, "pv_uuid": PV_UUID, "vg_uuid": VG_UUID,
                 "pv_missing": "0", "pv_duplicate": "0"}],
             "lv": [{"lv_name": record.attachment.lv_name, "lv_uuid": LV_UUID,
-                "vg_uuid": VG_UUID, "lv_layout": "linear"}]
+                "vg_uuid": VG_UUID, "lv_layout": "linear", "lv_role": "public"}]
         }]});
         Ok(lvm_preflight::validate(
             &serde_json::to_vec(&report).unwrap(),

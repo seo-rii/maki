@@ -708,7 +708,8 @@ fn lvm_report_fixture() -> serde_json::Value {
         "pv": [{"pv_name": "/dev/nbd3", "pv_uuid": "111111-2222-3333-4444-5555-6666-777777",
             "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg", "pv_missing": "0", "pv_duplicate": "0"}],
         "lv": [{"lv_name": "data", "lv_uuid": "hhhhhh-iiii-jjjj-kkkk-llll-mmmm-nnnnnn",
-            "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg", "lv_layout": "linear"}]
+            "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg", "lv_layout": "linear",
+            "lv_role": "public"}]
     }]})
 }
 
@@ -858,7 +859,8 @@ fn inventory_system(fixture: &Fixture, count: usize, hidden: bool) -> InventoryS
             "lv_name": if hidden { format!("[{name}]") } else { name },
             "lv_uuid": uuid,
             "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg",
-            "lv_layout": "linear"
+            "lv_layout": "linear",
+            "lv_role": if hidden { "private" } else { "public" }
         }));
     }
     let sysfs = fixture.0.join("sys");
@@ -940,7 +942,8 @@ fn oversized_lvm_inventory_is_rejected_before_activation() {
                 "lv_name": format!("extra_{index}"),
                 "lv_uuid": format!("{index:06}-iiii-jjjj-kkkk-llll-mmmm-nnnnnn"),
                 "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg",
-                "lv_layout": "linear"
+                "lv_layout": "linear",
+                "lv_role": "public"
             }));
     }
     let mut system = FakeSystem {

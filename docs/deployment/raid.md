@@ -62,13 +62,12 @@ Maki ─ /dev/nbdN ─ PV ─ VG ─ LVM RAID / thin / cache LV ─ XFS
 Status: **refused or fail closed**. This is what
 "multi-LV/internal thin/cache/RAID mappings … fail closed" in
 [operations](../operations.md#privileged-helper) refers to. `cachevol`
-layouts are refused at activation. Thin pools, LVM RAID and other internal
-device-mapper layers may activate, but every recovery path (cleanup after
-`nbdkit` died or `maki drain` closed admission, pre-activation intent, partial
-mapping cleanup) accepts only the
-single-target mapping of the qualified topology and otherwise keeps the
-trusted record for operator diagnosis. LVM RAID on a single underlying device
-also adds no redundancy.
+layouts, thin pools and thin LVs are refused at activation. LVM RAID and
+other internal device-mapper layers may activate, but every recovery path
+(cleanup after `nbdkit` died or `maki drain` closed admission, pre-activation
+intent, partial mapping cleanup) accepts only the single-target mapping of
+the qualified topology and otherwise keeps the trusted record for operator
+diagnosis. LVM RAID on a single underlying device also adds no redundancy.
 
 Use one plain linear data LV. Additional LVs in the same VG attach and detach
 normally while the daemon serves reads, but exclude the VG from the automatic
