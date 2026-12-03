@@ -230,6 +230,10 @@ fn create_volume_with_metadata_version(
     // geometry. Check the exact envelope with the reader before touching the
     // backing, so every successful initialization yields a readable volume.
     Superblock::decode(&superblock.encode_metadata_version(metadata_version)?)?;
+    // The reader accepts every shard count the catalog can hold, so an
+    // existing volume still opens; a new one must fit its open shards
+    // within the descriptor limit.
+    superblock.geometry.check_creatable()?;
     // Serialize the empty-root checks with initialization and attach. The
     // guard remains live through the final directory sync: a lock file's
     // presence alone does not prevent another creator from publishing a

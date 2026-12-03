@@ -2022,7 +2022,9 @@ pub struct VolumeCreationConfig(VolumeConfig);
 
 impl VolumeCreationConfig {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        parse_and_validate(raw).map(Self)
+        let config = parse_and_validate(raw)?;
+        check_creatable(&config)?;
+        Ok(Self(config))
     }
 
     pub fn config(&self) -> &VolumeConfig {
@@ -2044,6 +2046,17 @@ impl VolumeCreationConfig {
             .await?
             .0)
     }
+}
+
+/// Refuse a configuration whose geometry a new volume may not have
+/// ([`maki_format::geometry::Geometry::check_creatable`]), before any backing
+/// state or remote authority is created. Validation accepts it, since attach
+/// of an existing volume validates the same configuration.
+fn check_creatable(config: &VolumeConfig) -> Result<(), ConfigError> {
+    config
+        .geometry()
+        .and_then(|geometry| geometry.check_creatable())
+        .map_err(|error| ConfigError::Invalid(error.to_string()))
 }
 
 /// Initialize the on-disk layout for a configured volume.
@@ -2153,6 +2166,7 @@ fn resume_enrollment(
     fake_enabled: bool,
 ) -> Result<Superblock, DaemonError> {
     config.validate()?;
+    check_creatable(config)?;
     // Recovery consumes the enrollment and initialization records the
     // provider: refuse one this build cannot construct before either (M-008).
     check_provider_available(config, fake_enabled)?;

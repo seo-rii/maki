@@ -1334,10 +1334,15 @@ shard file because shard files are created at their complete fixed length.
 Every shard in the catalog keeps one open file descriptor while the volume is
 attached. The daemon, `maki` and `maki-check` raise their soft
 `RLIMIT_NOFILE` to the hard limit (at most 2^20) before opening a volume;
-systemd's default hard limit of 524288 is far above any practical shard count.
-A lower hard limit (`LimitNOFILE=`) must leave room for the shards plus the
-journal and connections, or attach fails with `Too many open files`. That error
-names no damage: raise the limit and attach again.
+systemd's default hard limit is 524288 (2^19). `volume create` therefore
+refuses a geometry with more than 262,144 (2^18) possible shards, half of that
+default, and names the smallest `shard_logical_size` that fits. The bound
+allows 16 PiB with the default 64 GiB shards and 16 TiB with 64 MiB shards.
+Configuration validation and attach still accept an existing volume up to the
+catalog limit of 2^24 shards. A lower hard limit (`LimitNOFILE=`) must leave
+room for the shards plus the journal and connections, or writes into a new
+shard fail and attach fails with `Too many open files`. That error names no
+damage: raise the limit and attach again.
 
 These values describe format files at maximum allocation. Add journal and
 checkpoint headroom, filesystem allocation and metadata overhead,
