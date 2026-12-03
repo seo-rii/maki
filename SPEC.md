@@ -242,6 +242,42 @@ crypto request bodies
 
 The privileged helper is therefore strictly a **storage connection and control-plane component**.
 
+## Helper units and the failed-start hook
+
+Besides `maki@<volume>` and `maki-attach@<volume>` (§4), the lifecycle uses two
+more systemd templates:
+
+- `maki-workload@<volume>.target` requires and is ordered after
+  `maki-attach@<volume>`; it is what an operator enables, starts and stops,
+  and a workload that uses the mount is registered with it (`PartOf=` and
+  `RequiredBy=`, see [operations](docs/operations.md#privileged-helper));
+- `maki-recover@<volume>.service`, the recovery coordinator, is started by
+  `maki@`'s `OnFailure=`. It conflicts with the three other units, so starting
+  it stops them, runs `maki-attach cleanup` and, only when that succeeds,
+  starts the workload target again (`OnSuccess=`, systemd 249 or later). Its
+  `JobTimeoutSec=360` bounds the whole job: the wait for the workloads' and
+  the attach unit's stops, the daemon's stop and its own cleanup
+  (`TimeoutStartSec=180`).
+
+The **failed-start hook** is `maki-attach recover-failed-start`, the attach
+unit's `ExecStopPost=`. It runs on every stop of that unit and does anything
+only when systemd reports both a failed service result and a failed main
+(`ExecStart`) process while the unit still has a running start job. It then
+asks systemd to queue the recovery coordinator and, whether or not systemd
+accepts, rolls back what the dead helper left: when the trusted record holds
+the activation intent published before the LVM activation, with no mapping
+recorded after it, and the device still carries the recorded backend
+identifier, it runs that attach's rollback (the scoped VG deactivation, then
+detach's NBD disconnect steps) and retires the record. It never unmounts and
+leaves every other record to the coordinator. It MUST stay inside the attach
+unit's `TimeoutStopSec=120` and inside what the coordinator's job timeout
+leaves after the daemon's stop and the coordinator's cleanup, and therefore
+has three time bounds: up to 15 s for the processes the failed start left in
+the unit's control group to end, up to 40 s for its turn on the global attach
+lock, and a **command budget** of 30 s, counted from the moment it holds the
+lock, for all of its commands, the waits of the NBD disconnect included. A
+bound that expires leaves the rollback to the coordinator and is logged.
+
 ## NBD connection
 
 The helper connects and disconnects the kernel NBD device itself and runs no
@@ -533,7 +569,12 @@ Recommended layout:
 ├── volumes/
 │   ├── postgres.toml
 │   └── minio.toml
-└── policy/
+├── attach/
+│   ├── postgres.toml
+│   └── minio.toml
+└── secrets/
+    ├── postgres.token
+    └── minio.token
 
 /var/lib/maki/
 ├── postgres/
@@ -562,6 +603,12 @@ root:maki                 0750
 
 /etc/maki/volumes/*.toml
 root:maki                 0640
+
+/etc/maki/attach and /etc/maki/secrets
+root:root                 0700
+
+/etc/maki/attach/*.toml and /etc/maki/secrets/*
+root:root                 0600
 
 /var/lib/maki
 root:maki                 0750
@@ -603,6 +650,17 @@ it SHOULD be root-owned and not writable by others. This is the witness
 configuration's owner and mode rule plus the single link; secret files (§9)
 have the same owner rule and a stricter mode rule. Non-Unix hosts check only
 that it is a regular file of at most 1 MiB.
+
+The helper's attach configuration `/etc/maki/attach/<volume>.toml` decides
+what the helper does as root: the NBD socket it connects, the LVM identity it
+activates and the mountpoint. Every executing verb of the helper (§6) MUST
+refuse it, before parsing it, unless it is a root-owned regular file with
+exactly one link and no group or other write permission, below root-owned
+directories with the same restriction, checked on the descriptors it is read
+through; only a plan MAY be rendered from any file. `/etc/maki/attach` is
+closed to the daemon user, which must never be able to write that file.
+`/etc/maki/secrets` holds the secret files systemd loads as the daemon's
+credentials (§9) and is closed to the daemon user too.
 
 The NBD Unix Domain Socket:
 
@@ -2683,6 +2741,21 @@ LimitCORE=0
 zeroization
 hibernation disabled
 ```
+
+`MADV_DONTDUMP` is honoured through `PR_SET_DUMPABLE=0`: a non-dumpable
+process writes no core, so no `madvise` call is issued, and configuration
+validation refuses `security.madv_dontdump` without
+`security.disable_core_dump`.
+
+Disabling hibernation is an obligation of the operator, which Maki neither
+checks nor reports. Suspend to disk writes all of memory, locked secret
+buffers and key material included, to the hibernation image. The kernel's own
+hibernation writes that image to a swap device, so a host that passes the
+swap policy of §37 when it is enforced (no swap, RAM-only zram, or swap that
+is itself a dm-crypt mapping) writes no plaintext image there; that policy is
+optional, checked once at attach and does not cover a hibernation image
+written elsewhere (for example by a userspace suspend tool). A host that runs
+Maki MUST boot with `nohibernate` or mask systemd's hibernation targets.
 
 ---
 

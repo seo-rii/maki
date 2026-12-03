@@ -35,9 +35,10 @@ default suite did not catch every ordering bug in the past).
 
 Unix-only suites (control socket, `statvfs`) are skipped on Windows;
 Linux-only suites (privileged executor, process hardening, nbdkit ABI probe)
-are skipped on Windows and macOS. Run them on
-Linux before claiming a change is verified. The Linux CI job installs
-`nbdkit`, `nbdkit-plugin-dev` and `libnbd-bin` for the native tests.
+are skipped on every other platform. Run them on Linux before claiming a
+change is verified. The Linux CI job installs `nbdkit`, `nbdkit-plugin-dev`
+and `libnbd-bin` for the native tests. CI builds nothing on macOS: code under
+`cfg(unix)` that is not Linux-only is unchecked there.
 
 Tests that need root (a fixture given to another user, a binary run as the
 daemon user, a private mount namespace) skip in an unprivileged run. The
