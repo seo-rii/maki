@@ -6,7 +6,7 @@
 //! naming the segment, and says once when it is written again.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maki_backing::Backing;
@@ -129,4 +129,96 @@ fn a_failing_mark_write_is_logged_once_per_episode() {
 #[test]
 fn a_failing_mark_open_is_logged_once_per_episode() {
     check(true);
+}
+
+/// The mark is advisory at runtime: a failure to open or write it after a
+/// FLUSH, a FUA write or a roll fails none of them, and recovery with the
+/// stale mark it leaves returns every acknowledged write after a power loss.
+/// (Recovery itself treats I/O on the mark as fatal, so the writer is the
+/// only place this contract holds.)
+fn barriers_survive(open: bool) {
+    let backing = backing();
+    let mut volume = Volume::recover(
+        backing.process() as Arc<dyn Backing>,
+        VolumeOptions {
+            // A few records per segment: the writes below roll it often.
+            journal_segment_size: 4096,
+        },
+    )
+    .unwrap();
+    let faults = Arc::new(AtomicUsize::new(0));
+    let counted = faults.clone();
+    backing.set_fault_hook(Some(Arc::new(move |op| {
+        let hit = match op {
+            FaultOp::Open { path, .. } => open && *path == layout::JOURNAL_DURABLE_MARK,
+            FaultOp::WriteAt { path, .. } => !open && *path == layout::JOURNAL_DURABLE_MARK,
+            _ => false,
+        };
+        hit.then(|| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            io::Error::other("injected mark fault")
+        })
+    })));
+    let segments = volume.journal_segment_count();
+    let mut expected = std::collections::BTreeMap::new();
+    for round in 0..4u8 {
+        for unit in 0..6u64 {
+            let stamp = round * 16 + unit as u8;
+            // Every other write is FUA; the rest are covered by the FLUSH.
+            volume
+                .write_ct(unit, &[stamp; CT], unit % 2 == 0)
+                .unwrap_or_else(|error| panic!("write {round}/{unit}: {error}"));
+            expected.insert(unit, stamp);
+        }
+        volume
+            .flush()
+            .unwrap_or_else(|error| panic!("flush {round}: {error}"));
+    }
+    assert!(
+        volume.journal_segment_count() >= segments + 4,
+        "the writes rolled the journal: {} segment(s) before, {} after",
+        segments,
+        volume.journal_segment_count()
+    );
+    // Every barrier and every roll tried the mark (open fault: an open each
+    // time, as no handle is ever kept; write fault: a write each time).
+    assert!(
+        faults.load(Ordering::SeqCst) >= 4 + 4 + 12,
+        "the mark fault fired on every barrier and roll: {}",
+        faults.load(Ordering::SeqCst)
+    );
+    assert!(!volume.journal_writeback_uncertain());
+    assert_eq!(volume.journal_sync_failures(), 0);
+    assert_eq!(
+        volume.journal_durable_sequence(),
+        volume.journal_appended_sequence()
+    );
+
+    backing.set_fault_hook(None);
+    drop(volume);
+    backing.crash_all_lost();
+    let volume = Volume::recover(
+        backing.process() as Arc<dyn Backing>,
+        VolumeOptions {
+            journal_segment_size: 4096,
+        },
+    )
+    .expect("recovery with a stale durable mark");
+    for (unit, stamp) in expected {
+        let (_, data) = volume
+            .read_ct(unit)
+            .unwrap()
+            .unwrap_or_else(|| panic!("unit {unit} lost its acknowledged write"));
+        assert_eq!(data, vec![stamp; CT], "unit {unit}");
+    }
+}
+
+#[test]
+fn a_failing_mark_write_fails_no_barrier_or_roll() {
+    barriers_survive(false);
+}
+
+#[test]
+fn a_failing_mark_open_fails_no_barrier_or_roll() {
+    barriers_survive(true);
 }

@@ -14,7 +14,7 @@ use maki_format::error::FormatError;
 use maki_format::geometry::Geometry;
 use maki_format::journal::{
     encode_record, encode_record_parts, max_segment_file_size, scan_segment_bounded, DurableMark,
-    JournalRecord, ScanOutcome, DURABLE_MARK_SIZE, MAX_PAYLOAD, RECORD_HEADER_SIZE,
+    JournalRecord, RecordHeader, ScanOutcome, DURABLE_MARK_SIZE, MAX_PAYLOAD, RECORD_HEADER_SIZE,
     SEGMENT_HEADER_SIZE,
 };
 use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2};
@@ -54,7 +54,7 @@ fn journal_encoders_enforce_the_scanners_payload_limit() {
     for len in [0, MAX_PAYLOAD as usize - 1, MAX_PAYLOAD as usize] {
         let bytes = encode_record_parts(record.sequence, record.unit_index, &record.payload[..len])
             .unwrap();
-        let (decoded, outcome) = scan_segment_bounded(&bytes, 1, Some(bytes.len()));
+        let (decoded, outcome) = scan_segment_bounded(&bytes, 1, bytes.len());
         assert_eq!(outcome, ScanOutcome::Clean);
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].payload, record.payload[..len]);
@@ -131,7 +131,7 @@ fn bounded_scan_treats_damage_before_boundary_as_corruption() {
     hdr.truncate(durable); // record 3 absent
     let r2 = RECORD_HEADER_SIZE + 100;
     hdr[r2] ^= 0xFF; // record 2's magic
-    let (records, outcome) = scan_segment_bounded(&hdr, 1, Some(durable));
+    let (records, outcome) = scan_segment_bounded(&hdr, 1, durable);
     assert_eq!(records.len(), 1);
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { at, .. } if at == r2),
@@ -142,7 +142,7 @@ fn bounded_scan_treats_damage_before_boundary_as_corruption() {
     let mut zeroed = buf.clone();
     zeroed[r2..durable].fill(0);
     zeroed.truncate(durable);
-    let (_, outcome) = scan_segment_bounded(&zeroed, 1, Some(durable));
+    let (_, outcome) = scan_segment_bounded(&zeroed, 1, durable);
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { .. }),
         "{outcome:?}"
@@ -151,7 +151,7 @@ fn bounded_scan_treats_damage_before_boundary_as_corruption() {
     // Payload damage in the durable prefix.
     let mut payload = buf.clone();
     payload[r2 + RECORD_HEADER_SIZE + 5] ^= 0x01;
-    let (_, outcome) = scan_segment_bounded(&payload, 1, Some(durable));
+    let (_, outcome) = scan_segment_bounded(&payload, 1, durable);
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { .. }),
         "{outcome:?}"
@@ -160,7 +160,7 @@ fn bounded_scan_treats_damage_before_boundary_as_corruption() {
     // Truncated inside the durable prefix.
     let mut short = buf.clone();
     short.truncate(durable - 10);
-    let (_, outcome) = scan_segment_bounded(&short, 1, Some(durable));
+    let (_, outcome) = scan_segment_bounded(&short, 1, durable);
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { .. }),
         "{outcome:?}"
@@ -179,23 +179,19 @@ fn bounded_scan_treats_damage_after_boundary_as_torn_tail() {
     let mut lost = buf.clone();
     let r3 = 2 * (RECORD_HEADER_SIZE + 100);
     lost[durable..r3].fill(0);
-    let (records, outcome) = scan_segment_bounded(&lost, 1, Some(durable));
+    let (records, outcome) = scan_segment_bounded(&lost, 1, durable);
     assert_eq!(records.len(), 1);
     assert_eq!(outcome, ScanOutcome::TornTail { at: durable });
 
     // Record 2's payload torn, record 3 intact: still a torn tail.
     let mut torn = buf.clone();
     torn[durable + RECORD_HEADER_SIZE + 3] ^= 0x01;
-    let (records, outcome) = scan_segment_bounded(&torn, 1, Some(durable));
+    let (records, outcome) = scan_segment_bounded(&torn, 1, durable);
     assert_eq!(records.len(), 1);
     assert_eq!(outcome, ScanOutcome::TornTail { at: durable });
 
-    // Whereas the heuristic (no boundary) calls the payload case corrupt.
-    let (_, outcome) = scan_segment_bounded(&torn, 1, None);
-    assert!(matches!(outcome, ScanOutcome::Corrupt { .. }));
-
     // Intact volatile records are kept.
-    let (records, outcome) = scan_segment_bounded(&buf, 1, Some(durable));
+    let (records, outcome) = scan_segment_bounded(&buf, 1, durable);
     assert_eq!(records.len(), 3);
     assert_eq!(outcome, ScanOutcome::Clean);
 }
@@ -206,8 +202,32 @@ fn bounded_scan_still_rejects_logical_inconsistencies_anywhere() {
     buf.extend(rec(1, 1, 100));
     let durable = buf.len();
     buf.extend(rec(5, 2, 100)); // gap, in the volatile region
-    let (_, outcome) = scan_segment_bounded(&buf, 1, Some(durable));
+    let (_, outcome) = scan_segment_bounded(&buf, 1, durable);
     assert!(matches!(outcome, ScanOutcome::Corrupt { .. }));
+}
+
+/// The record header decoder both scanners use (maki-core's streaming one
+/// included) reads back exactly what the encoder wrote and refuses a header
+/// whose magic or CRC fails.
+#[test]
+fn record_header_decodes_what_the_encoder_wrote() {
+    let payload = [7u8; 40];
+    let bytes = encode_record_parts(9, 3, &payload).unwrap();
+    let header: [u8; RECORD_HEADER_SIZE] = bytes[..RECORD_HEADER_SIZE].try_into().unwrap();
+    assert_eq!(
+        RecordHeader::decode(&header),
+        Some(RecordHeader {
+            sequence: 9,
+            unit_index: 3,
+            payload_len: 40,
+            payload_crc: crc32fast::hash(&payload),
+        })
+    );
+    for at in [0, 4, 20, RECORD_HEADER_SIZE - 1] {
+        let mut damaged = header;
+        damaged[at] ^= 0x01;
+        assert_eq!(RecordHeader::decode(&damaged), None, "byte {at}");
+    }
 }
 
 #[test]

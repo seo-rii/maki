@@ -96,21 +96,13 @@ fn corrupt(message: &'static str) -> io::Error {
 
 fn network(error: reqwest::Error) -> io::Error {
     // Never include upstream errors, URLs, configuration, or response bodies.
-    let mut sources: Vec<&(dyn std::error::Error + 'static)> = vec![&error];
-    for _ in 0..32 {
-        let Some(source) = sources.pop() else { break };
-        if source.is::<rustls::Error>() {
-            return corrupt("etcd TLS authentication or protocol failed");
-        }
-        if let Some(inner) = source
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::get_ref)
-        {
-            sources.push(inner);
-        }
-        if let Some(inner) = source.source() {
-            sources.push(inner);
-        }
+    // Any rustls error in the chain, inside an io::Error too (the transports'
+    // walk, `maki_crypto::error::causes`), at most 32 links deep.
+    if maki_crypto::error::causes(&error)
+        .take(32)
+        .any(|cause| cause.is::<rustls::Error>())
+    {
+        return corrupt("etcd TLS authentication or protocol failed");
     }
     if error.is_timeout() {
         io::Error::new(io::ErrorKind::TimedOut, "etcd quorum RPC deadline expired")

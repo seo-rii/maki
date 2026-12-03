@@ -505,6 +505,7 @@ fn crash_cycle(seed: u64, ops: usize) {
                 backing.crash(&mut rng);
                 vol = recover(&backing)
                     .unwrap_or_else(|e| panic!("seed {seed}: recovery failed: {e:?}"));
+                model.crash();
                 for unit in 0..num_units {
                     let actual = match vol.read_ct(unit) {
                         Ok(Some((_seq, data))) => data,

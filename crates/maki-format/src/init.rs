@@ -4,8 +4,8 @@ use maki_backing::{Backing, RollbackBacking};
 
 use crate::ab::AbStore;
 use crate::catalog::ShardCatalog;
-use crate::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
-use crate::durable_proof::{DurableProofStore, DURABLE_PROOF_A, DURABLE_PROOF_B};
+use crate::checkpoint::CheckpointState;
+use crate::durable_proof::DurableProofStore;
 use crate::error::FormatError;
 use crate::layout;
 use crate::superblock::{
@@ -114,21 +114,14 @@ fn continue_creation(
     }
     // Start over inside the backing: the new volume has a new identity, and
     // records of the interrupted one (its durable proof) would not match it.
-    for name in [layout::SHARD_CATALOG_A, layout::SUPERBLOCK_NEXT]
-        .into_iter()
-        .chain(CREATION_FILES)
-    {
+    for name in creation_entries(Created::Record) {
         match backing.remove(name) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(FormatError::from(error).into()),
         }
     }
-    for dir in [
-        layout::DATA_DIR,
-        layout::JOURNAL_DIR,
-        layout::CHECKPOINT_DIR,
-    ] {
+    for dir in creation_entries(Created::Directory) {
         if backing.exists(dir).map_err(FormatError::from)? {
             backing.sync_dir(dir).map_err(FormatError::from)?;
         }
@@ -138,24 +131,52 @@ fn continue_creation(
     Ok(backing)
 }
 
-/// What a creation writes at the root of the backing before its superblock.
-const CREATION_ROOT: [&str; 6] = [
-    layout::VOLUME_LOCK,
-    layout::SHARD_CATALOG_A,
-    layout::SUPERBLOCK_NEXT,
-    layout::DATA_DIR,
-    layout::JOURNAL_DIR,
-    layout::CHECKPOINT_DIR,
+/// What an entry [`create_volume`] makes before its superblock is to a
+/// continued creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Created {
+    /// The volume lock: the continuation holds it, so it stays.
+    Lock,
+    /// A layout directory: it stays, emptied of the records in it.
+    Directory,
+    /// A record of the interrupted volume, whose identity the new one does
+    /// not share: removed before the volume is initialized anew.
+    Record,
+}
+
+/// Every entry [`create_volume`] makes before its superblock, its commit
+/// point, and nothing else: [`unfinished_creation`] tolerates exactly these
+/// and [`continue_creation`] removes the records among them, in this order.
+/// A new file a creation writes before its superblock must be listed here,
+/// and a new one at the root in [`layout::ROOT_METADATA`] too (both checked
+/// by this module's tests against a real creation).
+const BEFORE_SUPERBLOCK: [(&str, Created); 11] = [
+    (layout::VOLUME_LOCK, Created::Lock),
+    (layout::DATA_DIR, Created::Directory),
+    (layout::JOURNAL_DIR, Created::Directory),
+    (layout::CHECKPOINT_DIR, Created::Directory),
+    (layout::SHARD_CATALOG_A, Created::Record),
+    (layout::SUPERBLOCK_NEXT, Created::Record),
+    (layout::DURABLE_PROOF_A, Created::Record),
+    (layout::DURABLE_PROOF_B, Created::Record),
+    (layout::JOURNAL_DURABLE_MARK, Created::Record),
+    (layout::CHECKPOINT_STATE_A, Created::Record),
+    (layout::CHECKPOINT_STATE_B, Created::Record),
 ];
 
-/// What a creation writes in the layout directories before its superblock.
-const CREATION_FILES: [&str; 5] = [
-    DURABLE_PROOF_A,
-    DURABLE_PROOF_B,
-    layout::JOURNAL_DURABLE_MARK,
-    CHECKPOINT_STATE_A,
-    CHECKPOINT_STATE_B,
-];
+/// The paths of the [`BEFORE_SUPERBLOCK`] entries of one kind, in order.
+fn creation_entries(kind: Created) -> impl Iterator<Item = &'static str> {
+    BEFORE_SUPERBLOCK
+        .into_iter()
+        .filter(move |(_, created)| *created == kind)
+        .map(|(path, _)| path)
+}
+
+/// Whether a creation makes `path` (a root entry, or `dir/entry` below a
+/// layout directory) before its superblock.
+fn made_before_superblock(path: &str) -> bool {
+    BEFORE_SUPERBLOCK.iter().any(|(entry, _)| *entry == path)
+}
 
 /// Whether `backing` holds nothing but what [`create_volume`] leaves when it
 /// stops before its superblock, its commit point: no superblock copy, and
@@ -174,15 +195,11 @@ const CREATION_FILES: [&str; 5] = [
 /// this.
 pub fn unfinished_creation(backing: &dyn Backing) -> Result<bool, FormatError> {
     for name in backing.list("")? {
-        if !CREATION_ROOT.contains(&name.as_str()) {
+        if !made_before_superblock(&name) {
             return Ok(false);
         }
     }
-    for dir in [
-        layout::DATA_DIR,
-        layout::JOURNAL_DIR,
-        layout::CHECKPOINT_DIR,
-    ] {
+    for dir in creation_entries(Created::Directory) {
         let entries = match backing.list(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -190,7 +207,7 @@ pub fn unfinished_creation(backing: &dyn Backing) -> Result<bool, FormatError> {
         };
         if entries
             .iter()
-            .any(|entry| !CREATION_FILES.contains(&format!("{dir}/{entry}").as_str()))
+            .any(|entry| !made_before_superblock(&format!("{dir}/{entry}")))
         {
             return Ok(false);
         }
@@ -348,7 +365,7 @@ fn create_volume_with_metadata_version(
     // Initial checkpoint state (sequence 0), both copies: recovery requires
     // a valid copy on every initialized volume, so that losing the state
     // can never be mistaken for "never checkpointed".
-    let ck_ab = AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B);
+    let ck_ab = AbStore::new(layout::CHECKPOINT_STATE_A, layout::CHECKPOINT_STATE_B);
     let mut state = CheckpointState::default();
     ck_ab.store(backing, &mut state)?;
     ck_ab.store(backing, &mut state)?;
@@ -406,4 +423,82 @@ fn create_volume_with_metadata_version(
 /// Load the current superblock of an existing volume.
 pub fn load_superblock(backing: &dyn Backing) -> Result<Superblock, FormatError> {
     Ok(load_volume_superblock(backing)?.superblock)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use maki_backing::mem::MemBacking;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::geometry::Geometry;
+
+    fn superblock() -> Superblock {
+        Superblock {
+            generation: 1,
+            volume_uuid: Uuid::from_u128(0x5eed),
+            provider_type: "local".into(),
+            crypto_compatibility_id: "profile-v1".into(),
+            key_identity: "key-1".into(),
+            geometry: Geometry::compute(4096, 4096, 512, 4384, 16 << 40, 64 << 30).unwrap(),
+            format_version: 1,
+            created_unix: 1_756_684_800,
+        }
+    }
+
+    /// Every entry below the root, layout directories descended into.
+    fn entries(backing: &dyn Backing) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for name in backing.list("").unwrap() {
+            if creation_entries(Created::Directory).any(|dir| dir == name) {
+                for entry in backing.list(&name).unwrap() {
+                    found.insert(format!("{name}/{entry}"));
+                }
+            }
+            found.insert(name);
+        }
+        found
+    }
+
+    /// The table is what a creation makes: a completed one holds exactly
+    /// its entries, with the staged first superblock copy renamed and the
+    /// second copy beside it.
+    #[test]
+    fn the_creation_table_lists_every_entry_a_creation_makes() {
+        for discard in [false, true] {
+            let backing = MemBacking::new();
+            if discard {
+                create_volume_with_discard(&backing, superblock()).unwrap();
+            } else {
+                create_volume(&backing, superblock()).unwrap();
+            }
+            let expected: BTreeSet<String> = BEFORE_SUPERBLOCK
+                .iter()
+                .map(|(path, _)| *path)
+                .filter(|path| *path != layout::SUPERBLOCK_NEXT)
+                .chain([layout::SUPERBLOCK_A, layout::SUPERBLOCK_B])
+                .map(String::from)
+                .collect();
+            assert_eq!(entries(&backing), expected, "discard {discard}");
+        }
+    }
+
+    /// Creation refuses a root holding an earlier volume's root-level
+    /// records, so each one a creation writes is in `ROOT_METADATA`; the
+    /// lock and the layout directories are not records.
+    #[test]
+    fn every_root_record_of_a_creation_is_root_metadata() {
+        for path in creation_entries(Created::Record).filter(|path| !path.contains('/')) {
+            assert!(layout::ROOT_METADATA.contains(&path), "{path}");
+        }
+        for path in creation_entries(Created::Record).filter(|path| path.contains('/')) {
+            let dir = path.split('/').next().unwrap();
+            assert!(
+                creation_entries(Created::Directory).any(|made| made == dir),
+                "{path}"
+            );
+        }
+    }
 }

@@ -237,6 +237,7 @@ fn power_loss_anywhere_in_a_recovery_that_adopted_lost_writeback_keeps_the_volum
 
             let volume = recover(&backing)
                 .unwrap_or_else(|e| panic!("{what}: the volume must attach again: {e}"));
+            model.crash();
             for unit in 0..DEVICE_UNITS {
                 if let Err(violation) = model.crash_adopt(unit, &observe(&volume, unit)) {
                     panic!("{what}: {violation}");
