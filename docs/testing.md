@@ -61,8 +61,11 @@ default suite, not only the release gates, after touching those structures.
 
 ## Automated CI
 
-The executable workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
-The parser fuzz qualification is a workflow of its own,
+The executable workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml);
+its two booted-guest jobs call
+[`.github/workflows/booted-guest.yml`](../.github/workflows/booted-guest.yml),
+which runs on no event of its own. The parser fuzz qualification is a
+workflow of its own,
 [`.github/workflows/fuzz-qualification.yml`](../.github/workflows/fuzz-qualification.yml),
 which runs only when dispatched by hand ([Fuzz qualification](#fuzz-qualification)).
 
@@ -97,18 +100,20 @@ compatibility checks.
 
 Every workflow names each action by a full commit, with the tag or branch it
 was taken from in a comment (`actions/checkout@<commit> # v4.4.0`), so a moved
-tag or branch cannot change what a job runs. `dtolnay/rust-toolchain` is
-pinned to a commit of its default branch and every step passes the toolchain
-it installs as its `toolchain:` input. Dependabot
+tag or branch cannot change what a job runs; a job that calls a workflow of
+this repository names it by its path, which is read from the same commit.
+`dtolnay/rust-toolchain` is pinned to a commit of its default branch and every
+step passes the toolchain it installs as its `toolchain:` input. Dependabot
 ([`.github/dependabot.yml`](../.github/dependabot.yml)) proposes the new commits
 weekly; `scripts/test_ci_security_validation.py` refuses an unpinned action.
 The `debian:12` and `quay.io/centos/centos:stream9` containers are still named
 by tag.
 
 
-Every job of `ci.yml` gets a token that may only read the repository, set in
-the workflow rather than left to the repository's default, and no checkout
-keeps the token in the workspace's git configuration.
+Every job of `ci.yml`, and of the workflow its guest jobs call, gets a
+token that may only read the repository, set in the workflow rather than
+left to the repository's default, and no checkout keeps the token in the
+workspace's git configuration.
 
 The baseline workspace suite includes unit tests, parser mutation smokes,
 the replay of every committed [fuzz seed](#fuzzing), golden format vectors,
@@ -317,8 +322,9 @@ program go on, nor a `set +e` inside a block, which lets the rest of that
 block go on after a failure. The check relies on the
 layout of `declare -f`, against which it was written with Bash 5.2.21; the
 `UnguardedLists` tests, which the pull-request job runs with the runner's
-Bash, would show a change of it. The step then requires that no attach
-record, mount, connection or active unit of the volume remains. That
+Bash, would show a change of it. The step then requires, with
+`scripts/no-attachment-left.sh demo`, that no attach record, mount or active
+unit of the volume and no NBD device's connection remains. That
 covers the bootstrap's real `maki-attach nbd-connect` and `nbd-disconnect`,
 LVM, device-mapper and XFS commands and the installed units: `maki@` under
 its sandbox, the attach unit's start and its `ExecStop` cleanup on a planned
@@ -370,7 +376,9 @@ the clock of the journal's monotonic timestamps; a cleanup that retired the
 record without waiting for the connection to go would pass every other
 check once the opener had closed), or anything of a volume is left. It
 measures today's behaviour; it requires neither that the stops overlap nor
-that they queue.
+that they queue. After it, as after each quick start, the step runs
+`scripts/no-attachment-left.sh stop1 stop2 stop3`, which names everything it
+finds of the three volumes and any NBD device that still shows a connection.
 
 When a step fails or the job is cancelled, the job prints the runner's status
 and component logs, the kernel log, the units' journal, the NBD devices,
@@ -432,9 +440,14 @@ the published RPM in, and the `rhel9` job installs that RPM too. Both use
 version `0.0.0~ci` and upload the package with its `source-revision` and
 `SHA256SUMS`.
 
-`debian12-guest` and `el9-guest` then each run two suites, `guides` and
-`runner`, in a guest booted fresh for each. `scripts/booted-host-validation.py`
-downloads the guest's cloud image, pinned by name and digest:
+`debian12-guest` and `el9-guest` then each call
+[`booted-guest.yml`](../.github/workflows/booted-guest.yml) with the guest's
+name, after their own distribution's package job only, so both guests run one
+definition of the steps, of which only the `SELinux` step runs on one guest
+alone (EL9). Each runs two suites, `guides` and `runner`, in a guest booted
+fresh for each; their checks show as `debian12-guest / guest (guides)` and so
+on. `scripts/booted-host-validation.py` downloads the guest's cloud image,
+pinned by name and digest:
 
 - Debian 12's generic cloud image `debian-12-generic-amd64-20261112-2660`
   (SHA-512), which runs Debian's standard kernel (Linux 6.1) with all its

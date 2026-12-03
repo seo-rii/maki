@@ -15,6 +15,15 @@ WORKFLOWS = sorted(WORKFLOW.parent.glob("*.yml"))
 DEPENDABOT = WORKFLOW.parents[1] / "dependabot.yml"
 # owner/repo[/path]@<full commit> # <the tag or branch it was taken from>
 PINNED = re.compile(r"(?P<action>[\w.-]+/[\w.-]+(?:/[\w.-]+)*)@(?P<commit>[0-9a-f]{40}) # (?P<ref>[\w.-]+)")
+# A workflow of this repository that a job calls: it is read from the same
+# commit as the caller, so nothing outside the repository can move it.
+LOCAL_WORKFLOW = re.compile(r"\./\.github/workflows/(?P<file>[\w.-]+\.yml)")
+
+
+def called_workflows():
+    """The workflows of this repository that ci.yml's jobs call."""
+    return [WORKFLOW.parent / match["file"]
+            for match in LOCAL_WORKFLOW.finditer(WORKFLOW.read_text())]
 
 
 class DependencyAuditContract(unittest.TestCase):
@@ -127,13 +136,24 @@ class ActionPinning(unittest.TestCase):
     def test_every_action_is_pinned_to_a_full_commit(self):
         found = uses()
         self.assertGreater(len(found), 50)
-        for workflow, _, value in found:
+        for workflow, step, value in found:
             with self.subTest(workflow=workflow, uses=value):
+                local = LOCAL_WORKFLOW.fullmatch(value)
+                if local:
+                    # Only a job calls a workflow, and only one that exists
+                    # and may be called.
+                    self.assertEqual(step, "")
+                    called = WORKFLOW.parent / local["file"]
+                    self.assertTrue(called.is_file(), called)
+                    self.assertIn("\non:\n  workflow_call:\n", called.read_text())
+                    continue
                 self.assertRegex(value, r"\A" + PINNED.pattern + r"\Z")
 
     def test_each_action_is_pinned_to_one_commit_in_every_workflow(self):
         commits = {}
         for workflow, _, value in uses():
+            if LOCAL_WORKFLOW.fullmatch(value):
+                continue
             match = PINNED.fullmatch(value)
             self.assertIsNotNone(match, value)
             commits.setdefault(match["action"], set()).add((match["commit"], match["ref"]))
@@ -177,31 +197,41 @@ class WorkflowToken(unittest.TestCase):
     """The scope of the jobs' GITHUB_TOKEN is set by the file, not by a
     repository setting that a transfer or a fork can change: every job may only
     read the repository, and no checkout leaves the token in the workspace's git
-    configuration, where the build scripts, tests and actions after it run."""
+    configuration, where the build scripts, tests and actions after it run.
+    That holds for ci.yml and for every workflow its jobs call."""
 
     def setUp(self):
-        self.text = WORKFLOW.read_text()
+        self.called = called_workflows()
+        self.assertIn(WORKFLOW.parent / "booted-guest.yml", self.called)
+        self.texts = {path.name: path.read_text() for path in [WORKFLOW, *self.called]}
 
     def test_the_workflow_reads_the_repository_and_no_job_writes(self):
-        self.assertIn("\npermissions:\n  contents: read\n\n", self.text)
-        self.assertLess(self.text.index("\npermissions:\n"), self.text.index("\njobs:\n"))
-        blocks = re.findall(r"(?m)^( *)permissions:([^\n]*)\n((?:\1  [^\n]*\n)*)", self.text)
-        self.assertGreaterEqual(len(blocks), 1)
-        for _, inline, granted in blocks:
-            with self.subTest(granted=granted):
-                self.assertEqual(inline.strip(), "")
-                for line in granted.splitlines():
-                    self.assertRegex(line.strip(), r"\A[\w-]+: (?:read|none)\Z")
-        self.assertNotRegex(self.text, r"(?m)^[^#\n]*\b(?:write-all|read-all)\b")
-        self.assertNotRegex(self.text, r"(?m)^[^#\n]*: *write\b")
+        for name, text in self.texts.items():
+            with self.subTest(workflow=name):
+                self.assertIn("\npermissions:\n  contents: read\n\n", text)
+                self.assertLess(text.index("\npermissions:\n"), text.index("\njobs:\n"))
+                blocks = re.findall(r"(?m)^( *)permissions:([^\n]*)\n((?:\1  [^\n]*\n)*)", text)
+                self.assertGreaterEqual(len(blocks), 1)
+                for _, inline, granted in blocks:
+                    with self.subTest(granted=granted):
+                        self.assertEqual(inline.strip(), "")
+                        for line in granted.splitlines():
+                            self.assertRegex(line.strip(), r"\A[\w-]+: (?:read|none)\Z")
+                self.assertNotRegex(text, r"(?m)^[^#\n]*\b(?:write-all|read-all)\b")
+                self.assertNotRegex(text, r"(?m)^[^#\n]*: *write\b")
+                # A call passes no secret on, the token included.
+                self.assertNotRegex(text, r"(?m)^[^#\n]*\bsecrets:")
 
     def test_no_checkout_keeps_the_token(self):
-        code = "".join(line for line in self.text.splitlines(keepends=True)
-                       if not line.lstrip().startswith("#"))
-        checkouts = [step for step in re.findall(r"(?ms)^      - (.*?)(?=^      - |^ {0,6}[^ \n]|\Z)", code)
+        checkouts = []
+        for name, text in self.texts.items():
+            code = "".join(line for line in text.splitlines(keepends=True)
+                           if not line.lstrip().startswith("#"))
+            found = [step for step in re.findall(r"(?ms)^      - (.*?)(?=^      - |^ {0,6}[^ \n]|\Z)", code)
                      if re.search(r"(?m)^(?:        )?uses: actions/checkout@", step)]
-        self.assertEqual(len(checkouts), code.count("actions/checkout@"))
-        self.assertGreaterEqual(len(checkouts), 14)
+            self.assertEqual(len(found), code.count("actions/checkout@"), name)
+            checkouts += found
+        self.assertGreaterEqual(len(checkouts), 13)
         for step in checkouts:
             with self.subTest(step=step):
                 self.assertRegex(step, r"(?m)^        with:\n(?:          [^\n]*\n)*?"
