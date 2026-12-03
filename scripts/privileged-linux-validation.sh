@@ -406,6 +406,35 @@ stop_sudo_keeper() {
     fi
 }
 
+# When cleanup stops short, name what it leaves (nbdkit, the helper's
+# attachment, the work tree with the key and backing, the /run entries, the
+# attach configuration, the mountpoint) and how to remove it: the names carry
+# the PID, so nothing else would find them, and every run that fails so adds
+# its own. --one-file-system keeps the removal from descending into a mount
+# below a named path, and --preserve-root=all from emptying a named path that
+# is itself still mounted (the mountpoint): --one-file-system alone would.
+report_left_behind() {
+    local path left=() removal
+    if [[ -n "$nbdkit_pid" ]] && kill -0 "$nbdkit_pid" 2>/dev/null; then
+        log "cleanup: left nbdkit running (PID $nbdkit_pid)"
+    fi
+    if [[ -n "$duplicate_pid" ]] && kill -0 "$duplicate_pid" 2>/dev/null; then
+        log "cleanup: left the duplicate nbdkit running (PID $duplicate_pid)"
+    fi
+    if [[ "$helper_cleanup_needed" == true ]]; then
+        log "cleanup: left the helper's attachment of $volume_name; remove it first with: sudo $attach_bin cleanup --volume $volume_name --config $attach_config_path"
+    fi
+    for path in "$work_dir" "$runtime_dir" "$control_runtime_dir" "$attach_config_dir" "$mountpoint"; do
+        if [[ -n "$path" && -e "$path" ]]; then
+            left+=("$path")
+        fi
+    done
+    ((${#left[@]} > 0)) || return 0
+    log "cleanup: left in place for inspection (the work tree holds the volume's key and backing): ${left[*]}"
+    removal="$(printf ' %q' "${left[@]}")"
+    log "cleanup: left for the operator to remove once no attachment, nbdkit or mount uses them: sudo rm -rf --one-file-system --preserve-root=all --$removal"
+}
+
 cleanup() {
     local cleanup_rc=0 previous_connection_id
     set +e
@@ -454,6 +483,7 @@ cleanup() {
     fi
 
     if [[ "$cleanup_safe" == false ]]; then
+        report_left_behind
         stop_sudo_keeper
         return "$cleanup_rc"
     fi
@@ -516,6 +546,7 @@ cleanup() {
     fi
 
     if [[ "$cleanup_safe" == false ]]; then
+        report_left_behind
         stop_sudo_keeper
         return "$cleanup_rc"
     fi
@@ -526,11 +557,12 @@ cleanup() {
         cleanup_rc=1
         cleanup_safe=false
     fi
-    if ! stop_process_normally "$nbdkit_pid" "nbdkit"; then
+    if stop_process_normally "$nbdkit_pid" "nbdkit"; then
+        nbdkit_pid=""
+    else
         cleanup_rc=1
         cleanup_safe=false
     fi
-    nbdkit_pid=""
 
     if [[ "$cleanup_safe" == true && -n "$runtime_dir" && "$runtime_dir" == /run/maki/privval-* ]]; then
         remove_stale_test_socket "$runtime_dir/nbd.sock" || cleanup_rc=1
@@ -605,8 +637,8 @@ cleanup() {
                 cleanup_rc=1
                 ;;
         esac
-    elif [[ -n "$work_dir" ]]; then
-        log "cleanup warning: preserved $work_dir because nbdkit is still running"
+    elif [[ "$cleanup_safe" != true ]]; then
+        report_left_behind
     fi
 
     stop_sudo_keeper
@@ -1416,7 +1448,8 @@ capture_helper_outputs() {
     # shellcheck disable=SC2024
     sudo -n python3 -B "$REPO_ROOT/scripts/privileged_validation_capture.py" --device "$device" \
         --vg "$vg_name" --lv "$lv_name" --mountpoint "$mountpoint" \
-        >"$run_dir/helper-outputs.json" || die "could not capture the helper's probe outputs"
+        >"$run_dir/helper-outputs.json" ||
+        die "could not capture the helper's probe outputs: a probe named above did not answer as on the attach (helper-outputs.json keeps what was captured)"
     pass "captured the outputs of the helper's probes and the device's block topology (helper-outputs.json)"
 }
 

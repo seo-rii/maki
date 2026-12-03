@@ -222,7 +222,9 @@ environment and 15 s limit (the tests read them from the helper's sources),
 and writes their output (the first 64 KiB of each stream, marked truncated
 if longer, after reading it whole) with the device's nodes below `/sys/class/block`, in the
 `helper_sysfs` input's line format, and the mount table into
-`helper-outputs.json`.
+`helper-outputs.json`. The run fails there, with the file kept, when a probe
+could not be run or was truncated, or when one the attach depends on (all but
+the UUID probe) exited nonzero; any other status is kept as evidence.
 
 It then writes and fsyncs 32 MiB beside the database and records their
 hashes, and detaches while `scripts/privileged_validation_opener.py` holds
@@ -443,7 +445,9 @@ user-data and image hold that key's private half, so they and the work
 directory on the runner are open to the runner's user alone. The driver
 waits for SSH and for `cloud-init status --wait`, asking again when the
 connection drops while cloud-init restarts sshd, and copies the payload in.
-Every step has a time limit. Each phase runs in the guest as root under
+A wait that fails leaves the guest running for `finish`, which the workflow
+always runs to collect its logs and stop it; the error names QEMU's PID and
+that command, for a local trial. Every step has a time limit. Each phase runs in the guest as root under
 `sudo timeout`, so the limit runs as root and reaches the phase's children
 (as `ci`, `timeout` could not signal the phase's root processes), and the host gives up on the connection 90 s after that limit; the
 boot, its SSH probes, cloud-init's wait and the copy of the payload together
