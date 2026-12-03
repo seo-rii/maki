@@ -624,8 +624,7 @@ def finish(work, output):
     else:
         failed.append("the guest's logs (the guest is not running)")
     for name in HOST_LOGS:
-        if (work / name).exists():
-            attempt(f"copying {name}", lambda: shutil.copy2(work / name, output / name))
+        attempt(f"copying {name}", lambda: shutil.copy2(work / name, output / name))
     say("::group::guest console (last 200 lines)")
     say(console_tail(work, 200))
     say("::endgroup::")
