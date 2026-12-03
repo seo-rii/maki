@@ -1443,6 +1443,18 @@ class Summary(unittest.TestCase):
         self.assertFalse(self.summarize()["qualified"])
         self.assertIn("shard 1: worker IDs do not match the plan", self.verdicts()["witness_etcd"])
 
+    def test_workers_and_shards_cannot_extend_the_planned_wall_budget(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        record = json.loads(path.read_text())
+        budget = self.plan["wall_seconds"]
+        record["workers"][0]["wall_seconds"] = budget
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.verdicts()["witness_etcd"], [])
+        record["wall_seconds"] = budget * 10
+        record["workers"][0]["wall_seconds"] = budget + 1
+        path.write_text(json.dumps(record))
+        self.assertEqual(len(self.verdicts()["witness_etcd"]), 2)
+
     def test_a_shard_cannot_reduce_its_workers_planned_shares(self):
         path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
         shard = json.loads(path.read_text())
