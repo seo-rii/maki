@@ -72,8 +72,17 @@ impl CryptoProvider for Peer {
 
 #[tokio::test]
 async fn a_quarantined_discovery_failure_does_not_stop_service_or_weaken_the_contract() {
-    for (max_items, compatible) in [(8, true), (1, false)] {
-        let serving = Arc::new(Peer::new(8, 65536).await);
+    for (max_items, bound, extra_size, compatible) in [
+        (8, false, false, true),
+        (1, false, false, false),
+        (8, false, true, false),
+        (8, true, true, true),
+    ] {
+        let mut serving = Peer::new(8, 65536).await;
+        if extra_size {
+            serving.caps.supported_plaintext_sizes.push(2 * UNIT as u32);
+        }
+        let serving = Arc::new(serving);
         let candidate = Arc::new(Peer::new(max_items, 65536).await);
         candidate.unavailable_caps.store(true, Ordering::SeqCst);
         let set = EndpointSet::with_quarantine(
@@ -85,6 +94,11 @@ async fn a_quarantined_discovery_failure_does_not_stop_service_or_weaken_the_con
             config(),
             Arc::new(SystemClock::new()),
         );
+        let set = if bound {
+            set.with_plaintext_size(UNIT as u32)
+        } else {
+            set
+        };
         assert!(set.encrypt_batch(&context(), &items()).await.is_ok());
         assert!(serving.inner.encrypt_calls() > 0);
         tokio::time::timeout(Duration::from_secs(1), async {

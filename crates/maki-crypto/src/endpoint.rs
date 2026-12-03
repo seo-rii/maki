@@ -1033,10 +1033,15 @@ impl EndpointSet {
                 endpoint: endpoint.clone(),
                 changed: changed.clone(),
             };
-            let frozen = endpoint
-                .contract_deferred
-                .load(Ordering::SeqCst)
-                .then(|| contract.clone());
+            let frozen = endpoint.contract_deferred.load(Ordering::SeqCst).then(|| {
+                let mut required = contract.clone();
+                if let Some(bound) = self.plaintext_size {
+                    required
+                        .supported_plaintext_sizes
+                        .retain(|&size| size == bound);
+                }
+                required
+            });
             let task = tokio::spawn(async move {
                 let _guard = guard;
                 let result = async {
