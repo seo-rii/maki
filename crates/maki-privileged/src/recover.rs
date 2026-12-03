@@ -126,7 +126,7 @@ const MAX_NODES: usize = lvm_preflight::MAX_DEVICES + lvm_preflight::MAX_LVS;
 fn names(directory: &Path) -> io::Result<Vec<String>> {
     let limit = lvm_preflight::MAX_DEVICES.max(lvm_preflight::MAX_LVS);
     let mut result = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
+    for entry in crate::sysfs::list(directory)? {
         let name = entry?
             .file_name()
             .into_string()
@@ -141,12 +141,16 @@ fn names(directory: &Path) -> io::Result<Vec<String>> {
 }
 
 fn inventory(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockIdentity>> {
+    crate::sysfs::walk(|| inventory_once(record, sysfs))
+}
+
+fn inventory_once(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockIdentity>> {
     let nbd = record
         .device
         .strip_prefix("/dev/")
         .ok_or_else(|| invalid("invalid NBD path"))?;
     let mut nodes = Vec::new();
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         let name = entry
             .file_name()
@@ -156,13 +160,13 @@ fn inventory(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockId
         let (dm_name, dm_uuid, slaves) = if name == nbd || is_nbd_partition(sysfs, &name, nbd)? {
             (None, None, Vec::new())
         } else if name.starts_with("dm-") {
-            let dm_name = std::fs::read_to_string(path.join("dm/name"))?
+            let dm_name = crate::sysfs::read(&path.join("dm/name"))?
                 .trim()
                 .to_string();
             if mapped_volume_group(&dm_name).as_deref() != Some(&record.attachment.vg_name) {
                 continue;
             }
-            let uuid = std::fs::read_to_string(path.join("dm/uuid"))?
+            let uuid = crate::sysfs::read(&path.join("dm/uuid"))?
                 .trim()
                 .to_string();
             if !uuid.starts_with("LVM-") {
@@ -177,7 +181,7 @@ fn inventory(record: &BoundDeviceRecord, sysfs: &Path) -> io::Result<Vec<BlockId
         }
         nodes.push(BlockIdentity {
             name,
-            device: device_number(&std::fs::read_to_string(path.join("dev"))?)?,
+            device: device_number(&crate::sysfs::read(&path.join("dev"))?)?,
             dm_name,
             dm_uuid,
             slaves,
