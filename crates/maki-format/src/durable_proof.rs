@@ -382,7 +382,7 @@ impl DurableProofStore {
     ) -> Result<Option<ProofCopy>, FormatError> {
         // A future format may change the record length: its recognizable
         // header is refused without reading its unbounded payload.
-        let Some(bytes) = crate::ab::read_fixed_copy::<DURABLE_PROOF_SIZE>(
+        let Ok(bytes) = crate::ab::read_fixed_copy::<DURABLE_PROOF_SIZE>(
             backing,
             path,
             DURABLE_PROOF_MAGIC,

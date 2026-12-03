@@ -355,6 +355,9 @@ struct EngineInner {
     /// Write admission refused a write for free space since the worker's
     /// last pass (BUG-106): the next pass checkpoints to give space back.
     space_refused: AtomicBool,
+    /// Writes and trims refused with ENOSPC, by cause, and the inline
+    /// reclaims and reclaim-queue waits of admission (metrics only).
+    refusals: AdmissionCounters,
     last_checkpoint_at: parking_lot::Mutex<Duration>,
     /// Clock time before which the worker does not retry after a failed
     /// pass (BUG-101); `None` after a success.
@@ -366,6 +369,10 @@ struct EngineInner {
     /// Published samples have their own memory-only locks: `free_space_refresh`
     /// may be held across a stalled statvfs, and `volume` across storage I/O.
     observed_free_space: parking_lot::Mutex<Option<(Option<u64>, Duration)>>,
+    /// The error of the last free-space query, `None` once a query answers
+    /// (with or without a reading). Kept for refusals and status; the first
+    /// failure after an answer is logged at WARN, repeats at DEBUG.
+    free_space_error: parking_lot::Mutex<Option<String>>,
     observed_volume: parking_lot::Mutex<VolumeSnapshot>,
     /// Mirrors `Volume::journal_writeback_uncertain` after every journal
     /// operation, so [`Engine::state`] can report it without the volume
@@ -376,6 +383,10 @@ struct EngineInner {
     /// may have left the in-memory volume half updated: every later request
     /// fails until the volume is attached again (BUG-125).
     failure: OnceLock<String>,
+    /// Set when the background checkpoint worker ended by a panic. Requests
+    /// are still served, but checkpoints run only inline or on request
+    /// until the volume is attached again, so the engine reports degraded.
+    worker_failure: OnceLock<String>,
     /// FLUSH and FUA latency (SPEC §40 `maki_flush_seconds`,
     /// `maki_fua_seconds`), measured on the engine clock.
     flush_latency: LatencyStats,
@@ -818,11 +829,14 @@ impl Engine {
             checkpoints_total: AtomicU64::new(0),
             checkpoint_failures_total: AtomicU64::new(0),
             space_refused: AtomicBool::new(false),
+            refusals: AdmissionCounters::default(),
             free_space_refresh: parking_lot::Mutex::new(()),
             observed_free_space: parking_lot::Mutex::new(None),
+            free_space_error: parking_lot::Mutex::new(None),
             observed_volume: parking_lot::Mutex::new(observed_volume),
             journal_uncertain: AtomicBool::new(false),
             failure: OnceLock::new(),
+            worker_failure: OnceLock::new(),
             flush_latency: LatencyStats::default(),
             fua_latency: LatencyStats::default(),
             active_requests: AtomicU64::new(0),
@@ -1518,12 +1532,22 @@ impl Engine {
                 match outcome? {
                     Admission::Admit => return Ok(()),
                     Admission::Queue => {
+                        engine
+                            .inner
+                            .refusals
+                            .reclaim_queue_waits
+                            .fetch_add(1, Ordering::Relaxed);
                         // A queued pass always leaves a ticket behind.
                         if let Some(ticket) = ticket.as_mut() {
                             ticket.wait().await;
                         }
                     }
                     Admission::Reclaim => {
+                        engine
+                            .inner
+                            .refusals
+                            .inline_reclaims
+                            .fetch_add(1, Ordering::Relaxed);
                         // Never wait for the checkpoint gate while holding
                         // volume.
                         engine.inner.checkpoint(false).await?;
@@ -1710,26 +1734,38 @@ impl Engine {
             } else {
                 policy.low_space_checkpoint_bytes
             };
+            let refusals = &self.inner.refusals;
             let reserved = policy
                 .emergency_reserve_bytes
                 .checked_add(headroom)
                 .ok_or_else(|| {
+                    refusals.reserve.fetch_add(1, Ordering::Relaxed);
                     enospc(format!(
                         "emergency reserve {} plus checkpoint headroom {} exceeds free-space accounting range",
                         policy.emergency_reserve_bytes, policy.low_space_checkpoint_bytes
                     ))
                 })?;
             let required = reserved.checked_add(append_footprint).ok_or_else(|| {
+                refusals.reserve.fetch_add(1, Ordering::Relaxed);
                 enospc(format!(
                     "reserves {reserved} plus journal append footprint {append_footprint} exceeds free-space accounting range"
                 ))
             })?;
-            let Some(free) = self.inner.backing_free_bytes(Duration::ZERO) else {
-                return Err(enospc(
-                    "backing free space unavailable while emergency reserve is enabled",
-                ));
+            let free = match self.inner.fresh_free_bytes() {
+                Ok(Some(free)) => free,
+                unknown => {
+                    refusals.space_unknown.fetch_add(1, Ordering::Relaxed);
+                    let why = match unknown {
+                        Err(error) => format!("free-space query failed: {error}"),
+                        Ok(_) => "the backing reports no free-space reading".to_string(),
+                    };
+                    return Err(enospc(format!(
+                        "backing free space unavailable while emergency reserve is enabled: {why}"
+                    )));
+                }
             };
             if free < required {
+                refusals.reserve.fetch_add(1, Ordering::Relaxed);
                 // The refusal stays side-effect free, but a checkpoint may
                 // delete covered segments and punch pending trims: wake the
                 // worker instead of waiting for its interval, since its own
@@ -1759,7 +1795,9 @@ impl Engine {
             && (reclaims >= MAX_RECLAIM_ROUNDS
                 || volume.checkpoint_sequence() >= volume.journal_appended_sequence());
         if exhausted {
+            let refusals = &self.inner.refusals;
             return Err(if over_overlay {
+                refusals.overlay_limit.fetch_add(1, Ordering::Relaxed);
                 enospc(format!(
                     "overlay at its limit ({} bytes / {} units held, limits {} bytes / {} \
                      units) and cannot be reclaimed",
@@ -1769,6 +1807,7 @@ impl Engine {
                     self.inner.max_overlay_entries
                 ))
             } else {
+                refusals.journal_limit.fetch_add(1, Ordering::Relaxed);
                 enospc(format!(
                     "journal at hard limit {} bytes and cannot be reclaimed",
                     policy.journal_max_bytes
@@ -1800,15 +1839,19 @@ impl Engine {
     /// there is nothing to apply, and a caller must not report the change as
     /// applied (O-09).
     pub fn resize_cache(&self, max_bytes: u64) -> bool {
-        self.configure_cache(max_bytes, None)
+        self.configure_cache(Some(max_bytes), None)
     }
 
-    /// Apply an already validated read-cache size and optional TTL together.
-    /// Omitting TTL preserves its current value.
-    pub fn configure_cache(&self, max_bytes: u64, ttl: Option<Duration>) -> bool {
+    /// Apply an already validated read-cache size and TTL together.
+    /// Omitting either preserves its current value.
+    pub fn configure_cache(&self, max_bytes: Option<u64>, ttl: Option<Duration>) -> bool {
         match &self.inner.cache {
             Some(cache) => {
-                cache.reconfigure(max_bytes, ttl);
+                match (max_bytes, ttl) {
+                    (Some(max_bytes), ttl) => cache.reconfigure(max_bytes, ttl),
+                    (None, Some(ttl)) => cache.set_ttl(ttl),
+                    (None, None) => {}
+                }
                 true
             }
             None => false,
@@ -1928,7 +1971,14 @@ impl Engine {
         let now = self.inner.clock.now();
         let (volume, volume_busy) = match self.inner.volume.try_read() {
             Ok(volume) => (VolumeSnapshot::new(&volume, self.state(), now), false),
-            Err(_) => (self.inner.observed_volume.lock().clone(), true),
+            Err(_) => {
+                // The metadata is the last published observation, but the
+                // state needs no volume lock: a session, engine or worker
+                // that stopped meanwhile is reported now, with its reason.
+                let mut volume = self.inner.observed_volume.lock().clone();
+                volume.state = self.state();
+                (volume, true)
+            }
         };
         let cache = self
             .inner
@@ -1958,6 +2008,7 @@ impl Engine {
     ) -> EngineStats {
         let resources =
             self.resource_usage_from(volume.overlay_bytes, volume.journal_pending_bytes);
+        let refusals = &self.inner.refusals;
         EngineStats {
             active_callbacks: resources.active_callbacks,
             admission_slots: resources.active_callbacks,
@@ -1993,6 +2044,13 @@ impl Engine {
             backing_free_bytes,
             checkpoints_total: self.inner.checkpoints_total.load(Ordering::Relaxed),
             checkpoint_failures_total: self.inner.checkpoint_failures_total.load(Ordering::Relaxed),
+            backing_free_space_error: self.inner.free_space_error.lock().clone(),
+            write_refusals_reserve_total: refusals.reserve.load(Ordering::Relaxed),
+            write_refusals_space_unknown_total: refusals.space_unknown.load(Ordering::Relaxed),
+            write_refusals_journal_limit_total: refusals.journal_limit.load(Ordering::Relaxed),
+            write_refusals_overlay_limit_total: refusals.overlay_limit.load(Ordering::Relaxed),
+            inline_reclaims_total: refusals.inline_reclaims.load(Ordering::Relaxed),
+            reclaim_queue_waits_total: refusals.reclaim_queue_waits.load(Ordering::Relaxed),
             state: volume.state.clone(),
         }
     }
@@ -2015,16 +2073,39 @@ impl EngineInner {
         if let Some(value) = self.cached_free_bytes(max_age) {
             return value;
         }
-        let value = match self.backing.free_bytes() {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::debug!("backing free-space query failed: {e}");
-                None
+        self.query_free_bytes().unwrap_or(None)
+    }
+
+    /// A fresh free-space sample for write admission: the reading, `None`
+    /// when the backing has none, or the error of the failed query.
+    fn fresh_free_bytes(&self) -> Result<Option<u64>, String> {
+        let _refresh = self.free_space_refresh.lock();
+        self.query_free_bytes()
+    }
+
+    /// Query the backing and publish the sample (a failed query publishes
+    /// "unknown"); the caller holds `free_space_refresh`. The first failure
+    /// after a query that answered is a warning: at the default level it is
+    /// the only place the cause of the refusals that follow is logged.
+    fn query_free_bytes(&self) -> Result<Option<u64>, String> {
+        let result = self.backing.free_bytes().map_err(|e| e.to_string());
+        {
+            let mut last_error = self.free_space_error.lock();
+            match &result {
+                Ok(_) => *last_error = None,
+                Err(error) => {
+                    if last_error.is_none() {
+                        tracing::warn!("backing free-space query failed: {error}");
+                    } else {
+                        tracing::debug!("backing free-space query failed: {error}");
+                    }
+                    *last_error = Some(error.clone());
+                }
             }
-        };
+        }
         let now = self.clock.now();
-        *self.observed_free_space.lock() = Some((value, now));
-        value
+        *self.observed_free_space.lock() = Some((result.clone().unwrap_or(None), now));
+        result
     }
 
     /// Record a plaintext hit or return ciphertext to decrypt. The caller
@@ -2098,6 +2179,19 @@ impl EngineInner {
         }
     }
 
+    /// Latch the background checkpoint worker's panic (first one wins); see
+    /// [`Self::worker_failure`].
+    fn worker_panicked(&self, message: &str) {
+        let reason = format!("checkpoint worker panicked: {message}");
+        if self.worker_failure.set(reason).is_ok() {
+            tracing::error!(
+                "background checkpoint worker stopped: it panicked: {message}; checkpoints run \
+                 only when a write reaches the journal or overlay bound or one is requested \
+                 until the volume is attached again"
+            );
+        }
+    }
+
     /// Refuse work once the engine has latched a failure.
     fn check_running(&self) -> Result<(), CoreError> {
         match self.failure.get() {
@@ -2147,11 +2241,20 @@ impl EngineInner {
                 ),
             };
         }
+        if let Some(reason) = self.worker_failure.get() {
+            return EngineState::Degraded {
+                reason: format!(
+                    "{reason}; background checkpoints stopped and run only when a write \
+                     reaches the journal or overlay bound or one is requested; attach the \
+                     volume again"
+                ),
+            };
+        }
         match state {
             EngineState::Ready if self.journal_uncertain.load(Ordering::SeqCst) => {
                 EngineState::Degraded {
-                    reason: "journal sync failed; FLUSH and FUA fail until the unsynced records \
-                             are rewritten and synced"
+                    reason: "journal sync failed; FLUSH and FUA fail until the journal's torn \
+                             tail is truncated and its unsynced records are rewritten and synced"
                         .to_string(),
                 }
             }
@@ -2460,8 +2563,39 @@ impl EngineInner {
 }
 
 /// The background checkpoint worker. Holds only a weak reference so it
-/// exits once the engine is dropped (the engine's drop wakes it).
+/// exits once the engine is dropped (the engine's drop wakes it). The
+/// returned task waits for the worker's own and latches a panic that ends
+/// it as a degraded engine (a panic under the volume write lock also stops
+/// the engine, BUG-125); a worker that stopped silently would leave the
+/// engine ready with no background checkpoints.
 fn spawn_checkpoint_worker(
+    weak: Weak<EngineInner>,
+    notify: Arc<Notify>,
+    clock: Arc<dyn Clock>,
+) -> tokio::task::JoinHandle<()> {
+    let supervisor = weak.clone();
+    let worker = spawn_checkpoint_loop(weak, notify, clock);
+    tokio::spawn(async move {
+        let Err(error) = worker.await else {
+            return;
+        };
+        if !error.is_panic() {
+            return;
+        }
+        let panic = error.into_panic();
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|message| message.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a payload that is not text".to_string());
+        match supervisor.upgrade() {
+            Some(inner) => inner.worker_panicked(&message),
+            None => tracing::error!("background checkpoint worker panicked: {message}"),
+        }
+    })
+}
+
+fn spawn_checkpoint_loop(
     weak: Weak<EngineInner>,
     notify: Arc<Notify>,
     clock: Arc<dyn Clock>,
@@ -2804,10 +2938,12 @@ pub struct EngineStats {
     pub journal_pending_bytes: u64,
     /// Every journal segment on disk.
     pub journal_total_bytes: u64,
-    /// Journal segment syncs that failed since attach (F01).
+    /// Journal barriers that failed since attach (F01), at any step: tail
+    /// truncation, rewrite, sync or proof publication.
     pub journal_sync_failures_total: u64,
-    /// A failed journal sync has not been followed by a successful rewrite
-    /// and sync yet: FLUSH and FUA are failing until it is.
+    /// A failed journal barrier (or a torn tail that could not be truncated)
+    /// has not been followed by a successful barrier yet: FLUSH and FUA are
+    /// failing until it is.
     pub journal_writeback_uncertain: bool,
     pub overlay_units: usize,
     pub overlay_bytes: u64,
@@ -2819,7 +2955,36 @@ pub struct EngineStats {
     pub backing_free_bytes: Option<u64>,
     pub checkpoints_total: u64,
     pub checkpoint_failures_total: u64,
+    /// The error of the last free-space query, `None` once a query answers.
+    pub backing_free_space_error: Option<String>,
+    /// Writes and trims refused with ENOSPC because free space does not
+    /// cover the emergency reserve, checkpoint headroom and append (or that
+    /// sum overflows).
+    pub write_refusals_reserve_total: u64,
+    /// ... because the emergency reserve is enabled and free space is
+    /// unknown (no reading, or a failed query).
+    pub write_refusals_space_unknown_total: u64,
+    /// ... because the journal hard limit cannot be reclaimed below.
+    pub write_refusals_journal_limit_total: u64,
+    /// ... because the overlay bound cannot be reclaimed below.
+    pub write_refusals_overlay_limit_total: u64,
+    /// Checkpoints a write or trim ran inline at the journal or overlay
+    /// bound before appending.
+    pub inline_reclaims_total: u64,
+    /// Times a write or trim waited behind another one's inline reclaim.
+    pub reclaim_queue_waits_total: u64,
     pub state: EngineState,
+}
+
+/// Admission counters behind [`EngineStats`]'s refusal and reclaim totals.
+#[derive(Debug, Default)]
+struct AdmissionCounters {
+    reserve: AtomicU64,
+    space_unknown: AtomicU64,
+    journal_limit: AtomicU64,
+    overlay_limit: AtomicU64,
+    inline_reclaims: AtomicU64,
+    reclaim_queue_waits: AtomicU64,
 }
 
 /// Key a decryption's plaintexts by unit, checking the provider contract

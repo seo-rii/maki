@@ -66,7 +66,15 @@ prints too: an HTTP provider
 .B timeout
 under 600 ms: while the first address family of an endpoint's host does not
 answer, that leaves the other family less than half of the timeout and, at
-300 ms or less, none.
+300 ms or less, none; a remote transport
+.B timeout
+above 60 s or a remote provider's
+.B crypto.batch.max_wait
+above 1 s, more likely a slipped unit than a choice; and a
+.B crypto.max_operation_time
+that the
+.B stall
+availability policy does not apply.
 .PP
 .BR "volume inspect" " and " check
 first ask, on Linux, whether the user running them may write the backing
@@ -143,7 +151,9 @@ refuses return 1. A check that finds no error returns zero whatever its deep
 verdict: zero does not mean
 .BR clean .
 A deep check reporting
-.BR recoverable ,
+.BR recoverable " or " legacy
+(a volume in the superblock envelope v1 of an earlier release, which no
+attach accepts until it is migrated),
 or, read-only (above),
 .BR unproven ,
 returns zero too; a script that needs

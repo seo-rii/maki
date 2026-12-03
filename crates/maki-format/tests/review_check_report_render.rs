@@ -11,6 +11,7 @@ fn a_report_renders_its_lines_in_order_and_ends_with_the_verdict() {
         errors: vec!["slot 3 does not decode".into()],
         warnings: vec!["journal tail is torn".into(), "second".into()],
         info: vec!["deep check verdict: failed".into()],
+        deep_verdict: None,
     };
     assert_eq!(
         report.render(),
@@ -29,8 +30,35 @@ fn a_report_without_errors_passes() {
         errors: Vec::new(),
         warnings: vec!["read-only".into()],
         info: Vec::new(),
+        deep_verdict: None,
     };
     assert_eq!(report.render(), "warning: read-only\ncheck passed\n");
     assert_eq!(report.verdict(), "passed");
     assert_eq!(CheckReport::default().render(), "check passed\n");
+}
+
+#[test]
+fn a_deep_verdict_prints_its_word() {
+    use maki_format::checker::DeepVerdict;
+    let words: Vec<String> = [
+        DeepVerdict::Clean,
+        DeepVerdict::Recoverable,
+        DeepVerdict::Unproven,
+        DeepVerdict::Legacy,
+        DeepVerdict::Unrecoverable,
+    ]
+    .iter()
+    .map(|verdict| verdict.to_string())
+    .collect();
+    assert_eq!(
+        words,
+        [
+            "clean",
+            "recoverable",
+            "unproven",
+            "legacy",
+            "unrecoverable"
+        ]
+    );
+    assert_eq!(CheckReport::default().deep_verdict, None);
 }

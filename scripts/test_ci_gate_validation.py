@@ -308,7 +308,7 @@ class PythonSuites(unittest.TestCase):
                          sorted(allowed))
         # On Linux only, and before the bytecode gate, which covers it too.
         step = job.index("      - name: script tests that need root (Linux)\n"
-                         "        if: runner.os == 'Linux'\n")
+                         "        if: ${{ !cancelled() && runner.os == 'Linux' }}\n")
         self.assertLess(step, job.index("sudo python3 -B scripts/run_python_tests.py"))
         self.assertLess(job.index("sudo python3 -B scripts/run_python_tests.py"),
                         job.index(f"      - name: {BYTECODE_STEP}\n"))
@@ -316,7 +316,8 @@ class PythonSuites(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "the step runs in bash on Linux runners")
     def test_bytecode_gate_follows_the_suites_and_rejects_a_cache_directory(self):
         job = self.pull_request_job()
-        gate = job.index(f"      - name: {BYTECODE_STEP}\n        if: runner.os == 'Linux'\n")
+        gate = job.index(f"      - name: {BYTECODE_STEP}\n"
+                         "        if: ${{ !cancelled() && runner.os == 'Linux' }}\n")
         self.assertLess(job.rindex("scripts/run_python_tests.py"), gate)
         with tempfile.TemporaryDirectory(prefix="maki-ci-gate-") as directory:
             root = Path(directory)
@@ -677,6 +678,106 @@ class CgroupLeafRequirement(unittest.TestCase):
     def test_the_test_reads_the_variable(self):
         source = (ROOT / "crates" / "maki-nbdkit" / "src" / "security" / "memory.rs").read_text()
         self.assertIn(f'const REQUIRE_CGROUP_V2_LEAF: &str = "{self.VARIABLE}";', source)
+
+
+def workflow_jobs():
+    """Each job's body by name, from the `jobs:` section only (the triggers
+    under `on:` are indented like jobs)."""
+    workflow = WORKFLOW.read_text()
+    section = workflow[workflow.index("\njobs:\n"):]
+    return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", section))
+
+
+def step_condition(body):
+    """A step's `if:` expression, or None."""
+    match = re.search(r"(?m)^        if: (.+)$", body)
+    return match.group(1) if match else None
+
+
+class RunLimits(unittest.TestCase):
+    """What a run costs and what it reports: a superseded pull-request run is
+    cancelled, every job has a time limit, and the host test jobs report every
+    failing step and test binary, not only the first."""
+
+    HOST_JOBS = ("pr", "latest-stable")
+    SHIPPED_CLIPPY = "shipped feature set clippy (release)"
+
+    def test_a_newer_push_to_a_pull_request_cancels_its_older_run_only(self):
+        workflow = WORKFLOW.read_text()
+        top = workflow[:workflow.index("\njobs:\n")]
+        # Keyed on the pull request; every other run (a push to main, the
+        # schedule, a dispatch) has a group of its own, which nothing queued
+        # after it can cancel or hold back.
+        self.assertIn(
+            "\nconcurrency:\n"
+            "  group: ${{ github.event_name == 'pull_request' && "
+            "format('ci-pr-{0}', github.event.pull_request.number) || "
+            "format('ci-run-{0}', github.run_id) }}\n"
+            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+            top)
+        self.assertEqual(workflow.count("concurrency:"), 1)
+        for other in ("release.yml", "fuzz-qualification.yml"):
+            with self.subTest(workflow=other):
+                group = re.search(r"(?m)^  group: (\S+)$",
+                                  (WORKFLOW.parent / other).read_text()).group(1)
+                self.assertFalse(group.startswith("ci-"), group)
+
+    def test_every_job_has_a_time_limit_below_the_hosted_default(self):
+        found = workflow_jobs()
+        self.assertGreater(len(found), 10)
+        for job, body in found.items():
+            with self.subTest(job=job):
+                limit = re.findall(r"(?m)^    timeout-minutes: (\d+)$", body)
+                self.assertEqual(len(limit), 1)
+                # GitHub ends a job at 360 minutes anyway.
+                self.assertLess(int(limit[0]), 360)
+
+    def test_the_host_jobs_run_every_check_after_a_failing_one(self):
+        for job in self.HOST_JOBS:
+            with self.subTest(job=job):
+                listed = steps(workflow_jobs()[job])
+                names = [name for name, _ in listed]
+                # Setup ends with formatting, the first check; every step after
+                # it runs whatever failed before it, unless the run was
+                # cancelled.
+                first = names.index("fmt (Linux)")
+                self.assertLess(first, names.index("clippy"))
+                for name, body in listed[first + 1:]:
+                    condition = step_condition(body)
+                    self.assertIsNotNone(condition, name)
+                    self.assertTrue(condition.startswith("${{ !cancelled()"), (name, condition))
+                    self.assertTrue(condition.endswith(" }}"), (name, condition))
+                for name, body in listed[:first + 1]:
+                    self.assertNotIn("cancelled()", body, name)
+                tests = dict(listed)["workspace tests"]
+                self.assertIn("        run: python scripts/run_cargo_tests.py --workspace --locked "
+                              "--no-fail-fast\n", tests)
+
+    def test_the_host_jobs_lint_the_shipped_feature_set(self):
+        # The workspace's clippy unifies features: the fuzz harness turns on
+        # `fuzzing` and the test dev-dependencies `failpoints` and
+        # `fake-provider`. The shipped packages alone, without their tests,
+        # are what the release builds compile.
+        workflow = WORKFLOW.read_text()
+        shipped = set()
+        for line in re.findall(r"cargo build --release --locked ((?:-p [\w-]+ ?)+)\n", workflow):
+            shipped.update(line.split()[1::2])
+        self.assertEqual(shipped, {"maki", "maki-attach", "maki-check", "maki-nbdkit",
+                                   "maki-witness-cli"})
+        for job in self.HOST_JOBS:
+            with self.subTest(job=job):
+                listed = dict(steps(workflow_jobs()[job]))
+                step = listed[self.SHIPPED_CLIPPY]
+                self.assertEqual(step_condition(step), "${{ !cancelled() }}")
+                run = re.search(r"(?m)^        run: (.+)$", step).group(1)
+                words = run.split()
+                self.assertEqual(words[:4], ["cargo", "clippy", "--locked", "--release"])
+                self.assertEqual(words[-3:], ["--", "-D", "warnings"])
+                packages = words[4:-3]
+                self.assertEqual(packages[0::2], ["-p"] * (len(packages) // 2))
+                self.assertEqual(set(packages[1::2]), shipped)
+                self.assertEqual(len(packages), 2 * len(shipped))
+                self.assertNotIn("fuzz", run)
 
 
 class KernelLifecycleJob(unittest.TestCase):
@@ -1835,7 +1936,8 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,
                                      "wall_seconds": cpu, "executions": 10, "rounds_run": 1,
-                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False}]} for worker in range(1, 5)]}))
+                                     "rounds": [{"round": 1, "exit": 0, "signal": None, "stopped": False,
+                                                 "executions": 10}]} for worker in range(1, 5)]}))
                     step_summary.write_text("")
                     result = run_bash(job_step_script(summary, "summarize the campaign"), root, {
                         "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp), "GITHUB_SHA": revision,

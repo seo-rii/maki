@@ -575,8 +575,9 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
 def shard_failures(record, cpu_share):
     """Why a shard did not qualify: the step or a process was interrupted
     or stopped at its deadline, a process exited nonzero, ended
-    MAX_EARLY_ROUNDS rounds in a row early or was not charged its share, or
-    a process wrote a failing input."""
+    MAX_EARLY_ROUNDS rounds in a row early or was not charged its share, a
+    round that exited 0 printed no executed inputs in its final statistics,
+    or a process wrote a failing input."""
     reasons = ["the step was interrupted"] if record.get("interrupted") else []
     seeds = record.get("seeds")
     if not isinstance(seeds, dict) or type(seeds.get("inputs")) is not int or seeds["inputs"] <= 0:
@@ -612,6 +613,12 @@ def shard_failures(record, cpu_share):
                             or entry["exit"] != 0 or "signal" not in entry or entry["signal"] is not None
                             or entry.get("stopped") is not False):
                         reasons.append(f"process {worker['worker']} round {index} did not complete normally")
+                    elif type(entry.get("executions")) is not int or entry["executions"] <= 0:
+                        # Exit status and CPU time are not the evidence: a
+                        # round without libFuzzer's final statistics (a
+                        # format that changed, none printed) is no proof
+                        # that it fuzzed, whatever the other rounds executed.
+                        reasons.append(f"process {worker['worker']} round {index} printed no executed inputs")
     for artifact in record["artifacts"]:
         if artifact["kind"] in FAILING_ARTIFACTS:
             reasons.append(f"{artifact['kind']} input {artifact['name']}")

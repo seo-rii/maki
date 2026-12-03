@@ -9,12 +9,14 @@ Status reports these observation boundaries:
 
 | Field | Meaning |
 |---|---|
+| `version` | Version of the running daemon's build. Packages restart no service on upgrade, so a volume started before an upgrade reports the earlier version until its `maki@` unit is restarted |
 | `state` | `ready` or `degraded` when the volume metadata can be observed immediately; `busy` while its lock is unavailable |
-| `last_observed_state` | Engine state associated with the reported volume metadata; a cached `ready` value does not establish current readiness |
+| `last_observed_state` | Engine state. While `busy`, the volume metadata is the cached observation, but the state is read again without the volume lock: a stopped engine, a stopped rollback session or a stopped checkpoint worker shows at once as `degraded` with its `degraded_reason`. A `ready` value while `busy` does not establish current readiness |
 | `observability.volume_snapshot` | `current` for an immediate metadata observation, or `cached` for the last completed journal/flush/checkpoint observation |
 | `observability.volume_snapshot_age_ms` | Age of that volume observation, using the engine's monotonic clock |
 | `observability.backing_space` | `cached` after an operational free-space query completes, or `unavailable` before one has completed |
 | `observability.backing_space_age_ms` | Age of the free-space sample, or `null` when unavailable |
+| `backing_free_space_error` | The error of the last free-space query, or `null` once a query answered, with or without a reading |
 | `observability.cache_snapshot` | `current` when cache statistics can be observed immediately, otherwise `unavailable` |
 | `io_state`, `drain_error`, `io_active_callbacks` | Current admission/drain state and the number of admitted NBD callbacks that have not finished, independently of the volume metadata observation |
 
@@ -90,6 +92,20 @@ samples. Provider processing remains the dispatcher's
 when attributing a wait; the series do not form an additive partition of a
 request.
 
+## Crypto queue and ciphertext gauges
+
+| Metric | Meaning |
+|---|---|
+| `maki_crypto_pending_items`, `maki_crypto_pending_bytes` | Items and bytes queued in the remote batch scheduler and not yet dispatched, both lanes together: plaintext waiting for encryption and ciphertext waiting for decryption. `0` for local providers, which have no scheduler |
+| `maki_submission_queue_items`, `maki_submission_queue_bytes` | Aliases of `maki_crypto_pending_items` and `maki_crypto_pending_bytes`, the same observation under the names SPEC §40 also lists; do not add them to the pending series |
+| `maki_ciphertext_bytes` | The decrypt lane's share of `maki_crypto_pending_bytes`: ciphertext waiting for decryption, which `limits.max_ciphertext_bytes` bounds. `0` for local providers |
+| `maki_overlay_bytes` | Ciphertext the overlay holds (journaled, not yet checkpointed records), which `limits.max_overlay_bytes` bounds, not `limits.max_ciphertext_bytes` ([journal bounds](configuration.md#journal-bounds)) |
+
+`maki_plaintext_bytes` is the plaintext of admitted requests, which
+`limits.max_plaintext_bytes` bounds. Pair each gauge with the limit named
+here: the overlay may legitimately hold more ciphertext than
+`limits.max_ciphertext_bytes` (256 MiB against 160 MiB by default).
+
 ## Logs
 
 Status and metrics answer "what is the state now"; the log answers "why".
@@ -120,7 +136,14 @@ long it stays open and the error that opened it, also when a half-open probe
 fails and opens it again) and an `INFO` line when it closes. Under the `stall`
 policy an operation retries for as long as its endpoints fail and never
 returns their errors, so these lines, and each endpoint's `last_failure` in
-`maki status`, are where such an outage shows its cause. A failed NBD request
+`maki status`, are where such an outage shows its cause. A failed connection
+to a remote endpoint names its cause there where the operating system or the
+resolver reported one (a refused connection, a name that does not resolve;
+see [WebSocket and gRPC contracts](configuration.md#websocket-and-grpc-contracts)).
+At `debug`, the gRPC transport (target `maki_crypto_grpc`) also logs each
+failed connection attempt and each channel it retires, with the reason, and
+the WebSocket transport (`maki_crypto_websocket`) each failed connection
+attempt; neither line holds the endpoint URL. A failed NBD request
 (read, write, flush, trim or zero) is logged as a `WARN` `request failed` line
 with the operation, offset, length, errno, cause and error. The `cause` is a
 fixed name of the error's kind (`corrupt`, `integrity`, `io`, `format`,

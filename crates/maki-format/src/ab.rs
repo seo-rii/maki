@@ -49,12 +49,19 @@ pub(crate) fn read_copy_prefix(
     }
 }
 
+/// Why a fixed-size metadata copy cannot be decoded.
+pub(crate) enum FixedCopyRejection {
+    Missing,
+    Length(u64),
+    Shrunk,
+}
+
 /// The strict reader of a fixed-size, single-version-per-length record
 /// copy (the superblock, the durable proof), for loaders that must not
 /// treat a future format as an invalid copy and overwrite it from an older
 /// valid side, as the lenient [`AbStore::load`] would.
 ///
-/// `Ok(None)` is an invalid copy: missing, torn, or of another length. A
+/// A rejected copy is missing, torn, or of another length. A
 /// copy of another length whose 12-byte header carries `magic` and a
 /// version `supported` refuses is a future envelope whose checksum location
 /// is unknown, and fails with [`FormatError::Unsupported`] naming `what`;
@@ -67,16 +74,16 @@ pub(crate) fn read_fixed_copy<const N: usize>(
     magic: &[u8; 8],
     supported: impl Fn(u32) -> bool,
     what: &str,
-) -> Result<Option<[u8; N]>, FormatError> {
+) -> Result<Result<[u8; N], FixedCopyRejection>, FormatError> {
     let Some(file) = open_copy(backing, path)? else {
-        return Ok(None);
+        return Ok(Err(FixedCopyRejection::Missing));
     };
     let length = file.len()?;
     if length != N as u64 {
         if length >= 12 {
             let mut header = [0; 12];
             if !read_copy_prefix(file.as_ref(), &mut header)? {
-                return Ok(None);
+                return Ok(Err(FixedCopyRejection::Shrunk));
             }
             let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
             if &header[..8] == magic && !supported(version) {
@@ -85,13 +92,13 @@ pub(crate) fn read_fixed_copy<const N: usize>(
                 )));
             }
         }
-        return Ok(None);
+        return Ok(Err(FixedCopyRejection::Length(length)));
     }
     let mut bytes = [0; N];
     if !read_copy_prefix(file.as_ref(), &mut bytes)? {
-        return Ok(None);
+        return Ok(Err(FixedCopyRejection::Shrunk));
     }
-    Ok(Some(bytes))
+    Ok(Ok(bytes))
 }
 
 /// Last-resort cap on a metadata record file; larger is an invalid copy. Each

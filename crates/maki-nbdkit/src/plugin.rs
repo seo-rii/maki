@@ -19,11 +19,12 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
 use crate::adapter::{AdapterError, NbdAdapter};
+use crate::failure_log::FailureLog;
 
 /// `eprintln!` that cannot panic, for the lines this shim writes to stderr,
 /// which nbdkit forwards to its log. `eprintln!` panics when the write fails
@@ -88,45 +89,6 @@ fn guarded<T>(callback: &'static str, failure: T, body: impl FnOnce() -> T) -> T
             tracing::error!(callback, "panic caught at the nbdkit callback boundary");
             set_errno(libc::EIO);
             failure
-        }
-    }
-}
-
-/// Rate limit for diagnostic lines: at most one per second for each key,
-/// each reporting how many lines of that key were suppressed since the
-/// previous one. A key has its own window, so a flood of one failure never
-/// hides another (a read of a corrupt slot among writes refused for space).
-/// Keys come from fixed sets (operation, errno, cause), so the table stays
-/// small.
-struct FailureLog<K> {
-    state: Mutex<Vec<(K, Instant, u64)>>,
-}
-
-impl<K: PartialEq> FailureLog<K> {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// `Some(suppressed)` when a line for `key` may be written at `now`.
-    fn admit(&self, key: K, now: Instant) -> Option<u64> {
-        let mut state = self.state.lock();
-        match state.iter_mut().find(|(known, _, _)| *known == key) {
-            Some((_, last, suppressed))
-                if now.saturating_duration_since(*last) < Duration::from_secs(1) =>
-            {
-                *suppressed += 1;
-                None
-            }
-            Some((_, last, suppressed)) => {
-                *last = now;
-                Some(std::mem::take(suppressed))
-            }
-            None => {
-                state.push((key, now, 0));
-                Some(0)
-            }
         }
     }
 }
@@ -255,7 +217,19 @@ unsafe extern "C" fn config(key: *const c_char, value: *const c_char) -> c_int {
                     }
                 }
             };
-            *CONFIG_PATH.lock() = Some(path);
+            // nbdkit passes a repeated key again and refuses nothing: a
+            // second `config=` would replace the first without a word.
+            let mut stored = CONFIG_PATH.lock();
+            if let Some(first) = stored.as_ref() {
+                diagnostic!(
+                    "maki-nbdkit: config=<path> given more than once (first {}, then {}); \
+                     pass exactly one",
+                    first.display(),
+                    path.display()
+                );
+                return -1;
+            }
+            *stored = Some(path);
             0
         } else {
             diagnostic!("maki-nbdkit: unknown parameter {key}");
@@ -761,7 +735,7 @@ mod tests {
             checkpoint: maki_core::engine::CheckpointPolicy {
                 emergency_reserve_bytes: 0,
                 // No background checkpoint before the crash.
-                interval: Duration::from_secs(24 * 60 * 60),
+                interval: std::time::Duration::from_secs(24 * 60 * 60),
                 ..Default::default()
             },
             ..Default::default()
@@ -948,12 +922,17 @@ mod tests {
         assert_eq!(unready_reason(&ready), None);
     }
 
+    /// `CONFIG_PATH` is process-global: the tests that store a path take
+    /// turns.
+    static CONFIG_PATH_TEST: Mutex<()> = Mutex::new(());
+
     /// BUG-120: the `config` value went through `to_string_lossy`, so a path
     /// with a non-UTF-8 byte was stored with U+FFFD in its place and attach
     /// then failed with a misleading "not found", or opened a file whose
     /// name literally contains U+FFFD. Such a value is refused instead.
     #[test]
     fn config_keeps_the_original_path_across_daemonization() {
+        let _turn = CONFIG_PATH_TEST.lock();
         let before = CONFIG_PATH.lock().take();
         // A trailing /. requires a directory. Anchoring must not turn it into a
         // valid regular-file path. Path equality normalizes this case, so
@@ -974,6 +953,27 @@ mod tests {
             *CONFIG_PATH.lock(),
             Some(stored),
             "a rewritten path was stored"
+        );
+        *CONFIG_PATH.lock() = before;
+    }
+
+    /// nbdkit passes every `key=value` to `.config` in order and does not
+    /// refuse a repeated key: a second `config=` replaced the first without
+    /// a word, so `config=a.toml config=b.toml` attached volume b.
+    #[test]
+    fn a_repeated_config_parameter_is_refused() {
+        let _turn = CONFIG_PATH_TEST.lock();
+        let before = CONFIG_PATH.lock().take();
+        let first = unsafe { config(c"config".as_ptr(), c"/etc/maki/volumes/a.toml".as_ptr()) };
+        assert_eq!(first, 0);
+        for repeated in [c"/etc/maki/volumes/b.toml", c"/etc/maki/volumes/a.toml"] {
+            let status = unsafe { config(c"config".as_ptr(), repeated.as_ptr()) };
+            assert_eq!(status, -1, "a repeated config= was accepted: {repeated:?}");
+        }
+        assert_eq!(
+            CONFIG_PATH.lock().as_deref(),
+            Some(std::path::Path::new("/etc/maki/volumes/a.toml")),
+            "the first config= was replaced"
         );
         *CONFIG_PATH.lock() = before;
     }
@@ -1004,6 +1004,17 @@ mod tests {
                 config(c"config".as_ptr(), c"/tmp/\xff.toml".as_ptr())
             }),
             ("missing config path", unsafe { config_complete() }),
+            ("repeated config path", unsafe {
+                // The first must be accepted (a refused first one fails
+                // the child as "not refused"); the second is the refusal.
+                let first = config(c"config".as_ptr(), c"/tmp/first.toml".as_ptr());
+                let second = config(c"config".as_ptr(), c"/tmp/second.toml".as_ptr());
+                if first == 0 {
+                    second
+                } else {
+                    0
+                }
+            }),
             (
                 "failed startup",
                 startup::Startup::new().run(|| Err("fixture startup error".into())),

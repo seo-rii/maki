@@ -8,6 +8,16 @@ An existing volume must retain its stored geometry.
 This also applies to local and remote rollback-protected volumes: reuse opens
 the existing witness-backed format rather than starting enrollment again.
 Incomplete or invalid formats are rejected even with `--destroy-data`.
+A backing root that holds files of an earlier volume but no superblock is no
+volume to reuse: creation refuses it with its cause, as `maki volume create`
+does ("backing root is not empty: ... use an empty root"), with or without
+`--destroy-data`, and the benchmark exits 1.
+
+A run that fails still ends its writer session: it lets the requests already
+submitted end, waits for the background checkpoint and releases a remote
+writer, as a successful run does. A release that fails is reported after the
+run's own failure ("...; additionally the writer could not be released: ...");
+the remote writer can then stay claimed until `maki volume takeover`.
 
 The default remains one caller, sequential writes, one final FLUSH, then
 verified sequential reads, followed by a separate final verification sweep.

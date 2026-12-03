@@ -135,3 +135,38 @@ fn a_combined_identity_pem_owned_by_another_user_is_refused() {
     write(&path, identity.cert.pem().as_bytes(), 0o644);
     read_tls_file("http", "client_cert_file", path.to_str().unwrap(), true).unwrap();
 }
+
+/// A CA bundle decides which endpoints receive plaintext, as the volume
+/// configuration that names it does, yet only the configuration was
+/// checked for write access: a world-writable `ca_file` let any local user
+/// replace the trust root. A certificate or CA bundle that others may write
+/// is refused (the descriptor that is read is checked, through a symlink
+/// too); one only its group may write is still read, with a warning, and
+/// any owner stays allowed.
+#[test]
+fn a_trust_file_writable_by_others_is_refused() {
+    let identity = rcgen::generate_simple_self_signed(vec!["maki-client".into()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("ca.pem");
+    let link = dir.path().join("link.pem");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for mode in [0o646, 0o666, 0o602] {
+        write(&real, identity.cert.pem().as_bytes(), mode);
+        for (section, what, path, combined) in [
+            ("http", "ca_file", &real, false),
+            ("http", "ca_file", &link, false),
+            ("websocket", "client_cert_file", &real, false),
+            ("http", "client_cert_file", &real, true),
+        ] {
+            let Err(error) = read_tls_file(section, what, path.to_str().unwrap(), combined) else {
+                panic!("{section} {what} with mode {mode:04o} was accepted");
+            };
+            let message = error.to_string();
+            assert!(message.contains("writable by others"), "{message}");
+            assert!(message.contains(&format!("{mode:04o}")), "{message}");
+        }
+    }
+    write(&real, identity.cert.pem().as_bytes(), 0o664);
+    read_tls_file("http", "ca_file", link.to_str().unwrap(), false).unwrap();
+    read_tls_file("http", "client_cert_file", real.to_str().unwrap(), true).unwrap();
+}

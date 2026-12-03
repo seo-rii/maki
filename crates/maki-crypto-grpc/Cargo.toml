@@ -16,6 +16,7 @@ publish = false
 fuzzing = []
 
 [dependencies]
+tracing.workspace = true
 # `tls-trust`: the roots every remote transport trusts.
 maki-crypto = { workspace = true, features = ["tls-trust"] }
 # The method-path rule configuration validation applies.
@@ -60,3 +61,5 @@ bytes = "1"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 uuid.workspace = true
+# Captures the provider's debug events (`review_connect_failure_cause.rs`).
+tracing-subscriber.workspace = true

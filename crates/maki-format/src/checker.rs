@@ -22,6 +22,52 @@ pub struct CheckReport {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     pub info: Vec<String>,
+    /// What the next attach will do with the volume, set by a deep check
+    /// that ran to its end (`None` for the fast check and for a deep check
+    /// that stopped early). The deep check also states it as the
+    /// `deep check verdict: <word>` line of `info`, which is what the
+    /// commands print.
+    pub deep_verdict: Option<DeepVerdict>,
+}
+
+/// The deep check's one word for an operator (docs/operations.md, "Check a
+/// volume"); [`Display`](std::fmt::Display) prints that word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepVerdict {
+    /// Every allocated slot reads back; ordinary journal replay is all the
+    /// next attach does.
+    Clean,
+    /// Slot damage that a validated journal record newer than the
+    /// checkpoint repairs at the next attach.
+    Recoverable,
+    /// A check through a backing that only reads found nothing that attach
+    /// refuses, but none of what it read is shown to be on disk.
+    Unproven,
+    /// The volume is in the legacy superblock envelope v1: this build
+    /// attaches it only after an explicit migration
+    /// (docs/durable-recovery.md), whatever the rest of the check found.
+    Legacy,
+    /// Damage or metadata failure that nothing on the volume repairs: the
+    /// report holds errors.
+    Unrecoverable,
+}
+
+impl DeepVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeepVerdict::Clean => "clean",
+            DeepVerdict::Recoverable => "recoverable",
+            DeepVerdict::Unproven => "unproven",
+            DeepVerdict::Legacy => "legacy",
+            DeepVerdict::Unrecoverable => "unrecoverable",
+        }
+    }
+}
+
+impl std::fmt::Display for DeepVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl CheckReport {

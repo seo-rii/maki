@@ -264,8 +264,22 @@ fn create_volume_with_metadata_version(
         // copies that could not be read are not "an earlier release stopped
         // or the copies are damaged".
         return Err(FormatError::AlreadyExists(
-            match load_volume_superblock(backing) {
-                Ok(_) => "volume superblock already present".to_string(),
+            match crate::superblock::select_volume_superblock(backing) {
+                Ok(Ok(_)) => "volume superblock already present".to_string(),
+                // An intact copy this release refuses is not damage: a
+                // backup holds the same bytes and is refused the same way.
+                Ok(Err(none)) if none.intact_copy_refused() => format!(
+                    "a superblock file is present that this release refuses although its \
+                     checksum is intact ({none}); it was written by a release with other \
+                     rules, so use that release. The root is not initialized again"
+                ),
+                Ok(Err(none)) => format!(
+                    "a superblock file is present but holds no valid superblock ({none}): \
+                     either a volume create of an earlier release stopped while it wrote the \
+                     first copy, or this volume's superblock copies are damaged. Only if the \
+                     volume was never attached, empty the backing root and create it again; \
+                     otherwise restore the root from a backup"
+                ),
                 Err(error @ FormatError::Unsupported(_)) => format!(
                     "a volume superblock is present that this release cannot use ({error}); \
                      the root is not initialized again"

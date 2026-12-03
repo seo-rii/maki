@@ -1155,11 +1155,14 @@ fn a_recorded_device_under_another_identity_is_refused_with_the_way_out() {
     assert_attached(&host, &second);
 }
 
+// These suites share this one's simulated kernel. Each module is named
+// after its file, so that a test filter by the file name the documents cite
+// selects its tests.
 #[path = "review_displaced_attach_record.rs"]
-mod displaced_record;
+mod review_displaced_attach_record;
 
 #[path = "review_busy_allocated_device.rs"]
-mod busy_allocated_device;
+mod review_busy_allocated_device;
 
 #[path = "review_lvm_device_scope.rs"]
-mod lvm_device_scope;
+mod review_lvm_device_scope;

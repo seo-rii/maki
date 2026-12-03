@@ -334,12 +334,18 @@ root. `takeover`, `restore` and `resume-enrollment` need the administrator
 configuration: run them as root; they create the new writer namespace for the
 daemon user that owns the backing root
 ([below](#snapshot-takeover-and-restore)). Certificates and CA bundles may have
-any owner. The key loader accepts one
+any owner, but one that others may write is refused, and one its group may
+write is read with a warning. The key loader accepts one
 unencrypted PKCS#8, PKCS#1 RSA or SEC1 EC PEM block. Encrypted keys, bag
 attributes, extra blocks and trailing non-whitespace text are refused.
 Private-key PEM, base64 scratch and decoded DER are erased on drop; the pinned
 rustls/ring path owns the signer. Certificate bundles cannot contain private
 keys. Use absolute paths to avoid service-manager working-directory ambiguity.
+A file that cannot be used is named in the refusal with its role and path
+(`configuration`, `TLS CA bundle`, `TLS certificate`, `TLS private key`,
+`state_dir`, and `listen` for an address that cannot be bound), and a
+symlinked configuration or private key is refused as a symbolic link; `maki`
+puts `[backing.rollback_protection.remote]` before the client's refusal.
 
 The nbdkit process's opt-in memory admission policy is separate from the witness
 service. Choose service-manager memory and locked-memory limits for the

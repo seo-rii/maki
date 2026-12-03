@@ -319,12 +319,10 @@ async fn a_refusal_keeps_the_endpoints_after_it_from_the_volume() {
         let (_, result) = probe(&volume.config, &endpoints).await;
         let error = result.err().expect("the refusal refuses the attach");
         let refused = usize::from(away_before);
+        assert!(matches!(error, DaemonError::Refused(_)), "{error:?}");
         assert_eq!(
             error.to_string(),
-            format!(
-                "unsupported: endpoint \"ep{refused}\" failed its self-test: provider fatal: \
-                 refused"
-            )
+            format!("endpoint \"ep{refused}\" failed its self-test: provider fatal: refused")
         );
         assert!(
             serving.requests() > 0,
@@ -355,10 +353,12 @@ async fn results_are_reported_in_configuration_order() {
     let (elapsed, result) = probe(&volume.config, &away).await;
     let error = result.err().expect("no endpoint is reachable");
     let failure = "retryable: timed out";
+    // An outage, not a configuration the build does not support.
+    assert!(matches!(error, DaemonError::Unreachable(_)), "{error:?}");
     assert_eq!(
         error.to_string(),
         format!(
-            "unsupported: no remote endpoint is reachable; attach refused (\"ep0\": \
+            "no remote endpoint is reachable; attach refused (\"ep0\": \
              {failure}; \"ep1\": {failure}; \"ep2\": {failure})"
         )
     );
@@ -370,7 +370,7 @@ async fn results_are_reported_in_configuration_order() {
     let (_, result) = probe(&volume.config, &[first, second]).await;
     assert_eq!(
         result.err().expect("refused").to_string(),
-        "unsupported: endpoint \"ep0\" failed its self-test: provider fatal: refused"
+        "endpoint \"ep0\" failed its self-test: provider fatal: refused"
     );
 }
 

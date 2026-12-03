@@ -319,6 +319,7 @@ async fn phase(
         // A single caller runs its I/O inline in submission order.
         let mut sequencers = (options.concurrency > 1).then(HashMap::new);
         let mut next = first;
+        let mut failure = None;
         // A cohort's own FLUSHes end before its drained FLUSH below begins,
         // so that barrier keeps its meaning and its latency.
         let flusher = options
@@ -420,12 +421,27 @@ async fn phase(
                 if let Some(flusher) = request_flush {
                     flusher.request();
                 }
-                operation.await?
+                match operation.await {
+                    Ok(done) => done,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
             } else {
-                jobs.join_next()
+                match jobs
+                    .join_next()
                     .await
                     .expect("one pending job")
-                    .map_err(|error| format!("I/O worker failed: {error}"))??
+                    .map_err(|error| format!("I/O worker failed: {error}"))
+                    .and_then(|done| done)
+                {
+                    Ok(done) => done,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
             };
             // Earlier completed results can share their address with newer
             // tasks or results; retain their common lock until all are joined.
@@ -444,6 +460,16 @@ async fn phase(
             };
             all.record(elapsed);
             split.record(elapsed);
+        }
+        if let Some(failure) = failure {
+            // Let the requests already submitted end before reporting the
+            // failure: dropping them would only detach their storage work,
+            // and the writer is released once the run returns.
+            while jobs.join_next().await.is_some() {}
+            if let Some((_, flusher)) = flusher {
+                let _ = flusher.finish().await;
+            }
+            return Err(failure);
         }
         if let Some((_, flusher)) = flusher {
             samples.concurrent_flushes = flusher.finish().await?;
@@ -553,6 +579,29 @@ pub async fn run(
     options: &Options,
     working_set_bytes: u64,
 ) -> Result<Measurements, String> {
+    let measured = measure(&engine, options, working_set_bytes).await;
+    // Every request has ended, whether the run succeeded or not. Wait for
+    // any background checkpoint before returning the writer to its
+    // authority: an unreleased remote writer refuses the next run's claim
+    // until a takeover, so a failed run releases it too and reports a
+    // failed release after its own failure.
+    engine.stop_checkpoint_worker().await;
+    let released = engine.release_writer().await;
+    match (measured, released) {
+        (Ok(measurements), Ok(())) => Ok(measurements),
+        (Ok(_), Err(error)) => Err(format!("writer release failed: {error}")),
+        (Err(failure), Ok(())) => Err(failure),
+        (Err(failure), Err(error)) => Err(format!(
+            "{failure}; additionally the writer could not be released: {error}"
+        )),
+    }
+}
+
+async fn measure(
+    engine: &Engine,
+    options: &Options,
+    working_set_bytes: u64,
+) -> Result<Measurements, String> {
     let slots = working_set_bytes / options.io_size as u64;
     let oracle = Arc::new(Oracle::new(slots, options)?);
     let began = Instant::now();
@@ -623,7 +672,7 @@ pub async fn run(
     let result = async {
         if options.read_percent.is_some() {
             let final_flush_us = phase(
-                &engine,
+                engine,
                 options,
                 slots,
                 Kind::Mixed,
@@ -636,7 +685,7 @@ pub async fn run(
             Ok::<_, String>((elapsed, elapsed, final_flush_us))
         } else {
             let final_flush_us = phase(
-                &engine,
+                engine,
                 options,
                 slots,
                 Kind::Write,
@@ -648,7 +697,7 @@ pub async fn run(
             let write_elapsed = began.elapsed();
             let reading = Instant::now();
             phase(
-                &engine,
+                engine,
                 options,
                 slots,
                 Kind::Read,
@@ -680,7 +729,7 @@ pub async fn run(
     resources.monitor_interval_ms = 1;
     // Keep sweep I/O outside measured latency/throughput and sampled resources.
     // Lifetime RSS below includes all allocations through final verification.
-    let verification = verify_final(&engine, options, &oracle).await?;
+    let verification = verify_final(engine, options, &oracle).await?;
     resources.process_peak_rss_bytes = peak_rss();
     resources.rss_source =
         if cfg!(target_os = "linux") && resources.process_peak_rss_bytes.is_some() {
@@ -688,13 +737,6 @@ pub async fn run(
         } else {
             None
         };
-    // All measured I/O and final verification have finished. Wait for any
-    // background checkpoint before returning the writer to its authority.
-    engine.stop_checkpoint_worker().await;
-    engine
-        .release_writer()
-        .await
-        .map_err(|error| format!("writer release failed: {error}"))?;
     let Samples {
         writes,
         reads,

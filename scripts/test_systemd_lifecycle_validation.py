@@ -278,6 +278,7 @@ class SystemdLifecycleFixtureTests(unittest.TestCase):
             def ctl(action, *_args):
                 if action == "stop":
                     self.assertEqual(resource.read_bytes(), b"owned")
+                return subprocess.CompletedProcess([], 0, "", "")
 
             with (patch.object(case, "wait", side_effect=wait), patch.object(case, "ctl", side_effect=ctl),
                   patch.object(case, "state", side_effect=lambda unit: "active" if unit == "daemon" else "inactive"),
@@ -293,7 +294,7 @@ class SystemdLifecycleFixtureTests(unittest.TestCase):
                 stopping = iter(("deactivating", terminal_state))
 
                 def state(which):
-                    if which == "target":
+                    if which in ("target", "recovery", "workload"):
                         return "inactive"
                     if which == "daemon":
                         return "active"
@@ -308,6 +309,98 @@ class SystemdLifecycleFixtureTests(unittest.TestCase):
                       patch.object(fixture.time, "sleep")):
                     with self.assertRaisesRegex(AssertionError, "unsafe"):
                         case.verify("cancel-start")
+
+    def late_job(self, mode, events, states, job, late_events, *, transitional=(), resource=True):
+        """Verify `mode` against a service manager that still has `job`
+        queued for the first three looks at its jobs (none if `job` is
+        None), and whose units are each in their `transitional` states
+        before they settle: only once the job has run, or the last unit has
+        settled, do `late_events` appear. A fixed pause would look before."""
+        with tempfile.TemporaryDirectory() as temporary:
+            case = fixture.Fixture(Path(temporary), Path("/tmp/helper"), mode)
+            if resource:
+                (case.directory / "resource").write_text("owned")
+            records = [{"event": name} for name in events]
+            pending = {"looks": 0 if job is None else 3}
+            between = {case.units[which]: list(shown) for which, shown in transitional}
+
+            def late():
+                records.extend({"event": name} for name in late_events)
+
+            def ctl(action, *arguments, **_kwargs):
+                if action == "list-jobs":
+                    self.assertIn("--no-legend", arguments)
+                    if pending["looks"] == 0:
+                        return subprocess.CompletedProcess([], 0, "", "")
+                    pending["looks"] -= 1
+                    if pending["looks"] == 0:
+                        late()
+                    return subprocess.CompletedProcess(
+                        [], 0, f"123 {case.units[job]} start waiting\n", "")
+                if action == "show":
+                    unit = arguments[-1]
+                    which = next(name for name, value in case.units.items() if value == unit)
+                    shown = between.get(unit)
+                    state = shown.pop(0) if shown else states[which]
+                    if shown is not None and not shown and job is None:
+                        del between[unit]
+                        if not between:
+                            late()
+                    return subprocess.CompletedProcess([], 0, f"ActiveState={state}\n", "")
+                return subprocess.CompletedProcess([], 0, "", "")
+
+            with (patch.object(case, "ctl", side_effect=ctl),
+                  patch.object(case, "events", side_effect=lambda: list(records)),
+                  patch.object(fixture.time, "sleep")):
+                case.verify(mode)
+            return pending
+
+    def test_negative_checks_wait_for_queued_jobs_to_run(self):
+        # A job the case forbids, queued but not yet run when the case looks:
+        # its actor's event appears only once the job has run, so a check
+        # after a fixed pause passes on a loaded host.
+        cancelled = {"daemon": "active", "attach": "failed", "recovery": "inactive",
+                     "target": "inactive", "workload": "inactive"}
+        with self.assertRaisesRegex(AssertionError, "operator cancellation restarted recovery"):
+            self.late_job("cancel-start", (*READY_DAEMON, "attach-start"), cancelled,
+                          "recovery", ("cleanup-recover",))
+        stopped = dict.fromkeys(("daemon", "attach", "recovery", "target", "workload"), "inactive")
+        trace = (*READY_DAEMON, "attach-start", "attach-ready", "workload-start", "workload-stop",
+                 "cleanup-stop", "cleanup-complete", "stop-post-end", "daemon-stop")
+        with self.assertRaisesRegex(AssertionError, "planned stop allowed a new attach"):
+            self.late_job("normal-stop", trace, stopped, "attach",
+                          (*READY_DAEMON, "attach-start"), resource=False)
+        refused = {"daemon": "inactive", "attach": "failed", "recovery": "failed",
+                   "target": "inactive", "workload": "inactive"}
+        with self.assertRaisesRegex(AssertionError, "failed cleanup allowed a new attach"):
+            self.late_job("cleanup-failure", (*READY_DAEMON, "attach-start", "cleanup-recover",
+                                              "cleanup-refused"), refused, "attach",
+                          (*READY_DAEMON, "attach-start"))
+        # Without the late job's events the same runs pass, once its job is gone.
+        pending = self.late_job("normal-stop", trace, stopped, "attach", (), resource=False)
+        self.assertEqual(pending["looks"], 0)
+
+    def test_negative_checks_wait_for_units_between_states(self):
+        # A unit between states (a service waiting to restart shows
+        # activating with no job) is not settled; the late events of its
+        # job appear while it is.
+        cancelled = {"daemon": "active", "attach": "failed", "recovery": "inactive",
+                     "target": "inactive", "workload": "inactive"}
+        with self.assertRaisesRegex(AssertionError, "operator cancellation restarted recovery"):
+            self.late_job("cancel-start", (*READY_DAEMON, "attach-start"), cancelled,
+                          None, ("cleanup-recover",),
+                          transitional=(("recovery", ["activating"] * 20),))
+
+    def test_negative_checks_require_the_states_the_case_implies(self):
+        # After a cancelled start nothing may have started the coordinator
+        # or the workload, whatever the events say.
+        for which, state in (("recovery", "failed"), ("workload", "active")):
+            with self.subTest(which=which):
+                cancelled = {"daemon": "active", "attach": "failed", "recovery": "inactive",
+                             "target": "inactive", "workload": "inactive", which: state}
+                with self.assertRaisesRegex(AssertionError, "cancel"):
+                    self.late_job("cancel-start", (*READY_DAEMON, "attach-start"), cancelled,
+                                  "recovery", ())
 
     def test_attach_refuses_to_overwrite_an_existing_resource(self):
         for contents in ("owned", "foreign"):

@@ -337,7 +337,7 @@ fn terminate_group(child: &Child, policy: Policy) -> bool {
     {
         return false;
     }
-    std::thread::sleep(policy.terminate_grace);
+    await_group_end(-group, policy.terminate_grace);
     if unsafe { libc::kill(group, libc::SIGKILL) } == -1
         && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     {
@@ -367,5 +367,91 @@ fn terminate_group(child: &Child, policy: Policy) -> bool {
                 POLL_INTERVAL.min(policy.reap_timeout.saturating_sub(started.elapsed())),
             );
         }
+    }
+}
+
+/// Give the members of `group` the grace to end on SIGTERM, but only for as
+/// long as one of them is left besides the leader and the ended processes
+/// the cleanup reaps itself (see [`group_has_other_member`]). A command that
+/// merely exited non-zero leaves only its unreaped leader, a zombie: waiting
+/// out the whole grace for it cost every failing command a second, mostly
+/// under the attach lock. `kill(-group, 0)` cannot tell, since it succeeds while the
+/// leader is unreaped, which it stays on purpose until the last signal, so
+/// the group's members are read from `/proc`. When they cannot be read, the
+/// whole grace is waited, as before.
+fn await_group_end(group: libc::pid_t, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match group_has_other_member(group) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(_) => {
+                std::thread::sleep(left);
+                return;
+            }
+        }
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(GRACE_POLL_INTERVAL.min(left));
+    }
+}
+
+/// How often [`await_group_end`] reads `/proc` again: each look reads one
+/// file of every process on the host.
+const GRACE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Whether `group` has a member left that the cleanup must wait for: one
+/// that still runs, or one that has ended and waits to be reaped by a parent
+/// other than this process, since the group exists until it is reaped and the
+/// cleanup refuses a group still there after it has reaped the leader. The
+/// leader once it has ended and the other ended members whose parent is this
+/// process (the helper is a child subreaper, so orphans of the command come
+/// here) are reaped by the cleanup itself. A member that forks while the
+/// listing is read can be missed, which only shortens the grace: SIGKILL
+/// still reaches the whole group.
+fn group_has_other_member(group: libc::pid_t) -> io::Result<bool> {
+    let helper = std::process::id() as libc::pid_t;
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            // Ended (and reaped) since the listing was read.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let (state, parent, member_of) = state_parent_and_group(&stat).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "unreadable process status")
+        })?;
+        let ended = matches!(state, b'Z' | b'X' | b'x');
+        if member_of == group && !(ended && (pid == group || parent == helper)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The state, parent and process group of a `/proc/PID/stat` line. The
+/// command name before them is in parentheses and may itself hold any byte,
+/// `)` and spaces included, so the fields are counted from its last `)`.
+pub(super) fn state_parent_and_group(stat: &[u8]) -> Option<(u8, libc::pid_t, libc::pid_t)> {
+    let end = stat.iter().rposition(|&byte| byte == b')')?;
+    let rest = std::str::from_utf8(&stat[end + 1..]).ok()?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?;
+    let parent = fields.next()?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    match state.as_bytes() {
+        [state] => Some((*state, parent, group)),
+        _ => None,
     }
 }
