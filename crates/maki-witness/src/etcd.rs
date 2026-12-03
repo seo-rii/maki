@@ -304,6 +304,13 @@ impl EtcdStore {
 
     /// Execute the shared state machine against one linearizable quorum key.
     /// A retry uses the identical role and operation body, never a new claim.
+    ///
+    /// The deadline bounds every request to etcd (each one's timeout is taken
+    /// from what is left of it); an answer read within that timeout is
+    /// returned, never discarded for the microseconds spent decoding it. A
+    /// committed transaction refused that way would be replayed by the
+    /// client for nothing, and the frontend checks its connection's own
+    /// deadline before it answers.
     pub fn handle(&self, role: Role, request: &Request) -> io::Result<Record> {
         let deadline = Instant::now() + self.timeout;
         let attempts = self.endpoints.len() * 2 + 2;
@@ -314,14 +321,11 @@ impl EtcdStore {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key disappeared")
             })?;
             if request.action == Action::Inspect {
-                let record = current.state.inspect(request)?;
-                remaining(deadline)?;
-                return Ok(record.clone());
+                return Ok(current.state.inspect(request)?.clone());
             }
             let candidate = current.state.apply(role, request)?;
             let bytes = candidate.encode()?;
             if bytes == current.bytes {
-                remaining(deadline)?;
                 return Ok(candidate.record().clone());
             }
             let body = json!({
@@ -335,14 +339,9 @@ impl EtcdStore {
             let budget = remaining(deadline)? / (attempts - attempt) as u32;
             match self.post(endpoint, "/v3/kv/txn", &body, budget) {
                 Ok(response) => match transaction(&response)? {
-                    Transaction::Committed => {
-                        remaining(deadline)?;
-                        return Ok(candidate.record().clone());
-                    }
+                    Transaction::Committed => return Ok(candidate.record().clone()),
                     Transaction::Compared(response) => {
-                        let record = compared(self.snapshot(response)?, role, request)?;
-                        remaining(deadline)?;
-                        return Ok(record);
+                        return compared(self.snapshot(response)?, role, request);
                     }
                 },
                 Err(error) if retryable(&error) => {
@@ -426,7 +425,6 @@ impl EtcdStore {
             match self.post(endpoint, "/v3/kv/range", &body, budget) {
                 Ok(response) => {
                     let state = self.snapshot(&response)?;
-                    remaining(deadline)?;
                     self.cursor.store(endpoint, Ordering::Relaxed);
                     return Ok((state, endpoint));
                 }

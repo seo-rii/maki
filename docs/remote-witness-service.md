@@ -389,7 +389,13 @@ credentials. Do not copy or rewrite an authority record, clear its active claim,
 reuse its identity, or convert a backing snapshot into fresh enrollment. A
 new frontend refuses legacy state before binding its listener. Upgrade every
 frontend and client for a given destination together; mixed wire versions do not
-silently downgrade.
+silently downgrade. A frontend answers a request of another wire version, or
+one whose envelope has a field it does not know, with a refusal bound to the
+request's id (`invalid_request`, or a denial for a certificate the allow-list
+does not name) and logs the refusal, instead of closing the connection,
+which looks like an outage. A client of this release reports either answer as
+final and does not try the other frontends; one of another release receives
+an answer in a version it does not read.
 
 ## Configure frontend failover
 
