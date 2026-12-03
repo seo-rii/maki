@@ -28,6 +28,34 @@ impl CheckReport {
     pub fn ok(&self) -> bool {
         self.errors.is_empty()
     }
+
+    /// The verdict word of the report's last line: `passed` or `FAILED`.
+    pub fn verdict(&self) -> &'static str {
+        if self.ok() {
+            "passed"
+        } else {
+            "FAILED"
+        }
+    }
+
+    /// The report as `maki check` and `maki-check` print it: one `info:`,
+    /// `warning:` or `ERROR:` line per entry, in that order, then
+    /// `check passed` or `check FAILED`. Operators and scripts read these
+    /// lines, so both commands print this text and nothing else.
+    pub fn render(&self) -> String {
+        let mut text = String::new();
+        for info in &self.info {
+            text += &format!("info: {info}\n");
+        }
+        for warning in &self.warnings {
+            text += &format!("warning: {warning}\n");
+        }
+        for error in &self.errors {
+            text += &format!("ERROR: {error}\n");
+        }
+        text += &format!("check {}\n", self.verdict());
+        text
+    }
 }
 
 /// The warning of a check through a backing that only reads
