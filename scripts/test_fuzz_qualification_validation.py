@@ -1604,6 +1604,15 @@ class Summary(unittest.TestCase):
             "the merge's corpus of shard 1 held no count, its record has no count"])
         self.assertFalse(self.summarize()["qualified"])
 
+    def test_merge_sources_are_independent_and_within_the_plan(self):
+        target = "witness_etcd"
+        source = {"shard": 1, "inputs": 20, "bytes": 2000}
+        for changes in (dict(unmerged=[{"shard": 1, "why": "missing"}]),
+                        dict(sources=[source, source]), dict(sources=[source, dict(source, shard=2)])):
+            with self.subTest(changes=changes):
+                self.coverage(target, **changes)
+                self.assertFalse(self.summarize()["qualified"])
+
     def test_duplicate_shard_or_merge_records_fail_the_campaign(self):
         for folder, entry, filename in (("stats", "fuzz-stats-witness_etcd-1", "shard.json"),
                                         ("coverage", "fuzz-coverage-witness_etcd", "coverage.json")):
