@@ -47,11 +47,13 @@ class ReleasePreparationTests(unittest.TestCase):
         self.tools.mkdir()
         source = self.work / "fixture.c"
         source.write_text("int main(void) { return 0; }\n")
+        plugin_source = self.work / "plugin.c"
+        plugin_source.write_text("void *plugin_init(void) { return 0; }\n")
         self.executable = self.work / "fixture"
         self.shared = self.work / "fixture.so"
         for command in (
             ["cc", str(source), "-o", str(self.executable)],
-            ["cc", "-shared", "-fPIC", str(source), "-o", str(self.shared)],
+            ["cc", "-shared", "-fPIC", str(plugin_source), "-o", str(self.shared)],
         ):
             subprocess.run(command, check=True, capture_output=True)
         self.cargo_trace = self.work / "cargo.json"
