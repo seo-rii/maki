@@ -135,23 +135,27 @@ def configuration():
     return blocks[0]
 
 
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+def pending_heredocs(source):
+    """The delimiters Bash is waiting for at the end of this source prefix."""
+    parsed = subprocess.run(["bash", "--noprofile", "--norc", "-n"], input=source + "\n",
+                            env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True,
+                            text=True, timeout=10)
+    return re.findall(r"warning: here-document at line [0-9]+ delimited by end-of-file "
+                      r"\(wanted `(.*)'\)$", parsed.stderr, re.MULTILINE)
 
 
 def without_heredoc_bodies(block):
-    """The block without the bodies of its here-documents, which Bash prints
-    as they are written and which are no commands of the block."""
-    lines, terminator = [], None
+    """Keep command lines and real here-document terminators, dropping body text."""
+    lines, terminators = [], []
     for line in block.splitlines():
-        if terminator is not None:
-            if line.lstrip("\t") == terminator:
+        if terminators:
+            if line.lstrip("\t") == terminators[0]:
                 lines.append(line)
-                terminator = None
+                terminators.pop(0)
             continue
         lines.append(line)
-        found = HEREDOC.search(line)
-        if found and "<<<" not in line:
-            terminator = found.group(2)
+        if "<<" in line:
+            terminators = pending_heredocs("\n".join(lines))
     return "\n".join(lines) + "\n"
 
 
@@ -201,7 +205,7 @@ def has_unguarded_list(lines):
     read."""
     level = [line for line in lines if not line.startswith(" ")]
     ends = [index for index, line in enumerate(level[:-1])
-            if line.endswith(";") or HEREDOC.search(line)]
+            if line.endswith(";") or ("<<" in line and pending_heredocs(line))]
     return bool(ends) and any("&&" in line or "||" in line for line in level[:ends[-1] + 1])
 
 

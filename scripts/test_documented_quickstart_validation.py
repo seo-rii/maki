@@ -266,6 +266,19 @@ class UnguardedLists(unittest.TestCase):
             with self.subTest(block=block):
                 self.driver.program([("block", block)])
 
+    def test_literal_here_document_text_does_not_hide_a_failing_list(self):
+        for command in ("printf '%s' '<<EOF'", 'printf "%s" "<<EOF"',
+                        'printf "%s" "two lines\n<<EOF"', "true # <<EOF",
+                        "cat <<< '<<EOF'"):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(ValueError, "&& or"):
+                    self.driver.program([("block", command + "\nfalse && true\ntrue")])
+
+    def test_real_here_documents_after_quoted_delimiters_keep_their_own_terminators(self):
+        block = "cat '<<LITERAL' <<LEFT <<'RIGHT'\nleft && body\nLEFT\nright || body\nRIGHT\ntrue"
+        self.assertEqual(self.driver.without_heredoc_bodies(block),
+                         "cat '<<LITERAL' <<LEFT <<'RIGHT'\nLEFT\nRIGHT\ntrue\n")
+
     def test_any_list_text_at_the_blocks_level_before_its_last_command_is_refused(self):
         # The check matches && and || as text on the lines Bash prints at
         # the block's level: a condition, a test expression, quoted text or
