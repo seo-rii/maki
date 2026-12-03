@@ -467,6 +467,131 @@ fn a_bounded_lock_wait_is_served_before_helpers_that_queue_after_it() {
     );
 }
 
+#[test]
+fn a_bounded_lock_does_not_retry_a_replaced_inode_after_its_deadline() {
+    let fixture = Fixture::new();
+    let state = fixture.state().unwrap();
+    let path = fixture.0.join("state/attach.lock");
+    let deadline = Instant::now();
+    let mut attempts = 0;
+    let result = state.take_named(Some(deadline), || {
+        attempts += 1;
+        let lock = state.lock_once_until(deadline)?;
+        if attempts == 1 {
+            // Remove the uncontended file after its lock is granted and
+            // before the pathname check, without depending on scheduling.
+            std::fs::remove_file(&path)?;
+        }
+        Ok(lock)
+    });
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(attempts, 1);
+    assert!(!path.exists());
+}
+
+/// The three ways a helper takes the attach lock.
+#[derive(Clone, Copy, Debug)]
+enum Taking {
+    Lock,
+    Until,
+    Existing,
+}
+
+impl Taking {
+    const ALL: [Taking; 3] = [Taking::Lock, Taking::Until, Taking::Existing];
+
+    fn take(self, state: &TrustedState) -> io::Result<StateLock> {
+        match self {
+            Taking::Lock => state.lock(),
+            Taking::Until => state.lock_until(Instant::now() + Duration::from_secs(60)),
+            Taking::Existing => state.lock_existing(),
+        }
+    }
+}
+
+/// A helper queued on `attach.lock` while root removes the file (an
+/// `rm /run/maki-attach/*` meant for a record) is granted the lock on the
+/// removed inode once its holder lets go, while a later helper creates the
+/// name again and locks the new file at once. Taken as it was granted, the
+/// two ran side by side; the queued one must take the lock again on the
+/// file the name now refers to, and wait for its holder.
+#[test]
+fn a_lock_granted_on_a_removed_attach_lock_is_taken_again_on_its_replacement() {
+    for taking in Taking::ALL {
+        let fixture = Fixture::new();
+        let state = fixture.state().unwrap();
+        let path = fixture.0.join("state/attach.lock");
+        let held = state.lock().unwrap();
+        std::thread::scope(|scope| {
+            let held = held;
+            let waiter = scope.spawn(|| taking.take(&state));
+            until(|| state.lock_waiters() >= 1);
+            std::fs::remove_file(&path).unwrap();
+            let replacement = state.lock().unwrap();
+            drop(held);
+            // The waiter now queues behind the replacement's holder.
+            until(|| waiter.is_finished() || state.lock_waiters() >= 1);
+            assert!(!waiter.is_finished(), "{taking:?}: ran beside the holder");
+            drop(replacement);
+            let lock = waiter.join().unwrap().unwrap();
+            assert_eq!(
+                lock.0.metadata().unwrap().ino(),
+                std::fs::metadata(&path).unwrap().ino(),
+                "{taking:?}: holds a file the name no longer refers to"
+            );
+            assert!(
+                File::open(&path).unwrap().try_lock().is_err(),
+                "{taking:?}: the lock on the name is free"
+            );
+        });
+    }
+}
+
+/// With no replacement, a waiter that may create the lock file creates it
+/// and takes it; verification, which never creates it, fails as if it had
+/// been missing from the start. A second name given to the file meanwhile
+/// is refused as it would have been at the open.
+#[test]
+fn a_lock_granted_on_a_removed_or_linked_attach_lock_is_not_kept() {
+    for taking in Taking::ALL {
+        for linked in [false, true] {
+            let fixture = Fixture::new();
+            let state = fixture.state().unwrap();
+            let path = fixture.0.join("state/attach.lock");
+            let held = state.lock().unwrap();
+            let taken = std::thread::scope(|scope| {
+                let held = held;
+                let waiter = scope.spawn(|| taking.take(&state));
+                until(|| state.lock_waiters() >= 1);
+                if linked {
+                    std::fs::hard_link(&path, fixture.0.join("state/other")).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                drop(held);
+                waiter.join().unwrap()
+            });
+            match (taking, linked, taken) {
+                (_, true, Err(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}")
+                }
+                (Taking::Existing, false, Err(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}")
+                }
+                (Taking::Lock | Taking::Until, false, Ok(lock)) => assert_eq!(
+                    Some(lock.0.metadata().unwrap().ino()),
+                    std::fs::metadata(&path).ok().map(|name| name.ino()),
+                    "{taking:?}: holds a removed file"
+                ),
+                (taking, linked, taken) => panic!(
+                    "{taking:?}, linked={linked}: {:?}",
+                    taken.map(|lock| lock.0.metadata().unwrap().nlink())
+                ),
+            }
+        }
+    }
+}
+
 /// The attach lock is a `flock` on `attach.lock`, which belongs to the open
 /// file description. A command forked meanwhile shares that description until
 /// its `exec`; when releasing only closed the helper's descriptor, the next

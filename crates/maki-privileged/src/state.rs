@@ -293,10 +293,69 @@ impl TrustedState {
             .map_err(|error| self.lock_error(error))
     }
 
+    /// Whether the held `lock` is still on the file `attach.lock` names,
+    /// with no other name. The file is checked when it is opened, but a
+    /// request can wait in `flock` for a long time: root may remove the
+    /// file meanwhile (an `rm` in this directory meant for a record), and a
+    /// later helper then creates and locks a new one at once, while this one
+    /// is granted the lock on the removed inode once its holder lets go.
+    fn still_named(&self, lock: &StateLock) -> io::Result<bool> {
+        let name = CString::new("attach.lock").unwrap();
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid directory descriptor, a NUL-terminated name and
+        // initialized storage; the name is not followed if it is a link.
+        let rc = unsafe {
+            libc::fstatat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::NotFound => Ok(false),
+                _ => Err(self.lock_error(error)),
+            };
+        }
+        let held = lock.0.metadata().map_err(|error| self.lock_error(error))?;
+        // libc identity fields can be narrower than MetadataExt's u64.
+        #[allow(clippy::unnecessary_cast)]
+        let same = stat.st_dev as u64 == held.dev() && stat.st_ino as u64 == held.ino();
+        Ok(same && held.nlink() == 1)
+    }
+
+    /// Takes the lock with `take` until it is granted on the file the name
+    /// refers to. A lock on any other file is released and taken again from
+    /// the open, which also checks the file again: so a helper waits for one
+    /// that holds the lock on a file created after a removal, a verification
+    /// fails as if the file had been missing, and a second name is refused.
+    fn take_named(
+        &self,
+        deadline: Option<Instant>,
+        mut take: impl FnMut() -> io::Result<StateLock>,
+    ) -> io::Result<StateLock> {
+        loop {
+            let lock = take()?;
+            if self.still_named(&lock)? {
+                return Ok(lock);
+            }
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the attach lock was replaced and its deadline expired",
+                ));
+            }
+        }
+    }
+
     pub fn lock(&self) -> io::Result<StateLock> {
-        let file = self.lock_file()?;
-        file.lock().map_err(|error| self.lock_error(error))?;
-        Ok(StateLock(file))
+        self.take_named(None, || {
+            let file = self.lock_file()?;
+            file.lock().map_err(|error| self.lock_error(error))?;
+            Ok(StateLock(file))
+        })
     }
 
     /// Take the lock in turn, but give up at `deadline` rather than wait for
@@ -311,6 +370,10 @@ impl TrustedState {
     /// is sent into, which releases it, and the helper's exit ends a request
     /// that is still queued.
     pub fn lock_until(&self, deadline: Instant) -> io::Result<StateLock> {
+        self.take_named(Some(deadline), || self.lock_once_until(deadline))
+    }
+
+    fn lock_once_until(&self, deadline: Instant) -> io::Result<StateLock> {
         let file = self.lock_file()?;
         match file.try_lock() {
             Ok(()) => return Ok(StateLock(file)),
@@ -367,11 +430,13 @@ impl TrustedState {
     /// Verification joins the same exclusive lock without creating a file.
     pub fn lock_existing(&self) -> io::Result<StateLock> {
         let name = CString::new("attach.lock").unwrap();
-        let file = openat(&self.directory, &name, libc::O_RDONLY | libc::O_NOATIME, 0)
-            .and_then(|file| private_regular_file(&file, self.owner).map(|()| file))
-            .and_then(|file| file.lock().map(|()| file))
-            .map_err(|error| self.lock_error(error))?;
-        Ok(StateLock(file))
+        self.take_named(None, || {
+            let file = openat(&self.directory, &name, libc::O_RDONLY | libc::O_NOATIME, 0)
+                .and_then(|file| private_regular_file(&file, self.owner).map(|()| file))
+                .and_then(|file| file.lock().map(|()| file))
+                .map_err(|error| self.lock_error(error))?;
+            Ok(StateLock(file))
+        })
     }
 
     fn record_name(volume: &str) -> io::Result<CString> {

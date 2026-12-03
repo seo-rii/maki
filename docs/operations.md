@@ -906,8 +906,11 @@ existing checks and do not establish qualification for other layouts.
 Execution (Linux, root) then:
 
 1. opens `/run/maki-attach` through verified root-owned directory descriptors,
-   takes its private `attach.lock`, and, unless a device is pinned, allocates
-   the lowest unused `/dev/nbdN` from sysfs. Automatic selection skips connected
+   takes its private `attach.lock` (a lock granted on a file that was removed
+   while the helper waited is let go and taken again on the file the name
+   refers to then, and one given a second name meanwhile is refused), and,
+   unless a device is pinned, allocates the lowest unused `/dev/nbdN` from
+   sysfs. Automatic selection skips connected
    devices, devices whose root or partitions have holders or direct mounts
    in the helper's mount namespace, and devices that another volume's
    attachment record names. Unreadable or inconsistent observations
