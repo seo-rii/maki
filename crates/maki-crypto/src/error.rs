@@ -144,3 +144,21 @@ impl CryptoError {
         }
     }
 }
+
+/// `error` and every error below it, in order. An `io::Error` is followed
+/// into the error it holds (`get_ref`), not through its `source()`, which
+/// forwards to that error's own source and so skips the error itself: a TLS
+/// stream reports a rustls error that way. Every remote transport and the
+/// witness client look for typed errors with this walk; an error's text
+/// never decides.
+pub fn causes<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(error), |error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| error.source())
+    })
+}

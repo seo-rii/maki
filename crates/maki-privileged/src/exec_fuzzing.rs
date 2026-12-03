@@ -604,18 +604,16 @@ fn read(reader: u8, mounts: &[u8], sysfs: &Path) -> bool {
             displaced::remains(&record, &vg, mounts, sysfs).is_ok_and(|remains| remains.is_none())
         }
         _ => {
-            let backend = super::nbd_backend_at(sysfs, "/dev/nbd3");
-            let shows = crate::nbd_kernel::device_shows_connection(sysfs, 3);
-            match (&backend, &shows) {
-                (Ok(Some(backend)), Ok(shows)) => {
-                    assert!(*shows, "backend {backend:?} without a connection");
-                    assert!(!backend.is_empty() && backend.trim() == backend);
-                }
-                (Ok(None), Ok(shows)) => assert!(!shows, "a connection without a backend"),
-                (Err(error), Ok(true)) if error.kind() == io::ErrorKind::Unsupported => {}
-                _ => {}
+            // One reader answers for the busy retries, allocation, readiness
+            // and the identity checks, which only map its answer.
+            let connection = crate::nbd_kernel::device_connection(sysfs, 3);
+            if let Ok(crate::nbd_kernel::DeviceConnection::Backend(backend)) = &connection {
+                assert!(!backend.is_empty() && backend.trim() == backend);
             }
-            matches!(backend, Ok(Some(_)))
+            matches!(
+                connection,
+                Ok(crate::nbd_kernel::DeviceConnection::Backend(_))
+            )
         }
     }
 }

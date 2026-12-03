@@ -1066,7 +1066,7 @@ fn a_failed_attach_start_converges_through_the_packaged_recovery() {
                 }
                 // A rollback that reports no failed step must leave nothing.
                 Outcome::Refused(text)
-                    if text.contains("rolled back") && !text.contains("FAILED") =>
+                    if text.contains("rolled back") && !text.contains("the rollback stopped") =>
                 {
                     check(
                         case.clean()

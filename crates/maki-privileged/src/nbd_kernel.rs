@@ -110,10 +110,6 @@ impl fmt::Display for NbdError {
 
 impl std::error::Error for NbdError {}
 
-/// The longest backend identifier the helper sends; the record's are 41
-/// bytes.
-const MAX_IDENTIFIER_BYTES: usize = 255;
-
 /// Connect `/dev/nbd<index>` to the export behind `socket`, with
 /// `block_size` as its logical block size and `identifier` as its kernel
 /// backend identifier.
@@ -124,18 +120,22 @@ pub fn connect(
     identifier: &str,
 ) -> Result<(), NbdError> {
     let deadline = step_deadline()?;
-    if identifier.is_empty()
-        || identifier.len() > MAX_IDENTIFIER_BYTES
-        || !identifier.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    // The callers check both against the attach configuration's rules
+    // first; a public entry point checks them again, by the same rules.
+    if !crate::config::printable_identifier(identifier) {
         return Err(NbdError::Failed(format!(
-            "refusing backend identifier {identifier:?}: it must be 1 to \
-             {MAX_IDENTIFIER_BYTES} printable ASCII characters"
+            "refusing backend identifier {identifier:?}: it must be 1 to {} printable ASCII \
+             characters",
+            crate::config::MAX_RAW_IDENTIFIER_BYTES
         )));
     }
-    if !block_size.is_power_of_two() || !(512..=65536).contains(&block_size) {
+    if let Err(error) = crate::config::check_device_block_size("the block size", block_size) {
+        let reason = match error {
+            crate::config::ConfigError::Invalid(reason) => reason,
+            other => other.to_string(),
+        };
         return Err(NbdError::Failed(format!(
-            "refusing block size {block_size}: the kernel takes a power of two from 512 bytes"
+            "refusing block size {block_size}: {reason}"
         )));
     }
     let netlink = open_netlink()?;
@@ -711,21 +711,53 @@ pub(crate) fn check_family(family: &netlink::Family) -> Result<(), NbdError> {
     Ok(())
 }
 
-/// Whether `nbd<index>` under `sysfs` (`/sys/block`) shows a connection: a
-/// `pid` attribute or a non-empty backend identifier. What cannot be read
-/// is an error, never "no connection".
-pub(crate) fn device_shows_connection(sysfs: &std::path::Path, index: u32) -> io::Result<bool> {
+/// What `nbd<index>` shows of a connection in sysfs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeviceConnection {
+    /// Neither a `pid` attribute nor a non-empty backend identifier.
+    None,
+    /// A connection under this backend identifier.
+    Backend(String),
+    /// A `pid` attribute without a backend identifier: a connection whose
+    /// client published none. It occupies the device, and no identity
+    /// check can claim it.
+    PidOnly,
+}
+
+/// What `nbd<index>` under `sysfs` (`/sys/block`) shows of a connection,
+/// the one reading of its `backend` and `pid` attributes that the busy
+/// retries, allocation, readiness, verification and every identity check
+/// share. What cannot be read is an error, never "no connection": recovery
+/// may tear down upper layers only when the backend is known to be absent.
+pub(crate) fn device_connection(
+    sysfs: &std::path::Path,
+    index: u32,
+) -> io::Result<DeviceConnection> {
     let device = sysfs.join(format!("nbd{index}"));
-    match std::fs::symlink_metadata(device.join("pid")) {
-        Ok(_) => return Ok(true),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        Err(_) => {}
-    }
     match std::fs::read_to_string(device.join("backend")) {
-        Ok(backend) => Ok(!backend.trim().is_empty()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(backend) if !backend.trim().is_empty() => {
+            return Ok(DeviceConnection::Backend(backend.trim().to_string()))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    match std::fs::symlink_metadata(device.join("pid")) {
+        // A kernel attribute is never a link: one there cannot be read as
+        // the attribute, and following it could show anything.
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the NBD device's pid attribute is a symbolic link",
+        )),
+        Ok(_) => Ok(DeviceConnection::PidOnly),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DeviceConnection::None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `nbd<index>` under `sysfs` shows a connection of any kind
+/// ([`device_connection`]).
+pub(crate) fn device_shows_connection(sysfs: &std::path::Path, index: u32) -> io::Result<bool> {
+    Ok(device_connection(sysfs, index)? != DeviceConnection::None)
 }
 
 #[cfg(test)]

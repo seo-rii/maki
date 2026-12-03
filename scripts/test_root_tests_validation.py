@@ -22,7 +22,7 @@ spec.loader.exec_module(runner)
 ROOT = runner.ROOT
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 STEP = """      - name: root-only tests (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           MAKI_TEST_REQUIRE_NBD: "1"
         run: python3 -B scripts/run_root_tests.py --open-build-tree --workspace --locked
@@ -30,14 +30,15 @@ STEP = """      - name: root-only tests (Linux)
 # The kernel NBD test runs in the root step only: it skips without root, and
 # with the variable set the unprivileged run would fail it.
 NBD_MODULE = """      - name: load the NBD kernel module (Linux)
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
 """
 REQUIRED_TOOLS = ("MAKI_TEST_REQUIRE_NBDKIT", "MAKI_TEST_REQUIRE_NBD_HEADERS")
 # The kernel facilities the interrupted-command and hole-punch tests need.
 REQUIRED_FACILITIES = ("MAKI_TEST_REQUIRE_SECCOMP", "MAKI_TEST_REQUIRE_PUNCH_HOLE")
 # What the root runner passes on to the tests it starts as root.
 REQUIRED_ENVIRONMENT = ("MAKI_TEST_REQUIRE_NBD", *REQUIRED_TOOLS, *REQUIRED_FACILITIES)
-WORKSPACE_TESTS = "        run: python scripts/run_cargo_tests.py --workspace --locked\n"
+WORKSPACE_TESTS = ("        run: python scripts/run_cargo_tests.py --workspace --locked "
+                   "--no-fail-fast\n")
 
 # How a test finds out, or says, that it lacks a privilege:
 #   geteuid/getuid      libc::geteuid() == 0, behind is_root(), running_as_root(),
@@ -65,8 +66,6 @@ NOT_ROOT_ONLY = {
         "privilege as an argument and never asks for its own",
     "crates/maki-backing/src/creation_owner_tests.rs":
         "two cases skip as root, which may give files away; the others use the running user",
-    "crates/maki-backing/src/root_directory_tests.rs":
-        "one case skips as root, which DAC cannot deny",
     "crates/maki-crypto-local/tests/review_keysource.rs":
         "one case skips as root, which reads any file",
     "crates/maki-privileged/tests/regression_mount_target.rs":

@@ -110,12 +110,14 @@ The full index is [`docs/README.md`](docs/README.md).
 
 ## Development
 
-The Rust workspace builds on Linux, macOS and Windows; the nbdkit plugin and
-the privileged helper are Linux-only.
+CI builds and tests the Rust workspace on Linux and Windows; the nbdkit plugin
+and the privileged helper are Linux-only. Nothing is built or tested on macOS:
+its portable crates are expected to build there, but no run has shown it.
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings   # shipped features
 python3 -B scripts/run_cargo_tests.py --workspace --locked
 cargo test --workspace --release --locked -- --ignored   # release gates
 ```

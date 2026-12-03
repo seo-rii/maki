@@ -7,7 +7,13 @@ qualification and publication state remains in [status](status.md).
 
 The package contains `maki`, `maki-attach`, `maki-check`, the nbdkit plugin,
 systemd units, and configuration examples. `maki-benchmark` is a development
-and qualification tool built separately from the included source. Candidate
+and qualification tool built separately from the included source. The remote
+witness server `maki-witness` (package `maki-witness-cli`) is not packaged
+either: the package holds only the client side of the experimental remote
+rollback mode, and no service account, unit, example or manual page for the
+server. An operator who tries that mode builds the server from the release's
+source archive as the [remote witness guide](remote-witness-service.md)
+describes. Candidate
 preparation does not install packages, create Git tags, publish a GitHub
 Release, start services, or qualify a production deployment. The release
 workflow builds such a candidate, with an RPM beside it, and publishes it as a
@@ -175,6 +181,16 @@ usual precedence when several are set:
 
 Independently of this command, `maki-nbdkit` does not compile with
 `panic = "abort"`, however that strategy is selected.
+The committed release profile sets `overflow-checks = true` for the
+workspace's own crates, so offset, sequence and length arithmetic that the
+debug suite would stop with a panic is not wrapped silently in a candidate
+either: it panics there too, and on an nbdkit callback's thread the panic
+boundary fails that request with EIO. Dependencies outside the workspace (the vendored
+crates included) keep their release default through
+`[profile.release.package."*"]`, the arithmetic their upstreams ship. The
+release gates build with the same profile, and maki-format's
+`review_release_overflow_checks.rs` holds the setting and, as a release gate,
+checks that the build panics on an overflow.
 The recorded environment overrides are diagnostic metadata;
 they are not a hermetic-build attestation. Review the recorded values and
 configuration paths before sharing the manifest. Checksums establish bundle consistency, not publisher

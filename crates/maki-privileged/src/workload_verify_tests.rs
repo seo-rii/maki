@@ -11,16 +11,40 @@ struct GateSystem {
     filesystem: String,
     change_mapping_after_probe: bool,
     change_mapping_after_sentinel: bool,
+    /// When set, each call records whether another helper would find the
+    /// attach lock (this file) held.
+    lock: Option<PathBuf>,
+    held: RefCell<Vec<(&'static str, bool)>>,
+    /// Run once at the sentinel read, standing in for another helper.
+    on_sentinel: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl GateSystem {
+    fn note(&self, call: &'static str) {
+        self.calls.borrow_mut().push(call);
+        if let Some(path) = &self.lock {
+            let file = File::open(path).unwrap();
+            let held = match file.try_lock() {
+                Ok(()) => {
+                    file.unlock().unwrap();
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(std::fs::TryLockError::Error(error)) => panic!("{error}"),
+            };
+            self.held.borrow_mut().push((call, held));
+        }
+    }
 }
 
 impl workload_verify::WorkloadSystem for GateSystem {
     fn backend(&self, device: &str) -> io::Result<Option<String>> {
-        self.calls.borrow_mut().push("backend");
+        self.note("backend");
         self.inner.backend(device)
     }
 
     fn mounted(&self, record: &BoundDeviceRecord) -> io::Result<recover::VerifiedMount> {
-        self.calls.borrow_mut().push("kernel");
+        self.note("kernel");
         recover::observe_complete(
             record,
             self.mounts
@@ -37,7 +61,7 @@ impl workload_verify::WorkloadSystem for GateSystem {
         _mount: &recover::VerifiedMount,
         uuid: &str,
     ) -> Result<(), ExecError> {
-        self.calls.borrow_mut().push("filesystem");
+        self.note("filesystem");
         let output = std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
             stdout: self.filesystem.as_bytes().to_vec(),
@@ -55,7 +79,10 @@ impl workload_verify::WorkloadSystem for GateSystem {
         record: &BoundDeviceRecord,
         _mount: &recover::VerifiedMount,
     ) -> io::Result<String> {
-        self.calls.borrow_mut().push("sentinel");
+        self.note("sentinel");
+        if let Some(other_helper) = self.on_sentinel.borrow_mut().take() {
+            other_helper();
+        }
         let value = read_sentinel(&record.attachment.mountpoint)
             .ok_or_else(|| io::Error::other("sentinel unavailable"));
         if self.change_mapping_after_sentinel {
@@ -95,18 +122,76 @@ fn fixture() -> (Fixture, TrustedState, AttachRequest, GateSystem) {
         filesystem: format!("TYPE=xfs\nUUID={FS_UUID}\n"),
         change_mapping_after_probe: false,
         change_mapping_after_sentinel: false,
+        lock: None,
+        held: RefCell::new(Vec::new()),
+        on_sentinel: RefCell::new(None),
     };
     drop(lock);
     (fixture, state, req, system)
+}
+
+/// The gate as `maki-attach verify` runs it, from the attach lock.
+fn verify(req: &AttachRequest, state: &TrustedState, system: &GateSystem) -> Result<(), ExecError> {
+    workload_verify::verify_request(req, state, state.lock_existing()?, system)
+}
+
+/// The filesystem probe and the sentinel read go through the volume's
+/// daemon, which can be slow or stalled, so the gate lets go of the
+/// host-wide attach lock for them: every other volume's helper waited
+/// behind it. It holds the lock while it reads the record and observes the
+/// attachment first, and again for the last observation.
+#[test]
+fn a_gate_lets_go_of_the_attach_lock_for_the_reads_through_the_daemon() {
+    let (fixture, state, req, mut system) = fixture();
+    system.lock = Some(fixture.0.join("state/attach.lock"));
+    verify(&req, &state, &system).unwrap();
+    let held = system.held.borrow();
+    let observation = [("backend", true), ("kernel", true), ("backend", true)];
+    let unlocked = |call| (call, false);
+    let mut expected = observation.to_vec();
+    expected.push(unlocked("filesystem"));
+    expected.extend(observation.map(|(call, _)| unlocked(call)));
+    expected.push(unlocked("sentinel"));
+    expected.extend(observation);
+    assert_eq!(*held, expected);
+}
+
+/// While the gate does not hold the lock another helper may detach the
+/// volume, or detach and attach it again: the gate refuses unless the
+/// volume still has the record it started from when it holds the lock again.
+#[test]
+fn a_gate_refuses_a_record_replaced_or_retired_while_it_let_go_of_the_lock() {
+    for retired in [false, true] {
+        let (fixture, state, req, system) = fixture();
+        let other_helper = fixture.state();
+        *system.on_sentinel.borrow_mut() = Some(Box::new(move || {
+            // Without waiting: a gate that kept the lock would hang here.
+            let _lock = other_helper
+                .lock_until(std::time::Instant::now())
+                .expect("the gate holds the attach lock across the sentinel read");
+            if retired {
+                other_helper.remove("pg").unwrap();
+            } else {
+                let mut record = other_helper.read("pg").unwrap().unwrap();
+                record.connection_id = "maki-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+                other_helper.write(&record).unwrap();
+            }
+        }));
+        let error = verify(&req, &state, &system).unwrap_err();
+        assert!(
+            error.to_string().contains("attach record"),
+            "retired: {retired}: {error}"
+        );
+        assert!(system.inner.fake.steps.is_empty());
+    }
 }
 
 #[test]
 fn gate_is_repeatable_without_commands_record_changes_or_probe_files() {
     let (fixture, state, req, system) = fixture();
     let record = std::fs::read(fixture.0.join("state/pg.nbd")).unwrap();
-    let _lock = state.lock_existing().unwrap();
     for _ in 0..2 {
-        workload_verify::verify_request(&req, &state, &system).unwrap();
+        verify(&req, &state, &system).unwrap();
         assert!(system.inner.fake.steps.is_empty());
         assert_eq!(
             std::fs::read(fixture.0.join("state/pg.nbd")).unwrap(),
@@ -122,7 +207,6 @@ fn review_f05_existing_record_and_sentinel_accept_volume_uuid_case_changes() {
         for config_upper in [false, true] {
             for sentinel_upper in [false, true] {
                 let (_fixture, state, mut req, system) = fixture();
-                let _lock = state.lock_existing().unwrap();
                 let mut record = state.read("pg").unwrap().unwrap();
                 if record_upper {
                     record.attachment.volume_uuid.make_ascii_uppercase();
@@ -137,7 +221,7 @@ fn review_f05_existing_record_and_sentinel_accept_volume_uuid_case_changes() {
                 if config_upper {
                     req.volume_uuid.make_ascii_uppercase();
                 }
-                workload_verify::verify_request(&req, &state, &system).unwrap();
+                verify(&req, &state, &system).unwrap();
             }
         }
     }
@@ -152,7 +236,7 @@ fn absent_foreign_or_unreadable_backend_never_opens_the_filesystem() {
     ] {
         let (_fixture, state, req, mut system) = fixture();
         system.inner.fake.backend_fault_on_probe = Some((1, fault));
-        assert!(workload_verify::verify_request(&req, &state, &system).is_err());
+        assert!(verify(&req, &state, &system).is_err());
         assert_eq!(*system.calls.borrow(), ["backend"]);
         assert!(system.inner.fake.steps.is_empty());
     }
@@ -173,10 +257,7 @@ fn missing_proof_changed_config_or_device_and_unpinned_uuid_refuse_before_reads(
             "uuid" => req.fs_uuid = None,
             _ => unreachable!(),
         }
-        assert!(
-            workload_verify::verify_request(&req, &state, &system).is_err(),
-            "{case}"
-        );
+        assert!(verify(&req, &state, &system).is_err(), "{case}");
         assert!(system.calls.borrow().is_empty(), "{case}");
     }
 }
@@ -206,10 +287,7 @@ fn complete_mapping_proof_is_required_before_filesystem_reads() {
             }
             _ => unreachable!(),
         }
-        assert!(
-            workload_verify::verify_request(&req, &state, &system).is_err(),
-            "{case}"
-        );
+        assert!(verify(&req, &state, &system).is_err(), "{case}");
         assert!(!system.calls.borrow().contains(&"filesystem"), "{case}");
         assert!(!system.calls.borrow().contains(&"sentinel"), "{case}");
     }
@@ -232,7 +310,7 @@ fn cleanup_subset_evidence_does_not_authorize_a_workload_start() {
         system.inner.recovery_observation(&record).unwrap().mounted,
         "cleanup deliberately accepts the surviving subset"
     );
-    assert!(workload_verify::verify_request(&req, &state, &system).is_err());
+    assert!(verify(&req, &state, &system).is_err());
     assert!(!system.calls.borrow().contains(&"filesystem"));
     assert!(!system.calls.borrow().contains(&"sentinel"));
 }
@@ -258,10 +336,7 @@ fn missing_read_only_subtree_stacked_or_extra_mounts_refuse_the_gate() {
             "dev" => mount.replace("rw,nosuid,nodev -", "rw,nosuid -"),
             _ => unreachable!(),
         });
-        assert!(
-            workload_verify::verify_request(&req, &state, &system).is_err(),
-            "{case}"
-        );
+        assert!(verify(&req, &state, &system).is_err(), "{case}");
         assert!(!system.calls.borrow().contains(&"filesystem"), "{case}");
     }
 }
@@ -306,7 +381,7 @@ fn foreign_descendant_mounts_refuse_the_gate_before_filesystem_reads() {
                 "the existing cleanup observer keeps its prior contract"
             );
             assert!(
-                workload_verify::verify_request(&req, &state, &system).is_err(),
+                verify(&req, &state, &system).is_err(),
                 "foreign data path hidden below {mount_name}, child_first={child_first}"
             );
             assert!(!system.calls.borrow().contains(&"filesystem"));
@@ -325,7 +400,7 @@ fn unrelated_sibling_mount_with_the_same_text_prefix_does_not_block_the_gate() {
         mountinfo_path(&req.mountpoint)
     );
     system.mounts = Some(format!("{}{sibling}", system.inner.mounts(&record)));
-    workload_verify::verify_request(&req, &state, &system).unwrap();
+    verify(&req, &state, &system).unwrap();
     assert!(system.inner.fake.steps.is_empty());
 }
 
@@ -363,10 +438,7 @@ fn filesystem_pin_and_sentinel_must_both_match_without_initialization() {
             "missing_sentinel" => std::fs::remove_file(&sentinel).unwrap(),
             _ => unreachable!(),
         }
-        assert!(
-            workload_verify::verify_request(&req, &state, &system).is_err(),
-            "{case}"
-        );
+        assert!(verify(&req, &state, &system).is_err(), "{case}");
         assert!(system.inner.fake.steps.is_empty());
         if case == "missing_sentinel" {
             assert!(!sentinel.exists());
@@ -380,11 +452,11 @@ fn topology_and_backend_are_rechecked_after_each_filesystem_read() {
         let (_fixture, state, req, mut system) = fixture();
         system.change_mapping_after_probe = !after_sentinel;
         system.change_mapping_after_sentinel = after_sentinel;
-        assert!(workload_verify::verify_request(&req, &state, &system).is_err());
+        assert!(verify(&req, &state, &system).is_err());
         assert_eq!(system.calls.borrow().contains(&"sentinel"), after_sentinel);
     }
     let (_fixture, state, req, system) = fixture();
-    workload_verify::verify_request(&req, &state, &system).unwrap();
+    verify(&req, &state, &system).unwrap();
     let probes = system.inner.fake.backend_probes.get();
     assert_eq!(probes, 6);
     for probe in 1..=probes {
@@ -396,7 +468,7 @@ fn topology_and_backend_are_rechecked_after_each_filesystem_read() {
             let (_fixture, state, req, mut system) = fixture();
             system.inner.fake.backend_fault_on_probe = Some((probe, fault));
             assert!(
-                workload_verify::verify_request(&req, &state, &system).is_err(),
+                verify(&req, &state, &system).is_err(),
                 "probe {probe}: {fault:?}"
             );
             assert!(system.inner.fake.steps.is_empty());

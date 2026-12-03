@@ -87,6 +87,7 @@ pub fn run_random_sequence(seed: u64, cfg: &SequenceConfig) -> Result<(), Oracle
             _ => {
                 backing.crash(&mut rng);
                 file = backing.open("data", false).expect("reopen");
+                model.crash();
                 for unit in 0..cfg.num_units {
                     let actual = read_unit(file.as_ref(), unit);
                     model.crash_adopt(unit, &actual)?;
@@ -155,6 +156,7 @@ mod tests {
         fill_write_payload(&mut data, &mut rng);
         let mut model = ReferenceBlockModel::new(data.len(), 1);
         model.write_fua(0, &data);
+        model.crash();
         for offset in [1, 256, 512] {
             let mut reordered = data.clone();
             reordered.rotate_left(offset);

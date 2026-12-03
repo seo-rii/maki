@@ -7,10 +7,10 @@ use std::hash::Hasher;
 use std::ops::Range;
 
 use maki_backing::BackingFile;
-use maki_format::codec::{strip_verify_crc, Reader};
 use maki_format::geometry::Geometry;
+pub(super) use maki_format::journal::RecordHeader;
 use maki_format::journal::{
-    JournalRecord, ScanOutcome, MAX_PAYLOAD, RECORD_HEADER_SIZE, RECORD_MAGIC, SEGMENT_HEADER_SIZE,
+    JournalRecord, ScanOutcome, MAX_PAYLOAD, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
 };
 
 use super::{RecoveryError, RecoveryProgress};
@@ -42,30 +42,6 @@ pub(super) fn range_is_zero(
         progress();
     }
     Ok(zero)
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct RecordHeader {
-    pub(super) sequence: u64,
-    pub(super) unit: u64,
-    pub(super) payload_len: u32,
-    pub(super) payload_crc: u32,
-}
-
-impl RecordHeader {
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != RECORD_HEADER_SIZE || &bytes[..4] != RECORD_MAGIC {
-            return None;
-        }
-        let mut reader = Reader::new(strip_verify_crc(bytes, "journal record header").ok()?);
-        reader.take(4).ok()?;
-        Some(Self {
-            sequence: reader.u64().ok()?,
-            unit: reader.u64().ok()?,
-            payload_len: reader.u32().ok()?,
-            payload_crc: reader.u32().ok()?,
-        })
-    }
 }
 
 pub(super) struct SegmentBodyScan {
@@ -185,7 +161,7 @@ impl SegmentScanner<'_> {
             if let Some(payload) = payload {
                 accept(JournalRecord {
                     sequence: header.sequence,
-                    unit_index: header.unit,
+                    unit_index: header.unit_index,
                     payload,
                 })?;
             }
@@ -273,7 +249,12 @@ impl SegmentScanner<'_> {
                 reader.read(header_at, &mut bytes[..header_len])?;
             }
             read_end = position + header_len as u64;
-            let Some(header) = RecordHeader::decode(&bytes[..header_len]) else {
+            let decoded = if header_len == RECORD_HEADER_SIZE {
+                RecordHeader::decode(&bytes)
+            } else {
+                None
+            };
+            let Some(header) = decoded else {
                 let zero = range_is_zero(
                     self.file,
                     SEGMENT_HEADER_SIZE as u64 + position
@@ -328,7 +309,7 @@ impl SegmentScanner<'_> {
                 };
             }
 
-            let valid_geometry = header.unit < self.geometry.num_units()
+            let valid_geometry = header.unit_index < self.geometry.num_units()
                 && header.payload_len <= self.geometry.max_ciphertext_size;
             // Refuse to allocate geometry-invalid lengths. Their CRC still
             // determines whether they were a record at all: an unsynced torn
@@ -377,12 +358,12 @@ impl SegmentScanner<'_> {
 
             // Geometry is a semantic check on a valid record, exactly as in
             // the old scanner. Covered records are checked just as strictly.
-            if header.unit >= self.geometry.num_units() {
+            if header.unit_index >= self.geometry.num_units() {
                 return Err(RecoveryError::Corrupt(format!(
                     "journal segment {}: record {} names unit {} beyond the device ({} units)",
                     self.name,
                     header.sequence,
-                    header.unit,
+                    header.unit_index,
                     self.geometry.num_units(),
                 )));
             }
@@ -912,7 +893,7 @@ mod tests {
         let mut seen = Vec::new();
         let scan = scanner(&headers, &header, body_len, body_len, &geometry)
             .scan_headers(|record| {
-                seen.push((record.sequence, record.unit, record.payload_len));
+                seen.push((record.sequence, record.unit_index, record.payload_len));
                 Ok(())
             })
             .unwrap();

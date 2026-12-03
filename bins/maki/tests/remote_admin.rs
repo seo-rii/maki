@@ -503,7 +503,11 @@ fn a_closed_stdout_fails_neither_an_inspection_nor_a_completed_takeover() {
     let inspected = run_with_stdout(&["volume", "witness", fixture.path(false)], closed_pipe());
     let stderr = String::from_utf8_lossy(&inspected.stderr);
     assert_eq!(inspected.status.code(), Some(0), "{stderr}");
-    assert!(inspected.stderr.is_empty(), "{stderr}");
+    // Only the approval values, which go to stderr whatever stdout is.
+    assert!(
+        stderr.starts_with("info: fence ") && stderr.lines().count() == 1,
+        "{stderr}"
+    );
     assert_eq!(inspect(fixture.writer.as_ref()), before);
 
     let taken = run_with_stdout(
@@ -1218,6 +1222,264 @@ fn volume_create_fails_when_the_release_of_its_writer_is_not_confirmed() {
     let backing = RollbackBacking::open_remote(&f.root, f.writer.clone()).unwrap();
     let envelope = maki_format::superblock::load_volume_superblock(&backing).unwrap();
     assert_eq!(envelope.superblock.provider_type, "local-aes-gcm-siv");
+}
+
+/// A takeover or a restore whose writer release the authority never took
+/// fails, and says what completed and why the release failed: both left the
+/// release to the drop of the backing, which discards its error, and then
+/// reported only that the release "could not be confirmed". The transition
+/// stands, so the way out is another takeover of what the authority names.
+#[test]
+fn takeover_and_restore_name_the_failed_release_of_their_writer() {
+    let f = Fixture::new();
+    let backing = f.create();
+    write(&backing, b"ciphertext-old");
+    drop(backing);
+    let backup = f.dir.path().join("backup");
+    let snapshot = success(&[
+        "volume",
+        "snapshot",
+        f.path(false),
+        backup.to_str().unwrap(),
+    ]);
+    let source: Descriptor = serde_json::from_slice(&snapshot.stdout).unwrap();
+
+    let before = inspect(f.writer.as_ref());
+    f.release_outage.store(true, Ordering::SeqCst);
+    let failed = run(&[
+        "volume",
+        "takeover",
+        f.path(true),
+        &before.fence.to_string(),
+        &root_hex(&before),
+    ]);
+    f.release_outage.store(false, Ordering::SeqCst);
+    let error = stderr(&failed);
+    assert!(!failed.status.success(), "{error}");
+    assert!(failed.stdout.is_empty(), "{error}");
+    assert!(
+        error.contains(
+            "error: the takeover completed, but the release of its writer session at the \
+             remote witness failed: witness request failed"
+        ) && error.contains("maki volume witness"),
+        "{error}"
+    );
+    let held = inspect(f.writer.as_ref());
+    assert_eq!(
+        (held.fence, held.phase, root_hex(&held)),
+        (before.fence + 1, Phase::Active, root_hex(&before))
+    );
+    let fence = held.fence.to_string();
+    success(&["volume", "takeover", f.path(true), &fence, &root_hex(&held)]);
+    let released = inspect(f.writer.as_ref());
+    assert_eq!(
+        (released.fence, released.phase),
+        (held.fence + 1, Phase::Released)
+    );
+
+    f.release_outage.store(true, Ordering::SeqCst);
+    let failed = run(&[
+        "volume",
+        "restore",
+        f.path(true),
+        backup.to_str().unwrap(),
+        &released.fence.to_string(),
+        &root_hex(&released),
+        &descriptor_hex(&source),
+    ]);
+    f.release_outage.store(false, Ordering::SeqCst);
+    let error = stderr(&failed);
+    assert!(!failed.status.success(), "{error}");
+    assert!(
+        error.contains(
+            "error: the restore completed, but the release of its writer session at the \
+             remote witness failed: witness request failed"
+        ) && error.contains("maki volume witness"),
+        "{error}"
+    );
+    let restored = inspect(f.writer.as_ref());
+    assert_eq!(
+        (restored.fence, restored.phase),
+        (released.fence + 1, Phase::Active)
+    );
+    success(&[
+        "volume",
+        "takeover",
+        f.path(true),
+        &restored.fence.to_string(),
+        &root_hex(&restored),
+    ]);
+    assert_eq!(inspect(f.writer.as_ref()).phase, Phase::Released);
+    let reopened = RollbackBacking::open_remote(&f.root, f.writer.clone()).unwrap();
+    assert_eq!(read(&reopened), b"ciphertext-old");
+}
+
+/// An enrollment recovery whose writer release the authority never took
+/// fails with the cause, as `volume create` does: it used to report only
+/// that the release "could not be confirmed".
+#[test]
+fn resume_enrollment_names_the_failed_release_of_its_writer() {
+    let f = Fixture::new();
+    assert!(RollbackBacking::create_remote(
+        &f.root,
+        Arc::new(LoseClaims(f.writer.clone())),
+        CAPACITY
+    )
+    .is_err());
+    let before = inspect(f.writer.as_ref());
+    f.release_outage.store(true, Ordering::SeqCst);
+    let failed = run(&[
+        "volume",
+        "resume-enrollment",
+        f.path(true),
+        &before.fence.to_string(),
+        &uuid::Uuid::from_bytes(before.identity).to_string(),
+    ]);
+    f.release_outage.store(false, Ordering::SeqCst);
+    let error = stderr(&failed);
+    assert!(!failed.status.success(), "{error}");
+    assert!(
+        error.contains(
+            "error: volume admin-test was created, but the release of its writer session"
+        ) && error.contains("witness request failed")
+            && error.contains("maki volume witness"),
+        "{error}"
+    );
+    let held = inspect(f.writer.as_ref());
+    assert_eq!((held.fence, held.phase), (before.fence + 1, Phase::Active));
+    assert!(held.current.is_some());
+}
+
+/// A takeover whose writer release the authority took, but whose
+/// confirming inspection goes unanswered, says that the takeover completed
+/// and that the release could not be confirmed: it used to print only the
+/// transport error, which read as a takeover that had not happened.
+#[test]
+fn a_takeover_whose_confirming_inspection_is_unanswered_says_it_completed() {
+    let f = Fixture::new();
+    drop(f.create());
+    // How many inspections a takeover sends: the last one confirms.
+    let before = inspect(f.writer.as_ref());
+    f.clear();
+    success(&[
+        "volume",
+        "takeover",
+        f.path(true),
+        &before.fence.to_string(),
+        &root_hex(&before),
+    ]);
+    let sent = f.sent();
+    assert_eq!(sent.last(), Some(&"inspect"), "{sent:?}");
+    let inspections = sent.iter().filter(|action| **action == "inspect").count();
+
+    let before = inspect(f.writer.as_ref());
+    f.clear();
+    *f.unavailable_at.lock().unwrap() = vec![inspections];
+    let failed = run(&[
+        "volume",
+        "takeover",
+        f.path(true),
+        &before.fence.to_string(),
+        &root_hex(&before),
+    ]);
+    let error = stderr(&failed);
+    assert!(!failed.status.success(), "{error}");
+    assert!(failed.stdout.is_empty(), "{error}");
+    assert!(
+        error.contains(
+            "error: the takeover completed, but its writer release could not be confirmed: \
+             the authority could not be inspected (witness request failed"
+        ),
+        "{error}"
+    );
+    assert_eq!(f.sent(), sent, "{error}");
+    let after = inspect(f.writer.as_ref());
+    assert_eq!(
+        (after.fence, after.phase),
+        (before.fence + 1, Phase::Released)
+    );
+}
+
+/// `witness` and `snapshot` print the record or descriptor as JSON, where
+/// roots and identities are arrays of numbers, and the values an approval
+/// takes on stderr in the form the approving commands read: the fence, the
+/// current root in lower-case hexadecimal, the storage identity as a UUID,
+/// and a snapshot's root. Those values approve a takeover and a restore.
+#[test]
+fn witness_and_snapshot_print_the_values_an_approval_takes() {
+    let f = Fixture::new();
+    let fresh = inspect(f.writer.as_ref());
+    let identity = uuid::Uuid::from_bytes(fresh.identity);
+    let inspected = success(&["volume", "witness", f.path(false)]);
+    assert_eq!(
+        serde_json::from_slice::<Record>(&inspected.stdout).unwrap(),
+        fresh
+    );
+    assert_eq!(
+        stderr(&inspected),
+        format!(
+            "info: fence {}, current root none, storage identity {identity}\n",
+            fresh.fence
+        )
+    );
+
+    let backing = f.create();
+    write(&backing, b"ciphertext-old");
+    drop(backing);
+    let record = inspect(f.writer.as_ref());
+    let inspected = success(&["volume", "witness", f.path(false)]);
+    let line = stderr(&inspected);
+    assert_eq!(
+        line,
+        format!(
+            "info: fence {}, current root {}, storage identity {identity}\n",
+            record.fence,
+            root_hex(&record)
+        )
+    );
+    let backup = f.dir.path().join("backup");
+    let snapshot = success(&[
+        "volume",
+        "snapshot",
+        f.path(false),
+        backup.to_str().unwrap(),
+    ]);
+    let source: Descriptor = serde_json::from_slice(&snapshot.stdout).unwrap();
+    assert_eq!(
+        stderr(&snapshot),
+        format!("info: snapshot root {}\n", descriptor_hex(&source))
+    );
+
+    // The printed words are the approval, as they are.
+    let words: Vec<&str> = line
+        .trim_end()
+        .split([' ', ','])
+        .filter(|word| !word.is_empty())
+        .collect();
+    let (fence, current) = (words[2], words[5]);
+    let snapshot_root = stderr(&snapshot)
+        .trim_end()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+    success(&["volume", "takeover", f.path(true), fence, current]);
+    let taken = stderr(&success(&["volume", "witness", f.path(false)]));
+    let words: Vec<&str> = taken
+        .trim_end()
+        .split([' ', ','])
+        .filter(|word| !word.is_empty())
+        .collect();
+    success(&[
+        "volume",
+        "restore",
+        f.path(true),
+        backup.to_str().unwrap(),
+        words[2],
+        words[5],
+        &snapshot_root,
+    ]);
+    assert_eq!(inspect(f.writer.as_ref()).phase, Phase::Released);
 }
 
 /// Whether this `maki` binary has the test-only `fake` provider compiled in.

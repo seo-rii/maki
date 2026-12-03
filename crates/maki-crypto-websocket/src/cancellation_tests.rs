@@ -40,11 +40,14 @@ async fn cancelled_queued_frame_drops_while_a_live_sibling_keeps_its_connection(
             drops: drops.clone(),
         }),
     ))));
+    let (cancelled_handed_over, sibling_handed_over) =
+        (AtomicBool::new(true), AtomicBool::new(true));
     assert!(cancellation.register());
     let cancelled = PendingRequest {
         id: 1,
         cancellation: cancellation.clone(),
         queued: queued.clone(),
+        handed_over: &cancelled_handed_over,
         _sender: sender.clone(),
         completed: false,
     };
@@ -53,6 +56,7 @@ async fn cancelled_queued_frame_drops_while_a_live_sibling_keeps_its_connection(
         id: 2,
         cancellation: cancellation.clone(),
         queued: Arc::new(parking_lot::Mutex::new(None)),
+        handed_over: &sibling_handed_over,
         _sender: sender.clone(),
         completed: true,
     };
@@ -65,10 +69,18 @@ async fn cancelled_queued_frame_drops_while_a_live_sibling_keeps_its_connection(
     );
     assert!(receiver.try_recv().unwrap().lock().is_none());
     assert!(
+        !cancelled_handed_over.load(Ordering::SeqCst),
+        "a frame erased from the queue still counts as possibly sent"
+    );
+    assert!(
         !cancellation.register(),
         "new callers joined a draining connection"
     );
     assert!(!task.is_finished(), "live sibling lost its connection task");
     drop(sibling);
+    assert!(
+        sibling_handed_over.load(Ordering::SeqCst),
+        "a frame the writer took counts as unsent"
+    );
     assert!(task.await.unwrap_err().is_cancelled());
 }

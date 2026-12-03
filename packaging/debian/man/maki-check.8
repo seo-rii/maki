@@ -45,8 +45,9 @@ fails the check, since it cannot be created there.
 Accepted for compatibility. The deep check bounds each journal segment file by
 the largest file a valid configuration can produce (a
 .B journal_segment_size
-of at most 1 GiB), so no value within that limit changes the verdict. The
-default is 268435456 bytes.
+of at most 1 GiB), so no value within that limit changes the verdict. A value
+outside 1 to 1073741824 bytes would lift that bound and is refused as invalid
+usage. The default is 268435456 bytes.
 .TP
 .BR \-h ", " \-\-help
 Print the usage line and exit.

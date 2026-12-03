@@ -167,6 +167,69 @@ fn misuse_is_answered_with_the_usage() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(text(&out).contains("usage:"), "{args:?}: {}", text(&out));
+        // The usage alone does not say which argument was wrong.
+        assert!(
+            String::from_utf8_lossy(&out.stderr).starts_with("error: "),
+            "{args:?}: {}",
+            text(&out)
+        );
+    }
+}
+
+/// Each kind of misuse names what is wrong before the usage.
+#[test]
+fn misuse_names_the_argument_that_is_wrong() {
+    for (args, reason) in [
+        (
+            vec!["nbd-disconnect", "--nbd-device", "/dev/nbd4", "--plan"],
+            "error: missing --identifier",
+        ),
+        (
+            vec![
+                "nbd-connect",
+                "--nbd-device",
+                "/dev/nbd4",
+                "--identifier",
+                IDENTIFIER,
+                "--plan",
+            ],
+            "error: missing --socket",
+        ),
+        (
+            vec![
+                "nbd-disconnect",
+                "--nbd-device",
+                "/dev/nbd4",
+                "--nbd-device",
+                "/dev/nbd5",
+                "--identifier",
+                IDENTIFIER,
+            ],
+            "error: duplicate option --nbd-device",
+        ),
+        (
+            vec!["nbd-disconnect", "--nbd-device", "--identifier", IDENTIFIER],
+            "error: missing value for --nbd-device",
+        ),
+        (
+            vec![
+                "nbd-disconnect",
+                "--nbd-device",
+                "/dev/nbd4",
+                "--identifier",
+                IDENTIFIER,
+                "--socket",
+                SOCKET,
+            ],
+            "error: unsupported argument \"--socket\" for nbd-disconnect",
+        ),
+    ] {
+        let out = run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(stderr.starts_with(reason), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
     }
 }
 
