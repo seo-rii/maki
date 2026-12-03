@@ -164,7 +164,11 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
     // A private key is a secret file. Its owner can read and rewrite it
     // whatever its mode, so it must belong to root or to the user this
     // process runs as. Both checks describe the opened descriptor.
-    // Certificates and CA bundles are public and may have any owner.
+    // Certificates and CA bundles are public and may have any owner, but a
+    // CA bundle decides which peer is trusted and a certificate which
+    // identity is presented: one that others may write is refused, one its
+    // group may write is read with a warning (the volume configuration's
+    // rule for the same reason).
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -185,6 +189,29 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
                 io::ErrorKind::PermissionDenied,
                 "TLS key must not be accessible to group or others",
             ));
+        }
+    }
+    #[cfg(unix)]
+    if !private {
+        use std::os::unix::fs::PermissionsExt;
+        // A POSIX ACL that grants write access shows in the group bits,
+        // which then hold the ACL mask.
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o002 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "TLS certificate file has mode {mode:04o}: it is writable by others, who \
+                     could replace the trusted CA or the presented certificate; make it 0644"
+                ),
+            ));
+        }
+        if mode & 0o020 != 0 {
+            tracing::warn!(
+                "TLS certificate file {} has mode {mode:04o}: it is writable by its group, whose \
+                 members could replace the trusted CA or the presented certificate; make it 0644",
+                path.display()
+            );
         }
     }
     // The buffer owns its wipe duty before the first file byte is copied.

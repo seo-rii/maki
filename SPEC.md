@@ -1206,11 +1206,15 @@ trust store (the system CA bundle, or the files `SSL_CERT_FILE` and
 does not parse is skipped), the public roots compiled into the binary, and the
 configured `ca_file`. A configured CA bundle adds to the other roots and MUST
 NOT replace them; every certificate in it MUST parse, and a bundle without one
-MUST be refused. The compiled-in roots keep the set from ever being empty, so an
-endpoint that none of the roots vouches for fails at the TLS handshake as an
-endpoint failure, not at provider construction. No setting disables
-certificate or host-name verification. The remote witness (§21) is not a crypto
-transport: it trusts only its configured CA.
+MUST be refused. A CA bundle or certificate file that others may write MUST be
+refused, for the crypto transports and the remote witness alike: whoever can
+rewrite the trust root chooses the peer that is trusted, for a crypto transport
+the endpoint that receives plaintext. Any owner is allowed, and a file only its
+group may write is read with a warning. The compiled-in roots keep the set from
+ever being empty, so an endpoint that none of the roots vouches for fails at the
+TLS handshake as an endpoint failure, not at provider construction. No setting
+disables certificate or host-name verification. The remote witness (§21) is not
+a crypto transport: it trusts only its configured CA.
 
 Retry safety: a provider whose capabilities do not declare `retry_safe` is
 sent each request at most once. A configuration that leaves
@@ -1494,12 +1498,13 @@ batch sizing
 ```
 
 The current runtime reload supports only `cache.max_bytes` and `cache.ttl`,
-while `cache.mode = "read"`. It requires an integer byte count, accepts an
-optional positive TTL (omitting it keeps the current TTL), validates both
-before applying either, and refuses the change when the cache is disabled or
-the payload has any other field. Endpoint, credential, timeout, retry,
-circuit-breaker, semaphore, and batch reload requests explicitly report that
-the change was not applied; use the restart and self-test procedure above.
+while `cache.mode = "read"`. It takes an integer byte count between 1 and the
+device size, a positive TTL, or both (omitting either keeps its current value;
+naming neither is refused), validates both before applying either, and refuses
+the change when the cache is disabled or the payload has any other field.
+Endpoint, credential, timeout, retry, circuit-breaker, semaphore, and batch
+reload requests explicitly report that the change was not applied; use the
+restart and self-test procedure above.
 
 ---
 
