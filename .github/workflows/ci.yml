@@ -18,8 +18,9 @@ on:
 # passing tests. The runners have /dev/shm on a filesystem of its own, so
 # here a missing one is a failure (tests/support/other_filesystem.rs). The
 # same holds for the tests of the helper's NBD handshake against a real
-# nbdkit and of its constants against the kernel's UAPI headers: every job
-# that runs them installs nbdkit, the kernel's UAPI headers (linux-libc-dev,
+# nbdkit, of its constants against the kernel's UAPI headers and of the
+# plugin's ABI against nbdkit-plugin.h: every job that runs them installs
+# nbdkit, its plugin header, the kernel's UAPI headers (linux-libc-dev,
 # kernel-headers on EL9) and a C compiler. The Linux tests of the HTTP and
 # gRPC transports' connect across address families need the IPv6 loopback
 # address, which the runner VMs have; without it they would pass unseen.
@@ -161,7 +162,7 @@ jobs:
       - name: pinned plaintext-erasure dependency contract (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -B -m unittest scripts.test_vendor_erasure -v
+          python3 -B scripts/run_python_tests.py scripts.test_vendor_erasure -v
           python3 -B scripts/check_vendor_erasure.py
       - name: parser erasure and upstream compatibility (Linux)
         if: runner.os == 'Linux'
@@ -193,27 +194,46 @@ jobs:
           cargo test --manifest-path vendor/bytes/Cargo.toml --target-dir target --locked --features serde
           cargo test --manifest-path vendor/hyper/Cargo.toml --target-dir target --locked --features client,server,http1,http2 --lib
           cargo test --manifest-path vendor/tungstenite/Cargo.toml --target-dir target --locked
+      # The script suites run through run_python_tests.py, which fails a run
+      # in which a test skips unless --allow-skip names it: unittest itself
+      # passes a suite whose tools are missing as `OK (skipped=N)`. The tests
+      # allowed to skip here need root and run as root in a later step.
       - name: fault campaign oracles (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B -m unittest discover -s scripts -p 'test_*validation.py' -v
+        run: |
+          python3 -B scripts/run_python_tests.py \
+            --allow-skip test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
+            discover -s scripts -p 'test_*validation.py' -v
       - name: Debian package contract (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B -m unittest scripts.test_debian_package -v
+        run: |
+          python3 -B scripts/run_python_tests.py \
+            --allow-skip scripts.test_debian_package.DebianPackageTests.test_output_cannot_replace_input_through_a_bind_mount \
+            scripts.test_debian_package -v
       # Ubuntu's rpm builds the RPM from the same artifacts as the Debian
       # package, so here the two are also compared file by file.
       - name: RPM package contract (Linux)
         if: runner.os == 'Linux'
         env:
           MAKI_TEST_REQUIRE_DPKG_DEB: "1"
-        run: python3 -B -m unittest scripts.test_rpm_package -v
+        run: python3 -B scripts/run_python_tests.py scripts.test_rpm_package -v
       - name: release candidate preparation contract (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B -m unittest scripts.test_release_preparation -v
+        run: python3 -B scripts/run_python_tests.py scripts.test_release_preparation -v
       - name: documentation links (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -B -m unittest scripts.test_docs_links -v
+          python3 -B scripts/run_python_tests.py scripts.test_docs_links -v
           python3 -B scripts/check_docs_links.py
+      # The script tests that need root: giving a fixture to another user, an
+      # unprivileged mount namespace (which a runner may refuse). The steps
+      # above allow them to skip; here they must run.
+      - name: script tests that need root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo python3 -B scripts/run_python_tests.py -v \
+            scripts.test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
+            scripts.test_debian_package.DebianPackageTests.test_output_cannot_replace_input_through_a_bind_mount
       # Every suite above runs with -B. An interpreter that one of them
       # starts without it compiles scripts/*.py into the checkout.
       - name: Python suites leave no bytecode in the checkout (Linux)

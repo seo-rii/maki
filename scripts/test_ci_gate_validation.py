@@ -189,15 +189,41 @@ class PythonSuites(unittest.TestCase):
         return "".join(line for line in job.splitlines(keepends=True)
                        if not line.lstrip().startswith("#"))
 
+    def python_suite_runs(self):
+        """Each command of the pr job that runs script tests: whether it runs
+        under sudo, the skips it allows and its unittest arguments."""
+        runs = []
+        for line in self.pull_request_job().replace("\\\n", " ").splitlines():
+            if "run_python_tests.py" not in line:
+                continue
+            words = shlex.split(line.strip().removeprefix("run: "))
+            root = words[0] == "sudo"
+            words = words[1:] if root else words
+            self.assertEqual(words[:3], ["python3", "-B", "scripts/run_python_tests.py"], line)
+            words, allowed = words[3:], []
+            while words[:1] == ["--allow-skip"]:
+                allowed.append(words[1])
+                words = words[2:]
+            runs.append((root, allowed, words))
+        return runs
+
     def test_the_pull_request_job_runs_every_script_test_module(self):
         # Most modules run because their name matches a discovery pattern
         # and the rest are named: a module that does neither would never run.
         job = self.pull_request_job()
         self.assertNotIn("continue-on-error", job)
-        patterns = re.findall(r"python3 -B -m unittest discover -s scripts -p '([^']+)'", job)
-        named = set(re.findall(r"python3 -B -m unittest scripts\.(test_\w+)", job))
+        patterns, named = [], set()
+        for root, _, arguments in self.python_suite_runs():
+            if root:
+                continue
+            if arguments[0] == "discover":
+                self.assertEqual(arguments[1:3], ["-s", "scripts"], arguments)
+                patterns.append(arguments[arguments.index("-p") + 1])
+            named.update(argument.removeprefix("scripts.") for argument in arguments
+                         if re.fullmatch(r"scripts\.test_\w+", argument))
         modules = sorted(path.stem for path in (ROOT / "scripts").glob("test_*.py"))
         self.assertGreater(len(modules), 20)
+        self.assertIn("test_*validation.py", patterns)
         self.assertEqual(
             [module for module in modules if module not in named and not any(
                 fnmatch.fnmatchcase(module + ".py", pattern) for pattern in patterns)],
@@ -206,11 +232,38 @@ class PythonSuites(unittest.TestCase):
         self.assertEqual(sorted(named - set(modules)), [],
                          "the workflow names script test modules that do not exist")
 
+    def test_every_script_suite_fails_on_a_skip_it_does_not_allow(self):
+        # unittest passes a suite whose tools or privileges are missing as
+        # `OK (skipped=N)`; only the runner fails such a run.
+        job = self.pull_request_job()
+        self.assertIsNone(re.search(r"-m\s+unittest", job))
+        self.assertGreaterEqual(len(self.python_suite_runs()), 7)
+
+    def test_each_skip_allowed_to_the_runner_user_runs_as_root(self):
+        job = self.pull_request_job()
+        allowed, as_root = set(), []
+        for root, permitted, arguments in self.python_suite_runs():
+            if root:
+                self.assertEqual(permitted, [], "a root run must not skip")
+                as_root.extend(argument for argument in arguments if argument != "-v")
+            else:
+                allowed.update(name.removeprefix("scripts.") for name in permitted)
+        self.assertTrue(as_root)
+        self.assertTrue(all(name.startswith("scripts.test_") for name in as_root), as_root)
+        self.assertEqual(sorted(name.removeprefix("scripts.") for name in as_root),
+                         sorted(allowed))
+        # On Linux only, and before the bytecode gate, which covers it too.
+        step = job.index("      - name: script tests that need root (Linux)\n"
+                         "        if: runner.os == 'Linux'\n")
+        self.assertLess(step, job.index("sudo python3 -B scripts/run_python_tests.py"))
+        self.assertLess(job.index("sudo python3 -B scripts/run_python_tests.py"),
+                        job.index(f"      - name: {BYTECODE_STEP}\n"))
+
     @unittest.skipUnless(os.name == "posix", "the step runs in bash on Linux runners")
     def test_bytecode_gate_follows_the_suites_and_rejects_a_cache_directory(self):
         job = self.pull_request_job()
         gate = job.index(f"      - name: {BYTECODE_STEP}\n        if: runner.os == 'Linux'\n")
-        self.assertLess(job.rindex("python3 -B -m unittest"), gate)
+        self.assertLess(job.rindex("scripts/run_python_tests.py"), gate)
         with tempfile.TemporaryDirectory(prefix="maki-ci-gate-") as directory:
             root = Path(directory)
             (root / "scripts").mkdir()

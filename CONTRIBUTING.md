@@ -43,6 +43,14 @@ same as root or with passwordless `sudo`. A new test that probes its
 privilege must be listed in that script's `ROOT_TARGETS` or classified in
 `scripts/test_root_tests_validation.py`, which fails otherwise.
 
+The script suites under `scripts/` run in CI through
+`scripts/run_python_tests.py`, which fails on any skipped test that its
+`--allow-skip` options do not name. A script test that needs root is allowed
+to skip in the runner user's steps of the `pr` job and named in its step that
+runs script tests as root (`scripts/test_ci_gate_validation.py` holds the two
+lists equal); a test that skips for want of a tool needs the tool installed
+in the job instead.
+
 ## Test-first, always
 
 SPEC §41 applies to every change:
