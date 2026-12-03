@@ -988,6 +988,12 @@ NBD driver does), so a longer read or write MUST be served in chunks of at
 most the maximum, each copied and submitted separately, with FUA on the last.
 The preferred size is a performance hint.
 
+The attach helper refuses a kernel device block size above the host's kernel
+page size, so a volume whose `device_block_size` exceeds it cannot be served
+through the kernel NBD device on that host. Validation accepts sizes up to
+64 KiB; `maki volume create`, `maki check` and attach warn about a
+`device_block_size` above 4096 bytes, the page size of most Linux hosts.
+
 Recommended:
 
 ```text
@@ -1562,7 +1568,7 @@ batch sizing
 ```
 
 The current runtime reload supports only `cache.max_bytes` and `cache.ttl`,
-while `cache.mode = "read"`. It takes an integer byte count between 1 and the
+while `cache.mode = "read"`. It takes an integer byte count between one crypto unit and the
 device size, a positive TTL, or both (omitting either keeps its current value;
 naming neither is refused), validates both before applying either, and refuses
 the change when the cache is disabled or the payload has any other field.

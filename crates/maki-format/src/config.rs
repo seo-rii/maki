@@ -978,6 +978,12 @@ fn is_credential_value(value: &str) -> bool {
 /// ([`VolumeConfig::warnings`]).
 pub const HTTP_SHORT_TIMEOUT: Duration = Duration::from_millis(600);
 
+/// The kernel page size of most Linux hosts (x86-64 always), which bounds
+/// the block size maki-attach gives the kernel NBD device: a
+/// `volume.device_block_size` above it is accepted with a warning
+/// ([`VolumeConfig::warnings`]).
+const COMMON_PAGE_SIZE: u32 = 4096;
+
 /// A remote transport `timeout` above this is accepted with a warning
 /// ([`VolumeConfig::warnings`]); the remote witness's `timeout_ms` is
 /// refused above the same bound.
@@ -1010,6 +1016,11 @@ impl VolumeConfig {
     /// first family does not answer, the other gets less than half of the
     /// `timeout`, and none of one of 300 ms or less. The WebSocket and gRPC
     /// transports start it halfway through a short timeout instead.
+    ///
+    /// A `volume.device_block_size` above 4096 bytes: maki-attach refuses a
+    /// kernel device block size above the host's page size, so such a volume
+    /// can be served through the kernel device only on a host with larger
+    /// pages.
     ///
     /// Two endpoints of the active transport whose URLs name the same server
     /// (scheme, host, effective port, path and query): they are one server
@@ -1065,6 +1076,20 @@ impl VolumeConfig {
                      can fail every connect"
                 ));
             }
+        }
+        // maki-attach bounds the kernel device's block size by the host's
+        // page size, and the export refuses requests not aligned to
+        // `nbd.minimum_io`, at least this size. Fixed at creation, so a
+        // volume above the page size cannot be served on that host.
+        let block = self.volume.device_block_size;
+        if block > COMMON_PAGE_SIZE {
+            warnings.push(format!(
+                "[volume] device_block_size is {block}: maki-attach connects the kernel NBD \
+                 device with a block size of at most the host's page size ({COMMON_PAGE_SIZE} \
+                 bytes on most Linux hosts) and the export refuses requests not aligned to \
+                 {block} bytes, so the kernel device can serve this volume only on a host whose \
+                 page size is at least {block} bytes; the setting is fixed at creation"
+            ));
         }
         let crypto = &self.crypto;
         let endpoints = match &crypto.provider[..] {
@@ -2514,6 +2539,18 @@ impl VolumeConfig {
                 return Err(invalid(
                     "cache.max_bytes must be positive when cache.mode = read",
                 ));
+            }
+            // The cache drops an entry larger than its budget, so a budget
+            // below one unit holds nothing and every read misses. One unit
+            // is a floor, not a promise: an entry is charged by its
+            // allocation, which can exceed the unit.
+            let unit = self.volume.crypto_unit_size;
+            if self.cache.max_bytes.0 < u64::from(unit) {
+                return Err(invalid(format!(
+                    "cache.max_bytes ({}) must be at least volume.crypto_unit_size ({unit}) \
+                     when cache.mode = read: the cache drops every unit larger than its budget",
+                    self.cache.max_bytes.0
+                )));
             }
             if self.cache.ttl.0.is_zero() {
                 return Err(invalid("cache.ttl must be positive when cache.mode = read"));
