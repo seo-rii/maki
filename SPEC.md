@@ -1201,7 +1201,9 @@ certificate or host-name verification. The remote witness (§21) is not a crypto
 transport: it trusts only its configured CA.
 
 Retry safety: a provider whose capabilities do not declare `retry_safe` is
-sent each request at most once. No retry, failover, or transport-level resend
+sent each request at most once. A configuration that leaves
+`crypto.capabilities.retry_safe` out declares a provider that is not
+retry-safe. No retry, failover, or transport-level resend
 happens after the request may have been sent. A request that the transport
 proves was never sent has not been sent: its TCP connection, TLS handshake or
 WebSocket upgrade failed, or the attempt failed or timed out before the
