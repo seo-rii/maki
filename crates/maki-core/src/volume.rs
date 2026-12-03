@@ -395,6 +395,9 @@ impl Volume {
     /// then finds it reserved; a failure here leaves nothing appended.
     pub fn reserve_writes(&mut self, writes: &[(u64, usize)]) -> Result<(), CoreError> {
         self.check_freshness()?;
+        if writes.iter().any(|&(_, len)| len == 0) {
+            self.refuse_empty_ciphertext()?;
+        }
         let max = self.superblock.geometry.max_ciphertext_size;
         if let Some(&(_, len)) = writes.iter().find(|&&(_, len)| len > max as usize) {
             return Err(CoreError::Corrupt(format!(
@@ -416,6 +419,9 @@ impl Volume {
         fua: bool,
     ) -> Result<u64, CoreError> {
         self.check_freshness()?;
+        if ciphertext.is_empty() {
+            self.refuse_empty_ciphertext()?;
+        }
         // Counter refusal must precede physical reservation and its barrier,
         // including an exhausted segment index when this append would roll.
         self.journal.check_append(ciphertext.len())?;
@@ -454,6 +460,21 @@ impl Volume {
         }
         self.sanitize();
         Ok(sequence)
+    }
+
+    /// On a discard-enabled volume every reader takes a zero-length record
+    /// for a discard, so a write of one would reserve a slot (creating its
+    /// shard) only to journal what [`Self::discard_ct`] journals without
+    /// either. Refuse it there; a v2 volume keeps its empty slot (AUD-062).
+    fn refuse_empty_ciphertext(&self) -> Result<(), CoreError> {
+        if self.supports_discard() {
+            return Err(CoreError::Invalid(
+                "an empty ciphertext on a discard-enabled volume is a discard: \
+                 use discard_ct"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Journal a v3 logical discard without creating or reserving storage for
