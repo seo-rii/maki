@@ -334,7 +334,8 @@ root. `takeover`, `restore` and `resume-enrollment` need the administrator
 configuration: run them as root; they create the new writer namespace for the
 daemon user that owns the backing root
 ([below](#snapshot-takeover-and-restore)). Certificates and CA bundles may have
-any owner. The key loader accepts one
+any owner, but one that others may write is refused, and one its group may
+write is read with a warning. The key loader accepts one
 unencrypted PKCS#8, PKCS#1 RSA or SEC1 EC PEM block. Encrypted keys, bag
 attributes, extra blocks and trailing non-whitespace text are refused.
 Private-key PEM, base64 scratch and decoded DER are erased on drop; the pinned

@@ -404,20 +404,37 @@ impl ControlBackend for EngineControlBackend {
                         "reload cache: unknown field {field:?}; the change was NOT applied"
                     ));
                 }
-                let Some(max_bytes) = payload.get("max_bytes").and_then(|v| v.as_u64()) else {
-                    return Err("reload cache: payload.max_bytes (integer) is required \
-                                (`maki reload <config> cache --max-bytes N`)"
+                if fields.is_empty() {
+                    return Err("reload cache: give max_bytes, ttl or both \
+                                (`maki reload <config> cache [--max-bytes N] [--ttl D]`); \
+                                the change was NOT applied"
                         .to_string());
-                };
-                // The same rules as `cache.max_bytes` at startup: positive,
-                // and never more than the device, whose every unit it could
-                // then hold (R5-014).
-                if max_bytes == 0 || max_bytes > self.engine.size() {
-                    return Err(format!(
-                        "reload cache: max_bytes must be between 1 and the device size {} \
-                         bytes; the change was NOT applied",
-                        self.engine.size()
-                    ));
+                }
+                // Omitted, the current size stays: a TTL change need not
+                // restate it.
+                let max_bytes = fields
+                    .get("max_bytes")
+                    .map(|value| {
+                        value.as_u64().ok_or_else(|| {
+                            "reload cache: max_bytes must be an integer; the change was NOT \
+                             applied"
+                                .to_string()
+                        })
+                    })
+                    .transpose()?;
+                // Positive, as `cache.max_bytes` at startup, and never more
+                // than the device, whose every unit it could then hold
+                // (R5-014). Startup does not apply that ceiling: a larger
+                // configured cache only never fills, so on a volume smaller
+                // than its configured cache a TTL change leaves the size out.
+                if let Some(max_bytes) = max_bytes {
+                    if max_bytes == 0 || max_bytes > self.engine.size() {
+                        return Err(format!(
+                            "reload cache: max_bytes must be between 1 and the device size {} \
+                             bytes; the change was NOT applied",
+                            self.engine.size()
+                        ));
+                    }
                 }
                 // Parse and validate every requested setting before mutation.
                 // A malformed TTL must not shrink or evict from the cache.

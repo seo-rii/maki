@@ -565,7 +565,10 @@ impl std::fmt::Debug for HttpCryptoProvider {
 /// following a symlink, and if it does hold a `PRIVATE KEY` block it must
 /// be owned by root or the process's user and not be readable by group or
 /// others. Certificates and CA bundles may be symlinks (`/etc/ssl/certs`,
-/// certbot's `live/`).
+/// certbot's `live/`) and have any owner, but a CA bundle decides which
+/// endpoints receive plaintext, as the volume configuration naming it does:
+/// no TLS file may be writable by others, and one its group may write is
+/// read with a warning. The checks describe the descriptor that is read.
 pub fn read_tls_file(
     section: &str,
     what: &str,
@@ -632,6 +635,26 @@ pub fn read_tls_file(
                 "holds a private key and has mode {mode:04o}: it is readable by the group or \
                  by others; make it 0600 or 0400, or move the key to client_key (SPEC 9)"
             )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A POSIX ACL that grants write access shows in the group bits,
+        // which then hold the ACL mask.
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o002 != 0 {
+            return Err(fail(format!(
+                "has mode {mode:04o}: it is writable by others, who could replace what this \
+                 transport trusts or presents; make it 0644"
+            )));
+        }
+        if mode & 0o020 != 0 {
+            tracing::warn!(
+                "[crypto.{section}.tls] {what} {path:?} has mode {mode:04o}: it is writable by \
+                 its group, whose members could replace what this transport trusts or \
+                 presents; make it 0644"
+            );
         }
     }
     Ok(std::mem::take(&mut *bytes))

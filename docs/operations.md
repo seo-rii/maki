@@ -806,10 +806,13 @@ drain, its unload error is logged; the next attach performs recovery. Do not
 treat process cleanup or socket removal as proof that the failed barrier
 succeeded.
 
-`reload cache` needs the new size, between 1 byte and the device size; it is
-refused (not silently accepted) outside that range and on a daemon running
-with `cache.mode = "off"`. Optional `--ttl` uses the configuration duration
-syntax and must be positive; omitting it keeps the current TTL. The daemon
+`reload cache` takes a new size with `--max-bytes`, between 1 byte and the
+device size, a new TTL with `--ttl`, or both; omitting either keeps its
+current value. A size outside that range is refused (not silently accepted),
+also on a volume smaller than its configured `cache.max_bytes`, which startup
+accepts: change only the TTL there. Everything is refused on a daemon running
+with `cache.mode = "off"`. `--ttl` uses the configuration duration syntax and
+must be positive. The daemon
 validates the complete payload before applying size and TTL together. Invalid
 TTL and unknown fields leave both settings unchanged.
 

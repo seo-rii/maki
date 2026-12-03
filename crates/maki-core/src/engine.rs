@@ -1839,15 +1839,19 @@ impl Engine {
     /// there is nothing to apply, and a caller must not report the change as
     /// applied (O-09).
     pub fn resize_cache(&self, max_bytes: u64) -> bool {
-        self.configure_cache(max_bytes, None)
+        self.configure_cache(Some(max_bytes), None)
     }
 
-    /// Apply an already validated read-cache size and optional TTL together.
-    /// Omitting TTL preserves its current value.
-    pub fn configure_cache(&self, max_bytes: u64, ttl: Option<Duration>) -> bool {
+    /// Apply an already validated read-cache size and TTL together.
+    /// Omitting either preserves its current value.
+    pub fn configure_cache(&self, max_bytes: Option<u64>, ttl: Option<Duration>) -> bool {
         match &self.inner.cache {
             Some(cache) => {
-                cache.reconfigure(max_bytes, ttl);
+                match (max_bytes, ttl) {
+                    (Some(max_bytes), ttl) => cache.reconfigure(max_bytes, ttl),
+                    (None, Some(ttl)) => cache.set_ttl(ttl),
+                    (None, None) => {}
+                }
                 true
             }
             None => false,

@@ -217,7 +217,19 @@ unsafe extern "C" fn config(key: *const c_char, value: *const c_char) -> c_int {
                     }
                 }
             };
-            *CONFIG_PATH.lock() = Some(path);
+            // nbdkit passes a repeated key again and refuses nothing: a
+            // second `config=` would replace the first without a word.
+            let mut stored = CONFIG_PATH.lock();
+            if let Some(first) = stored.as_ref() {
+                diagnostic!(
+                    "maki-nbdkit: config=<path> given more than once (first {}, then {}); \
+                     pass exactly one",
+                    first.display(),
+                    path.display()
+                );
+                return -1;
+            }
+            *stored = Some(path);
             0
         } else {
             diagnostic!("maki-nbdkit: unknown parameter {key}");
@@ -910,12 +922,17 @@ mod tests {
         assert_eq!(unready_reason(&ready), None);
     }
 
+    /// `CONFIG_PATH` is process-global: the tests that store a path take
+    /// turns.
+    static CONFIG_PATH_TEST: Mutex<()> = Mutex::new(());
+
     /// BUG-120: the `config` value went through `to_string_lossy`, so a path
     /// with a non-UTF-8 byte was stored with U+FFFD in its place and attach
     /// then failed with a misleading "not found", or opened a file whose
     /// name literally contains U+FFFD. Such a value is refused instead.
     #[test]
     fn config_keeps_the_original_path_across_daemonization() {
+        let _turn = CONFIG_PATH_TEST.lock();
         let before = CONFIG_PATH.lock().take();
         // A trailing /. requires a directory. Anchoring must not turn it into a
         // valid regular-file path. Path equality normalizes this case, so
@@ -936,6 +953,27 @@ mod tests {
             *CONFIG_PATH.lock(),
             Some(stored),
             "a rewritten path was stored"
+        );
+        *CONFIG_PATH.lock() = before;
+    }
+
+    /// nbdkit passes every `key=value` to `.config` in order and does not
+    /// refuse a repeated key: a second `config=` replaced the first without
+    /// a word, so `config=a.toml config=b.toml` attached volume b.
+    #[test]
+    fn a_repeated_config_parameter_is_refused() {
+        let _turn = CONFIG_PATH_TEST.lock();
+        let before = CONFIG_PATH.lock().take();
+        let first = unsafe { config(c"config".as_ptr(), c"/etc/maki/volumes/a.toml".as_ptr()) };
+        assert_eq!(first, 0);
+        for repeated in [c"/etc/maki/volumes/b.toml", c"/etc/maki/volumes/a.toml"] {
+            let status = unsafe { config(c"config".as_ptr(), repeated.as_ptr()) };
+            assert_eq!(status, -1, "a repeated config= was accepted: {repeated:?}");
+        }
+        assert_eq!(
+            CONFIG_PATH.lock().as_deref(),
+            Some(std::path::Path::new("/etc/maki/volumes/a.toml")),
+            "the first config= was replaced"
         );
         *CONFIG_PATH.lock() = before;
     }
@@ -966,6 +1004,17 @@ mod tests {
                 config(c"config".as_ptr(), c"/tmp/\xff.toml".as_ptr())
             }),
             ("missing config path", unsafe { config_complete() }),
+            ("repeated config path", unsafe {
+                // The first must be accepted (a refused first one fails
+                // the child as "not refused"); the second is the refusal.
+                let first = config(c"config".as_ptr(), c"/tmp/first.toml".as_ptr());
+                let second = config(c"config".as_ptr(), c"/tmp/second.toml".as_ptr());
+                if first == 0 {
+                    second
+                } else {
+                    0
+                }
+            }),
             (
                 "failed startup",
                 startup::Startup::new().run(|| Err("fixture startup error".into())),

@@ -133,7 +133,10 @@ as (the daemon user for the packaged service), and must not be accessible to
 group or others (0600 or 0400). A key owned by any other user is refused
 whatever its mode, because its owner can read or replace it. `ca_file` and
 `client_cert_file` are public and may have any owner, but must not contain a
-private key.
+private key and must not be writable by others: a CA bundle decides which
+witness is trusted, so one any local user may rewrite is refused (for example
+`has mode 0666: it is writable by others`). One only its group may write is
+read with a warning; make it `0644`.
 
 One deadline of `timeout_ms` (1–60000 ms) covers the entire endpoint attempt
 sequence. A stalled frontend receives a bounded share, leaving time for later
@@ -206,8 +209,13 @@ certificate/private-key PEM in `client_cert_file`; such a file is a secret file
 like a `file` credential: it is opened without following a symlink and, when it
 holds a private key, must be owned by root or by the user the process runs as
 and must not be readable by group or others (0600 or 0400).
-Every TLS file must be a regular file of at most 1 MiB; CA bundles and
-certificates paired with `client_key` may be symlinks. A CA bundle, or a
+Every TLS file must be a regular file of at most 1 MiB, not writable by
+others: a CA bundle decides which endpoints receive plaintext, so one that any
+local user may rewrite is refused at attach, whatever its owner (CA bundles
+and certificates may have any owner). A file only its group may write, as
+`umask 002` creates it, is read with a warning; make it `0644`. CA bundles and
+certificates paired with `client_key` may be symlinks; the file they name is
+checked. A CA bundle, or a
 WebSocket/gRPC `client_cert_file`, that contains a private key is refused at
 attach: those files are read as public material, so the key must come through
 `client_key`.
@@ -1250,14 +1258,20 @@ The size and TTL are runtime settings:
 
 ```sh
 maki reload <config> cache --max-bytes 1048576 --ttl 1s
+maki reload <config> cache --ttl 1s
 ```
 
-Omitting `--ttl` preserves the current TTL. The control payload requires
-`max_bytes` and accepts an optional `ttl` string using the same duration syntax
-as this configuration. Both settings are validated before either changes;
-unknown fields, zero or invalid TTL, invalid size, and a disabled cache are
-refused. A new TTL applies to existing entries using their original insertion
-times; it does not refresh them.
+Omitting `--ttl` preserves the current TTL, and omitting `--max-bytes` preserves
+the current size; at least one is required. The control payload takes an integer
+`max_bytes`, a `ttl` string using the same duration syntax as this
+configuration, or both. Startup accepts any positive `cache.max_bytes`, even one
+larger than the device (such a cache can at most hold every unit), but a reload
+refuses a size larger than the device: on a volume smaller than its configured
+cache, change only the TTL, or give a size no larger than the device. Both
+settings are validated before either changes; unknown fields, an empty payload,
+zero or invalid TTL, invalid size, and a disabled cache are refused. A new TTL
+applies to existing entries using their original insertion times; it does not
+refresh them.
 
 ## Journal bounds
 

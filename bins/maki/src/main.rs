@@ -31,7 +31,7 @@ const USAGE: &str = "usage:
   maki metrics <config.toml>           metrics snapshot (control socket)
   maki checkpoint <config.toml>        graceful checkpoint (control socket)
   maki drain <config.toml>             close I/O admission, flush and checkpoint
-  maki reload <config.toml> cache --max-bytes <bytes> [--ttl <duration>]
+  maki reload <config.toml> cache [--max-bytes <bytes>] [--ttl <duration>]
   maki reload <config.toml> <section>  hot config reload (control socket); sections:
     cache, retry, circuit-breaker, batch, limits, timeouts, semaphores, endpoints, credentials
     control commands take --socket <path> in place of <config.toml>, e.g.
@@ -584,10 +584,14 @@ fn reload_cache(target: &ControlTarget<'_>, flags: &[&str], timeout: Duration) -
             _ => unreachable!(),
         }
     }
-    let Some(max_bytes) = max_bytes else {
-        return misuse("reload cache needs the new size: maki reload <config> cache --max-bytes <bytes> [--ttl <duration>]".into());
-    };
-    let mut payload = serde_json::json!({ "max_bytes": max_bytes });
+    if max_bytes.is_none() && ttl.is_none() {
+        return misuse("reload cache needs a new size, a new TTL or both: maki reload <config> cache [--max-bytes <bytes>] [--ttl <duration>]".into());
+    }
+    // An omitted setting keeps its current value.
+    let mut payload = serde_json::json!({});
+    if let Some(max_bytes) = max_bytes {
+        payload["max_bytes"] = serde_json::json!(max_bytes);
+    }
     if let Some(ttl) = ttl {
         payload["ttl"] = serde_json::json!(ttl);
     }
