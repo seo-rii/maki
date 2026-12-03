@@ -557,7 +557,9 @@ Consequences for operations:
   the volume detached.
 - A volume written before canaries existed is bound on its next attach after
   one existing unit is decrypted with an integrity-capable provider
-  (`local-aes-gcm-siv`, or a remote provider declaring integrity). Such a
+  (`local-aes-gcm-siv`, or a remote provider declaring integrity); damaged
+  slots, which read EIO, are passed over for the first one that reads, with a
+  warning counting them. Such a
   volume cannot be attached with `local-aes-xts` until it has a canary.
 
 ## Run nbdkit
@@ -610,7 +612,7 @@ Events that matter operationally:
 | Level | Event |
 |---|---|
 | `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary; `maki-attach` rollback halted (attach record kept) |
-| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; allocation map repaired from slot headers; adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
+| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
 | `DEBUG` | free-space query failures, control session lifecycle |
 

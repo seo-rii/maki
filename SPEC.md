@@ -1738,7 +1738,10 @@ allocation bit = 0
 slot holds a valid header for this unit
 → allocation copy is behind the slot: treat as bit = 1
   (served; the open-time audit below repairs the bit in memory and the
-  next checkpoint persists it, a read alone repairs nothing)
+  next checkpoint persists it; a slot served so while the audit did not
+  run, both allocation copies being valid, is recorded and logged once
+  and listed by the next checkpoint's allocation persist, which sets its
+  bit only if it still holds that header)
 
 allocation bit = 0
 slot header bytes are neither zero nor a valid header for this unit
@@ -2258,7 +2261,9 @@ that plaintext before the volume is exposed. A different key or provider under
 the same compatibility ID therefore refuses attach; for unauthenticated
 ciphers this comparison is the only wrong-key detection. A volume that holds
 data but no canary is probed by decrypting one existing unit with an
-integrity-capable provider; without integrity it MUST refuse attach. A
+integrity-capable provider (the first stored unit whose slot reads; a damaged
+slot, which reads EIO, is passed over); without integrity it MUST refuse
+attach. A
 canary whose `unit_index` is not the reserved index, or whose `volume_uuid` is
 not the volume's, MUST refuse attach before it is decrypted, and the deep check
 reports it as an error.

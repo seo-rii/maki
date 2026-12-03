@@ -340,21 +340,20 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
             // the next checkpoint persists the map, but it means a copy of
             // the allocation metadata was lost.
             let repaired = store.repaired_allocations();
-            if !repaired.is_empty() {
+            if repaired != 0 {
                 report.warnings.push(format!(
-                    "slots: {} unit(s) hold data their newest valid allocation map copy does \
-                     not list (repaired from slot headers; the next checkpoint persists the map)",
-                    repaired.len()
+                    "slots: {repaired} unit(s) hold data their newest valid allocation map copy \
+                     does not list (repaired from slot headers; the next checkpoint persists the \
+                     map)"
                 ));
             }
             // Slots beyond the end of a truncated shard data file: counted
             // above as invalid (they are marked allocated), explained here.
             let damaged = store.damaged_allocations();
-            if !damaged.is_empty() {
+            if damaged != 0 {
                 report.warnings.push(format!(
-                    "slots: {} unit(s) lie beyond the end of a truncated shard data file \
-                     (marked allocated; they read as EIO until rewritten)",
-                    damaged.len()
+                    "slots: {damaged} unit(s) lie beyond the end of a truncated shard data file \
+                     (marked allocated; they read as EIO until rewritten)"
                 ));
             }
         }
