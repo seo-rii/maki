@@ -229,8 +229,12 @@ proof requirement. Recovered sequence/index bookkeeping also accounts for proof
 metadata that can outlive the segment it names.
 
 A failed append can leave bytes beyond the last accepted record. The writer
-retains a cleanup flag until truncation and synchronization succeed, including
-when the next operation is a shorter write, FLUSH, or segment roll.
+truncates them before it appends, flushes or rolls, and seals a segment only
+after a synchronization that covers the truncation has succeeded. A cleanup
+flag tracks the torn tail until a complete record replaces it, including when
+that record is shorter than the failed write; from then on the record's own
+pending synchronization carries the truncation, and a failed synchronization
+reasserts the length before its retry.
 
 After a journal writeback error, a plain fsync retry may leave clean but
 unpersisted page-cache bytes behind. The writer re-reads and rewrites its

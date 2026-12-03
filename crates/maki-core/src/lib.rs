@@ -1,8 +1,19 @@
 //! `maki-core` — the crash-consistent ciphertext block core.
 //!
-//! Phase 3: ciphertext journal, slot store, checkpointing, recovery
-//! (SPEC §21–§27). Phase 4 layers crypto, RMW, and per-unit concurrency on
-//! top; Phase 5 adds admission control.
+//! - [`journal`]: the ordered ciphertext journal writer (SPEC §23–§25).
+//! - [`overlay`]: journal records not yet checkpointed, latest and latest
+//!   durable version per unit.
+//! - [`store`]: shard data files, allocation maps and the shard catalog
+//!   (SPEC §22).
+//! - [`volume`]: journal + overlay + slot store, and the checkpoint that
+//!   moves records into slots (SPEC §23–§27).
+//! - [`recovery`]: what runs before a volume is exposed (SPEC §27).
+//! - [`engine`]: byte-addressed encrypted block semantics over a volume:
+//!   crypto, read-modify-write, per-unit locks, the read cache and admission
+//!   control (SPEC §28–§30).
+//! - [`check`]: the deep offline check (`maki check --deep`).
+//! - [`logging`]: the process-wide `tracing` sink.
+//! - [`error`]: the core error taxonomy ([`CoreError`]).
 //!
 //! Failpoints: with the `failpoints` feature, every persistence boundary
 //! calls into `maki_test_support::failpoints` under a stable name (see

@@ -242,8 +242,6 @@ pub struct SlotStore {
     reservation_failures: Arc<AtomicU64>,
 }
 
-/// Shard index of a `shard-XXXXXXXX.dat` file name, verified by
-/// round-tripping through [`layout::shard_data`].
 /// A/B store of one shard's allocation or discard map. A valid copy has
 /// exactly the size the geometry implies; a longer one is invalid by its
 /// length and never read into memory (R5-025).
@@ -1104,7 +1102,8 @@ impl SlotStore {
             .contains_key(&self.geometry.shard_of_unit(unit).0)
     }
 
-    /// Number of cataloged shards.
+    /// Number of loaded shards: those the catalog names and those adopted
+    /// at open, whose data file no durable catalog copy lists yet.
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
@@ -1497,7 +1496,8 @@ impl SlotStore {
         Ok(())
     }
 
-    /// Write a slot (checkpoint path). Durability comes from
+    /// Write a slot for recovery's journal replay (the live checkpoint
+    /// writes through `CheckpointSlotPlan::write`). Durability comes from
     /// `sync_shard_data` + `persist_allocations`.
     pub fn write_slot(
         &mut self,
