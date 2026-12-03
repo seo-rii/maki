@@ -202,7 +202,12 @@ pub fn parse_mountinfo(text: &(impl AsRef<[u8]> + ?Sized), mountpoint: &str) -> 
         let Some(record) = mount_record(line) else {
             continue;
         };
-        if unescape(record.mountpoint) != mountpoint.as_bytes() {
+        let matches = if record.mountpoint.contains(&b'\\') {
+            unescape(record.mountpoint) == mountpoint.as_bytes()
+        } else {
+            record.mountpoint == mountpoint.as_bytes()
+        };
+        if !matches {
             continue;
         }
         found = Some(MountEntry {
