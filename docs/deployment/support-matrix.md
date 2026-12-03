@@ -47,7 +47,7 @@ Current overall state is in [status](../status.md).
 Host requirements common to every Linux target: the kernel's `nbd` module with
 its generic-netlink interface and the backend identifier in sysfs (the helper
 negotiates and connects NBD devices itself; no NBD client package is needed),
-nbdkit with `NBD_OPT_GO`, LVM2 with `fullreport`/`--devices` (2.03.16 tested),
+nbdkit 1.30 or later, LVM2 with `fullreport`/`--devices` (2.03.16 tested),
 xfsprogs, systemd ≥ 249 for the recovery unit's `OnSuccess=`. Details are in the
 [installation guide](../getting-started/installation-debian.md).
 

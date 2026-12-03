@@ -9,7 +9,8 @@
 //!   [`set_page_locking`] is on, every buffer's pages are `mlock`ed for its
 //!   lifetime (Unix), so plaintext and keys never reach swap. Locking is
 //!   best-effort per buffer because `RLIMIT_MEMLOCK` can be exhausted;
-//!   failures are counted ([`page_lock_failures`]) and reported by the
+//!   failures are counted ([`page_lock_failures`]), logged as a warning at
+//!   the first and each time the count doubles, and reported by the
 //!   daemon, and the secure-swap policy is the second line of defence.
 //! - [`SecretBox`] gives the same page lock to a non-byte value that is key
 //!   material, such as a cipher object holding an expanded key schedule.
@@ -169,9 +170,26 @@ fn guard(address: *const u8, length: usize) -> Option<PageLock> {
     }
     let lock = lock_pages(address, length);
     if is_lock_failure(&lock, length) {
-        LOCK_FAILURES.fetch_add(1, Ordering::SeqCst);
+        let failures = LOCK_FAILURES.fetch_add(1, Ordering::SeqCst) + 1;
+        if lock_failure_is_logged(failures) {
+            tracing::warn!(
+                failures,
+                bytes = length,
+                "a secret buffer could not be page-locked and is used unlocked, so plaintext or \
+                 key bytes may reach swap; raise RLIMIT_MEMLOCK (LimitMEMLOCK=) or lower the \
+                 cache size and plaintext limits (logged at the first failure and each time \
+                 the count doubles)"
+            );
+        }
     }
     lock
+}
+
+/// Whether the `count`th page-lock failure is logged: the first, then each
+/// time the count doubles, so a growing count keeps reaching the log
+/// without a line per buffer.
+fn lock_failure_is_logged(count: u64) -> bool {
+    count.is_power_of_two()
 }
 
 /// An empty range has nothing to protect: not locking it is no failure.
@@ -453,6 +471,19 @@ mod tests {
         assert_eq!(plain.len(), 64);
         set_page_locking(false);
         assert!(!SecretBuffer::zeroed(64).is_page_locked());
+    }
+
+    /// A failed page lock leaves plaintext or key bytes unpinned; it was
+    /// only counted, with no log line. The first failure is logged, and
+    /// then each time the count doubles, so a growing count keeps showing
+    /// in the log without a line per buffer.
+    #[test]
+    fn lock_failures_are_logged_at_the_first_and_at_each_doubling() {
+        let logged: Vec<u64> = (1..=100)
+            .filter(|&count| lock_failure_is_logged(count))
+            .collect();
+        assert_eq!(logged, [1, 2, 4, 8, 16, 32, 64]);
+        assert!(!lock_failure_is_logged(0));
     }
 
     #[test]

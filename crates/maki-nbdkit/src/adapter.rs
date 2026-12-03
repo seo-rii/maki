@@ -36,15 +36,46 @@ pub const ESHUTDOWN: i32 = 108;
 #[error("adapter error (errno {errno}): {message}")]
 pub struct AdapterError {
     pub errno: i32,
+    /// The kind of failure, for the plugin's rate-limited `request failed`
+    /// line: an errno alone does not tell a corrupt slot from a provider
+    /// outage (both EIO). A short fixed name, never request data.
+    pub cause: &'static str,
     pub message: String,
 }
 
 impl AdapterError {
     fn new(errno: i32, message: impl Into<String>) -> Self {
+        Self::with_cause(errno, "adapter", message)
+    }
+
+    fn with_cause(errno: i32, cause: &'static str, message: impl Into<String>) -> Self {
         Self {
             errno,
+            cause,
             message: message.into(),
         }
+    }
+}
+
+/// The fixed name of an engine error's kind (see [`AdapterError::cause`]).
+fn core_error_cause(e: &CoreError) -> &'static str {
+    use maki_crypto::{CryptoError, ErrorClass};
+    match e {
+        CoreError::Io(_) | CoreError::Format(maki_format::FormatError::Io(_)) => "io",
+        CoreError::Format(_) => "format",
+        CoreError::Corrupt(_) => "corrupt",
+        CoreError::Durability(_) => "durability",
+        CoreError::Invalid(_) => "invalid request",
+        CoreError::Crypto(CryptoError::Integrity(_)) => "integrity",
+        CoreError::Crypto(CryptoError::Contract(_)) => "provider contract",
+        CoreError::Crypto(CryptoError::UnsupportedContext(_)) => "provider context",
+        CoreError::Crypto(error) => match error.class() {
+            ErrorClass::Retryable => "provider retryable",
+            ErrorClass::Throttled => "provider throttled",
+            ErrorClass::NonRetryableRequest => "provider request",
+            ErrorClass::EndpointFatal => "provider endpoint",
+            ErrorClass::ProviderFatal => "provider fatal",
+        },
     }
 }
 
@@ -64,7 +95,7 @@ fn map_core_error(e: &CoreError) -> AdapterError {
         }
         _ => EIO,
     };
-    AdapterError::new(errno, e.to_string())
+    AdapterError::with_cause(errno, core_error_cause(e), e.to_string())
 }
 
 struct AdapterState {
@@ -266,7 +297,11 @@ impl NbdAdapter {
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "panic in engine".to_string());
                 tracing::error!("panic caught at NBD boundary: {msg}");
-                Err(AdapterError::new(EIO, format!("internal panic: {msg}")))
+                Err(AdapterError::with_cause(
+                    EIO,
+                    "panic",
+                    format!("internal panic: {msg}"),
+                ))
             }
         }
     }
@@ -519,3 +554,88 @@ impl NbdAdapter {
 
 type BoxCoreFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, CoreError>> + Send + 'a>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maki_crypto::CryptoError;
+
+    /// The plugin's failure log is rate-limited per cause: a corrupt slot
+    /// and a provider outage both answer EIO, so the cause must tell them
+    /// apart before `map_core_error` flattens them into one errno.
+    #[test]
+    fn engine_errors_keep_their_cause_next_to_the_errno() {
+        let cases: Vec<(CoreError, i32, &str)> = vec![
+            (CoreError::Corrupt("slot".into()), EIO, "corrupt"),
+            (CoreError::Durability("fua".into()), EIO, "durability"),
+            (
+                CoreError::Invalid("range".into()),
+                EINVAL,
+                "invalid request",
+            ),
+            (
+                CoreError::Io(std::io::ErrorKind::StorageFull.into()),
+                ENOSPC,
+                "io",
+            ),
+            (
+                CoreError::Format(maki_format::FormatError::Io(
+                    std::io::ErrorKind::Other.into(),
+                )),
+                EIO,
+                "io",
+            ),
+            (
+                CoreError::Format(maki_format::FormatError::BadChecksum("map".into())),
+                EIO,
+                "format",
+            ),
+            (
+                CryptoError::Integrity("tag".into()).into(),
+                EIO,
+                "integrity",
+            ),
+            (
+                CryptoError::Retryable("deadline".into()).into(),
+                EIO,
+                "provider retryable",
+            ),
+            (
+                CryptoError::Retryable("refused".into()).not_sent().into(),
+                EIO,
+                "provider retryable",
+            ),
+            (
+                CryptoError::Throttled("429".into()).into(),
+                EIO,
+                "provider throttled",
+            ),
+            (
+                CryptoError::EndpointFatal("tls".into()).into(),
+                EIO,
+                "provider endpoint",
+            ),
+            (
+                CryptoError::ProviderFatal("config".into()).into(),
+                EIO,
+                "provider fatal",
+            ),
+            (
+                CryptoError::Contract("size".into()).into(),
+                EIO,
+                "provider contract",
+            ),
+            (
+                CryptoError::NonRetryableRequest("bad".into()).into(),
+                EIO,
+                "provider request",
+            ),
+        ];
+        for (error, errno, cause) in cases {
+            let mapped = map_core_error(&error);
+            assert_eq!((mapped.errno, mapped.cause), (errno, cause), "{error}");
+            assert_eq!(mapped.message, error.to_string());
+        }
+        assert_eq!(AdapterError::new(ESHUTDOWN, "drained").cause, "adapter");
+    }
+}

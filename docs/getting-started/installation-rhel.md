@@ -45,7 +45,7 @@ Versions are those of CentOS Stream 9 on 2026-11-24.
 
 | Component | Requirement | RHEL 9 package (repository) | Version seen |
 |---|---|---|---|
-| nbdkit | API v2, as `/usr/sbin/nbdkit` | `nbdkit-server` (AppStream) | 1.38.5 |
+| nbdkit | 1.30 or later, as `/usr/sbin/nbdkit` | `nbdkit-server` (AppStream) | 1.38.5 |
 | Kernel NBD module | `nbd` with the sysfs backend identifier | `kernel-modules-core` (BaseOS), installed with the kernel | 5.14.0-765 |
 | kmod | `modprobe` to load the module | `kmod` (BaseOS) | 31 |
 | LVM2 | `fullreport`, `--devices` and UUID-scoped activation | `lvm2` (BaseOS) | 2.03.33 |

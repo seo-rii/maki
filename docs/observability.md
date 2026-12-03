@@ -106,8 +106,23 @@ with the underlying error class (an `ERROR` line for a stopped engine). A
 failed drain's line also says that I/O admission stays closed until a drain
 succeeds. A failed NBD request
 (read, write, flush, trim or zero) is logged as a `WARN` `request failed` line
-with the operation, offset, length, errno and error, at most once per second;
-the next line counts the ones suppressed in between. Payload bytes are never
+with the operation, offset, length, errno, cause and error. The `cause` is a
+fixed name of the error's kind (`corrupt`, `integrity`, `io`, `format`,
+`durability`, `invalid request`, `provider retryable`, `provider throttled`,
+`provider request`, `provider endpoint`, `provider fatal`, `provider
+contract`, `provider context`, `panic`, or `adapter` for the plugin's own
+refusals such as a closed admission). Each operation, errno and cause is
+logged at most once per second, and its next line counts the ones of the
+same kind suppressed in between, so a flood of one failure (writes refused
+for space, a provider outage) never hides another, such as a read of a
+corrupt slot. With `memory_lock_mode = "secure-buffers"`, a secret buffer
+that could not be page-locked is logged as a `WARN` at the first failure and
+each time the count doubles; the count is
+`security.secret_buffer_lock_failures` in `maki status` and
+`maki_secret_buffer_lock_failures_total` in `maki metrics`. A connection
+that the plugin refuses because the volume was never opened is logged too,
+with the reason (startup failed, or startup never ran because the nbdkit is
+older than 1.22 and has no `.after_fork`). Payload bytes are never
 logged, whatever `MAKI_LOG` says: Maki's own events never carry them, and the
 dependencies that print payload or credential bytes are capped under every
 directive, including one naming their modules and span directives such as

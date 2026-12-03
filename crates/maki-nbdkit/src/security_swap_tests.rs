@@ -5,7 +5,10 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use super::{linux::classify_swap_with, SwapSafety};
+use super::{
+    linux::{classify_swap_with, unsafe_swap_refusal},
+    SwapSafety,
+};
 
 type Device = (u32, u32);
 
@@ -335,4 +338,34 @@ fn only_encrypting_cryptsetup_types_count_as_encrypted_swap() {
         t.edge((253, 0), (8, 0));
         assert_eq!(t.classify("/dev/dm-0"), expected, "{uuid}");
     }
+}
+
+/// The policy decides by what the swap device itself is: an LVM volume
+/// above a LUKS physical volume (the "encrypted LVM" layout of the Debian,
+/// Ubuntu and RHEL installers) is not a dm-crypt mapping and is refused,
+/// although everything below it is encrypted. The refusal must say so, or
+/// it tells the operator to do what the host already does.
+#[test]
+fn swap_on_a_logical_volume_above_luks_is_refused_and_the_refusal_says_why() {
+    let mut t = Topology::new();
+    t.add((253, 1), "dm-1", false);
+    fs::create_dir(t.path((253, 1)).join("dm")).unwrap();
+    fs::write(
+        t.path((253, 1)).join("dm/uuid"),
+        "LVM-0123456789abcdef0123456789abcdefFEDCBA9876543210fedcba9876543210\n",
+    )
+    .unwrap();
+    t.crypt((253, 0), "dm-0");
+    t.add((8, 0), "sda", true);
+    t.partition((8, 3), (8, 0), "sda3");
+    t.edge((253, 1), (253, 0));
+    t.edge((253, 0), (8, 3));
+    assert_eq!(t.classify("/dev/dm-0"), SwapSafety::Encrypted);
+    assert_eq!(t.classify("/dev/dm-1"), SwapSafety::Unsafe);
+
+    let refusal = unsafe_swap_refusal(&["/dev/dm-1".to_string()]);
+    assert!(refusal.contains("\"/dev/dm-1\""), "{refusal}");
+    assert!(refusal.contains("must itself be"), "{refusal}");
+    assert!(refusal.contains("LVM volume above dm-crypt"), "{refusal}");
+    assert!(refusal.contains("SPEC 37"), "{refusal}");
 }

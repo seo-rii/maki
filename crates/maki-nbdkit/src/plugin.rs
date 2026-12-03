@@ -92,50 +92,64 @@ fn guarded<T>(callback: &'static str, failure: T, body: impl FnOnce() -> T) -> T
     }
 }
 
-/// Rate limit for per-request failure lines: at most one per second, each
-/// reporting how many were suppressed since the previous one.
-struct FailureLog {
-    state: Mutex<(Option<Instant>, u64)>,
+/// Rate limit for diagnostic lines: at most one per second for each key,
+/// each reporting how many lines of that key were suppressed since the
+/// previous one. A key has its own window, so a flood of one failure never
+/// hides another (a read of a corrupt slot among writes refused for space).
+/// Keys come from fixed sets (operation, errno, cause), so the table stays
+/// small.
+struct FailureLog<K> {
+    state: Mutex<Vec<(K, Instant, u64)>>,
 }
 
-impl FailureLog {
+impl<K: PartialEq> FailureLog<K> {
     const fn new() -> Self {
         Self {
-            state: Mutex::new((None, 0)),
+            state: Mutex::new(Vec::new()),
         }
     }
 
-    /// `Some(suppressed)` when a line may be written at `now`.
-    fn admit(&self, now: Instant) -> Option<u64> {
+    /// `Some(suppressed)` when a line for `key` may be written at `now`.
+    fn admit(&self, key: K, now: Instant) -> Option<u64> {
         let mut state = self.state.lock();
-        match state.0 {
-            Some(last) if now.saturating_duration_since(last) < Duration::from_secs(1) => {
-                state.1 += 1;
+        match state.iter_mut().find(|(known, _, _)| *known == key) {
+            Some((_, last, suppressed))
+                if now.saturating_duration_since(*last) < Duration::from_secs(1) =>
+            {
+                *suppressed += 1;
                 None
             }
-            _ => {
-                state.0 = Some(now);
-                Some(std::mem::take(&mut state.1))
+            Some((_, last, suppressed)) => {
+                *last = now;
+                Some(std::mem::take(suppressed))
+            }
+            None => {
+                state.push((key, now, 0));
+                Some(0)
             }
         }
     }
 }
 
-static FAILURES: FailureLog = FailureLog::new();
+/// Failed requests, keyed by operation, errno and cause.
+static FAILURES: FailureLog<(&'static str, i32, &'static str)> = FailureLog::new();
 /// Refused second connections, logged at the same rate.
-static REFUSED_CONNECTIONS: FailureLog = FailureLog::new();
+static REFUSED_CONNECTIONS: FailureLog<()> = FailureLog::new();
+/// Connections refused because the volume was never opened.
+static UNREADY_CONNECTIONS: FailureLog<()> = FailureLog::new();
 
 /// Fail a request: nbdkit reads errno, and the log says why. The client
 /// only ever sees an I/O error, so without this line a slot CRC failure, a
 /// provider deadline or a refused admission left no trace (BUG-098). The
 /// message never carries payload bytes.
 fn fail(op: &'static str, offset: u64, count: u32, error: &AdapterError) -> c_int {
-    if let Some(suppressed) = FAILURES.admit(Instant::now()) {
+    if let Some(suppressed) = FAILURES.admit((op, error.errno, error.cause), Instant::now()) {
         tracing::warn!(
             op,
             offset,
             count,
             errno = error.errno,
+            cause = error.cause,
             suppressed,
             "request failed: {}",
             error.message
@@ -143,6 +157,21 @@ fn fail(op: &'static str, offset: u64, count: u32, error: &AdapterError) -> c_in
     }
     set_errno(error.errno);
     -1
+}
+
+/// Why `open` has no adapter, or `None` once startup has succeeded.
+/// nbdkit before 1.22 has no `.after_fork` field: it copies the shorter
+/// prefix of the plugin struct and never calls it, so startup never runs.
+fn unready_reason(startup: &startup::Startup) -> Option<String> {
+    match startup.outcome() {
+        Some(Ok(())) => None,
+        Some(Err(error)) => Some(format!("startup failed: {error}")),
+        None => Some(
+            "startup never ran: this nbdkit did not call the plugin's .after_fork \
+             callback (nbdkit 1.30 or later is required)"
+                .to_string(),
+        ),
+    }
 }
 
 unsafe extern "C" fn after_fork() -> c_int {
@@ -241,7 +270,7 @@ unsafe extern "C" fn open(_readonly: c_int) -> *mut c_void {
                 // nbdkit answers a failed open with NBD_REP_ERR_UNKNOWN and
                 // no message, whatever the reason: only this log can say
                 // that the export exists and is taken.
-                if let Some(suppressed) = REFUSED_CONNECTIONS.admit(Instant::now()) {
+                if let Some(suppressed) = REFUSED_CONNECTIONS.admit((), Instant::now()) {
                     tracing::warn!(
                         suppressed,
                         "refused an NBD connection: the volume serves one connection at a time, \
@@ -252,7 +281,16 @@ unsafe extern "C" fn open(_readonly: c_int) -> *mut c_void {
                 std::ptr::null_mut()
             }
         }
-        None => std::ptr::null_mut(),
+        None => {
+            // nbdkit answers NBD_REP_ERR_UNKNOWN with no message, so only
+            // this line says why the volume serves nothing.
+            if let Some(reason) = unready_reason(&STARTUP) {
+                if let Some(suppressed) = UNREADY_CONNECTIONS.admit((), Instant::now()) {
+                    tracing::warn!(suppressed, "refused an NBD connection: {reason}");
+                }
+            }
+            std::ptr::null_mut()
+        }
     })
 }
 
@@ -708,11 +746,64 @@ mod tests {
         use std::time::{Duration, Instant};
         let log = FailureLog::new();
         let start = Instant::now();
-        assert_eq!(log.admit(start), Some(0));
-        assert_eq!(log.admit(start + Duration::from_millis(100)), None);
-        assert_eq!(log.admit(start + Duration::from_millis(900)), None);
-        assert_eq!(log.admit(start + Duration::from_secs(1)), Some(2));
-        assert_eq!(log.admit(start + Duration::from_secs(1)), None);
+        let cause = ("pread", libc::EIO, "corrupt");
+        assert_eq!(log.admit(cause, start), Some(0));
+        assert_eq!(log.admit(cause, start + Duration::from_millis(100)), None);
+        assert_eq!(log.admit(cause, start + Duration::from_millis(900)), None);
+        assert_eq!(log.admit(cause, start + Duration::from_secs(1)), Some(2));
+        assert_eq!(log.admit(cause, start + Duration::from_secs(1)), None);
+    }
+
+    /// One limiter for every failure let a steady flood of one kind (writes
+    /// to a full backing store, a provider outage) suppress the only line of
+    /// a rarer one, such as a read of a corrupt slot. Each operation, errno
+    /// and cause has a window and a suppressed count of its own, so two
+    /// causes that share an errno are told apart too.
+    #[test]
+    fn a_flood_of_one_failure_does_not_suppress_another() {
+        use std::time::{Duration, Instant};
+        let log = FailureLog::new();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let full = ("pwrite", libc::ENOSPC, "io");
+        let outage = ("pread", libc::EIO, "provider retryable");
+        let corrupt = ("pread", libc::EIO, "corrupt");
+        assert_eq!(log.admit(full, at(0)), Some(0));
+        assert_eq!(log.admit(outage, at(10)), Some(0));
+        assert_eq!(log.admit(full, at(100)), None);
+        assert_eq!(log.admit(outage, at(150)), None);
+        assert_eq!(
+            log.admit(corrupt, at(200)),
+            Some(0),
+            "a new cause is logged at once"
+        );
+        assert_eq!(log.admit(full, at(300)), None);
+        assert_eq!(log.admit(corrupt, at(400)), None);
+        assert_eq!(log.admit(full, at(1000)), Some(2));
+        assert_eq!(log.admit(outage, at(1010)), Some(1));
+        assert_eq!(log.admit(corrupt, at(1100)), None);
+        assert_eq!(log.admit(corrupt, at(1200)), Some(2));
+    }
+
+    /// nbdkit before 1.22 has no `.after_fork` and never calls it, so the
+    /// volume is never opened; `open` refused every connection without a
+    /// word, and an operator saw a server that listened and served nothing.
+    #[test]
+    fn an_unready_open_says_whether_startup_never_ran_or_failed() {
+        let never = startup::Startup::new();
+        let reason = unready_reason(&never).expect("startup never ran");
+        assert!(reason.contains(".after_fork"), "{reason}");
+        assert!(reason.contains("1.30"), "{reason}");
+
+        let failed = startup::Startup::new();
+        assert_eq!(failed.run(|| Err("fixture startup error".into())), -1);
+        let reason = unready_reason(&failed).expect("startup failed");
+        assert!(reason.contains("startup failed"), "{reason}");
+        assert!(reason.contains("fixture startup error"), "{reason}");
+
+        let ready = startup::Startup::new();
+        assert_eq!(ready.run(|| Ok(())), 0);
+        assert_eq!(unready_reason(&ready), None);
     }
 
     /// BUG-120: the `config` value went through `to_string_lossy`, so a path

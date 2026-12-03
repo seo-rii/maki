@@ -130,7 +130,9 @@ runtime/connection state and recovery. `limits.max_plaintext_bytes`, cache size
 and overlay bounds account for different subsets; adding them does not prove a
 total-RSS upper bound. Keep both overlay bounds nonzero for a bounded profile.
 See [transport memory](transport-memory.md) for owned-buffer protections and
-library-private limitations. Check lock-failure diagnostics and the configured
+library-private limitations. Check lock failures (`maki_secret_buffer_lock_failures_total`, the
+`security.secret_buffer_lock_failures` field of `maki status`, and their
+`WARN` lines) and the configured
 memory-lock/secure-swap policy; `secure-buffers` is not proof that every
 plaintext representation was locked.
 

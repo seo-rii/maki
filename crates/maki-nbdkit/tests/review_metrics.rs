@@ -220,3 +220,19 @@ async fn checkpoint_lag_counts_durable_writes_overwrites_and_trim_headers() {
     engine.checkpoint().await.unwrap();
     assert_eq!(backend.metrics().await["maki_checkpoint_lag_bytes"], 0);
 }
+
+/// With `memory_lock_mode = "secure-buffers"` a buffer whose `mlock` fails
+/// (an exhausted `RLIMIT_MEMLOCK`) is used unlocked and only counted. The
+/// count was in the `status` document alone, where a monitor that scrapes
+/// `metrics` never saw it.
+#[tokio::test]
+async fn secret_buffer_lock_failures_are_reported_as_a_metric() {
+    let engine = engine(Arc::new(FakeCryptoProvider::new(UNIT))).await;
+    let backend = EngineControlBackend::new(engine, "vol");
+    let before = maki_crypto::secret::page_lock_failures();
+    let metrics = backend.metrics().await;
+    let reported = metrics["maki_secret_buffer_lock_failures_total"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no lock failure counter: {metrics}"));
+    assert!(before <= reported && reported <= maki_crypto::secret::page_lock_failures());
+}

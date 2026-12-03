@@ -18,7 +18,7 @@ for a first installation.
 
 | Component | Requirement | Debian 12 status |
 |---|---|---|
-| `nbdkit` | Any recent release with API v2 and `NBD_OPT_GO` (1.32.5 tested) | `apt install nbdkit` |
+| `nbdkit` | 1.30 or later: the plugin starts the volume in `.after_fork` (1.22) and advertises its block sizes through `.block_size` (1.30); an older server loads the plugin and never opens the volume (1.32.5 tested) | `apt install nbdkit` |
 | kmod | `modprobe` to load the NBD module | `apt install kmod` |
 | Kernel NBD module | `nbd` with its netlink interface and the sysfs backend identifier (Linux 6.1 tested) | Included |
 | LVM2 | `fullreport`, `--devices` and UUID-scoped activation (2.03.16 tested) | `apt install lvm2` |
