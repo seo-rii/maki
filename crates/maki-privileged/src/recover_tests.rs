@@ -262,6 +262,33 @@ fn recovery_uses_persisted_pre_activation_identity_after_process_death() {
     assert!(state.read("pg").unwrap().is_none());
 }
 
+/// An activation intent's deactivation is a `--select` by VG UUID, which
+/// exits 0 without effect when LVM cannot read the PV. Disconnected
+/// recovery then says what the connected path says for the same intent,
+/// after one run, instead of running it four times and reporting that it
+/// "did not converge".
+#[test]
+fn a_disconnected_intent_deactivation_without_effect_says_what_is_left() {
+    let (_fixture, state, req, mut system) = activation_crashed();
+    let record = state.read("pg").unwrap().unwrap();
+    system.fake.deactivation_without_effect = true;
+
+    let error = cleanup_with(&plan_detach(&req), &state, &mut system)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains(
+            "scoped LVM deactivation of the interrupted activation on /dev/nbd3 left its \
+             mapping active. LVM reads the volume group from that device"
+        ),
+        "{error}"
+    );
+    assert!(error.ends_with("keeping the attach record"), "{error}");
+    assert_eq!(system.fake.steps, ["lvm-deactivate"]);
+    assert_eq!(state.read("pg").unwrap(), Some(record));
+}
+
 #[test]
 fn connected_detach_rejects_changed_pre_activation_identity_without_mutation() {
     for (path, value) in [
