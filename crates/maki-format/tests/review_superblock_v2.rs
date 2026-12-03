@@ -127,6 +127,20 @@ fn a_future_envelope_with_a_different_size_cannot_fall_back_to_v2() {
 }
 
 #[test]
+fn different_generations_cannot_rank_superblocks_from_different_volumes() {
+    let backing = MemBacking::new();
+    let mut other = superblock();
+    other.volume_uuid = Uuid::from_u128(99);
+    other.generation += 1;
+    write_copy(&backing, layout::SUPERBLOCK_A, &superblock(), 2);
+    write_copy(&backing, layout::SUPERBLOCK_B, &other, 2);
+    assert!(matches!(
+        load_volume_superblock(&backing),
+        Err(FormatError::Invalid(reason)) if reason.contains("different volumes")
+    ));
+}
+
+#[test]
 fn same_generation_conflicting_superblocks_refuse_loading() {
     let backing = MemBacking::new();
     write_copy(&backing, layout::SUPERBLOCK_A, &superblock(), 1);
