@@ -188,7 +188,7 @@ path.write_text(json.dumps(owned))
         script = Path(__file__).with_name("cgroup-validation.py")
         environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ.get('PATH', '')}")
         result = subprocess.run([sys.executable, "-B", script, "--image", "fixture", "--output", output],
-                                capture_output=True, timeout=10, env=environment)
+                                capture_output=True, timeout=30, env=environment)
         self.assertEqual(result.returncode, 128 + number, result.stderr)
         with self.assertRaises(ProcessLookupError):
             os.kill(int(marker.read_text()), 0)

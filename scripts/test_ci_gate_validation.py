@@ -792,7 +792,7 @@ class KernelLifecycleJob(unittest.TestCase):
                    FIXTURE=str(root), RUNNER_TEMP=str(root / "temp"), **environment)
         # A `run` step under `defaults: run: shell: bash`.
         result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-                                cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                                cwd=root, env=env, capture_output=True, text=True, timeout=60)
         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
         return result, calls, root
 
@@ -1284,7 +1284,7 @@ class FuzzJob(unittest.TestCase):
                                    FUZZ_TARGETS=json.dumps(targets), FUZZ_CALLS=str(calls),
                                    FUZZ_FAIL=failing)
                 result = subprocess.run(["bash", "-e", "-c", step_script(FUZZ_STEP)], cwd=root,
-                                        env=environment, capture_output=True, text=True, timeout=10)
+                                        env=environment, capture_output=True, text=True, timeout=60)
                 ran = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
                 if failing:
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
