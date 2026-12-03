@@ -836,6 +836,18 @@ class Opener(unittest.TestCase):
         self.assertIn("the device shows no connection now that it is closed", output)
         # It held the device for the time it says after the failed read.
         self.assertGreaterEqual(clock.now, 3 * self.module.INTERVAL + 2.0)
+        # The close is also given on its caller's clock (CLOCK_MONOTONIC in
+        # production), which a stop's journal timestamps are compared with:
+        # the time just before the close.
+        closing = 3 * self.module.INTERVAL + 2.0
+        self.assertIn(f"closing after holding it 2.0 s more at CLOCK_MONOTONIC {closing:.6f} s; "
+                      "the device shows backend 'maki-1'", output)
+        # The stop-together driver reads that time from this very output.
+        spec = importlib.util.spec_from_file_location(
+            "stop_together_validation", OPENER.with_name("stop-together-validation.py"))
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        self.assertEqual(driver.opener_closed(output, 0.0), round(closing, 3))
 
     def test_late_read_failure_misses_the_disconnect_deadline(self):
         device = mock.Mock()

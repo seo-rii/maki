@@ -195,7 +195,11 @@ timeout, SIGKILL, refusal of recovery cleanup, a simulated foreign resource,
 start-rate limiting, duplicate start, planned stop, failed stop and cancelled
 startup. A marker command after the hook checks that no daemon stop precedes
 the end of the attach unit's stop phase, during which the hook rolls back an
-interrupted activation. The fixture removes only its own unit links and retains case results
+interrupted activation. A check that something did not happen (no recovery
+after a cancelled start, no new attach after a refused cleanup or a planned
+stop) waits until systemd lists no job for the fixture's units and none of
+them is between states, rather than for a fixed pause, which a job still
+queued on a loaded runner would outlast. The fixture removes only its own unit links and retains case results
 and bounded diagnostics as a CI artifact. It does not attach devices or qualify
 the Debian 12 NBD/LVM/XFS stack. The
 [first production campaign](deployment/first-production-candidate.md) requires
@@ -340,7 +344,11 @@ job has begun and has finished (systemd's catalog `MESSAGE_ID`s, the same
 `stop-together.json`, when each attach unit's stop began and ended after the
 request with each opener's account, and fails after that report if a
 stop did not succeed, an opener did not see its disconnect and the
-connection kept until it closed, or anything of a volume is left. It
+connection kept until it closed, a stop ended before its opener closed the
+device (the opener writes the `CLOCK_MONOTONIC` time just before its close,
+the clock of the journal's monotonic timestamps; a cleanup that retired the
+record without waiting for the connection to go would pass every other
+check once the opener had closed), or anything of a volume is left. It
 measures today's behaviour; it requires neither that the stops overlap nor
 that they queue.
 
@@ -838,7 +846,9 @@ it, in five jobs:
    shard, and a slow unit is only listed); and what the processes left in
    their temporary directory. A process that stopped on an input, was
    interrupted, ended its rounds early or was charged less than its share
-   fails the shard. The shard's output (its corpus, logs, failing inputs
+   fails the shard, and so does a round that exited 0 with no executed
+   inputs in its final statistics (`stat::number_of_executed_units`, absent
+   or 0): an exit status and CPU time are not the evidence that it fuzzed. The shard's output (its corpus, logs, failing inputs
    and record) is uploaded as one archive, `shard.tar` in
    `fuzz-shard-<target>-<n>`, kept for 30 days: `actions/upload-artifact@v4`
    fails with `Maximum call stack size exceeded` on a directory of more
