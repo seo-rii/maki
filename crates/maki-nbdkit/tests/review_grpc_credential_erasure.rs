@@ -63,6 +63,7 @@ crypto_compatibility_id = "review-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4124
+retry_safe = true
 [[crypto.grpc.endpoint]]
 name = "one"
 url = "http://127.0.0.1:9"
@@ -131,6 +132,7 @@ crypto_compatibility_id = "review-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4124
+retry_safe = true
 [[crypto.grpc.endpoint]]
 name = "one"
 url = "{url}"

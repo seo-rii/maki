@@ -211,6 +211,13 @@ fn local_connect_denial_refuses_operations_without_stopping_the_session() {
             .unwrap()
     });
     let Some(errors) = observed else {
+        // The notice of a passing test is not shown: CI sets the switch.
+        if std::env::var_os("MAKI_TEST_REQUIRE_SECCOMP").is_some_and(|value| value == "1") {
+            panic!(
+                "seccomp filters are unavailable on this host, and \
+                 MAKI_TEST_REQUIRE_SECCOMP=1 requires them"
+            );
+        }
         eprintln!("skipped: seccomp filters are unavailable on this host");
         return;
     };

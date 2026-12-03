@@ -245,34 +245,201 @@ fn restore_requires_admin_and_advances_epoch_and_current_generation() {
 fn restore_wrong_identity_future_source_and_unclaimed_activation_rejected() {
     let dir = tempdir().unwrap();
     let mut store = StateStore::create(dir.path(), ID).unwrap();
-    let current = active(&mut store);
-    for field in 0..3 {
+    let first = active(&mut store);
+    // Generation 1 over epoch 0, so that a source with a later epoch can be
+    // a valid descriptor (its epoch at most its generation) and reaches the
+    // restore rule.
+    let current = store
+        .handle(
+            Role::Writer,
+            &op(
+                3,
+                &first,
+                Action::Advance {
+                    anchor: Anchor {
+                        identity: ID,
+                        generation: 1,
+                        root: [4; 32],
+                    },
+                },
+            ),
+        )
+        .unwrap();
+    for field in 0..4 {
         let mut source = current.current.clone().unwrap();
         match field {
             0 => source.anchor.identity = [8; 16],
             1 => source.anchor.generation += 1,
-            _ => source.epoch += 1,
+            2 => source.epoch += 1,
+            // A namespace of a fence the authority has not handed out yet.
+            _ => source.namespace = namespace(current.fence + 1, [9; 16]),
         }
-        assert!(store
-            .handle(
+        refused(
+            store.handle(
                 Role::Admin,
-                &op(3, &current, Action::ClaimRestore { source })
-            )
-            .is_err());
+                &op(4, &current, Action::ClaimRestore { source }),
+            ),
+            "restore source is not an earlier descriptor of this volume",
+        );
+        assert_eq!(inspect(&mut store), current);
     }
-    assert!(store
+    refused(
+        store.handle(
+            Role::Admin,
+            &op(
+                5,
+                &current,
+                Action::Activate {
+                    descriptor: current.current.clone().unwrap(),
+                },
+            ),
+        ),
+        "activation requires an outstanding claim",
+    );
+    assert_eq!(inspect(&mut store), current);
+}
+
+/// `result` is the refusal of a request the authority's monotonicity rules
+/// forbid: an invalid-input error with `message`, never a comparison,
+/// authorization or role failure that would also refuse it.
+fn refused(result: io::Result<Record>, message: &str) {
+    match result {
+        Ok(record) => panic!("accepted: {record:?}"),
+        Err(error) => {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(error.to_string(), message);
+        }
+    }
+}
+
+/// An advance against the current record, with the session's authorization,
+/// that names anything but this volume's next generation is refused, and
+/// the authority still names the root it named before.
+#[test]
+fn advance_requires_this_volume_and_exactly_the_next_generation() {
+    let dir = tempdir().unwrap();
+    let mut store = StateStore::create(dir.path(), ID).unwrap();
+    let first = active(&mut store);
+    let anchor = |identity, generation, root| Anchor {
+        identity,
+        generation,
+        root: [root; 32],
+    };
+    let current = store
+        .handle(
+            Role::Writer,
+            &op(
+                3,
+                &first,
+                Action::Advance {
+                    anchor: anchor(ID, 1, 4),
+                },
+            ),
+        )
+        .unwrap();
+    for (n, anchor) in [
+        // The current generation again, under another root.
+        (4, anchor(ID, 1, 5)),
+        // An earlier one.
+        (5, anchor(ID, 0, 3)),
+        // A skipped one.
+        (6, anchor(ID, 3, 6)),
+        // The right generation of another volume.
+        (7, anchor([8; 16], 2, 7)),
+    ] {
+        refused(
+            store.handle(Role::Writer, &op(n, &current, Action::Advance { anchor })),
+            "advance must increment current volume generation exactly once",
+        );
+        assert_eq!(inspect(&mut store), current);
+    }
+    // The same request with the next generation is accepted: the refusals
+    // above were the generation rule's, not the session's or the record's.
+    let next = store
+        .handle(
+            Role::Writer,
+            &op(
+                8,
+                &current,
+                Action::Advance {
+                    anchor: anchor(ID, 2, 8),
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.current.unwrap().anchor, anchor(ID, 2, 8));
+}
+
+/// A restore activation must advance both the generation and the epoch by
+/// exactly one; any other counters are refused and the claim stays.
+#[test]
+fn restore_activation_requires_exactly_the_next_generation_and_epoch() {
+    let dir = tempdir().unwrap();
+    let mut store = StateStore::create(dir.path(), ID).unwrap();
+    let first = active(&mut store);
+    let source = first.current.clone().unwrap();
+    let current = store
+        .handle(
+            Role::Writer,
+            &op(
+                3,
+                &first,
+                Action::Advance {
+                    anchor: Anchor {
+                        identity: ID,
+                        generation: 1,
+                        root: [4; 32],
+                    },
+                },
+            ),
+        )
+        .unwrap();
+    let claimed = store
+        .handle(
+            Role::Admin,
+            &op(4, &current, Action::ClaimRestore { source }),
+        )
+        .unwrap();
+    assert_eq!(claimed.phase, Phase::RestoreClaimed);
+    let descriptor = |generation, epoch| Descriptor {
+        anchor: Anchor {
+            identity: ID,
+            generation,
+            root: [7; 32],
+        },
+        epoch,
+        namespace: namespace(claimed.fence, claimed.session),
+    };
+    // Current generation 1 and epoch 0: the successor is (2, 1).
+    for (n, (generation, epoch)) in [(5, (3, 1)), (6, (1, 1)), (7, (2, 0)), (8, (2, 2))] {
+        refused(
+            store.handle(
+                Role::Admin,
+                &op(
+                    n,
+                    &claimed,
+                    Action::Activate {
+                        descriptor: descriptor(generation, epoch),
+                    },
+                ),
+            ),
+            "restore must advance current generation and epoch exactly once",
+        );
+        assert_eq!(inspect(&mut store), claimed);
+    }
+    let restored = store
         .handle(
             Role::Admin,
             &op(
-                3,
-                &current,
+                9,
+                &claimed,
                 Action::Activate {
-                    descriptor: current.current.clone().unwrap()
-                }
-            )
+                    descriptor: descriptor(2, 1),
+                },
+            ),
         )
-        .is_err());
-    assert_eq!(inspect(&mut store), current);
+        .unwrap();
+    assert_eq!(restored.current, Some(descriptor(2, 1)));
 }
 
 #[test]

@@ -67,6 +67,7 @@ max_operation_time = "5s"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 stateless = true
 [crypto.batch]
 max_items = 1

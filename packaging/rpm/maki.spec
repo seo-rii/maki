@@ -36,7 +36,9 @@ AutoReq:        %{maki_autoreq}
 
 # The installed maki@.service runs /usr/sbin/nbdkit, which nbdkit-server
 # provides on EL9; the nbdkit metapackage adds plugins Maki does not use.
-Requires:       nbdkit-server
+# 1.32.5 is the oldest server the helper's handshake and the plugin's
+# capability answers were checked against, as in the Debian package.
+Requires:       nbdkit-server >= 1.32.5
 Requires:       lvm2
 Requires:       xfsprogs
 Requires:       util-linux
@@ -94,18 +96,16 @@ exit 0
 # attachment must never be stopped by a package script.
 set -e
 if [ "$1" -eq 0 ]; then
-    state_dir="${MAKI_ATTACH_STATE_DIR:-/run/maki-attach}"
-    systemctl_bin="${MAKI_SYSTEMCTL:-systemctl}"
     busy=""
-    for record in "$state_dir"/*.nbd; do
+    for record in /run/maki-attach/*.nbd; do
         if [ -e "$record" ]; then
             busy="$busy attachment-record:$(basename "$record" .nbd)"
         fi
     done
-    if [ -n "${MAKI_SYSTEMCTL:-}" ] || [ -d /run/systemd/system ]; then
+    if [ -d /run/systemd/system ]; then
         # A failed query proves nothing about the units: refuse rather
         # than read its empty output as "idle".
-        if listed=$("$systemctl_bin" list-units --plain --no-legend \
+        if listed=$(systemctl list-units --plain --no-legend \
             --state=active,activating,reloading,deactivating \
             'maki@*.service' 'maki-attach@*.service' 'maki-recover@*.service' \
             'maki-workload@*.target' 2>/dev/null); then

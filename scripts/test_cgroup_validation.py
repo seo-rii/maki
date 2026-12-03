@@ -2,11 +2,14 @@
 import argparse
 import contextlib
 import csv
+import ctypes
 import importlib.util
 import io
 import os
 import pathlib
+import signal
 import tempfile
+import time
 import json
 import unittest
 from unittest import mock
@@ -140,6 +143,31 @@ class OracleTests(unittest.TestCase):
                 target.freeze_and_resume(self.ledger.parent, 1)
         docker.assert_called_once_with(["docker", "pause", "owned"])
 
+    def test_stop_request_ends_the_wait_for_the_resumed_client(self):
+        target = self.unstarted_target()
+        target.ledger, target.identifier = self.ledger, "owned"
+        self.ledger.write_bytes(b"unchanged")
+        client = self.ledger.with_name("client.pid")
+        program = ("import os, sys, time\n"
+                   f"open({str(client)!r}, 'w').write(str(os.getpid()))\n"
+                   "descriptor = int(sys.argv[sys.argv.index('--connected-fd') + 1])\n"
+                   "os.write(descriptor, b'C')\n"
+                   "time.sleep(60)\n")
+        target.client_command = mock.Mock(return_value=[campaign.sys.executable, "-c", program])
+
+        def docker(command):
+            if command[1] == "unpause":
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        started = time.monotonic()
+        with campaign.handle_termination(), mock.patch.object(campaign, "run", side_effect=docker):
+            with self.assertRaises(SystemExit) as stopped:
+                target.freeze_and_resume(self.ledger.parent, 1)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertLess(time.monotonic() - started, 30, "the stop waited for the resumed client")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(client.read_text()), 0)
+
     def test_connection_signal_follows_the_kernel_connection_and_precedes_negotiation(self):
         path = self.ledger.parent / "nbd.sock"
         connections = path.with_name("connections.log")
@@ -153,6 +181,7 @@ class OracleTests(unittest.TestCase):
             library = mock.Mock()
             library.nbd_create.return_value = 1
             library.nbd_can_fua.return_value = library.nbd_can_flush.return_value = 1
+            library.nbd_can_trim.return_value = 0
 
             def negotiate(_handle, descriptor):
                 with listener.accept()[0]:
@@ -163,7 +192,7 @@ class OracleTests(unittest.TestCase):
                 return 0
 
             library.nbd_connect_socket.side_effect = negotiate
-            with mock.patch.object(campaign.ctypes, "CDLL", return_value=library):
+            with mock.patch.object(ctypes, "CDLL", return_value=library):
                 campaign.Nbd(path, sender.detach()).close()
             library.nbd_connect_unix.assert_not_called()
 

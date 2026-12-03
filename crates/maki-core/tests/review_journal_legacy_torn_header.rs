@@ -336,8 +336,10 @@ fn a_damaged_header_on_a_segment_the_proof_names_still_fails_closed() {
                 file.set_len(SEGMENT_HEADER_SIZE as u64).unwrap();
                 file.sync_data().unwrap();
             }
+            // The required proof names the segment in both cases (the
+            // mark too after a restart): the refusal names the proof.
             let expected = if header_only {
-                "durable mark covers"
+                "required durable proof covers"
             } else {
                 "invalid header"
             };

@@ -59,7 +59,7 @@ not start, stop or restart a service during install, upgrade or removal.
 ## Dependencies
 
 ```text
-Requires: nbdkit-server, lvm2, xfsprogs, util-linux, systemd >= 249, kmod
+Requires: nbdkit-server >= 1.32.5, lvm2, xfsprogs, util-linux, systemd >= 249, kmod
 Conflicts: nbdkit-selinux, nbdkit
 Provides: user(maki), group(maki), group(maki-admin)
 ```

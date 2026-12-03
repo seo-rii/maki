@@ -67,6 +67,11 @@ impl Overlay {
         self.latest_bytes
     }
 
+    /// Highest durable sequence promoted to so far.
+    pub(crate) fn durable_boundary(&self) -> u64 {
+        self.durable_boundary
+    }
+
     /// Lowest unit currently held in the overlay.
     pub fn first_unit(&self) -> Option<u64> {
         self.units.keys().next().copied()

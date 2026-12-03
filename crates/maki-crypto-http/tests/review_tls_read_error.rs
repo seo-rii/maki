@@ -220,6 +220,7 @@ crypto_compatibility_id = "audit-tls-read-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 [[crypto.http.endpoint]]
 name = "primary"
 url = "https://localhost"

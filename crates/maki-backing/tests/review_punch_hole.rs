@@ -79,11 +79,24 @@ mod linux {
 
     const MIB: usize = 1024 * 1024;
 
+    /// Set to `1`, a filesystem that cannot punch holes fails the test.
+    const REQUIRE: &str = "MAKI_TEST_REQUIRE_PUNCH_HOLE";
+
+    /// Whether `error` says the filesystem cannot punch holes, in which case
+    /// the test is skipped: it prints why and passes, unless [`REQUIRE`] is
+    /// `1`, which makes it fail (a skip notice of a passing test is not
+    /// shown).
     fn unsupported(error: &io::Error) -> bool {
-        matches!(
+        let unsupported = matches!(
             error.raw_os_error(),
             Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
-        )
+        );
+        if unsupported && std::env::var_os(REQUIRE).is_some_and(|value| value == "1") {
+            panic!(
+                "filesystem does not support hole punching: {error}, and {REQUIRE}=1 requires it"
+            );
+        }
+        unsupported
     }
 
     #[test]
@@ -100,7 +113,7 @@ mod linux {
 
         if let Err(error) = file.punch_hole((4 * MIB) as u64, (8 * MIB) as u64) {
             if unsupported(&error) {
-                eprintln!("filesystem does not support physical hole punching: {error}");
+                eprintln!("skipped: filesystem does not support physical hole punching: {error}");
                 return;
             }
             panic!("hole punch failed: {error}");
@@ -148,7 +161,7 @@ mod linux {
 
         if let Err(error) = file.punch_hole(123, 4567) {
             if unsupported(&error) {
-                eprintln!("filesystem does not support hole punching: {error}");
+                eprintln!("skipped: filesystem does not support hole punching: {error}");
                 return;
             }
             panic!("hole punch failed: {error}");

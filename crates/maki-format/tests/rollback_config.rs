@@ -115,3 +115,65 @@ fn rollback_compares_resolved_root_paths() {
         .witness_root = "/var/lib/maki/else/../rollback".into();
     assert!(cfg.validate().unwrap_err().to_string().contains("distinct"));
 }
+
+/// A protected volume's journal lives inside `capacity`, which also holds
+/// the slots and metadata. The active segment is retired only by rolling,
+/// once it is full: a journal that cannot reach its own bound within the
+/// capacity left after the two reserves never rolls, a checkpoint never
+/// frees it, and every write ends in ENOSPC until a restart. The default
+/// journal sizes (256 MiB segments, 4 GiB bound) are such a journal inside
+/// any capacity, which is at most 1 GiB.
+#[test]
+fn rollback_capacity_must_hold_the_journal_bound() {
+    let with = |journal: &str| {
+        config("[backing.rollback_protection]\nwitness_root = \"/witness\"\ncapacity = \"128MiB\"")
+            .replace(
+                "journal_segment_size = \"64KiB\"\njournal_max_bytes = \"1MiB\"\n\
+             checkpoint_reserve_bytes = \"64KiB\"\njournal_emergency_reserve_bytes = \"64KiB\"\n",
+                &format!(
+                    "{journal}checkpoint_reserve_bytes = \"2MiB\"\n\
+                 journal_emergency_reserve_bytes = \"2MiB\"\n"
+                ),
+            )
+    };
+    let usable = (128u64 << 20) - (4 << 20);
+
+    // The defaults, with the reserves lowered as the capacity requires.
+    let defaults = parse_config(&with("")).unwrap();
+    assert_eq!(defaults.backing.journal_segment_size, ByteSize(256 << 20));
+    let message = defaults.validate().unwrap_err().to_string();
+    for needle in [
+        "backing.journal_max_bytes 4294967296".to_string(),
+        format!("at most {usable}"),
+        "backing.rollback_protection.capacity 134217728".to_string(),
+    ] {
+        assert!(message.contains(&needle), "{needle:?} in {message}");
+    }
+
+    // A segment that fits, under a bound beyond the capacity.
+    let message = parse_config(&with(
+        "journal_segment_size = \"1MiB\"\njournal_max_bytes = \"256MiB\"\n",
+    ))
+    .unwrap()
+    .validate()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        message.contains(&format!("at most {usable}")),
+        "unexpected error: {message}"
+    );
+
+    // A bound that uses all of it is accepted, one byte more is not.
+    for (max, accepted) in [(usable, true), (usable + 4096, false)] {
+        let result = parse_config(&with(&format!(
+            "journal_segment_size = \"1MiB\"\njournal_max_bytes = {max}\n"
+        )))
+        .unwrap()
+        .validate();
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "journal_max_bytes {max}: {result:?}"
+        );
+    }
+}

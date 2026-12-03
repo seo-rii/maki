@@ -37,6 +37,7 @@ crypto_compatibility_id = "review-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4124
+retry_safe = true
 [crypto.batch]
 max_items = 64
 [[crypto.http.endpoint]]
