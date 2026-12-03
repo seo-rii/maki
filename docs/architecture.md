@@ -187,14 +187,18 @@ and, once the checks and repairs below succeed, replays the records newer than
 the checkpoint into their slots in bounded batches, advances the checkpoint and
 removes the segments it then covers. The volume starts with an empty overlay.
 Recovery fails closed: the oldest surviving segment must bridge from the checkpoint
-boundary, segments must be contiguous and carry the volume's UUID, a segment
+boundary, segments must be contiguous and carry the volume's UUID, base
+sequences start at 1 and only grow (a checkpoint-covered prefix may skip the
+sequences of segments whose deletion was lost, never repeat them), a segment
 larger than the writer can produce is rejected before it is read, and a
 complete-but-invalid segment header is treated as damage rather than as a
-creation crash. The writer never extends a new segment before its header
-write, so a header write that persists only a prefix leaves a final file
-shorter than a header (or all zero), which recovery discards as a creation that
-never completed. Writers that preallocated the header could instead leave a
-final segment exactly one header long whose header fails its checksum; recovery
+creation crash. The writer never reuses a segment index: a file already under
+the next index fails the roll and is left as it is, never truncated. It never
+extends a new segment before its header write, so a header write that persists
+only a prefix leaves a final file shorter than a header (or all zero), which
+recovery discards as a creation that never completed. Writers that
+preallocated the header could instead leave a final segment exactly one header
+long whose header fails its checksum; recovery
 discards that too, but only at an index above every segment the durable proof
 and mark name. The proof names the segment of the newest acknowledged record
 and the mark names a segment only once its creation completed, so such a file
@@ -225,8 +229,12 @@ proof requirement. Recovered sequence/index bookkeeping also accounts for proof
 metadata that can outlive the segment it names.
 
 A failed append can leave bytes beyond the last accepted record. The writer
-retains a cleanup flag until truncation and synchronization succeed, including
-when the next operation is a shorter write, FLUSH, or segment roll.
+truncates them before it appends, flushes or rolls, and seals a segment only
+after a synchronization that covers the truncation has succeeded. A cleanup
+flag tracks the torn tail until a complete record replaces it, including when
+that record is shorter than the failed write; from then on the record's own
+pending synchronization carries the truncation, and a failed synchronization
+reasserts the length before its retry.
 
 After a journal writeback error, a plain fsync retry may leave clean but
 unpersisted page-cache bytes behind. The writer re-reads and rewrites its
@@ -277,7 +285,8 @@ including writes to the same unit or a new shard. A separate checkpoint gate
 serializes this whole sequence. Publication reacquires the volume lock, updates
 the current allocation metadata, fsyncs the data directory before clearing any
 dirty flag, commits the captured checkpoint horizon, and only then deletes
-covered journal segments and retires overlay versions through that horizon.
+covered journal segments (one already gone counts as deleted) and retires
+overlay versions through that horizon.
 Newer versions remain pending for a later checkpoint. A checkpoint that fails
 part-way retains the journal and incomplete steps needed for retry.
 
@@ -306,7 +315,9 @@ Slot headers are authoritative; the shard catalog and the allocation maps are
 accelerators that an A/B fallback can leave one generation behind. Opening the
 store adopts data files the catalog copy does not list and, for a shard with an
 invalid or absent allocation copy, audits its slot headers and repairs the map
-in memory (the next checkpoint persists it; the deep check reports it). Reading
+in memory (the next checkpoint persists it; the deep check reports it). A slot
+the read path serves although both valid copies leave its bit clear is logged
+once and listed by the next checkpoint the same way. Reading
 a cleared slot probes it before answering zeros: only a slot whose header and
 ciphertext area are all zero is a hole, since a header can read back as zeros
 over ciphertext that survives it. A cataloged shard with
@@ -490,7 +501,13 @@ the host's trust store, the public roots compiled into the binary and the
 configured `ca_file` ([configuration](configuration.md#providers)). WSS and
 gRPC configuration resolves client keys through the same credential router as
 HTTP. Explicit TLS settings cannot be applied to a plaintext endpoint, and
-certificate failures never downgrade the connection.
+certificate failures never downgrade the connection. The rules the
+transports share beyond their wire formats live in `maki_crypto` once: the
+walk that finds a typed rustls error in a failure, looking inside every
+`io::Error` (`tls_trust::endpoint_tls_error`), the rustls client
+configuration HTTP and WebSocket build (`tls_trust::client_config`), the
+refusal reason tokens (`remote::refusal_reason`) and the delay before the
+other address family is dialed (`remote::OTHER_FAMILY_DELAY`).
 
 Provider errors are classified as throttled, retryable, endpoint-fatal,
 request-fatal, or provider-fatal. Only eligible failures enter bounded full-
@@ -505,9 +522,22 @@ included; quarantined and excluded endpoints do not count). While another
 validated endpoint remains, even one that failed transiently or whose circuit is
 cooling, the operation stays in the normal backoff loop whatever order the
 endpoints were tried in: under `stall` it stays pending, and under
-`bounded-error` it ends at `max_operation_time`. Retry budgets, circuit
-breakers, endpoint limits, and global byte and request semaphores prevent a
-failing provider from causing unbounded work.
+`bounded-error` it ends at `max_operation_time`. A provider call that panics
+is caught by the dispatcher and charged to its endpoint as a retryable failure
+that may have been sent: its breaker counts it, `maki status` shows it as the
+endpoint's last failure, and only a retry-safe request fails over. Retry
+budgets, circuit breakers, endpoint limits, and global byte and request
+semaphores prevent a failing provider from causing unbounded work.
+
+An endpoint's retry budget is earned by first attempts and spent by repeat
+attempts on that endpoint, with the minimum probe rate as the floor. A long
+outage empties it, since the half-open probes are repeats, and operations
+stalled through the outage have no first attempt left to earn with: they would
+resume one per probe interval after the endpoint recovered. When the endpoint's
+circuit closes, its bucket is therefore filled to `burst`, and until the next
+failure charged to it, a retry that spent a token and succeeded returns it, so
+the budget limits only retries that fail. A `retry_ratio` of 0 earns no tokens
+and is not filled: its retries stay at the minimum probe rate.
 
 A provider that is not retry-safe is sent each request at most once: after an
 attempt that may have reached the endpoint fails, the dispatcher neither
@@ -517,8 +547,10 @@ sent (`CryptoError::not_sent`, which keeps its class and breaker charge) only
 where they can prove that no request byte was written: HTTP for reqwest
 connect errors (TCP connect or TLS handshake), gRPC for failures and timeouts
 before the request is handed to tonic on an established connection, and
-WebSocket for failures before the request frame reaches an upgraded
-connection (TCP, TLS, the upgrade, the send queue or the attempt timeout).
+WebSocket for failures before the writer of an upgraded connection takes the
+request frame from its send queue (TCP, TLS, the upgrade, the send queue, or
+the attempt timeout or a lost connection while the frame still waits behind
+another; the request erases a frame the writer has not taken).
 The dispatcher fails such a request over and, under the availability policy,
 retries it like a request not yet sent. The mark describes the whole call: it
 is dropped once any attempt, an earlier chunk of the dispatch, an earlier

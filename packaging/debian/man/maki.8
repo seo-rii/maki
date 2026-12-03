@@ -37,6 +37,13 @@ before the first start.
 .B volume inspect
 reports the stored volume metadata and does not compare the configuration's
 geometry or crypto identity with it.
+The volume stores no name: the first line,
+.BR "configured name:" ,
+is the configuration's. The others come from the volume: its UUID, provider,
+compatibility id, key identity (the key name it was created with, or
+.B none
+for a volume a remote provider created), crypto format version, creation
+time (UTC and Unix seconds), geometry and generation.
 Pass
 .B \-\-discard
 at creation to select the discard-capable format.
@@ -59,7 +66,15 @@ prints too: an HTTP provider
 .B timeout
 under 600 ms: while the first address family of an endpoint's host does not
 answer, that leaves the other family less than half of the timeout and, at
-300 ms or less, none.
+300 ms or less, none; a remote transport
+.B timeout
+above 60 s or a remote provider's
+.B crypto.batch.max_wait
+above 1 s, more likely a slipped unit than a choice; and a
+.B crypto.max_operation_time
+that the
+.B stall
+availability policy does not apply.
 .PP
 .BR "volume inspect" " and " check
 first ask, on Linux, whether the user running them may write the backing
@@ -118,6 +133,14 @@ sets another bound. The
 .BR volume " and " check
 commands accept neither option.
 Draining closes I/O admission and checkpoints the volume.
+The daemon's JSON answer is printed on standard output; a request it refuses
+also prints
+.BI "error: " command ": daemon refused: " reason
+on standard error. A command that gets no answer in time prints
+.BI "error: " command ": no response from"
+instead: the daemon may still carry the request out, so read
+.B status
+before repeating it.
 .PP
 Run
 .B maki \-\-help
@@ -138,8 +161,11 @@ reads the
 line. A deep check that stops before its verdict (the volume lock is held,
 no checkpoint state copy is valid, the backing cannot be read) prints no
 such line and returns 1. Invalid command usage, including a malformed option value
-or approval and an option given where a configuration, a directory or a
-reload section belongs, returns 2 before anything is read. Name a file
+or approval, an option given where a configuration, a directory or a
+reload section belongs, and a reload section other than
+.BR cache ", " retry ", " circuit\-breaker ", " batch ", " limits ,
+.BR timeouts ", " semaphores ", " endpoints " and " credentials ,
+returns 2 before anything is read. Name a file
 whose name starts with a dash as
 .IR ./\-name .
 .BR attach ", " detach " and " grow

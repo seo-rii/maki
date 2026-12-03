@@ -209,11 +209,18 @@ maki volume resume-enrollment /etc/maki/protected-admin.toml 1 11111111-1111-111
 
 Replace `1` with the exact inspected fence and the example UUID with the
 approved **storage identity** from the authority, not the inner volume UUID.
+`maki volume witness` prints both on stderr, after the record, as
+`info: fence <fence>, current root none, storage identity <uuid>`.
 The administrator configuration uses an administrator certificate and the
 original backing root, provider, geometry and approved capacity. Add `--discard`
 to create an inner v3 volume; the default initializes an inner v2 volume.
 This command completes normal initial volume creation after recovering the
-outer backing's enrollment.
+outer backing's enrollment. Like `volume create`, it succeeds only once the
+authority has confirmed the release of the writer session it claimed; when the
+release fails, it fails with the same `volume <name> was created, but the
+release of its writer session at the remote witness could not be confirmed`
+error and its cause, and the authority is inspected as for a creation
+([above](#remote-witness-mode)).
 
 Run both commands as root: the administrator key must stay unreadable to the
 daemon user. `resume-enrollment` creates the new writer namespace owner-only
@@ -242,8 +249,9 @@ Before binding the root or claiming the authority, resume therefore refuses a
 root that holds anything a never-activated authority cannot have written: a
 GC tombstone, or a namespace other than the one its current claim names whose
 manifest slots hold anything but this identity's empty initial candidate (or a
-torn part of it). Another volume's data under a mistaken `backing.root` is
-refused this way, and neither authority nor root changes. The subsequent GC
+torn part of it) followed by reserved zeros to the end of the slot. Another
+volume's data under a mistaken `backing.root` is refused this way, and neither
+authority nor root changes. The subsequent GC
 pass may retire only the quiescent lower-fence candidates that check examined;
 live handles and unknown artifacts are preserved. An existing corrupt or truncated binding is
 refused; preserve or quarantine it for explicit operator investigation rather

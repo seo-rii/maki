@@ -52,7 +52,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use maki_backing::{Backing, BackingFile};
 use maki_format::ab::{AbRecord, AbStore};
@@ -208,11 +208,22 @@ pub struct SlotStore {
     pending_allocations: usize,
     pending_discards: usize,
     shards: HashMap<u64, Shard>,
-    /// Units whose bit was repaired from slot headers at open.
-    repaired_units: Vec<u64>,
-    /// Units marked allocated at open because their slot lay beyond the end
-    /// of a truncated data file (`ShortFile::Truncated`).
-    damaged_units: Vec<u64>,
+    /// How many units had their bit repaired from slot headers at open.
+    /// A count, not a list: only the number is reported, and a list grew
+    /// with the damage (8 bytes per unit, 134 MiB for a 64 GiB shard of
+    /// 4 KiB units) for the whole session.
+    repaired_units: u64,
+    /// How many units were marked allocated at open because their slot lay
+    /// beyond the end of a truncated data file (`ShortFile::Truncated`).
+    damaged_units: u64,
+    /// Units the read path served from a slot whose bit is clear although
+    /// the loaded allocation copy decoded (with both copies valid the
+    /// open-time audit does not run). Each is recorded, and logged, once;
+    /// the next allocation persist sets the bit of each slot that still
+    /// holds a header for its unit, as the audit would (`list_served_unlisted`).
+    /// At most `SERVED_UNLISTED_LIMIT` units wait: a unit read while the set
+    /// is full is served unrecorded and recorded by a read after that persist.
+    served_unlisted: Mutex<BTreeSet<u64>>,
     discard_enabled: bool,
     /// A bounded post-recovery scan retries physical release of persisted
     /// tombstones. The scan retains no per-unit bitmap or payload history.
@@ -231,8 +242,6 @@ pub struct SlotStore {
     reservation_failures: Arc<AtomicU64>,
 }
 
-/// Shard index of a `shard-XXXXXXXX.dat` file name, verified by
-/// round-tripping through [`layout::shard_data`].
 /// A/B store of one shard's allocation or discard map. A valid copy has
 /// exactly the size the geometry implies; a longer one is invalid by its
 /// length and never read into memory (R5-025).
@@ -432,25 +441,31 @@ const RECLAIM_BATCH_SLOTS: usize = 4096;
 /// bounded scan under the volume lock rather than a pass of its own.
 const RECLAIM_SCAN_UNITS: u64 = 1 << 26;
 
+/// Units served from unlisted slots that wait for the next allocation
+/// persist at most (`SlotStore::served_unlisted`): 1,024 × 8 bytes plus the
+/// set's nodes, however many such slots are read.
+const SERVED_UNLISTED_LIMIT: usize = 1024;
+
 /// Only these slots belong to the export; the on-disk maps use full shard geometry.
 fn addressable_units(geometry: &Geometry, shard: u64) -> u64 {
     let per_shard = geometry.units_per_shard();
     per_shard.min(geometry.num_units().saturating_sub(shard * per_shard))
 }
 
-/// Units of `shard` whose bit is clear but whose slot holds a header for
-/// them. One header read per cleared slot: a slot without such a header is
-/// left unmarked, whether it is a hole or damage.
+/// Set the bit of every unit of `shard` whose bit is clear but whose slot
+/// holds a header for it, and return how many were set. One header read per
+/// cleared slot: a slot without such a header is left unmarked, whether it
+/// is a hole or damage.
 fn probe_shard(
     geometry: &Geometry,
-    shard: &Shard,
+    shard: &mut Shard,
     shard_idx: u64,
     in_device: u64,
     progress: &crate::recovery::RecoveryProgress<'_>,
-) -> Result<Vec<u64>, CoreError> {
+) -> Result<u64, CoreError> {
     let len = shard.data.len()?;
     let per_shard = geometry.units_per_shard();
-    let mut out = Vec::new();
+    let mut repaired = 0u64;
     for in_shard in 0..in_device {
         if in_shard > 0 && in_shard.is_multiple_of(256) {
             progress();
@@ -471,11 +486,12 @@ fn probe_shard(
         // benign cause) is served from the overlay and rewritten by the
         // next checkpoint. `read_slot` reports it as EIO, never zeros.
         if unit_header(geometry, shard, unit, in_shard, len)?.is_some() {
-            out.push(unit);
+            shard.alloc.set(in_shard, true);
+            repaired += 1;
         }
         progress();
     }
-    Ok(out)
+    Ok(repaired)
 }
 
 impl SlotStore {
@@ -634,8 +650,8 @@ impl SlotStore {
         progress();
 
         let mut shards = HashMap::new();
-        let mut repaired_units: Vec<u64> = Vec::new();
-        let mut damaged_units: Vec<u64> = Vec::new();
+        let mut repaired_units = 0u64;
+        let mut damaged_units = 0u64;
         for shard_idx in catalog.shard_indices() {
             if shard_idx >= geometry.num_shards() {
                 return Err(CoreError::Corrupt(format!(
@@ -769,13 +785,13 @@ impl SlotStore {
                     if !alloc.get(in_shard) && geometry.slot_offset(in_shard) + 64 > len {
                         alloc.set(in_shard, true);
                         marked += 1;
-                        damaged_units.push(shard_idx * geometry.units_per_shard() + in_shard);
                     }
                     if in_shard.is_multiple_of(256) {
                         progress();
                     }
                 }
                 dirty_alloc |= marked > 0;
+                damaged_units += marked;
                 tracing::warn!(
                     shard = shard_idx,
                     len,
@@ -829,19 +845,15 @@ impl SlotStore {
             // by the next allocation persist). Healthy shards (both copies
             // valid) skip this.
             if valid_copies < 2 {
-                let found = probe_shard(&geometry, &shard, shard_idx, in_device, progress)?;
-                if !found.is_empty() {
+                let found = probe_shard(&geometry, &mut shard, shard_idx, in_device, progress)?;
+                if found > 0 {
                     tracing::warn!(
                         shard = shard_idx,
-                        slots = found.len(),
+                        slots = found,
                         "allocation map copy behind the slots; repaired from slot headers"
                     );
-                    for unit in &found {
-                        let (_, in_shard) = geometry.shard_of_unit(*unit);
-                        shard.alloc.set(in_shard, true);
-                    }
                     shard.dirty_alloc = true;
-                    repaired_units.extend(found);
+                    repaired_units += found;
                 }
             }
             shards.insert(shard_idx, shard);
@@ -862,6 +874,7 @@ impl SlotStore {
             shards,
             repaired_units,
             damaged_units,
+            served_unlisted: Mutex::new(BTreeSet::new()),
             discard_enabled,
             reclaim_cursor: None,
             reclaim_retry_from: None,
@@ -871,26 +884,120 @@ impl SlotStore {
         })
     }
 
-    /// Units whose slot lay beyond the end of a truncated shard data file at
-    /// open and were marked allocated so they read as EIO, never as zeros
-    /// (see `ShortFile::Truncated`). Empty on a healthy volume.
-    pub fn damaged_allocations(&self) -> &[u64] {
-        &self.damaged_units
+    /// How many units' slots lay beyond the end of a truncated shard data
+    /// file at open and were marked allocated so they read as EIO, never as
+    /// zeros (see `ShortFile::Truncated`). Zero on a healthy volume.
+    pub fn damaged_allocations(&self) -> u64 {
+        self.damaged_units
     }
 
-    /// Units whose allocation bit was set from their slot header at open
-    /// because the loaded allocation copy did not list them (see module
-    /// docs). Empty on a healthy volume; the next allocation persist writes
+    /// How many units had their allocation bit set from their slot header at
+    /// open because the loaded allocation copy did not list them (see module
+    /// docs). Zero on a healthy volume; the next allocation persist writes
     /// the repaired map.
-    pub fn repaired_allocations(&self) -> &[u64] {
-        &self.repaired_units
+    pub fn repaired_allocations(&self) -> u64 {
+        self.repaired_units
     }
 
     /// True when a checkpoint should persist metadata even with nothing new
-    /// to apply: an adopted shard, repaired map, or loaded pair awaiting
-    /// durability proof in this store session is pending.
+    /// to apply: an adopted shard, repaired map, loaded pair awaiting
+    /// durability proof in this store session, or a slot the read path
+    /// served although its allocation copy does not list it is pending.
     pub fn has_pending_repairs(&self) -> bool {
-        self.catalog_dirty || self.pending_allocations != 0 || self.pending_discards != 0
+        self.catalog_dirty
+            || self.pending_allocations != 0
+            || self.pending_discards != 0
+            || !self
+                .served_unlisted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+    }
+
+    /// Record a unit the read path served from a slot its allocation copy
+    /// does not list, and log it the first time.
+    fn note_served_unlisted(&self, shard: u64, unit: u64) {
+        let mut units = self
+            .served_unlisted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if units.len() >= SERVED_UNLISTED_LIMIT || !units.insert(unit) {
+            return;
+        }
+        let full = units.len() == SERVED_UNLISTED_LIMIT;
+        drop(units);
+        tracing::warn!(
+            shard,
+            unit,
+            "slot holds data its allocation map copy does not list; serving it, and the \
+             next checkpoint lists it"
+        );
+        if full {
+            tracing::warn!(
+                limit = SERVED_UNLISTED_LIMIT,
+                "further slots their allocation map copies do not list are served without \
+                 being recorded until the next checkpoint lists the recorded ones"
+            );
+        }
+    }
+
+    /// Set the bit of every unit `note_served_unlisted` recorded whose slot
+    /// still holds a header for it, the one thing the open-time audit marks,
+    /// and leave the store of the map to the caller's allocation persist.
+    /// A unit listed meanwhile, discarded, or whose slot no longer holds
+    /// such a header or cannot be read is dropped: a later read records it
+    /// again if it is still served unlisted.
+    fn list_served_unlisted(&mut self) {
+        let units = std::mem::take(
+            self.served_unlisted
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut listed = 0u64;
+        let mut file_len: Option<(u64, u64)> = None;
+        for unit in units {
+            let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
+            let Some(shard) = self.shards.get_mut(&shard_idx) else {
+                continue;
+            };
+            if shard.alloc.get(in_shard)
+                || shard
+                    .discard
+                    .as_ref()
+                    .is_some_and(|discard| discard.get(in_shard))
+            {
+                continue;
+            }
+            let len = match file_len {
+                Some((idx, len)) if idx == shard_idx => len,
+                _ => match shard.data.len() {
+                    Ok(len) => {
+                        file_len = Some((shard_idx, len));
+                        len
+                    }
+                    Err(_) => continue,
+                },
+            };
+            if !matches!(
+                unit_header(&self.geometry, shard, unit, in_shard, len),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
+            shard.alloc.set(in_shard, true);
+            if !shard.dirty_alloc && shard.map_stored {
+                self.pending_allocations += 1;
+            }
+            shard.dirty_alloc = true;
+            listed += 1;
+        }
+        if listed > 0 {
+            tracing::warn!(
+                slots = listed,
+                "allocation map copies behind slots served while attached; repaired from slot \
+                 headers"
+            );
+        }
     }
 
     pub(crate) fn supports_discard(&self) -> bool {
@@ -995,7 +1102,8 @@ impl SlotStore {
             .contains_key(&self.geometry.shard_of_unit(unit).0)
     }
 
-    /// Number of cataloged shards.
+    /// Number of loaded shards: those the catalog names and those adopted
+    /// at open, whose data file no durable catalog copy lists yet.
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
@@ -1388,7 +1496,8 @@ impl SlotStore {
         Ok(())
     }
 
-    /// Write a slot (checkpoint path). Durability comes from
+    /// Write a slot for recovery's journal replay (the live checkpoint
+    /// writes through `CheckpointSlotPlan::write`). Durability comes from
     /// `sync_shard_data` + `persist_allocations`.
     pub fn write_slot(
         &mut self,
@@ -1468,6 +1577,7 @@ impl SlotStore {
         &mut self,
         progress: &crate::recovery::RecoveryProgress<'_>,
     ) -> Result<(), CoreError> {
+        self.list_served_unlisted();
         // Loaded pairs awaiting proof are stored here too, before the catalog
         // commit below can name an adopted shard (K-03 / BUG-043).
         let mut dirty: Vec<u64> = self
@@ -1888,10 +1998,7 @@ impl SlotStore {
                     )))
                 }
                 Probe::Header(header) => {
-                    tracing::warn!(
-                        unit,
-                        "slot holds data its allocation map copy does not list; serving it"
-                    );
+                    self.note_served_unlisted(shard_idx, unit);
                     header
                 }
             }

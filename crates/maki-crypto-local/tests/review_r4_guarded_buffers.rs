@@ -167,17 +167,45 @@ fn file_key_source_loads_raw_and_hex_keys_into_guarded_memory() {
     assert_eq!(loaded_hex.expose(), &raw[..]);
 }
 
+/// Marks the copy of this test binary that runs [`ENV_KEY_CHILD`] with
+/// the key variable set.
+const ENV_KEY: &str = "MAKI_REVIEW_R4_ENV_KEY_CHILD";
+const ENV_KEY_CHILD: &str = "child_loads_the_environment_key_into_guarded_memory";
+
+fn env_key() -> Vec<u8> {
+    (7..39u8).collect()
+}
+
+/// Runs only in the copy of this binary that the test below starts, whose
+/// environment holds the key from its start: setting it here would change
+/// the environment of a process whose other tests run meanwhile.
 #[test]
-fn env_key_source_copies_the_variable_into_guarded_memory() {
+fn child_loads_the_environment_key_into_guarded_memory() {
+    if std::env::var_os(ENV_KEY).is_none() {
+        return;
+    }
     let _serial = serial();
-    let raw: Vec<u8> = (7..39u8).collect();
-    let hex: String = raw.iter().map(|b| format!("{b:02X}")).collect();
-    std::env::set_var("MAKI_CREDENTIAL_R4_GUARDED", &hex);
     let before = unguarded_wraps();
     let loaded = EnvKeySource.load("r4-guarded").unwrap();
     assert_eq!(unguarded_wraps(), before);
-    assert_eq!(loaded.expose(), &raw[..]);
-    std::env::remove_var("MAKI_CREDENTIAL_R4_GUARDED");
+    assert_eq!(loaded.expose(), &env_key()[..]);
+}
+
+#[test]
+fn env_key_source_copies_the_variable_into_guarded_memory() {
+    let hex: String = env_key().iter().map(|b| format!("{b:02X}")).collect();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", ENV_KEY_CHILD, "--test-threads=1"])
+        .env(ENV_KEY, "1")
+        .env("MAKI_CREDENTIAL_R4_GUARDED", &hex)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains(&format!("test {ENV_KEY_CHILD} ... ok")),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

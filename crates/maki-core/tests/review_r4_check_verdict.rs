@@ -231,3 +231,136 @@ fn damage_in_an_unlisted_slot_is_reported_like_the_read_path_refuses_it() {
     );
     assert_eq!(verdict(&report), "unrecoverable");
 }
+
+/// The deep check lists at most 64 damaged slots of each class and then one
+/// line counting the rest, while the info line keeps the exact totals. A
+/// truncated shard data file alone yields one invalid slot per unit past the
+/// cut, so the overflow line is what the operator of a badly damaged volume
+/// reads.
+const SLOT_LIST_CAP: usize = 64;
+
+/// Damage `unrecoverable` checkpointed units with no newer journal record and
+/// `recoverable` checkpointed units whose newer value is FUA-durable in the
+/// journal, then run the deep check.
+fn deep_check_with_damage(unrecoverable: u64, recoverable: u64) -> CheckReport {
+    let backing = Arc::new(CrashableBacking::new());
+    let lost = 0..unrecoverable;
+    let replayed = 200..200 + recoverable;
+    {
+        let _guard = failpoints::test_lock();
+        let mut vol = new_volume(&backing);
+        for unit in lost.clone().chain(replayed.clone()) {
+            vol.write_ct(unit, &ct(0x11), true).unwrap();
+        }
+        vol.checkpoint().unwrap();
+        for unit in replayed.clone() {
+            vol.write_ct(unit, &ct(0x22), true).unwrap();
+        }
+        drop(vol);
+    }
+    for unit in lost.chain(replayed) {
+        damage_slot(&backing, unit);
+    }
+    deep(&backing)
+}
+
+fn listed(lines: &[String], prefix: &str) -> usize {
+    lines.iter().filter(|line| line.starts_with(prefix)).count()
+}
+
+/// The exact totals of the info line (the count of probed unlisted slots
+/// after them depends on how many shards exist).
+fn slot_totals(report: &CheckReport) -> &str {
+    let line = report
+        .info
+        .iter()
+        .find(|line| line.starts_with("slots: "))
+        .unwrap_or_else(|| panic!("no slot totals in {:?}", report.info));
+    line.split(';').next().unwrap()
+}
+
+#[test]
+fn invalid_slots_beyond_the_listing_cap_are_counted_as_errors() {
+    let report = deep_check_with_damage(SLOT_LIST_CAP as u64 + 1, SLOT_LIST_CAP as u64);
+
+    let invalid: Vec<&String> = report
+        .errors
+        .iter()
+        .filter(|line| line.starts_with("slot: "))
+        .collect();
+    assert_eq!(
+        invalid.len(),
+        SLOT_LIST_CAP + 1,
+        "64 listed slots and one overflow line:\n{}",
+        joined(&report.errors)
+    );
+    assert_eq!(
+        invalid.last().unwrap().as_str(),
+        "slot: 1 more invalid slot(s) not listed"
+    );
+    // Exactly at the cap: every recoverable slot is listed, no overflow line.
+    assert_eq!(
+        listed(&report.warnings, "slot: recoverable: "),
+        SLOT_LIST_CAP,
+        "{}",
+        joined(&report.warnings)
+    );
+    assert!(
+        !joined(&report.warnings).contains("not listed")
+            && !joined(&report.errors).contains("more recoverable"),
+        "{}\n{}",
+        joined(&report.warnings),
+        joined(&report.errors)
+    );
+    assert_eq!(
+        slot_totals(&report),
+        "slots: 129 allocated, 129 invalid (64 recoverable by journal replay, 65 \
+         unrecoverable)"
+    );
+    assert_eq!(verdict(&report), "unrecoverable");
+}
+
+#[test]
+fn recoverable_slots_beyond_the_listing_cap_are_counted_as_warnings() {
+    let report = deep_check_with_damage(SLOT_LIST_CAP as u64, SLOT_LIST_CAP as u64 + 2);
+
+    let recoverable: Vec<&String> = report
+        .warnings
+        .iter()
+        .filter(|line| line.starts_with("slot: "))
+        .collect();
+    assert_eq!(
+        recoverable.len(),
+        SLOT_LIST_CAP + 1,
+        "64 listed slots and one overflow line:\n{}",
+        joined(&report.warnings)
+    );
+    assert_eq!(
+        listed(&report.warnings, "slot: recoverable: "),
+        SLOT_LIST_CAP
+    );
+    assert_eq!(
+        recoverable.last().unwrap().as_str(),
+        "slot: 2 more recoverable slot(s) not listed"
+    );
+    // Exactly at the cap: every invalid slot is listed, no overflow line,
+    // and no recoverable slot is reported as an error.
+    assert_eq!(
+        listed(&report.errors, "slot: "),
+        SLOT_LIST_CAP,
+        "{}",
+        joined(&report.errors)
+    );
+    assert!(
+        !joined(&report.errors).contains("not listed")
+            && !joined(&report.errors).contains("recoverable"),
+        "{}",
+        joined(&report.errors)
+    );
+    assert_eq!(
+        slot_totals(&report),
+        "slots: 130 allocated, 130 invalid (66 recoverable by journal replay, 64 \
+         unrecoverable)"
+    );
+    assert_eq!(verdict(&report), "unrecoverable");
+}

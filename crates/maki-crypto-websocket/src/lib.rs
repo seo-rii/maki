@@ -60,9 +60,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
+use maki_crypto::remote::OTHER_FAMILY_DELAY;
 use maki_crypto::{
-    CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit,
-    SecretBuffer,
+    CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, ErrorClass,
+    PlaintextUnit, SecretBuffer,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -251,20 +252,30 @@ impl ConnectionCancellation {
     }
 }
 
-struct PendingRequest {
+struct PendingRequest<'a> {
     id: u64,
     cancellation: ConnectionCancellation,
     queued: QueuedMessage,
+    /// The attempt's `handed_over`, cleared again when the request ends
+    /// with its frame still in `queued`.
+    handed_over: &'a AtomicBool,
     // Keep the writer alive when a replacement evicts a draining connection
     // from the provider's cache while this request still awaits a response.
     _sender: mpsc::Sender<QueuedMessage>,
     completed: bool,
 }
 
-impl Drop for PendingRequest {
+impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
         self.cancellation.pending.lock().remove(self.id);
-        self.queued.lock().take();
+        // The writer takes a frame from its slot, under this mutex, before
+        // it writes a byte of it. A frame still here was never written,
+        // only queued (behind a write that has not finished, or on a
+        // connection that was lost first), and erasing it makes sure it
+        // never will be: the request was not sent.
+        if self.queued.lock().take().is_some() {
+            self.handed_over.store(false, Ordering::SeqCst);
+        }
         self.cancellation.finish_request(self.completed);
     }
 }
@@ -324,22 +335,17 @@ impl Dialer for SystemDialer {
     }
 }
 
-/// How long the first address family has before the other one starts, as
-/// in the gRPC transport's connector (hyper-util's default), unless the
-/// deadline is nearer (`dial_addresses`).
-const OTHER_FAMILY_DELAY: Duration = Duration::from_millis(300);
-
 /// Dial the resolved `addresses`, racing the two families as hyper-util's
 /// connector does for the gRPC transport. The family of the first address
-/// goes first, the other family starts `OTHER_FAMILY_DELAY` later, or once
-/// half of what is left of `deadline` has passed if that is sooner, or at
-/// once when the first family has failed outright, and each family's
-/// addresses are dialed in turn (`dial_in_turn`). Unlike that connector,
-/// which waits the 300 ms whatever its timeout, gives every address a fixed
-/// `timeout / n` and keeps a family's first error, the other family always
-/// has at least half of what is left, a family shares out what is left of
-/// `deadline`, its last address has the rest, and the last error is
-/// returned. The first stream that connects wins; the other family's
+/// goes first, the other family starts [`OTHER_FAMILY_DELAY`] later
+/// (hyper-util's delay), or once half of what is left of `deadline` has
+/// passed if that is sooner, or at once when the first family has failed
+/// outright, and each family's addresses are dialed in turn (`dial_in_turn`).
+/// Unlike that connector, which waits the 300 ms whatever its timeout, gives
+/// every address a fixed `timeout / n` and keeps a family's first error, the
+/// other family always has at least half of what is left, a family shares out
+/// what is left of `deadline`, its last address has the rest, and the last
+/// error is returned. The first stream that connects wins; the other family's
 /// attempt is dropped, which closes its socket. Only the TCP connect is
 /// raced: TLS and the upgrade run on the stream that won, and their failure
 /// is never retried at another address.
@@ -533,14 +539,50 @@ fn classify_connect(error: tokio_tungstenite::tungstenite::Error) -> CryptoError
         Error::Tls(_) => CryptoError::EndpointFatal(
             "websocket TLS authentication or configuration failure".into(),
         ),
-        Error::Io(_)
-        | Error::ConnectionClosed
-        | Error::AlreadyClosed
-        | Error::Protocol(ProtocolError::HandshakeIncomplete) => {
-            retryable("websocket connection failed before upgrade completed")
+        // Name the cause, so a name that does not resolve, a refused
+        // connection and a peer that closed during the upgrade read apart.
+        Error::Io(error) => match io_cause(&error) {
+            Some(cause) => retryable(format!("{BEFORE_UPGRADE}: {cause}")),
+            None => retryable(BEFORE_UPGRADE),
+        },
+        Error::ConnectionClosed | Error::AlreadyClosed => {
+            retryable(format!("{BEFORE_UPGRADE}: the connection was closed"))
         }
+        Error::Protocol(ProtocolError::HandshakeIncomplete) => retryable(format!(
+            "{BEFORE_UPGRADE}: the connection ended during the upgrade"
+        )),
         _ => CryptoError::EndpointFatal("invalid websocket upgrade or configuration".into()),
     }
+}
+
+const BEFORE_UPGRADE: &str = "websocket connection failed before upgrade completed";
+
+/// What a connect that failed before the upgrade shows of its cause: the
+/// text of the deepest I/O error in `error`'s chain, the operating system's
+/// (a refused connection), the resolver's (a name that does not resolve)
+/// or the dialer's own, as the HTTP and gRPC transports show it. An I/O
+/// error that holds a rustls error displays rustls's text, which can name
+/// what the peer's certificate presents, so with one anywhere in the chain
+/// nothing is shown.
+fn io_cause(error: &std::io::Error) -> Option<String> {
+    let mut io = error;
+    let mut cause = Some(error as &(dyn std::error::Error + 'static));
+    while let Some(error) = cause {
+        if error.is::<rustls::Error>() {
+            return None;
+        }
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            io = error;
+        }
+        // As in `holds_tls_error`: an I/O error's `source()` skips its inner
+        // error.
+        cause = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| error.source());
+    }
+    Some(io.to_string())
 }
 
 /// A TLS authentication or protocol failure of the connection: an endpoint
@@ -550,27 +592,12 @@ fn tls_failure() -> CryptoError {
 }
 
 /// Whether a rustls error that fails the endpoint is in `error`'s chain
-/// (`tls_trust::is_endpoint_tls_failure`: not a write refused at the TLS 1.2
-/// record limit, which ends only its connection). The TLS stream reports one
-/// inside an `io::Error`, whose `source()` skips it (it forwards to the
-/// inner error's own source), so each I/O error's inner error is inspected
-/// too. An error's text never decides.
+/// (`tls_trust::endpoint_tls_error`: not a write refused at the TLS 1.2
+/// record limit, which ends only its connection, and looked for inside each
+/// `io::Error` too, which is how the TLS stream reports one). An error's
+/// text never decides.
 fn holds_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if error
-            .downcast_ref::<rustls::Error>()
-            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure)
-        {
-            return true;
-        }
-        cause = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .map(|inner| inner as &(dyn std::error::Error + 'static))
-            .or_else(|| error.source());
-    }
-    false
+    maki_crypto::tls_trust::endpoint_tls_error(error).is_some()
 }
 
 /// The roots this transport trusts: the host's trust store, the compiled-in
@@ -581,6 +608,37 @@ fn trusted_roots(tls: &WsTlsOptions) -> Result<rustls::RootCertStore, String> {
     maki_crypto::tls_trust::trusted_roots(tls.ca_pem.as_deref()).map_err(|error| error.to_string())
 }
 
+fn is_wss(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"))
+}
+
+/// Whether `url` is a plaintext `ws://` URL whose host is neither
+/// `localhost` nor a loopback address, the only hosts configuration
+/// validation allows plaintext to. A URL that does not parse or names no
+/// host is left to the handshake, which refuses it before any I/O.
+fn plaintext_to_a_remote_host(url: &str) -> bool {
+    use tokio_tungstenite::tungstenite::http::Uri;
+
+    let Ok(uri) = url.parse::<Uri>() else {
+        return false;
+    };
+    let plaintext = uri
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ws"));
+    let Some(host) = uri.host().filter(|_| plaintext) else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    !(host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()))
+}
+
 impl WsCryptoProvider {
     pub fn new(mut spec: WsProviderSpec) -> Self {
         // The handshake library compares ws/wss literally. Preserve the path and query.
@@ -589,8 +647,9 @@ impl WsCryptoProvider {
         }
         // Preserve deferred default-root loading: a WSS connection without
         // explicit TLS options reloads the host's trust store on every new
-        // connection.
-        let tls_connector = if spec.tls.is_some() {
+        // connection. Any other URL is checked now: its refusal, kept here,
+        // fails every connect before any I/O.
+        let tls_connector = if spec.tls.is_some() || !is_wss(&spec.url) {
             Self::build_tls_connector(&spec)
         } else {
             Ok(None)
@@ -606,7 +665,8 @@ impl WsCryptoProvider {
         }
     }
 
-    /// Construct a provider after validating its TLS configuration.
+    /// Construct a provider after validating its TLS configuration, and that
+    /// a plaintext `ws://` URL names a loopback host.
     pub fn new_checked(spec: WsProviderSpec) -> Result<Self, CryptoError> {
         let provider = Self::new(spec);
         if let Err(message) = &provider.tls_connector {
@@ -616,14 +676,17 @@ impl WsCryptoProvider {
     }
 
     fn build_tls_connector(spec: &WsProviderSpec) -> Result<Option<Connector>, String> {
-        let is_wss = spec
-            .url
-            .split_once("://")
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"));
+        let is_wss = is_wss(&spec.url);
         if spec.tls.is_some() && !is_wss {
             return Err("websocket TLS options require a wss:// URL".into());
         }
         if !is_wss {
+            // Block plaintext never crosses the network in clear, whoever
+            // built this provider: configuration validation refuses such an
+            // endpoint too, as the gRPC provider does itself.
+            if plaintext_to_a_remote_host(&spec.url) {
+                return Err("plaintext ws:// endpoints are permitted only on loopback".into());
+            }
             return Ok(None);
         }
         // Always supply our own WSS connector, including the default-root
@@ -637,16 +700,7 @@ impl WsCryptoProvider {
 
         let roots = trusted_roots(tls)?;
 
-        // Preserve an embedder's explicit choice; otherwise use the same ring
-        // backend selected by this crate without installing process state.
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| format!("bad TLS protocol configuration: {error}"))?
-            .with_root_certificates(roots);
-        let config = match (&tls.client_cert_pem, &tls.client_key_pem) {
+        let identity = match (&tls.client_cert_pem, &tls.client_key_pem) {
             (Some(cert_pem), Some(key_pem)) => {
                 let certificates = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem)
                     .collect::<Result<Vec<_>, _>>()
@@ -656,13 +710,15 @@ impl WsCryptoProvider {
                 }
                 let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.expose())
                     .map_err(|error| format!("bad client private key: {error}"))?;
-                builder
-                    .with_client_auth_cert(certificates, key)
-                    .map_err(|error| format!("bad client identity: {error}"))?
+                Some((certificates, key))
             }
-            (None, None) => builder.with_no_client_auth(),
+            (None, None) => None,
             _ => unreachable!("certificate/key pairing checked above"),
         };
+        // An embedder's installed crypto provider, else ring, without
+        // installing process state (`tls_trust::client_config`).
+        let config = maki_crypto::tls_trust::client_config(roots, identity)
+            .map_err(|error| error.to_string())?;
         Ok(Some(Connector::Rustls(Arc::new(config))))
     }
 
@@ -726,11 +782,7 @@ impl WsCryptoProvider {
             let uri = request.uri();
             let host = uri.host().ok_or(Error::Url(UrlError::NoHostName))?;
             // An IPv6 literal without its brackets, as the resolver takes it.
-            let host = host
-                .strip_prefix('[')
-                .and_then(|host| host.strip_suffix(']'))
-                .unwrap_or(host)
-                .to_owned();
+            let host = maki_crypto::remote::unbracketed_host(host).to_owned();
             let port = uri
                 .port_u16()
                 .or(match uri.scheme_str() {
@@ -755,7 +807,12 @@ impl WsCryptoProvider {
             )
             .await
         };
-        let (ws, _response) = handshake.await.map_err(classify_connect)?;
+        let (ws, _response) = handshake.await.map_err(|error| {
+            let error = classify_connect(error);
+            // The classified error, which holds no URL and no peer text.
+            tracing::debug!("websocket connection attempt failed: {error}");
+            error
+        })?;
         Ok(ws)
     }
 
@@ -918,15 +975,24 @@ impl WsCryptoProvider {
         })
     }
 
-    /// `handed_over` becomes true in the same poll that hands the request
-    /// frame to the connection's writer. Until then no byte of the request
+    /// `handed_over` becomes true in the same poll that queues the request
+    /// frame for the connection's writer. Until then no byte of the request
     /// can have been written: TCP, TLS and the upgrade carry none of it.
+    /// When the attempt ends, by its result or by being dropped, a frame the
+    /// writer has not taken from its slot is erased and `handed_over` is
+    /// cleared again (`PendingRequest::drop`): it waited in the send queue
+    /// and no byte of it was written.
+    /// `lost_reused` becomes true when the request was registered on a
+    /// connection this attempt did not open and that connection then ended
+    /// under it (its writer gone, or its reader failing its requests); a
+    /// timeout never sets it.
     async fn request_once(
         &self,
         id: u64,
         items: usize,
         encoded: SecretBuffer,
         handed_over: &AtomicBool,
+        lost_reused: &AtomicBool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Value, CryptoError> {
         let queued = Arc::new(parking_lot::Mutex::new(Some(request::into_message(
@@ -935,10 +1001,12 @@ impl WsCryptoProvider {
 
         let (tx, rx) = oneshot::channel();
         let mut reply = Some(tx);
-        let mut pending_request = {
+        let (mut pending_request, reused) = {
             let mut guard = self.connection.lock().await;
+            let mut reused;
             loop {
                 let connecting = guard.is_none();
+                reused = !connecting;
                 if connecting {
                     *guard = Some(self.connect(deadline).await?);
                 }
@@ -963,7 +1031,7 @@ impl WsCryptoProvider {
                 *guard = None;
                 if connecting {
                     // A peer may close immediately after its handshake. Let
-                    // the bounded outer attempt policy handle that failure.
+                    // the dispatcher's retry policy handle that failure.
                     return Err(retryable(
                         "websocket connection closed before request registration",
                     ));
@@ -975,6 +1043,7 @@ impl WsCryptoProvider {
                 id,
                 cancellation: conn.cancellation.clone(),
                 queued: queued.clone(),
+                handed_over,
                 _sender: conn.sender.clone(),
                 completed: false,
             };
@@ -984,23 +1053,33 @@ impl WsCryptoProvider {
             } else {
                 // Writer gone or wedged: drop this connection if it's still
                 // the registered one.
+                if reused && matches!(sent, Ok(Err(_))) {
+                    lost_reused.store(true, Ordering::SeqCst);
+                }
                 if guard.as_ref().map(|c| c.generation) == Some(generation) {
                     conn.cancellation.retire();
                     *guard = None;
                 }
                 return Err(retryable("websocket send failed"));
             }
-            pending_request
+            (pending_request, reused)
         };
 
         match tokio::time::timeout(self.spec.timeout, rx).await {
             Ok(Ok(result)) => {
                 if result.is_ok() {
                     pending_request.completed = true;
+                } else if reused {
+                    lost_reused.store(true, Ordering::SeqCst);
                 }
                 result
             }
-            Ok(Err(_)) => Err(retryable("websocket response channel closed")),
+            Ok(Err(_)) => {
+                if reused {
+                    lost_reused.store(true, Ordering::SeqCst);
+                }
+                Err(retryable("websocket response channel closed"))
+            }
             Err(_) => {
                 // Stop reusing this generation, allowing live sibling
                 // requests to finish before its final owner closes it.
@@ -1009,13 +1088,22 @@ impl WsCryptoProvider {
         }
     }
 
-    /// One logical request with a single transparent reconnect attempt on
-    /// transport failure. A provider that is not `retry_safe` is never sent
-    /// the same request twice (review M-010): the transport failure is
-    /// surfaced as-is. A failure before any attempt handed its frame to a
-    /// connection (connect, TLS, upgrade, send queue, or the attempt timeout
-    /// expiring first) is marked [`CryptoError::not_sent`], so the
-    /// dispatcher may send the request to a peer.
+    /// One logical request, sent once more on a new connection only when
+    /// the connection it found open (one an earlier request opened) was lost
+    /// under it with a retryable failure: a peer may close an idle
+    /// connection just as a request is written to it. That second attempt
+    /// starts at once, outside the dispatcher's backoff and retry budget
+    /// (SPEC §31, §32), so it is kept to that one case. Every other failure,
+    /// of a connection the attempt opened (connect, TLS, a refused upgrade,
+    /// a lost connection) or a timeout, is returned to the dispatcher, which
+    /// retries it with backoff and charges the retry to the endpoint's
+    /// budget. A provider that is not `retry_safe` is never sent the same
+    /// request twice (review M-010): the transport failure is surfaced
+    /// as-is. A failure before the connection's writer took the
+    /// frame of any attempt (connect, TLS, upgrade, the send queue, or the
+    /// attempt timeout or a lost connection while the frame still waited in
+    /// that queue) is marked [`CryptoError::not_sent`], so the dispatcher
+    /// may send the request to a peer.
     async fn request(
         &self,
         op: &str,
@@ -1041,12 +1129,20 @@ impl WsCryptoProvider {
             // attempt keeps PendingRequest's generation-scoped cleanup and
             // live-sibling ownership unchanged.
             let handed_over = AtomicBool::new(false);
+            let lost_reused = AtomicBool::new(false);
             // A connection this attempt opens ends with the attempt, also
             // after the attempt waited for the connection mutex.
             let deadline = tokio::time::Instant::now().checked_add(self.spec.timeout);
             let result = tokio::time::timeout(
                 self.spec.timeout,
-                self.request_once(id, items.len(), encoded, &handed_over, deadline),
+                self.request_once(
+                    id,
+                    items.len(),
+                    encoded,
+                    &handed_over,
+                    &lost_reused,
+                    deadline,
+                ),
             )
             .await
             .unwrap_or_else(|_| Err(retryable("websocket request timeout")));
@@ -1060,7 +1156,11 @@ impl WsCryptoProvider {
             });
             match result {
                 Ok(response) => return self.parse_response(&response, items),
-                Err(e) if e.is_retryable() => last_err = Some(e),
+                Err(e)
+                    if e.class() == ErrorClass::Retryable && lost_reused.load(Ordering::SeqCst) =>
+                {
+                    last_err = Some(e)
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1082,6 +1182,13 @@ impl WsCryptoProvider {
             // token (from our own protocol) selects the error, and the message
             // is a fixed description — no remote text (MAKI-016 / FUP-006).
             let class = error.get("class").and_then(|c| c.as_str()).unwrap_or("");
+            // The error a `reason` token names, the same in every transport.
+            let reason = |error: &Value| {
+                error
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .and_then(|reason| maki_crypto::remote::refusal_reason(reason.as_bytes()))
+            };
             return Err(match class {
                 "throttled" => {
                     CryptoError::Throttled("remote crypto provider signalled throttling".into())
@@ -1092,24 +1199,15 @@ impl WsCryptoProvider {
                 "bad-request" => CryptoError::NonRetryableRequest(
                     "remote crypto provider rejected the request".into(),
                 ),
-                "integrity" => match error.get("reason").and_then(Value::as_str) {
-                    Some("auth-tag-mismatch") => CryptoError::Integrity(
-                        "remote crypto provider rejected the authentication tag".into(),
-                    ),
-                    Some("context-mismatch") => CryptoError::Integrity(
-                        "remote crypto provider rejected the crypto context".into(),
-                    ),
+                // Each class takes only its own tokens.
+                "integrity" => match reason(error) {
+                    Some(error @ CryptoError::Integrity(_)) => error,
                     _ => CryptoError::Contract(
                         "remote crypto provider returned an unrecognized integrity reason".into(),
                     ),
                 },
-                "unsupported-context" => match error.get("reason").and_then(Value::as_str) {
-                    Some("unsupported-format-version") => {
-                        CryptoError::UnsupportedContext(maki_crypto::ContextField::FormatVersion)
-                    }
-                    Some("unsupported-compatibility-id") => {
-                        CryptoError::UnsupportedContext(maki_crypto::ContextField::CompatibilityId)
-                    }
+                "unsupported-context" => match reason(error) {
+                    Some(error @ CryptoError::UnsupportedContext(_)) => error,
                     _ => CryptoError::Contract(
                         "remote crypto provider returned an unrecognized context refusal".into(),
                     ),
@@ -1250,6 +1348,9 @@ mod connect_address_tests;
 
 #[cfg(test)]
 mod cancellation_tests;
+
+#[cfg(test)]
+mod queued_frame_tests;
 
 #[cfg(test)]
 mod trust_tests;

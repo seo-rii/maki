@@ -127,10 +127,15 @@ const MAX_GROUP_BUFFER: usize = 16 << 20;
 /// be large) does not fit; the buffer is doubled and the lookup retried, up
 /// to `MAX_GROUP_BUFFER` (16 MiB).
 pub fn resolve_gid_with_capacity(name: &str, initial: usize) -> io::Result<u32> {
+    resolve_gid_within(name, initial, MAX_GROUP_BUFFER)
+}
+
+/// [`resolve_gid_with_capacity`] growing the buffer to at most `max` bytes.
+fn resolve_gid_within(name: &str, initial: usize, max: usize) -> io::Result<u32> {
     let cname = std::ffi::CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "group name contains NUL"))?;
     let mut grp: libc::group = unsafe { std::mem::zeroed() };
-    let mut buf = vec![0u8; initial.clamp(1, MAX_GROUP_BUFFER)];
+    let mut buf = vec![0u8; initial.clamp(1, max.max(1))];
     let mut result: *mut libc::group = std::ptr::null_mut();
     loop {
         // SAFETY: all pointers reference live, correctly sized buffers for
@@ -144,12 +149,12 @@ pub fn resolve_gid_with_capacity(name: &str, initial: usize) -> io::Result<u32> 
                 &mut result,
             )
         };
-        if rc == libc::ERANGE && buf.len() < MAX_GROUP_BUFFER {
-            buf = vec![0u8; (buf.len() * 2).min(MAX_GROUP_BUFFER)];
+        if rc == libc::ERANGE && buf.len() < max {
+            buf = vec![0u8; (buf.len() * 2).min(max)];
             continue;
         }
         if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
+            return Err(group_lookup_error(name, rc, buf.len()));
         }
         break;
     }
@@ -160,6 +165,21 @@ pub fn resolve_gid_with_capacity(name: &str, initial: usize) -> io::Result<u32> 
         ));
     }
     Ok(grp.gr_gid)
+}
+
+/// The error of a `getgrnam_r` lookup of `name` that returned `rc` (not 0)
+/// with a `capacity`-byte record buffer. It names the group: the caller
+/// adds the socket's path, and a bare errno from an NSS service that is
+/// down reads as a fault of the socket directory instead of
+/// `control.group`.
+fn group_lookup_error(name: &str, rc: i32, capacity: usize) -> io::Error {
+    let error = io::Error::from_raw_os_error(rc);
+    let message = if rc == libc::ERANGE {
+        format!("looking up group {name:?}: its record does not fit in {capacity} bytes ({error})")
+    } else {
+        format!("looking up group {name:?}: {error}")
+    };
+    io::Error::new(error.kind(), message)
 }
 
 /// Bind the control socket (replacing a dead socket, refusing a live socket
@@ -290,7 +310,10 @@ pub async fn serve_with_limits(
 /// An `accept` error is never fatal: EMFILE/ENFILE/ENOBUFS during a client
 /// burst or a transiently short descriptor table used to end this loop,
 /// unlink the socket, and leave the daemon without a control plane for the
-/// rest of its life (O-04). Log, pause briefly, and keep accepting.
+/// rest of its life (O-04). Pause and keep accepting: the pause grows from
+/// 100 ms to 1 s while the failures continue, and they are logged at the
+/// first one and then at most once a minute (`AcceptFailures`). A
+/// shutdown ends the pause.
 ///
 /// At most `limits.max_sessions` sessions are served at once: the session
 /// slot is taken *before* `accept`, so excess clients wait in the kernel
@@ -320,6 +343,7 @@ pub async fn serve_with_shutdown(
     }
     let sessions = Arc::new(Semaphore::new(limits.max_sessions));
     let mut tasks = tokio::task::JoinSet::new();
+    let mut failures = AcceptFailures::default();
     loop {
         // Race the shutdown signal against the slot wait: when every session
         // slot is held by a live session, `acquire_owned` would otherwise
@@ -339,13 +363,32 @@ pub async fn serve_with_shutdown(
             accepted = listener.listener.accept() => match accepted {
                 Ok((stream, _addr)) => stream,
                 Err(e) => {
-                    tracing::warn!("control socket accept failed (retrying): {e}");
                     drop(slot);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+                    let (logged, pause) = failures.failed(tokio::time::Instant::now());
+                    match logged {
+                        Some(_) if failures.streak == 1 => {
+                            tracing::warn!("control socket accept failed (retrying): {e}")
+                        }
+                        Some(suppressed) => tracing::warn!(
+                            "control socket accept still failing after {} attempts \
+                             ({suppressed} not logged since the last line; retrying \
+                             every {} ms): {e}",
+                            failures.streak,
+                            pause.as_millis()
+                        ),
+                        None => {}
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(pause) => continue,
+                    }
                 }
             },
         };
+        if let Some(failed) = failures.recovered() {
+            tracing::info!("control socket accepts again after {failed} failed attempts");
+        }
         let backend = backend.clone();
         tasks.spawn(async move {
             let _slot = slot;
@@ -364,6 +407,63 @@ pub async fn serve_with_shutdown(
     Ok(())
 }
 
+/// First pause after a failed `accept`; each further failure in a row
+/// doubles it, up to [`ACCEPT_PAUSE_MAX`].
+const ACCEPT_PAUSE_FIRST: Duration = Duration::from_millis(100);
+/// Longest pause between `accept` attempts while they keep failing.
+const ACCEPT_PAUSE_MAX: Duration = Duration::from_secs(1);
+/// After the first line of a run of failures, at most one line per interval.
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How the accept loop paces and reports a run of failed `accept` calls.
+///
+/// A process at its descriptor limit (EMFILE) or a host at its file table
+/// limit (ENFILE) fails every `accept` while a client waits in the backlog.
+/// Retrying every 100 ms and logging each failure wrote ten identical lines
+/// a second for as long as that lasted. The pause now doubles up to 1 s, the
+/// first failure is logged at once and later ones at most once a minute with
+/// the count left out, and the first connection accepted afterwards is
+/// reported once.
+#[derive(Debug, Default)]
+struct AcceptFailures {
+    /// Failed calls since the last accepted connection.
+    streak: u64,
+    /// When the run's last line was logged.
+    logged_at: Option<tokio::time::Instant>,
+    /// Failures since that line that were not logged.
+    suppressed: u64,
+}
+
+impl AcceptFailures {
+    /// Count a failed call at `now`: `Some(suppressed)` when it is to be
+    /// logged, and the pause before the next attempt.
+    fn failed(&mut self, now: tokio::time::Instant) -> (Option<u64>, Duration) {
+        self.streak += 1;
+        let doublings = u32::try_from(self.streak - 1).unwrap_or(u32::MAX).min(16);
+        let pause = ACCEPT_PAUSE_FIRST
+            .saturating_mul(1 << doublings)
+            .min(ACCEPT_PAUSE_MAX);
+        let due = self
+            .logged_at
+            .is_none_or(|logged| now.saturating_duration_since(logged) >= ACCEPT_LOG_INTERVAL);
+        if due {
+            self.logged_at = Some(now);
+            (Some(std::mem::take(&mut self.suppressed)), pause)
+        } else {
+            self.suppressed += 1;
+            (None, pause)
+        }
+    }
+
+    /// An accepted connection ends the run: its length, if there was one.
+    fn recovered(&mut self) -> Option<u64> {
+        let streak = std::mem::take(&mut self.streak);
+        self.logged_at = None;
+        self.suppressed = 0;
+        (streak > 0).then_some(streak)
+    }
+}
+
 /// Bind with restrictive permissions and serve forever.
 pub async fn serve_uds(
     path: &Path,
@@ -377,3 +477,7 @@ pub async fn serve_uds(
 #[cfg(test)]
 #[path = "uds_lock_tests.rs"]
 mod uds_lock_tests;
+
+#[cfg(test)]
+#[path = "uds_failure_tests.rs"]
+mod uds_failure_tests;

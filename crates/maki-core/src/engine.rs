@@ -2,11 +2,13 @@
 //! ciphertext volume (SPEC §23 write path, §28 per-unit concurrency, §46).
 //!
 //! - Reads take a consistent per-unit ciphertext snapshot (shared volume
-//!   lock), decrypt in one batch, and never require unit locks: a racing
-//!   read sees a unit's old or new content, never a mix.
+//!   lock), decrypt in provider-sized batches run concurrently, and never
+//!   require unit locks: a racing read sees a unit's old or new content,
+//!   never a mix.
 //! - Writes lock their units in ascending order (no deadlocks), perform
-//!   read-modify-write for partial units, encrypt as one batch *outside* the
-//!   volume lock, then append + publish under the exclusive volume lock.
+//!   read-modify-write for partial units, encrypt in provider-sized batches
+//!   run concurrently *outside* the volume lock, then append + publish under
+//!   the exclusive volume lock.
 //! - FUA syncs after all of the request's records are appended (SPEC §24);
 //!   FLUSH is the journal barrier (SPEC §25).
 //! - Attach refuses crypto-profile mismatches and providers whose contract
@@ -42,10 +44,9 @@ use maki_crypto::{
     CiphertextUnit, Clock, CryptoContext, CryptoError, CryptoProvider, ErrorClass, PlaintextUnit,
     SecretBuffer, SystemClock,
 };
-use maki_format::ab::AbStore;
-use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::canary::{canary_plaintext, key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::geometry::Geometry;
-use maki_format::{layout, FormatError};
+use maki_format::FormatError;
 
 use crate::error::CoreError;
 use crate::recovery::RecoveryError;
@@ -340,10 +341,14 @@ struct EngineInner {
     /// the space its checkpoint frees is its own. Only admitted requests wait
     /// here, so the queue is bounded by `max_active_callbacks`.
     reclaim_gate: Arc<AsyncMutex<()>>,
-    /// Writes holding or queued for `reclaim_gate` (live [`ReclaimTicket`]s).
-    /// Incremented only under the volume write lock, where admission reads
-    /// it: zero there proves that no write is reclaiming or waiting to.
-    reclaim_queue: AtomicUsize,
+    /// Writes over a bound that hold or await `reclaim_gate` (reclaiming
+    /// [`ReclaimTicket`]s). Incremented only under the volume write lock,
+    /// where admission reads it: zero there proves that no write is
+    /// reclaiming or waiting to. Writes that only queued behind one
+    /// (followers) are not counted: a new write queues behind a reclaimer,
+    /// never behind a follower, so the queue drains once the reclaim ends
+    /// instead of sustaining itself under concurrent writers.
+    reclaimers: AtomicUsize,
     state: parking_lot::Mutex<EngineState>,
     checkpoints_total: AtomicU64,
     checkpoint_failures_total: AtomicU64,
@@ -524,8 +529,9 @@ enum Admission {
     /// The request fits; [`Engine::journal_request`] returns it once the
     /// records are appended.
     Admit,
-    /// Another write holds or awaits the reclaim gate: release the volume
-    /// lock, wait for the gate ([`ReclaimTicket::wait`]), then retry.
+    /// A write over a bound holds or awaits the reclaim gate (or, for a write
+    /// over a bound itself, anyone does): release the volume lock, wait for
+    /// the gate ([`ReclaimTicket::wait`]), then retry.
     Queue,
     /// Over the journal or overlay bound while holding the reclaim gate, and
     /// the journal is synced: release the volume lock, checkpoint, retry.
@@ -533,22 +539,33 @@ enum Admission {
 }
 
 /// A write's place in the inline-reclaim queue
-/// ([`EngineInner::reclaim_gate`]). It joins the queue under the volume write
-/// lock, so every later admission sees it. Dropping it (the write appended,
-/// failed, or its task was dropped) releases the gate and then leaves the
-/// queue, so an empty queue also proves the gate free.
+/// ([`EngineInner::reclaim_gate`]). A write over a bound marks its ticket
+/// reclaiming under the volume write lock, so every later admission sees it.
+/// Dropping the ticket (the write appended, failed, or its task was dropped)
+/// releases the gate and then leaves the reclaimer count.
 struct ReclaimTicket {
     inner: Arc<EngineInner>,
     gate: Option<OwnedMutexGuard<()>>,
+    /// Counted in [`EngineInner::reclaimers`].
+    reclaiming: bool,
 }
 
 impl ReclaimTicket {
     /// Join the queue; the caller holds the volume write lock.
     fn join(inner: &Arc<EngineInner>) -> Self {
-        inner.reclaim_queue.fetch_add(1, Ordering::SeqCst);
         Self {
             inner: inner.clone(),
             gate: None,
+            reclaiming: false,
+        }
+    }
+
+    /// Count this write as one over a bound, so later writes queue behind
+    /// it; the caller holds the volume write lock.
+    fn mark_reclaiming(&mut self) {
+        if !self.reclaiming {
+            self.reclaiming = true;
+            self.inner.reclaimers.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -578,7 +595,9 @@ impl ReclaimTicket {
 impl Drop for ReclaimTicket {
     fn drop(&mut self) {
         drop(self.gate.take());
-        self.inner.reclaim_queue.fetch_sub(1, Ordering::SeqCst);
+        if self.reclaiming {
+            self.inner.reclaimers.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -689,14 +708,16 @@ impl Engine {
                 geometry.num_units()
             )));
         }
-        // The NBD adapter advertises and enforces this size, so a bound that is
-        // not a block multiple would make every large request fail as
-        // misaligned instead of being served.
+        // Every request is charged whole crypto units, so a budget below one
+        // unit could admit no request at all.
         if options.limits.max_plaintext_bytes < u64::from(geometry.crypto_unit_size) {
             return Err(AttachError::Config(
                 "max_plaintext_bytes must hold at least one crypto unit".into(),
             ));
         }
+        // The NBD adapter advertises and enforces this size, so a bound that is
+        // not a block multiple would make every large request fail as
+        // misaligned instead of being served.
         let block = geometry.device_block_size as u64;
         if options.limits.max_request_bytes == 0
             || !options.limits.max_request_bytes.is_multiple_of(block)
@@ -796,7 +817,7 @@ impl Engine {
             checkpoint_worker: AsyncMutex::new(None),
             checkpoint_gate: Arc::new(AsyncMutex::new(())),
             reclaim_gate: Arc::new(AsyncMutex::new(())),
-            reclaim_queue: AtomicUsize::new(0),
+            reclaimers: AtomicUsize::new(0),
             state: parking_lot::Mutex::new(EngineState::Ready),
             checkpoints_total: AtomicU64::new(0),
             checkpoint_failures_total: AtomicU64::new(0),
@@ -1334,6 +1355,13 @@ impl Engine {
     /// plaintext admission budget, each with its own admission and unit
     /// locks. FUA applies to the last chunk, whose journal sync also makes
     /// every earlier chunk durable (R5-010).
+    ///
+    /// Shards with no data file and no overlay record in the range hold
+    /// only holes, which a trim leaves as they are: they are found under one
+    /// volume read guard and skipped without unit locks, admission bytes or
+    /// a journal pass, so a trim of a mostly empty volume takes one step per
+    /// empty shard, not one per unit. When the range ends in such a shard,
+    /// FUA syncs the journal on its own.
     pub async fn trim(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Trim, fua, self.trim_inner(offset, len, fua))
             .await
@@ -1365,13 +1393,58 @@ impl Engine {
             .max_request_bytes
             .min(self.inner.admission.max_bytes());
         let per_chunk = (chunk_bytes / unit_size).max(1);
-        let mut start = first;
-        while start < end {
-            let stop = start.saturating_add(per_chunk).min(end);
-            self.trim_units(start, stop, fua && stop == end).await?;
-            start = stop;
+        let spans = self.trim_spans(first, end).await?;
+        for &(span_first, span_end) in &spans {
+            let mut start = span_first;
+            while start < span_end {
+                let stop = start.saturating_add(per_chunk).min(span_end);
+                self.trim_units(start, stop, fua && stop == end).await?;
+                start = stop;
+            }
+        }
+        if fua && spans.last().is_none_or(|&(_, span_end)| span_end != end) {
+            self.flush_inner(true).await?;
         }
         Ok(())
+    }
+
+    /// The ascending, disjoint spans of `first..end` a trim must classify
+    /// unit by unit: the parts of shards that have a data file or an overlay
+    /// record in the range. Every other unit reads as zeros and has nothing
+    /// a trim could release (the per-unit probe of such a unit finds no slot
+    /// and no record), as the read path's `is_unmaterialized` shortcut
+    /// already relies on. The snapshot is confirmed fresh once before its
+    /// guard is released; a write racing a skipped unit is a concurrent
+    /// request, ordered after the trim.
+    async fn trim_spans(&self, first: u64, end: u64) -> Result<Vec<(u64, u64)>, CoreError> {
+        let admission = self.inner.admission.acquire(0).await?;
+        let volume = self.inner.read_volume().await?;
+        let per_shard = self.inner.geometry.units_per_shard();
+        storage_task(move || {
+            let _admission = admission;
+            let mut spans: Vec<(u64, u64)> = Vec::new();
+            let mut skipped = false;
+            let mut start = first;
+            while start < end {
+                let stop = (start / per_shard)
+                    .saturating_add(1)
+                    .saturating_mul(per_shard)
+                    .min(end);
+                if volume.is_unmaterialized_span(start, stop) {
+                    skipped = true;
+                } else if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
+                    span.1 = stop;
+                } else {
+                    spans.push((start, stop));
+                }
+                start = stop;
+            }
+            if skipped {
+                volume.check_freshness()?;
+            }
+            Ok::<_, CoreError>(spans)
+        })
+        .await?
     }
 
     /// Journal tombstones for the whole units `first..end`.
@@ -1413,17 +1486,22 @@ impl Engine {
             let (_admission, _guards) = (admission, guards);
             let mut ticket: Option<ReclaimTicket> = None;
             let mut reclaims = 0;
+            // A tombstone batch's classification survives a queued or
+            // reclaiming pass (see `classify_tombstones`).
+            let mut probes: Option<Vec<DiscardProbe>> = None;
             loop {
                 let mut volume = engine.inner.write_volume().await?;
                 let io_engine = engine.clone();
                 let io_admission = _admission.clone();
                 let io_guards = _guards.clone();
                 let mut io_ticket = ticket.take();
-                let (outcome, next_cts, io_ticket) = storage_task(move || {
+                let mut io_probes = probes.take();
+                let (outcome, next_cts, io_ticket, io_probes) = storage_task(move || {
                     let (_admission, _guards) = (io_admission, io_guards);
                     let outcome = io_engine.journal_request(
                         &mut volume,
                         &mut cts,
+                        &mut io_probes,
                         fua,
                         &mut io_ticket,
                         reclaims,
@@ -1436,11 +1514,12 @@ impl Engine {
                     {
                         io_engine.inner.checkpoint_notify.notify_one();
                     }
-                    (outcome, cts, io_ticket)
+                    (outcome, cts, io_ticket, io_probes)
                 })
                 .await?;
                 cts = next_cts;
                 ticket = io_ticket;
+                probes = io_probes;
                 match outcome? {
                     Admission::Admit => return Ok(()),
                     Admission::Queue => {
@@ -1468,35 +1547,17 @@ impl Engine {
     fn journal_request(
         &self,
         volume: &mut Volume,
-        cts: &mut [CiphertextUnit],
+        cts: &mut Vec<CiphertextUnit>,
+        probes: &mut Option<Vec<DiscardProbe>>,
         fua: bool,
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
-        // Already-zero trim hints must not reserve storage or consume journal
-        // capacity. All records in a request are either writes or tombstones.
-        // Only a slot that proves the unit unwritten skips it: no payload is
-        // verified, and a damaged unit is retired by its tombstone instead
-        // of failing the discard with EIO (R5-012).
-        let mut filtered = Vec::new();
-        let mut recheck = false;
-        let cts = if cts.first().is_some_and(|ct| ct.data.is_empty()) {
-            for ct in cts.iter() {
-                match volume.reclaim_unwritten(ct.unit_index)? {
-                    DiscardProbe::Unwritten => continue,
-                    DiscardProbe::Written => {}
-                    // A transient read failure may have hidden a hole. Retry
-                    // classification on this batch before publishing its records.
-                    DiscardProbe::Unreadable => recheck = true,
-                }
-                filtered.push(CiphertextUnit {
-                    unit_index: ct.unit_index,
-                    data: Vec::new(),
-                });
-            }
-            filtered.as_mut_slice()
+        // All records in a request are either writes or tombstones.
+        let recheck = if probes.is_some() || cts.first().is_some_and(|ct| ct.data.is_empty()) {
+            Self::classify_tombstones(volume, cts, probes)?
         } else {
-            cts
+            false
         };
         if !cts.is_empty() {
             match self.admit_journal(volume, cts, ticket, reclaims)? {
@@ -1556,6 +1617,43 @@ impl Engine {
         Ok(Admission::Admit)
     }
 
+    /// Drop the units of a tombstone batch that are already zero: an
+    /// already-zero trim hint must not reserve storage or consume journal
+    /// capacity. Only a slot that proves the unit unwritten skips it: no
+    /// payload is verified, and a damaged unit is retired by its tombstone
+    /// instead of failing the discard with EIO (R5-012). Returns whether a
+    /// kept unit could not be read, so its records re-probe at append.
+    ///
+    /// `probes` holds the class of each unit still in `cts` and lets a
+    /// later pass of the same request (after [`Admission::Queue`] or
+    /// [`Admission::Reclaim`]) skip the slot reads: the request holds its
+    /// units' locks throughout, so no write can turn a hole into a written
+    /// unit in between, and a checkpoint only moves a version into its slot
+    /// or a tombstone onto its discard bit, which keeps each class. Only
+    /// units that could not be read are probed again.
+    fn classify_tombstones(
+        volume: &mut Volume,
+        cts: &mut Vec<CiphertextUnit>,
+        probes: &mut Option<Vec<DiscardProbe>>,
+    ) -> Result<bool, CoreError> {
+        let classes = probes.get_or_insert_with(|| {
+            // A unit never probed is probed like an unreadable one.
+            cts.iter().map(|_| DiscardProbe::Unreadable).collect()
+        });
+        debug_assert_eq!(classes.len(), cts.len());
+        for (ct, class) in cts.iter().zip(classes.iter_mut()) {
+            if *class == DiscardProbe::Unreadable {
+                *class = volume.reclaim_unwritten(ct.unit_index)?;
+            }
+        }
+        let mut keep = classes
+            .iter()
+            .map(|class| *class != DiscardProbe::Unwritten);
+        cts.retain(|_| keep.next().unwrap_or(true));
+        classes.retain(|class| *class != DiscardProbe::Unwritten);
+        Ok(classes.contains(&DiscardProbe::Unreadable))
+    }
+
     /// Journal admission for one request (SPEC §30 "journal queue"; review
     /// M-004): emergency free-space reserve and the hard journal limit with
     /// inline reclaim. The pending-bytes barrier is enforced before each
@@ -1570,12 +1668,15 @@ impl Engine {
     ///
     /// A request over the journal or overlay bound reclaims only while it
     /// holds the reclaim gate, and every other write queues behind the gate
-    /// while anyone holds or awaits it ([`Admission::Queue`]). Without the
-    /// gate, writers that took the volume lock between a reclaim and its
-    /// retry appended into the space it freed, and a write could exhaust its
-    /// rounds with ENOSPC although the bound was reclaimable throughout. With
-    /// it, nothing is appended between the holder's journal sync and its
-    /// retry, so the checkpoint in between covers every appended record.
+    /// while a write over a bound holds or awaits it ([`Admission::Queue`]).
+    /// Without the gate, writers that took the volume lock between a reclaim
+    /// and its retry appended into the space it freed, and a write could
+    /// exhaust its rounds with ENOSPC although the bound was reclaimable
+    /// throughout. With it, nothing is appended between the holder's journal
+    /// sync and its retry, so the checkpoint in between covers every
+    /// appended record. Writes that only queued behind a reclaimer pass the
+    /// gate in turn; a new write within its bounds does not queue behind
+    /// them once no write over a bound remains.
     ///
     /// A request that still does not fit after its own reclaim is refused
     /// only when nothing more can be reclaimed, i.e. a checkpoint covers
@@ -1592,8 +1693,8 @@ impl Engine {
         // Appending while another write reclaims (or waits to) would take the
         // space its checkpoint frees: queue behind it instead.
         if !ticket.as_ref().is_some_and(ReclaimTicket::holds_gate)
-            && self.inner.reclaim_queue.load(Ordering::SeqCst) > 0
-            && !self.enter_reclaim_gate(ticket)
+            && self.inner.reclaimers.load(Ordering::SeqCst) > 0
+            && !self.enter_reclaim_gate(ticket, false)
         {
             return Ok(Admission::Queue);
         }
@@ -1654,7 +1755,9 @@ impl Engine {
         if !over_overlay && !over_journal {
             return Ok(Admission::Admit);
         }
-        if !self.enter_reclaim_gate(ticket) {
+        // Counted before the gate is tried, under this volume lock: from here
+        // until this write has appended, every other write queues.
+        if !self.enter_reclaim_gate(ticket, true) {
             return Ok(Admission::Queue);
         }
         let exhausted = reclaims > 0
@@ -1685,19 +1788,22 @@ impl Engine {
         Ok(Admission::Reclaim)
     }
 
-    /// Join the reclaim queue (once) and take its gate if that is possible
-    /// without waiting; the caller holds the volume write lock. `false`:
-    /// another write holds or awaits the gate, so this one must queue.
-    fn enter_reclaim_gate(&self, ticket: &mut Option<ReclaimTicket>) -> bool {
-        ticket
-            .get_or_insert_with(|| ReclaimTicket::join(&self.inner))
-            .try_enter()
+    /// Join the reclaim queue (once; `reclaiming` for a write over a bound)
+    /// and take its gate if that is possible without waiting; the caller
+    /// holds the volume write lock. `false`: another write holds or awaits
+    /// the gate, so this one must queue.
+    fn enter_reclaim_gate(&self, ticket: &mut Option<ReclaimTicket>, reclaiming: bool) -> bool {
+        let ticket = ticket.get_or_insert_with(|| ReclaimTicket::join(&self.inner));
+        if reclaiming {
+            ticket.mark_reclaiming();
+        }
+        ticket.try_enter()
     }
 
-    /// Hot-resize the plaintext read cache (SPEC §20; 0 disables).
-    /// Resize the plaintext read cache. Returns `false` when the engine runs
-    /// without a cache (`cache.mode = off`): there is nothing to apply, and
-    /// a caller must not report the change as applied (O-09).
+    /// Hot-resize the plaintext read cache (SPEC §20; 0 disables). Returns
+    /// `false` when the engine runs without a cache (`cache.mode = off`):
+    /// there is nothing to apply, and a caller must not report the change as
+    /// applied (O-09).
     pub fn resize_cache(&self, max_bytes: u64) -> bool {
         self.configure_cache(max_bytes, None)
     }
@@ -2500,10 +2606,10 @@ pub async fn verify_key_canary(
     let superblock = volume.superblock().clone();
     let unit_size = superblock.geometry.crypto_unit_size as usize;
     let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
-    let loading = volume.clone();
-    let existing = storage_task(move || {
-        AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B)
-            .load::<KeyCanary>(loading.backing().as_ref())
+    let canary_ab = key_canary_store(&superblock.geometry);
+    let existing = storage_task({
+        let loading = volume.clone();
+        move || canary_ab.load::<KeyCanary>(loading.backing().as_ref())
     })
     .await??;
 
@@ -2624,7 +2730,7 @@ pub async fn verify_key_canary(
 async fn persist_key_canary(volume: Arc<Volume>, mut record: KeyCanary) -> Result<(), AttachError> {
     storage_task(move || {
         let backing = volume.backing();
-        let ab = AbStore::new(layout::KEY_CANARY_A, layout::KEY_CANARY_B);
+        let ab = key_canary_store(&volume.superblock().geometry);
         ab.store(backing.as_ref(), &mut record)?;
         ab.store(backing.as_ref(), &mut record)?;
         backing.sync_dir("")?;
@@ -2948,5 +3054,182 @@ mod latency_tests {
             writer.join().unwrap();
         });
         assert_eq!(series.snapshot().count, 100_000);
+    }
+}
+
+#[cfg(test)]
+mod reclaim_gate_tests {
+    use super::*;
+    use maki_format::{init, superblock::Superblock};
+    use maki_test_support::{CrashableBacking, FakeCryptoProvider};
+
+    const UNIT: u64 = 1024;
+    /// Bounds a hang, not a timing assertion: every awaited step finishes
+    /// at once unless a write waits for a ticket the test holds.
+    const HANG: Duration = Duration::from_secs(10);
+
+    async fn engine(max_overlay_entries: u64) -> Engine {
+        let backing = Arc::new(CrashableBacking::new());
+        init::create_volume(
+            backing.as_ref(),
+            Superblock {
+                generation: 0,
+                volume_uuid: uuid::Uuid::from_u128(0x6A7E),
+                provider_type: "fake".into(),
+                crypto_compatibility_id: "test-profile-v1".into(),
+                key_identity: "k".into(),
+                geometry: Geometry::compute(
+                    512,
+                    UNIT as u32,
+                    512,
+                    UNIT as u32 + 8,
+                    64 * UNIT,
+                    8 * UNIT,
+                )
+                .unwrap(),
+                format_version: 1,
+                created_unix: 0,
+            },
+        )
+        .unwrap();
+        let engine = Engine::attach(
+            backing,
+            Arc::new(FakeCryptoProvider::new(UNIT as u32)),
+            EngineOptions {
+                limits: EngineLimits {
+                    max_active_callbacks: 64,
+                    max_plaintext_bytes: 1 << 20,
+                    max_request_bytes: 8 * UNIT,
+                    max_overlay_bytes: 0,
+                    max_overlay_entries,
+                },
+                checkpoint: CheckpointPolicy {
+                    emergency_reserve_bytes: 0,
+                    low_space_checkpoint_bytes: 0,
+                    interval: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Only inline reclaim may checkpoint.
+        engine.stop_checkpoint_worker().await;
+        engine
+    }
+
+    /// A ticket holding the gate, as a write has it between taking the gate
+    /// and appending; the gate's waiters count from here.
+    async fn hold_gate(engine: &Engine, reclaiming: bool) -> ReclaimTicket {
+        let _volume = engine.inner.write_volume().await.unwrap();
+        let mut ticket = ReclaimTicket::join(&engine.inner);
+        if reclaiming {
+            ticket.mark_reclaiming();
+        }
+        assert!(ticket.try_enter());
+        ticket
+    }
+
+    /// Wait until one more write than the holder waits for the gate: its
+    /// `lock_owned` future keeps a clone of the gate.
+    async fn until_a_write_waits_for_the_gate(engine: &Engine) {
+        tokio::time::timeout(HANG, async {
+            while Arc::strong_count(&engine.inner.reclaim_gate) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("no write waited for the gate");
+    }
+
+    /// A write that only queued behind a reclaim (a follower) and now holds
+    /// the gate on its way to append reclaims nothing: a write within every
+    /// bound appends without waiting for it, so the queue does not sustain
+    /// itself among closed-loop writers after the reclaim ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_within_its_bounds_does_not_queue_behind_a_follower() {
+        let engine = engine(0).await;
+        let follower = hold_gate(&engine, false).await;
+        tokio::time::timeout(HANG, engine.write(0, &[7; UNIT as usize], false))
+            .await
+            .expect("a write within its bounds queued behind a follower")
+            .unwrap();
+        drop(follower);
+        assert_eq!(
+            engine.read(0, UNIT as usize).await.unwrap(),
+            vec![7; UNIT as usize]
+        );
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
+    }
+
+    /// The space a reclaim frees stays its own: while a write over a bound
+    /// holds the gate, every other write queues behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_queues_behind_a_reclaiming_write() {
+        let engine = engine(0).await;
+        let reclaimer = hold_gate(&engine, true).await;
+        let write = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.write(0, &[7; UNIT as usize], false).await }
+        });
+        until_a_write_waits_for_the_gate(&engine).await;
+        assert!(!write.is_finished(), "a write appended past a reclaim");
+        drop(reclaimer);
+        tokio::time::timeout(HANG, write)
+            .await
+            .expect("the queued write did not resume")
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
+    }
+
+    /// A write over a bound that finds the gate taken by a follower waits for
+    /// it as a reclaimer, so later writes queue behind it, and leaves the
+    /// count once it has reclaimed and appended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_over_a_bound_waits_for_the_gate_as_a_reclaimer() {
+        let engine = engine(2).await;
+        engine
+            .write(0, &[1; 2 * UNIT as usize], false)
+            .await
+            .unwrap();
+        let follower = hold_gate(&engine, false).await;
+        let over = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.write(2 * UNIT, &[3; UNIT as usize], false).await }
+        });
+        until_a_write_waits_for_the_gate(&engine).await;
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 1);
+        let behind = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.write(0, &[2; UNIT as usize], false).await }
+        });
+        tokio::time::timeout(HANG, async {
+            while Arc::strong_count(&engine.inner.reclaim_gate) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a write did not queue behind a waiting reclaimer");
+        assert!(!behind.is_finished() && !over.is_finished());
+        drop(follower);
+        for write in [over, behind] {
+            tokio::time::timeout(HANG, write)
+                .await
+                .expect("a queued write did not resume")
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            engine.read(0, 3 * UNIT as usize).await.unwrap(),
+            [
+                vec![2; UNIT as usize],
+                vec![1; UNIT as usize],
+                vec![3; UNIT as usize]
+            ]
+            .concat()
+        );
     }
 }

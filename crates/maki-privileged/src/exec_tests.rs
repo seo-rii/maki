@@ -1002,6 +1002,40 @@ fn lvm_preflight_rejects_a_forged_unbound_activation_plan() {
     );
 }
 
+/// Each verb has a run of its own: a plan whose steps belong to two of
+/// attach, detach and grow is none of them, and nothing of it runs. No
+/// plan builder makes one.
+#[test]
+fn a_plan_that_mixes_verbs_runs_no_step() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    let mut attach_and_detach = plan_attach(&request());
+    attach_and_detach
+        .steps
+        .extend(plan_detach(&request()).steps);
+    let error = execute_with(&attach_and_detach, Some(&state), &mut system).unwrap_err();
+    assert!(error.to_string().contains("mixes the steps of"), "{error}");
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+    assert!(system.backends.is_empty());
+    assert!(state.read("pg").unwrap().is_none());
+
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    let attached = state.read("pg").unwrap();
+    system.steps.clear();
+    for mixed in [
+        [plan_detach(&request()), plan_grow(&grow_request())],
+        [plan_grow(&grow_request()), plan_attach(&request())],
+    ] {
+        let [mut plan, other] = mixed;
+        plan.steps.extend(other.steps);
+        let error = execute_with(&plan, Some(&state), &mut system).unwrap_err();
+        assert!(error.to_string().contains("mixes the steps of"), "{error}");
+        assert!(system.steps.is_empty(), "{:?}", system.steps);
+        assert_eq!(state.read("pg").unwrap(), attached);
+    }
+}
+
 #[test]
 fn lvm_preflight_failure_does_not_adopt_a_new_external_mapping_for_rollback() {
     for appeared in [false, true] {
@@ -3235,7 +3269,41 @@ mod workload_verify_tests;
 /// inherited everything. The PATH is systemd's default service PATH.
 #[test]
 fn step_commands_do_not_inherit_the_callers_environment() {
-    std::env::set_var("MAKI_ENV_PROBE_LEAK", "leaked");
+    // The caller's variable is set in a copy of this test binary from its
+    // start: setting it here would change the environment of a process
+    // whose other tests run meanwhile.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "exec::tests::child_runs_a_step_with_a_variable_to_leak",
+            "--test-threads=1",
+        ])
+        .env(ENV_PROBE_CHILD, "1")
+        .env("MAKI_ENV_PROBE_LEAK", "leaked")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .contains("test exec::tests::child_runs_a_step_with_a_variable_to_leak ... ok"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const ENV_PROBE_CHILD: &str = "MAKI_PRIVILEGED_EXEC_TEST_ENV_PROBE";
+
+/// Runs only in the copy of this binary that the test above starts.
+#[test]
+fn child_runs_a_step_with_a_variable_to_leak() {
+    if std::env::var_os(ENV_PROBE_CHILD).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var("MAKI_ENV_PROBE_LEAK").as_deref(),
+        Ok("leaked")
+    );
     let step = PlannedStep::ModprobeNbd;
     run(
         &step,

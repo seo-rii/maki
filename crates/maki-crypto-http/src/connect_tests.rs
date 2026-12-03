@@ -37,7 +37,10 @@ use super::{
     TlsSpec,
 };
 
-const HOST: &str = "provider.test";
+/// The endpoint's host, which each test resolves to addresses of its own.
+/// The provider refuses plaintext `http://` to any host that is not
+/// loopback, so it is `localhost`, never a name of the network.
+const HOST: &str = "localhost";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(1);
 const UNIT: usize = 16;

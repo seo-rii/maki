@@ -38,6 +38,11 @@ pub struct Overlay {
     latest_bytes: u64,
     /// Highest durable boundary ever promoted to (debug sanitizer input).
     durable_boundary: u64,
+    /// Pending versions dropped by [`Self::publish_after_barrier`]: sequence
+    /// -> (unit, the sequence that replaced it). Such a version must never
+    /// become durable without its successor (debug sanitizer input).
+    #[cfg(debug_assertions)]
+    dropped: BTreeMap<u64, (u64, u64)>,
     #[cfg(debug_assertions)]
     sanitizer_ticks: u64,
 }
@@ -103,6 +108,8 @@ impl Overlay {
 
     /// The journal has already promoted every older write that can become durable
     /// without the new one. An overwritten volatile version can be dropped.
+    /// Debug builds check at every promotion that no dropped version
+    /// becomes durable without the version that replaced it.
     pub(crate) fn publish_after_barrier(&mut self, unit: u64, sequence: u64, ciphertext: Vec<u8>) {
         self.publish_version(unit, sequence, ciphertext, false);
     }
@@ -133,7 +140,11 @@ impl Overlay {
                 {
                     *version = Some(old);
                 } else {
-                    self.pending_promotion.remove(&old.sequence);
+                    let _dropped = self.pending_promotion.remove(&old.sequence);
+                    #[cfg(debug_assertions)]
+                    if _dropped.is_some() {
+                        self.dropped.insert(old.sequence, (unit, sequence));
+                    }
                     self.bytes -= old_len;
                 }
             }
@@ -147,9 +158,15 @@ impl Overlay {
         self.units.get(&unit).map(|e| e.latest.as_ref())
     }
 
+    /// Whether any unit of `units` has a version, a tombstone included.
+    pub fn holds_any(&self, units: std::ops::Range<u64>) -> bool {
+        self.units.range(units).next().is_some()
+    }
+
     /// Advance the durable boundary: versions with sequence <=
     /// `durable_sequence` become checkpointable.
     pub fn promote(&mut self, durable_sequence: u64) {
+        self.check_dropped(durable_sequence);
         self.durable_boundary = self.durable_boundary.max(durable_sequence);
         while let Some(entry) = self.pending_promotion.first_entry() {
             if *entry.key() > durable_sequence {
@@ -170,6 +187,31 @@ impl Overlay {
         }
         self.sanitize();
     }
+
+    /// A version dropped unpromoted (see [`Self::publish_after_barrier`]) is
+    /// lost if the boundary covers it but not the version that replaced it:
+    /// it was the unit's only checkpointable copy of a durable write (M-002).
+    /// Following each dropped version to its successor checks a chain of
+    /// them link by link.
+    #[cfg(debug_assertions)]
+    fn check_dropped(&mut self, durable_sequence: u64) {
+        while let Some(entry) = self.dropped.first_entry() {
+            if *entry.key() > durable_sequence {
+                break;
+            }
+            let (sequence, (unit, successor)) = entry.remove_entry();
+            assert!(
+                successor <= durable_sequence,
+                "overlay sanitizer: unit {unit} version {sequence} was dropped for version \
+                 {successor}, but the durable boundary {durable_sequence} covers it and not its \
+                 successor"
+            );
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn check_dropped(&mut self, _durable_sequence: u64) {}
 
     /// Independently owned durable versions eligible for a checkpoint at
     /// `durable_sequence`. Mutating these copies cannot change the overlay.
@@ -389,6 +431,55 @@ mod tests {
         assert_eq!(old[0].1.ciphertext, vec![0xa1; 512]);
         assert_eq!(latest[0].1.sequence, 2);
         assert_eq!(latest[0].1.ciphertext, vec![0xb2; 512]);
+    }
+
+    /// A version published over an unpromoted one without retaining it may
+    /// only be dropped if it never becomes durable without its successor:
+    /// a boundary that lands between the two leaves no checkpointable copy
+    /// of a durable write (M-002). Debug builds catch it in the overlay.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "overlay sanitizer: unit 0 version 5 was dropped")]
+    fn a_boundary_between_a_dropped_version_and_its_successor_panics() {
+        let mut overlay = Overlay::new();
+        overlay.publish_after_barrier(0, 5, vec![5; 8]);
+        overlay.publish_after_barrier(0, 6, vec![6; 8]);
+        overlay.promote(5);
+    }
+
+    /// The same chain through an intermediate dropped version.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "overlay sanitizer: unit 2 version 6 was dropped")]
+    fn a_dropped_chain_is_checked_link_by_link() {
+        let mut overlay = Overlay::new();
+        overlay.publish_after_barrier(2, 5, vec![5; 8]);
+        overlay.publish_after_barrier(2, 6, vec![6; 8]);
+        overlay.publish_after_barrier(2, 7, vec![7; 8]);
+        overlay.promote(6);
+    }
+
+    #[test]
+    fn a_dropped_version_whose_successor_becomes_durable_with_it_is_fine() {
+        let mut overlay = Overlay::new();
+        overlay.publish_after_barrier(0, 5, vec![5; 8]);
+        overlay.publish_after_barrier(0, 6, vec![6; 8]);
+        overlay.publish_after_barrier(1, 7, vec![7; 8]);
+        overlay.promote(6);
+        let durable = overlay.collect_durable(6);
+        assert_eq!(durable.len(), 1);
+        assert_eq!(durable[0].0, 0);
+        assert_eq!(durable[0].1.sequence, 6);
+        // A lower boundary than one already promoted to changes nothing.
+        let bytes = overlay.bytes();
+        overlay.promote(3);
+        assert_eq!(overlay.durable_boundary(), 6);
+        assert_eq!(overlay.bytes(), bytes);
+        assert_eq!(overlay.collect_durable(6).len(), 1);
+        overlay.promote(7);
+        overlay.retire(7);
+        assert!(overlay.is_empty());
+        assert_eq!(overlay.bytes(), 0);
     }
 
     #[test]

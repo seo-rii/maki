@@ -9,7 +9,7 @@
 //! request queued while the handshake fails again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -29,36 +29,27 @@ enum ConnectionState {
     Failed(ConnectionFailure),
 }
 
-/// The shared worker retains only an allowlisted failure category. The
-/// transport error itself may contain an endpoint URL or other peer text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The shared worker retains only an allowlisted failure category, and for
+/// a transport failure the text of the deepest I/O error under it. The
+/// transport error itself, and every other link of its chain, may contain
+/// an endpoint URL or other peer text.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ConnectionFailure {
     Tls,
-    Transport,
+    /// The cause, as `io_cause` finds it.
+    Transport(Option<Arc<str>>),
     Timeout,
 }
 
 impl ConnectionFailure {
     fn classify(error: &(dyn std::error::Error + 'static)) -> Self {
-        if error
-            .downcast_ref::<rustls::Error>()
-            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure)
-        {
-            return Self::Tls;
+        // The typed rustls error, inside an io::Error too; never classify by
+        // parsing an untrusted error message.
+        if maki_crypto::tls_trust::endpoint_tls_error(error).is_some() {
+            Self::Tls
+        } else {
+            Self::Transport(io_cause(error))
         }
-        // io::Error can hide the typed rustls error in get_ref() rather than
-        // exposing it directly through Error::source(). Inspect both wrapper
-        // forms; never classify by parsing an untrusted error message.
-        if let Some(inner) = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-        {
-            return Self::classify(inner);
-        }
-        error
-            .source()
-            .map(Self::classify)
-            .unwrap_or(Self::Transport)
     }
 
     fn into_crypto_error(self) -> CryptoError {
@@ -66,10 +57,34 @@ impl ConnectionFailure {
             Self::Tls => {
                 CryptoError::EndpointFatal("grpc TLS authentication or protocol failure".into())
             }
-            Self::Transport => CryptoError::Retryable("grpc connection failed".into()),
+            Self::Transport(None) => CryptoError::Retryable("grpc connection failed".into()),
+            Self::Transport(Some(cause)) => {
+                CryptoError::Retryable(format!("grpc connection failed: {cause}"))
+            }
             Self::Timeout => CryptoError::Retryable("grpc connection timed out".into()),
         }
     }
+}
+
+/// What a failed connection attempt shows of its cause: the text of the
+/// deepest I/O error in its chain, the operating system's (a refused
+/// connection) or the resolver's (a name that does not resolve), as the
+/// HTTP transport shows it. No other link is shown: tonic's and
+/// hyper-util's wrappers say only that the transport or the TCP connect
+/// failed, and an unknown type may carry the URL. An I/O error that holds a
+/// rustls error displays rustls's text, which can name what the peer's
+/// certificate presents, so with one anywhere in the chain nothing is shown.
+fn io_cause(error: &(dyn std::error::Error + 'static)) -> Option<Arc<str>> {
+    let mut io = None;
+    for cause in maki_crypto::error::causes(error) {
+        if cause.is::<rustls::Error>() {
+            return None;
+        }
+        if cause.is::<std::io::Error>() {
+            io = Some(cause);
+        }
+    }
+    io.map(|io| io.to_string().into())
 }
 
 /// The endpoint failure for a TLS error anywhere in `error`'s chain, the
@@ -99,11 +114,20 @@ impl CachedChannel {
         let worker = tokio::spawn(async move {
             let connected =
                 tokio::time::timeout(timeout, endpoint.connect_with_connector(connector)).await;
-            state.send_replace(match connected {
-                Ok(Ok(channel)) => ConnectionState::Ready(channel),
-                Ok(Err(error)) => ConnectionState::Failed(ConnectionFailure::classify(&error)),
-                Err(_) => ConnectionState::Failed(ConnectionFailure::Timeout),
-            });
+            let failure = match connected {
+                Ok(Ok(channel)) => {
+                    state.send_replace(ConnectionState::Ready(channel));
+                    return;
+                }
+                Ok(Err(error)) => ConnectionFailure::classify(&error),
+                Err(_) => ConnectionFailure::Timeout,
+            };
+            // The message every waiter receives, which holds no URL.
+            tracing::debug!(
+                "gRPC connection attempt failed: {}",
+                failure.clone().into_crypto_error()
+            );
+            state.send_replace(ConnectionState::Failed(failure));
         });
         Arc::new(Self {
             state: receiver,
@@ -151,8 +175,17 @@ impl ConnectionCache {
         self.connector.clone()
     }
 
+    /// The cached channel slot. Every section under the lock only reads or
+    /// replaces it, so a panic there (none is known) cannot leave it
+    /// inconsistent: a poisoned lock is taken all the same, never turned
+    /// into a panic of every later call, or into an abort when
+    /// `Exchange::drop` runs while another panic unwinds.
+    fn slot(&self) -> MutexGuard<'_, Option<Arc<CachedChannel>>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(super) fn exchange(&self) -> Exchange<'_> {
-        let mut current = self.current.lock().expect("gRPC connection mutex poisoned");
+        let mut current = self.slot();
         // A payload-free attempt can finish after its final waiter left.
         // A later caller must reconnect rather than inherit that stale error.
         if current
@@ -232,19 +265,19 @@ impl Exchange<'_> {
 
 impl Drop for Exchange<'_> {
     fn drop(&mut self) {
-        if self.finished
-            || (!self.retired
-                && !matches!(*self.channel.state.borrow(), ConnectionState::Failed(_))
-                && !self.channel.established.load(Ordering::Acquire)
-                && self.channel.started.elapsed() < self.cache.initial_progress_timeout)
+        if self.finished {
+            return;
+        }
+        let failed = matches!(*self.channel.state.borrow(), ConnectionState::Failed(_));
+        let established = self.channel.established.load(Ordering::Acquire);
+        if !self.retired
+            && !failed
+            && !established
+            && self.channel.started.elapsed() < self.cache.initial_progress_timeout
         {
             return;
         }
-        let mut current = self
-            .cache
-            .current
-            .lock()
-            .expect("gRPC connection mutex poisoned");
+        let mut current = self.cache.slot();
         // Concurrent RPCs may still reference an older channel. A late error
         // or cancellation must never evict a replacement another RPC opened.
         if current
@@ -252,6 +285,17 @@ impl Drop for Exchange<'_> {
             .is_some_and(|current| Arc::ptr_eq(current, &self.channel))
         {
             *current = None;
+            drop(current);
+            let why = if self.retired {
+                "a TLS failure ended a call"
+            } else if failed {
+                "its connection attempt failed"
+            } else if established {
+                "a call failed, timed out or was cancelled"
+            } else {
+                "no call completed within its initial progress window"
+            };
+            tracing::debug!("gRPC channel retired, the next call reconnects: {why}");
         }
     }
 }
@@ -272,7 +316,7 @@ mod tests {
         assert_eq!(failure, ConnectionFailure::Tls);
         // Cloneable worker state carries no original URL, certificate or peer
         // text, even when several waiters observe the same failed handshake.
-        for observed in [failure, failure] {
+        for observed in [failure.clone(), failure] {
             let error = observed.into_crypto_error();
             assert_eq!(error.class(), maki_crypto::ErrorClass::EndpointFatal);
             assert_eq!(
@@ -292,7 +336,7 @@ mod tests {
         )));
         assert_eq!(
             ConnectionFailure::classify(&error),
-            ConnectionFailure::Transport
+            ConnectionFailure::Transport(None)
         );
         assert!(tls_failure(&error).is_none());
     }
@@ -303,10 +347,10 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
             "invalid peer certificate: UnknownIssuer",
         )));
-        assert_eq!(
+        assert!(matches!(
             ConnectionFailure::classify(&error),
-            ConnectionFailure::Transport
-        );
+            ConnectionFailure::Transport(_)
+        ));
         assert_eq!(
             ConnectionFailure::classify(&error)
                 .into_crypto_error()
@@ -319,12 +363,95 @@ mod tests {
         );
     }
 
+    /// A failed connect names its cause: the deepest I/O error's text (the
+    /// operating system's, or the resolver's), never a wrapper's, which may
+    /// hold the endpoint URL.
+    #[test]
+    fn a_failed_connect_names_the_io_error_under_its_wrappers() {
+        for (cause, shown) in [
+            (
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+                "connection refused",
+            ),
+            // The shape of a failed name lookup under hyper-util's
+            // `ConnectError("dns error", ..)`.
+            (
+                std::io::Error::other(
+                    "failed to lookup address information: Name or service not known",
+                ),
+                "failed to lookup address information: Name or service not known",
+            ),
+        ] {
+            let error = WrappedFailure(Box::new(WrappedFailure(Box::new(cause))));
+            let failure = ConnectionFailure::classify(&error);
+            let error = failure.clone().into_crypto_error();
+            assert_eq!(error.class(), maki_crypto::ErrorClass::Retryable);
+            assert_eq!(
+                error.to_string(),
+                format!("retryable: grpc connection failed: {shown}")
+            );
+            assert!(!format!("{error:?}").contains("private.invalid"));
+        }
+    }
+
+    /// An I/O error that holds a rustls error displays rustls's text, which
+    /// can name what the peer's certificate presents: with one anywhere in
+    /// the chain no cause is shown, also when it does not fail the endpoint.
+    #[test]
+    fn a_failed_connect_shows_no_cause_under_a_rustls_error() {
+        let error = WrappedFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::EncryptError,
+        )));
+        assert_eq!(
+            ConnectionFailure::classify(&error)
+                .into_crypto_error()
+                .to_string(),
+            "retryable: grpc connection failed"
+        );
+    }
+
+    /// With no I/O error in the chain the message stays as it was.
+    #[test]
+    fn a_failed_connect_without_an_io_error_shows_no_cause() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("https://credentials@private.invalid")]
+        struct Leaf;
+        let error = WrappedFailure(Box::new(Leaf));
+        assert_eq!(
+            ConnectionFailure::classify(&error)
+                .into_crypto_error()
+                .to_string(),
+            "retryable: grpc connection failed"
+        );
+    }
+
     fn cache() -> ConnectionCache {
         ConnectionCache::new(
             Endpoint::from_static("http://127.0.0.1:1"),
             HttpConnector::new_with_resolver(crate::Resolver::new()),
             Duration::from_secs(4),
         )
+    }
+
+    /// The cache's lock guards a plain slot that no panic can leave
+    /// inconsistent. A panic while it was held must neither turn every later
+    /// call on the endpoint into a panic nor make `Exchange::drop` panic,
+    /// which would abort the process while another panic unwinds.
+    #[tokio::test]
+    async fn a_poisoned_cache_lock_still_serves_and_retires_channels() {
+        let cache = cache();
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = cache.current.lock();
+            panic!("simulated panic under the connection lock");
+        }));
+        assert!(held.is_err());
+        assert!(cache.current.is_poisoned());
+        let mut failed = cache.exchange();
+        let old = failed.channel.clone();
+        failed.retire();
+        drop(failed);
+        assert!(!Arc::ptr_eq(&cache.exchange().channel, &old));
     }
 
     #[tokio::test]

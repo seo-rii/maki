@@ -36,6 +36,9 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
+/// Encryption builds the whole frame (nonce, body, tag) in one guarded
+/// working buffer, which the provider reuses, and copies the frame out: no
+/// plaintext-sized buffer is allocated on the way.
 #[tokio::test]
 async fn encrypts_directly_in_the_framed_output_allocation() {
     let mut keys = MapKeySource::new();
