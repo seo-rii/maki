@@ -495,8 +495,9 @@ impl CanonicalState {
 /// persistence error once the rename over `remote.state` has been attempted
 /// poisons the handle: reopen and resolve the exact request before
 /// proceeding. An error before it leaves the published state unchanged and
-/// fails only its request. The authority directory must never follow data
-/// restores.
+/// fails only its request. A storage failure that proves nothing about the
+/// record never fails a request with a verdict's kind (see `verdict`). The
+/// authority directory must never follow data restores.
 pub struct StateStore {
     backing: Arc<dyn Backing>,
     stored: Stored,
@@ -611,10 +612,12 @@ impl StateStore {
                 return Err(invalid("remote witness changed while locked"));
             }
             // Missing, short or undecodable bytes prove an external change.
-            // Any other read failure (EMFILE, a transient EIO) proves
-            // nothing: nothing was written, `stored` is still the published
-            // state and the next request reads and compares again, so only
-            // this request fails.
+            // Any other read failure (EMFILE, a transient EIO, EACCES from
+            // a re-owned file or an SELinux denial, the refusal of a second
+            // hard link a backup added) proves nothing: nothing was written,
+            // `stored` is still the published state and the next request
+            // reads and compares again, so only this request fails, as an
+            // outage.
             Err(error)
                 if matches!(
                     error.kind(),
@@ -626,7 +629,7 @@ impl StateStore {
                 self.poisoned = true;
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(outage(error)),
         }
         let candidate = CanonicalState {
             stored: self.stored.clone(),
@@ -640,13 +643,45 @@ impl StateStore {
         // leaves `remote.state` exactly as published and `stored` still
         // describes it, so only this request fails. Once the rename has
         // been attempted either state may be the published one.
-        stage(self.backing.as_ref(), &stored)?;
+        let bytes = encode(&stored)?;
+        stage(self.backing.as_ref(), &bytes).map_err(outage)?;
         if let Err(error) = commit(self.backing.as_ref()) {
             self.poisoned = true;
-            return Err(error);
+            return Err(outage(error));
         }
         self.stored = stored;
         Ok(self.stored.record.clone())
+    }
+}
+
+/// Whether an error of `kind` is the authority's verdict on a request: a
+/// conflict (`WouldBlock`), a denial (`PermissionDenied`), a rejection
+/// (`InvalidInput`, `InvalidData`) or a missing authority (`NotFound`). A
+/// caller takes it as final: a remote session stops on it (the kinds of
+/// `rollback::remote::stops_remote_session`), and the witness server
+/// answers the first four as refusals.
+fn verdict(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::NotFound
+    )
+}
+
+/// A failure of the state directory's own I/O that proves nothing about the
+/// record, as the answer to the request that met it. Its kind is no verdict
+/// even where the backing's is one: EACCES and EPERM are `PermissionDenied`,
+/// EINVAL and `FileBacking`'s refusal of a second hard link or of an entry
+/// that is not a regular file are `InvalidInput`. Answered with those
+/// kinds, they stopped sessions the authority had never refused.
+fn outage(error: io::Error) -> io::Error {
+    if verdict(error.kind()) {
+        io::Error::other(error)
+    } else {
+        error
     }
 }
 
@@ -888,7 +923,7 @@ fn read(backing: &dyn Backing) -> io::Result<Stored> {
 }
 
 fn publish(backing: &dyn Backing, stored: &Stored) -> io::Result<()> {
-    stage(backing, stored)?;
+    stage(backing, &encode(stored)?)?;
     commit(backing)
 }
 
@@ -896,11 +931,10 @@ fn publish(backing: &dyn Backing, stored: &Stored) -> io::Result<()> {
 /// Nothing reads `remote.next` as state, and every stage truncates it and
 /// rewrites all of it through a new descriptor, so what a failed stage left
 /// behind (a prefix, bytes whose sync failed) is never synced as is.
-fn stage(backing: &dyn Backing, stored: &Stored) -> io::Result<()> {
-    let bytes = encode(stored)?;
+fn stage(backing: &dyn Backing, bytes: &[u8]) -> io::Result<()> {
     let file = backing.open(TEMP_FILE, true)?;
     file.set_len(0)?;
-    file.write_at(0, &bytes)?;
+    file.write_at(0, bytes)?;
     file.set_len(bytes.len() as u64)?;
     file.sync_data()
 }

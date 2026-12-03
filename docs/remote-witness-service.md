@@ -124,8 +124,16 @@ provisioning steps.
 A local authority answers a change only after writing and syncing
 `remote.next`, renaming it over `remote.state` and syncing the directory. A
 failure before the rename (EMFILE, ENOSPC or EIO while opening, writing or
-syncing `remote.next`) leaves `remote.state` unchanged: that request is
-answered as unavailable and later requests are served normally. After a
+syncing `remote.next`, or a refused open of it) leaves `remote.state`
+unchanged: that request is answered as unavailable and later requests are
+served normally. So is a failure to read `remote.state` again, which `serve`
+does before every request, that does not show the file changed: EMFILE or
+EIO, but also a refused open (EACCES or EPERM from a re-owned file or
+directory, or an SELinux denial) and a second hard link to the file, which a
+backup that hard-links the directory (`cp -al`, rsnapshot) adds and the store
+refuses. None of these is answered as a denial or a rejection, which a client
+would take as final; `serve` logs nothing about them, so look for such a
+cause on the server when clients report the witness unavailable. After a
 failed rename or directory sync either state may be the published one, so
 `serve` answers every request as unavailable until it is restarted; it keeps
 running and does not exit by itself. The restart serves and re-publishes the
