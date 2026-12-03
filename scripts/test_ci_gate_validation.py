@@ -304,11 +304,19 @@ def jobs():
 
 
 def steps(job):
-    """(name or action, body) of each step of a job, comments removed."""
+    """(name or action, body) of each step of a job, comments removed. An
+    action is named without the commit it is pinned to
+    (test_ci_security_validation checks the pins)."""
     body = "".join(line for line in job.splitlines(keepends=True)
                    if not line.lstrip().startswith("#"))
     found = re.findall(r"(?ms)^      - (?:name: ([^\n]+)|uses: ([^\n]+))\n(.*?)(?=^      - |\Z)", body)
-    return [(name or uses, rest) for name, uses, rest in found]
+    return [(name or uses.split("@", 1)[0], rest) for name, uses, rest in found]
+
+
+def toolchains(job):
+    """The toolchain each Rust toolchain step of a job installs."""
+    return [re.search(r"(?m)^          toolchain: (\S+)$", rest)[1]
+            for name, rest in steps(job) if name == "dtolnay/rust-toolchain"]
 
 
 class RhelUserspaceJob(unittest.TestCase):
@@ -330,16 +338,16 @@ class RhelUserspaceJob(unittest.TestCase):
         self.assertNotIn("continue-on-error", self.job)
 
     def test_uses_the_baseline_toolchain_and_its_own_cache(self):
-        pull_request = [name for name, _ in steps(jobs()["pr"])]
-        toolchain = [name for name in pull_request if name.startswith("dtolnay/rust-toolchain@")]
-        self.assertEqual([name for name in self.names if name.startswith("dtolnay/")], toolchain[:1])
-        self.assertIn("actions/checkout@v4", self.names)
-        self.assertIn("Swatinem/rust-cache@v2", self.names)
-        self.assertIn("key: rhel9", self.step("Swatinem/rust-cache@v2"))
+        self.assertEqual([name for name in self.names if name.startswith("dtolnay/")],
+                         ["dtolnay/rust-toolchain"])
+        self.assertEqual(toolchains(self.job), toolchains(jobs()["pr"])[:1])
+        self.assertIn("actions/checkout", self.names)
+        self.assertIn("Swatinem/rust-cache", self.names)
+        self.assertIn("key: rhel9", self.step("Swatinem/rust-cache"))
 
     def test_installs_from_baseos_appstream_and_crb_only(self):
         install = self.step(self.names[0])
-        self.assertLess(self.names.index(self.names[0]), self.names.index("actions/checkout@v4"),
+        self.assertLess(self.names.index(self.names[0]), self.names.index("actions/checkout"),
                         "git must be installed before the checkout")
         commands = re.findall(r"(?m)^\s*dnf (.*?)\\?$", install)
         self.assertTrue(commands, "the first step installs the dependencies with dnf")
@@ -374,7 +382,7 @@ class RhelUserspaceJob(unittest.TestCase):
         # and the world-writable /tmp.
         name = "root in the runner-owned workspace"
         position = self.names.index(name)
-        self.assertEqual(position, self.names.index("actions/checkout@v4") + 1)
+        self.assertEqual(position, self.names.index("actions/checkout") + 1)
         self.assertLess(position, self.names.index("packaged binaries"))
         script = self.step(name)
         self.assertIn('git config --global --add safe.directory "$GITHUB_WORKSPACE"', script)
@@ -390,7 +398,7 @@ class RhelUserspaceJob(unittest.TestCase):
 
     def test_builds_tests_and_packages_what_the_debian_package_ships(self):
         order = [self.names.index(name) for name in (
-            "actions/checkout@v4", "packaged binaries", "nbdkit ABI against the EL9 header",
+            "actions/checkout", "packaged binaries", "nbdkit ABI against the EL9 header",
             "helper, attach and plugin suites", "RPM package contract",
             "build, install and remove the RPM")]
         self.assertEqual(order, sorted(order))
@@ -551,11 +559,11 @@ class KernelLifecycleJob(unittest.TestCase):
             self.assertIn(trigger, triggers)
 
     def test_uses_the_baseline_toolchain_and_its_own_cache(self):
-        pull_request = [name for name, _ in steps(jobs()["pr"])]
-        toolchain = [name for name in pull_request if name.startswith("dtolnay/rust-toolchain@")]
-        self.assertEqual([name for name in self.names if name.startswith("dtolnay/")], toolchain[:1])
-        self.assertIn("actions/checkout@v4", self.names)
-        self.assertIn("key: kernel-lifecycle", self.step("Swatinem/rust-cache@v2"))
+        self.assertEqual([name for name in self.names if name.startswith("dtolnay/")],
+                         ["dtolnay/rust-toolchain"])
+        self.assertEqual(toolchains(self.job), toolchains(jobs()["pr"])[:1])
+        self.assertIn("actions/checkout", self.names)
+        self.assertIn("key: kernel-lifecycle", self.step("Swatinem/rust-cache"))
 
     def test_loads_the_nbd_module_as_the_runner_asks_before_it_runs(self):
         load = self.step("load the NBD module")
@@ -774,12 +782,12 @@ class KernelLifecycleJob(unittest.TestCase):
 
     def test_logs_are_kept_without_the_source_build_keys_or_backings(self):
         collect = self.step("collect logs")
-        upload = self.step("actions/upload-artifact@v4")
+        upload = self.step("actions/upload-artifact")
         self.assertIn("if: always()", collect)
         self.assertIn("if: always()", upload)
         self.assertIn('> "$out/versions.txt"', collect)
         self.assertIn("path: ${{ runner.temp }}/kernel-lifecycle-logs\n", upload)
-        self.assertLess(self.names.index("collect logs"), self.names.index("actions/upload-artifact@v4"))
+        self.assertLess(self.names.index("collect logs"), self.names.index("actions/upload-artifact"))
         self.assertIn("--exclude=./source --exclude=./target --exclude=./build", collect)
         self.assertIn("--exclude=./maki.deb", collect)
         # The stopped quick starts' programs and output, and the stop
@@ -846,11 +854,11 @@ BOOTED_GUESTS = {
 }
 BOOTED_DRIVER = "python3 -B scripts/booted-host-validation.py"
 BOOTED_GUEST_STEPS = [
-    "actions/checkout@v4", "runner host", "enable KVM", "QEMU and seed tools",
-    "actions/download-artifact@v4", "image cache key", "actions/cache/restore@v4", "guest image",
-    "actions/cache/save@v4", "guest payload", "boot the guest", "guest facts",
+    "actions/checkout", "runner host", "enable KVM", "QEMU and seed tools",
+    "actions/download-artifact", "image cache key", "actions/cache/restore", "guest image",
+    "actions/cache/save", "guest payload", "boot the guest", "guest facts",
     "guest package manager", "installation guide and quick start", "privileged runner lifecycle",
-    "guest versions", "collect guest logs", "actions/upload-artifact@v4",
+    "guest versions", "collect guest logs", "actions/upload-artifact",
 ]
 
 
@@ -940,9 +948,10 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertIn(f"\n    container: {container}\n", "\n" + body)
                 names = [name for name, _ in self.steps_of(package)]
                 self.assertEqual([name for name in names if name.startswith("dtolnay/")], baseline)
-                self.assertIn(f"key: {package}", self.step(package, "Swatinem/rust-cache@v2"))
+                self.assertEqual(toolchains(body), toolchains(self.jobs["pr"])[:1])
+                self.assertIn(f"key: {package}", self.step(package, "Swatinem/rust-cache"))
                 # git before the checkout, and root's git trusts the workspace.
-                self.assertLess(names.index("build dependencies"), names.index("actions/checkout@v4"))
+                self.assertLess(names.index("build dependencies"), names.index("actions/checkout"))
                 self.assertIn('git config --global --add safe.directory "$GITHUB_WORKSPACE"',
                               self.step(package, "root in the runner-owned workspace"))
                 self.assertIn("run: cargo build --release --locked -p maki -p maki-attach -p maki-check "
@@ -955,11 +964,11 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertNotIn("--no-autoreq", build)
                 self.assertIn("git rev-parse --verify 'HEAD^{commit}' > dist/source-revision", build)
                 self.assertIn(f"sha256sum {filename} source-revision | tee SHA256SUMS", build)
-                upload = self.step(package, "actions/upload-artifact@v4")
+                upload = self.step(package, "actions/upload-artifact")
                 self.assertIn(f"name: {package}\n", upload)
                 self.assertIn("path: dist\n", upload)
                 self.assertIn("if-no-files-found: error\n", upload)
-                self.assertEqual(names[-1], "actions/upload-artifact@v4")
+                self.assertEqual(names[-1], "actions/upload-artifact")
 
     def test_each_suite_gets_a_fresh_guest_on_a_runner_vm(self):
         for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
@@ -1020,8 +1029,8 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertIn("        id: image\n", key)
                 self.assertEqual(self.run_line(guest_job, "image cache key"),
                                  f'{BOOTED_DRIVER} image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"')
-                restore = self.step(guest_job, "actions/cache/restore@v4")
-                save = self.step(guest_job, "actions/cache/save@v4")
+                restore = self.step(guest_job, "actions/cache/restore")
+                save = self.step(guest_job, "actions/cache/save")
                 for body in (restore, save):
                     self.assertIn("          key: ${{ steps.image.outputs.key }}\n", body)
                     self.assertIn("          path: ${{ runner.temp }}/images\n", body)
@@ -1030,14 +1039,14 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertIn("        id: image-cache\n", restore)
                 self.assertIn("        if: steps.image-cache.outputs.cache-hit != 'true'\n", save)
                 # fetch checks a restored image's digest as it checks a download.
-                self.assertLess(names.index("image cache key"), names.index("actions/cache/restore@v4"))
-                self.assertLess(names.index("actions/cache/restore@v4"), names.index("guest image"))
-                self.assertLess(names.index("guest image"), names.index("actions/cache/save@v4"))
+                self.assertLess(names.index("image cache key"), names.index("actions/cache/restore"))
+                self.assertLess(names.index("actions/cache/restore"), names.index("guest image"))
+                self.assertLess(names.index("guest image"), names.index("actions/cache/save"))
 
     def test_the_guest_gets_the_package_its_package_job_built(self):
         for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
             with self.subTest(guest=guest):
-                download = self.step(guest_job, "actions/download-artifact@v4")
+                download = self.step(guest_job, "actions/download-artifact")
                 self.assertIn(f"name: {package}\n", download)
                 self.assertIn("path: ${{ runner.temp }}/package\n", download)
                 self.assertEqual(self.run_line(guest_job, "guest image"),
@@ -1087,7 +1096,7 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertEqual(self.run_line(guest_job, "collect guest logs"),
                                  f'{BOOTED_DRIVER} finish --work "$RUNNER_TEMP/guest" '
                                  '--output "$RUNNER_TEMP/guest-logs"')
-                upload = self.step(guest_job, "actions/upload-artifact@v4")
+                upload = self.step(guest_job, "actions/upload-artifact")
                 self.assertIn("if: always()", upload)
                 self.assertIn(f"name: {guest}-guest-${{{{ matrix.suite }}}}-logs\n", upload)
                 self.assertIn("path: ${{ runner.temp }}/guest-logs\n", upload)
@@ -1137,11 +1146,11 @@ class FuzzJob(unittest.TestCase):
         self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + self.job)
         self.assertRegex(self.job, r"(?m)^    timeout-minutes: \d+$")
         self.assertNotIn("continue-on-error", self.job)
-        self.assertRegex(self.step("dtolnay/rust-toolchain@master"),
+        self.assertRegex(self.step("dtolnay/rust-toolchain"),
                          r"(?m)^          toolchain: nightly-\d{4}-\d{2}-\d{2}$")
         self.assertIn("run: cargo install cargo-fuzz --version 0.13.2 --locked\n",
                       self.step("install pinned cargo-fuzz"))
-        self.assertIn("key: fuzz", self.step("Swatinem/rust-cache@v2"))
+        self.assertIn("key: fuzz", self.step("Swatinem/rust-cache"))
         for job in ("pr", "latest-stable", "rhel9"):
             self.assertNotIn("cargo fuzz", jobs()[job])
             self.assertNotIn("nightly", jobs()[job])
@@ -1255,7 +1264,7 @@ class FuzzJob(unittest.TestCase):
                 self.assertFalse(calls.exists(), "a target ran without a list")
 
     def test_a_crash_input_is_kept(self):
-        upload = self.step("actions/upload-artifact@v4")
+        upload = self.step("actions/upload-artifact")
         self.assertIn("if: failure()", upload)
         self.assertIn("path: fuzz/artifacts", upload)
 
@@ -1281,8 +1290,9 @@ class BigEndianSeedReplay(unittest.TestCase):
         self.assertRegex(self.job, r"(?m)^    timeout-minutes: \d+$")
         self.assertNotIn("continue-on-error", self.job)
         self.assertIn("          targets: s390x-unknown-linux-gnu\n",
-                      self.step("dtolnay/rust-toolchain@1.94.0"))
-        self.assertIn("key: big-endian-seeds", self.step("Swatinem/rust-cache@v2"))
+                      self.step("dtolnay/rust-toolchain"))
+        self.assertEqual(toolchains(self.job), toolchains(jobs()["pr"])[:1])
+        self.assertIn("key: big-endian-seeds", self.step("Swatinem/rust-cache"))
 
     def test_the_replay_is_cross_built_and_run_under_qemu(self):
         tools = self.step("s390x cross compiler and qemu-user")
@@ -1426,13 +1436,13 @@ class FuzzQualificationWorkflow(unittest.TestCase):
 
     def test_the_build_is_the_fuzz_jobs(self):
         ci = dict(steps(jobs()["fuzz"]))
-        for name in ("dtolnay/rust-toolchain@master", "install pinned cargo-fuzz"):
+        for name in ("dtolnay/rust-toolchain", "install pinned cargo-fuzz"):
             with self.subTest(step=name):
                 self.assertEqual(self.step("build", name), ci[name])
         build = self.step("build", "build every fuzz target")
         self.assertLess(build.index("cp Cargo.lock fuzz/Cargo.lock\n"), build.index("cargo fuzz build\n"))
-        self.assertEqual(self.names("build")[-2:], ["actions/upload-artifact@v4"] * 2)
-        uploads = [step for name, step in steps(self.jobs["build"]) if name == "actions/upload-artifact@v4"]
+        self.assertEqual(self.names("build")[-2:], ["actions/upload-artifact"] * 2)
+        uploads = [step for name, step in steps(self.jobs["build"]) if name == "actions/upload-artifact"]
         self.assertIn("name: fuzz-binaries\n", uploads[0])
         self.assertIn("name: fuzz-build\n", uploads[1])
 
@@ -1485,7 +1495,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         self.assertIn("    strategy:\n      fail-fast: false\n"
                       "      max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}\n"
                       "      matrix:\n        include: ${{ fromJSON(needs.plan.outputs.matrix) }}\n", fuzz)
-        self.assertEqual(self.names("fuzz")[:4], ["actions/checkout@v4", "actions/download-artifact@v4",
+        self.assertEqual(self.names("fuzz")[:4], ["actions/checkout", "actions/download-artifact",
                                                   "unpack the build", "fuzz the shard"])
         shard = self.step("fuzz", "fuzz the shard")
         self.assertIn("        timeout-minutes: ${{ matrix.minutes }}\n", shard)
@@ -1508,10 +1518,10 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             self.assertIn(key, entry)
         # The shard's output is uploaded as one archive, packed whatever the
         # fuzzing step did, and the merge reads it by the script's name.
-        self.assertEqual(self.names("fuzz")[4:6], ["pack the shard", "actions/upload-artifact@v4"])
+        self.assertEqual(self.names("fuzz")[4:6], ["pack the shard", "actions/upload-artifact"])
         self.assertIn("        if: always()\n", self.step("fuzz", "pack the shard"))
         self.assertEqual(campaign().SHARD_ARCHIVE, "shard.tar")
-        uploads = [step for name, step in steps(fuzz) if name == "actions/upload-artifact@v4"]
+        uploads = [step for name, step in steps(fuzz) if name == "actions/upload-artifact"]
         self.assertEqual(len(uploads), 3)
         for upload, condition, name, path in (
                 (uploads[0], "always()", "fuzz-shard-${{ matrix.target }}-${{ matrix.shard }}",
@@ -1529,7 +1539,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         merge = self.jobs["merge"]
         self.assertIn("      matrix:\n        target: ${{ fromJSON(needs.plan.outputs.targets) }}\n", merge)
         # Each shard's artifact to a directory of its own, named after it.
-        download = [step for name, step in steps(merge) if name == "actions/download-artifact@v4"][1]
+        download = [step for name, step in steps(merge) if name == "actions/download-artifact"][1]
         self.assertIn("          pattern: fuzz-shard-${{ matrix.target }}-*\n", download)
         self.assertIn("          path: ${{ runner.temp }}/shards\n", download)
         self.assertNotIn("merge-multiple", download)
@@ -1543,10 +1553,10 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         self.assertIn("          SHARDS: ${{ fromJSON(needs.plan.outputs.plan).shards }}\n", step)
         self.assertIn("shards", campaign().plan("journal_scan", "1", "5", "4"))
         # The merged corpus is uploaded as one archive too.
-        self.assertEqual(self.names("merge")[-3:], ["pack the merged corpus", "actions/upload-artifact@v4",
-                                                    "actions/upload-artifact@v4"])
+        self.assertEqual(self.names("merge")[-3:], ["pack the merged corpus", "actions/upload-artifact",
+                                                    "actions/upload-artifact"])
         self.assertIn("        if: always()\n", self.step("merge", "pack the merged corpus"))
-        uploads = [step for name, step in steps(merge) if name == "actions/upload-artifact@v4"]
+        uploads = [step for name, step in steps(merge) if name == "actions/upload-artifact"]
         self.assertEqual(len(uploads), 2)
         for upload, name, path in ((uploads[0], "fuzz-corpus-${{ matrix.target }}",
                                     "${{ runner.temp }}/merged.tar"),
@@ -1626,7 +1636,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             self.assertIn(f"          pattern: {pattern}\n", summary)
         self.assertIn("          name: fuzz-build\n", summary)
         self.assertIn("        if: ${{ !cancelled() }}\n", self.step("summary", "summarize the campaign"))
-        upload = self.step("summary", "actions/upload-artifact@v4")
+        upload = self.step("summary", "actions/upload-artifact")
         self.assertIn("        if: always()\n", upload)
         self.assertIn("          name: fuzz-qualification-summary\n", upload)
         plan = campaign().plan("journal_scan", "0.001", "5", "4")
