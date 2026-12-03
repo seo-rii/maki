@@ -275,8 +275,16 @@ fn zero_sequence_cannot_create_or_replace_a_slot() {
                 ciphertext_crc: 0,
                 flags: 0,
             };
-            file.write_at(geometry.slot_offset(unit), &header.encode())
-                .unwrap();
+            assert!(header.try_encode().is_err());
+            let mut bytes = maki_format::slot::SlotHeader {
+                write_sequence: 1,
+                ..header
+            }
+            .encode();
+            bytes[16..24].fill(0);
+            let crc = crc32fast::hash(&bytes[..60]);
+            bytes[60..].copy_from_slice(&crc.to_le_bytes());
+            file.write_at(geometry.slot_offset(unit), &bytes).unwrap();
             assert!(matches!(
                 store.slot_sequence(unit),
                 Err(CoreError::Corrupt(_))
