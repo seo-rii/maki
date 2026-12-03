@@ -1653,6 +1653,13 @@ class Summary(unittest.TestCase):
                 self.assertTrue(summary["targets"][0]["qualified"])
                 self.assertIn("expected a JSON object", summary["unreadable"][0])
 
+    def test_invalid_host_does_not_break_the_markdown_report(self):
+        self.shard("witness_etcd", 1, host="unknown")
+        result = self.summarize()
+        self.assertFalse(result["qualified"])
+        self.assertIn("expected a host object", campaign().markdown(result))
+        self.assertTrue(result["targets"][0]["qualified"])
+
     def test_incomplete_objects_leave_other_target_verdicts_available(self):
         for folder, filename, missing in (
                 ("stats/fuzz-stats-witness_etcd-1", "shard.json", "artifacts"),
