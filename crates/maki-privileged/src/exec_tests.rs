@@ -663,6 +663,9 @@ struct FakeSystem {
     readiness_failure: bool,
     replace_on_failure: bool,
     replace_after_deactivate: bool,
+    /// `lvm-deactivate` exits 0 and leaves the mapping active, as a
+    /// `--select` over a PV LVM cannot read does.
+    deactivation_without_effect: bool,
     defer_disconnect: bool,
     /// See [`Linger`]; the device the disconnect left lingering, and the
     /// sleeps since.
@@ -1220,7 +1223,7 @@ impl System for FakeSystem {
                 }
             }
             PlannedStep::LvmDeactivate { .. } => {
-                self.vg_active = false;
+                self.vg_active &= self.deactivation_without_effect;
                 if self.replace_after_deactivate {
                     self.backends
                         .insert("/dev/nbd3".into(), "other-connection".into());

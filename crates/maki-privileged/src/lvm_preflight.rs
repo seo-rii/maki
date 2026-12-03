@@ -877,6 +877,9 @@ fn verify_mappings_once(
         }
         let actual_uuid = crate::sysfs::read(&path.join("dm/uuid"))?;
         let actual_uuid = actual_uuid.trim();
+        // An exact comparison with the verified LVs, not a reading of the
+        // uuid (`crate::detach::lvm_dm_uuid`): an activation this helper
+        // just made may show only the layers LVM is known to add.
         let owned = owned.iter().any(|(mapping_name, base)| {
             let uuid_matches = actual_uuid == base.as_str()
                 || actual_uuid

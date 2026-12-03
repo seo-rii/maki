@@ -70,6 +70,39 @@ pub(crate) fn mapper_uuid(vg_uuid: &str, lv_uuid: &str) -> String {
     )
 }
 
+/// An LVM device-mapper uuid read into its parts: the VG and LV UUIDs as
+/// [`mapper_uuid`] writes them, and the suffix of a layer below the LV
+/// (`tdata`, `real`, ...), without its hyphen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LvmDmUuid<'a> {
+    pub vg: &'a str,
+    pub lv: &'a str,
+    pub suffix: Option<&'a str>,
+}
+
+/// The one reading of an LVM device-mapper uuid,
+/// `LVM-<VG UUID><LV UUID>[-suffix]`: each UUID 32 ASCII alphanumerics, a
+/// suffix one or more ASCII alphanumerics or underscores. `None` for every
+/// other uuid, an empty one, one cut short and one with a longer tail
+/// included. A caller that accepts only some suffixes checks them itself.
+pub(crate) fn lvm_dm_uuid(uuid: &str) -> Option<LvmDmUuid<'_>> {
+    let (uuids, tail) = uuid.strip_prefix("LVM-")?.split_at_checked(64)?;
+    if !uuids.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let suffix = match tail {
+        "" => None,
+        tail => Some(tail.strip_prefix('-').filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })?),
+    };
+    let (vg, lv) = uuids.split_at(32);
+    Some(LvmDmUuid { vg, lv, suffix })
+}
+
 /// The VG name a device-mapper name of an LV starts with (see
 /// [`crate::probe::mapper_name`]), or `None` for a name that has no single
 /// hyphen.

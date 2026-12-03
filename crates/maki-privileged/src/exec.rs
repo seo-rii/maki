@@ -2191,13 +2191,7 @@ fn execute_with_options(
                         Err(error) => Some(format!("failed ({error})")),
                     };
                     if let Some(outcome) = outcome {
-                        return Err(identity_error(format!(
-                            "scoped LVM deactivation of the interrupted activation on {} \
-                             {outcome}. LVM reads the volume group from that device and can \
-                             deactivate the mapping only while the volume's daemon serves it; \
-                             keeping the attach record",
-                            current.device
-                        )));
+                        return Err(intent_deactivation_refused(current, &outcome));
                     }
                     Ok(())
                 } else {
@@ -2496,6 +2490,19 @@ fn cleanup_in(
             retire_displaced(&record, &identifier, "cleanup", state, system)
         }
     }
+}
+
+/// The refusal when the scoped deactivation of `record`'s activation intent
+/// failed (`outcome` is "failed (<why>)") or ended without effect ("left
+/// its mapping active"), as a `--select` over a PV LVM cannot read does.
+/// Detach, cleanup and disconnected recovery say the same.
+fn intent_deactivation_refused(record: &BoundDeviceRecord, outcome: &str) -> ExecError {
+    identity_error(format!(
+        "scoped LVM deactivation of the interrupted activation on {} {outcome}. LVM reads the \
+         volume group from that device and can deactivate the mapping only while the volume's \
+         daemon serves it; keeping the attach record",
+        record.device
+    ))
 }
 
 /// Finish the rollback of an attach that died between activating the volume
