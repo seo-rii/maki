@@ -156,6 +156,47 @@ fn attach_plan_checks_existing_mountpoint_paths_and_linux_path_length() {
     assert!(out.stdout.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn attach_keeps_intermediate_config_links_and_future_socket_paths_visible() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mount = root.join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    std::fs::write(root.join("safe.toml"), "").unwrap();
+    symlink("../safe.toml", mount.join("inner")).unwrap();
+    symlink("mount/inner", root.join("config.toml")).unwrap();
+    symlink("mount", root.join("alias")).unwrap();
+
+    let plan = |verb: &str, config: &str, socket: &str| {
+        run(&[
+            verb,
+            "--volume",
+            "alias-test",
+            "--plan",
+            "--mountpoint",
+            mount.to_str().unwrap(),
+            "--config",
+            root.join(config).to_str().unwrap(),
+            "--socket",
+            root.join(socket).to_str().unwrap(),
+        ])
+    };
+    for (config, socket, hidden) in [
+        ("config.toml", "sock", "configuration"),
+        ("safe.toml", "alias/missing/nbd.sock", "socket"),
+    ] {
+        let out = plan("attach", config, socket);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(hidden));
+        assert!(plan("detach", config, socket).status.success());
+    }
+    assert!(plan("attach", "safe.toml", "missing/nbd.sock")
+        .status
+        .success());
+}
+
 #[test]
 fn detach_and_grow_plans_print() {
     let out = run(&["detach", "--volume", "v2", "--plan"]);

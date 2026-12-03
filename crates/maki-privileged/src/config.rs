@@ -125,6 +125,11 @@ impl AttachConfig {
                 "mountpoint cannot be the nbd_socket path or a directory beneath it".into(),
             ));
         }
+        check_outside_mount(
+            std::path::Path::new(&request.nbd_socket),
+            &request.mountpoint,
+            "NBD socket",
+        )?;
         if path_at_or_below(BOUND_DEVICE_RECORD_DIR, &request.mountpoint) {
             return Err(ConfigError::Invalid(format!(
                 "mountpoint would hide the attachment record directory {BOUND_DEVICE_RECORD_DIR}"
@@ -290,6 +295,71 @@ pub(crate) fn check_vg_device(vg_name: &str, nbd_device: &str) -> Result<(), Con
 fn path_at_or_below(path: &str, ancestor: &str) -> bool {
     path.strip_prefix(ancestor)
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+/// Follow the components needed to reach a host path, including intermediate
+/// symlinks. A suffix that has not yet been provisioned is retained verbatim.
+pub fn resolve_path(
+    path: &std::path::Path,
+    mut visit: impl FnMut(&std::path::Path),
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::{Component, PathBuf};
+
+    let mut path = std::path::absolute(path)?;
+    // Linux follows at most forty symlinks during a pathname lookup.
+    'links: for _ in 0..=40 {
+        let mut prefix = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            if part == Component::ParentDir {
+                prefix.pop();
+                continue;
+            }
+            prefix.push(part.as_os_str());
+            visit(&prefix);
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = std::fs::read_link(&prefix)?;
+                    prefix.pop();
+                    prefix.push(target);
+                    prefix.push(parts.as_path());
+                    path = prefix;
+                    continue 'links;
+                }
+                // A plan may be rendered before provisioning or by a user
+                // without permission to search the configured directory.
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(prefix);
+    }
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        "too many symlinks in path",
+    ))
+}
+
+/// Mounting over any component needed to reach this path would hide it.
+pub fn check_outside_mount(
+    path: &std::path::Path,
+    mountpoint: &str,
+    description: &str,
+) -> Result<(), ConfigError> {
+    let mount = std::path::Path::new(mountpoint);
+    // These paths describe Linux even when rendering a plan elsewhere.
+    let mut hidden = path.starts_with(mount);
+    resolve_path(path, |prefix| hidden |= prefix.starts_with(mount))
+        .map_err(|e| ConfigError::Invalid(format!("cannot resolve {description}: {e}")))?;
+    if hidden {
+        return Err(ConfigError::Invalid(format!(
+            "mountpoint would hide the {description}"
+        )));
+    }
+    Ok(())
 }
 
 fn normalize_lvm_identity(mut pins: LvmIdentityPins) -> Result<LvmIdentityPins, ConfigError> {
