@@ -539,7 +539,7 @@ class HelperAndWitnessStatements(DocumentTest):
     def test_the_pages_that_list_the_package_say_the_witness_server_is_not_in_it(self):
         # Neither package installs the server; a page that lists what they
         # contain says so, until a change packages it and must say otherwise.
-        for packaging in ("packaging/debian/build-deb.py", "packaging/rpm/build-rpm.py",
+        for packaging in ("packaging/common.py", "packaging/debian/build-deb.py", "packaging/rpm/build-rpm.py",
                           "packaging/rpm/maki.spec"):
             self.lacks((ROOT / packaging).read_text(), "maki-witness", packaging)
         for path in ("packaging/systemd", "packaging/examples", "packaging/sysusers.d",
@@ -580,9 +580,10 @@ class PackageRemovalOrder(DocumentTest):
         self.has(removal, "Do not drain before the unmount", self.GUIDE)
         readme = "packaging/debian/README.md"
         self.has(prose(readme), "Do not explicitly drain before unmount", readme)
-        for script in ("packaging/rpm/maki.spec", "packaging/debian/build-deb.py"):
-            self.has(prose(script), "then let daemon shutdown perform the final drain/checkpoint",
-                     script)
+        self.has(prose("packaging/common.py"), "then let daemon shutdown perform the final drain/checkpoint",
+                 "packaging/common.py")
+        for script in ("packaging/debian/build-deb.py", "packaging/rpm/build-rpm.py"):
+            self.has(prose(script), "common.removal_guard(", script)
 
 
 if __name__ == "__main__":
