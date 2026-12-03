@@ -523,6 +523,24 @@ be distinguished in sysfs; do not use one for swap.
 Keep swap and its dependency topology fixed while the attachment is running;
 this is an attach-time check, not a watcher of privileged device changes.
 
+## Hibernation
+
+Suspend to disk writes all of memory to the hibernation image, Maki's locked
+secret buffers and key material included. Maki does not check whether the
+host can hibernate (SPEC §36): disable it on every host that runs a volume.
+Boot with the kernel parameter `nohibernate` (`/sys/power/state` then no
+longer lists `disk`), or mask systemd's hibernation targets:
+
+```bash
+systemctl mask hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+```
+
+The kernel writes its hibernation image to a swap device, so a host whose
+swap passes the [swap dependency checks](#swap-dependency-checks) writes no
+plaintext image there; those checks run only with
+`security.require_secure_swap_policy` and only at attach, and they do not
+replace disabling hibernation.
+
 ## Key binding at first attach
 
 The first attach of a freshly created volume binds the configured provider and
