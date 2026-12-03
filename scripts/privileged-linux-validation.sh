@@ -24,6 +24,11 @@ readonly MIN_WORK_FREE_BYTES=$((768 * 1024 * 1024))
 # How often a release by hand looks, 100 ms apart, for the connection to go:
 # the helper's own wait, 15 s.
 readonly RELEASE_LOOKS=150
+# How long, in seconds, the run waits for the opener of the device to exit
+# once it has closed the device or been asked to stop: it then takes at most
+# its hold and its 5 s release check. A read the daemon never answers keeps
+# it until the device is disconnected, so no wait for it is unbounded.
+readonly OPENER_WAIT=30
 
 device="/dev/nbd15"
 confirmed_device=""
@@ -306,6 +311,7 @@ attach_config_path=""
 nbdkit_pid=""
 duplicate_pid=""
 opener_pid=""
+opener_status=""
 sudo_keeper_pid=""
 nbd_connection_id=""
 helper_cleanup_needed=false
@@ -406,11 +412,14 @@ cleanup() {
 
     # An opener of the device that is still holding it would keep a
     # disconnect below from completing: ask it to let go, and wait for it.
+    # It looks at the stop file between reads only: one whose read waits on
+    # a daemon that does not answer lets go once the helper's cleanup below
+    # has disconnected the device.
     if [[ -n "${opener_pid:-}" ]]; then
         log "cleanup: asking the opener of $device (PID $opener_pid) to close it"
         : >"$run_dir/stop-opener"
-        wait "$opener_pid" 2>/dev/null
-        opener_pid=""
+        await_opener "$OPENER_WAIT" ||
+            log "cleanup warning: the opener of $device did not exit within $OPENER_WAIT s; going on to the helper's cleanup, whose disconnect ends its read"
     fi
 
     # The helper's trusted record, not the raw connection identifier, owns this
@@ -425,6 +434,11 @@ cleanup() {
             cleanup_safe=false
             cleanup_rc=1
         fi
+    fi
+    if [[ -n "${opener_pid:-}" ]] && ! await_opener "$OPENER_WAIT"; then
+        log "cleanup warning: the opener of $device still runs after the helper's cleanup; preserving nbdkit, the backing and the work tree"
+        cleanup_safe=false
+        cleanup_rc=1
     fi
 
     if [[ "$cleanup_safe" == true ]] && { [[ "$mount_active" == true ]] ||
@@ -601,9 +615,20 @@ cleanup() {
 
 finish() {
     local run_rc=$?
-    trap - EXIT INT TERM HUP ERR
+    # A signal now would end the run in the middle of its cleanup and leave
+    # what is not undone yet (the helper's attachment, nbdkit, the /run
+    # directories, the work tree with the key, the sudo keeper) behind
+    # with no verdict: cleanup ignores them, and so do the commands it
+    # starts. The status says that it is cleaning up, so that a cleanup
+    # cut short by SIGKILL is told from a run that never got there. A status
+    # that cannot be written (a full log file system) must not keep cleanup
+    # from running: set -e would end the trap here.
+    trap - EXIT ERR
+    trap '' INT TERM HUP
     trap '' PIPE
     local cleanup_rc=0
+    printf 'state=cleaning\npid=%s\n' "$$" >"$status_path" ||
+        log "cleanup warning: could not write state=cleaning to $status_path"
     cleanup || cleanup_rc=$?
     if ((run_rc == 0 && cleanup_rc != 0)); then
         run_rc=$cleanup_rc
@@ -1226,6 +1251,20 @@ process_running() {
     [[ "${stat##*) }" != Z* ]]
 }
 
+# Wait up to $1 seconds for the opener to exit, and reap it: its status is
+# then in opener_status and opener_pid is cleared. Fails, keeping
+# opener_pid, while it still runs.
+await_opener() {
+    local looks=$(($1 * 10))
+    while process_running "$opener_pid"; do
+        ((looks-- > 0)) || return 1
+        sleep 0.1
+    done
+    opener_status=0
+    wait "$opener_pid" 2>/dev/null || opener_status=$?
+    opener_pid=""
+}
+
 # Start an opener of the device (privileged_validation_opener.py) and wait
 # until it holds the device.
 hold_device_open() {
@@ -1249,12 +1288,13 @@ hold_device_open() {
 # The opener's verdict: it saw the disconnect while it held the device, and
 # the device kept showing the connection until it closed.
 finish_opener() {
-    local status=0
-    wait "$opener_pid" || status=$?
-    opener_pid=""
+    if ! await_opener "$OPENER_WAIT"; then
+        cat "$run_dir/detach-opener.txt"
+        die "the opener of $device did not exit within $OPENER_WAIT s; see detach-opener.txt above"
+    fi
     cat "$run_dir/detach-opener.txt"
-    [[ "$status" == 0 ]] ||
-        die "the opener of $device exited with status $status; see detach-opener.txt above"
+    [[ "$opener_status" == 0 ]] ||
+        die "the opener of $device exited with status $opener_status; see detach-opener.txt above"
 }
 
 # The files written before the first detach must read back unchanged ($1:

@@ -8,14 +8,18 @@ import contextlib
 import errno
 import importlib.util
 import io
+import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -197,7 +201,7 @@ stop_process_normally() { printf '["stop", "%s"]\n' "$1" >> "$FIXTURE/calls.json
                                          WRAPPER=str(WRAPPER), DRIVER=str(self.driver),
                                          REPO_ROOT=str(SCRIPT.parent.parent)),
                                 stdin=subprocess.DEVNULL, text=True,
-                                capture_output=True, timeout=5)
+                                capture_output=True, timeout=30)
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         return result, calls
 
@@ -479,7 +483,7 @@ class LockedNbdOperations(unittest.TestCase):
 
     def test_owned_lvm_command_is_issued_inside_shared_lock(self):
         (self.sysfs / "backend").write_text(self.identifier + "\n")
-        def command(arguments):
+        def command(arguments, **options):
             self.assertEqual(self.events, ["lock"])
             self.events.append(arguments)
             return subprocess.CompletedProcess(arguments, 0)
@@ -489,6 +493,70 @@ class LockedNbdOperations(unittest.TestCase):
                                        "--helper", HELPER, "remove-pv"])
         self.assertEqual(result, 0)
         self.assertEqual(self.events, ["lock", ["pvremove", "--yes", "--force", "/dev/nbd15"], "unlock"])
+
+    def test_every_lvm_command_under_the_lock_has_a_time_limit(self):
+        (self.sysfs / "backend").write_text(self.identifier + "\n")
+        for action in ("activate-vg", "remove-lv", "remove-vg", "remove-pv"):
+            with self.subTest(action=action):
+                with mock.patch.object(self.module.subprocess, "run") as command:
+                    # A failed lvremove is followed by a look at the VG.
+                    command.return_value = subprocess.CompletedProcess([], 5)
+                    self.invoke_unpatched(action, vg="maki_validation_1000_42", lv="data")
+                self.assertGreater(command.call_count, 0)
+                for call in command.call_args_list:
+                    self.assertEqual(call.kwargs.get("timeout"), self.module.LVM_TIMEOUT, call)
+        self.assertEqual(command.call_args_list[-1].args[0][0], "pvremove")
+
+    def test_an_lvm_command_past_its_limit_is_a_refusal(self):
+        (self.sysfs / "backend").write_text(self.identifier + "\n")
+        expired = subprocess.TimeoutExpired(["vgremove"], self.module.LVM_TIMEOUT)
+        errors = io.StringIO()
+        with mock.patch.object(self.module, "attach_lock", self.lock), \
+                mock.patch.object(self.module.subprocess, "run", side_effect=expired), \
+                contextlib.redirect_stderr(errors):
+            result = self.module.main(["--device", "/dev/nbd15", "--identifier", self.identifier,
+                                       "--helper", HELPER, "remove-vg", "--vg", "maki_validation_1000_42"])
+        self.assertEqual(result, 1)
+        self.assertIn("validation NBD operation refused: Command '['vgremove']' timed out",
+                      errors.getvalue())
+        self.assertEqual(self.events, ["lock", "unlock"])
+
+    def invoke_unpatched(self, action, **kwargs):
+        options = ["--device", "/dev/nbd15", "--identifier", self.identifier, "--helper", HELPER,
+                   action]
+        for key, value in kwargs.items():
+            options += ["--" + key, value]
+        with mock.patch.object(self.module, "attach_lock", self.lock), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return self.module.main(options)
+
+    def test_the_attach_lock_is_waited_for_in_turn_and_given_up_after_its_limit(self):
+        (self.root / "run").mkdir(mode=0o755)
+        with self.module.attach_lock(self.root, os.getuid()):
+            pass
+        holder = os.open(self.root / "run/maki-attach/attach.lock", os.O_RDWR | os.O_CLOEXEC)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        # Without a limit the wait would end only when this lets go.
+        letting_go = threading.Timer(5, fcntl.flock, (holder, fcntl.LOCK_UN))
+        letting_go.start()
+        self.addCleanup(letting_go.cancel)
+        handler = signal.getsignal(signal.SIGALRM)
+        with mock.patch.object(self.module, "LOCK_TIMEOUT", 0.2), \
+                mock.patch.object(self.module.fcntl, "flock", wraps=fcntl.flock) as flock:
+            started = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "attach lock was not granted within 0.2 s"):
+                with self.module.attach_lock(self.root, os.getuid()):
+                    self.fail("the attach lock was granted while another holder had it")
+        self.assertLess(time.monotonic() - started, 4)
+        # One blocking request, which keeps its place in the kernel's queue,
+        # and no polling.
+        self.assertEqual([call.args[1] for call in flock.call_args_list], [fcntl.LOCK_EX])
+        self.assertIs(signal.getsignal(signal.SIGALRM), handler)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        with self.module.attach_lock(self.root, os.getuid()):
+            pass
 
     def test_lock_failure_prevents_backend_probe_and_mutation(self):
         with mock.patch.object(self.module, "attach_lock", side_effect=PermissionError("fixture")), \

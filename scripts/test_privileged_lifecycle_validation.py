@@ -161,8 +161,9 @@ class LifecycleOrder(unittest.TestCase):
     def test_the_cleanup_trap_releases_an_opener_before_any_helper_cleanup(self):
         cleanup = fragment(self.source, "cleanup() {\n", "\n}\n")
         self.assert_in_order(cleanup, 'if [[ -n "${opener_pid:-}" ]]; then',
-                             ': >"$run_dir/stop-opener"', 'wait "$opener_pid"',
-                             '"$attach_bin" cleanup --volume')
+                             ': >"$run_dir/stop-opener"', 'await_opener "$OPENER_WAIT"',
+                             '"$attach_bin" cleanup --volume', 'await_opener "$OPENER_WAIT"',
+                             'cleanup_safe=false')
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_preflight_states_whether_the_daemon_is_killed(self):
@@ -234,6 +235,7 @@ class LifecycleFragments(unittest.TestCase):
         source = SCRIPT.read_text()
         cls.functions = fragment(source, "run_helper() {\n", '\nrequire_attached "the first attach"\n')
         cls.nbd_has_pid = fragment(source, "nbd_has_pid() {\n", "\n}\n") + "\n}\n"
+        cls.cleanup = fragment(source, "cleanup() {\n", "\n}\n") + "\n}\n"
         cls.detach = fragment(source, 'log "detaching while another process holds $device open"\n',
                               "\n# The sentinel exists now.")
 
@@ -268,6 +270,10 @@ REPO_ROOT=/not-opened
 opener_pid=""
 mount_active=true
 RELEASE_LOOKS=3
+# sleep returns at once here: the waits for an opener take 10,000 looks
+# (about half a second) before they give up on a fixture opener that is
+# about to exit.
+OPENER_WAIT=1000
 log() { printf 'LOG: %s\n' "$*"; }
 pass() { printf 'PASS: %s\n' "$*"; }
 die() { printf 'DIE: %s\n' "$*"; exit 1; }
@@ -665,6 +671,78 @@ sudo() {
         if os.geteuid() != 0:
             # What the wait cannot rely on.
             self.assertNotEqual(subprocess.run(["bash", "-c", "kill -0 1"], capture_output=True).returncode, 0)
+
+    # Every wait for the opener ends after OPENER_WAIT seconds, in looks
+    # 0.1 s apart: here one second, each look 50 ms long. An opener's read
+    # on a device whose daemon does not answer returns only once the device
+    # is disconnected, and the opener checks its stop file only between reads.
+    BOUNDED_WAIT = ('OPENER_WAIT=1\nsleep() { command sleep 0.05; }\n'
+                    'die() { printf \'DIE: %s\\n\' "$*"; echo "OPENER ${opener_pid:-none}"; exit 1; }\n')
+    HOLDING = 'echo "  0.000s holding the device open; it shows backend \'maki-1\'"\n'
+    # cleanup() with nothing left to end but the helper's attachment.
+    CLEANUP_STATE = """helper_cleanup_needed=true
+mount_active=false
+mountpoint=""
+cleanup_safe=true
+vg_created=false
+lv_created=false
+pv_created=false
+nbd_connection_id=""
+duplicate_pid=""
+nbdkit_pid=""
+runtime_dir=""
+runtime_parent_created=false
+control_runtime_dir=""
+control_runtime_parent_created=false
+attach_config_dir=""
+work_dir=""
+work_root=""
+sudo_keeper_pid=""
+stop_process_normally() { echo "STOP ${1:-none}"; }
+disconnect_test_nbd() { :; }
+"""
+
+    def run_cleanup(self, opener):
+        # The helper's cleanup disconnects the device, which ends a read
+        # that its daemon never answered.
+        self.script("maki-attach", 'echo "helper $*"\n'
+                    '[ "$1" != cleanup ] || : >"$FIXTURE/disconnected"\n')
+        self.opener(self.UNTIL + self.HOLDING + opener)
+        return self.run_fragment(self.BOUNDED_WAIT + self.cleanup + self.CLEANUP_STATE +
+                                 'hold_device_open\nif cleanup; then echo "CLEANUP 0"; '
+                                 'else echo "CLEANUP $?"; fi\necho "OPENER ${opener_pid:-none}"')
+
+    def test_the_wait_for_the_openers_verdict_is_bounded(self):
+        self.opener(self.UNTIL + self.HOLDING + "wait_until false\n")
+        result = self.run_fragment(self.BOUNDED_WAIT + "hold_device_open\nfinish_opener\necho FINISHED")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DIE: the opener of /dev/nbd15 did not exit within 1 s", result.stdout)
+        # Cleanup still knows that it runs.
+        self.assertNotIn("OPENER none", result.stdout)
+        self.assertNotIn("FINISHED", result.stdout)
+
+    def test_cleanup_goes_on_to_the_helper_when_the_opener_does_not_let_go(self):
+        result = self.run_cleanup("wait_until '[ -e \"$FIXTURE/disconnected\" ]'\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("LOG: cleanup warning: the opener of /dev/nbd15 did not exit within 1 s",
+                      result.stdout)
+        self.assertTrue((self.root / "disconnected").exists())
+        # Once the helper had disconnected the device, the opener let go and
+        # the rest of the cleanup ran.
+        self.assertIn("STOP none", result.stdout)
+        self.assertIn("CLEANUP 0", result.stdout)
+        self.assertIn("OPENER none", result.stdout)
+        self.assertLess(result.stdout.index("did not exit within"), result.stdout.index("STOP"))
+
+    def test_cleanup_preserves_the_backing_while_the_opener_still_runs(self):
+        result = self.run_cleanup("wait_until false\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.root / "disconnected").exists())
+        self.assertIn("LOG: cleanup warning: the opener of /dev/nbd15 still runs after the helper's "
+                      "cleanup; preserving nbdkit, the backing and the work tree", result.stdout)
+        self.assertNotIn("STOP", result.stdout)
+        self.assertIn("CLEANUP 1", result.stdout)
+        self.assertNotIn("OPENER none", result.stdout)
 
 
 class ScriptedDevice:
