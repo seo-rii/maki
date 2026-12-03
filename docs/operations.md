@@ -722,7 +722,14 @@ other file at the address (a regular file, a symlink, a directory) is refused
 and left untouched, so a mistyped `control.socket` cannot overwrite volume
 data. Concurrent publishers serialize the address check and publication. Clean
 detach removes only the socket inode owned by that listener, so an older
-daemon cannot remove a successor that reused its pathname.
+daemon cannot remove a successor that reused its pathname. Both steps take a
+`flock` on the socket's directory, which any process that can open that
+directory can hold. Each waits at most 5 s for it: an attach whose wait ends
+fails with "control socket directory ... is locked by another process", and a
+detach whose wait ends leaves the socket in place (logged as a warning) for
+the next attach to reclaim as a stale one. The packaged per-volume directory
+admits only the daemon user; a custom `control.socket` in a directory other
+users can read lets them cause these failures.
 
 The packaged `/run/maki-control` directory is `root:maki-admin` 0750; its
 per-volume children are `maki:maki` 0711. This lets administrators traverse
