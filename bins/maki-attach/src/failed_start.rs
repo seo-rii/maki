@@ -573,8 +573,9 @@ mountpoint = "/srv/custom"
 
     #[test]
     fn an_unreadable_attach_record_is_reported_as_what_could_not_be_checked() {
-        let unreadable = "attach state ancestor must be a root-owned directory without \
-                          group/other write access";
+        let unreadable = "attach state directory /run/maki-attach: /run must be a directory \
+                          owned by root without group or other write access; it is owned by \
+                          uid 1000 with mode 0775";
         let mut host = FakeHost::new();
         host.intent = Err(unreadable.into());
         assert_eq!(recover("pg", &mut host), Ok(()));

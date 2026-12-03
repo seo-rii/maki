@@ -37,7 +37,7 @@ pub mod fuzzing;
 
 use crate::detach::DetachObservation;
 use crate::nbd_kernel::NbdError;
-use crate::plan::{Plan, PlannedStep, MOUNT_OPTIONS, SENTINEL_FILE};
+use crate::plan::{AttachmentIdentity, Plan, PlannedStep, MOUNT_OPTIONS, SENTINEL_FILE};
 use crate::probe::{nbd_device_of, nbd_index, parse_mountinfo, resolve_leaf_devices};
 use crate::state::{BoundDeviceRecord, StateLock, TrustedState};
 use crate::verify::{
@@ -101,13 +101,40 @@ pub enum ExecError {
     NoFreeDevice,
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// A step failed and the executed prefix was rolled back.
-    #[error("{error}; rolled back {rolled_back} step(s){}", if *.rollback_failed > 0 { format!(", {} rollback step(s) FAILED - manual cleanup required", .rollback_failed) } else { String::new() })]
+    /// The configuration `verb` runs on names another attachment than the
+    /// trusted record, and nothing was done. `differs` are the settings
+    /// that differ, by their names in the attach configuration file.
+    #[error(
+        "step \"nbd-identity\" failed: {verb} configuration does not match the trusted attach \
+         record; it differs in {}",
+        .differs.join(", ")
+    )]
+    ConfigMismatch {
+        verb: &'static str,
+        differs: Vec<&'static str>,
+    },
+    /// An attach step failed and the rollback undid `rolled_back` steps.
+    /// A rollback that stopped before it finished (`rollback_failed`, for
+    /// the reason it logged) leaves something of the attachment and keeps
+    /// the attach record, which `maki-attach cleanup` acts on: the packaged
+    /// recovery coordinator runs it too.
+    #[error(
+        "{error}; rolled back {rolled_back} step(s){}",
+        if *.rollback_failed {
+            format!(
+                ", then the rollback stopped (its reason is logged above) and kept the attach \
+                 record: run `maki-attach cleanup --volume {volume}` once that is resolved"
+            )
+        } else {
+            String::new()
+        }
+    )]
     RolledBack {
         #[source]
         error: Box<ExecError>,
         rolled_back: usize,
-        rollback_failed: usize,
+        rollback_failed: bool,
+        volume: String,
     },
 }
 
@@ -1087,6 +1114,34 @@ fn exited_nonzero(error: &ExecError) -> bool {
     matches!(error, ExecError::StepFailed { status: Some(code), .. } if *code != 0)
 }
 
+/// The refusal of `verb` when the attachment it is `configured` for, or its
+/// pinned NBD device (`device_differs`), is not the one `record` names; none
+/// when both are.
+pub(crate) fn configuration_mismatch(
+    verb: &'static str,
+    configured: Option<&AttachmentIdentity>,
+    device_differs: bool,
+    record: &BoundDeviceRecord,
+) -> Option<ExecError> {
+    // The attachment's own equality decides, as before; the names only
+    // describe it, so a setting `differences` does not list yet can never
+    // let a mismatch through.
+    let mut differs = match configured {
+        Some(configured) if configured == &record.attachment => Vec::new(),
+        Some(configured) => match configured.differences(&record.attachment) {
+            differs if differs.is_empty() => vec!["an attachment setting"],
+            differs => differs,
+        },
+        None => vec!["every setting (the plan names no attachment)"],
+    };
+    if device_differs {
+        // In the configuration file's order: after `volume_uuid`.
+        let at = usize::from(differs.first() == Some(&"volume_uuid"));
+        differs.insert(at, "nbd_device");
+    }
+    (!differs.is_empty()).then_some(ExecError::ConfigMismatch { verb, differs })
+}
+
 fn identity_error(message: impl Into<String>) -> ExecError {
     ExecError::Step {
         step: "nbd-identity".into(),
@@ -1518,9 +1573,10 @@ fn observe_detach_state(
         system.detach_observation(record)?
     };
     if !connected && observed.any_live() {
-        return Err(identity_error(
-            "NBD connection is absent but the attachment still has active mounts or mappings",
-        ));
+        return Err(identity_error(format!(
+            "NBD connection is absent but the attachment is still live: {}",
+            observed.live_resources(record)
+        )));
     }
     Ok((connected, observed))
 }
@@ -1657,6 +1713,9 @@ fn attach_rollback(
             })
         };
         let Some(step) = step else {
+            tracing::error!(
+                "maki-attach: rollback halted, the plan has no step that undoes what is left"
+            );
             return false;
         };
         let done = matches!(step, PlannedStep::NbdDisconnect { .. });
@@ -1674,6 +1733,7 @@ fn attach_rollback(
             return true;
         }
     }
+    tracing::error!("maki-attach: rollback halted, the attachment did not go away");
     false
 }
 
@@ -1687,9 +1747,10 @@ fn detach_step_needed(
         PlannedStep::Umount { .. } => Ok(observed.mounted),
         PlannedStep::LvmDeactivate { .. } if !observed.mounted => Ok(observed.vg_active),
         PlannedStep::NbdDisconnect { .. } if !observed.any_live() => Ok(connected),
-        _ => Err(identity_error(
-            "earlier detach steps have not completed; refusing to deactivate or disconnect",
-        )),
+        _ => Err(identity_error(format!(
+            "earlier detach steps have not completed ({}); refusing to deactivate or disconnect",
+            observed.live_resources(record)
+        ))),
     }
 }
 
@@ -1738,9 +1799,10 @@ fn prepare_attachment(
     // a record that could later authorize their rollback.
     let before = system.detach_observation(&prepared)?;
     if before.any_live() {
-        return Err(identity_error(
-            "new attachment has pre-existing mounts, mappings, or holders; refusing to adopt them",
-        ));
+        return Err(identity_error(format!(
+            "new attachment would adopt what is already there ({}); refusing to adopt it",
+            before.live_resources(&prepared)
+        )));
     }
     // Mounting over a filesystem already mounted below the mountpoint
     // hides it, and its owner's detach would then resolve the same path
@@ -1979,17 +2041,22 @@ fn execute_with_options(
                         // unreadable observation fails closed via `?`.
                         let observed = system.detach_observation(prior)?;
                         if observed.any_live() {
-                            return Err(identity_error(
-                                "recorded device is disconnected but the attachment still has an \
-                                 active mount, VG mapping, or holder; complete detach before \
-                                 re-attaching",
-                            ));
+                            return Err(identity_error(format!(
+                                "recorded device is disconnected but the attachment is still \
+                                 live ({}); complete detach before re-attaching",
+                                observed.live_resources(prior)
+                            )));
                         }
                     }
                     Some(identifier) if identifier == prior.connection_id => {
-                        return Err(identity_error(
-                            "recorded device is still connected; detach or verify its stale state before attaching",
-                        ))
+                        return Err(identity_error(format!(
+                            "recorded device is still connected: volume {volume} is attached \
+                             on {device}. Run `maki-attach detach --volume {volume}` before \
+                             attaching it again, or `maki-attach cleanup --volume {volume}` for \
+                             an attachment whose daemon is gone",
+                            device = prior.device,
+                            volume = prior.volume,
+                        )))
                     }
                     // The device is another connection's now. Its holders are
                     // that connection's, so the check above cannot apply;
@@ -2007,18 +2074,17 @@ fn execute_with_options(
                 "no trusted attach record at {}; legacy device-only records are not imported, and a pinned device cannot bypass verification",
                 crate::plan::bound_device_record_path(&plan.volume).display(),
             )))?;
-            if plan.attachment.as_ref() != Some(&prior.attachment)
-                || plan.steps.iter().any(|step| {
-                    matches!(step,
-                        PlannedStep::NbdDisconnect { device } | PlannedStep::LvExtend { nbd_device: device, .. }
-                            if device != crate::plan::AUTO_NBD_DEVICE && device != &prior.device
-                    )
-                })
+            let device_differs = plan.steps.iter().any(|step| {
+                matches!(step,
+                    PlannedStep::NbdDisconnect { device } | PlannedStep::LvExtend { nbd_device: device, .. }
+                        if device != crate::plan::AUTO_NBD_DEVICE && device != &prior.device
+                )
+            });
+            let what = if disconnects { "detach" } else { "grow" };
+            if let Some(refusal) =
+                configuration_mismatch(what, plan.attachment.as_ref(), device_differs, &prior)
             {
-                let what = if disconnects { "detach" } else { "grow" };
-                return Err(identity_error(format!(
-                    "{what} configuration does not match the trusted attach record",
-                )));
+                return Err(refusal);
             }
             if disconnects {
                 // Verify before umount or VG deactivation can affect anything.
@@ -2269,7 +2335,8 @@ fn execute_with_options(
             return Err(ExecError::RolledBack {
                 error: Box::new(error),
                 rolled_back,
-                rollback_failed: usize::from(!clean),
+                rollback_failed: !clean,
+                volume: plan.volume.clone(),
             });
         }
     }
@@ -2315,13 +2382,22 @@ fn execute_with_options(
             return Ok(());
         }
         if another {
-            return Err(incomplete());
+            // The disconnect completed: the device is another client's now.
+            return Err(identity_error(format!(
+                "{device} was disconnected, but another NBD client connected it while the helper \
+                 waited for the device to let go; keeping the attach record of volume {volume}. \
+                 Run `maki-attach cleanup --volume {volume}`: it removes the record, without \
+                 touching that connection, once nothing of the attachment remains on the host",
+                device = current.device,
+                volume = current.volume,
+            )));
         }
         let observed = system.disconnected_recovery_observation(current)?;
         if observed.any_live() {
-            return Err(identity_error(
-                "disconnect left active attachment resources; keeping the attach record",
-            ));
+            return Err(identity_error(format!(
+                "disconnect left the attachment live ({}); keeping the attach record",
+                observed.live_resources(current)
+            )));
         }
         if system.backend(&current.device)?.is_some() {
             return Err(identity_error(
@@ -2356,9 +2432,11 @@ fn retire_when_released<S: System>(
     let confirmed = system.disconnected_recovery_observation(record)?;
     absent(system)?;
     if confirmed.any_live() {
-        return Err(identity_error(
-            "attachment gained live resources before record retirement",
-        ));
+        return Err(identity_error(format!(
+            "attachment gained live resources before record retirement ({}); keeping the attach \
+             record",
+            confirmed.live_resources(record)
+        )));
     }
     state.remove(&record.volume)?;
     Ok(())
@@ -2483,15 +2561,14 @@ fn cleanup_in(
         Some(identifier) => {
             // The connected and disconnected paths each compare the plan
             // with the record before their first step; so does this one.
-            if plan.attachment.as_ref() != Some(&record.attachment)
-                || plan.steps.iter().any(|step| {
-                    matches!(step, PlannedStep::NbdDisconnect { device }
-                        if device != crate::plan::AUTO_NBD_DEVICE && device != &record.device)
-                })
+            let device_differs = plan.steps.iter().any(|step| {
+                matches!(step, PlannedStep::NbdDisconnect { device }
+                    if device != crate::plan::AUTO_NBD_DEVICE && device != &record.device)
+            });
+            if let Some(refusal) =
+                configuration_mismatch("cleanup", plan.attachment.as_ref(), device_differs, &record)
             {
-                return Err(identity_error(
-                    "cleanup configuration does not match the trusted attach record",
-                ));
+                return Err(refusal);
             }
             retire_displaced(&record, &identifier, "cleanup", state, system)
         }

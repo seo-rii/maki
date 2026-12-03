@@ -830,7 +830,13 @@ Without `--config`, only a default path that does not exist selects the
 built-in defaults. A path the caller cannot examine, for example because
 `/etc/maki/attach` is closed to that user, is an error that names the path,
 for `--plan` too: a plan from the defaults would show another attachment than
-the configured one.
+the configured one. Detach, cleanup, recover, grow and verify refuse a
+configuration that names another attachment than the trusted record before
+they change anything, and the refusal names the settings that differ
+(`... does not match the trusted attach record; it differs in volume_uuid`),
+never their values; when no file was at the default path, a note says that
+the verb ran on the built-in defaults, which set no `volume_uuid` unless
+`--uuid` gives one.
 For attach, detach, recover, cleanup and grow, command-line flags override the
 NBD device, NBD socket, VG, LV, mountpoint, volume UUID and XFS UUID, and
 `--init-sentinel` (attach only) turns the sentinel option on, never off.

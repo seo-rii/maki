@@ -343,6 +343,47 @@ fn attach_config(
         .map_err(|e| e.to_string())
 }
 
+/// What an operator needs beside the error of `verb`: that the verb ran on
+/// the built-in defaults because no file was at `defaults_for`, when it was
+/// refused for a configuration that names another attachment, and that a
+/// teardown or growth stopped by a failed command resumes when run again
+/// (only an attach rolls back, and its error says what the rollback did).
+#[cfg(target_os = "linux")]
+fn failure_notes(
+    verb: &str,
+    defaults_for: Option<&Path>,
+    error: &maki_privileged::exec::ExecError,
+) -> Vec<String> {
+    use maki_privileged::exec::ExecError;
+    match error {
+        ExecError::ConfigMismatch { .. } => defaults_for
+            .map(|path| {
+                format!(
+                    "no attach configuration was read: {} does not exist, so {verb} ran on the \
+                     built-in defaults and the command-line options. Restore that file, or name \
+                     the volume's configuration with --config",
+                    path.display()
+                )
+            })
+            .into_iter()
+            .collect(),
+        ExecError::StepFailed { .. } => match verb {
+            "grow" => vec![
+                "grow stopped at the failed command. Once its cause is resolved, run the same \
+                 command again, with the same --size-bytes: a logical volume that already has \
+                 that size is not extended again"
+                    .into(),
+            ],
+            "detach" | "cleanup" | "recover" => vec![format!(
+                "{verb} stopped at the failed command. Once its cause is resolved, run the same \
+                 command again: it continues with what is left"
+            )],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 /// Why a verb has no plan: misuse, answered with the usage, or a value that
 /// is refused for the reason given. Both exit with status 2.
 enum Refusal {
@@ -621,6 +662,10 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 diagnostic!("error: {e}");
+                let defaults_for = (!used_config_file).then_some(config_path.as_path());
+                for note in failure_notes(verb, defaults_for, &e) {
+                    diagnostic!("note: {note}");
+                }
                 ExitCode::FAILURE
             }
         }
@@ -698,5 +743,57 @@ mod tests {
         let error = result.expect_err("planned from the built-in defaults");
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert!(error.contains("Permission denied"), "{error}");
+    }
+
+    /// A verb refused for a configuration that names another attachment
+    /// says when it ran on the built-in defaults because no file was there:
+    /// a missing `/etc/maki/attach/<volume>.toml` read like a changed one.
+    /// A detach, cleanup or grow stopped by a failed command says that it
+    /// resumes when run again; only an attach rolls back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_verb_says_where_its_configuration_came_from_and_how_to_go_on() {
+        use super::failure_notes;
+        use maki_privileged::exec::ExecError;
+        use std::path::Path;
+
+        let absent = Path::new("/etc/maki/attach/pg.toml");
+        let mismatch = || ExecError::ConfigMismatch {
+            verb: "detach",
+            differs: vec!["volume_uuid"],
+        };
+        assert_eq!(
+            failure_notes("detach", Some(absent), &mismatch()),
+            [
+                "no attach configuration was read: /etc/maki/attach/pg.toml does not exist, so \
+              detach ran on the built-in defaults and the command-line options. Restore that \
+              file, or name the volume's configuration with --config"
+            ]
+        );
+        assert!(failure_notes("detach", None, &mismatch()).is_empty());
+
+        let failed = || ExecError::StepFailed {
+            step: "xfs_growfs /srv/pg".into(),
+            status: Some(1),
+            detail: "the command wrote nothing to stderr".into(),
+        };
+        assert_eq!(
+            failure_notes("grow", None, &failed()),
+            [
+                "grow stopped at the failed command. Once its cause is resolved, run the same \
+              command again, with the same --size-bytes: a logical volume that already has that \
+              size is not extended again"
+            ]
+        );
+        for verb in ["detach", "cleanup"] {
+            assert_eq!(
+                failure_notes(verb, Some(absent), &failed()),
+                [format!(
+                    "{verb} stopped at the failed command. Once its cause is resolved, run the \
+                     same command again: it continues with what is left"
+                )]
+            );
+        }
+        assert!(failure_notes("attach", None, &failed()).is_empty());
     }
 }
