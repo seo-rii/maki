@@ -213,6 +213,63 @@ fn unsplit_transfers_ownership_without_erasing_merged_bytes() {
 }
 
 #[test]
+fn truncating_bytes_to_zero_releases_and_erases_its_last_allocation() {
+    // Vec with spare capacity (shared), exact Vec (promotable) and a frozen
+    // BytesMut, each with and without an earlier clone.
+    for kind in 0..3 {
+        for cloned in [false, true] {
+            let (mut bytes, released) = match kind {
+                0 => {
+                    let mut value = Vec::with_capacity(64);
+                    value.extend_from_slice(b"private-prefix-public-tail");
+                    let released = watch(value.as_ptr());
+                    (Bytes::from(value), released)
+                }
+                1 => {
+                    let value = Vec::from(&b"private-prefix-public-tail"[..]);
+                    let released = watch(value.as_ptr());
+                    (Bytes::from(value), released)
+                }
+                _ => {
+                    let value = buffer();
+                    let released = watch(value.as_ptr());
+                    (value.freeze(), released)
+                }
+            };
+            if cloned {
+                drop(bytes.clone());
+            }
+            bytes.truncate(0);
+            assert!(bytes.is_empty());
+            // The empty view no longer holds the allocation: it is erased and
+            // released now, not when the view is dropped.
+            released.assert_zeroized();
+            drop(bytes);
+        }
+    }
+}
+
+#[test]
+fn extending_from_an_iterator_erases_each_retired_allocation() {
+    // An exact size hint reserves once and writes in place; without one the
+    // spare capacity fills first and then grows one byte at a time.
+    for exact in [true, false] {
+        let mut bytes = buffer();
+        let released = watch(bytes.as_ptr());
+        let source = core::iter::repeat(b'x').take(100);
+        if exact {
+            bytes.extend(source);
+        } else {
+            bytes.extend(source.filter(|_| true));
+        }
+        assert_eq!(&bytes[..26], b"private-prefix-public-tail");
+        assert_eq!(bytes.len(), 126);
+        assert!(bytes[26..].iter().all(|byte| *byte == b'x'));
+        released.assert_zeroized();
+    }
+}
+
+#[test]
 fn static_and_custom_owners_remain_untouched() {
     let bytes = Bytes::from_static(b"caller-owned");
     drop(bytes.clone());
