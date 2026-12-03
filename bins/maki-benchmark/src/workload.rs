@@ -55,7 +55,8 @@ pub struct Measurements {
     pub writes_without_flush: Latencies,
     pub reads_during_flush: Latencies,
     pub reads_without_flush: Latencies,
-    pub elapsed: Duration,
+    /// The write phase, or the whole workload in mixed mode. Every
+    /// measured FLUSH falls in this interval: phased reads issue none.
     pub write_elapsed: Duration,
     pub read_elapsed: Duration,
     pub final_flush_us: f64,
@@ -710,7 +711,6 @@ async fn measure(
         }
     }
     .await;
-    let elapsed = began.elapsed();
     let _ = stop.send(());
     monitor
         .await
@@ -756,7 +756,6 @@ async fn measure(
         writes_without_flush,
         reads_during_flush,
         reads_without_flush,
-        elapsed,
         write_elapsed,
         read_elapsed,
         final_flush_us,
