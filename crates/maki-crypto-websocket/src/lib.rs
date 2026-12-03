@@ -60,6 +60,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
+use maki_crypto::remote::OTHER_FAMILY_DELAY;
 use maki_crypto::{
     CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit,
     SecretBuffer,
@@ -324,22 +325,17 @@ impl Dialer for SystemDialer {
     }
 }
 
-/// How long the first address family has before the other one starts, as
-/// in the gRPC transport's connector (hyper-util's default), unless the
-/// deadline is nearer (`dial_addresses`).
-const OTHER_FAMILY_DELAY: Duration = Duration::from_millis(300);
-
 /// Dial the resolved `addresses`, racing the two families as hyper-util's
 /// connector does for the gRPC transport. The family of the first address
-/// goes first, the other family starts `OTHER_FAMILY_DELAY` later, or once
-/// half of what is left of `deadline` has passed if that is sooner, or at
-/// once when the first family has failed outright, and each family's
-/// addresses are dialed in turn (`dial_in_turn`). Unlike that connector,
-/// which waits the 300 ms whatever its timeout, gives every address a fixed
-/// `timeout / n` and keeps a family's first error, the other family always
-/// has at least half of what is left, a family shares out what is left of
-/// `deadline`, its last address has the rest, and the last error is
-/// returned. The first stream that connects wins; the other family's
+/// goes first, the other family starts [`OTHER_FAMILY_DELAY`] later
+/// (hyper-util's delay), or once half of what is left of `deadline` has
+/// passed if that is sooner, or at once when the first family has failed
+/// outright, and each family's addresses are dialed in turn (`dial_in_turn`).
+/// Unlike that connector, which waits the 300 ms whatever its timeout, gives
+/// every address a fixed `timeout / n` and keeps a family's first error, the
+/// other family always has at least half of what is left, a family shares out
+/// what is left of `deadline`, its last address has the rest, and the last
+/// error is returned. The first stream that connects wins; the other family's
 /// attempt is dropped, which closes its socket. Only the TCP connect is
 /// raced: TLS and the upgrade run on the stream that won, and their failure
 /// is never retried at another address.
@@ -550,27 +546,12 @@ fn tls_failure() -> CryptoError {
 }
 
 /// Whether a rustls error that fails the endpoint is in `error`'s chain
-/// (`tls_trust::is_endpoint_tls_failure`: not a write refused at the TLS 1.2
-/// record limit, which ends only its connection). The TLS stream reports one
-/// inside an `io::Error`, whose `source()` skips it (it forwards to the
-/// inner error's own source), so each I/O error's inner error is inspected
-/// too. An error's text never decides.
+/// (`tls_trust::endpoint_tls_error`: not a write refused at the TLS 1.2
+/// record limit, which ends only its connection, and looked for inside each
+/// `io::Error` too, which is how the TLS stream reports one). An error's
+/// text never decides.
 fn holds_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if error
-            .downcast_ref::<rustls::Error>()
-            .is_some_and(maki_crypto::tls_trust::is_endpoint_tls_failure)
-        {
-            return true;
-        }
-        cause = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .map(|inner| inner as &(dyn std::error::Error + 'static))
-            .or_else(|| error.source());
-    }
-    false
+    maki_crypto::tls_trust::endpoint_tls_error(error).is_some()
 }
 
 /// The roots this transport trusts: the host's trust store, the compiled-in
@@ -637,16 +618,7 @@ impl WsCryptoProvider {
 
         let roots = trusted_roots(tls)?;
 
-        // Preserve an embedder's explicit choice; otherwise use the same ring
-        // backend selected by this crate without installing process state.
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|error| format!("bad TLS protocol configuration: {error}"))?
-            .with_root_certificates(roots);
-        let config = match (&tls.client_cert_pem, &tls.client_key_pem) {
+        let identity = match (&tls.client_cert_pem, &tls.client_key_pem) {
             (Some(cert_pem), Some(key_pem)) => {
                 let certificates = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem)
                     .collect::<Result<Vec<_>, _>>()
@@ -656,13 +628,15 @@ impl WsCryptoProvider {
                 }
                 let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.expose())
                     .map_err(|error| format!("bad client private key: {error}"))?;
-                builder
-                    .with_client_auth_cert(certificates, key)
-                    .map_err(|error| format!("bad client identity: {error}"))?
+                Some((certificates, key))
             }
-            (None, None) => builder.with_no_client_auth(),
+            (None, None) => None,
             _ => unreachable!("certificate/key pairing checked above"),
         };
+        // An embedder's installed crypto provider, else ring, without
+        // installing process state (`tls_trust::client_config`).
+        let config = maki_crypto::tls_trust::client_config(roots, identity)
+            .map_err(|error| error.to_string())?;
         Ok(Some(Connector::Rustls(Arc::new(config))))
     }
 
@@ -726,11 +700,7 @@ impl WsCryptoProvider {
             let uri = request.uri();
             let host = uri.host().ok_or(Error::Url(UrlError::NoHostName))?;
             // An IPv6 literal without its brackets, as the resolver takes it.
-            let host = host
-                .strip_prefix('[')
-                .and_then(|host| host.strip_suffix(']'))
-                .unwrap_or(host)
-                .to_owned();
+            let host = maki_crypto::remote::unbracketed_host(host).to_owned();
             let port = uri
                 .port_u16()
                 .or(match uri.scheme_str() {
@@ -1082,6 +1052,13 @@ impl WsCryptoProvider {
             // token (from our own protocol) selects the error, and the message
             // is a fixed description — no remote text (MAKI-016 / FUP-006).
             let class = error.get("class").and_then(|c| c.as_str()).unwrap_or("");
+            // The error a `reason` token names, the same in every transport.
+            let reason = |error: &Value| {
+                error
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .and_then(|reason| maki_crypto::remote::refusal_reason(reason.as_bytes()))
+            };
             return Err(match class {
                 "throttled" => {
                     CryptoError::Throttled("remote crypto provider signalled throttling".into())
@@ -1092,24 +1069,15 @@ impl WsCryptoProvider {
                 "bad-request" => CryptoError::NonRetryableRequest(
                     "remote crypto provider rejected the request".into(),
                 ),
-                "integrity" => match error.get("reason").and_then(Value::as_str) {
-                    Some("auth-tag-mismatch") => CryptoError::Integrity(
-                        "remote crypto provider rejected the authentication tag".into(),
-                    ),
-                    Some("context-mismatch") => CryptoError::Integrity(
-                        "remote crypto provider rejected the crypto context".into(),
-                    ),
+                // Each class takes only its own tokens.
+                "integrity" => match reason(error) {
+                    Some(error @ CryptoError::Integrity(_)) => error,
                     _ => CryptoError::Contract(
                         "remote crypto provider returned an unrecognized integrity reason".into(),
                     ),
                 },
-                "unsupported-context" => match error.get("reason").and_then(Value::as_str) {
-                    Some("unsupported-format-version") => {
-                        CryptoError::UnsupportedContext(maki_crypto::ContextField::FormatVersion)
-                    }
-                    Some("unsupported-compatibility-id") => {
-                        CryptoError::UnsupportedContext(maki_crypto::ContextField::CompatibilityId)
-                    }
+                "unsupported-context" => match reason(error) {
+                    Some(error @ CryptoError::UnsupportedContext(_)) => error,
                     _ => CryptoError::Contract(
                         "remote crypto provider returned an unrecognized context refusal".into(),
                     ),

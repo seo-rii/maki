@@ -489,7 +489,13 @@ the host's trust store, the public roots compiled into the binary and the
 configured `ca_file` ([configuration](configuration.md#providers)). WSS and
 gRPC configuration resolves client keys through the same credential router as
 HTTP. Explicit TLS settings cannot be applied to a plaintext endpoint, and
-certificate failures never downgrade the connection.
+certificate failures never downgrade the connection. The rules the
+transports share beyond their wire formats live in `maki_crypto` once: the
+walk that finds a typed rustls error in a failure, looking inside every
+`io::Error` (`tls_trust::endpoint_tls_error`), the rustls client
+configuration HTTP and WebSocket build (`tls_trust::client_config`), the
+refusal reason tokens (`remote::refusal_reason`) and the delay before the
+other address family is dialed (`remote::OTHER_FAMILY_DELAY`).
 
 Provider errors are classified as throttled, retryable, endpoint-fatal,
 request-fatal, or provider-fatal. Only eligible failures enter bounded full-

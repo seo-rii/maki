@@ -38,6 +38,7 @@ use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Identity};
 use zeroize::Zeroize;
 
+use maki_crypto::remote::{unbracketed_host, OTHER_FAMILY_DELAY};
 use maki_crypto::{
     CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, ErrorClass,
     PlaintextUnit, SecretBuffer,
@@ -138,22 +139,7 @@ pub fn map_status(status: &tonic::Status) -> CryptoError {
     if status.code() == Code::FailedPrecondition {
         let mut reasons = status.metadata().get_all("maki-crypto-error").iter();
         if let (Some(reason), None) = (reasons.next(), reasons.next()) {
-            let error = match reason.as_encoded_bytes() {
-                b"auth-tag-mismatch" => Some(CryptoError::Integrity(
-                    "remote crypto provider rejected the authentication tag".into(),
-                )),
-                b"context-mismatch" => Some(CryptoError::Integrity(
-                    "remote crypto provider rejected the crypto context".into(),
-                )),
-                b"unsupported-format-version" => Some(CryptoError::UnsupportedContext(
-                    maki_crypto::ContextField::FormatVersion,
-                )),
-                b"unsupported-compatibility-id" => Some(CryptoError::UnsupportedContext(
-                    maki_crypto::ContextField::CompatibilityId,
-                )),
-                _ => None,
-            };
-            if let Some(error) = error {
+            if let Some(error) = maki_crypto::remote::refusal_reason(reason.as_encoded_bytes()) {
                 return error;
             }
         }
@@ -676,17 +662,14 @@ mod receive_contract_tests {
 /// many RPC timeouts (BUG-115).
 const CONNECT_BOUND_RPC_TIMEOUTS: u32 = 4;
 
-/// hyper-util's delay before its connector dials the other address family,
-/// which tonic's own connector keeps.
-const OTHER_FAMILY_DELAY: Duration = Duration::from_millis(300);
-
-/// The connector's delay before it dials the other address family: 300 ms,
-/// or half the RPC `timeout` when that is shorter, the WebSocket
+/// The connector's delay before it dials the other address family:
+/// hyper-util's 300 ms ([`OTHER_FAMILY_DELAY`]), which tonic's own connector
+/// keeps, or half the RPC `timeout` when that is shorter, the WebSocket
 /// transport's rule, which halves what is left when its dial begins.
 /// hyper-util takes one delay for every connect, set when the provider is
 /// built. The connection worker starts with the call that needs it, so the
-/// delay is half of that call's whole `timeout`, and the other family has
-/// the other half, less the time the name took to resolve.
+/// delay is half of that call's whole `timeout`, and the other family has the
+/// other half, less the time the name took to resolve.
 fn other_family_delay(timeout: Duration) -> Duration {
     OTHER_FAMILY_DELAY.min(timeout / 2)
 }
@@ -856,19 +839,10 @@ fn trusted_roots(tls: &GrpcTlsConfig) -> Result<rustls::RootCertStore, CryptoErr
         .map_err(|error| fatal(error.to_string()))
 }
 
-/// A URI host without the brackets that enclose an IPv6 literal.
-fn unbracketed(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
+/// The URI host's loopback check of configuration validation, for a host
+/// that may still carry an IPv6 literal's brackets.
 fn is_loopback_host(host: &str) -> bool {
-    let host = unbracketed(host);
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    maki_format::config::is_loopback_host(unbracketed_host(host))
 }
 
 impl GrpcCryptoProvider {
@@ -931,7 +905,7 @@ impl GrpcCryptoProvider {
                 let server_name = endpoint
                     .uri()
                     .host()
-                    .map(unbracketed)
+                    .map(unbracketed_host)
                     .ok_or_else(|| fatal("gRPC endpoint URL has no host"))?
                     .to_owned();
                 let mut config = ClientTlsConfig::new()
