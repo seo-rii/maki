@@ -1388,8 +1388,13 @@ async fn dispatch_endpoint_set(
     })
     .await
     .map_err(|e| DaemonError::Unsupported(format!("canary storage worker failed: {e}")))??;
-    // The set excludes the candidate for good when this validation fails
-    // with `ProviderFatal` or `UnsupportedContext` (`EndpointValidator`).
+    // The set runs this validation for an endpoint quarantined at attach and
+    // again for one whose circuit opened, which may have come back as
+    // another backend; with no other validated endpoint admitting requests
+    // the latter is its own reference, so the canary decrypt below is what
+    // tells its key. The set excludes the candidate for good when this
+    // validation fails with `ProviderFatal` or `UnsupportedContext`
+    // (`EndpointValidator`).
     // `reference` and `candidate` are the set's validation views, which
     // relabel every failure an endpoint returns that proves nothing, so the
     // checks below reach such a verdict only from the candidate's own
@@ -1445,8 +1450,7 @@ async fn dispatch_endpoint_set(
                         // failed exchange and is validated again later.
                         maki_crypto::CryptoError::Integrity(reason) => {
                             maki_crypto::CryptoError::ProviderFatal(format!(
-                                "quarantined endpoint does not match the volume key canary: \
-                                 {reason}"
+                                "endpoint does not match the volume key canary: {reason}"
                             ))
                         }
                         other => other,
@@ -1455,7 +1459,7 @@ async fn dispatch_endpoint_set(
                     != maki_format::canary::canary_plaintext(&context.volume_uuid, unit)
                 {
                     return Err(maki_crypto::CryptoError::ProviderFatal(
-                        "quarantined endpoint does not match the volume key canary".into(),
+                        "endpoint does not match the volume key canary".into(),
                     ));
                 }
             }

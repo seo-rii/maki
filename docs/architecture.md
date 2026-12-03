@@ -398,8 +398,13 @@ it for the life of the set; an inconclusive validation (a failed exchange,
 such as a timeout, a truncated reply or a request refused without an
 integrity failure) is retried with the circuit breaker's
 doubling open interval, and the endpoint serves only after a validation
-succeeds in full. Each admitted call owns a circuit-breaker permit for its
-generation. Completion, operation deadline, cancellation, request/provider
+succeeds in full. In a set with a validator, as the daemon's, an endpoint
+whose circuit opened is validated again the same way before it serves: the
+breaker counts its openings and an endpoint serves only while that count is
+the one its last validation started at. Without a validated, admitting peer
+(every circuit open, or a lone endpoint) it is its own reference, and the
+daemon's validator then rests on the self-test and the key canary. Each
+admitted call owns a circuit-breaker permit for its generation. Completion, operation deadline, cancellation, request/provider
 errors, and retry-budget refusal all release a HalfOpen probe slot; outcomes
 that are not endpoint failures do not advance the failure count. A stale
 permit cannot affect a later breaker generation. Abandoning an RPC also
@@ -458,8 +463,8 @@ request fails over to another endpoint, so a misrouted endpoint cannot absorb
 most traffic. An operation is never sent again to an endpoint that broke the
 contract for it. The violation is reported at once only when every validated
 endpoint has broken the contract for that operation (a single endpoint
-included; quarantined endpoints do not count). While another validated
-endpoint remains, even one that failed transiently or whose circuit is
+included; quarantined and excluded endpoints do not count). While another
+validated endpoint remains, even one that failed transiently or whose circuit is
 cooling, the operation stays in the normal backoff loop whatever order the
 endpoints were tried in: under `stall` it stays pending, and under
 `bounded-error` it ends at `max_operation_time`. Retry budgets, circuit

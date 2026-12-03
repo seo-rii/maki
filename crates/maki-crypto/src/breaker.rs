@@ -147,7 +147,9 @@ impl CircuitBreaker {
         self.inner.lock().state
     }
 
-    /// How many times the circuit has opened since it was created.
+    /// How many times the circuit has opened since it was created. An
+    /// endpoint set compares it with the count its last validation of the
+    /// endpoint covered.
     pub(crate) fn times_opened(&self) -> u64 {
         self.inner.lock().opened
     }

@@ -539,6 +539,14 @@ Consequences for operations:
   to a workload. If the wrong key was used on an empty volume, delete and
   recreate the volume rather than trying to re-bind it.
 - Key rotation is a migration (new volume, copy data), not a config change.
+- A remote endpoint that returns from an outage (its circuit opened) checks
+  the canary again, with its self-test and, when a validated peer serves,
+  the cross-endpoint check, before it takes a volume request; one that came
+  back with another key is excluded until the daemon restarts, and with no
+  endpoint left the volume's requests fail. A provider that changes its key
+  while its circuit stays closed is caught only at the next attach, after
+  writes it acknowledged under that key: change a provider's key only with
+  the volume detached.
 - A volume written before canaries existed is bound on its next attach after
   one existing unit is decrypted with an integrity-capable provider
   (`local-aes-gcm-siv`, or a remote provider declaring integrity). Such a
