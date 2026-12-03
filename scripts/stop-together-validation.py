@@ -176,7 +176,7 @@ def journal_times(name, started, run, sleep):
         entries.sort(key=lambda found: found[0])
         begun = next(((at, item) for at, item in entries if item.get("MESSAGE_ID") == STOPPING),
                      None)
-        if begun is None:
+        if begun is None or not begun[1].get("JOB_ID"):
             continue
         ended = next(((at, item) for at, item in entries
                       if at >= begun[0] and item.get("MESSAGE_ID") == STOPPED

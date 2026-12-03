@@ -126,7 +126,9 @@ class DocumentedVolumes(unittest.TestCase):
                          "exit-code")
         # Without a stop job begun and finished after the request there are
         # no times, also once the journal has been looked at again.
-        for entries in ((), (entry(unit, 50.0, STOPPING, JOB_ID=7),
+        for entries in ((), (entry(unit, 100.25, STOPPING),
+                             entry(unit, 110.5, STOPPED, JOB_RESULT="done")),
+                        (entry(unit, 50.0, STOPPING, JOB_ID=7),
                              entry(unit, 50.5, STOPPED, JOB_ID=7, JOB_RESULT="done")),
                         (entry(unit, 100.25, STOPPING, JOB_ID=42),),
                         (entry(unit, 100.25, STOPPING, JOB_ID=42),
