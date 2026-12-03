@@ -17,13 +17,38 @@ pub(crate) mod private {
 
 /// A local or remote cryptographic provider.
 ///
-/// Contract (validated by the caller — see `validate_encrypt_result` and
-/// `validate_decrypt_result` in `checked.rs`, applied by `CheckedProvider`):
+/// Contract (SPEC §44; validated by the caller — see `validate_encrypt_result`
+/// and `validate_decrypt_result` in `checked.rs`, applied by `CheckedProvider`
+/// on every call and by the attach self-test in `selftest.rs` to each of its
+/// batches). A result that breaks it is `CryptoError::Contract`: it is never
+/// retried against the endpoint that sent it, it charges that endpoint's
+/// breaker in an `EndpointSet`, and during the attach self-test it refuses the
+/// attach (see "Provider error signals" in `docs/configuration.md`).
 /// - the result vector has exactly one entry per input item,
 /// - in the same order, with matching `unit_index`,
-/// - ciphertext never exceeds `capabilities().max_ciphertext_size`,
+/// - each ciphertext is non-empty (`validate_encrypt_result`),
+/// - ciphertext never exceeds `capabilities().max_ciphertext_size`
+///   (`validate_encrypt_result`),
+/// - no ciphertext contains its unit's plaintext anywhere, whether exactly,
+///   behind a nonce, before a tag or both (`validate_encrypt_result`): a
+///   provider must encrypt, so an integrity-only or framing-only profile,
+///   which carries the plaintext through, is a violation, not a weaker mode,
+/// - each decrypted unit is one of `capabilities().supported_plaintext_sizes`
+///   (`validate_decrypt_result`) and, under `CheckedProvider::pinned`, which
+///   the engine and the daemon's attach checks wrap every stack in, exactly
+///   the volume's unit size (`CheckedProvider`'s decrypt check), so a
+///   decrypt returns the length that was encrypted,
 /// - a decrypt of corrupted ciphertext returns `CryptoError::Integrity`
 ///   (or another error) — never fabricated plaintext.
+///
+/// `capabilities().batch` bounds every call in plaintext terms, both ways:
+/// `max_items` counts units and `max_bytes` counts plaintext unit bytes, for
+/// a decrypt batch too, where each item counts as the plaintext unit size it
+/// decrypts to rather than its ciphertext length (the attach self-test's
+/// batching and the `BatchScheduler`/`EndpointSet` chunking count it so). A
+/// provider can therefore receive a decrypt batch whose ciphertext totals
+/// more than `max_bytes`: up to `max_items` units of at most
+/// `max_ciphertext_size` each.
 #[async_trait]
 pub trait CryptoProvider: Send + Sync {
     /// Only report a completed scan when each returned ciphertext was checked
