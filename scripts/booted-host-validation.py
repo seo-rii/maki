@@ -404,8 +404,20 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     (seed / "meta-data").write_text(meta_data(guest), encoding="utf-8")
     checked(["genisoimage", "-quiet", "-output", work / "seed.iso", "-volid", "cidata",
              "-joliet", "-rock", seed / "user-data", seed / "meta-data"], timeout=remaining())
-    # A copy-on-write layer: the downloaded image is never written.
-    checked(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", image,
+    # Pin the private backing file used throughout the run. The shared cache
+    # entry can be replaced between fetch and boot, or while the VM is alive.
+    base = work / "base.qcow2"
+    digest = hashlib.new(guest.algorithm)
+    with image.open("rb") as source, base.open("wb") as destination:
+        while chunk := source.read(1024 * 1024):
+            remaining()
+            destination.write(chunk)
+            digest.update(chunk)
+    if digest.hexdigest() != guest.digest:
+        base.unlink()
+        raise SystemExit(f"{image} differs from its pinned digest")
+    # A copy-on-write layer: the verified base is never written.
+    checked(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base.resolve(),
              work / "disk.qcow2", disk_size], timeout=remaining())
     state = {"guest": guest.name, "image": guest.image, "port": port, "accel": accel,
              "cpus": cpus, "memory_mib": memory, "disk": disk_size}
