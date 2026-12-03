@@ -286,6 +286,10 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
             hashes[name] = sha256(target)
             if hashes[name] != expected:
                 fail(f"{source} changed after checksum verification")
+        fields = output_of(["dpkg-deb", "--show", "--showformat=${Package}\\n${Version}\\n${Architecture}\\n",
+                            str(output / names["deb"])]).splitlines()
+        if fields != ["maki", package_version, deb_architecture]:
+            fail(f"Debian package header {fields!r} does not match maki {package_version} {deb_architecture}")
         sums = output / "SHA256SUMS"
         with sums.open("x", encoding="utf-8") as listing:
             rollback.callback(sums.unlink)
