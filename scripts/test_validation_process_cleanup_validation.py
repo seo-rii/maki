@@ -105,6 +105,74 @@ else:
                 self.assertFalse(report["passed"])
                 self.assertIn("SIGTERM", report["error"])
 
+    def test_sigterm_removes_the_cgroup_container_and_publishes_failure(self):
+        # Killing the Docker CLI does not stop its container: a stopped
+        # campaign must remove the container itself before it exits.
+        tools = self.root / "bin"
+        tools.mkdir()
+        containers = self.root / "containers.json"
+        commands = self.root / "docker.log"
+        marker = self.root / "docker-start.pid"
+        docker = tools / "docker"
+        docker.write_text(f"""#!{sys.executable}
+import json, os, signal, sys, time
+from pathlib import Path
+arguments = sys.argv[1:]
+with open({str(commands)!r}, "a") as log:
+    log.write(json.dumps(arguments) + "\\n")
+path = Path({str(containers)!r})
+owned = json.loads(path.read_text()) if path.exists() else {{}}
+verb = arguments[0]
+if verb == "info":
+    print(json.dumps({{"CgroupVersion": "2", "MemoryLimit": True, "SwapLimit": True,
+                      "CpuCfsQuota": True, "PidsLimit": True, "ServerVersion": "fake"}}))
+elif verb == "image":
+    print("sha256:" + "0" * 64)
+elif verb == "create":
+    owned[arguments[arguments.index("--name") + 1]] = {{"Running": False}}
+elif verb == "start":
+    owned[arguments[-1]]["Running"] = True
+    path.write_text(json.dumps(owned))
+    Path({str(marker)!r}).write_text(str(os.getpid()))
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(60)
+elif verb == "inspect":
+    print(json.dumps({{"Running": owned[arguments[-1]]["Running"], "Paused": False,
+                      "ExitCode": 137, "OOMKilled": False, "Pid": 0}}))
+elif verb == "kill":
+    owned[arguments[-1]]["Running"] = False
+elif verb == "rm":
+    del owned[arguments[-1]]
+elif verb == "ps":
+    print("\\n".join(owned))
+elif verb not in ("wait", "logs"):
+    sys.exit("unexpected docker command")
+path.write_text(json.dumps(owned))
+""")
+        docker.chmod(0o700)
+
+        def stop_fake_cli():
+            try:
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+
+        self.addCleanup(stop_fake_cli)
+        output = self.root / "cgroup"
+        script = Path(__file__).with_name("cgroup-validation.py")
+        environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ.get('PATH', '')}")
+        result = subprocess.run([sys.executable, "-B", script, "--image", "fixture", "--output", output],
+                                capture_output=True, timeout=10, env=environment)
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+        self.assertEqual(json.loads(containers.read_text()), {}, "the started container was left behind")
+        verbs = [json.loads(line)[0] for line in commands.read_text().splitlines()]
+        self.assertEqual(verbs[verbs.index("start"):], ["start", "inspect", "kill", "wait", "logs", "rm"])
+        report = json.loads((output / "results.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertIn("SIGTERM", report["error"])
+
     def test_event_received_after_deadline_is_rejected(self):
         token = "a" * 32
         for name, (module, runner) in self.runners.items():
