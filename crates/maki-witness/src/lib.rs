@@ -422,14 +422,21 @@ impl Rpc for Client {
 /// Serialize state transactions under the store's exclusive process lease.
 /// Parsing precedes the lock; poison makes all subsequent calls fail closed.
 pub fn state_handler(store: StateStore) -> Arc<Handler> {
+    let handler = record_handler(store);
+    Arc::new(move |role, bytes| {
+        serde_json::to_value(handler(role, bytes)?).map_err(|_| corrupt("invalid witness state"))
+    })
+}
+
+/// Return native records for direct serialization by the server.
+pub fn record_handler(store: StateStore) -> Arc<Handler<Record>> {
     let store = Mutex::new(store);
     Arc::new(move |role, request| {
         let request = operation(request)?;
         let mut store = store
             .lock()
             .map_err(|_| io::Error::other("witness store poisoned"))?;
-        let record = store.handle(role, &request)?;
-        serde_json::to_value(record).map_err(|_| corrupt("invalid witness state"))
+        store.handle(role, &request)
     })
 }
 
@@ -586,7 +593,7 @@ fn alert_error(alert: rustls::AlertDescription, finished_full_handshake: bool) -
 
 /// Request bytes borrow guarded frame storage; parse capabilities directly into
 /// their zeroizing type, never through an ordinary `serde_json::Value` tree.
-pub type Handler = dyn Fn(Role, &[u8]) -> io::Result<serde_json::Value> + Send + Sync;
+pub type Handler<R = serde_json::Value> = dyn Fn(Role, &[u8]) -> io::Result<R> + Send + Sync;
 
 pub struct Server {
     config: Arc<rustls::ServerConfig>,
@@ -857,12 +864,12 @@ impl Server {
     /// `PermissionDenied`, a final answer. Closing the connection instead
     /// looks to the client like an outage: failover would try the next
     /// frontend and a remote session would keep running.
-    fn respond(
+    fn respond<R: Serialize>(
         &self,
         mut tls: ServerStream,
         role: Option<Role>,
         deadline: Instant,
-        handler: &Handler,
+        handler: &Handler<R>,
     ) -> io::Result<()> {
         let frame = read_frame(&mut tls)?;
         let request = parse_request(&frame)?;
@@ -902,6 +909,15 @@ impl Server {
     /// the allow-list does not name never takes a worker: its one request is
     /// read and denied while it holds only its handshake slot.
     pub fn serve(self: Arc<Self>, listener: TcpListener, handler: Arc<Handler>) -> io::Result<()> {
+        self.serve_with(listener, handler)
+    }
+
+    /// Serialize typed handler responses directly into the wire envelope.
+    pub fn serve_with<R: Serialize + 'static>(
+        self: Arc<Self>,
+        listener: TcpListener,
+        handler: Arc<Handler<R>>,
+    ) -> io::Result<()> {
         let handshakes = Arc::new(Handshakes::new(self.max_connections));
         self.serve_incoming(listener.incoming(), handler, handshakes, |task| {
             std::thread::Builder::new()
@@ -911,10 +927,10 @@ impl Server {
         })
     }
 
-    fn serve_incoming(
+    fn serve_incoming<R: Serialize + 'static>(
         self: Arc<Self>,
         incoming: impl IntoIterator<Item = io::Result<TcpStream>>,
-        handler: Arc<Handler>,
+        handler: Arc<Handler<R>>,
         handshakes: Arc<Handshakes>,
         mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> io::Result<()>,
     ) -> io::Result<()> {
