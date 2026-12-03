@@ -124,7 +124,7 @@ fn prefixed_units_recover_the_logical_working_set_after_a_resize() {
         data
     };
     for unit in 0..4 {
-        cache.put_read_unit(unit, 1, padded(unit as u8), cache.invalidation_mark());
+        cache.put_read_unit(unit, 1, padded(unit as u8));
     }
     let held = cache.get(0, 1).unwrap();
     assert_eq!(held.capacity(), 72);
@@ -134,7 +134,7 @@ fn prefixed_units_recover_the_logical_working_set_after_a_resize() {
     for _ in 0..3 {
         for unit in 0..4 {
             if cache.get(unit, 1).is_none() {
-                cache.put_read_unit(unit, 1, padded(unit as u8), cache.invalidation_mark());
+                cache.put_read_unit(unit, 1, padded(unit as u8));
             }
             assert!(cache.stats().bytes <= 256);
         }
@@ -153,7 +153,7 @@ fn fixed_units_with_large_provider_allocations_stay_within_the_active_limit() {
     for (unit, capacity) in [65, 91, 4096, 73].into_iter().enumerate() {
         let mut data = SecretBuffer::with_capacity(capacity).unwrap();
         data.try_extend_from_slice(&[unit as u8; 64]).unwrap();
-        cache.put_read_unit(unit as u64, 1, data, cache.invalidation_mark());
+        cache.put_read_unit(unit as u64, 1, data);
         assert!(cache.stats().bytes <= 270);
     }
     for unit in 0..4 {
@@ -162,7 +162,7 @@ fn fixed_units_with_large_provider_allocations_stay_within_the_active_limit() {
     assert_eq!(cache.get(2, 1).unwrap().capacity(), 64);
 
     cache.set_max_bytes(63);
-    cache.put_read_unit(0, 2, buf(5, 64), cache.invalidation_mark());
+    cache.put_read_unit(0, 2, buf(5, 64));
     assert_eq!(cache.stats().entries, 0);
 }
 

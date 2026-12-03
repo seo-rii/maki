@@ -19,7 +19,7 @@
 //! caches the result afterwards. A write of the unit in between removes the
 //! unit's entry, so the late insertion finds nothing newer to defer to.
 //! The reader therefore takes an [`InvalidationMark`] with its snapshot and
-//! passes it to [`VersionedLruCache::put_read_unit`], which refuses a unit
+//! passes it to [`VersionedLruCache::put_read_unit_since`], which refuses a unit
 //! invalidated since. Otherwise the dead version's plaintext stayed cached,
 //! where no lookup can hit it, until LRU pressure removed it.
 
@@ -231,6 +231,11 @@ impl Inner {
     }
 
     fn clear(&mut self) {
+        // No pending read may repopulate a cleared or disabled cache.
+        self.invalidations += 1;
+        self.forgotten = self.invalidations;
+        self.recent_invalidations.clear();
+        self.last_invalidated.clear();
         self.map.clear();
         self.recency.clear();
         self.padded_units.clear();
@@ -277,13 +282,20 @@ impl VersionedLruCache {
         self.insert(unit, write_sequence, data, None);
     }
 
+    /// Insert a fixed-size unit whose version is current at the time of the call.
+    /// Readers that release their snapshot lock before decrypting should take an
+    /// invalidation mark with the snapshot and use [`Self::put_read_unit_since`].
+    pub fn put_read_unit(&self, unit: u64, write_sequence: u64, data: SecretBuffer) {
+        self.put_read_unit_since(unit, write_sequence, data, self.invalidation_mark());
+    }
+
     /// Cache one fixed-size volume unit that a reader decrypted from the
     /// version it saw at `observed`. Nothing is cached when the unit was
     /// invalidated since (its version is dead, and an entry for it could
     /// never hit), or when more invalidations than the cache remembers
     /// happened since. Spare capacity in provider buffers may be released to
     /// preserve the number of logical units that fit.
-    pub fn put_read_unit(
+    pub fn put_read_unit_since(
         &self,
         unit: u64,
         write_sequence: u64,
@@ -390,14 +402,14 @@ impl VersionedLruCache {
     }
 
     /// Remove a unit (write path invalidation), and refuse a read of an
-    /// earlier version that finishes later ([`Self::put_read_unit`]).
+    /// earlier version that finishes later ([`Self::put_read_unit_since`]).
     pub fn invalidate(&self, unit: u64) {
         let mut inner = self.inner.lock();
         inner.remove(unit);
         inner.note_invalidation(unit);
     }
 
-    /// The invalidations so far, for a later [`Self::put_read_unit`].
+    /// The invalidations so far, for a later [`Self::put_read_unit_since`].
     pub fn invalidation_mark(&self) -> InvalidationMark {
         InvalidationMark(self.inner.lock().invalidations)
     }

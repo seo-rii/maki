@@ -1144,7 +1144,7 @@ impl Engine {
             if let Some(buf) = plain.remove(&unit) {
                 dst.copy_from_slice(&buf.expose()[from..to]);
                 if let (Some(cache), Some(mark)) = (cache, mark) {
-                    cache.put_read_unit(unit, seqs[&unit], buf, mark);
+                    cache.put_read_unit_since(unit, seqs[&unit], buf, mark);
                 }
             } else if let Some(buf) = cached.remove(&unit) {
                 dst.copy_from_slice(&buf.expose()[from..to]);
@@ -2722,7 +2722,12 @@ fn collect_plaintexts(
                     pt.data.len()
                 ))));
             }
-            out.insert(pt.unit_index, pt.data);
+            if out.insert(pt.unit_index, pt.data).is_some() {
+                return Err(CoreError::Crypto(CryptoError::Contract(format!(
+                    "decrypt returned more than one plaintext for unit {}",
+                    pt.unit_index
+                ))));
+            }
         }
     }
     // A unit absent from the result reads as zeros in the assembly, and a
@@ -2794,6 +2799,15 @@ mod collect_plaintexts_tests {
         assert!(contract_violation(collect_plaintexts(
             &[ct(3), ct(4)],
             vec![vec![pt(3), pt(3)]],
+            16
+        )));
+    }
+
+    #[test]
+    fn duplicate_outputs_fail_even_when_every_requested_unit_is_present() {
+        assert!(contract_violation(collect_plaintexts(
+            &[ct(3), ct(4)],
+            vec![vec![pt(3), pt(4)], vec![pt(3)]],
             16
         )));
     }
