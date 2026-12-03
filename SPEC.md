@@ -2355,7 +2355,12 @@ capacity is returned, a quarantined endpoint is promoted, or the earliest
 OPEN circuit becomes eligible for its next probe. Waiting for those events
 MUST use capacity/validation notifications and the injectable monotonic clock,
 without consuming a half-open probe or holding RPC permits. The oldest capacity waiter is served first; cancellation
-releases its queue position. Both count and byte budgets are held only for the
+releases its queue position. A waiter whose candidates exclude a validated
+endpoint (a failover after a failed RPC, or an operation leaving an endpoint
+that broke the contract for it) MUST NOT keep its queue position while no
+candidate can admit it: it waits for the next capacity, validation or
+readiness event outside the queue and then queues again, so waiters that the
+excluded endpoint can serve are not held behind it. Both count and byte budgets are held only for the
 actual RPC, and the breaker is rechecked immediately before dispatch.
 
 # 31. Retry Policy

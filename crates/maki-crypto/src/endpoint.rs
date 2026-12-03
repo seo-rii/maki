@@ -1114,6 +1114,12 @@ impl EndpointSet {
     /// after releases, promotion and the next open-circuit probe deadline.
     /// Tokio's FIFO mutex prevents new callers bypassing
     /// the oldest capacity waiter; cancellation releases its place.
+    ///
+    /// A caller whose candidates exclude a validated endpoint (a failover
+    /// within a pass, or one leaving a peer that broke the contract) waits
+    /// for capacity without its turn and queues again when capacity changes:
+    /// holding the turn would stall every caller behind it that the excluded
+    /// endpoint could serve, while that endpoint is idle.
     async fn admit_endpoint(
         &self,
         excluded: &[Arc<Endpoint>],
@@ -1122,8 +1128,11 @@ impl EndpointSet {
         first_rpc: bool,
     ) -> Result<Option<EndpointAdmission>, Expired> {
         let admit = async {
-            let _turn = self.admission_gate.lock().await;
+            let mut turn = None;
             loop {
+                if turn.is_none() {
+                    turn = Some(self.admission_gate.lock().await);
+                }
                 let changed = self.capacity_changed.notified();
                 tokio::pin!(changed);
                 // Register before inspecting permits to avoid a release
@@ -1132,13 +1141,16 @@ impl EndpointSet {
                 let now = self.clock.now();
                 let mut next_ready: Option<Duration> = None;
                 let mut has_eligible_endpoint = false;
+                let mut narrowed = false;
                 let mut candidates: Vec<_> = self
                     .endpoints
                     .iter()
                     .filter_map(|endpoint| {
-                        if !endpoint.validated.load(Ordering::SeqCst)
-                            || excluded.iter().any(|e| Arc::ptr_eq(e, endpoint))
-                        {
+                        if !endpoint.validated.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        if excluded.iter().any(|e| Arc::ptr_eq(e, endpoint)) {
+                            narrowed = true;
                             return None;
                         }
                         has_eligible_endpoint = true;
@@ -1180,6 +1192,14 @@ impl EndpointSet {
                 // Stay in the FIFO and wake at readiness or capacity return.
                 // After an actual failed RPC, an exhausted pass still returns
                 // above and follows the configured retry backoff.
+                //
+                // A caller that excludes a validated endpoint cannot use
+                // capacity that callers behind it can: wait without the turn
+                // (the notification is already registered, so no release is
+                // missed) and queue again at the tail.
+                if narrowed {
+                    turn = None;
+                }
                 match next_ready {
                     Some(ready) => {
                         tokio::select! {
