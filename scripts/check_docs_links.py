@@ -147,6 +147,7 @@ def document_lines(text):
     block = None
     html_end = None
     in_paragraph = False
+    definition_prefix = []
     for number, line in enumerate(re.split(r"\r\n|[\r\n]", text.removeprefix("\ufeff")), start=1):
         columns = line.expandtabs(4)
         pos = 0
@@ -260,7 +261,24 @@ def document_lines(text):
         # interrupt an open paragraph, including one inside a container.
         if not in_paragraph and CODE_INDENT.match(content):
             continue
-        yield SourceLine(number, content, changed, False, lazy)
+        source = SourceLine(number, content, changed, False, lazy)
+        yield source
+        if not in_paragraph:
+            definition_prefix = [] if content.lstrip().startswith("[") else None
+        if definition_prefix is not None:
+            if in_paragraph and not lazy and SETEXT_UNDERLINE.fullmatch(content):
+                # A setext underline with only link definitions above it has
+                # no heading text. It starts a paragraph of its own.
+                cursor = 0
+                while cursor < len(definition_prefix):
+                    parsed = parse_definition(definition_prefix[cursor].content, definition_prefix, cursor)
+                    if parsed is None:
+                        break
+                    cursor += parsed[0]
+                if definition_prefix and cursor == len(definition_prefix):
+                    definition_prefix = None
+                    continue
+            definition_prefix.append(source)
         in_paragraph = bool(content.strip(" \t") and not ATX_HEADING.match(content)
                             and not THEMATIC_BREAK.match(content)
                             and not (in_paragraph and not lazy and SETEXT_UNDERLINE.match(content)))
