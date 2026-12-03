@@ -1179,8 +1179,8 @@ Enable the workload so its `RequiredBy=` link is installed, then enable and
 start the lifecycle target:
 
 ```bash
-systemctl enable your-workload.service
-systemctl enable --now maki-workload@pg.target
+systemctl enable your-workload.service &&
+  systemctl enable --now maki-workload@pg.target
 ```
 
 Do not enable `maki@pg.service` or `maki-attach@pg.service` directly. A daemon
