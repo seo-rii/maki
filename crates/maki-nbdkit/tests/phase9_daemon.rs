@@ -220,6 +220,7 @@ crypto_compatibility_id = "vendor-profile-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [512]
 max_ciphertext_size = 512
+retry_safe = true
 [crypto.retry]
 initial_delay = "10ms"
 max_delay = "200ms"

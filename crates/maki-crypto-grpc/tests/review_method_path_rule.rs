@@ -66,6 +66,7 @@ crypto_compatibility_id = "method-path-v1"
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
+retry_safe = true
 [crypto.grpc]
 encrypt_path = {}
 [[crypto.grpc.endpoint]]

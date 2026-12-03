@@ -21,10 +21,10 @@ import uuid
 
 try:
     import campaign_io
-    from campaign_io import save_json
+    from campaign_io import check_termination, handle_termination, save_json
 except ModuleNotFoundError:
     from scripts import campaign_io
-    from scripts.campaign_io import save_json
+    from scripts.campaign_io import check_termination, handle_termination, save_json
 
 
 PIDS_LIMIT = "64"
@@ -171,8 +171,59 @@ def client_main(args):
         client.close()
 
 
+_cleanup_depth = 0
+
+
+@contextmanager
+def cleaning_up():
+    # A stop request must not interrupt the cleanup that removes a container:
+    # killing the Docker CLI does not terminate its container.
+    global _cleanup_depth
+    _cleanup_depth += 1
+    try:
+        yield
+    finally:
+        _cleanup_depth -= 1
+
+
+def stop_if_requested():
+    if not _cleanup_depth:
+        check_termination()
+
+
+def wait_for_child(child, timeout):
+    """Wait for a child process, stopping early when the campaign is asked to stop."""
+    until = time.monotonic() + timeout
+    while True:
+        stop_if_requested()
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(child.args, timeout)
+        try:
+            return child.wait(timeout=min(0.1, remaining))
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def run(command, *, timeout=45, check=True):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    stop_if_requested()
+    until = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            while True:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(0.1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    stop_if_requested()
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+    result = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
     if check and result.returncode:
         raise RuntimeError(f"command {command[0:2]} exited {result.returncode}: {result.stderr[-2000:]}")
     return result
@@ -359,13 +410,24 @@ socket = "/case/control.sock"
                                      pass_fds=(descriptor,), stdout=stream, stderr=subprocess.STDOUT)
             sender.close()
             try:
-                receiver.settimeout(30)
-                ensure(receiver.recv(1) == b"C", "client did not connect to the paused server")
+                until = time.monotonic() + 30
+                while True:
+                    stop_if_requested()
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("client did not connect to the paused server in time")
+                    receiver.settimeout(min(0.1, remaining))
+                    try:
+                        connected = receiver.recv(1)
+                        break
+                    except socket.timeout:
+                        pass
+                ensure(connected == b"C", "client did not connect to the paused server")
                 time.sleep(0.5)
                 ensure(child.poll() is None, "paused server unexpectedly completed client")
                 ensure(self.ledger.read_bytes() == before, "paused server produced a durable ACK")
                 run(["docker", "unpause", self.identifier])
-                ensure(child.wait(timeout=120) == 0, "resumed client failed")
+                ensure(wait_for_child(child, 120) == 0, "resumed client failed")
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -380,6 +442,10 @@ socket = "/case/control.sock"
         return state
 
     def remove(self):
+        with cleaning_up():
+            self._remove()
+
+    def _remove(self):
         if self.notify is not None:
             self.notify.close()
             self.notify = None
@@ -525,6 +591,7 @@ def campaign(args):
             record["passed"] = True
             save_json(args.output / "results.json", report)
             print(json.dumps({"scenario": scenario, "passed": True}), flush=True)
+        stop_if_requested()
         report["passed"] = True
     except BaseException as error:
         report["error"] = f"{type(error).__name__}: {error}"
@@ -557,7 +624,8 @@ def main():
     else:
         if not args.image or not args.output or not args.output.is_absolute():
             parser.error("--image and a new absolute --output directory are required")
-        campaign(args)
+        with handle_termination():
+            campaign(args)
 
 
 if __name__ == "__main__":

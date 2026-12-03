@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.check_docs_links import block_lines, broken_links, table_cells
+from scripts.check_docs_links import block_lines, broken_links, private_evidence, table_cells
 
 
 class ShippedDocumentationTables(unittest.TestCase):
@@ -22,6 +22,48 @@ class ShippedDocumentationTables(unittest.TestCase):
                     if rendered is not None:
                         self.assertEqual(len(table_cells(line.content)), len(rendered),
                                          f"{name}:{line.number}: extra table cells are discarded")
+
+
+class PrivateEvidence(unittest.TestCase):
+    """A maintained page states current behaviour, not one host's run logs."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", name], check=True)
+
+    def test_a_maintained_page_may_not_cite_a_private_run_directory(self):
+        self.write("docs/guide.md", "# Guide\n\nEvidence: `~/logs/maki-run-20260920T083655Z/`.\n"
+                   "Logs live under a unique `~/logs/maki-storage-*` directory.\n"
+                   "The run at `/home/someone/logs/run/` passed.\n")
+        self.assertEqual(private_evidence(self.root), [
+            "docs/guide.md:3: a private evidence path belongs in a dated record",
+            "docs/guide.md:5: a private evidence path belongs in a dated record"])
+
+    def test_dated_records_may_cite_them(self):
+        for name in ("docs/qualification/run-2026-09-20.md",
+                     "docs/qualification/historical-reviews/review.md",
+                     "docs/review-remediation.md", "docs/review-followup-2026-10-19.md"):
+            self.write(name, "The run at `/home/someone/logs/maki-run-20260920T083655Z/` passed.\n")
+        self.assertEqual(private_evidence(self.root), [])
+
+    def test_a_page_that_is_not_utf8_is_still_scanned(self):
+        path = self.root / "docs/guide.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"# Guide\n\xff\nThe run at `/home/someone/logs/run/` passed.\n")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", "docs/guide.md"], check=True)
+        self.assertEqual(private_evidence(self.root), [
+            "docs/guide.md:3: a private evidence path belongs in a dated record"])
+
+    def test_the_repository_documents_cite_none(self):
+        self.assertEqual(private_evidence(Path(__file__).resolve().parents[1]), [])
 
 
 class DocumentationLinks(unittest.TestCase):

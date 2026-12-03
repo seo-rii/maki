@@ -43,6 +43,14 @@ same as root or with passwordless `sudo`. A new test that probes its
 privilege must be listed in that script's `ROOT_TARGETS` or classified in
 `scripts/test_root_tests_validation.py`, which fails otherwise.
 
+The script suites under `scripts/` run in CI through
+`scripts/run_python_tests.py`, which fails on any skipped test that its
+`--allow-skip` options do not name. A script test that needs root is allowed
+to skip in the runner user's steps of the `pr` job and named in its step that
+runs script tests as root (`scripts/test_ci_gate_validation.py` holds the two
+lists equal); a test that skips for want of a tool needs the tool installed
+in the job instead.
+
 ## Test-first, always
 
 SPEC §41 applies to every change:
@@ -92,7 +100,10 @@ in-place upgrade between envelopes; say so wherever the change is described.
   `docs/deployment/support-matrix.md`) in the same pull request.
 - External campaign results go into a new dated file under
   `docs/qualification/` and a row in its README; never rewrite an existing
-  report to reflect later fixes.
+  report to reflect later fixes. So do local runs worth recording: a
+  maintained page says what the suites cover and links the record, and the
+  link checker refuses a home-directory path or a dated `~/logs` run
+  directory anywhere under `docs/` but the dated records.
 - Procedures belong in `docs/operations.md` or a getting-started/deployment
   page; keep them copy-pasteable and state what they do not cover.
 - Run `scripts/check_docs_links.py` before pushing.

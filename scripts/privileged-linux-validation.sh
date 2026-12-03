@@ -81,8 +81,10 @@ die() {
     exit 1
 }
 
+# A lost log reader must not end the run's cleanup: finish() ignores SIGPIPE,
+# and a line that can no longer be written is dropped.
 log() {
-    printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*"
+    printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*" || true
 }
 
 pass_count=0
@@ -269,7 +271,10 @@ if [[ -z "$run_dir" ]]; then
     [[ -z "$prebuilt_dir" ]] || child_args+=(--prebuilt "$prebuilt_dir")
     snapshot_runner="$run_dir/source/scripts/privileged-linux-validation.sh"
     if [[ "$background" == false ]]; then
-        exec > >(tee -a "$run_dir/run.log") 2>&1
+        # The terminal's Ctrl-C and timeout's signal reach the whole process
+        # group, this tee too: it ignores them and ends when the worker has
+        # closed its output, so cleanup's lines still reach the log.
+        exec > >(trap '' INT TERM HUP; exec tee -a "$run_dir/run.log") 2>&1
         exec "$snapshot_runner" "${child_args[@]}"
     fi
     nohup "$snapshot_runner" "${child_args[@]}" >"$run_dir/run.log" 2>&1 </dev/null &
@@ -597,6 +602,7 @@ cleanup() {
 finish() {
     local run_rc=$?
     trap - EXIT INT TERM HUP ERR
+    trap '' PIPE
     local cleanup_rc=0
     cleanup || cleanup_rc=$?
     if ((run_rc == 0 && cleanup_rc != 0)); then
