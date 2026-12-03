@@ -180,7 +180,9 @@ fn provider(address: std::net::SocketAddr, cert_pem: Vec<u8>) -> HttpCryptoProvi
             supported_plaintext_sizes: vec![UNIT as u32],
             max_ciphertext_size: UNIT as u32,
             stateless: true,
-            retry_safe: false,
+            // Reuse one connection so writes accumulate against its record limit.
+            // The transport itself never retries this request.
+            retry_safe: true,
             batch: BatchCapability::default(),
             integrity: Capability::Absent,
             context_binding: Capability::Absent,
