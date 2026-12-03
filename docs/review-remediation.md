@@ -3773,6 +3773,11 @@ named regression test.
 
 ## Recovery fail-closed rules
 
+*Historical record of the 2026-09-10 remediation. The current recovery
+rules are in [architecture](architecture.md#recovery-and-checkpointing),
+[durable recovery](durable-recovery.md#recovery-corruption-and-checkpoint-pruning)
+and SPEC §27; where they differ, they win.*
+
 Recovery (`maki-core/src/recovery.rs`) now refuses to attach on anything that
 is not provably a crash artifact:
 
@@ -3817,6 +3822,11 @@ is not provably a crash artifact:
 
 ## Key canary
 
+*Historical record of the 2026-09-10 remediation. The canary record and
+its rules are in SPEC §27, and what an operator sees in
+[operations](operations.md#key-binding-at-first-attach); where they differ,
+they win.*
+
 `maki-format/src/canary.rs`, verified in `Engine::attach` after the provider
 self-test:
 
@@ -3847,6 +3857,11 @@ self-test:
 Operational consequences are in [Operations](operations.md#key-binding-at-first-attach).
 
 ## Bounded journal
+
+*Historical record of the 2026-09-10 remediation. The current bounds and
+what each setting enforces are in
+[configuration](configuration.md#journal-bounds) and SPEC §26; where they
+differ, they win.*
 
 `Engine` (`maki-core/src/engine.rs`) enforces `CheckpointPolicy`, which the
 daemon derives from configuration:

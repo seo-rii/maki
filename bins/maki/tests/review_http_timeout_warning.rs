@@ -35,6 +35,7 @@ fn config(root: &Path, timeout: &str) -> String {
          [crypto.capabilities]\n\
          supported_plaintext_sizes = [4096]\n\
          max_ciphertext_size = 4384\n\
+         retry_safe = true\n\
          [crypto.http]\n\
          {timeout}\
          [[crypto.http.endpoint]]\n\

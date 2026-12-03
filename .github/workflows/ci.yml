@@ -25,8 +25,9 @@ permissions:
 # passing tests. The runners have /dev/shm on a filesystem of its own, so
 # here a missing one is a failure (tests/support/other_filesystem.rs). The
 # same holds for the tests of the helper's NBD handshake against a real
-# nbdkit and of its constants against the kernel's UAPI headers: every job
-# that runs them installs nbdkit, the kernel's UAPI headers (linux-libc-dev,
+# nbdkit, of its constants against the kernel's UAPI headers and of the
+# plugin's ABI against nbdkit-plugin.h: every job that runs them installs
+# nbdkit, its plugin header, the kernel's UAPI headers (linux-libc-dev,
 # kernel-headers on EL9) and a C compiler. The Linux tests of the HTTP and
 # gRPC transports' connect across address families need the IPv6 loopback
 # address, which the runner VMs have; without it they would pass unseen.
@@ -41,11 +42,13 @@ jobs:
     # Keep the security gate independent so an advisory cannot hide test results.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: dependency-audit
       - name: install pinned RustSec auditor (Linux)
@@ -66,11 +69,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: systemd-lifecycle
       - name: fixture contracts
@@ -89,7 +94,7 @@ jobs:
             sudo tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/maki-systemd-fixture.tar.gz" maki-systemd-fixture
             sudo chmod 0644 "$RUNNER_TEMP/maki-systemd-fixture.tar.gz"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: systemd-lifecycle-results
@@ -104,13 +109,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.94.0
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Formatting does not depend on the platform. On Windows `cargo fmt
       # --all` passes every target's root file to one rustfmt command line,
       # which the workspace has outgrown ("The filename or extension is too
@@ -134,7 +140,7 @@ jobs:
       # failpoint smoke, retry/manual-clock, privilege unit, NBD protocol
       # smoke — all part of the default workspace suite. `--locked` keeps
       # the build reproducible against Cargo.lock (third review).
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - name: workspace tests
@@ -169,7 +175,7 @@ jobs:
       - name: pinned plaintext-erasure dependency contract (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -B -m unittest scripts.test_vendor_erasure -v
+          python3 -B scripts/run_python_tests.py scripts.test_vendor_erasure -v
           python3 -B scripts/check_vendor_erasure.py
       - name: parser erasure and upstream compatibility (Linux)
         if: runner.os == 'Linux'
@@ -201,27 +207,46 @@ jobs:
           cargo test --manifest-path vendor/bytes/Cargo.toml --target-dir target --locked --features serde
           cargo test --manifest-path vendor/hyper/Cargo.toml --target-dir target --locked --features client,server,http1,http2 --lib
           cargo test --manifest-path vendor/tungstenite/Cargo.toml --target-dir target --locked
+      # The script suites run through run_python_tests.py, which fails a run
+      # in which a test skips unless --allow-skip names it: unittest itself
+      # passes a suite whose tools are missing as `OK (skipped=N)`. The tests
+      # allowed to skip here need root and run as root in a later step.
       - name: fault campaign oracles (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B -m unittest discover -s scripts -p 'test_*validation.py' -v
+        run: |
+          python3 -B scripts/run_python_tests.py \
+            --allow-skip test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
+            discover -s scripts -p 'test_*validation.py' -v
       - name: Debian package contract (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B -m unittest scripts.test_debian_package -v
+        run: |
+          python3 -B scripts/run_python_tests.py \
+            --allow-skip scripts.test_debian_package.DebianPackageTests.test_output_cannot_replace_input_through_a_bind_mount \
+            scripts.test_debian_package -v
       # Ubuntu's rpm builds the RPM from the same artifacts as the Debian
       # package, so here the two are also compared file by file.
       - name: RPM package contract (Linux)
         if: runner.os == 'Linux'
         env:
           MAKI_TEST_REQUIRE_DPKG_DEB: "1"
-        run: python3 -B -m unittest scripts.test_rpm_package -v
+        run: python3 -B scripts/run_python_tests.py scripts.test_rpm_package -v
       - name: release candidate preparation contract (Linux)
         if: runner.os == 'Linux'
-        run: python3 -B -m unittest scripts.test_release_preparation -v
+        run: python3 -B scripts/run_python_tests.py scripts.test_release_preparation -v
       - name: documentation links (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -B -m unittest scripts.test_docs_links -v
+          python3 -B scripts/run_python_tests.py scripts.test_docs_links -v
           python3 -B scripts/check_docs_links.py
+      # The script tests that need root: giving a fixture to another user, an
+      # unprivileged mount namespace (which a runner may refuse). The steps
+      # above allow them to skip; here they must run.
+      - name: script tests that need root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo python3 -B scripts/run_python_tests.py -v \
+            scripts.test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
+            scripts.test_debian_package.DebianPackageTests.test_output_cannot_replace_input_through_a_bind_mount
       # Every suite above runs with -B. An interpreter that one of them
       # starts without it compiles scripts/*.py into the checkout.
       - name: Python suites leave no bytecode in the checkout (Linux)
@@ -240,13 +265,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: latest-stable
       - name: native NBD test tools (Linux)
@@ -263,7 +289,7 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - name: workspace tests
@@ -298,7 +324,7 @@ jobs:
           test -f /usr/include/nbdkit-plugin.h
           test -f /usr/include/linux/nbd.h
           test -f /usr/include/linux/nbd-netlink.h
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       # The steps run as root, but the workspace, RUNNER_TEMP and HOME belong
@@ -314,8 +340,10 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           install -d -o root -g root -m 0755 /var/lib/maki-ci-tmp
           echo "TMPDIR=/var/lib/maki-ci-tmp" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rhel9
       - name: packaged binaries
@@ -423,11 +451,13 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: kernel-lifecycle
       - name: runner host
@@ -620,7 +650,7 @@ jobs:
           done > "$out/versions.txt"
           cat "$out/versions.txt"
           ls -l "$out"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: kernel-lifecycle-logs
@@ -647,7 +677,7 @@ jobs:
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             build-essential dpkg-dev python3 git curl ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -656,9 +686,11 @@ jobs:
       - name: root in the runner-owned workspace
         timeout-minutes: 1
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         timeout-minutes: 10
-      - uses: Swatinem/rust-cache@v2
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 10
         with:
           key: debian12-package
@@ -675,7 +707,7 @@ jobs:
           dpkg-deb --info dist/maki.deb
           git rev-parse --verify 'HEAD^{commit}' > dist/source-revision
           (cd dist && sha256sum maki.deb source-revision | tee SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         timeout-minutes: 10
         with:
           name: debian12-package
@@ -700,16 +732,18 @@ jobs:
         run: |
           dnf install -y -q --setopt=install_weak_deps=False \
             gcc git-core python3 rpm-build cpio diffutils findutils gzip tar
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 5
         with:
           persist-credentials: false
       - name: root in the runner-owned workspace
         timeout-minutes: 1
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         timeout-minutes: 10
-      - uses: Swatinem/rust-cache@v2
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 10
         with:
           key: el9-package
@@ -727,7 +761,7 @@ jobs:
           rpm -qp --requires dist/maki.rpm
           git rev-parse --verify 'HEAD^{commit}' > dist/source-revision
           (cd dist && sha256sum maki.rpm source-revision | tee SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         timeout-minutes: 10
         with:
           name: el9-package
@@ -762,7 +796,7 @@ jobs:
       GUEST: debian12
       SUITE: ${{ matrix.suite }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -795,7 +829,7 @@ jobs:
             openssh-client
           qemu-system-x86_64 --version
           qemu-img --version
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         timeout-minutes: 5
         with:
           name: debian12-package
@@ -807,7 +841,7 @@ jobs:
         id: image
         timeout-minutes: 1
         run: python3 -B scripts/booted-host-validation.py image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: image-cache
         timeout-minutes: 10
         with:
@@ -816,7 +850,7 @@ jobs:
       - name: guest image
         timeout-minutes: 15
         run: python3 -B scripts/booted-host-validation.py fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: steps.image-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
         with:
@@ -858,7 +892,7 @@ jobs:
         if: always()
         timeout-minutes: 15
         run: python3 -B scripts/booted-host-validation.py finish --work "$RUNNER_TEMP/guest" --output "$RUNNER_TEMP/guest-logs"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         timeout-minutes: 10
         with:
@@ -892,7 +926,7 @@ jobs:
       GUEST: el9
       SUITE: ${{ matrix.suite }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -925,7 +959,7 @@ jobs:
             openssh-client
           qemu-system-x86_64 --version
           qemu-img --version
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         timeout-minutes: 5
         with:
           name: el9-package
@@ -937,7 +971,7 @@ jobs:
         id: image
         timeout-minutes: 1
         run: python3 -B scripts/booted-host-validation.py image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: image-cache
         timeout-minutes: 10
         with:
@@ -946,7 +980,7 @@ jobs:
       - name: guest image
         timeout-minutes: 15
         run: python3 -B scripts/booted-host-validation.py fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: steps.image-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
         with:
@@ -994,7 +1028,7 @@ jobs:
         if: always()
         timeout-minutes: 15
         run: python3 -B scripts/booted-host-validation.py finish --work "$RUNNER_TEMP/guest" --output "$RUNNER_TEMP/guest-logs"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         timeout-minutes: 10
         with:
@@ -1007,11 +1041,13 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/integration-'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # SPEC §55 nightly tier: full property tests, crash cycles, queue
       # saturation, retry storm — every ignored release gate. No name filter:
       # a filter silently dropped the R3b sweeps, so new gates run by default.
@@ -1085,13 +1121,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-11-24
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fuzz
           workspaces: fuzz
@@ -1121,7 +1157,7 @@ jobs:
             cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
               -max_total_time=30 -max_len="$max_len" -timeout=25 -rss_limit_mb=2048
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: fuzz-artifacts
@@ -1144,13 +1180,14 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.94.0
           targets: s390x-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: big-endian-seeds
       - name: s390x cross compiler and qemu-user
@@ -1175,11 +1212,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.94.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: etcd-qualification
       - name: install verified etcd and matching etcdctl

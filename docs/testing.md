@@ -77,6 +77,17 @@ push does not establish the final commit's remote CI result. Use
 `cargo +1.94.0` for baseline checks and an updated stable toolchain for
 compatibility checks.
 
+Every workflow names each action by a full commit, with the tag or branch it
+was taken from in a comment (`actions/checkout@<commit> # v4.4.0`), so a moved
+tag or branch cannot change what a job runs. `dtolnay/rust-toolchain` is
+pinned to a commit of its default branch and every step passes the toolchain
+it installs as its `toolchain:` input. Dependabot
+([`.github/dependabot.yml`](../.github/dependabot.yml)) proposes the new commits
+weekly; `scripts/test_ci_security_validation.py` refuses an unpinned action.
+The `debian:12` and `quay.io/centos/centos:stream9` containers are still named
+by tag.
+
+
 Every job of `ci.yml` gets a token that may only read the repository, set in
 the workflow rather than left to the repository's default, and no checkout
 keeps the token in the workspace's git configuration.
@@ -92,8 +103,10 @@ The Linux baseline installs `nbdkit`, `nbdkit-plugin-dev`, `libnbd-bin` and
 runs the native startup, negotiation, drain, process-crash, and ABI regressions
 instead of relying on optional tool availability. The workflow sets
 `MAKI_TEST_REQUIRE_NBDKIT=1` and `MAKI_TEST_REQUIRE_NBD_HEADERS=1`, so the
-helper's NBD handshake tests against nbdkit and its check of the NBD constants
-against the UAPI headers fail there instead of skipping. It also sets
+helper's NBD handshake tests against nbdkit, its check of the NBD constants
+against the UAPI headers and the plugin's ABI check against
+`nbdkit-plugin.h` (`review_abi.rs`) fail there instead of skipping when a
+header or the C compiler is missing. It also sets
 `MAKI_TEST_REQUIRE_IPV6=1`: the HTTP and gRPC tests of a connect to the other
 address family need the IPv6 loopback address, and skip without it unless
 that is set. Native startup uses disposable files and Unix sockets; it
@@ -105,7 +118,17 @@ fault-oracle regressions. Actual Docker cgroup, KVM/Firecracker, and GCE reset
 campaigns remain opt-in host qualification steps. The job runs every
 `scripts/test_*.py` (`scripts/test_ci_gate_validation.py` fails for a module
 the workflow would not run) and fails when those suites leave
-`scripts/__pycache__` in the checkout. There, `scripts/test_rpm_package.py`
+`scripts/__pycache__` in the checkout. It runs them through
+`scripts/run_python_tests.py`, which takes `python3 -m unittest`'s arguments,
+lists every skipped test with its reason and fails the run when a test skips
+that an `--allow-skip` option does not name (by its unittest id, or its
+class's or module's), when an option names no test of the run, or when the
+run loads no test: unittest alone reports a suite whose tool, privilege or
+kernel feature is missing as `OK (skipped=N)` and passes. The only skips the
+runner user's steps allow are of the tests that need root (a record given
+to another user, an unprivileged mount namespace a runner may refuse); a
+later step runs exactly those as root with `sudo`, allowing no skip, and
+`scripts/test_ci_gate_validation.py` holds both lists equal. There, `scripts/test_rpm_package.py`
 also builds the Debian package from the same stub artifacts and compares the
 two packages file by file; `MAKI_TEST_REQUIRE_DPKG_DEB=1` makes a missing
 `dpkg-deb` a failure instead of a skip.
@@ -195,9 +218,9 @@ the device, so the detach's final teardown must have waited for the close.
 It attaches again with `init_sentinel` off and compares the hashes, kills
 nbdkit with `SIGKILL` under the mount, requires `maki-attach cleanup` to
 release the attachment without it, starts a new nbdkit on the same backing,
-attaches a third time and compares the hashes. In the job's runs of
-2026-11-26 the killed daemon's device still showed its connection, so that
-cleanup took cleanup's detach path. The run then kills nbdkit again and
+attaches a third time and compares the hashes. A killed daemon's device
+still shows its connection, so that cleanup takes cleanup's detach path.
+The run then kills nbdkit again and
 leaves the device showing no connection with the attach record in place:
 `scripts/privileged_validation_nbd.py kernel-disconnect` sends the kernel's
 `NBD_CMD_DISCONNECT` over generic netlink for the attachment's identifier,
@@ -212,9 +235,7 @@ it started. Read from the kernel's NBD driver, the device keeps a
 connection's attributes while anything holds it open, a mount or a mapping
 above all, so a device that shows no connection has neither left, and the
 disconnected recovery that a kernel can reach only retires the record. The
-job's runs with these steps whose logs are kept (2026-11-27; Linux
-`7.0.0-1020-azure`, and `7.0.0-1016-aws` in the run at 8b9ef4d) showed it
-for the mapping: after `NBD_CMD_DISCONNECT` the device still showed the
+job's runs showed it for the mapping ([remediation log](review-remediation.md#third-follow-up-round-2026-11-27-aud-205aud-210)): after `NBD_CMD_DISCONNECT` the device still showed the
 connection with XFS mounted on the LV and again after the unmount, and
 showed none once the mapping was removed (the mount sits on the mapping,
 so its own effect is not told apart); cleanup then logged disconnected
@@ -282,10 +303,10 @@ quick start's start block. With every target started, the opener holds each
 volume's device and keeps it 10 seconds after its disconnect, and one
 `systemctl stop` stops the three targets (AUD-197). Each attach unit's stop
 runs `maki-attach cleanup`, which waits for its opener without the global
-attach lock. With that, the job's run at 31b7ef8 measured the three stops
-overlapping, 10.183, 10.246 and 10.310 s, about the hold each; its runs
-before the change measured them queued on the lock, about 10.2, 20.3 and
-30.5 s. The driver requires neither. `systemctl stop` returns once the targets' own jobs are done, before
+attach lock. With that the three stops overlap, each taking about its hold,
+where before that change they queued on the lock and ended about 10, 20 and
+30 s after the request (the job's runs are in the
+[remediation log](review-remediation.md#third-follow-up-round-2026-11-27-aud-205aud-210)). The driver requires neither. `systemctl stop` returns once the targets' own jobs are done, before
 the attach units they are ordered after have stopped, so the driver looks at
 each attach unit until it is inactive or failed, for up to 300 s. systemd
 then garbage-collects an inactive unit, and `systemctl show` loads a fresh
@@ -560,7 +581,9 @@ The `nightly-gates` job also builds the Linux cdylib, verifies the global
 installs `nbdkit-plugin-dev` and runs `review_abi.rs`, which compiles a C probe
 against the distribution's `nbdkit-plugin.h` and compares every field offset
 and `NBDKIT_*` constant the shim depends on. The same test runs under WSL
-when the header is installed there, and skips with a message otherwise.
+when the header is installed there, and skips with a message otherwise,
+unless `MAKI_TEST_REQUIRE_NBD_HEADERS=1` (set in CI) makes a missing header
+or C compiler a failure.
 
 The last step of the `nightly-gates` job builds `maki` alone in release mode
 and requires `maki volume create` to refuse a configuration with
@@ -891,13 +914,8 @@ keys after malformed JSON, duplicate replacement, successful parsing and batch
 errors. Their owned-buffer scope and the remaining serde/transport-private
 copies are documented in [transport memory](transport-memory.md#http-decoded-payloads).
 
-The combined 2026-09-20 implementation passed `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --locked`: 1,051 passing test invocations, zero failures
-and ten ignored tests. This run used an immutable source snapshot and a private
-`CARGO_TARGET_DIR`; evidence is in
-`~/logs/maki-tls-final-20260920T090302Z/` (`exit.status` 0, `test.log`).
-The ignored long-running and external-service gates were not part of this run.
+The local run of these suites that completed the TLS work on 2026-09-20 is
+recorded in [local validation runs](qualification/local-validation-runs-2026-09.md#encrypted-transports-2026-09-20).
 
 `maki-test-support` provides the reusable verification environment:
 
@@ -960,6 +978,7 @@ packaged configuration without installing services or creating users.
 | HalfOpen probe lifetime (BUG-004) | `maki-crypto/tests/review_probe_lifetime.rs`: request/provider errors, operation deadline, future cancellation, and exhausted retry budget all leave a slot for a healthy recovery request |
 | HTTP connect across addresses | `maki-crypto-http/src/connect_tests.rs` (Linux, paused time; the endpoint's name resolved through reqwest's override, and an address that never answers is a loopback listener whose full accept queue drops the SYNs sent to it): a dead address before a live one of its family keeps the request only for its share, half the `timeout` for two, and the live one serves it; a dead address before a refused one fails the request at that share as a connect timeout, retryable and unsent; two dead addresses hold it until its `timeout` and no longer, and it fails as a request timeout; a host with one address keeps the whole `timeout`, and a resolution that never returns and a TLS peer that never answers the handshake end at it, each as a request timeout that is not marked unsent; with the IPv6 loopback address, a dead IPv6 address before a live IPv4 one has IPv4 dialed after 300 ms with a 400 ms `timeout`, not halfway, and never with a 300 ms one. As root, `a_route_that_drops_packets_leaves_the_next_address_its_share` gives its thread a private network namespace whose packet filter (`nft`, or `iptables` where `nft` is missing or fails; it fails when neither installs the rule) drops every SYN sent to 127.0.0.2, a route that drops packets, and the address after it serves once its share has run out |
 | gRPC connect across addresses | `maki-crypto-grpc/src/connect_tests.rs` (Linux, paused time; the connector resolves the endpoint's name through the crate's test resolver, `TestResolver`, and an address that never answers is a full accept queue, as for HTTP): a dead address before a live one of its family costs half the `timeout` and the live one serves the call; with the IPv6 loopback address, a dead IPv6 address gives way to IPv4 after 300 ms, and with a 200 ms `timeout` IPv4 is dialed at 100 ms and serves the call. `lib.rs` (`other_family_delay_tests`, every platform): the connector's delay is 300 ms, or half a `timeout` under 600 ms |
+| gRPC idle connections | `maki-crypto-grpc/src/keepalive_tests.rs` (every platform): a socket made by the connector the provider's connection cache dials with has `SO_KEEPALIVE` on, and on Linux and macOS a 15 s idle time, a 5 s probe interval and three probes. That the kernel then closes a silent connection is not exercised: it takes a path that drops packets and half a minute of real time |
 | HTTP short-timeout warning | `maki-nbdkit/tests/review_http_timeout_warning.rs`: the check report (`report_configuration_mismatches`) warns about an HTTP `timeout` of 150, 300 or 599 ms with one line that names it, not about 600 ms, 1 s or the default, nor about a WebSocket or gRPC `timeout` of 300 ms, and attach logs the warning for 300 ms and not for 600 ms; `maki/tests/review_http_timeout_warning.rs`: `maki volume create` (stderr) and `maki check` with and without `--deep` (stdout) print the `warning:` line for 300 and 450 ms and not for 600 ms or the default, and creation and both checks succeed |
 | Configuration compared before an endpoint | `maki-nbdkit/tests/review_config_identity_attach.rs`: attach and `build_provider_with_endpoints` refuse a configuration whose provider type, key identity or compatibility id (with the random prefix's) the volume does not store, naming the setting and both values, before a credential is loaded, before a request reaches an HTTP endpoint and before a connection is opened to a WebSocket or gRPC endpoint; the tests of a changed compatibility id then attach through the endpoint they count, with the configuration the volume was created with |
 | WebSocket connect across addresses | `maki-crypto-websocket/src/connect_address_tests.rs` (paused time, a substituted resolver and dialer): an address that never answers spends only its share of its family's time and the next one connects, a refused address leaves its share to those after it, a dead IPv6 address gives way to IPv4 after 300 ms and a refused IPv6 family at once, with less than 600 ms left (a short `timeout`, or what a request has left after waiting for the connection mutex) the other family starts halfway to the deadline, the attempt that loses is dropped, dead addresses of both families are dialed on each family's schedule and fail as a retryable, unsent connect timeout at the deadline, a connect made after the request waited for the connection mutex shares what the request has left, a TLS or upgrade failure at the first address is not retried at the next and keeps its class, a resolution that never returns ends there too, TLS names and verifies the URL's host, so a certificate for the resolved address alone is refused, and the system resolver reaches a listener by `localhost` |
@@ -1119,25 +1138,11 @@ tests, see the
 builds each campaign in a target directory private to that frozen run, records
 status and exit codes, and supports cancellation. The extended profile retains
 the original five suites and adds `review_discard_crash`,
-`review_discard_model`, and `review_discard_reclaim_retry`. The run at `9fec035`
-finished on 2026-09-20 with 100/100 rounds, 500 successful suite invocations,
-3,600 passing test invocations and supervisor exit 0; its result ledger and
-source/binary hashes were verified. Repeated fixed-seed model runs do not
-replace real-DB, physical-power or long-duration parser qualification.
-
-A second extended campaign from `f5bde3e` ran from 2026-09-20 11:18:48 UTC to
-17:04:40 UTC (2026-09-21 02:04:40 KST). It completed 100/100 rounds across all
-eight suites: 800 successful suite executions and 4,800 passing test invocations
-in 20,751.6 seconds, with supervisor exit 0. The private run directory is
-`~/logs/maki-storage-20260920T111848Z-5111c6/`; `status.json`, the 800-row
-`results.jsonl` ledger, frozen source and binary hashes, and per-suite logs retain
-the evidence. The fixed-seed/model and simulated power-loss coverage does not
-replace a real database, physical power loss, or production qualification.
-Inspect the completed result without restarting it:
-
-```bash
-python3 -B scripts/storage-repeat-validation.py status --run-dir ~/logs/maki-storage-20260920T111848Z-5111c6
-```
+`review_discard_model`, and `review_discard_reclaim_retry`. Its runs at `9fec035`
+and `f5bde3e` (100 rounds each) are recorded in
+[local validation runs](qualification/local-validation-runs-2026-09.md#background-storage-runs).
+Repeated fixed-seed model runs do not replace real-DB, physical-power or
+long-duration parser qualification.
 
 The separate [v3 GCE reset campaign](qualification/gce-discard-reset-validation-2026-09-20.md)
 passed ten whole-instance resets with 160 verified units and a zero-invalid-slot
