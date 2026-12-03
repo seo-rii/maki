@@ -1317,6 +1317,11 @@ Otherwise, coalescing stops `max_wait` after the oldest live request entered
 the admitted queue. Time spent queued behind other batches counts toward this
 window, while time waiting for queue admission does not. A full lane can delay
 dispatch beyond that deadline; available capacity does not start a new window.
+The daemon waits a window shorter than a millisecond, such as the default
+150 µs, on a timer thread of its own that ends it within the kernel's timer
+slack (50 µs by default on Linux), because tokio's timer rounds every
+deadline up to a whole millisecond; a `max_wait` of a millisecond or more
+stays on tokio's timer and can end up to about a millisecond late.
 A request's items are never split and keep
 their order. Requests that touch the same unit are never coalesced: one
 provider call never carries a unit twice. A single request with a repeated unit
