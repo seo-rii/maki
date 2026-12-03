@@ -295,11 +295,15 @@ which decrypted into an ordinary vector and wrapped it afterwards.
 Before an encrypt result is accepted, the caller searches it for its own
 plaintext (`CheckedProvider`, each `EndpointSet` endpoint and the self-test).
 The search is two-way string matching: it allocates nothing, and its only
-plaintext-dependent state is a few positions in registers or on the stack. The
-earlier search built a failure table of one machine word per plaintext byte in
-an ordinary vector, which was not page-locked, was freed without erasure and,
-for a unit whose bytes take two values (an allocation bitmap), reproduced the
-plaintext. `review_plaintext_scan_memory.rs` (maki-crypto) requires an accepted
+plaintext-dependent state is a few positions in registers or on the stack.
+When the result is at most 256 bytes longer than the plaintext (a unit-sized
+ciphertext, or one framed by a nonce and a tag), the first 16 plaintext bytes
+are first compared at each possible offset, and the search runs only if one
+matches; it keeps no state either, and spares a real ciphertext the search's
+two passes over the whole unit. The earlier search built a failure table of one
+machine word per plaintext byte in an ordinary vector, which was not
+page-locked, was freed without erasure and, for a unit whose bytes take two
+values (an allocation bitmap), reproduced the plaintext. `review_plaintext_scan_memory.rs` (maki-crypto) requires an accepted
 result to be checked without a heap allocation and no check, accepted or
 refused, to free an unerased block.
 
