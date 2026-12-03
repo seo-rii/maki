@@ -1334,7 +1334,9 @@ including a cross-directory rename when either parent is synced. That is a
 model assumption, not a guarantee for every filesystem; directory-local rename
 persistence needs additional simulation or real-filesystem testing. The main
 power-loss gate (`phase12_powerloss.rs`) also enables tearing at 512-byte
-granularity, so an unsynced write can survive in part.
+granularity, so an unsynced write can survive in part: a prefix of its
+sectors, every sector but one, or any subset of them, since sectors reach the
+disk in any order.
 
 A failed `sync_data` only reports that some writeback failed: the flusher, or
 the failing sync before the page that failed, may already have written the
