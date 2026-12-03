@@ -125,6 +125,11 @@ impl AttachConfig {
                 "mountpoint cannot be the nbd_socket path or a directory beneath it".into(),
             ));
         }
+        if path_at_or_below(&request.nbd_socket, &request.mountpoint) {
+            return Err(ConfigError::Invalid(
+                "mountpoint would hide the NBD socket".into(),
+            ));
+        }
         if path_at_or_below(BOUND_DEVICE_RECORD_DIR, &request.mountpoint) {
             return Err(ConfigError::Invalid(format!(
                 "mountpoint would hide the attachment record directory {BOUND_DEVICE_RECORD_DIR}"

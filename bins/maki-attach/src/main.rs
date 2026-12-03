@@ -550,6 +550,21 @@ fn main() -> ExitCode {
         }
     };
 
+    if verb == "attach" {
+        let mountpoint = Path::new(&request.mountpoint);
+        // A symlink below the mount disappears even when its target is outside;
+        // a symlink outside can also lead to a file hidden by the mount.
+        let named = std::path::absolute(&config_path);
+        if named.as_ref().is_ok_and(|p| p.starts_with(mountpoint))
+            || config_path
+                .canonicalize()
+                .is_ok_and(|p| p.starts_with(mountpoint))
+        {
+            diagnostic!("error: mountpoint would hide the attachment configuration");
+            return ExitCode::from(2);
+        }
+    }
+
     let mut printed = String::new();
     if verb == "recover" {
         printed += &format!("# recover disconnected volume {}; require an absent backend and unchanged persisted kernel identities before each conditional cleanup step\n", request.volume);
