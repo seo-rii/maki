@@ -14,11 +14,12 @@ No external campaign has run on RHEL 9 or a rebuild, and nothing has run on
 RHEL itself. Two CI jobs run on every change
 ([testing](../testing.md#automated-ci)):
 
-- The `rhel9` job checks the userspace: it builds the packaged binaries in a
-  CentOS Stream 9 container, checks the nbdkit plugin ABI against EL9's
-  header, runs the helper, attach and plugin test suites (whose native tests
-  load Maki's plugin into EL9's nbdkit 1.38), and builds, installs and
-  removes the RPM. That container runs on the CI runner's Ubuntu kernel.
+- The `rhel9` job checks the userspace in a CentOS Stream 9 container: it
+  checks the nbdkit plugin ABI against EL9's header, runs the helper, attach
+  and plugin test suites (whose native tests load Maki's plugin into EL9's
+  nbdkit 1.38), and installs and removes the RPM built from the commit, the
+  one the guests below install. That container runs on the CI runner's
+  Ubuntu kernel.
 - The `el9-guest` job boots Rocky Linux 9.9's GenericCloud image as a KVM
   guest on a GitHub runner VM, with SELinux enforcing as the image ships it,
   and runs, as root on Rocky's kernel and its `nbd` driver, this guide's
@@ -153,7 +154,11 @@ artifact is an ELF image for the requested architecture (`x86_64`,
 package contains and how it differs from the Debian package: the daemon unit
 runs `/usr/sbin/nbdkit`, and the Apache-2.0 text is added under
 `/usr/share/licenses/maki/`. It owns nothing below `/etc/maki`, does not
-enable a volume, and never starts, stops or restarts a service.
+enable a volume, and never starts, stops or restarts a service. Like the
+Debian package, it does not contain the `maki-witness` server of the
+experimental remote rollback mode, only its client side; the
+[remote witness guide](../remote-witness-service.md) says how to build and run
+it.
 
 ## Install the Maki package
 

@@ -111,3 +111,40 @@ fn adding_tls_support_does_not_enable_plaintext_remote_endpoints() {
         assert!(error.contains("only allowed to loopback"), "{error}");
     }
 }
+
+/// The transports' TLS loader (`maki_crypto_http::read_tls_file`) refuses a
+/// file over 1 MiB at every attach. Validation, which `volume create` and
+/// `maki check` run, must refuse it too, instead of accepting a
+/// configuration that no attach can use. Exactly 1 MiB is still accepted.
+#[test]
+fn a_tls_file_over_one_mebibyte_is_refused_by_validation() {
+    for (transport, scheme) in [("http", "https"), ("websocket", "wss"), ("grpc", "https")] {
+        let url = format!("{scheme}://crypto.example");
+        for field in ["ca_file", "client_cert_file"] {
+            for (length, accepted) in [(1 << 20, true), ((1 << 20) + 1, false)] {
+                let file = tempfile::NamedTempFile::new().unwrap();
+                file.as_file().set_len(length).unwrap();
+                let key = if field == "client_cert_file" && transport != "http" {
+                    "\nclient_key = { source = \"env\", name = \"client-key\" }"
+                } else {
+                    ""
+                };
+                let tls = format!(
+                    "[crypto.{transport}.tls]\n{field} = {:?}{key}",
+                    file.path().to_str().unwrap()
+                );
+                let result = validate(&config(transport, &url, &tls));
+                if accepted {
+                    result.unwrap_or_else(|e| panic!("{transport} {field} {length}: {e}"));
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.contains(&format!("[crypto.{transport}.tls] {field}"))
+                            && error.contains("exceeds 1 MiB"),
+                        "{transport} {field}: {error}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use latency::{Latencies, LatencyReport};
 
-const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--concurrent-flush-every operations]\n  [--seed integer] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
+const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--concurrent-flush-every operations]\n  [--seed integer] [--] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
 const MAX_OPERATIONS: u64 = 1_000_000_000;
 
 /// `eprintln!` that cannot panic. The macro panics when the write fails,
@@ -254,7 +254,8 @@ fn main() -> ExitCode {
     };
     let answer = match sole.as_deref() {
         Some("--help" | "-h") => Some(format!(
-            "{USAGE}\nOverwrites a disposable volume; reports verified I/O and latency.\n"
+            "{USAGE}\nOverwrites a disposable volume; reports verified I/O and latency.\n\
+             Text output is a summary; --json prints the complete report.\n"
         )),
         Some("--version" | "-V") => Some(format!("maki-benchmark {}\n", env!("CARGO_PKG_VERSION"))),
         _ => None,
@@ -311,11 +312,11 @@ fn main() -> ExitCode {
         options.ops.min(slots) * io_size as u64
     });
     if let Err(error) = config.validate_fixed_io_working_set(io_size as u64, working_set_bytes) {
-        diagnostic!("{error}");
+        diagnostic!("error: {error}");
         return ExitCode::from(2);
     }
     if let Err(error) = workload::validate_oracle_capacity(working_set_bytes / io_size as u64) {
-        diagnostic!("{error}");
+        diagnostic!("error: {error}");
         return ExitCode::from(2);
     }
     // A refusal must not claim a remote writer or advance its fence. The actual
@@ -342,8 +343,23 @@ fn main() -> ExitCode {
     } else {
         match runtime.block_on(creation.create_and_attach()) {
             Ok(engine) => Some(engine),
-            // A plain volume may have appeared after the existing-volume probe.
-            Err(DaemonError::Format(FormatError::AlreadyExists(_))) => None,
+            // A plain volume may have appeared after the existing-volume
+            // probe. Creation refuses other roots with the same kind (one
+            // holding files of an earlier volume but no superblock), which
+            // no attach can open: those keep their cause.
+            Err(DaemonError::Format(FormatError::AlreadyExists(refusal))) => {
+                match maki_nbdkit::daemon::volume_layout_present(config) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        diagnostic!("error: cannot create the volume: {refusal}");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(error) => {
+                        diagnostic!("error: cannot open the existing volume: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             Err(error) => {
                 diagnostic!("error: cannot create and attach the volume: {error}");
                 return ExitCode::FAILURE;
@@ -363,7 +379,7 @@ fn main() -> ExitCode {
         None => match runtime.block_on(maki_nbdkit::daemon::attach_from_config(config)) {
             Ok(engine) => engine,
             Err(error) => {
-                diagnostic!("attach failed: {error}");
+                diagnostic!("error: cannot attach the volume: {error}");
                 return ExitCode::FAILURE;
             }
         },
@@ -374,7 +390,7 @@ fn main() -> ExitCode {
     let actual_block = engine.geometry().device_block_size as usize;
     if slots == 0 || io_size as u64 > maximum_io || !io_size.is_multiple_of(actual_block) {
         diagnostic!(
-            "io-size {io_size} does not fit the attached volume: size {}, block {}, maximum I/O {}",
+            "error: io-size {io_size} does not fit the attached volume: size {}, block {}, maximum I/O {}",
             engine.size(),
             actual_block,
             maximum_io
@@ -404,9 +420,11 @@ fn main() -> ExitCode {
             flush_us: measured.final_flush_us,
             write: OperationReport::new(measured.write_elapsed, io_size, &measured.writes),
             read,
-            flush: OperationReport::new(measured.elapsed, 0, &measured.flushes),
+            // Barriers are issued only while writes are: a phased run's
+            // read phase would dilute their rate.
+            flush: OperationReport::new(measured.write_elapsed, 0, &measured.flushes),
             concurrent_flush: OperationReport::new(
-                measured.elapsed,
+                measured.write_elapsed,
                 0,
                 &measured.concurrent_flushes,
             ),
@@ -441,7 +459,7 @@ fn main() -> ExitCode {
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            diagnostic!("benchmark failed: {error}");
+            diagnostic!("error: benchmark failed: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -449,9 +467,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "benchmark I/O and verification completed, but writing the report failed: {error}"
+            diagnostic!(
+                "error: benchmark I/O and verification completed, but writing the report \
+                 failed: {error}"
             );
             ExitCode::FAILURE
         }
@@ -488,6 +506,28 @@ fn write_report(out: &mut impl Write, report: &Report, json: bool) -> io::Result
         writeln!(out, "concurrency: {}; access: {}; mode: {}; working set: {}B; peak pending: {}; process peak RSS: {rss}",
             report.concurrency, report.workload.access, report.workload.mode,
             report.workload.working_set_bytes, report.resources.peak_pending_operations)?;
+        let read_percent = report
+            .workload
+            .read_percent
+            .map(|percent| percent.to_string())
+            .unwrap_or_else(|| "none".into());
+        let flush_every = report
+            .workload
+            .flush_every_operations
+            .map(|every| format!("{every} operations"))
+            .unwrap_or_else(|| "final only".into());
+        writeln!(
+            out,
+            "provider: {}; seed: {}; read percent: {read_percent}; FLUSH every: {flush_every}",
+            report.provider, report.workload.seed,
+        )?;
+        if report.workload.read_percent.is_some() {
+            writeln!(
+                out,
+                "setup (excluded from measurement): {} writes and {} FLUSH in {:.3}s",
+                report.setup.writes, report.setup.flushes, report.setup.elapsed_seconds,
+            )?;
+        }
         writeln!(
             out,
             "FUA: {}; final FLUSH: {:.1} us (included in write throughput); read verification: {}",
@@ -498,6 +538,12 @@ fn write_report(out: &mut impl Write, report: &Report, json: bool) -> io::Result
             } else {
                 "skipped: no read operations"
             }
+        )?;
+        let flush = &report.flush.latency;
+        writeln!(
+            out,
+            "FLUSH barriers: {} issued, latency us: mean {:.1}, p99 <= {}, max {}",
+            flush.samples, flush.mean_us, flush.p99_upper_us, flush.max_us,
         )?;
         if let Some(every) = report.workload.concurrent_flush_every_operations {
             let flush = &report.concurrent_flush.latency;

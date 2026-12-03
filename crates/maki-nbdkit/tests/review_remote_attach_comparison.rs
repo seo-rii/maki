@@ -356,7 +356,7 @@ async fn a_mismatched_configuration_is_refused_before_a_writer_is_claimed() {
                 "{error:?}"
             );
         } else {
-            assert!(matches!(error, DaemonError::Unsupported(_)), "{error:?}");
+            assert!(matches!(error, DaemonError::Refused(_)), "{error:?}");
         }
         assert_eq!(
             authority.take_actions(),

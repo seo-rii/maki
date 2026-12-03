@@ -298,6 +298,91 @@ fn a_refused_state_directory_or_lock_is_named() {
     }
 }
 
+/// A directory on the way that is refused is named, with its owner and
+/// mode: "attach state ancestor must be a root-owned directory" said
+/// neither which of `/`, `/run`, `/etc` or `/etc/maki` it was nor what was
+/// wrong with it, and the configuration file's walk borrowed the state
+/// directory's wording.
+#[test]
+fn a_refused_directory_on_the_way_is_named_with_its_owner_and_mode() {
+    let fixture = Fixture::new();
+    let owner = fixture.0.metadata().unwrap().uid();
+    let mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    // The rule names root as root, as the helper's own state has it.
+    let required = match owner {
+        0 => "root".to_string(),
+        owner => format!("uid {owner}"),
+    };
+    let rule =
+        format!("must be a directory owned by {required} without group or other write access");
+
+    std::fs::create_dir(fixture.0.join("state")).unwrap();
+    mode(&fixture.0.join("state"), 0o707);
+    let text = fixture
+        .state()
+        .err()
+        .expect("opened a writable directory")
+        .to_string();
+    assert!(
+        text.starts_with(&format!(
+            "attach state directory /state: /state {rule}; it is owned by uid {owner} with mode 0707"
+        )),
+        "{text}"
+    );
+    mode(&fixture.0, 0o770);
+    let text = fixture
+        .state()
+        .err()
+        .expect("opened below a writable directory")
+        .to_string();
+    assert!(
+        text.contains(&format!(
+            ": / {rule}; it is owned by uid {owner} with mode 0770"
+        )),
+        "{text}"
+    );
+    mode(&fixture.0, 0o700);
+
+    let other = owner.wrapping_add(1);
+    let text =
+        TrustedState::open_beneath(File::open(&fixture.0).unwrap(), Path::new("state"), other)
+            .err()
+            .expect("opened another user's directory")
+            .to_string();
+    assert!(
+        text.contains(&format!(
+            "/ must be a directory owned by uid {other} without group or other write access; it \
+             is owned by uid {owner} with mode 0700"
+        )),
+        "{text}"
+    );
+
+    std::fs::create_dir_all(fixture.0.join("etc/maki")).unwrap();
+    mode(&fixture.0.join("etc"), 0o755);
+    mode(&fixture.0.join("etc/maki"), 0o775);
+    std::fs::write(fixture.0.join("etc/maki/pg.toml"), "").unwrap();
+    mode(&fixture.0.join("etc/maki/pg.toml"), 0o600);
+    let load = |relative: &str| {
+        read_config_beneath(File::open(&fixture.0).unwrap(), Path::new(relative), owner)
+            .expect_err("read a configuration below a writable directory")
+            .to_string()
+    };
+    let text = load("etc/maki/pg.toml");
+    assert_eq!(
+        text,
+        format!("/etc/maki {rule}; it is owned by uid {owner} with mode 0775")
+    );
+    assert!(!text.contains("attach state"), "{text}");
+    mode(&fixture.0.join("etc/maki"), 0o755);
+    let text = load("etc/../etc/maki/pg.toml");
+    assert_eq!(
+        text,
+        "/etc/.. is not allowed: the path must not contain `..`"
+    );
+}
+
 #[test]
 fn verify_config_loading_pins_trusted_descriptors_and_bounds_content() {
     let fixture = Fixture::new();
@@ -350,7 +435,12 @@ impl PausedChild {
         let (mut forked, forked_writer) = std::io::pipe().unwrap();
         let (resume_reader, resume) = std::io::pipe().unwrap();
         let parent_end = resume.as_raw_fd();
-        let mut command = std::process::Command::new("/bin/true");
+        // The child runs this test binary again, asking for a test no test is
+        // named: it exits at once and successfully, on any host.
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "paused child: no test has this name"])
+            .stdout(std::process::Stdio::null());
         // SAFETY: the hook runs in the forked child before `exec` and only
         // closes, writes and reads pipe descriptors; it allocates nothing.
         unsafe {

@@ -1,7 +1,7 @@
 //! MAKI-039: monitoring remains available while storage calls are stuck.
 
 use std::io;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use maki_backing::{Backing, BackingFile, VolumeLock};
@@ -57,6 +57,8 @@ struct PausableBacking {
     inner: CrashableBacking,
     sync: Arc<Gate>,
     free: Arc<Gate>,
+    /// Why the backing's session stopped, as a rollback backing reports it.
+    stopped: OnceLock<String>,
 }
 
 impl Backing for PausableBacking {
@@ -90,6 +92,9 @@ impl Backing for PausableBacking {
     fn free_bytes(&self) -> io::Result<Option<u64>> {
         self.free.pause();
         Ok(Some(1 << 40))
+    }
+    fn session_stopped(&self) -> Option<String> {
+        self.stopped.get().cloned()
     }
 }
 
@@ -138,6 +143,7 @@ impl Fixture {
             inner: CrashableBacking::new(),
             sync: Arc::default(),
             free: Arc::default(),
+            stopped: OnceLock::new(),
         });
         init::create_volume(
             backing.as_ref(),
@@ -247,6 +253,42 @@ fn check_drain_monitoring(fua: bool) {
     assert_eq!(after["io_state"], "drained");
     assert_eq!(after["observability"]["volume_snapshot"], "current");
     assert_eq!(after["checkpoint_sequence"], 1);
+}
+
+/// A session that stops while a storage operation holds the volume lock is
+/// reported at once: the stop needs no volume lock to observe, so status
+/// does not wait for the lock to show it with its reason.
+#[test]
+fn a_session_stopped_while_the_volume_is_busy_is_reported_with_its_reason() {
+    let fixture = Fixture::new();
+    runtime()
+        .block_on(fixture.engine.write(0, &[0x51; 4096], false))
+        .unwrap();
+    let release = fixture.backing.sync.arm();
+    let control = fixture.control.clone();
+    let draining = std::thread::spawn(move || runtime().block_on(control.drain()));
+    fixture.backing.sync.wait_until_entered();
+    fixture
+        .backing
+        .stopped
+        .set("rollback session stopped: injected stop".to_string())
+        .unwrap();
+    let (rx, monitor) = fixture.monitor();
+    let during = rx.recv_timeout(Duration::from_millis(250));
+    drop(release);
+    let _ = draining.join().unwrap();
+    monitor.join().unwrap();
+    let (status, metrics) = during.expect("monitoring waited for blocked drain storage I/O");
+    assert_eq!(status["state"], "busy", "{status}");
+    assert_eq!(status["observability"]["volume_snapshot"], "cached");
+    assert_eq!(status["last_observed_state"], "degraded", "{status}");
+    let reason = status["degraded_reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("rollback session stopped: injected stop"),
+        "{status}"
+    );
+    assert_eq!(metrics["maki_volume_busy"], 1);
+    assert!(metrics["maki_volume_state"].is_null());
 }
 
 #[test]

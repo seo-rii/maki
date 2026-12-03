@@ -273,6 +273,10 @@ fn retry_does_not_acknowledge_changed_bytes_after_failed_writeback() {
         "a successful sync cannot validate lost/changed cached records"
     );
     assert_eq!(volume.journal_durable_sequence(), 1);
+    // Every refused retry is a failed barrier, counted like the first.
+    assert!(volume.flush().is_err());
+    assert!(volume.journal_writeback_uncertain());
+    assert_eq!(volume.journal_sync_failures(), 3);
 }
 
 #[test]

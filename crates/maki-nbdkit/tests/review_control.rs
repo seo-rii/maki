@@ -116,6 +116,24 @@ mode = \"read\"
     let metrics = client.call("metrics", None, Value::Null);
     assert_eq!(metrics["data"]["maki_volume_state"], json!(1));
     assert!(metrics["data"]["maki_checkpoints_total"].as_u64().unwrap() >= 1);
+    // Write refusals by cause and admission's inline reclaims are counters
+    // from attach on, zero while nothing was refused or reclaimed.
+    for counter in [
+        "maki_write_refusals_reserve_total",
+        "maki_write_refusals_space_unknown_total",
+        "maki_write_refusals_journal_limit_total",
+        "maki_write_refusals_overlay_limit_total",
+        "maki_inline_reclaims_total",
+        "maki_reclaim_queue_waits_total",
+    ] {
+        assert_eq!(metrics["data"][counter], json!(0), "{counter}: {metrics}");
+    }
+    let status = client.call("status", None, Value::Null);
+    assert_eq!(
+        status["data"]["backing_free_space_error"],
+        Value::Null,
+        "{status}"
+    );
 
     // Unsupported reload sections are refused, not silently accepted.
     for section in ["retry", "circuit-breaker", "batch", "limits", "endpoints"] {
@@ -130,8 +148,8 @@ mode = \"read\"
     assert_eq!(cache["ok"], json!(true), "{cache}");
     let bad = client.call("reload", Some("cache"), json!({}));
     assert_eq!(bad["ok"], json!(false), "{bad}");
-    // R5-014: the verb obeys the cache.max_bytes rules: positive, and no
-    // larger than the device, whose every unit it could then hold.
+    // R5-014: the verb obeys the cache.max_bytes rules: at least one unit,
+    // and no larger than the device, whose every unit it could then hold.
     for max_bytes in [0, u64::MAX] {
         let bad = client.call("reload", Some("cache"), json!({ "max_bytes": max_bytes }));
         assert_eq!(bad["ok"], json!(false), "max_bytes {max_bytes}: {bad}");

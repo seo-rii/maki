@@ -34,6 +34,9 @@ CASES = (
 )
 STOP_REQUEST = ("ExecStop=-/usr/bin/systemctl --no-ask-password --no-block "
                 "--job-mode=fail stop maki@%i.service")
+# The ActiveStates of a unit that is not between states. A service waiting
+# to restart shows activating with no job queued.
+SETTLED = ("active", "inactive", "failed")
 
 
 def require(condition, message):
@@ -275,6 +278,30 @@ class Fixture:
             self.wait_deadline = None
         raise AssertionError(f"timed out: {label}")
 
+    def quiescent(self):
+        """Whether systemd has nothing left to do for the fixture's units:
+        every unit settled, and no job queued or running for any of them,
+        the same before and after the look at the jobs.
+
+        systemd queues a job a unit's state change triggers (OnFailure=,
+        OnSuccess=, a conflict) in the change itself, and a oneshot or
+        notify start job ends only after the actor has written its event,
+        so once this holds no event is still to come but a simple
+        service's start, which its ActiveState shows."""
+        before = {which: self.state(which) for which in self.units}
+        if any(state not in SETTLED for state in before.values()):
+            return False
+        units = set(self.units.values())
+        jobs = self.ctl("list-jobs", "--no-legend", *sorted(units)).stdout
+        if any(units.intersection(line.split()) for line in jobs.splitlines()):
+            return False
+        return {which: self.state(which) for which in self.units} == before
+
+    def settle(self, label):
+        """Wait until quiescent: a negative check made after a fixed pause
+        passes while a forbidden job is still queued or starting."""
+        self.wait(self.quiescent, label)
+
     def install(self):
         # Keep the units as executed alongside the case evidence. Only runtime
         # copies are rewritten to disable automatic transitions during cleanup.
@@ -368,8 +395,10 @@ class Fixture:
             # evidence that shutting down the still-healthy daemon is safe.
             self.wait(lambda: self.state("attach") in ("inactive", "failed"),
                       "cancelled attach stopped")
-            time.sleep(0.5)
+            self.settle("units settled after the cancelled start")
             require(self.state("daemon") == "active", "cancelled start stopped daemon")
+            require(self.state("recovery") == "inactive", "operator cancellation started recovery")
+            require(self.state("workload") != "active", "cancelled start left a workload")
             require((self.directory / "resource").exists(), "cancelled start lost recovery state")
             require(self.count("cleanup-recover") == 0, "operator cancellation restarted recovery")
             require(self.count("attach-start") == 1, "cancelled start was retried")
@@ -388,7 +417,8 @@ class Fixture:
             require(events.count("cleanup-recover") == 1 and
                     refusal in events[events.index("cleanup-recover") + 1:],
                     "recovery did not reject cleanup for the expected reason")
-            time.sleep(0.5)
+            self.settle("units settled after the refused cleanup")
+            require(self.state("workload") != "active", "failed cleanup left a workload")
             require(self.count("attach-start") == 1, "failed cleanup allowed a new attach")
             require(self.count("workload-start") == 0, "failed cleanup started the workload")
             resource = self.directory / "resource"
@@ -398,14 +428,16 @@ class Fixture:
             require(self.state("target") != "active", "refused cleanup activated target")
         elif mode == "repeated-failure":
             self.wait(lambda: self.count("attach-start") >= 3, "bounded retry attempts")
-            time.sleep(1)
+            self.settle("retry loop settled")
             count = self.count("attach-start")
             require(count == 3, f"start limit failed: {count} attempts")
             recoveries = self.count("cleanup-recover")
             require(recoveries <= 3, "coordinator start limit failed")
-            time.sleep(0.5)
+            # Look again: a loop that was still going would have gone on.
+            self.settle("retry loop still settled")
             require(self.count("cleanup-recover") == recoveries, "recovery loop did not settle")
             require(self.count("attach-start") == 3, "attachment retry loop did not settle")
+            require(self.state("workload") != "active", "failed attach left a workload")
             require(self.count("workload-start") == 0, "failed attach started the workload")
             require(self.state("target") != "active", "failed attach activated target")
         else:
@@ -415,7 +447,7 @@ class Fixture:
             if mode in ("failed-stop", "timeout-stop", "kill-stop", "retry-failed-stop"):
                 self.ctl("stop", self.units["target"], check=False)
                 self.wait(lambda: self.state("attach") == "failed", "failed cleanup reported")
-                time.sleep(0.5)
+                self.settle("units settled after the failed cleanup")
                 require(self.state("daemon") == "active", "failed cleanup stopped daemon")
                 require(self.state("attach") == "failed", "failed stop was not reported")
                 require((self.directory / "resource").exists(), "failed stop lost recovery state")
@@ -451,7 +483,9 @@ class Fixture:
                 self.stop_normally()
             else:
                 self.stop_normally()
-            time.sleep(0.5)
+            self.settle("units settled after the stop")
+            for which in ("target", "workload", "attach", "recovery"):
+                require(self.state(which) != "active", f"the stop left {which} running")
             expected_recoveries = 1 if mode == "active-recovery" else 0
             require(self.count("cleanup-recover") == expected_recoveries, "unexpected recovery count")
             expected_cycles = 2 if mode in ("target-restart", "stop-start", "active-recovery") else 1

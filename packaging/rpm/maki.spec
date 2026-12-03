@@ -1,8 +1,9 @@
 # Maki for RHEL 9 and its rebuilds (CentOS Stream 9, Rocky Linux 9,
 # AlmaLinux 9). Nothing is compiled here: packaging/rpm/build-rpm.py checks
 # the release artifacts, stages them with the files the Debian package
-# installs, and defines the macros below. Build with that script, not with
-# rpmbuild directly.
+# installs, defines the macros below and replaces the %%preun line
+# `%%{maki_removal_guard}` with the removal guard both packages share
+# (packaging/common.py). Build with that script, not with rpmbuild directly.
 
 %{!?maki_version:%{error:maki_version is not defined: build with packaging/rpm/build-rpm.py}}
 %{!?maki_release:%{error:maki_release is not defined: build with packaging/rpm/build-rpm.py}}
@@ -96,34 +97,7 @@ exit 0
 # attachment must never be stopped by a package script.
 set -e
 if [ "$1" -eq 0 ]; then
-    busy=""
-    for record in /run/maki-attach/*.nbd; do
-        if [ -e "$record" ]; then
-            busy="$busy attachment-record:$(basename "$record" .nbd)"
-        fi
-    done
-    if [ -d /run/systemd/system ]; then
-        # A failed query proves nothing about the units: refuse rather
-        # than read its empty output as "idle".
-        if listed=$(systemctl list-units --plain --no-legend \
-            --state=active,activating,reloading,deactivating \
-            'maki@*.service' 'maki-attach@*.service' 'maki-recover@*.service' \
-            'maki-workload@*.target' 2>/dev/null); then
-            if [ -n "$listed" ]; then
-                busy="$busy active systemd units: $listed"
-            fi
-        else
-            busy="$busy systemd-unit-query-failed"
-        fi
-    fi
-    if [ -n "$busy" ]; then
-        echo "maki: refusing to remove the package while volumes are attached:$busy" >&2
-        echo "maki: for each volume stop workloads, then deactivate its lifecycle target" \
-            "maki-workload@<volume>.target: unmount/detach while the daemon still accepts I/O," \
-            "then let daemon shutdown perform the final drain/checkpoint. Wait for" \
-            "maki-attach@, maki-recover@ and maki@ to become inactive, and retry the removal" >&2
-        exit 1
-    fi
+%{maki_removal_guard}
 fi
 exit 0
 

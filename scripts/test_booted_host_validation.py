@@ -633,6 +633,30 @@ class Boot(unittest.TestCase):
                 self.assertIn(expected, str(failed.exception))
                 if expected != "QEMU did not start" and "cloud-init" not in expected:
                     self.assertIn("console", str(failed.exception))
+                # A guest left running is named, with the command that
+                # collects its logs and stops it; boot itself does not stop
+                # it, or finish would have nothing to collect.
+                running = plan["qemu_pid"] == os.getpid() and expected != "QEMU did not start"
+                self.assertEqual(self.still_running() in str(failed.exception), running,
+                                 str(failed.exception))
+
+    def still_running(self):
+        return (f"QEMU (PID {os.getpid()}) is still running: "
+                f"`booted-host-validation.py finish --work {self.work} --output LOGS` "
+                "collects its logs and stops it")
+
+    def test_a_cloud_init_timeout_names_the_guest_left_running(self):
+        self.stubs.set(qemu_pid=os.getpid())
+
+        def late(*args, timeout, host_timeout):
+            self.clock.sleep(host_timeout + 1)
+            return 255
+
+        with mock.patch.object(self.driver, "run", side_effect=late), \
+                self.assertRaises(SystemExit) as failed:
+            self.boot(timeout=10)
+        self.assertIn("cloud-init did not finish within 10 s", str(failed.exception))
+        self.assertIn(self.still_running(), str(failed.exception))
 
 
 class RunAndFinish(unittest.TestCase):

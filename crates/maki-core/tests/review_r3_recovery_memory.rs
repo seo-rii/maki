@@ -636,7 +636,7 @@ fn streaming_scan_matches_the_format_scanner_at_tail_and_durability_boundaries()
     for (case, body) in cases.iter().enumerate() {
         for durable in [None, Some(0), Some(body.len() / 2), Some(body.len())] {
             fixture.segment(body, durable);
-            let (records, expected) = scan_segment_bounded(body, 1, Some(durable.unwrap_or(0)));
+            let (records, expected) = scan_segment_bounded(body, 1, durable.unwrap_or(0));
             let actual = scan_journal(&fixture.backing, &fixture.superblock, 1, 1 << 20);
             match expected {
                 ScanOutcome::Corrupt { at, reason } => {

@@ -348,6 +348,70 @@ async fn enabled_reserve_fails_closed_when_space_is_unknown_or_query_fails() {
     }
 }
 
+/// A refusal for unknown free space said only that free space was
+/// "unavailable", whether the backing has no reading or its query failed,
+/// and the query's error was logged at DEBUG alone. The refusal now names
+/// the cause, status carries the last query error until a query succeeds,
+/// and each refusal is counted by its cause.
+#[tokio::test]
+async fn a_refusal_for_unknown_space_says_why_there_is_no_reading() {
+    for fail_query in [false, true] {
+        let (backing, _, engine) = fixture(RESERVE).await;
+        backing.fail_query.store(fail_query, Ordering::SeqCst);
+
+        let result = engine.write(0, &[5; UNIT as usize], true).await;
+        let text = result.as_ref().unwrap_err().to_string();
+        assert_storage_full(result);
+        assert!(
+            text.contains("backing free space unavailable while emergency reserve is enabled"),
+            "{text}"
+        );
+        let stats = engine.monitoring_snapshot().stats;
+        if fail_query {
+            assert!(
+                text.contains("free-space query failed: space query unavailable"),
+                "{text}"
+            );
+            assert_eq!(
+                stats.backing_free_space_error.as_deref(),
+                Some("space query unavailable")
+            );
+        } else {
+            assert!(
+                text.contains("the backing reports no free-space reading"),
+                "{text}"
+            );
+            assert_eq!(stats.backing_free_space_error, None);
+        }
+        assert_eq!(stats.write_refusals_space_unknown_total, 1);
+        assert_eq!(stats.write_refusals_reserve_total, 0);
+
+        // A query that answers clears the error.
+        backing.fail_query.store(false, Ordering::SeqCst);
+        backing.storage.set_free_bytes(Some(u64::MAX / 2));
+        engine.write(0, &[6; UNIT as usize], true).await.unwrap();
+        let stats = engine.monitoring_snapshot().stats;
+        assert_eq!(stats.backing_free_space_error, None);
+        assert_eq!(stats.write_refusals_space_unknown_total, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_below_the_reserve_is_counted_as_such() {
+    let (backing, _, engine) = fixture_with_checkpoint_headroom(RESERVE, CHECKPOINT_HEADROOM).await;
+    let required = RESERVE + CHECKPOINT_HEADROOM + FIRST_APPEND_FOOTPRINT;
+    backing.storage.set_free_bytes(Some(required - 1));
+    for _ in 0..2 {
+        assert_storage_full(engine.write(0, &[0x33; UNIT as usize], false).await);
+    }
+    let stats = engine.monitoring_snapshot().stats;
+    assert_eq!(stats.write_refusals_reserve_total, 2);
+    assert_eq!(stats.write_refusals_space_unknown_total, 0);
+    assert_eq!(stats.write_refusals_journal_limit_total, 0);
+    assert_eq!(stats.write_refusals_overlay_limit_total, 0);
+    assert_eq!(stats.inline_reclaims_total, 0);
+}
+
 #[tokio::test]
 async fn disabled_reserve_skips_the_admission_space_query() {
     let (backing, _, engine) = fixture(0).await;

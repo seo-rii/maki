@@ -31,8 +31,20 @@ pub enum DaemonError {
     Crypto(#[from] maki_crypto::CryptoError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A platform or a feature this build does not have.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// A configuration, a volume or a host this daemon will not attach or
+    /// create: what the message names must change first.
+    #[error("{0}")]
+    Refused(String),
+    /// No remote endpoint answered: an outage, which may pass.
+    #[error("{0}")]
+    Unreachable(String),
+    /// A failed worker or a broken invariant of this program, not a
+    /// property of the configuration or the volume.
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 pub fn parse_and_validate(raw: &str) -> Result<VolumeConfig, ConfigError> {
@@ -88,9 +100,7 @@ pub fn remote_witness_client(
         .map(|address| {
             Ok(maki_witness::ClientOptions {
                 address: address.parse().map_err(|_| {
-                    DaemonError::Unsupported(
-                        "remote witness requires a numeric socket address".into(),
-                    )
+                    DaemonError::Refused("remote witness requires a numeric socket address".into())
                 })?,
                 server_name: remote.server_name.clone(),
                 timeout_ms: remote.timeout_ms,
@@ -102,18 +112,30 @@ pub fn remote_witness_client(
             })
         })
         .collect::<Result<Vec<_>, DaemonError>>()?;
+    // The client names the file it could not use (its role and path), as
+    // the transports' `read_tls_file` does; this names the section.
+    let in_section = |error: std::io::Error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("[backing.rollback_protection.remote] {error}"),
+        )
+    };
     if let Some(identity) = remote.storage_identity {
-        Ok(Arc::new(maki_witness::failover::FailoverClient::new(
-            options,
-            *identity.as_bytes(),
-            remote.timeout_ms,
-        )?))
+        Ok(Arc::new(
+            maki_witness::failover::FailoverClient::new(
+                options,
+                *identity.as_bytes(),
+                remote.timeout_ms,
+            )
+            .map_err(in_section)?,
+        ))
     } else if options.len() == 1 && remote.addresses.is_empty() {
-        Ok(Arc::new(maki_witness::Client::new(
-            options.into_iter().next().expect("checked singleton"),
-        )?))
+        Ok(Arc::new(
+            maki_witness::Client::new(options.into_iter().next().expect("checked singleton"))
+                .map_err(in_section)?,
+        ))
     } else {
-        Err(DaemonError::Unsupported(
+        Err(DaemonError::Refused(
             "witness failover requires an explicit storage_identity".into(),
         ))
     }
@@ -193,7 +215,7 @@ fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backin
         .try_exists()
         .map_err(|error| BACKING_ROOT.refusal(root, error))?
     {
-        return Err(DaemonError::Unsupported(
+        return Err(DaemonError::Refused(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
     }
@@ -255,7 +277,7 @@ fn check_protected_capacity(
     stored: u64,
 ) -> Result<(), DaemonError> {
     if rollback.capacity.0 != stored {
-        return Err(DaemonError::Unsupported(format!(
+        return Err(DaemonError::Refused(format!(
             "protected backing capacity mismatch: configuration {}, stored {stored}; migration is required",
             rollback.capacity.0
         )));
@@ -343,7 +365,7 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
     // As `build_backing` refuses it: a protected root is never read as a
     // plain one because its configuration stanza went missing.
     if view.exists("rollback.format")? {
-        return Err(DaemonError::Unsupported(
+        return Err(DaemonError::Refused(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
     }
@@ -497,14 +519,14 @@ fn resolve_key_source(cred: &CredentialRef) -> Result<(Box<dyn KeySource>, Strin
             let dir = path.parent().unwrap_or(std::path::Path::new("."));
             let name = path
                 .file_name()
-                .ok_or_else(|| DaemonError::Unsupported("bad credential path".into()))?
+                .ok_or_else(|| DaemonError::Refused("bad credential path".into()))?
                 .to_string_lossy()
                 .into_owned();
             Ok((Box::new(FileKeySource::new(dir)), name))
         }
         "credential" => {
             let source = systemd_credential_source().ok_or_else(|| {
-                DaemonError::Unsupported(
+                DaemonError::Refused(
                     "CREDENTIALS_DIRECTORY not set — credential unavailable, failing closed"
                         .to_string(),
                 )
@@ -580,7 +602,7 @@ async fn prepare_provider(config: &VolumeConfig) -> Result<PreparedProvider, Dae
         "fake" => Arc::new(maki_test_support::FakeCryptoProvider::new(unit).with_compat_id(compat)),
         "local-aes-gcm-siv" | "local-aes-xts" => {
             let cred = config.crypto.key.as_ref().ok_or_else(|| {
-                DaemonError::Unsupported("local provider requires [crypto].key".to_string())
+                DaemonError::Refused("local provider requires [crypto].key".to_string())
             })?;
             let (source, name) = resolve_key_source(cred)?;
             if config.crypto.provider == "local-aes-gcm-siv" {
@@ -707,9 +729,9 @@ fn http_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonErr
         .crypto
         .http
         .as_ref()
-        .ok_or_else(|| DaemonError::Unsupported("missing [crypto.http]".to_string()))?;
+        .ok_or_else(|| DaemonError::Refused("missing [crypto.http]".to_string()))?;
     if http.endpoint.is_empty() {
-        return Err(DaemonError::Unsupported(
+        return Err(DaemonError::Refused(
             "remote-http requires at least one [[crypto.http.endpoint]]".to_string(),
         ));
     }
@@ -735,7 +757,7 @@ fn read_tls_file(
     // blocking on a FIFO (same rules as HTTP).
     path.map(|path| {
         maki_crypto_http::read_tls_file(section, field, path, false)
-            .map_err(|error| DaemonError::Unsupported(error.to_string()))
+            .map_err(|error| DaemonError::Refused(error.to_string()))
     })
     .transpose()
 }
@@ -746,9 +768,9 @@ fn websocket_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, Daem
         .crypto
         .websocket
         .as_ref()
-        .ok_or_else(|| DaemonError::Unsupported("missing [crypto.websocket]".to_string()))?;
+        .ok_or_else(|| DaemonError::Refused("missing [crypto.websocket]".to_string()))?;
     if ws.endpoint.is_empty() {
-        return Err(DaemonError::Unsupported(
+        return Err(DaemonError::Refused(
             "remote-websocket requires at least one [[crypto.websocket.endpoint]]".to_string(),
         ));
     }
@@ -800,9 +822,9 @@ fn grpc_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonErr
         .crypto
         .grpc
         .as_ref()
-        .ok_or_else(|| DaemonError::Unsupported("missing [crypto.grpc]".to_string()))?;
+        .ok_or_else(|| DaemonError::Refused("missing [crypto.grpc]".to_string()))?;
     if grpc.endpoint.is_empty() {
-        return Err(DaemonError::Unsupported(
+        return Err(DaemonError::Refused(
             "remote-grpc requires at least one [[crypto.grpc.endpoint]]".to_string(),
         ));
     }
@@ -818,7 +840,7 @@ fn grpc_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonErr
                     private_key_pem: keys.load_text(&key.name)?,
                 }),
                 (None, None) => None,
-                _ => return Err(DaemonError::Unsupported(
+                _ => return Err(DaemonError::Refused(
                     "[crypto.grpc.tls] client certificate and private key must be configured together".into(),
                 )),
             };
@@ -917,7 +939,7 @@ fn resolve_metadata_value(
             // Borrow the guarded key bytes, including on invalid UTF-8. A
             // temporary String/from_utf8 error would release an unguarded copy.
             let text = std::str::from_utf8(secret.expose())
-                .map_err(|_| DaemonError::Unsupported("credential is not valid UTF-8".to_string()))?
+                .map_err(|_| DaemonError::Refused("credential is not valid UTF-8".to_string()))?
                 .trim();
             match &cred.format {
                 Some(template) => {
@@ -926,7 +948,7 @@ fn resolve_metadata_value(
                         .checked_mul(text.len())
                         .and_then(|bytes| bytes.checked_add(template.len() - replacements * 2))
                         .ok_or_else(|| {
-                            DaemonError::Unsupported("formatted credential is too large".into())
+                            DaemonError::Refused("formatted credential is too large".into())
                         })?;
                     // Allocate the final size once: growing String::replace
                     // can free earlier allocations containing credential bytes.
@@ -974,8 +996,9 @@ fn note_probe_failure(
 /// check ends at attach, whatever its answer, so that the native plugin
 /// extends systemd's start deadline while the probes make progress
 /// (`startup.rs`). Every such request ends within the transport's
-/// `timeout` (twice that over WebSocket, where a retry-safe provider makes a
-/// second attempt), and the probes make a bounded number of them; the
+/// `timeout` (twice that over WebSocket, where a retry-safe provider sends a
+/// request once more when the connection an earlier request opened is lost
+/// under it), and the probes make a bounded number of them; the
 /// endpoint set's own requests never report.
 pub(crate) type ProbeProgress = dyn Fn() + Send + Sync;
 
@@ -1071,7 +1094,7 @@ impl EndpointProbe<'_> {
         if finished.wait_for(|done| *done >= index).await.is_ok() {
             Ok(())
         } else {
-            Err(DaemonError::Unsupported(
+            Err(DaemonError::Internal(
                 "the endpoint probes ended before this endpoint's turn".into(),
             ))
         }
@@ -1161,7 +1184,7 @@ impl EndpointProbe<'_> {
                     last = Some(e);
                 }
                 Err(e) => {
-                    return Err(DaemonError::Unsupported(format!(
+                    return Err(DaemonError::Refused(format!(
                         "endpoint {name:?} failed its self-test: {e}"
                     )))
                 }
@@ -1344,7 +1367,7 @@ async fn dispatch_endpoint_set(
             recovered = Arc::new(
                 tokio::task::spawn_blocking(move || Volume::recover(backing, options))
                     .await
-                    .map_err(|e| DaemonError::Unsupported(format!("recovery worker failed: {e}")))?
+                    .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?
                     .map_err(AttachError::from)?,
             );
             &recovered
@@ -1451,7 +1474,7 @@ async fn dispatch_endpoint_set(
         quarantined.push((name, provider));
     }
     if reachable.is_empty() {
-        return Err(DaemonError::Unsupported(format!(
+        return Err(DaemonError::Unreachable(format!(
             "no remote endpoint is reachable; attach refused ({})",
             unreachable.join("; ")
         )));
@@ -1476,14 +1499,11 @@ async fn dispatch_endpoint_set(
     // the async dispatcher; cancellation retains the recovered volume lock.
     let reading = volume.clone();
     let canary = tokio::task::spawn_blocking(move || {
-        maki_format::ab::AbStore::new(
-            maki_format::layout::KEY_CANARY_A,
-            maki_format::layout::KEY_CANARY_B,
-        )
-        .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
+        maki_format::canary::key_canary_store(&reading.superblock().geometry)
+            .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
     })
     .await
-    .map_err(|e| DaemonError::Unsupported(format!("canary storage worker failed: {e}")))??;
+    .map_err(|e| DaemonError::Internal(format!("canary storage worker failed: {e}")))??;
     // The set runs this validation for an endpoint quarantined at attach and
     // again for one whose circuit opened, which may have come back as
     // another backend; with no other validated endpoint admitting requests
@@ -1679,7 +1699,7 @@ pub struct ConfigurationMismatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Refusal {
     /// Geometry, or an NBD size the stored geometry cannot serve.
-    Unsupported(String),
+    Geometry(String),
     /// The crypto identity: provider type, key identity, compatibility id.
     Identity(String),
 }
@@ -1697,7 +1717,7 @@ impl std::fmt::Display for ConfigurationMismatch {
 impl From<ConfigurationMismatch> for DaemonError {
     fn from(mismatch: ConfigurationMismatch) -> Self {
         match mismatch.refusal {
-            Refusal::Unsupported(message) => DaemonError::Unsupported(message),
+            Refusal::Geometry(message) => DaemonError::Refused(message),
             Refusal::Identity(message) => {
                 DaemonError::Attach(AttachError::IdentityMismatch(message))
             }
@@ -1759,7 +1779,7 @@ pub fn configuration_mismatches(
                 setting,
                 configured: configured.to_string(),
                 stored: recovered.to_string(),
-                refusal: Refusal::Unsupported(format!(
+                refusal: Refusal::Geometry(format!(
                     "volume geometry {field} mismatch: configuration {configured}, stored \
                      {recovered}; migration is required"
                 )),
@@ -1777,7 +1797,7 @@ pub fn configuration_mismatches(
                 setting: "nbd.minimum_io",
                 configured: minimum.to_string(),
                 stored: format!("device_block_size {block}, which it must be a multiple of"),
-                refusal: Refusal::Unsupported(format!(
+                refusal: Refusal::Geometry(format!(
                     "NBD minimum_io {minimum} is incompatible with stored volume geometry \
                      device_block_size {block}"
                 )),
@@ -1791,7 +1811,7 @@ pub fn configuration_mismatches(
                     "max_virtual_size {}, which it must divide",
                     stored.max_virtual_size
                 ),
-                refusal: Refusal::Unsupported(format!(
+                refusal: Refusal::Geometry(format!(
                     "NBD minimum_io {minimum} is incompatible with stored volume geometry \
                      max_virtual_size {}; every exported byte must be accessible",
                     stored.max_virtual_size
@@ -2029,7 +2049,7 @@ async fn attach_hardened(
             None => Volume::recover(backing, recovery_options),
         })
         .await
-        .map_err(|e| DaemonError::Unsupported(format!("recovery worker failed: {e}")))?
+        .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?
         .map_err(AttachError::from)?,
     );
     // Everything the configuration fixes at creation, before any provider
@@ -2063,7 +2083,7 @@ async fn attach_hardened(
         (provider, None)
     };
     let volume = Arc::try_unwrap(volume).map_err(|_| {
-        DaemonError::Unsupported("endpoint verification retained the recovered volume".into())
+        DaemonError::Internal("endpoint verification retained the recovered volume".into())
     })?;
     let engine = Engine::attach_recovered(volume, provider, options).await?;
     crate::security::recheck_memory_budget(config)?;
@@ -2190,23 +2210,7 @@ fn create_volume_from_config(
                             rollback.capacity.0,
                         )?;
                         let superblock = initialize_volume(config, &backing, discard)?;
-                        // Dropping the backing releases its writer too, but
-                        // discards a failure, and an authority that did not
-                        // take the release stays held by a session that
-                        // ends here: the first attach is then refused.
-                        backing.release_writer().map_err(|error| {
-                            std::io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "volume {} was created, but the release of its writer \
-                                     session at the remote witness could not be confirmed \
-                                     ({error}); do not create it again: inspect the authority \
-                                     with `maki volume witness` and confirm that any active \
-                                     writer is stale before takeover",
-                                    config.volume.name
-                                ),
-                            )
-                        })?;
+                        release_created_writer(config, &backing)?;
                         return Ok(superblock);
                     }
                     None => {
@@ -2239,6 +2243,26 @@ fn create_volume_from_config(
         None => build_backing(config)?,
     };
     initialize_volume(config, backing.as_ref(), discard)
+}
+
+/// Release the writer session that created the volume of `config`.
+/// Dropping the backing releases it too, but discards a failure, and an
+/// authority that did not take the release stays held by a session that
+/// ends with the command: the first attach is then refused.
+fn release_created_writer(config: &VolumeConfig, backing: &dyn Backing) -> Result<(), DaemonError> {
+    backing.release_writer().map_err(|error| {
+        DaemonError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "volume {} was created, but the release of its writer \
+                 session at the remote witness could not be confirmed \
+                 ({error}); do not create it again: inspect the authority \
+                 with `maki volume witness` and confirm that any active \
+                 writer is stale before takeover",
+                config.volume.name
+            ),
+        ))
+    })
 }
 
 /// Finish initial registration only after an explicitly approved, never-active
@@ -2276,9 +2300,7 @@ fn resume_enrollment(
         .as_ref()
         .filter(|rollback| rollback.remote.is_some())
         .ok_or_else(|| {
-            DaemonError::Unsupported(
-                "enrollment recovery requires remote rollback protection".into(),
-            )
+            DaemonError::Refused("enrollment recovery requires remote rollback protection".into())
         })?;
     let backing = maki_backing::RollbackBacking::recover_enrollment_remote(
         Path::new(&config.backing.root),
@@ -2286,7 +2308,9 @@ fn resume_enrollment(
         rollback.capacity.0,
         expected,
     )?;
-    initialize_volume(config, &backing, discard)
+    let superblock = initialize_volume(config, &backing, discard)?;
+    release_created_writer(config, &backing)?;
+    Ok(superblock)
 }
 
 fn initialize_volume(
@@ -2733,7 +2757,7 @@ root = "/unused-mismatch"
         superblock.provider_type = "local-aes-xts".into();
         let error = refuse_configuration_mismatch(&config, &superblock).unwrap_err();
         assert!(
-            matches!(&error, DaemonError::Unsupported(message) if message ==
+            matches!(&error, DaemonError::Refused(message) if message ==
                 "volume geometry max_virtual_size mismatch: configuration 1048576, stored \
                  2097152; migration is required"),
             "{error}"
@@ -2746,6 +2770,21 @@ root = "/unused-mismatch"
                                configuration says \"local-aes-gcm-siv\""),
             "{error}"
         );
+    }
+
+    /// The daemon log prints these after "startup failed": an endpoint
+    /// outage or a refused configuration read "unsupported: ..." as if the
+    /// build lacked a feature, and a failed worker looked like either.
+    #[test]
+    fn each_kind_of_failure_says_what_it_is() {
+        for (error, text) in [
+            (DaemonError::Unsupported("x".into()), "unsupported: x"),
+            (DaemonError::Refused("x".into()), "x"),
+            (DaemonError::Unreachable("x".into()), "x"),
+            (DaemonError::Internal("x".into()), "internal error: x"),
+        ] {
+            assert_eq!(error.to_string(), text);
+        }
     }
 
     /// Validation keeps the NBD sizes within the configured geometry, so
@@ -2772,7 +2811,7 @@ root = "/unused-mismatch"
         );
         assert!(matches!(
             refuse_configuration_mismatch(&config, &superblock),
-            Err(DaemonError::Unsupported(message)) if message.contains("minimum_io 3145728")
+            Err(DaemonError::Refused(message)) if message.contains("minimum_io 3145728")
         ));
         // A geometry mismatch says what is wrong; the sizes would repeat it.
         config.volume.device_block_size = 4096;

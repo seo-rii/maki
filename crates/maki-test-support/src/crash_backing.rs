@@ -12,7 +12,7 @@
 //!   makes its entire subtree unreachable,
 //! - optionally, any surviving write may be *torn* at sector boundaries of
 //!   a configurable granularity, aligned to the file (a prefix of sectors
-//!   kept, or one sector missing),
+//!   kept, one sector missing, or any subset of its sectors kept),
 //! - a removal that was never dir-synced may resurrect the file,
 //! - a creation that was never dir-synced may vanish even if its data was
 //!   fdatasync'd (orphan inode).
@@ -474,12 +474,19 @@ fn apply(data: &mut Vec<u8>, p: &Pend) {
     }
 }
 
-/// Persist a write partially at sector granularity `gran`: either only a
-/// prefix of its sectors reached the disk (the file did not grow past it),
-/// or every sector but one random one did (a hole of stale bytes inside an
-/// otherwise complete write). Sectors are aligned to the file, not to the
-/// write: a write starting inside a sector can persist that sector's part
-/// without the next one (TEST-004).
+/// Persist a write partially at sector granularity `gran`, in one of three
+/// equally likely ways: only a prefix of its sectors reached the disk (the
+/// file did not grow past it); every sector but one random one did (a hole
+/// of stale bytes inside an otherwise complete write); or each sector
+/// reached it or not independently (sectors persist in any order, so any
+/// subset can survive, for example a middle or last sector alone). In the
+/// last two ways the file grows to cover the whole write, a missing sector
+/// past the old end reading as zeros. The first two stay modes of their own
+/// so that their patterns remain frequent in long writes, where an
+/// independent choice per sector almost never leaves a single hole or a
+/// clean prefix. Sectors are aligned to the
+/// file, not to the write: a write starting inside a sector can persist that
+/// sector's part without the next one (TEST-004).
 fn apply_torn(data: &mut Vec<u8>, offset: u64, src: &[u8], gran: usize, rng: &mut impl Rng) {
     if src.is_empty() {
         return;
@@ -493,37 +500,59 @@ fn apply_torn(data: &mut Vec<u8>, offset: u64, src: &[u8], gran: usize, rng: &mu
     }
     cuts.push(src.len());
     let sectors = cuts.len() - 1;
-    if rng.random_bool(0.5) {
-        let keep = cuts[rng.random_range(0..sectors)];
-        apply(
-            data,
-            &Pend::Write {
-                offset,
-                data: src[..keep].to_vec(),
-            },
-        );
-    } else {
-        let hole = rng.random_range(0..sectors);
-        let (hole_start, hole_end) = (cuts[hole], cuts[hole + 1]);
-        apply(
-            data,
-            &Pend::Write {
-                offset,
-                data: src[..hole_start].to_vec(),
-            },
-        );
-        if hole_end < src.len() {
+    let end = offset as usize + src.len();
+    match rng.random_range(0..3) {
+        0 => {
+            let keep = cuts[rng.random_range(0..sectors)];
             apply(
                 data,
                 &Pend::Write {
-                    offset: offset + hole_end as u64,
-                    data: src[hole_end..].to_vec(),
+                    offset,
+                    data: src[..keep].to_vec(),
                 },
             );
-        } else if data.len() < offset as usize + src.len() {
-            // The hole is the final sector: the file still grew to cover
-            // it (sectors persist in any order), holding stale bytes.
-            data.resize(offset as usize + src.len(), 0);
+        }
+        1 => {
+            let hole = rng.random_range(0..sectors);
+            let (hole_start, hole_end) = (cuts[hole], cuts[hole + 1]);
+            apply(
+                data,
+                &Pend::Write {
+                    offset,
+                    data: src[..hole_start].to_vec(),
+                },
+            );
+            if hole_end < src.len() {
+                apply(
+                    data,
+                    &Pend::Write {
+                        offset: offset + hole_end as u64,
+                        data: src[hole_end..].to_vec(),
+                    },
+                );
+            } else if data.len() < end {
+                // The hole is the final sector: the file still grew to cover
+                // it (sectors persist in any order), holding stale bytes.
+                data.resize(end, 0);
+            }
+        }
+        _ => {
+            for sector in 0..sectors {
+                if rng.random_bool(0.5) {
+                    let (start, stop) = (cuts[sector], cuts[sector + 1]);
+                    apply(
+                        data,
+                        &Pend::Write {
+                            offset: offset + start as u64,
+                            data: src[start..stop].to_vec(),
+                        },
+                    );
+                }
+            }
+            // As for a final hole, the file grew to cover the whole write.
+            if data.len() < end {
+                data.resize(end, 0);
+            }
         }
     }
 }

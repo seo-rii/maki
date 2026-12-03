@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 # `fuzzing` builds `maki_crypto_grpc::fuzzing`, the fuzz harness's way into
 # the provider's reading of a response: the initial headers, the body's
@@ -14,21 +16,23 @@ authors.workspace = true
 fuzzing = []
 
 [dependencies]
+tracing.workspace = true
 # `tls-trust`: the roots every remote transport trusts.
 maki-crypto = { workspace = true, features = ["tls-trust"] }
 # The method-path rule configuration validation applies.
 maki-format.workspace = true
-thiserror.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-uuid.workspace = true
 # Select tonic's explicit ring fallback when no process-global provider exists.
 # Without it rustls infers one, which panics if another dependency enables
 # aws-lc alongside our ring backend. No `tls-*-roots` feature: the provider
 # hands tonic its roots as trust anchors (tonic's native-root loader refuses
 # an empty host store, and its webpki feature pulls the 0.26 webpki-roots line).
-tonic = { version = "0.13", features = ["tls-ring"] }
+# No default features: the provider is a client, and tonic's `router` and
+# `server` features (on by default) put axum, matchit, tower-http, a second
+# socket2 and hyper's server in the production graph. The tests' servers
+# take them from the dev-dependency below.
+tonic = { version = "0.13", default-features = false, features = ["channel", "codegen", "prost", "tls-ring"] }
 # Preserve typed TLS handshake failures through tonic/hyper error wrappers.
 rustls.workspace = true
 prost = "0.13"
@@ -39,9 +43,11 @@ zeroize.workspace = true
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 
 [dev-dependencies]
+# tonic's defaults (`router`, `server`) for the test servers only; with
+# resolver 2 they do not reach a normal build.
+tonic = { version = "0.13", features = ["tls-ring"] }
 maki-backing.workspace = true
 maki-core.workspace = true
-maki-format.workspace = true
 maki-crypto-local.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 rcgen.workspace = true
@@ -53,3 +59,7 @@ bytes = "1"
 # Reads back the options of a socket the TCP connector made
 # (`keepalive_tests.rs`); the version hyper-util sets them with.
 socket2 = { version = "0.6", features = ["all"] }
+thiserror.workspace = true
+uuid.workspace = true
+# Captures the provider's debug events (`review_connect_failure_cause.rs`).
+tracing-subscriber.workspace = true

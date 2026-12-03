@@ -170,6 +170,35 @@ async fn sustained_writes_keep_journal_and_overlay_within_hard_limits() {
     let _ = max_journal;
 }
 
+/// A request whose journal footprint exceeds the hard limit on its own is
+/// refused after one reclaim; the refusal and the reclaim are counted.
+#[tokio::test]
+async fn an_unreclaimable_journal_refusal_is_counted() {
+    let _guard = failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    let p = policy();
+    let engine = engine(&backing, p.clone(), None).await;
+    engine.stop_checkpoint_worker().await;
+    let units = p.journal_max_bytes / RECORD + 1;
+    let error = engine
+        .write(0, &vec![0x6B; (units * UNIT as u64) as usize], false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, maki_core::CoreError::Io(e) if e.kind() == io::ErrorKind::StorageFull),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("journal at hard limit"),
+        "{error}"
+    );
+    let s = engine.stats().await;
+    assert_eq!(s.write_refusals_journal_limit_total, 1);
+    assert_eq!(s.write_refusals_overlay_limit_total, 0);
+    assert_eq!(s.write_refusals_reserve_total, 0);
+    assert_eq!(s.inline_reclaims_total, 1);
+}
+
 // ---------- worker ----------
 
 #[tokio::test]

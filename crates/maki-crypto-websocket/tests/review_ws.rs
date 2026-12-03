@@ -184,6 +184,9 @@ async fn non_retry_safe_websocket_never_resends_after_a_transport_failure() {
         "one connection: the request was not re-sent"
     );
 
+    // A retry-safe provider sends a request again on its own only after a
+    // connection that an earlier request opened was lost
+    // (`review_transparent_resend.rs`); this one opened its own.
     let (url, connections) = server(Mode::DropRequest).await;
     let safe_provider = provider(&url, true);
     let err = safe_provider
@@ -193,7 +196,7 @@ async fn non_retry_safe_websocket_never_resends_after_a_transport_failure() {
     assert!(err.is_retryable(), "{err}");
     assert_eq!(
         connections.load(Ordering::SeqCst),
-        2,
-        "retry-safe: one transparent reconnect + resend"
+        1,
+        "retry-safe: the dispatcher, not the transport, retries this failure"
     );
 }

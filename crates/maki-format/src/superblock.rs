@@ -5,7 +5,9 @@
 //! Writable recovery must use [`load_volume_superblock`] and retain that policy
 //! version, then make the copies durable with [`persist_volume_superblock`]
 //! before it repairs anything. [`Superblock::encode`] deliberately remains the
-//! frozen v1 format.
+//! frozen v1 format, and for that reason only [`VolumeSuperblock`], which
+//! keeps the envelope it was loaded with, is an A/B record: a generic store
+//! of a bare `Superblock` would rewrite a v2 or v3 volume's copies as v1.
 //!
 //! Layout: `MAKISB01 | version u32 | generation u64 | uuid[16] |`
 //! `device_block u32 | crypto_unit u32 | slot_align u32 | max_ct u32 |`
@@ -82,6 +84,38 @@ impl Superblock {
         Ok(out)
     }
 
+    /// The volume model of a copy, whatever supported envelope it uses.
+    /// The envelope version is dropped: [`VolumeSuperblock::decode`] keeps it.
+    pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
+        VolumeSuperblock::decode(data).map(|envelope| envelope.superblock)
+    }
+}
+
+/// The volume model together with the envelope version that selects its
+/// recovery policy. Loading this does not migrate or mutate a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeSuperblock {
+    pub superblock: Superblock,
+    pub metadata_version: u32,
+}
+
+impl VolumeSuperblock {
+    /// Encode an explicitly selected, supported envelope. Callers must not
+    /// use this to convert an existing volume without an offline migration.
+    pub fn encode(&self) -> Vec<u8> {
+        assert!(
+            matches!(
+                self.metadata_version,
+                SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
+            ),
+            "unsupported metadata envelope for encoding"
+        );
+        self.superblock
+            .encode_metadata_version(self.metadata_version)
+            .expect("validated superblock strings")
+    }
+
+    /// Decode a copy together with the envelope version it carries.
     pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
         if data.len() < SUPERBLOCK_SIZE {
             return Err(FormatError::Truncated(format!(
@@ -149,49 +183,17 @@ impl Superblock {
             )));
         }
         Ok(Self {
-            generation,
-            volume_uuid,
-            provider_type,
-            crypto_compatibility_id,
-            key_identity,
-            geometry,
-            format_version,
-            created_unix,
-        })
-    }
-}
-
-/// The volume model together with the envelope version that selects its
-/// recovery policy. Loading this does not migrate or mutate a volume.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VolumeSuperblock {
-    pub superblock: Superblock,
-    pub metadata_version: u32,
-}
-
-impl VolumeSuperblock {
-    /// Encode an explicitly selected, supported envelope. Callers must not
-    /// use this to convert an existing volume without an offline migration.
-    pub fn encode(&self) -> Vec<u8> {
-        assert!(
-            matches!(
-                self.metadata_version,
-                SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-            ),
-            "unsupported metadata envelope for encoding"
-        );
-        self.superblock
-            .encode_metadata_version(self.metadata_version)
-            .expect("validated superblock strings")
-    }
-
-    pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
-        let superblock = Superblock::decode(data)?;
-        // Model decoding checked the complete block, CRC, and supported version.
-        let metadata_version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-        Ok(Self {
-            superblock,
-            metadata_version,
+            superblock: Superblock {
+                generation,
+                volume_uuid,
+                provider_type,
+                crypto_compatibility_id,
+                key_identity,
+                geometry,
+                format_version,
+                created_unix,
+            },
+            metadata_version: version,
         })
     }
 }
@@ -224,60 +226,86 @@ impl crate::ab::AbRecord for VolumeSuperblock {
     }
 }
 
+/// Why a superblock copy was not accepted.
+#[derive(Debug)]
+enum CopyRejection {
+    Missing,
+    /// The file's length, which is not [`SUPERBLOCK_SIZE`].
+    Length(u64),
+    /// The file became shorter while it was read.
+    Shrunk,
+    BadMagic,
+    BadChecksum,
+    /// The checksum holds and the decoder refuses what the copy stores (a
+    /// geometry or string this release does not accept): not damage, and
+    /// a backup holds the same bytes.
+    Refused(FormatError),
+}
+
+impl std::fmt::Display for CopyRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "missing"),
+            Self::Length(length) => write!(f, "{length} bytes, not {SUPERBLOCK_SIZE}"),
+            Self::Shrunk => write!(f, "shorter than {SUPERBLOCK_SIZE} bytes when read"),
+            Self::BadMagic => write!(f, "bad magic"),
+            Self::BadChecksum => write!(f, "bad checksum"),
+            Self::Refused(error) => {
+                write!(
+                    f,
+                    "checksum is intact but this release refuses it ({error})"
+                )
+            }
+        }
+    }
+}
+
+/// A copy and its exact bytes, or why it was not accepted.
+type VolumeCopy = Result<(VolumeSuperblock, Vec<u8>), CopyRejection>;
+
 fn read_volume_copy(
     backing: &dyn maki_backing::Backing,
     path: &str,
-) -> Result<Option<(VolumeSuperblock, Vec<u8>)>, FormatError> {
-    let file = match backing.open(path, false) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    // Never allocate according to an untrusted length. A future envelope may
-    // legitimately have a different size: inspect only its fixed header before
-    // deciding that this side is merely a torn copy of a supported version.
-    let length = file.len()?;
-    if length != SUPERBLOCK_SIZE as u64 {
-        if length >= 12 {
-            let mut header = [0; 12];
-            match file.read_at(0, &mut header) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-                Err(error) => return Err(error.into()),
-            }
-            let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-            if &header[..8] == SUPERBLOCK_MAGIC
-                && !matches!(
-                    version,
-                    SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-                )
-            {
-                // The future layout's checksum location is unknown. Refusing
-                // its recognizable header is safer than downgrading policy.
-                return Err(FormatError::Unsupported(format!(
-                    "superblock version {version}"
-                )));
-            }
+) -> Result<VolumeCopy, FormatError> {
+    use crate::ab::FixedCopyRejection;
+    let bytes = match crate::ab::read_fixed_copy::<SUPERBLOCK_SIZE>(
+        backing,
+        path,
+        SUPERBLOCK_MAGIC,
+        |version| {
+            matches!(
+                version,
+                SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
+            )
+        },
+        "superblock",
+    )? {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            return Ok(Err(match reason {
+                FixedCopyRejection::Missing => CopyRejection::Missing,
+                FixedCopyRejection::Length(length) => CopyRejection::Length(length),
+                FixedCopyRejection::Shrunk => CopyRejection::Shrunk,
+            }))
         }
-        return Ok(None);
-    }
-    let mut bytes = vec![0; SUPERBLOCK_SIZE];
-    match file.read_at(0, &mut bytes) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
+    };
     match VolumeSuperblock::decode(&bytes) {
-        Ok(record) => Ok(Some((record, bytes))),
+        Ok(record) => Ok(Ok((record, bytes.to_vec()))),
         // The decoder checks magic and CRC before checking the envelope. An
         // unknown version with a valid CRC is not permission to select v1.
         Err(error @ FormatError::Unsupported(_)) => Err(error),
-        Err(_) => Ok(None),
+        // Classified by what the bytes are, not by the error's kind: the
+        // decoder's own checks after the checksum can fail as any kind.
+        Err(_) if &bytes[..8] != SUPERBLOCK_MAGIC => Ok(Err(CopyRejection::BadMagic)),
+        Err(_) if strip_verify_crc(&bytes, "superblock").is_err() => {
+            Ok(Err(CopyRejection::BadChecksum))
+        }
+        Err(error) => Ok(Err(CopyRejection::Refused(error))),
     }
 }
 
 /// Superblock copy A, then B, as `read_volume_copy` returns them.
-type VolumeCopies = [Option<(VolumeSuperblock, Vec<u8>)>; 2];
+type VolumeCopies = [VolumeCopy; 2];
 
 const SUPERBLOCK_PATHS: [&str; 2] = [crate::layout::SUPERBLOCK_A, crate::layout::SUPERBLOCK_B];
 
@@ -288,10 +316,41 @@ fn read_volume_copies(backing: &dyn maki_backing::Backing) -> Result<VolumeCopie
     ])
 }
 
-/// The index (0 = A, 1 = B) of the copy [`load_volume_superblock`] selects.
-fn select_volume_copy(copies: &VolumeCopies) -> Result<usize, FormatError> {
-    match copies {
-        [Some((a, a_bytes)), Some((b, b_bytes))] => {
+/// Neither superblock copy was accepted; why, for each.
+pub(crate) struct NoValidCopy([CopyRejection; 2]);
+
+impl NoValidCopy {
+    /// Whether a copy is intact and refused by this release's decoder, so
+    /// that the pair is not (only) damage.
+    pub(crate) fn intact_copy_refused(&self) -> bool {
+        self.0
+            .iter()
+            .any(|rejection| matches!(rejection, CopyRejection::Refused(_)))
+    }
+
+    fn into_error(self) -> FormatError {
+        FormatError::Invalid(format!("no valid superblock ({self})"))
+    }
+}
+
+impl std::fmt::Display for NoValidCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b] = &self.0;
+        write!(
+            f,
+            "{}: {a}; {}: {b}",
+            SUPERBLOCK_PATHS[0], SUPERBLOCK_PATHS[1]
+        )
+    }
+}
+
+/// The index (0 = A, 1 = B) of the copy [`load_volume_superblock`] selects,
+/// or why neither copy was accepted. The copies are moved out only then.
+fn select_volume_copy(
+    copies: &mut VolumeCopies,
+) -> Result<Result<usize, NoValidCopy>, FormatError> {
+    Ok(Ok(match copies {
+        [Ok((a, a_bytes)), Ok((b, b_bytes))] => {
             if a.metadata_version != b.metadata_version {
                 return Err(FormatError::Invalid(
                     "mixed superblock metadata versions; refusing an interrupted format change"
@@ -308,14 +367,38 @@ fn select_volume_copy(copies: &VolumeCopies) -> Result<usize, FormatError> {
                     "conflicting superblocks at the same generation".into(),
                 ));
             }
-            Ok(usize::from(
-                a.superblock.generation < b.superblock.generation,
-            ))
+            usize::from(a.superblock.generation < b.superblock.generation)
         }
-        [Some(_), None] => Ok(0),
-        [None, Some(_)] => Ok(1),
-        [None, None] => Err(FormatError::Invalid("no valid superblock".into())),
-    }
+        [Ok(_), Err(_)] => 0,
+        [Err(_), Ok(_)] => 1,
+        [Err(a), Err(b)] => {
+            let take = |rejection: &mut CopyRejection| {
+                std::mem::replace(rejection, CopyRejection::Missing)
+            };
+            return Ok(Err(NoValidCopy([take(a), take(b)])));
+        }
+    }))
+}
+
+/// Read both copies and select one: the selected envelope and the path of
+/// an invalid partner, if any, or why neither copy was accepted. Errors
+/// other than that one (unreadable copies, an unsupported envelope, copies
+/// that contradict each other) are returned as they are.
+pub(crate) fn select_volume_superblock(
+    backing: &dyn maki_backing::Backing,
+) -> Result<Result<(VolumeSuperblock, Option<&'static str>), NoValidCopy>, FormatError> {
+    let mut copies = read_volume_copies(backing)?;
+    let selected = match select_volume_copy(&mut copies)? {
+        Ok(selected) => selected,
+        Err(none) => return Ok(Err(none)),
+    };
+    let invalid = copies[1 - selected]
+        .is_err()
+        .then_some(SUPERBLOCK_PATHS[1 - selected]);
+    let [a, b] = copies;
+    let selected = if selected == 0 { a } else { b };
+    let (record, _) = selected.map_err(|_| FormatError::Invalid("no valid superblock".into()))?;
+    Ok(Ok((record, invalid)))
 }
 
 /// Load A/B superblocks without erasing their recovery-policy version.
@@ -325,7 +408,8 @@ fn select_volume_copy(copies: &VolumeCopies) -> Result<usize, FormatError> {
 /// A different-sized image with a recognizable unsupported-version header is
 /// also refused; its checksum layout cannot be assumed to match this version.
 /// Hard I/O errors propagate; only absent, torn, or malformed copies may be
-/// replaced by the other side. No disk changes are made here: readable bytes
+/// replaced by the other side. When neither copy is accepted the error
+/// names why each was rejected. No disk changes are made here: readable bytes
 /// are not proof of durability, and writable recovery must follow this with
 /// [`persist_volume_superblock`].
 pub fn load_volume_superblock(
@@ -339,15 +423,7 @@ pub fn load_volume_superblock(
 pub fn load_volume_superblock_with_fallback(
     backing: &dyn maki_backing::Backing,
 ) -> Result<(VolumeSuperblock, Option<&'static str>), FormatError> {
-    let mut copies = read_volume_copies(backing)?;
-    let selected = select_volume_copy(&copies)?;
-    let invalid = copies[1 - selected]
-        .is_none()
-        .then_some(SUPERBLOCK_PATHS[1 - selected]);
-    copies[selected]
-        .take()
-        .map(|(record, _)| (record, invalid))
-        .ok_or_else(|| FormatError::Invalid("no valid superblock".into()))
+    select_volume_superblock(backing)?.map_err(NoValidCopy::into_error)
 }
 
 /// Make the superblock [`load_volume_superblock`] selects durable in both
@@ -374,15 +450,15 @@ pub fn persist_volume_superblock(
     backing: &dyn maki_backing::Backing,
     expected: &VolumeSuperblock,
 ) -> Result<VolumeSuperblock, FormatError> {
-    let copies = read_volume_copies(backing)?;
-    let selected = select_volume_copy(&copies)?;
-    if copies[selected].as_ref().map(|(record, _)| record) != Some(expected) {
+    let mut copies = read_volume_copies(backing)?;
+    let selected = select_volume_copy(&mut copies)?.map_err(NoValidCopy::into_error)?;
+    if copies[selected].as_ref().ok().map(|(record, _)| record) != Some(expected) {
         return Err(FormatError::Invalid(
             "superblock changed after it was validated; refusing to persist it".into(),
         ));
     }
     for side in [selected, 1 - selected] {
-        if let Some((_, bytes)) = &copies[side] {
+        if let Ok((_, bytes)) = &copies[side] {
             let file = backing.open(SUPERBLOCK_PATHS[side], false)?;
             file.set_len(bytes.len() as u64)?;
             file.write_at(0, bytes)?;
@@ -390,7 +466,7 @@ pub fn persist_volume_superblock(
             backing.sync_dir(maki_backing::path::parent(SUPERBLOCK_PATHS[side]))?;
         }
     }
-    if copies[1 - selected].is_some() {
+    if copies[1 - selected].is_ok() {
         return Ok(expected.clone());
     }
     let mut completed = expected.clone();
@@ -398,32 +474,4 @@ pub fn persist_volume_superblock(
         .store(backing, &mut completed)?;
     backing.sync_dir(maki_backing::path::parent(SUPERBLOCK_PATHS[1 - selected]))?;
     Ok(completed)
-}
-
-impl crate::ab::AbRecord for Superblock {
-    // A superblock is always exactly one fixed-size block; anything larger is
-    // corruption and is rejected before it is read (MAKI-026).
-    const MAX_ENCODED_LEN: u64 = SUPERBLOCK_SIZE as u64;
-
-    fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    fn set_generation(&mut self, generation: u64) {
-        self.generation = generation;
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        Superblock::encode(self)
-    }
-
-    fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
-        let bytes = self.encode_metadata_version(SUPERBLOCK_VERSION)?;
-        Self::decode(&bytes)?;
-        Ok(bytes)
-    }
-
-    fn decode(data: &[u8]) -> Result<Self, FormatError> {
-        Superblock::decode(data)
-    }
 }

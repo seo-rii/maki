@@ -295,7 +295,7 @@ fn an_ip_literal_host_is_verified_as_an_ip_address_server_name() {
         ("localhost", false),
         ("crypto.example", false),
     ] {
-        let name = ServerName::try_from(super::unbracketed(host)).unwrap();
+        let name = ServerName::try_from(maki_crypto::remote::unbracketed_host(host)).unwrap();
         if ip_address {
             assert!(matches!(name, ServerName::IpAddress(_)), "{host}: {name:?}");
         } else {

@@ -146,29 +146,65 @@ fn key_from_bytes(bytes: &[u8]) -> SecretBuffer {
     try_hex_decode(bytes).unwrap_or_else(|| SecretBuffer::from_slice(bytes))
 }
 
+/// The largest credential file `FileKeySource` reads. Files are small; the
+/// bound keeps a misconfigured path from pinning arbitrary memory.
+const MAX_CREDENTIAL_BYTES: u64 = 1 << 20;
+
+/// Why an opened, checked credential file could not be read whole.
+#[derive(Debug)]
+enum ReadFailure {
+    /// The file is larger than `MAX_CREDENTIAL_BYTES`.
+    TooLarge,
+    /// The file grew or shrank after `fstat`.
+    Changed,
+    /// The read itself failed.
+    Io(std::io::Error),
+}
+
 /// Read a whole credential file into a guarded buffer without an
-/// intermediate ordinary allocation. Files are small; a bound keeps a
-/// misconfigured path from pinning arbitrary memory.
-fn read_guarded(mut file: std::fs::File, expected_len: u64) -> std::io::Result<SecretBuffer> {
+/// intermediate ordinary allocation.
+fn read_guarded(mut file: std::fs::File, expected_len: u64) -> Result<SecretBuffer, ReadFailure> {
     use std::io::Read;
-    const MAX_CREDENTIAL_BYTES: u64 = 1 << 20;
     if expected_len > MAX_CREDENTIAL_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "credential file exceeds 1 MiB",
-        ));
+        return Err(ReadFailure::TooLarge);
     }
     let mut raw = SecretBuffer::zeroed(expected_len as usize);
-    file.read_exact(raw.expose_mut())?;
+    // A file that shrank after stat ends before the buffer is full.
+    file.read_exact(raw.expose_mut()).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            ReadFailure::Changed
+        } else {
+            ReadFailure::Io(error)
+        }
+    })?;
     // A file that grew after stat is refused rather than partially read.
     let mut probe = [0u8; 1];
-    if file.read(&mut probe)? != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "credential file changed while being read",
-        ));
+    if file.read(&mut probe).map_err(ReadFailure::Io)? != 0 {
+        return Err(ReadFailure::Changed);
     }
     Ok(raw)
+}
+
+/// Say why a credential file that was opened and passed its checks could
+/// not be read: reporting it as "unavailable", the text of a missing file,
+/// hid a wrong path to a large file and failing media. `len` is the size
+/// `fstat` reported; nothing of the content is named.
+fn read_failure(name: &str, len: u64, failure: ReadFailure) -> CryptoError {
+    CryptoError::ProviderFatal(match failure {
+        ReadFailure::TooLarge => format!(
+            "credential file {name:?} is {len} bytes, over the {MAX_CREDENTIAL_BYTES}-byte \
+             (1 MiB) limit for a credential; check that the name refers to the key or token \
+             file — failing closed"
+        ),
+        ReadFailure::Changed => format!(
+            "credential file {name:?} changed while being read (it was {len} bytes when \
+             opened); replace credential files by renaming a complete file into place — \
+             failing closed"
+        ),
+        ReadFailure::Io(error) => {
+            format!("credential file {name:?} could not be read: {error} — failing closed")
+        }
+    })
 }
 
 /// Why a secret file's owner cannot be trusted, or `None` when it is root
@@ -288,7 +324,8 @@ impl FileKeySource {
                 "credential {name:?} is not a regular file"
             )));
         }
-        let raw = read_guarded(file, meta.len()).map_err(|_| missing(name))?;
+        let len = meta.len();
+        let raw = read_guarded(file, len).map_err(|failure| read_failure(name, len, failure))?;
         ensure_present(name, raw.expose())?;
         Ok(raw)
     }
@@ -413,6 +450,37 @@ mod tests {
             FileKeySource::new(dir.path()).load("loose").unwrap().len(),
             32
         );
+    }
+
+    /// A file that grew or shrank between `fstat` and the read is refused
+    /// with a message that says so, and an I/O error keeps its kind: all
+    /// of them were reported as "unavailable", the text of a missing file.
+    #[test]
+    fn a_credential_that_changes_size_while_read_is_reported_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = secret_file(dir.path(), "changing");
+        for stated in [16u64, 48] {
+            let (file, _) = open_credential(&path).unwrap();
+            let message = read_failure("changing", stated, read_guarded(file, stated).unwrap_err())
+                .to_string();
+            assert!(message.contains("\"changing\""), "{stated}: {message}");
+            assert!(
+                message.contains("changed while being read"),
+                "{stated}: {message}"
+            );
+            assert!(
+                message.contains(&format!("{stated} bytes")),
+                "{stated}: {message}"
+            );
+            assert!(!message.contains("unavailable"), "{stated}: {message}");
+        }
+        let (file, meta) = open_credential(&path).unwrap();
+        assert_eq!(read_guarded(file, meta.len()).unwrap().expose(), &[7u8; 32]);
+
+        let error = std::io::Error::from_raw_os_error(libc::EIO);
+        let message = read_failure("changing", 32, ReadFailure::Io(error)).to_string();
+        assert!(message.contains("could not be read"), "{message}");
+        assert!(!message.contains("unavailable"), "{message}");
     }
 
     /// R5-035: keys may be stored as hex, text credentials never are: a

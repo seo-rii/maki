@@ -365,6 +365,55 @@ fn a_raw_disconnect_touches_only_its_own_connection() {
     }
 }
 
+/// The connect's busy retries, the identity checks and allocation read the
+/// same two sysfs attributes and must give one answer for each state of
+/// them: "no connection" only when both are known to be absent, an error
+/// whenever what decides cannot be read, and a `pid` without a backend
+/// identifier a connection (which the identity checks refuse to claim).
+#[test]
+fn the_connection_readers_agree_on_every_sysfs_state() {
+    let fixture = Fixture::new();
+    let sysfs = fixture.0.join("sys");
+    // (pid, backend): None is absent, Some(None) a directory in its place,
+    // which is there but cannot be read as an attribute.
+    type Attribute = Option<Option<&'static str>>;
+    let states: [(Attribute, Attribute); 7] = [
+        (None, None),
+        (Some(Some("4242")), None),
+        (None, Some(Some("maki-x"))),
+        (None, Some(Some(""))),
+        (Some(Some("4242")), Some(Some("maki-x"))),
+        (Some(Some("4242")), Some(None)),
+        (None, Some(None)),
+    ];
+    for (index, (pid, backend)) in states.into_iter().enumerate() {
+        let directory = sysfs.join(format!("nbd{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, attribute) in [("pid", pid), ("backend", backend)] {
+            match attribute {
+                Some(Some(value)) => {
+                    std::fs::write(directory.join(name), format!("{value}\n")).unwrap()
+                }
+                Some(None) => std::fs::create_dir(directory.join(name)).unwrap(),
+                None => {}
+            }
+        }
+    }
+    // A device node that is not a directory: neither attribute can be read.
+    std::fs::write(sysfs.join("nbd7"), "").unwrap();
+    for index in 0..=8u32 {
+        let device = format!("/dev/nbd{index}");
+        let backend = nbd_backend_at(&sysfs, &device);
+        let shows = crate::nbd_kernel::device_shows_connection(&sysfs, index);
+        match (&backend, &shows) {
+            (Ok(Some(_)), Ok(true)) | (Ok(None), Ok(false)) => {}
+            (Err(error), Ok(true)) if error.kind() == io::ErrorKind::Unsupported => {}
+            (Err(error), Err(_)) if error.kind() != io::ErrorKind::Unsupported => {}
+            _ => panic!("nbd{index}: the backend reads {backend:?}, the connection {shows:?}"),
+        }
+    }
+}
+
 /// The kernel acknowledges a disconnect before the device stops showing the
 /// connection: it keeps `pid` and `backend`, and refuses a new connect,
 /// until the last opener of the device has closed it (udev probes a device
@@ -663,6 +712,9 @@ struct FakeSystem {
     readiness_failure: bool,
     replace_on_failure: bool,
     replace_after_deactivate: bool,
+    /// `lvm-deactivate` exits 0 and leaves the mapping active, as a
+    /// `--select` over a PV LVM cannot read does.
+    deactivation_without_effect: bool,
     defer_disconnect: bool,
     /// See [`Linger`]; the device the disconnect left lingering, and the
     /// sleeps since.
@@ -1002,6 +1054,40 @@ fn lvm_preflight_rejects_a_forged_unbound_activation_plan() {
     );
 }
 
+/// Each verb has a run of its own: a plan whose steps belong to two of
+/// attach, detach and grow is none of them, and nothing of it runs. No
+/// plan builder makes one.
+#[test]
+fn a_plan_that_mixes_verbs_runs_no_step() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    let mut attach_and_detach = plan_attach(&request());
+    attach_and_detach
+        .steps
+        .extend(plan_detach(&request()).steps);
+    let error = execute_with(&attach_and_detach, Some(&state), &mut system).unwrap_err();
+    assert!(error.to_string().contains("mixes the steps of"), "{error}");
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+    assert!(system.backends.is_empty());
+    assert!(state.read("pg").unwrap().is_none());
+
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    let attached = state.read("pg").unwrap();
+    system.steps.clear();
+    for mixed in [
+        [plan_detach(&request()), plan_grow(&grow_request())],
+        [plan_grow(&grow_request()), plan_attach(&request())],
+    ] {
+        let [mut plan, other] = mixed;
+        plan.steps.extend(other.steps);
+        let error = execute_with(&plan, Some(&state), &mut system).unwrap_err();
+        assert!(error.to_string().contains("mixes the steps of"), "{error}");
+        assert!(system.steps.is_empty(), "{:?}", system.steps);
+        assert_eq!(state.read("pg").unwrap(), attached);
+    }
+}
+
 #[test]
 fn lvm_preflight_failure_does_not_adopt_a_new_external_mapping_for_rollback() {
     for appeared in [false, true] {
@@ -1220,7 +1306,7 @@ impl System for FakeSystem {
                 }
             }
             PlannedStep::LvmDeactivate { .. } => {
-                self.vg_active = false;
+                self.vg_active &= self.deactivation_without_effect;
                 if self.replace_after_deactivate {
                     self.backends
                         .insert("/dev/nbd3".into(), "other-connection".into());
@@ -1764,8 +1850,19 @@ fn another_connection_during_the_wait_ends_it_and_keeps_the_record() {
             .expect_err("retired the record of a device that carries a connection")
             .to_string();
 
+        // The disconnect did complete: the device is another client's now,
+        // and the refusal says so instead of sending the operator to finish
+        // a disconnect.
         assert!(
-            error.contains("disconnect has not completed"),
+            !error.contains("disconnect has not completed"),
+            "{verb}: {error}"
+        );
+        assert!(
+            error.contains("/dev/nbd3 was disconnected, but another NBD client connected it"),
+            "{verb}: {error}"
+        );
+        assert!(
+            error.contains("`maki-attach cleanup --volume pg`"),
             "{verb}: {error}"
         );
         assert_eq!(system.sleeps, vec![NBD_RELEASE_INTERVAL; 3], "{verb}");
@@ -2033,7 +2130,7 @@ fn readiness_failure_rolls_back_only_the_attachment_just_created() {
     assert!(matches!(
         error,
         ExecError::RolledBack {
-            rollback_failed: 0,
+            rollback_failed: false,
             ..
         }
     ));
@@ -2057,7 +2154,7 @@ fn record_cleanup_error_keeps_the_original_rollback_result() {
         matches!(
             error,
             ExecError::RolledBack {
-                rollback_failed: 0,
+                rollback_failed: false,
                 ..
             }
         ),
@@ -2081,10 +2178,17 @@ fn rollback_does_not_disconnect_a_replacement_connection() {
     assert!(matches!(
         error,
         ExecError::RolledBack {
-            rollback_failed: 1,
+            rollback_failed: true,
             ..
         }
     ));
+    // A halted rollback names the supported way on, never a manual one.
+    let text = error.to_string();
+    assert!(
+        text.contains("run `maki-attach cleanup --volume pg`"),
+        "{text}"
+    );
+    assert!(!text.contains("manual cleanup"), "{text}");
     assert!(!system.steps.contains(&"nbd-disconnect"));
     assert_eq!(
         system.backends.get("/dev/nbd3").map(String::as_str),
@@ -2140,7 +2244,7 @@ fn assert_rollback_rechecks_backend_before_each_step(fault: BackendFault) {
         let clean = matches!(fault, BackendFault::Missing) && expected.len() == 2;
         assert!(
             matches!(error, ExecError::RolledBack { rollback_failed, .. }
-                if rollback_failed == usize::from(!clean)),
+                if rollback_failed == !clean),
             "{fault:?} after {changed_after}: {error}"
         );
         assert_eq!(
@@ -2182,7 +2286,7 @@ fn r3_absent_backend_without_live_resources_retires_record() {
     assert!(matches!(
         error,
         ExecError::RolledBack {
-            rollback_failed: 0,
+            rollback_failed: false,
             ..
         }
     ));
@@ -2312,6 +2416,25 @@ fn detach_refuses_changed_incomplete_or_unreadable_state_before_any_command() {
         assert!(system.steps.is_empty(), "{case}");
         assert!(state.read("pg").unwrap().is_some());
     }
+}
+
+/// O-02: a detach whose device is left on `auto` must disconnect the device
+/// its attach recorded. Without a record it is refused before anything
+/// runs: it never allocates "a free device" to disconnect.
+#[test]
+fn a_detach_without_a_record_is_refused_before_anything_runs() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let _lock = state.lock().unwrap();
+    let mut system = FakeSystem::default();
+    let detach = plan_detach(&request());
+    assert!(detach.needs_device_allocation(), "the device is on auto");
+    let error = execute_with(&detach, Some(&state), &mut system).unwrap_err();
+    assert!(
+        error.to_string().contains("no trusted attach record"),
+        "{error}"
+    );
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
 }
 
 fn grow_request() -> GrowRequest {
@@ -3235,7 +3358,41 @@ mod workload_verify_tests;
 /// inherited everything. The PATH is systemd's default service PATH.
 #[test]
 fn step_commands_do_not_inherit_the_callers_environment() {
-    std::env::set_var("MAKI_ENV_PROBE_LEAK", "leaked");
+    // The caller's variable is set in a copy of this test binary from its
+    // start: setting it here would change the environment of a process
+    // whose other tests run meanwhile.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "exec::tests::child_runs_a_step_with_a_variable_to_leak",
+            "--test-threads=1",
+        ])
+        .env(ENV_PROBE_CHILD, "1")
+        .env("MAKI_ENV_PROBE_LEAK", "leaked")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .contains("test exec::tests::child_runs_a_step_with_a_variable_to_leak ... ok"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const ENV_PROBE_CHILD: &str = "MAKI_PRIVILEGED_EXEC_TEST_ENV_PROBE";
+
+/// Runs only in the copy of this binary that the test above starts.
+#[test]
+fn child_runs_a_step_with_a_variable_to_leak() {
+    if std::env::var_os(ENV_PROBE_CHILD).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var("MAKI_ENV_PROBE_LEAK").as_deref(),
+        Ok("leaked")
+    );
     let step = PlannedStep::ModprobeNbd;
     run(
         &step,
@@ -3528,5 +3685,266 @@ fn nbd_readiness_must_be_observed_by_the_deadline() {
             true
         });
         assert_eq!(ready, expected, "probe completed at {elapsed:?}");
+    }
+}
+
+/// A refusal over what is left of an attachment names it: the mount, the
+/// VG mapping or the holders of the device. "Still has active mounts or
+/// mappings" sent the operator to mountinfo, `dmsetup ls` and sysfs for
+/// what the helper had already observed.
+#[test]
+fn refusals_over_live_resources_name_what_is_left() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let request = request();
+    let mut system = FakeSystem::default();
+    execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+    let record = state.read("pg").unwrap().unwrap();
+
+    // Still attached: the refusal names the commands that end it.
+    let error = execute_with(&plan_attach(&request), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("`maki-attach detach --volume pg`")
+            && error.contains("`maki-attach cleanup --volume pg`"),
+        "{error}"
+    );
+
+    // The connection is gone (a daemon that died), the attachment is not.
+    system.backends.clear();
+    let everything = [
+        "/srv/pg is mounted",
+        "VG vg_maki_pg has active mappings",
+        "/dev/nbd3 has holders or a mount",
+    ];
+    for plan in [plan_attach(&request), plan_detach(&request)] {
+        let error = execute_with(&plan, Some(&state), &mut system)
+            .unwrap_err()
+            .to_string();
+        for found in everything {
+            assert!(error.contains(found), "{found}: {error}");
+        }
+    }
+    system.mounted = false;
+    system.vg_active = false;
+    system.extra_holders = true;
+    let error = execute_with(&plan_attach(&request), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("/dev/nbd3 has holders or a mount"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("is mounted") && !error.contains("VG "),
+        "{error}"
+    );
+    assert_eq!(state.read("pg").unwrap(), Some(record));
+
+    // A holder left below a detach that is about to disconnect.
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+    system.extra_holders = true;
+    let error = execute_with(&plan_detach(&request), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("/dev/nbd3 has holders or a mount")
+            && !error.contains("is mounted")
+            && !error.contains("VG "),
+        "{error}"
+    );
+
+    // A holder that appears with the disconnect.
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+    system.resource_after_disconnect = Some("holder");
+    let error = execute_with(&plan_detach(&request), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("disconnect left") && error.contains("/dev/nbd3 has holders or a mount"),
+        "{error}"
+    );
+
+    // Resources a new attachment would adopt.
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem {
+        mounted: true,
+        vg_active: true,
+        ..Default::default()
+    };
+    let error = execute_with(&plan_attach(&request), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    for found in everything {
+        assert!(error.contains(found), "{found}: {error}");
+    }
+    assert!(
+        system.steps.iter().all(|step| *step == "modprobe-nbd"),
+        "{:?}",
+        system.steps
+    );
+}
+
+/// A configuration that names another attachment than the trusted record
+/// is refused with the settings that differ, by their names in the
+/// configuration file, never their values. A verb without a configuration
+/// file runs on the built-in defaults, which set no volume UUID: the
+/// refusal then names `volume_uuid`.
+#[test]
+fn a_configuration_mismatch_names_the_settings_that_differ() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    let record = state.read("pg").unwrap().unwrap();
+    system.steps.clear();
+    let existing = |text: &str| {
+        parse(text)
+            .unwrap()
+            .into_existing_request("pg", AttachOverrides::default(), false)
+            .unwrap()
+    };
+    let refused = |what: &str, fields: &str| {
+        format!(
+            "{what} configuration does not match the trusted attach record; it differs in {fields}"
+        )
+    };
+
+    let defaults = existing("vg_name = 'vg_other'\nmountpoint = '/srv/other'\n");
+    let error = execute_with(&plan_detach(&defaults), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&refused("detach", "volume_uuid, vg_name, mountpoint")),
+        "{error}"
+    );
+    assert!(
+        !error.contains("vg_other") && !error.contains("/srv/other"),
+        "{error}"
+    );
+    let grow = GrowRequest {
+        volume: defaults.volume.clone(),
+        nbd_device: defaults.nbd_device.clone(),
+        volume_uuid: defaults.volume_uuid.clone(),
+        nbd_socket: defaults.nbd_socket.clone(),
+        vg_name: defaults.vg_name.clone(),
+        lv_name: defaults.lv_name.clone(),
+        lvm_identity: None,
+        fs_uuid: None,
+        target_bytes: 2 << 30,
+        mountpoint: defaults.mountpoint.clone(),
+    };
+    let error = execute_with(&plan_grow(&grow), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&refused("grow", "volume_uuid, vg_name, mountpoint")),
+        "{error}"
+    );
+
+    let pinned = existing(
+        "volume_uuid = '0f7c2b1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c'\nnbd_device = '/dev/nbd5'\n\
+         lv_name = 'other'\n",
+    );
+    let error = execute_with(&plan_detach(&pinned), Some(&state), &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&refused("detach", "nbd_device, lv_name")),
+        "{error}"
+    );
+
+    // Cleanup beside another connection, and recovery of a disconnected
+    // device, compare the same way.
+    system
+        .backends
+        .insert("/dev/nbd3".into(), "other-connection".into());
+    let error = cleanup_with(&plan_detach(&defaults), &state, &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&refused("cleanup", "volume_uuid, vg_name, mountpoint")),
+        "{error}"
+    );
+    system.backends.clear();
+    let error = recover_with(&plan_detach(&defaults), &state, &mut system)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&refused("recovery", "volume_uuid, vg_name, mountpoint")),
+        "{error}"
+    );
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+    assert_eq!(state.read("pg").unwrap(), Some(record));
+}
+
+/// Each setting of the attachment is named when it alone differs, and the
+/// attachment's equality decides whether there is a refusal at all: the
+/// names describe the mismatch, they never let one through.
+#[test]
+fn every_differing_setting_is_named_and_equality_decides() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = FakeSystem::default();
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    let record = state.read("pg").unwrap().unwrap();
+    let recorded = record.attachment.clone();
+    let names = |configured: &crate::plan::AttachmentIdentity, device_differs: bool| {
+        match configuration_mismatch("detach", Some(configured), device_differs, &record) {
+            Some(ExecError::ConfigMismatch { differs, .. }) => Some(differs),
+            Some(other) => panic!("{other}"),
+            None => None,
+        }
+    };
+
+    assert_eq!(names(&recorded, false), None);
+    let mut spelled = recorded.clone();
+    spelled.volume_uuid = spelled.volume_uuid.to_ascii_uppercase();
+    assert_eq!(
+        names(&spelled, false),
+        None,
+        "a UUID's case is not a setting"
+    );
+    assert_eq!(names(&recorded, true), Some(vec!["nbd_device"]));
+
+    let pins = crate::plan::LvmIdentityPins {
+        pv_uuids: vec!["111111-2222-3333-4444-5555-6666-777777".into()],
+        vg_uuid: "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg".into(),
+        lv_uuid: "hhhhhh-iiii-jjjj-kkkk-llll-mmmm-nnnnnn".into(),
+    };
+    type Change = fn(&mut crate::plan::AttachmentIdentity, &crate::plan::LvmIdentityPins);
+    let changes: [(&str, Change); 6] = [
+        ("volume_uuid", |a, _| {
+            a.volume_uuid = "1e2d3c4b-5a69-4788-9a0b-1c2d3e4f5a6b".into()
+        }),
+        ("nbd_socket", |a, _| {
+            a.nbd_socket = "/run/maki/other/nbd.sock".into()
+        }),
+        ("vg_name", |a, _| a.vg_name = "vg_other".into()),
+        ("lv_name", |a, _| a.lv_name = "other".into()),
+        ("lvm_identity", |a, pins| {
+            a.lvm_identity = match a.lvm_identity {
+                Some(_) => None,
+                None => Some(pins.clone()),
+            }
+        }),
+        ("mountpoint", |a, _| a.mountpoint = "/srv/other".into()),
+    ];
+    for (name, change) in changes {
+        let mut configured = recorded.clone();
+        change(&mut configured, &pins);
+        assert_ne!(configured, recorded, "{name}");
+        assert_eq!(names(&configured, false), Some(vec![name]));
+        let with_device = names(&configured, true).unwrap();
+        assert_eq!(with_device.len(), 2, "{name}: {with_device:?}");
+        assert!(with_device.contains(&"nbd_device"), "{name}");
     }
 }

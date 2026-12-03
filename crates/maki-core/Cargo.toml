@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
+publish = false
 
 # `fuzzing` builds `maki_core::fuzzing`, the fuzz harness's way into the
 # journal segment scanner recovery uses (fuzz/harness, target journal_scan).
@@ -26,11 +28,12 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tokio.workspace = true
 futures-util = "0.3"
-async-trait.workspace = true
 
 [dev-dependencies]
 maki-core = { path = ".", features = ["failpoints"] }
+maki-format = { workspace = true, features = ["reference-scanner"] }
 maki-test-support.workspace = true
 rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+async-trait.workspace = true

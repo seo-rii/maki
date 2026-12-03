@@ -5,12 +5,16 @@ the NBD backend has disappeared. It never disconnects an active NBD backend,
 starts a database, repairs a filesystem, or declares database recovery complete.
 Use normal `detach` while the recorded backend is still connected.
 
+Run every command on this page as root, in the host mount namespace. A
+`cleanup` or `recover` `--plan` changes nothing, but it still reads the attach
+configuration, which only root can open below `/etc/maki/attach`.
+
 The packaged services call the convergent selector instead of choosing those
 paths themselves:
 
 ```sh
 maki-attach cleanup --volume pg --config /etc/maki/attach/pg.toml --plan
-sudo maki-attach cleanup --volume pg --config /etc/maki/attach/pg.toml
+maki-attach cleanup --volume pg --config /etc/maki/attach/pg.toml
 ```
 
 Under the attach lock, `cleanup` treats a missing trusted record as success,
@@ -53,7 +57,7 @@ Use the same root-controlled attachment configuration as the original attach:
 
 ```sh
 maki-attach recover --volume pg --config /etc/maki/attach/pg.toml --plan
-sudo maki-attach recover --volume pg --config /etc/maki/attach/pg.toml
+maki-attach recover --volume pg --config /etc/maki/attach/pg.toml
 ```
 
 The plan lists conditional cleanup steps. Execution requires a trusted attach
@@ -204,7 +208,7 @@ root-controlled configuration as attach:
 
 ```sh
 maki-attach verify --volume pg --config /etc/maki/attach/pg.toml --plan
-sudo maki-attach verify --volume pg --config /etc/maki/attach/pg.toml
+maki-attach verify --volume pg --config /etc/maki/attach/pg.toml
 ```
 
 `--plan` prints the required checks only. It does not read the configuration
@@ -248,6 +252,20 @@ bounding set drops both CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE, the mode
 bits must let root read and search the volume root and read the sentinel
 ([unit requirements](operations.md#privileged-helper)). Backend and mapping
 identity are checked again after both potentially blocking reads.
+
+Both of those reads go through the volume's daemon, which can stall, so the
+gate holds the host-wide attach lock only while it reads the record and makes
+its first observation, lets go of it for the filesystem probe, the sentinel
+read and the observation between them, and takes it again, in turn behind
+the helpers that queued meanwhile, for its last observation. That observation
+must find the same record and the same mount: a detach, cleanup or recovery
+of the volume meanwhile retires the record or takes the mount away, and
+attaching the volume again writes a record with a new connection identifier,
+so each of them refuses the gate. A detach or cleanup of the same volume run
+by hand during those reads no longer waits for the gate: it can find the
+filesystem or the LV still open and fail, as it does when the workload holds
+them, and keeps the record for a later run. The packaged units stop the
+workload, and with it its gate, before they detach.
 
 Verification does not initialize a sentinel, run a write probe, repair storage,
 change the attach record, or start a database. A configured first-attach

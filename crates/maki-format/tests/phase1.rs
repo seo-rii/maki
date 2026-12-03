@@ -12,10 +12,12 @@ use maki_format::config::{parse_config, ByteSize};
 use maki_format::error::FormatError;
 use maki_format::geometry::Geometry;
 use maki_format::journal::{
-    encode_record, scan_segment, JournalRecord, ScanOutcome, SegmentHeader,
+    encode_record, scan_segment_bounded, JournalRecord, ScanOutcome, SegmentHeader,
 };
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
-use maki_format::superblock::{Superblock, SUPERBLOCK_SIZE};
+use maki_format::superblock::{
+    Superblock, VolumeSuperblock, SUPERBLOCK_SIZE, SUPERBLOCK_VERSION_V2,
+};
 use maki_test_support::CrashableBacking;
 
 fn uuid1() -> Uuid {
@@ -36,6 +38,15 @@ fn sb() -> Superblock {
         geometry: geom(),
         format_version: 1,
         created_unix: 1_756_684_800,
+    }
+}
+
+/// The superblock as volumes store it: only the versioned envelope is an
+/// A/B record.
+fn volume_sb() -> VolumeSuperblock {
+    VolumeSuperblock {
+        superblock: sb(),
+        metadata_version: SUPERBLOCK_VERSION_V2,
     }
 }
 
@@ -201,13 +212,13 @@ fn ab_store_prefers_highest_valid_generation() {
     let backing = CrashableBacking::new();
     let ab = AbStore::new("superblock.a", "superblock.b");
 
-    assert!(ab.load::<Superblock>(&backing).unwrap().is_none());
+    assert!(ab.load::<VolumeSuperblock>(&backing).unwrap().is_none());
 
-    let mut s = sb();
+    let mut s = volume_sb();
     ab.store(&backing, &mut s).unwrap(); // gen bumped, side A
     ab.store(&backing, &mut s).unwrap(); // side B, higher gen
     let g2 = s.generation();
-    let loaded = ab.load::<Superblock>(&backing).unwrap().unwrap();
+    let loaded = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
     assert_eq!(loaded.generation(), g2);
 
     // Corrupt the newest side: loader falls back to the older valid side.
@@ -218,14 +229,14 @@ fn ab_store_prefers_highest_valid_generation() {
     // find which side holds g2
     let mut buf = vec![0u8; SUPERBLOCK_SIZE];
     a.read_at(0, &mut buf).unwrap();
-    let newest_is_a = Superblock::decode(&buf)
+    let newest_is_a = VolumeSuperblock::decode(&buf)
         .map(|s| s.generation() == g2)
         .unwrap_or(false);
     let newest = if newest_is_a { a } else { b };
     newest.write_at(64, &[0xFF; 8]).unwrap();
     newest.sync_data().unwrap();
 
-    let fallback = ab.load::<Superblock>(&backing).unwrap().unwrap();
+    let fallback = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
     assert_eq!(
         fallback.generation(),
         g2 - 1,
@@ -237,20 +248,20 @@ fn ab_store_prefers_highest_valid_generation() {
 fn ab_store_survives_torn_write_of_new_side() {
     let backing = CrashableBacking::new();
     let ab = AbStore::new("superblock.a", "superblock.b");
-    let mut s = sb();
+    let mut s = volume_sb();
     ab.store(&backing, &mut s).unwrap();
     backing.sync_dir("").unwrap();
     let g1 = s.generation();
 
     // Second store, but the write is torn mid-superblock by a crash.
     // Perform the update without sync by writing directly to the target side.
-    let target = ab.next_target_path::<Superblock>(&backing).unwrap();
+    let target = ab.next_target_path::<VolumeSuperblock>(&backing).unwrap();
     s.set_generation(g1 + 1);
     let f = backing.open(target, true).unwrap();
     f.write_at(0, &s.encode()).unwrap();
     backing.crash_keep_torn_prefix(target, 1000); // torn!
 
-    let loaded = ab.load::<Superblock>(&backing).unwrap().unwrap();
+    let loaded = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
     assert_eq!(
         loaded.generation(),
         g1,
@@ -338,7 +349,7 @@ fn journal_records_scan_cleanly() {
     for i in 0..5u64 {
         buf.extend(encode_record(&rec(i + 1, i * 2, i as u8, 100 + i as usize)).unwrap());
     }
-    let (records, outcome) = scan_segment(&buf, 1);
+    let (records, outcome) = scan_segment_bounded(&buf, 1, 0);
     assert_eq!(records.len(), 5);
     assert_eq!(records[4].sequence, 5);
     assert!(matches!(outcome, ScanOutcome::Clean));
@@ -353,7 +364,7 @@ fn journal_torn_tail_is_truncated() {
     buf.extend(encode_record(&rec(3, 2, 3, 200)).unwrap());
     buf.truncate(full + 50); // torn mid-record-3
 
-    let (records, outcome) = scan_segment(&buf, 1);
+    let (records, outcome) = scan_segment_bounded(&buf, 1, 0);
     assert_eq!(records.len(), 2);
     match outcome {
         ScanOutcome::TornTail { at } => assert_eq!(at, full),
@@ -369,10 +380,11 @@ fn journal_middle_corruption_is_detected_not_truncated() {
     buf.extend(r1);
     buf.extend(encode_record(&rec(2, 1, 2, 200)).unwrap());
     buf.extend(encode_record(&rec(3, 2, 3, 200)).unwrap());
-    // Flip one payload byte in record 1: its CRC fails but record 2 is valid.
+    // Flip one payload byte in record 1, whose bytes were synced: its CRC
+    // fails inside the durable prefix.
     buf[r1_len - 10] ^= 0x01;
 
-    let (_records, outcome) = scan_segment(&buf, 1);
+    let (_records, outcome) = scan_segment_bounded(&buf, 1, buf.len());
     assert!(
         matches!(outcome, ScanOutcome::Corrupt { .. }),
         "middle corruption must be a hard error, got {outcome:?}"
@@ -384,7 +396,7 @@ fn journal_sequence_gap_is_corruption() {
     let mut buf = Vec::new();
     buf.extend(encode_record(&rec(1, 0, 1, 100)).unwrap());
     buf.extend(encode_record(&rec(5, 1, 2, 100)).unwrap()); // gap!
-    let (_r, outcome) = scan_segment(&buf, 1);
+    let (_r, outcome) = scan_segment_bounded(&buf, 1, 0);
     assert!(matches!(outcome, ScanOutcome::Corrupt { .. }));
 }
 
@@ -735,7 +747,7 @@ fn binary_decoders_never_panic_on_garbage() {
         let _ = AllocationMap::decode(&data);
         let _ = ShardCatalog::decode(&data);
         let _ = SegmentHeader::decode(&data);
-        let _ = scan_segment(&data, 1);
+        let _ = scan_segment_bounded(&data, 1, 0);
     }
 }
 
@@ -781,8 +793,8 @@ fn create_volume_initializes_durable_layout() {
     // Everything must survive a lose-all crash immediately after creation.
     backing.crash_all_lost();
     let ab = AbStore::new("superblock.a", "superblock.b");
-    let loaded = ab.load::<Superblock>(&backing).unwrap().unwrap();
-    assert_eq!(loaded.volume_uuid, s.volume_uuid);
+    let loaded = ab.load::<VolumeSuperblock>(&backing).unwrap().unwrap();
+    assert_eq!(loaded.superblock.volume_uuid, s.volume_uuid);
     let cat_ab = AbStore::new("shard-catalog.a", "shard-catalog.b");
     let cat: ShardCatalog = cat_ab.load(&backing).unwrap().unwrap();
     assert_eq!(cat.shard_indices().count(), 0);
