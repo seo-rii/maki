@@ -3,15 +3,16 @@
 //! The control protocol retains its 64 KiB line bound. Reserve 16 KiB for
 //! fixed engine/security/cache fields, their maximum-width numeric values,
 //! the bounded volume name and response envelope. Endpoint status rows and
-//! the three per-endpoint metric maps share the remaining 48 KiB.
+//! the four per-endpoint metric maps share the remaining 48 KiB.
 
 /// Endpoint-dependent part of a complete control response.
 pub const CONTROL_ENDPOINT_BUDGET: usize = 48 * 1024;
 
-/// Status row fields plus three map entries, allowing 20-byte u64 values,
-/// 24-byte finite float representations, object syntax, and field names.
-/// A name can occur four times across these documents; using their combined
-/// cost is conservative because status and metrics are separate responses.
+/// The larger of a status row (whose last failure's text the control
+/// backend cuts to a 96-byte encoding) and four metric map entries,
+/// allowing 20-byte u64 values, 24-byte finite float representations,
+/// object syntax, and field names. A name occurs once in status and four
+/// times in metrics; status and metrics are separate responses.
 const ENDPOINT_FIXED_BYTES: usize = 384;
 const NAME_OCCURRENCES: usize = 4;
 

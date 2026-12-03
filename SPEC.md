@@ -994,10 +994,14 @@ catalog_ab_bytes        = 2 * (28 + 8 * num_shards)
 Geometry creation MUST reject more than 2^24 possible shards, matching the
 supported shard-catalog limit, any capacity calculation that overflows an
 unsigned 64-bit byte count, and a unit count that reaches the reserved
-key-canary unit index (§27), which attach refuses. `maki volume inspect`
-reports the five maximum-layout values above (all but `units_per_shard`) and
-a sixth, the discard-map A/B bytes, which equal `allocation_map_ab_bytes` for
-a v3 volume and are zero for v2. They exclude journal and checkpoint
+key-canary unit index (§27), which attach refuses. Creating a new volume MUST
+also reject more than 2^18 possible shards: every shard written keeps an open
+file descriptor while the volume is attached, and that bound is half of
+systemd's default hard `RLIMIT_NOFILE`. Superblock decode, configuration
+validation and attach keep the 2^24 limit, so an existing volume still opens.
+`maki volume inspect` reports the five maximum-layout values above (all but
+`units_per_shard`) and a sixth, the discard-map A/B bytes, which equal
+`allocation_map_ab_bytes` for a v3 volume and are zero for v2. They exclude journal and checkpoint
 headroom, filesystem metadata and copy-on-write overhead, and application
 temporary space; they are not a full-volume physical reservation. Before
 accepting a journal record, a Linux backing MUST physically allocate the exact
@@ -2531,6 +2535,21 @@ After an inconclusive attempt the endpoint stays quarantined and is
 validated again after `open_initial`; the spacing doubles after each further
 inconclusive attempt, up to `open_max` (§33).
 
+An endpoint validated at attach or later whose circuit opens (§33) may come
+back from its outage as another backend: redeployed with another key or
+profile, or behind a load balancer that now points elsewhere. It MUST NOT
+serve a volume request again until the same validation succeeds anew, with
+the same verdicts and backoff, no earlier than its circuit would admit a
+probe; until then its status reports it not validated. The reference is a
+validated endpoint whose circuit has not opened since its validation and
+admits requests. When there is none (every circuit opened together, or a lone endpoint) the
+endpoint is validated against itself, so the evidence comes from the checks
+that need no peer: its self-test and the key canary (§27). Once validation
+has excluded every endpoint validated before, nothing can serve the volume
+again and every request fails as `ProviderFatal`. A provider that changes
+its key while its circuit stays closed is not detected before the next
+attach.
+
 Initial endpoint selection policy:
 
 ```text
@@ -2713,6 +2732,13 @@ read/write probe succeeds
 ```
 
 If the secure mount is unavailable, the container MUST NOT start.
+
+The probe creates, syncs and reads back a file in the filesystem's root. A
+filesystem with no free block for that file (XFS keeps none back for root)
+therefore fails it, and the attach fails closed like any other unverified
+mount; the refusal MUST carry the probe's error, so that a full filesystem is
+told apart from one that cannot take writes. Making room then needs the manual
+procedure of the operations guide.
 
 The attach helper probes the activated LV before mounting and requires XFS
 TYPE plus the configured `fs_uuid`, when present. It revalidates the NBD

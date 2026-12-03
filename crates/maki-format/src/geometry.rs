@@ -5,6 +5,19 @@ use crate::error::FormatError;
 
 pub const SLOT_HEADER_SIZE: u32 = 64;
 
+/// The most possible shards a new volume may have (2^18).
+///
+/// Every shard a volume has written into keeps its data file open while the
+/// volume is attached, and the binaries raise their soft `RLIMIT_NOFILE`
+/// only to the hard limit, at most 2^20 (systemd's default hard limit is
+/// 2^19). A volume with more shards than descriptors accepts writes until
+/// its shards fill the table, then fails every write into a new shard with
+/// EMFILE and cannot be attached again. This bound is half of systemd's
+/// default hard limit, leaving the rest for the journal, the metadata and
+/// connections. It applies to creation only: an existing superblock decodes
+/// up to the catalog limit ([`crate::catalog::MAX_SHARDS`]).
+pub const MAX_CREATION_SHARDS: u64 = 1 << 18;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Geometry {
     pub device_block_size: u32,
@@ -202,6 +215,31 @@ impl Geometry {
             allocation_map_ab_bytes,
             catalog_ab_bytes,
         })
+    }
+
+    /// Refuse a geometry a new volume may not have: more possible shards
+    /// than [`MAX_CREATION_SHARDS`]. [`Geometry::compute`] does not, so an
+    /// existing volume's superblock still decodes.
+    pub fn check_creatable(&self) -> Result<(), FormatError> {
+        let num_shards = self.num_shards();
+        if num_shards > MAX_CREATION_SHARDS {
+            return Err(FormatError::Invalid(format!(
+                "num_shards {num_shards} exceeds the limit {MAX_CREATION_SHARDS} for a new \
+                 volume: every shard written keeps an open file descriptor while the volume \
+                 is attached; raise shard_logical_size to at least {} bytes",
+                self.min_creatable_shard_size()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The smallest `shard_logical_size` that keeps this volume within
+    /// [`MAX_CREATION_SHARDS`] shards.
+    fn min_creatable_shard_size(&self) -> u64 {
+        let unit = u64::from(self.crypto_unit_size);
+        self.num_units()
+            .div_ceil(MAX_CREATION_SHARDS)
+            .saturating_mul(unit)
     }
 
     /// (shard index, unit index within the shard)

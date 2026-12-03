@@ -241,7 +241,7 @@ fn good_observation() -> MountObservation {
         fs_uuid: Some("abcdef12-3456-4789-abcd-0123456789ab".to_string()),
         sentinel_volume_uuid: Some("0123-4567".to_string()),
         nbd_connected: true,
-        rw_probe_ok: true,
+        rw_probe: Ok(()),
         backing_devices: vec!["/dev/nbd0".to_string()],
         mount_options: vec!["nosuid".to_string(), "nodev".to_string()],
     }
@@ -282,7 +282,10 @@ fn mount_identity_rejects_every_mismatch() {
             Box::new(|o| o.sentinel_volume_uuid = None),
         ),
         ("nbd down", Box::new(|o| o.nbd_connected = false)),
-        ("probe failed", Box::new(|o| o.rw_probe_ok = false)),
+        (
+            "probe failed",
+            Box::new(|o| o.rw_probe = Err("probe failed".into())),
+        ),
     ];
     for (name, mutate) in cases {
         let mut obs = good_observation();
@@ -292,4 +295,20 @@ fn mount_identity_rejects_every_mismatch() {
             "case {name:?} must fail — the container must not start"
         );
     }
+}
+
+/// A failed read/write probe names its cause: the refusal said only "read/write
+/// probe failed", so a filesystem the workload had filled looked like a
+/// broken mount.
+#[test]
+fn a_failed_probe_names_its_cause() {
+    let mut obs = good_observation();
+    obs.rw_probe = Err("No space left on device (os error 28)".into());
+    assert_eq!(
+        verify_mount_identity(&expectation(), &obs)
+            .unwrap_err()
+            .to_string(),
+        "secure mount validation failed: read/write probe failed: No space left on device \
+         (os error 28)"
+    );
 }

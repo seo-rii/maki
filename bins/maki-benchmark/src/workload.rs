@@ -15,6 +15,7 @@ pub struct Description {
     pub read_percent: Option<u64>,
     pub working_set_bytes: u64,
     pub flush_every_operations: Option<u64>,
+    pub concurrent_flush_every_operations: Option<u64>,
     pub seed: u64,
 }
 #[derive(Serialize)]
@@ -49,6 +50,11 @@ pub struct Measurements {
     pub writes: Latencies,
     pub reads: Latencies,
     pub flushes: Latencies,
+    pub concurrent_flushes: Latencies,
+    pub writes_during_flush: Latencies,
+    pub writes_without_flush: Latencies,
+    pub reads_during_flush: Latencies,
+    pub reads_without_flush: Latencies,
     pub elapsed: Duration,
     pub write_elapsed: Duration,
     pub read_elapsed: Duration,
@@ -57,10 +63,14 @@ pub struct Measurements {
     pub verification: VerificationReport,
     pub resources: ResourceReport,
 }
+/// Engine calls in progress: measured reads and writes (`current`, `peak`)
+/// and concurrent FLUSH barriers (`barriers_begun`, `barriers_ended`).
 #[derive(Default)]
 struct Pending {
     current: AtomicU64,
     peak: AtomicU64,
+    barriers_begun: AtomicU64,
+    barriers_ended: AtomicU64,
 }
 impl Pending {
     async fn track<F: Future>(&self, operation: F) -> F::Output {
@@ -69,6 +79,24 @@ impl Pending {
         let _guard = PendingGuard(self);
         operation.await
     }
+
+    async fn barrier<F: Future>(&self, flush: F) -> F::Output {
+        self.barriers_begun.fetch_add(1, Ordering::SeqCst);
+        let _guard = BarrierGuard(self);
+        flush.await
+    }
+
+    /// Taken before a request's engine call; pass it to `overlapped` after.
+    fn barrier_mark(&self) -> u64 {
+        self.barriers_ended.load(Ordering::SeqCst)
+    }
+
+    /// A barrier overlapped the call if it began before the call ended and
+    /// had not ended when the call began: every barrier counted as begun now
+    /// and not yet counted as ended at the mark.
+    fn overlapped(&self, mark: u64) -> bool {
+        self.barriers_begun.load(Ordering::SeqCst) > mark
+    }
 }
 struct PendingGuard<'a>(&'a Pending);
 impl Drop for PendingGuard<'_> {
@@ -76,11 +104,67 @@ impl Drop for PendingGuard<'_> {
         self.0.current.fetch_sub(1, Ordering::SeqCst);
     }
 }
+struct BarrierGuard<'a>(&'a Pending);
+impl Drop for BarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.0.barriers_ended.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 struct Samples {
     writes: Latencies,
     reads: Latencies,
     flushes: Latencies,
+    concurrent_flushes: Latencies,
+    writes_during_flush: Latencies,
+    writes_without_flush: Latencies,
+    reads_during_flush: Latencies,
+    reads_without_flush: Latencies,
+}
+
+/// Issues FLUSH from a task of its own while a cohort's requests run. One
+/// FLUSH runs at a time and at most one more waits: a request that arrives
+/// while one waits joins it, as a database's group commit would.
+struct ConcurrentFlusher {
+    requests: tokio::sync::mpsc::Sender<()>,
+    task: JoinSet<Result<Latencies, String>>,
+}
+
+impl ConcurrentFlusher {
+    fn start(engine: &Engine, pending: &Arc<Pending>, mut latencies: Latencies) -> Self {
+        let (requests, mut received) = tokio::sync::mpsc::channel(1);
+        let engine = engine.clone();
+        let pending = pending.clone();
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            while received.recv().await.is_some() {
+                let began = Instant::now();
+                pending
+                    .barrier(engine.flush())
+                    .await
+                    .map_err(|error| format!("concurrent flush failed: {error}"))?;
+                latencies.record(began.elapsed());
+            }
+            Ok(latencies)
+        });
+        Self { requests, task }
+    }
+
+    fn request(&self) {
+        // Full: a FLUSH is already waiting and will cover this request too.
+        // Closed: the task failed; `finish` reports why.
+        let _ = self.requests.try_send(());
+    }
+
+    /// Wait for the requested FLUSHes and return their latencies.
+    async fn finish(self) -> Result<Latencies, String> {
+        let Self { requests, mut task } = self;
+        drop(requests);
+        task.join_next()
+            .await
+            .expect("one flusher task")
+            .map_err(|error| format!("flush worker failed: {error}"))?
+    }
 }
 #[derive(Clone, Copy)]
 enum Kind {
@@ -235,8 +319,20 @@ async fn phase(
         // A single caller runs its I/O inline in submission order.
         let mut sequencers = (options.concurrency > 1).then(HashMap::new);
         let mut next = first;
+        // A cohort's own FLUSHes end before its drained FLUSH below begins,
+        // so that barrier keeps its meaning and its latency.
+        let flusher = options
+            .concurrent_flush_every
+            .filter(|_| flush)
+            .map(|every| {
+                let latencies =
+                    std::mem::replace(&mut samples.concurrent_flushes, Latencies::new());
+                (every, ConcurrentFlusher::start(engine, pending, latencies))
+            });
         while next < end || !jobs.is_empty() {
-            let (slot, read, elapsed) = if next < end && jobs.len() < options.concurrency {
+            let (slot, read, elapsed, overlapped) = if next < end
+                && jobs.len() < options.concurrency
+            {
                 let index = next;
                 next += 1;
                 let read = match kind {
@@ -276,13 +372,16 @@ async fn phase(
                     let previous = state.load(Ordering::Acquire) & !READ_AFTER_WRITE_FLAG;
                     let generation = if read { previous } else { previous + 1 };
                     let elapsed;
+                    let overlapped;
                     if read {
+                        let mark = pending.barrier_mark();
                         let began = Instant::now();
                         let actual = pending
                             .track(engine.read(offset, size))
                             .await
                             .map_err(|error| format!("read at offset {offset} failed: {error}"))?;
                         elapsed = began.elapsed();
+                        overlapped = pending.overlapped(mark);
                         if !matches_data(&actual, oracle.run_id, offset, generation, size) {
                             return Err(format!("read verification failed at offset {offset} (expected generation {generation})"));
                         }
@@ -291,21 +390,35 @@ async fn phase(
                         }
                     } else {
                         let data = data_for(oracle.run_id, offset, generation, size);
+                        let mark = pending.barrier_mark();
                         let began = Instant::now();
                         pending
                             .track(engine.write(offset, &data, fua))
                             .await
                             .map_err(|error| format!("write at offset {offset} failed: {error}"))?;
                         elapsed = began.elapsed();
+                        overlapped = pending.overlapped(mark);
                         // A rejected/cancelled write must not advance the
                         // expected value used by a later read.
                         state.fetch_add(1, Ordering::Release);
                     }
-                    Ok::<_, String>((slot, read, elapsed))
+                    Ok::<_, String>((slot, read, elapsed, overlapped))
                 };
+                // Request the FLUSH once the request it follows is submitted,
+                // so it can overlap that request and the ones after it.
+                let request_flush = flusher
+                    .as_ref()
+                    .filter(|(every, _)| (index + 1) % every == 0)
+                    .map(|(_, flusher)| flusher);
                 if options.concurrency > 1 {
                     jobs.spawn(operation);
+                    if let Some(flusher) = request_flush {
+                        flusher.request();
+                    }
                     continue;
+                }
+                if let Some(flusher) = request_flush {
+                    flusher.request();
                 }
                 operation.await?
             } else {
@@ -323,11 +436,17 @@ async fn phase(
                     sequencers.remove(&slot);
                 }
             }
-            if read {
-                samples.reads.record(elapsed);
-            } else {
-                samples.writes.record(elapsed);
-            }
+            let (all, split) = match (read, overlapped) {
+                (true, true) => (&mut samples.reads, &mut samples.reads_during_flush),
+                (true, false) => (&mut samples.reads, &mut samples.reads_without_flush),
+                (false, true) => (&mut samples.writes, &mut samples.writes_during_flush),
+                (false, false) => (&mut samples.writes, &mut samples.writes_without_flush),
+            };
+            all.record(elapsed);
+            split.record(elapsed);
+        }
+        if let Some((_, flusher)) = flusher {
+            samples.concurrent_flushes = flusher.finish().await?;
         }
         if flush {
             // A periodic FLUSH follows a drained cohort, so its watermark is
@@ -494,6 +613,11 @@ pub async fn run(
         writes: Latencies::new(),
         reads: Latencies::new(),
         flushes: Latencies::new(),
+        concurrent_flushes: Latencies::new(),
+        writes_during_flush: Latencies::new(),
+        writes_without_flush: Latencies::new(),
+        reads_during_flush: Latencies::new(),
+        reads_without_flush: Latencies::new(),
     };
     let began = Instant::now();
     let result = async {
@@ -575,11 +699,21 @@ pub async fn run(
         writes,
         reads,
         flushes,
+        concurrent_flushes,
+        writes_during_flush,
+        writes_without_flush,
+        reads_during_flush,
+        reads_without_flush,
     } = samples;
     Ok(Measurements {
         writes,
         reads,
         flushes,
+        concurrent_flushes,
+        writes_during_flush,
+        writes_without_flush,
+        reads_during_flush,
+        reads_without_flush,
         elapsed,
         write_elapsed,
         read_elapsed,

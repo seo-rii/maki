@@ -52,7 +52,8 @@ The automated run checks:
   the output, exit status and standard error of LVM's `fullreport`, the
   `blkid` label and filesystem probes, `dmsetup info`, the LV's size and the
   mount source's UUID, each run with the helper's own arguments, an
-  environment of only `PATH` and `LC_ALL=C` and no inherited descriptors;
+  environment of only `PATH`, `LC_ALL=C` and `LVM_SUPPRESS_FD_WARNINGS=1`
+  and no inherited descriptors;
   the device's nodes below `/sys/class/block` (the device, its partitions
   and every mapping above them) in the `helper_sysfs` fuzz input's line
   format; and the mount table. No key or payload is in it;

@@ -14,7 +14,7 @@ use std::process::{Command, Output};
 
 use serde::{Deserialize, Serialize};
 
-use super::{command, identity_error, verify_connection, ExecError, LinuxSystem};
+use super::{command, identity_error, stderr_excerpt, verify_connection, ExecError, LinuxSystem};
 use crate::detach::device_number;
 use crate::plan::LvmIdentityPins;
 use crate::state::BoundDeviceRecord;
@@ -194,14 +194,15 @@ fn verify_administrator_pins(
 }
 
 fn kernel_u64(path: &Path) -> io::Result<u64> {
-    std::fs::read_to_string(path)?
+    crate::sysfs::read(path)?
         .trim()
         .parse()
         .map_err(|_| invalid("invalid kernel block geometry"))
 }
 
 fn number(path: &Path) -> io::Result<(u32, u32)> {
-    let metadata = std::fs::metadata(path)?;
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
     if !metadata.file_type().is_block_device() {
         return Err(invalid("LVM candidate is not a block device"));
     }
@@ -213,19 +214,27 @@ fn discover_at(
     device: &str,
     mut dev_number: impl FnMut(&Path) -> io::Result<(u32, u32)>,
 ) -> io::Result<Vec<Device>> {
+    crate::sysfs::walk(|| discover_once(sysfs, device, &mut dev_number))
+}
+
+fn discover_once(
+    sysfs: &Path,
+    device: &str,
+    mut dev_number: impl FnMut(&Path) -> io::Result<(u32, u32)>,
+) -> io::Result<Vec<Device>> {
     if crate::probe::nbd_index(device).is_none() {
         return Err(invalid("invalid NBD device for LVM preflight"));
     }
     let nbd = device
         .strip_prefix("/dev/")
         .ok_or_else(|| invalid("invalid NBD path"))?;
-    let root = sysfs.join(nbd).canonicalize()?;
+    let root = crate::sysfs::canonicalize(&sysfs.join(nbd))?;
     let total = kernel_u64(&root.join("size"))?;
     if total == 0 {
         return Err(invalid("NBD geometry is empty"));
     }
     let mut names = vec![nbd.to_owned()];
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let name = entry?
             .file_name()
             .into_string()
@@ -241,7 +250,7 @@ fn discover_at(
     let mut devices = Vec::new();
     let mut numbers = BTreeSet::new();
     for name in names {
-        let path = sysfs.join(&name).canonicalize()?;
+        let path = crate::sysfs::canonicalize(&sysfs.join(&name))?;
         let (start, sectors) = if name == nbd {
             (0, total)
         } else {
@@ -259,14 +268,14 @@ fn discover_at(
             }
             (start, sectors)
         };
-        if std::fs::read_dir(path.join("holders"))?
+        if crate::sysfs::list(&path.join("holders"))?
             .next()
             .transpose()?
             .is_some()
         {
             return Err(invalid("LVM candidate already has a kernel holder"));
         }
-        let number = device_number(&std::fs::read_to_string(path.join("dev"))?)?;
+        let number = device_number(&crate::sysfs::read(&path.join("dev"))?)?;
         let path = format!("/dev/{name}");
         if !numbers.insert(number) || dev_number(Path::new(&path))? != number {
             return Err(invalid(
@@ -295,7 +304,13 @@ fn probe_label(output: &Output) -> io::Result<Option<String>> {
     // blkid status 2 conflates no signature with failures to gather data.
     // In particular, never treat that status as proof of an absent PV label.
     if !output.status.success() || !output.stderr.is_empty() || output.stdout.len() > MAX_REPORT {
-        return Err(invalid("LVM candidate label probe failed or was ambiguous"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "LVM candidate label probe failed or was ambiguous: {}",
+                stderr_excerpt(&output.stderr)
+            ),
+        ));
     }
     let text =
         std::str::from_utf8(&output.stdout).map_err(|_| invalid("invalid block label report"))?;
@@ -378,7 +393,7 @@ fn report_command(devices: &[Device]) -> Command {
         "--devices", &device_list(devices), "--config", r#"report { list_item_separator="," }"#,
         "--configreport", "vg", "--options", "vg_name,vg_uuid,vg_seqno,pv_count,vg_missing_pv_count,vg_partial,vg_exported,vg_systemid,vg_lock_type",
         "--configreport", "pv", "--options", "pv_name,pv_uuid,vg_uuid,pv_missing,pv_duplicate",
-        "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout",
+        "--configreport", "lv", "--options", "lv_name,lv_uuid,vg_uuid,lv_layout,lv_role",
         "--configreport", "pvseg", "--options", "pv_uuid",
         "--configreport", "seg", "--options", "lv_uuid"]);
     command
@@ -420,6 +435,24 @@ struct Lv {
     lv_uuid: String,
     vg_uuid: String,
     lv_layout: String,
+    lv_role: String,
+}
+
+/// One `lv_layout` or `lv_role` list, as LVM reports it with the report's
+/// fixed `,` separator: lowercase keywords, none empty or repeated.
+fn report_tokens(list: &str) -> io::Result<BTreeSet<String>> {
+    let mut tokens = BTreeSet::new();
+    for token in list.split(',').map(str::trim) {
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            || !tokens.insert(token.to_owned())
+        {
+            return Err(invalid("invalid or unsupported LVM layout report"));
+        }
+    }
+    Ok(tokens)
 }
 
 pub(super) fn validate(
@@ -536,23 +569,32 @@ pub(super) fn validate(
                 return Err(invalid("configured LV is hidden in the LVM report"));
             }
             let id = uuid(&lv.lv_uuid)?;
-            let mut layout = BTreeSet::new();
-            for token in lv.lv_layout.split(',').map(str::trim) {
-                if token.is_empty()
-                    || !token.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
-                    })
-                    || !layout.insert(token.to_owned())
-                {
-                    return Err(invalid("invalid or unsupported LVM layout report"));
-                }
-            }
+            let layout = report_tokens(&lv.lv_layout)?;
+            let role = report_tokens(&lv.lv_role)?;
             // LVM cachevol format 2 can synthesize cdata/cmeta IDs that are
             // not LV UUIDs in fullreport. Refuse before creating mappings that
             // this unit could not verify or safely roll back afterwards.
             if layout.contains("cache") && layout.contains("cachevol") {
                 return Err(invalid(
                     "cachevol synthetic mapping UUIDs are not supported by preflight",
+                ));
+            }
+            // LVM activates a used thin pool, a VDO pool, a classic snapshot
+            // and its origin as two devices, the lower one named
+            // `<vg>-<lv>-<layer>` (`-tpool`, `-vpool`, `-cow`, `-real`).
+            // `verify_mappings` owns only `<vg>-<lv>`, so such a VG would be
+            // activated, refused by the identity check, and left active by a
+            // rollback that refuses the same mapping. A thin volume implies
+            // its pool, and a pool that has held one keeps its layer after
+            // its volumes are gone, so every thin LV is refused. Cache and
+            // writecache origins keep their plain name.
+            if layout.contains("thin")
+                || layout.contains("vdo")
+                || role.contains("thickorigin")
+                || role.contains("thicksnapshot")
+            {
+                return Err(invalid(
+                    "thin, VDO and snapshot layered mappings are not supported by preflight",
                 ));
             }
             layouts.insert(id.clone(), layout);
@@ -599,9 +641,10 @@ pub(super) fn prepare(record: &BoundDeviceRecord) -> Result<VerifiedLvm, ExecErr
     let labels = read_labels(&devices)?;
     let output = command::capture(&mut report_command(&devices), command::Policy::PROBE)?;
     if !output.status.success() || !output.stderr.is_empty() {
-        return Err(identity_error(
-            "LVM read-only report failed or reported warnings",
-        ));
+        return Err(identity_error(format!(
+            "LVM read-only report failed or reported warnings: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(validate(
         &output.stdout,
@@ -666,7 +709,10 @@ pub(super) fn activate(
     *attempted = true;
     let output = command::capture(&mut activation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM activation failed"));
+        return Err(identity_error(format!(
+            "scoped LVM activation failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }
@@ -693,12 +739,21 @@ fn verify_recovery_devices(
     sysfs: &Path,
     allow_empty_reset: bool,
 ) -> io::Result<()> {
+    crate::sysfs::walk(|| verify_recovery_devices_once(record, verified, sysfs, allow_empty_reset))
+}
+
+fn verify_recovery_devices_once(
+    record: &BoundDeviceRecord,
+    verified: &VerifiedLvm,
+    sysfs: &Path,
+    allow_empty_reset: bool,
+) -> io::Result<()> {
     let nbd = record
         .device
         .strip_prefix("/dev/")
         .ok_or_else(|| invalid("invalid NBD path"))?;
     let mut actual = BTreeSet::new();
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let name = entry?
             .file_name()
             .into_string()
@@ -737,7 +792,7 @@ fn verify_recovery_devices(
         let sectors = kernel_u64(&path.join("size"))?;
         let size_matches =
             sectors == device.sectors || (allow_empty_reset && name == nbd && sectors == 0);
-        if device_number(&std::fs::read_to_string(path.join("dev"))?)? != device.number
+        if device_number(&crate::sysfs::read(&path.join("dev"))?)? != device.number
             || !size_matches
             || (name != nbd
                 && (kernel_u64(&path.join("start"))? != device.start
@@ -776,6 +831,15 @@ fn verify_mappings(
     sysfs: &Path,
     require_target: bool,
 ) -> io::Result<()> {
+    crate::sysfs::walk(|| verify_mappings_once(record, verified, sysfs, require_target))
+}
+
+fn verify_mappings_once(
+    record: &BoundDeviceRecord,
+    verified: &VerifiedLvm,
+    sysfs: &Path,
+    require_target: bool,
+) -> io::Result<()> {
     let expected_name = format!(
         "{}-{}",
         record.attachment.vg_name.replace('-', "--"),
@@ -787,19 +851,19 @@ fn verify_mappings(
         verified.lv_uuid.replace('-', "")
     );
     let mut found = false;
-    for entry in std::fs::read_dir(sysfs)? {
+    for entry in crate::sysfs::list(sysfs)? {
         let entry = entry?;
         if !entry.file_name().as_encoded_bytes().starts_with(b"dm-") {
             continue;
         }
         let path = entry.path();
-        let name = std::fs::read_to_string(path.join("dm/name"))?;
+        let name = crate::sysfs::read(&path.join("dm/name"))?;
         if crate::detach::mapped_volume_group(name.trim()).as_deref()
             != Some(&record.attachment.vg_name)
         {
             continue;
         }
-        let actual_uuid = std::fs::read_to_string(path.join("dm/uuid"))?;
+        let actual_uuid = crate::sysfs::read(&path.join("dm/uuid"))?;
         let actual_uuid = actual_uuid.trim();
         let owned = verified.lvs.iter().any(|(lv_name, id)| {
             let base = format!(
@@ -854,7 +918,10 @@ pub(super) fn deactivate(
     verify_connection(record, &LinuxSystem)?;
     let output = command::capture(&mut deactivation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM rollback failed"));
+        return Err(identity_error(format!(
+            "scoped LVM rollback failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }
@@ -1015,7 +1082,10 @@ pub(super) fn deactivate_recovery(
     }
     let output = command::capture(&mut deactivation_command(verified), command::Policy::STEP)?;
     if !output.status.success() {
-        return Err(identity_error("scoped LVM recovery deactivation failed"));
+        return Err(identity_error(format!(
+            "scoped LVM recovery deactivation failed: {}",
+            stderr_excerpt(&output.stderr)
+        )));
     }
     Ok(())
 }

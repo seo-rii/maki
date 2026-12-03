@@ -228,8 +228,11 @@ configured limits against the endpoint's documented contract.
 | Intrinsic local AEAD capability | Remains verified by the local implementation. |
 
 Endpoint status `validated` means the configured volume's conformance and
-key checks passed. It does not mean that every limit was discovered, that
-all possible inputs were checked, or that replay protection was proven.
+key checks passed, and that the endpoint's circuit has not opened since: an
+endpoint whose circuit opened reports `false` until it has passed them again
+([WebSocket and gRPC contracts](#websocket-and-grpc-contracts) says when).
+It does not mean that every limit was discovered, that all possible inputs
+were checked, or that replay protection was proven.
 Changing a mode cannot bypass the mandatory integrity/context tests.
 
 ## Validation rules
@@ -530,7 +533,12 @@ JSON responses are parsed against the response mapping: values that no
 configured pointer reaches are validated but not kept, so the size limit also
 bounds the memory a response takes, not only its wire bytes.
 Transport error messages omit the request URL, including its query values,
-for connection failures, timeouts, and response-body failures.
+for connection failures, timeouts, and response-body failures. They end with
+the cause where the transport reports one: the operating system's error for a
+connection that failed (a refused connection, a name that does not resolve),
+or the HTTP library's description (a connection closed before the response,
+a body cut short), as in "transport error: error sending request: connection
+closed before message completed".
 How each response status is classified, and the `maki-crypto-error` header
 that reports an integrity failure or a context refusal, is listed under
 [provider error signals](#provider-error-signals).
@@ -780,6 +788,18 @@ inconclusive attempt up to `circuit_breaker.open_max`; it serves only once a
 later validation succeeds in full. Attach itself is stricter: a generic
 refusal of a tamper or context probe, or of the other endpoint's ciphertext,
 refuses the attach.
+An endpoint whose circuit opened after it was validated may return from its
+outage as another backend (redeployed with another key, a load balancer now
+pointing elsewhere), so it takes no volume request until the same
+validation, with the same verdicts and backoff, has passed it again, no
+earlier than its circuit would admit a probe (`validated: false` in its
+status meanwhile). The reference is a validated endpoint whose circuit has
+not opened since and that admits requests; with none (every circuit opened
+together, or a lone endpoint) the endpoint is checked against itself, where
+its self-test and the volume's key canary are the evidence. Once every
+endpoint validated before is excluded, every request fails as provider-fatal
+instead of waiting. A key changed while the circuit stays closed is found
+only at the next attach.
 HalfOpen breaker probes return their admission slots on every exit, including
 operation deadlines, cancellation, request/provider errors, and refusal by the
 retry budget. These neutral outcomes leave the endpoint's failure count
@@ -906,6 +926,11 @@ library holds the request while it reconnects. No later call uses that gRPC
 channel, also one no call has completed on yet: the next call opens a new
 connection through Maki's own connection attempt, which sends no request
 before the connection is ready, and whose failure therefore counts as unsent.
+Over HTTP the endpoint failure names what failed, from the TLS library's typed
+error, as in "TLS authentication or protocol failure: invalid peer
+certificate: expired" (or "unknown issuer", "not valid for the endpoint's
+name", "received fatal alert: BadCertificate"); the names a certificate
+presents are never shown.
 Four failures are classified otherwise:
 
 - A WebSocket upgrade reply that is not a valid upgrade (a 101 without the
@@ -1389,10 +1414,15 @@ shard file because shard files are created at their complete fixed length.
 Every shard in the catalog keeps one open file descriptor while the volume is
 attached. The daemon, `maki` and `maki-check` raise their soft
 `RLIMIT_NOFILE` to the hard limit (at most 2^20) before opening a volume;
-systemd's default hard limit of 524288 is far above any practical shard count.
-A lower hard limit (`LimitNOFILE=`) must leave room for the shards plus the
-journal and connections, or attach fails with `Too many open files`. That error
-names no damage: raise the limit and attach again.
+systemd's default hard limit is 524288 (2^19). `volume create` therefore
+refuses a geometry with more than 262,144 (2^18) possible shards, half of that
+default, and names the smallest `shard_logical_size` that fits. The bound
+allows 16 PiB with the default 64 GiB shards and 16 TiB with 64 MiB shards.
+Configuration validation and attach still accept an existing volume up to the
+catalog limit of 2^24 shards. A lower hard limit (`LimitNOFILE=`) must leave
+room for the shards plus the journal and connections, or writes into a new
+shard fail and attach fails with `Too many open files`. That error names no
+damage: raise the limit and attach again.
 
 These values describe format files at maximum allocation. Add journal and
 checkpoint headroom, filesystem allocation and metadata overhead,

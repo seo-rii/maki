@@ -218,6 +218,7 @@ fn options() -> Options {
         read_percent: None,
         working_set: Some(4096),
         flush_every: None,
+        concurrent_flush_every: None,
         seed: 1,
     }
 }
@@ -242,6 +243,11 @@ fn samples() -> Samples {
         writes: Latencies::new(),
         reads: Latencies::new(),
         flushes: Latencies::new(),
+        concurrent_flushes: Latencies::new(),
+        writes_during_flush: Latencies::new(),
+        writes_without_flush: Latencies::new(),
+        reads_during_flush: Latencies::new(),
+        reads_without_flush: Latencies::new(),
     }
 }
 
@@ -513,6 +519,233 @@ async fn a_serial_phase_polls_the_engine_in_its_first_poll() {
     assert_eq!(pending.peak.load(Ordering::SeqCst), 1);
     writes.await.unwrap();
     assert_eq!(pending.current.load(Ordering::SeqCst), 0);
+}
+
+/// Once armed, each encryption takes one permit of the gate (none at first)
+/// or passes once it closes, so a measured write stays inside its engine call
+/// for as long as the test needs.
+struct GatedProvider {
+    inner: FakeCryptoProvider,
+    armed: AtomicBool,
+    gate: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl CryptoProvider for GatedProvider {
+    async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+        self.inner.capabilities().await
+    }
+
+    async fn encrypt_batch(
+        &self,
+        context: &CryptoContext,
+        items: &[PlaintextUnit],
+    ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+        if self.armed.load(Ordering::Acquire) {
+            if let Ok(permit) = self.gate.acquire().await {
+                permit.forget();
+            }
+        }
+        self.inner.encrypt_batch(context, items).await
+    }
+
+    async fn decrypt_batch(
+        &self,
+        context: &CryptoContext,
+        items: &[CiphertextUnit],
+    ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+        self.inner.decrypt_batch(context, items).await
+    }
+}
+
+#[tokio::test]
+async fn a_concurrent_flush_runs_while_writes_are_in_flight_and_marks_them() {
+    // The drained `--flush-every` barrier never overlaps a measured request,
+    // so it cannot show what a FLUSH holding the volume's exclusive lock
+    // costs the requests around it. This mode issues FLUSH from its own task
+    // while the cohort runs and classifies each request by overlap.
+    let provider = Arc::new(GatedProvider {
+        inner: FakeCryptoProvider::new(4096),
+        armed: AtomicBool::new(false),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let engine = attach_provider(provider.clone()).await;
+    provider.armed.store(true, Ordering::Release);
+    let mut options = options();
+    // Writes 0 and 1 wait at the gate. One of them passes; its completion
+    // submits write 2, the third operation, which requests the FLUSH.
+    options.ops = 3;
+    options.concurrency = 2;
+    options.concurrent_flush_every = Some(3);
+    let oracle = Arc::new(Oracle::new(3, &options).unwrap());
+    let pending = Arc::new(Pending::default());
+    let mut samples = samples();
+    let writes = phase(
+        &engine,
+        &options,
+        3,
+        Kind::Write,
+        &oracle,
+        &pending,
+        &mut samples,
+    );
+    // A backstop, not a timing assumption: a missing FLUSH fails the test
+    // instead of leaving it spinning.
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while pending.current.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both writes wait at the gate");
+        assert_eq!(pending.barriers_begun.load(Ordering::SeqCst), 0);
+        provider.gate.add_permits(1);
+        // The FLUSH begins after the first write ended and ends while the
+        // other one still waits at the gate.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while pending.barriers_ended.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a concurrent FLUSH ends while a write waits");
+        assert!(pending.current.load(Ordering::SeqCst) >= 1);
+        provider.gate.close();
+    };
+    let (result, ()) = tokio::join!(writes, release);
+    result.unwrap();
+    assert_eq!(samples.concurrent_flushes.report().samples, 1);
+    assert_eq!(pending.barriers_begun.load(Ordering::SeqCst), 1);
+    assert_eq!(pending.barriers_ended.load(Ordering::SeqCst), 1);
+    // The write that waited through the FLUSH overlapped it; the one that
+    // ended before the FLUSH was requested did not. Write 2 may be either.
+    let during = samples.writes_during_flush.report().samples;
+    let without = samples.writes_without_flush.report().samples;
+    assert!(
+        (1..=2).contains(&during),
+        "{during} writes during the FLUSH"
+    );
+    assert!((1..=2).contains(&without), "{without} writes without it");
+    assert_eq!(during + without, 3);
+    assert_eq!(samples.writes.report().samples, 3);
+    // The cohort's drained FLUSH stays in its own histogram.
+    assert_eq!(samples.flushes.report().samples, 1);
+    assert_eq!(pending.current.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_request_overlaps_exactly_the_barriers_in_progress_during_its_call() {
+    // A barrier is held open by a oneshot until the test lets it end.
+    async fn barrier_open(
+        pending: &Arc<Pending>,
+    ) -> (tokio::sync::oneshot::Sender<()>, JoinSet<()>) {
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let mut task = JoinSet::new();
+        let held = pending.clone();
+        task.spawn(async move {
+            held.barrier(async {
+                let _ = ended.await;
+            })
+            .await;
+        });
+        while pending.barriers_begun.load(Ordering::SeqCst)
+            == pending.barriers_ended.load(Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+        (end, task)
+    }
+    async fn close(barrier: (tokio::sync::oneshot::Sender<()>, JoinSet<()>)) {
+        let (end, mut task) = barrier;
+        end.send(()).unwrap();
+        task.join_next().await.unwrap().unwrap();
+    }
+    let pending = Arc::new(Pending::default());
+
+    // No barrier at all.
+    let mark = pending.barrier_mark();
+    assert!(!pending.overlapped(mark));
+
+    // A barrier that ended before the call began does not count.
+    close(barrier_open(&pending).await).await;
+    let mark = pending.barrier_mark();
+    assert!(!pending.overlapped(mark));
+
+    // In progress when the call begins, ended before it ends.
+    let barrier = barrier_open(&pending).await;
+    let mark = pending.barrier_mark();
+    close(barrier).await;
+    assert!(pending.overlapped(mark));
+
+    // In progress when the call begins and still when it ends.
+    let barrier = barrier_open(&pending).await;
+    let mark = pending.barrier_mark();
+    assert!(pending.overlapped(mark));
+    close(barrier).await;
+
+    // Begun and ended within the call.
+    let mark = pending.barrier_mark();
+    close(barrier_open(&pending).await).await;
+    assert!(pending.overlapped(mark));
+
+    // Begun during the call and still in progress when it ends.
+    let mark = pending.barrier_mark();
+    let barrier = barrier_open(&pending).await;
+    assert!(pending.overlapped(mark));
+    close(barrier).await;
+
+    // A barrier whose future is dropped unfinished still ends.
+    let barrier = barrier_open(&pending).await;
+    let (_end, mut task) = barrier;
+    task.abort_all();
+    while task.join_next().await.is_some() {}
+    let mark = pending.barrier_mark();
+    assert!(!pending.overlapped(mark));
+}
+
+#[tokio::test]
+async fn without_concurrent_flushes_no_request_overlaps_a_barrier() {
+    let (engine, _) = fixture().await;
+    let mut options = options();
+    options.read_percent = Some(50);
+    options.flush_every = Some(4);
+    let result = run(engine, &options, 4 * 4096).await.unwrap();
+    assert_eq!(result.concurrent_flushes.report().samples, 0);
+    assert_eq!(result.flushes.report().samples, 4);
+    assert_eq!(result.writes_during_flush.report().samples, 0);
+    assert_eq!(result.reads_during_flush.report().samples, 0);
+    assert_eq!(result.writes_without_flush.report().samples, 8);
+    assert_eq!(result.reads_without_flush.report().samples, 8);
+}
+
+#[tokio::test]
+async fn a_mixed_run_with_concurrent_flushes_verifies_and_accounts_every_request() {
+    for concurrency in [1, 8] {
+        let (engine, _) = fixture().await;
+        let mut options = options();
+        options.ops = 64;
+        options.concurrency = concurrency;
+        options.read_percent = Some(50);
+        options.random = true;
+        options.concurrent_flush_every = Some(4);
+        let result = run(engine, &options, 8 * 4096).await.unwrap();
+        let issued = result.concurrent_flushes.report().samples;
+        assert!((1..=16).contains(&issued), "{issued} concurrent flushes");
+        // One drained FLUSH ends the single cohort, as before.
+        assert_eq!(result.flushes.report().samples, 1);
+        assert_eq!(
+            result.writes_during_flush.report().samples
+                + result.writes_without_flush.report().samples,
+            result.writes.report().samples
+        );
+        assert_eq!(
+            result.reads_during_flush.report().samples
+                + result.reads_without_flush.report().samples,
+            result.reads.report().samples
+        );
+        assert_eq!(result.verification.final_sweep_verified_slots, 8);
+    }
 }
 
 thread_local! {

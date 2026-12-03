@@ -708,7 +708,8 @@ fn lvm_report_fixture() -> serde_json::Value {
         "pv": [{"pv_name": "/dev/nbd3", "pv_uuid": "111111-2222-3333-4444-5555-6666-777777",
             "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg", "pv_missing": "0", "pv_duplicate": "0"}],
         "lv": [{"lv_name": "data", "lv_uuid": "hhhhhh-iiii-jjjj-kkkk-llll-mmmm-nnnnnn",
-            "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg", "lv_layout": "linear"}]
+            "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg", "lv_layout": "linear",
+            "lv_role": "public"}]
     }]})
 }
 
@@ -858,7 +859,8 @@ fn inventory_system(fixture: &Fixture, count: usize, hidden: bool) -> InventoryS
             "lv_name": if hidden { format!("[{name}]") } else { name },
             "lv_uuid": uuid,
             "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg",
-            "lv_layout": "linear"
+            "lv_layout": "linear",
+            "lv_role": if hidden { "private" } else { "public" }
         }));
     }
     let sysfs = fixture.0.join("sys");
@@ -940,7 +942,8 @@ fn oversized_lvm_inventory_is_rejected_before_activation() {
                 "lv_name": format!("extra_{index}"),
                 "lv_uuid": format!("{index:06}-iiii-jjjj-kkkk-llll-mmmm-nnnnnn"),
                 "vg_uuid": "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg",
-                "lv_layout": "linear"
+                "lv_layout": "linear",
+                "lv_role": "public"
             }));
     }
     let mut system = FakeSystem {
@@ -1165,7 +1168,7 @@ impl System for FakeSystem {
             return Err(ExecError::StepFailed {
                 step: step.to_string(),
                 status: (self.signalled_at != Some(step.kind())).then_some(5),
-                stderr: "external command output omitted".into(),
+                detail: "the command wrote nothing to stderr".into(),
             });
         }
         if self.fail_at == Some(step.kind()) {
@@ -2563,7 +2566,10 @@ impl ReviewForeignMountSystem {
                 .join(format!("nbd{}", nbd_index(nbd_device).unwrap()))
                 .join("pid")
                 .exists(),
-            rw_probe_ok: touch && entry.is_some() && rw_probe(mountpoint),
+            rw_probe: match entry {
+                Some(_) if touch => rw_probe(mountpoint).map_err(|error| error.to_string()),
+                _ => Err(RW_PROBE_NOT_RUN.into()),
+            },
             mount_options: entry.map(|entry| entry.mount_options).unwrap_or_default(),
             backing_devices,
         }
@@ -3221,13 +3227,13 @@ fn a_failed_step_prints_its_exit_status_as_a_number() {
         ExecError::StepFailed {
             step: "modprobe nbd".into(),
             status,
-            stderr: "external command output omitted".into(),
+            detail: "the command wrote nothing to stderr".into(),
         }
         .to_string()
     };
     assert_eq!(
         failed(Some(1)),
-        "step \"modprobe nbd\" failed with status 1: external command output omitted"
+        "step \"modprobe nbd\" failed with status 1: the command wrote nothing to stderr"
     );
     let signalled = failed(None);
     assert!(signalled.contains("a signal ended it"), "{signalled}");
@@ -3235,6 +3241,145 @@ fn a_failed_step_prints_its_exit_status_as_a_number() {
         !signalled.contains("Some") && !signalled.contains("None"),
         "{signalled}"
     );
+}
+
+/// A failed command's error carries what the command wrote to stderr. It
+/// said "failed with status 32: the command wrote nothing to stderr" for a busy
+/// `umount`, so the operator had to run the command again by hand, outside
+/// the attach lock, to learn why.
+#[test]
+fn a_failed_step_carries_what_the_command_wrote_to_stderr() {
+    let step = PlannedStep::Umount {
+        mountpoint: "/srv/pg".into(),
+    };
+    let error = run(
+        &step,
+        "sh",
+        &["-c", "echo 'umount: /srv/pg: target is busy.' >&2; exit 32"],
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("step \"{step}\" failed with status 32: umount: /srv/pg: target is busy.")
+    );
+    let silent = run(&step, "sh", &["-c", "echo on stdout; exit 1"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        silent.ends_with("failed with status 1: the command wrote nothing to stderr"),
+        "{silent}"
+    );
+}
+
+/// What LVM, XFS and mount print can echo names read from the volume. The
+/// excerpt is one line of printable ASCII, so it can neither forge a log
+/// line nor send a terminal sequence, and it is bounded, keeping the end,
+/// where LVM puts its conclusion after its warnings.
+#[test]
+fn a_failed_steps_stderr_is_one_bounded_printable_line() {
+    let step = PlannedStep::LvmDeactivate {
+        vg_name: "vg_maki_pg".into(),
+    };
+    let text = run(
+        &step,
+        "sh",
+        &[
+            "-c",
+            "printf '  WARNING: \\033[2Jgone\\tnow \\303\\251\\r\\nforged: line\\n\\n' >&2; exit 5",
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        text.ends_with("WARNING: ?[2Jgone now ?? | forged: line"),
+        "{text}"
+    );
+    let long = run(
+        &step,
+        "sh",
+        &[
+            "-c",
+            "head -c 20000 /dev/zero | tr '\\0' a >&2; printf '\\n  Insufficient free space\\n' >&2; \
+             exit 5",
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    for text in [&text, &long] {
+        assert!(text.bytes().all(|b| (0x20..0x7f).contains(&b)), "{text}");
+    }
+    assert!(long.len() < 1024, "{}", long.len());
+    assert!(long.ends_with("aaa | Insufficient free space"), "{long}");
+    assert!(long.contains(": ...aaa"), "{long}");
+}
+
+/// XFS keeps no blocks back for root: a filesystem the workload has filled
+/// refuses the probe file, and the attach rolls back. The refusal says that
+/// the filesystem is full and where the way out is described; every other
+/// failure keeps its own error.
+#[test]
+fn a_probe_without_space_points_to_the_way_out() {
+    for errno in [libc::ENOSPC, libc::EDQUOT] {
+        let plain = io::Error::from_raw_os_error(errno);
+        let error = rw_probe_failure(io::Error::from_raw_os_error(errno));
+        assert_eq!(error.kind(), plain.kind());
+        let text = error.to_string();
+        assert!(text.starts_with(&plain.to_string()), "{text}");
+        assert!(
+            text.contains("A full filesystem cannot be attached"),
+            "{text}"
+        );
+    }
+    let other = rw_probe_failure(io::Error::from_raw_os_error(libc::EROFS));
+    assert_eq!(other.raw_os_error(), Some(libc::EROFS));
+}
+
+/// Only an attach rolls back. A detach or a grow whose step fails is
+/// resumed by its next attempt, so its error is the step's own: it ended in
+/// "rolled back 0 step(s)", which told of an undo that never ran.
+#[test]
+fn a_failed_detach_or_grow_step_reports_no_rollback() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let _lock = state.lock().unwrap();
+    let mut system = FakeSystem::default();
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    system.nonzero_at = Some("xfs-growfs");
+    let error = execute_with(&plan_grow(&grow_request()), Some(&state), &mut system).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ExecError::StepFailed {
+                status: Some(5),
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("rolled back"), "{error}");
+    system.nonzero_at = Some("umount");
+    let error = execute_with(&plan_detach(&request()), Some(&state), &mut system).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ExecError::StepFailed {
+                status: Some(5),
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("rolled back"), "{error}");
+    assert!(state.read("pg").unwrap().is_some());
+}
+
+/// Automatic allocation takes only the devices the module created: with
+/// the default 16 all taken, the refusal names the module parameter that
+/// gives more.
+#[test]
+fn no_free_device_names_the_module_parameter() {
+    let text = ExecError::NoFreeDevice.to_string();
+    assert!(text.contains("nbds_max"), "{text}");
 }
 
 /// BUG-096: the mount source comes from mountinfo, and whoever mounts on

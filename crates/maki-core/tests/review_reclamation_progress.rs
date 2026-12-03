@@ -108,15 +108,10 @@ fn failed_window_does_not_block_later_windows_in_the_same_shard() {
     })));
     volume.checkpoint().unwrap();
     assert!(slot_has_bytes(&backing, &geometry, 1));
-    assert!(
-        slot_has_bytes(&backing, &geometry, 4097),
-        "a pass must still scan at most 4096 positions"
-    );
-    volume.checkpoint().unwrap();
-    assert!(slot_has_bytes(&backing, &geometry, 1));
+    // Both sparse runs fit the same discard-count budget.
     assert!(!slot_has_bytes(&backing, &geometry, 4097));
     backing.set_fault_hook(None);
-    // Finish the two untouched windows, then revisit the failed first one.
+    // Revisit the failed range after the backing recovers.
     for _ in 0..3 {
         volume.checkpoint().unwrap();
     }

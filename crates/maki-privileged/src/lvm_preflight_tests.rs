@@ -46,9 +46,9 @@ fn fixture() -> serde_json::Value {
             {"pv_name":"/dev/nbd3p1","pv_uuid":PV1,"vg_uuid":VG,"pv_missing":"0","pv_duplicate":"0"},
             {"pv_name":"/dev/nbd3p2","pv_uuid":PV2,"vg_uuid":VG,"pv_missing":"0","pv_duplicate":"0"}],
         "lv": [
-            {"lv_name":"data","lv_uuid":LV,"vg_uuid":VG,"lv_layout":"thin,sparse"},
-            {"lv_name":"[pool_tdata]","lv_uuid":"111111-aaaa-bbbb-cccc-dddd-eeee-ffffff","vg_uuid":VG,"lv_layout":"striped"},
-            {"lv_name":"[pool_tmeta]","lv_uuid":"222222-aaaa-bbbb-cccc-dddd-eeee-ffffff","vg_uuid":VG,"lv_layout":"raid,raid1"}],
+            {"lv_name":"data","lv_uuid":LV,"vg_uuid":VG,"lv_layout":"linear","lv_role":"public"},
+            {"lv_name":"[pool_tdata]","lv_uuid":"111111-aaaa-bbbb-cccc-dddd-eeee-ffffff","vg_uuid":VG,"lv_layout":"striped","lv_role":"private,cache,pool,data"},
+            {"lv_name":"[pool_tmeta]","lv_uuid":"222222-aaaa-bbbb-cccc-dddd-eeee-ffffff","vg_uuid":VG,"lv_layout":"raid,raid1","lv_role":"private,cache,pool,metadata"}],
         "pvseg": [], "seg": []
     }]})
 }
@@ -480,6 +480,68 @@ fn cachevol_synthetic_mapping_ids_are_rejected_before_activation() {
     assert!(check(&report).is_err());
 }
 
+/// LVM activates a used thin pool, a VDO pool and a classic snapshot or its
+/// origin as two devices, the lower one named `<vg>-<lv>-<layer>`, which
+/// `verify_mappings` never owns: attach would fail after activation and its
+/// rollback halt with the VG active. Preflight refuses them before then.
+#[test]
+fn layouts_that_activate_name_layered_mappings_are_refused_before_activation() {
+    for (field, value) in [
+        ("lv_layout", "thin,pool"),
+        ("lv_layout", "thin,sparse"),
+        ("lv_layout", "vdo,pool"),
+        ("lv_layout", "vdo,sparse"),
+        ("lv_role", "public,origin,thickorigin"),
+        ("lv_role", "public,origin,thickorigin,multithickorigin"),
+        ("lv_role", "public,snapshot,thicksnapshot"),
+    ] {
+        for index in [0, 1] {
+            let mut report = fixture();
+            report["report"][0]["lv"][index][field] = value.into();
+            let error = check(&report).unwrap_err();
+            assert!(
+                error.to_string().contains("not supported by preflight"),
+                "{field}={value} on LV {index}: {error}"
+            );
+        }
+    }
+    // Cache and writecache origins keep their plain name (the `-real` layer
+    // is only in their UUID), so they stay admitted.
+    for role in [
+        "private,cache,origin,cacheorigin",
+        "private,writecache,origin,writecacheorigin",
+    ] {
+        let mut report = fixture();
+        report["report"][0]["lv"][1]["lv_role"] = role.into();
+        assert!(check(&report).is_ok(), "{role}");
+    }
+}
+
+#[test]
+fn the_reported_role_is_required_and_its_tokens_are_checked() {
+    let mut report = fixture();
+    report["report"][0]["lv"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("lv_role");
+    assert!(check(&report).is_err());
+    for role in [
+        "",
+        "private,,data",
+        "Private",
+        "private|data",
+        "private,private",
+    ] {
+        let mut report = fixture();
+        report["report"][0]["lv"][1]["lv_role"] = role.into();
+        assert!(check(&report).is_err(), "{role:?}");
+    }
+    let command = report_command(&devices());
+    assert!(command
+        .get_args()
+        .any(|arg| arg == "lv_name,lv_uuid,vg_uuid,lv_layout,lv_role"));
+}
+
 #[test]
 fn kernel_partition_parent_geometry_device_number_and_holders_are_verified() {
     for fault in ["none", "parent", "number", "range", "overflow", "holder"] {
@@ -637,6 +699,67 @@ fn discovery_counts_the_nbd_parent_separately_from_pv_partitions() {
             } else {
                 assert!(found.is_err());
             }
+        }
+    }
+}
+
+/// A partition listed for preflight and gone when read (the kernel rescans a
+/// device's partition table when it is opened) is not a candidate, and its
+/// absence is not a failed observation.
+#[test]
+fn a_partition_that_goes_during_discovery_is_not_a_candidate() {
+    // The kernel removes the inventory link and the object behind it
+    // together. The walk uses the link twice and the object four times.
+    for (link, uses_of_it) in [(true, 2), (false, 4)] {
+        for at in 1..=uses_of_it {
+            let case = format!("{} use {at}", if link { "link" } else { "object" });
+            let tree = Tree::new();
+            let class = tree.0.join("class");
+            let root = tree.0.join("block/nbd3");
+            let partition = root.join("nbd3p1");
+            std::fs::create_dir_all(root.join("holders")).unwrap();
+            std::fs::create_dir_all(partition.join("holders")).unwrap();
+            std::fs::create_dir(&class).unwrap();
+            std::fs::write(root.join("dev"), "43:3").unwrap();
+            std::fs::write(root.join("size"), "4096").unwrap();
+            std::fs::write(partition.join("dev"), "43:4").unwrap();
+            std::fs::write(partition.join("partition"), "1").unwrap();
+            std::fs::write(partition.join("start"), "128").unwrap();
+            std::fs::write(partition.join("size"), "512").unwrap();
+            std::os::unix::fs::symlink(&root, class.join("nbd3")).unwrap();
+            std::os::unix::fs::symlink(&partition, class.join("nbd3p1")).unwrap();
+            let uses = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counted = uses.clone();
+            let (watched, link_path) = (
+                if link {
+                    class.join("nbd3p1")
+                } else {
+                    partition.clone()
+                },
+                class.join("nbd3p1"),
+            );
+            let object = partition.clone();
+            let _guard = crate::sysfs::before_each_access(move |path| {
+                if path.starts_with(&watched) && object.exists() {
+                    counted.set(counted.get() + 1);
+                    if counted.get() == at {
+                        std::fs::remove_file(&link_path).unwrap();
+                        std::fs::remove_dir_all(&object).unwrap();
+                    }
+                }
+            });
+            let found = discover_at(&class, "/dev/nbd3", |path| match path.to_str() {
+                Some("/dev/nbd3") => Ok((43, 3)),
+                Some("/dev/nbd3p1") => Ok((43, 4)),
+                _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+            })
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert!(uses.get() >= at, "{case}: never used {at} times");
+            assert_eq!(
+                found.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+                ["/dev/nbd3"],
+                "{case}"
+            );
         }
     }
 }
