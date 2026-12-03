@@ -366,7 +366,13 @@ class DebianPackageTests(unittest.TestCase):
         state = self.work / "state-empty"
         state.mkdir()
         busy_systemctl = fake_systemctl(self.work / "systemctl-busy", ["maki@pg.service"])
-        result = self.run_prerm(control, "remove", state, busy_systemctl)
+        # A filter failure must not turn a populated systemctl listing into an idle system.
+        from unittest.mock import patch
+        awk = self.work / "awk"
+        awk.write_text("#!/bin/sh\nexit 1\n")
+        awk.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"]):
+            result = self.run_prerm(control, "remove", state, busy_systemctl)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("maki@pg.service", result.stderr)
 
