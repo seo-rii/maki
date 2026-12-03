@@ -399,11 +399,18 @@ key material itself matches, which the self-test alone cannot.
 Sensitive values must be credential references. Literal authorization headers,
 API keys, tokens, and similar fields are rejected during validation. An HTTP
 header or gRPC metadata name counts as sensitive when it is one of the classic
-names (`Authorization`, `Cookie`, `X-Api-Key`, ...) or contains `auth`, `token`,
-`secret`, `passw`, `cookie`, `session`, `signature`, `credential`, `apikey`,
-`api_key`, `-key` or `_key`, which covers vendor headers such as
-`X-Vault-Token`, `X-Goog-Api-Key` and `Ocp-Apim-Subscription-Key`. Any other
-header may still use a credential reference, and every reference is validated.
+names (`Authorization`, `Cookie`, `X-Api-Key`, ...), ends in `key`, contains
+`auth`, `token`, `secret`, `passw`, `cookie`, `session`, `signature`,
+`credential`, `apikey`, `api_key`, `-key`, `_key`, `jwt`, `bearer` or
+`passcode`, or has `otp` as one of its `-` or `_` separated words, which
+covers vendor headers such as `X-Vault-Token`, `X-Goog-Api-Key`,
+`Ocp-Apim-Subscription-Key` and `X-AccessKey`. A literal value of any header
+or metadata entry that starts with an authorization scheme and whitespace
+(`Bearer `, `Basic `, `Token `, in any case) is refused as well; send such a
+value from a credential reference with `format = "Bearer {}"`. The check
+recognizes only these shapes: keep a credential under any other name or value
+out of the file too. Any other header may still use a credential reference,
+and every reference is validated.
 Query parameters (`[crypto.http.*.query]`) accept only literals, so never put a
 secret there. Production
 deployments should use systemd credentials; environment-backed credentials are
