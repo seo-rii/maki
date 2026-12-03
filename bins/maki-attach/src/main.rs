@@ -320,22 +320,22 @@ fn attach_config(
     config_path: &Path,
     explicit: bool,
     plan_only: bool,
-) -> Result<AttachConfig, String> {
+) -> Result<Option<AttachConfig>, String> {
     if !explicit {
         match std::fs::symlink_metadata(config_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(AttachConfig::default())
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             _ => {}
         }
     }
     #[cfg(target_os = "linux")]
     if !plan_only {
-        return maki_privileged::exec::load_trusted_config(config_path);
+        return maki_privileged::exec::load_trusted_config(config_path).map(Some);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = plan_only;
-    config::load(config_path).map_err(|e| e.to_string())
+    config::load(config_path)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// Why a verb has no plan: misuse, answered with the usage, or a value that
@@ -541,7 +541,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (request, plan) = match verb_plan(verb, &volume, attach_config, &args, plan_only) {
+    let used_config_file = attach_config.is_some();
+    let (request, plan) = match verb_plan(
+        verb,
+        &volume,
+        attach_config.unwrap_or_default(),
+        &args,
+        plan_only,
+    ) {
         Ok(planned) => planned,
         Err(Refusal::Usage) => return usage(),
         Err(Refusal::Invalid(reason)) => {
@@ -550,17 +557,13 @@ fn main() -> ExitCode {
         }
     };
 
-    if verb == "attach" {
-        let mountpoint = Path::new(&request.mountpoint);
-        // A symlink below the mount disappears even when its target is outside;
-        // a symlink outside can also lead to a file hidden by the mount.
-        let named = std::path::absolute(&config_path);
-        if named.as_ref().is_ok_and(|p| p.starts_with(mountpoint))
-            || config_path
-                .canonicalize()
-                .is_ok_and(|p| p.starts_with(mountpoint))
-        {
-            diagnostic!("error: mountpoint would hide the attachment configuration");
+    if verb == "attach" && used_config_file {
+        if let Err(error) = config::check_outside_mount(
+            &config_path,
+            &request.mountpoint,
+            "attachment configuration",
+        ) {
+            diagnostic!("error: {error}");
             return ExitCode::from(2);
         }
     }
@@ -640,12 +643,13 @@ mod tests {
     fn only_a_default_path_that_does_not_exist_selects_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("attach/pg.toml");
-        assert_eq!(attach_config(&absent, false, true).unwrap().vg_name, None);
+        assert!(attach_config(&absent, false, true).unwrap().is_none());
 
         let present = dir.path().join("pg.toml");
         std::fs::write(&present, CONFIG).unwrap();
         assert_eq!(
             attach_config(&present, false, true)
+                .unwrap()
                 .unwrap()
                 .vg_name
                 .as_deref(),
