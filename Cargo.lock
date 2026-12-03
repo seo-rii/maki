@@ -1098,6 +1098,7 @@ dependencies = [
  "crc32fast",
  "http",
  "maki-backing",
+ "maki-format",
  "maki-test-support",
  "rand 0.9.5",
  "rustls-pki-types",

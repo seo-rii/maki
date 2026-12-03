@@ -18,8 +18,7 @@ use crate::codec::{strip_verify_crc, Reader, Writer};
 use crate::journal::{RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE};
 use crate::{layout, FormatError};
 
-pub const DURABLE_PROOF_A: &str = "journal/durable-proof.a";
-pub const DURABLE_PROOF_B: &str = "journal/durable-proof.b";
+pub use crate::layout::{DURABLE_PROOF_A, DURABLE_PROOF_B};
 pub const DURABLE_PROOF_MAGIC: &[u8; 8] = b"MAKIJDP1";
 pub const DURABLE_PROOF_VERSION: u32 = 1;
 pub const DURABLE_PROOF_SIZE: usize = 64;
@@ -381,39 +380,18 @@ impl DurableProofStore {
         path: &str,
         volume_uuid: Uuid,
     ) -> Result<Option<ProofCopy>, FormatError> {
-        let file = match backing.open(path, false) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let len = file.len()?;
-        if len != DURABLE_PROOF_SIZE as u64 {
-            if len >= 12 {
-                let mut header = [0; 12];
-                match file.read_at(0, &mut header) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return Ok(None)
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                // A future format may change record length. Refuse a known
-                // magic/new version without reading its unbounded payload.
-                let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-                if &header[..8] == DURABLE_PROOF_MAGIC && version != DURABLE_PROOF_VERSION {
-                    return Err(FormatError::Unsupported(format!(
-                        "durable proof version {version}"
-                    )));
-                }
-            }
+        // A future format may change the record length: its recognizable
+        // header is refused without reading its unbounded payload.
+        let Some(bytes) = crate::ab::read_fixed_copy::<DURABLE_PROOF_SIZE>(
+            backing,
+            path,
+            DURABLE_PROOF_MAGIC,
+            |version| version == DURABLE_PROOF_VERSION,
+            "durable proof",
+        )?
+        else {
             return Ok(None);
-        }
-        let mut bytes = [0; DURABLE_PROOF_SIZE];
-        match file.read_at(0, &mut bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
+        };
         match DurableProof::decode(&bytes) {
             Ok(proof) if proof.volume_uuid == volume_uuid => Ok(Some(ProofCopy { proof, bytes })),
             Ok(_) => Err(FormatError::Invalid(
