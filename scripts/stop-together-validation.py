@@ -243,7 +243,7 @@ def leftovers(name, device, run, sleep, state=STATE, sysfs=SYSFS):
     probe = run(["findmnt", "-M", f"/srv/{name}"], capture_output=True, timeout=30)
     if probe.returncode == 0:
         found.append(f"{name}: /srv/{name} is still mounted")
-    elif probe.returncode != 1:
+    elif probe.returncode != 1 or probe.stderr:
         found.append(f"{name}: could not check /srv/{name} (findmnt exited {probe.returncode})")
     backend = sysfs / device.removeprefix("/dev/") / "backend"
     if backend.exists() and backend.read_text().strip():
