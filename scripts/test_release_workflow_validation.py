@@ -987,6 +987,23 @@ class RpmManifest(unittest.TestCase):
                                    capture_output=True, text=True)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
+    def test_an_error_publishing_checksums_leaves_the_bundle_retryable(self):
+        from unittest.mock import patch
+        from scripts import release_assets
+
+        original = pathlib.Path.open
+
+        def opening(path, *args, **kwargs):
+            if path.name == "SHA256SUMS" and args[:1] == ("x",):
+                raise OSError("disk full")
+            return original(path, *args, **kwargs)
+
+        with patch.dict(os.environ, self.environment), patch.object(pathlib.Path, "open", opening):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                release_assets.rpm_manifest(self.package, VERSION, COMMIT)
+        self.assertEqual(list(self.bundle.iterdir()), [self.package])
+        self.assertEqual(self.manifest().returncode, 0)
+
     def test_a_mismatched_version_a_short_commit_or_a_crowded_directory_is_refused(self):
         for arguments in ({"version": VERSION + ".1"}, {"commit": COMMIT[:12]}):
             with self.subTest(arguments=arguments):
