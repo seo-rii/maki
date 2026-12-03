@@ -119,6 +119,10 @@ pub fn remote_witness_client(
     }
 }
 
+/// Open the configured backing for writing. A plain root that is missing is
+/// created, as `volume create` needs: an existing volume is opened through
+/// [`build_backing_to_attach`] or [`build_backing_to_read`], which never
+/// create one.
 pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
     open_backing(config, false)
 }
@@ -129,15 +133,19 @@ pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonEr
 /// opening the backing claims a writer at the authority and copies the
 /// current generation into a namespace of its own; the configuration is
 /// compared with that generation first, and one that differs is refused with
-/// nothing claimed ([`refuse_before_claim`]).
+/// nothing claimed ([`refuse_before_claim`]). A plain root is opened only
+/// if it exists: attach never creates one, and a root it cannot open is
+/// refused with its path and setting, as the rollback-protected open and the
+/// read-only commands refuse it. When attach created it, a mistyped root,
+/// or one on a filesystem that is not mounted, failed recovery with "no
+/// valid superblock", which reads like a destroyed volume.
 fn build_backing_to_attach(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
     open_backing(config, true)
 }
 
-fn open_backing(
-    config: &VolumeConfig,
-    compare_before_claim: bool,
-) -> Result<Arc<dyn Backing>, DaemonError> {
+/// `to_attach`: the open of an existing volume by a writer
+/// ([`build_backing_to_attach`]), otherwise [`build_backing`]'s.
+fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backing>, DaemonError> {
     if let Some(rollback) = &config.backing.rollback_protection {
         #[cfg(target_os = "linux")]
         {
@@ -146,7 +154,7 @@ fn open_backing(
                     Path::new(&config.backing.root),
                     remote_witness_client(remote)?,
                     |current| {
-                        if compare_before_claim {
+                        if to_attach {
                             refuse_before_claim(config, rollback, current)
                         } else {
                             Ok(())
@@ -166,24 +174,30 @@ fn open_backing(
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (rollback, compare_before_claim);
+            let _ = (rollback, to_attach);
             return Err(DaemonError::Unsupported(
                 "backing rollback protection is supported only on Linux".to_string(),
             ));
         }
     }
 
+    use maki_backing::configured::BACKING_ROOT;
+    let root = Path::new(&config.backing.root);
+    if to_attach {
+        BACKING_ROOT.reachable(root)?;
+    }
     // A protected root is never silently reinterpreted as a plain directory
     // if its configuration stanza is accidentally removed.
-    if Path::new(&config.backing.root)
+    if root
         .join("rollback.format")
-        .try_exists()?
+        .try_exists()
+        .map_err(|error| BACKING_ROOT.refusal(root, error))?
     {
         return Err(DaemonError::Unsupported(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
     }
-    Ok(Arc::new(FileBacking::new(&config.backing.root)?))
+    Ok(Arc::new(FileBacking::new(root)?))
 }
 
 /// A local creation that stopped after its witness anchor left a pair that
@@ -1066,8 +1080,20 @@ impl EndpointProbe<'_> {
     /// Probe one endpoint on its own: a self-test and the key canary check,
     /// three attempts spaced by `retry.initial_delay` for a retry-safe
     /// provider, one otherwise. Any failure other than a transport failure
-    /// refuses the attach.
+    /// refuses the attach, and the refusal names the endpoint
+    /// ([`refused_at_endpoint`]).
     async fn run(
+        &self,
+        index: usize,
+        name: &str,
+        provider: &Arc<dyn CryptoProvider>,
+    ) -> Result<ProbeOutcome, DaemonError> {
+        self.probe(index, name, provider)
+            .await
+            .map_err(|error| refused_at_endpoint(name, error))
+    }
+
+    async fn probe(
         &self,
         index: usize,
         name: &str,
@@ -1158,6 +1184,54 @@ impl EndpointProbe<'_> {
     }
 }
 
+/// `message`, of a refusal met at endpoint `name`, naming the endpoint.
+fn naming_endpoint(name: &str, message: String) -> String {
+    format!("endpoint {name:?}: {message}")
+}
+
+/// `error`, met by an endpoint, with `name` before its message and its class
+/// kept: the classes say what failed, the name which endpoint. A context
+/// refusal carries no message and stays as it is.
+fn crypto_error_naming(
+    error: maki_crypto::CryptoError,
+    name: impl FnOnce(String) -> String,
+) -> maki_crypto::CryptoError {
+    use maki_crypto::CryptoError as E;
+    match error {
+        E::Retryable(message) => E::Retryable(name(message)),
+        E::Throttled(message) => E::Throttled(name(message)),
+        E::NonRetryableRequest(message) => E::NonRetryableRequest(name(message)),
+        E::EndpointFatal(message) => E::EndpointFatal(name(message)),
+        E::ProviderFatal(message) => E::ProviderFatal(name(message)),
+        E::Integrity(message) => E::Integrity(name(message)),
+        E::Contract(message) => E::Contract(name(message)),
+        other @ (E::UnsupportedContext(_) | E::NotSent(_)) => other,
+    }
+}
+
+/// `error`, which refused the attach at endpoint `name`'s probe, naming the
+/// endpoint where it is the endpoint's failure: with several endpoints the
+/// operator must know which one holds another key. The class is kept
+/// (`AttachError::KeyMismatch` stays a key mismatch). A self-test refusal
+/// names the endpoint already, and a failure of the volume's own storage
+/// is not the endpoint's.
+fn refused_at_endpoint(name: &str, error: DaemonError) -> DaemonError {
+    let named = |message| naming_endpoint(name, message);
+    match error {
+        DaemonError::Attach(AttachError::KeyMismatch(message)) => {
+            DaemonError::Attach(AttachError::KeyMismatch(named(message)))
+        }
+        DaemonError::Attach(AttachError::MissingCanary(message)) => {
+            DaemonError::Attach(AttachError::MissingCanary(named(message)))
+        }
+        DaemonError::Attach(AttachError::Crypto(error)) => {
+            DaemonError::Attach(AttachError::Crypto(crypto_error_naming(error, named)))
+        }
+        DaemonError::Crypto(error) => DaemonError::Crypto(crypto_error_naming(error, named)),
+        other => other,
+    }
+}
+
 type CheckedEndpoint = (String, Arc<dyn CryptoProvider>, bool);
 
 async fn cross_validate_reachable(
@@ -1209,7 +1283,22 @@ async fn cross_validate_reachable(
                 tracing::warn!(endpoint = %unavailable.0, "quarantined: cross-endpoint self-test could not run ({error})");
                 quarantined.push(unavailable);
             }
-            Err((_, error)) => return Err(error),
+            Err((side, error)) => {
+                // Name both endpoints, which of them the check's text calls
+                // A and B (the reference is not necessarily the first one
+                // configured), and the one whose reply refused the attach.
+                let refused = match side {
+                    CrossCheckSide::Reference => &reference.0,
+                    CrossCheckSide::Candidate => &candidate.0,
+                };
+                return Err(crypto_error_naming(error, |message| {
+                    format!(
+                        "cross-endpoint check of {:?} (A) and {:?} (B), refused by {refused:?}: \
+                         {message}",
+                        reference.0, candidate.0
+                    )
+                }));
+            }
         }
     }
     let mut flagged: Vec<_> = std::iter::once(reference)
@@ -1321,6 +1410,7 @@ async fn dispatch_endpoint_set(
         bool,
     )> = Vec::new();
     let lone = endpoints.len() == 1;
+    let configured: Vec<String> = endpoints.iter().map(|(name, _)| name.clone()).collect();
     for ((name, provider), outcome) in endpoints.into_iter().zip(outcomes) {
         match outcome {
             ProbeOutcome::Reachable => reachable.push((name, provider)),
@@ -1375,6 +1465,12 @@ async fn dispatch_endpoint_set(
             .into_iter()
             .map(|(name, provider)| (name, provider, false)),
     );
+    // The set keeps its endpoints in configuration order, whatever their
+    // health at attach: the order breaks ties between equally loaded
+    // endpoints and orders status, which must not depend on which endpoint
+    // was unreachable, or replaced as the cross-check's reference, when the
+    // daemon started. Configuration validation makes the names unique.
+    flagged.sort_by_key(|(name, _, _)| configured.iter().position(|each| each == name));
 
     // Snapshot the canary for later endpoint revalidation without blocking
     // the async dispatcher; cancellation retains the recovered volume lock.

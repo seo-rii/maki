@@ -611,15 +611,17 @@ async fn attach_still_refuses_an_endpoint_after_a_generic_refusal() {
             "the second endpoint answers the decrypt of the first one's ciphertext with a 421",
             None,
             Some(Refuse::CrossDecrypt),
-            "provider fatal: cross-endpoint decrypt A→B failed: non-retryable request: HTTP 421 \
-             — endpoints are not interchangeable",
+            "provider fatal: cross-endpoint check of \"ep0\" (A) and \"ep1\" (B), refused by \
+             \"ep1\": cross-endpoint decrypt A→B failed: non-retryable request: HTTP 421 — \
+             endpoints are not interchangeable",
         ),
         (
             "the first endpoint answers the decrypt of the second one's ciphertext with a 421",
             Some(Refuse::CrossDecrypt),
             None,
-            "provider fatal: cross-endpoint decrypt B→A failed: non-retryable request: HTTP 421 \
-             — endpoints are not interchangeable",
+            "provider fatal: cross-endpoint check of \"ep0\" (A) and \"ep1\" (B), refused by \
+             \"ep0\": cross-endpoint decrypt B→A failed: non-retryable request: HTTP 421 — \
+             endpoints are not interchangeable",
         ),
     ] {
         let enabled = Arc::new(AtomicBool::new(true));

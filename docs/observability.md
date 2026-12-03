@@ -16,7 +16,7 @@ Status reports these observation boundaries:
 | `observability.backing_space` | `cached` after an operational free-space query completes, or `unavailable` before one has completed |
 | `observability.backing_space_age_ms` | Age of the free-space sample, or `null` when unavailable |
 | `observability.cache_snapshot` | `current` when cache statistics can be observed immediately, otherwise `unavailable` |
-| `io_state`, `drain_error` | Current admission/drain state, independently of the volume metadata observation |
+| `io_state`, `drain_error`, `io_active_callbacks` | Current admission/drain state and the number of admitted NBD callbacks that have not finished, independently of the volume metadata observation |
 
 Journal sequences, journal size and overlay size come from one volume
 observation. When it is cached, those values remain the last observed values;
