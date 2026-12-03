@@ -153,7 +153,11 @@ artifact is an ELF image for the requested architecture (`x86_64`,
 package contains and how it differs from the Debian package: the daemon unit
 runs `/usr/sbin/nbdkit`, and the Apache-2.0 text is added under
 `/usr/share/licenses/maki/`. It owns nothing below `/etc/maki`, does not
-enable a volume, and never starts, stops or restarts a service.
+enable a volume, and never starts, stops or restarts a service. Like the
+Debian package, it does not contain the `maki-witness` server of the
+experimental remote rollback mode, only its client side; the
+[remote witness guide](../remote-witness-service.md) says how to build and run
+it.
 
 ## Install the Maki package
 
