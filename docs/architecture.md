@@ -452,7 +452,10 @@ deadline and the last has the rest, where the connector gives every address a
 fixed share, and the last failure is reported, where the connector keeps a
 family's first. TLS (verified for the URL's host)
 and the upgrade run on the first connection made, and the other attempt is
-dropped. Each WebSocket connection generation
+dropped. That connection disables Nagle's algorithm (`TCP_NODELAY`), as the
+gRPC transport and reqwest do: requests are pipelined on it one small frame
+per write, and with Nagle's algorithm on each frame waited for the previous
+one's acknowledgement. Each WebSocket connection generation
 owns both reader and writer futures in one task. Timeout, request cancellation,
 connection replacement, and provider drop retire that generation, cancel its
 task, release its socket, and fail its pending requests without disturbing a

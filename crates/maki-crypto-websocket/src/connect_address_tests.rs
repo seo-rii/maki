@@ -44,6 +44,10 @@ struct TestDialer {
     dialed: parking_lot::Mutex<Vec<(SocketAddr, tokio::time::Instant)>>,
     /// Attempts dropped before they finished.
     cancelled: Arc<parking_lot::Mutex<Vec<SocketAddr>>>,
+    /// With `keeping_streams`, a second handle on each stream returned, to
+    /// read its socket options. It keeps the socket open after the provider
+    /// drops its own, so the other tests do not keep one.
+    connected: Option<Arc<parking_lot::Mutex<Vec<std::net::TcpStream>>>>,
 }
 
 /// Records its attempt as cancelled when dropped before it finished.
@@ -68,6 +72,15 @@ impl TestDialer {
             asked: Default::default(),
             dialed: Default::default(),
             cancelled: Default::default(),
+            connected: None,
+        })
+    }
+
+    /// A dialer that keeps a second handle on each stream it returns.
+    fn keeping_streams(resolution: Resolution) -> Arc<Self> {
+        Arc::new(Self {
+            connected: Some(Default::default()),
+            ..Arc::into_inner(Self::new(resolution)).unwrap()
         })
     }
 
@@ -126,6 +139,7 @@ impl Dialer for TestDialer {
             finished: false,
             cancelled: self.cancelled.clone(),
         };
+        let connected = self.connected.clone();
         Box::pin(async move {
             // Move the whole guard in: assigning its field alone would
             // capture a copy of the flag and drop the guard here.
@@ -140,7 +154,12 @@ impl Dialer for TestDialer {
                 }
             };
             attempt.finished = true;
-            result
+            let Some(connected) = connected else {
+                return result;
+            };
+            let socket = result?.into_std()?;
+            connected.lock().push(socket.try_clone()?);
+            TcpStream::from_std(socket)
         })
     }
 }
@@ -739,6 +758,32 @@ async fn a_resolution_that_never_returns_ends_at_the_connect_deadline() {
         started.elapsed()
     );
     assert!(dialer.dialed().is_empty());
+}
+
+/// Requests are pipelined on one connection, one small frame per write:
+/// with Nagle's algorithm on, a frame written while the previous one is not
+/// yet acknowledged waits for that acknowledgement (the previous response,
+/// or the peer's delayed ACK). The connection disables it, as the gRPC
+/// transport does, whatever dialer made the stream.
+#[tokio::test]
+async fn the_connection_disables_nagles_algorithm() {
+    let (listener, _server) = websocket_server().await;
+    let dialer = TestDialer::keeping_streams(Resolution::Addresses(vec![(
+        test_net(1),
+        Answer::Serve(listener),
+    )]));
+    let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+    let connection = tokio::time::timeout(TIMEOUT, provider.connect(None))
+        .await
+        .expect("the connect has its own deadline")
+        .expect("the address serves the upgrade");
+    let connected = dialer.connected.as_ref().unwrap().lock();
+    assert_eq!(connected.len(), 1);
+    assert!(
+        connected[0].nodelay().unwrap(),
+        "the WebSocket connection leaves Nagle's algorithm on"
+    );
+    drop(connection);
 }
 
 #[tokio::test]
