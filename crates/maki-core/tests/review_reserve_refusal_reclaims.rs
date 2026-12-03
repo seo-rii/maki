@@ -283,7 +283,7 @@ async fn a_reserve_refusal_retries_stalled_reclamation_without_journal_work() {
             {
                 counted.fetch_add(1, Ordering::SeqCst);
                 if fault.load(Ordering::SeqCst) {
-                    return Some(io::Error::from_raw_os_error(28));
+                    return Some(io::ErrorKind::StorageFull.into());
                 }
                 // Successful punching makes enough room for the next write.
                 weak.upgrade().unwrap().free.store(PLENTY, Ordering::SeqCst);
