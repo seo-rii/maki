@@ -70,6 +70,17 @@ class ProcessCleanupTests(unittest.TestCase):
         return module, process, exited
 
     def test_sigterm_reaps_each_first_boot_process_and_publishes_failure(self):
+        self.assert_stop_reaps_each_first_boot_process(signal.SIGTERM)
+
+    def test_sigint_and_sighup_stop_the_campaign_like_sigterm(self):
+        # The children run in sessions of their own: a closed terminal or a
+        # Ctrl-C reaches only the controller, which must still kill them and
+        # publish the failure, never die with them running.
+        for number in (signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=number.name):
+                self.assert_stop_reaps_each_first_boot_process(number)
+
+    def assert_stop_reaps_each_first_boot_process(self, number):
         launcher = self.root / "launcher"
         marker = self.root / "child.pid"
         launcher.write_text(f"""#!{sys.executable}
@@ -84,7 +95,7 @@ if 'describe' in sys.argv:
         print(json.dumps({{'id':'456', 'selfLink':link}}))
 else:
     Path({str(marker)!r}).write_text(str(os.getpid()))
-    os.kill(os.getppid(), signal.SIGTERM)
+    os.kill(os.getppid(), signal.{number.name})
     time.sleep(5)
 """)
         launcher.chmod(0o700)
@@ -97,27 +108,37 @@ else:
                 ("gcp", ["--gcloud", launcher, "--project", "test-abc", "--zone", "test-zone",
                          "--instance", "testvm", "--data-disk", "data"])):
             with self.subTest(name=name):
-                output = self.root / name
+                output = self.root / f"{name}-{number.name}"
                 script = self.runners[name][0].__file__
                 result = subprocess.run([sys.executable, "-B", script, "--output", output, *options],
                                         capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                self.assertEqual(result.returncode, 128 + number, result.stderr)
                 pid = int(marker.read_text())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
                 marker.unlink()
                 report = json.loads((output / "results.json").read_text())
                 self.assertFalse(report["passed"])
-                self.assertIn("SIGTERM", report["error"])
+                self.assertIn(f"received {number.name}", report["error"])
 
     def test_sigterm_removes_the_cgroup_container_and_publishes_failure(self):
         # Killing the Docker CLI does not stop its container: a stopped
         # campaign must remove the container itself before it exits.
-        tools = self.root / "bin"
+        self.assert_stop_removes_the_cgroup_container(signal.SIGTERM)
+
+    def test_sigint_and_sighup_remove_the_cgroup_container_like_sigterm(self):
+        for number in (signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=number.name):
+                self.assert_stop_removes_the_cgroup_container(number)
+
+    def assert_stop_removes_the_cgroup_container(self, number):
+        root = self.root / f"cgroup-{number.name}"
+        root.mkdir()
+        tools = root / "bin"
         tools.mkdir()
-        containers = self.root / "containers.json"
-        commands = self.root / "docker.log"
-        marker = self.root / "docker-start.pid"
+        containers = root / "containers.json"
+        commands = root / "docker.log"
+        marker = root / "docker-start.pid"
         docker = tools / "docker"
         docker.write_text(f"""#!{sys.executable}
 import json, os, signal, sys, time
@@ -139,7 +160,7 @@ elif verb == "start":
     owned[arguments[-1]]["Running"] = True
     path.write_text(json.dumps(owned))
     Path({str(marker)!r}).write_text(str(os.getpid()))
-    os.kill(os.getppid(), signal.SIGTERM)
+    os.kill(os.getppid(), signal.{number.name})
     time.sleep(60)
 elif verb == "inspect":
     print(json.dumps({{"Running": owned[arguments[-1]]["Running"], "Paused": False,
@@ -163,12 +184,12 @@ path.write_text(json.dumps(owned))
                 pass
 
         self.addCleanup(stop_fake_cli)
-        output = self.root / "cgroup"
+        output = root / "cgroup"
         script = Path(__file__).with_name("cgroup-validation.py")
         environment = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ.get('PATH', '')}")
         result = subprocess.run([sys.executable, "-B", script, "--image", "fixture", "--output", output],
                                 capture_output=True, timeout=10, env=environment)
-        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertEqual(result.returncode, 128 + number, result.stderr)
         with self.assertRaises(ProcessLookupError):
             os.kill(int(marker.read_text()), 0)
         self.assertEqual(json.loads(containers.read_text()), {}, "the started container was left behind")
@@ -176,7 +197,7 @@ path.write_text(json.dumps(owned))
         self.assertEqual(verbs[verbs.index("start"):], ["start", "inspect", "kill", "wait", "logs", "rm"])
         report = json.loads((output / "results.json").read_text())
         self.assertFalse(report["passed"])
-        self.assertIn("SIGTERM", report["error"])
+        self.assertIn(f"received {number.name}", report["error"])
 
     def test_event_received_after_deadline_is_rejected(self):
         token = "a" * 32

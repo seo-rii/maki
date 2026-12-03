@@ -61,6 +61,10 @@ import threading
 GUEST_DIRECTORY = Path("/var/tmp/maki-ci")
 RESULTS = GUEST_DIRECTORY / "results"
 QUICKSTART = GUEST_DIRECTORY / "quickstart"
+# The last line of a program documented_quickstart.py wrote, printed only once
+# every step has run: a block that replaces the shell ends it with status 0
+# and without this line.
+QUICKSTART_COMPLETION = "==> every documented step succeeded"
 SOURCE = GUEST_DIRECTORY / "source"
 PREBUILT = GUEST_DIRECTORY / "prebuilt"
 PACKAGE_ROOT = GUEST_DIRECTORY / "package-root"
@@ -349,6 +353,11 @@ def guides(guest):
     if status != 0:
         say(f"the documented program stopped with status {status}")
         return status
+    lines = (QUICKSTART / "quickstart.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    if not lines or lines[-1] != QUICKSTART_COMPLETION:
+        say(f"the documented program ended with status 0 without its last line "
+            f"{QUICKSTART_COMPLETION!r}: it did not run every step")
+        return 1
     left = leftovers()
     for item in left:
         say(f"left behind: {item}")
