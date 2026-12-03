@@ -209,11 +209,18 @@ maki volume resume-enrollment /etc/maki/protected-admin.toml 1 11111111-1111-111
 
 Replace `1` with the exact inspected fence and the example UUID with the
 approved **storage identity** from the authority, not the inner volume UUID.
+`maki volume witness` prints both on stderr, after the record, as
+`info: fence <fence>, current root none, storage identity <uuid>`.
 The administrator configuration uses an administrator certificate and the
 original backing root, provider, geometry and approved capacity. Add `--discard`
 to create an inner v3 volume; the default initializes an inner v2 volume.
 This command completes normal initial volume creation after recovering the
-outer backing's enrollment.
+outer backing's enrollment. Like `volume create`, it succeeds only once the
+authority has confirmed the release of the writer session it claimed; when the
+release fails, it fails with the same `volume <name> was created, but the
+release of its writer session at the remote witness could not be confirmed`
+error and its cause, and the authority is inspected as for a creation
+([above](#remote-witness-mode)).
 
 Run both commands as root: the administrator key must stay unreadable to the
 daemon user. `resume-enrollment` creates the new writer namespace owner-only
