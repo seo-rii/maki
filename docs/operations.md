@@ -412,9 +412,11 @@ namespace, no operation guard. It takes the locks that keep a writer out
 shared, and never creates them: `rollback.lock` and the witness directory's
 `witness.lock`, which a writer holds while the volume is attached, or with a
 remote witness the root's `remote.operation.lock`, which attach (while it
-opens the backing), takeover, restore, snapshot and GC hold, and the current
-namespace's `rollback.lock`, which its writer holds. It holds them before it
-reads anything in either directory, apart from a remote root's format marker.
+opens the backing), takeover, restore and GC hold, and the current
+namespace's `rollback.lock`, which its writer holds (`maki volume snapshot`
+reads the volume it copies through this view too, and takes both shared). It
+holds them before it reads anything in either directory, apart from a remote
+root's format marker.
 So, unlike on a plain backing, the fast check and `volume inspect` take a lock
 too:
 
@@ -446,13 +448,14 @@ too:
   names the namespace the snapshot copied, the refusal is `… is missing, and
   a read-only open cannot create it`, with the warning above: the snapshot
   copies the current generation into a namespace of the same name without
-  the `rollback.lock` that a writer's namespace holds. Do not attach that
-  configuration or run `maki volume snapshot` with it: either opens the
-  destination to write, which claims a writer at the authority and forks the
-  current generation inside the snapshot directory, which then holds the
-  volume. Attach, `check`, `volume inspect`, `volume snapshot`, `volume
-  takeover` and `volume gc` with the volume's own configuration then refuse
-  its own root as one that does not hold the authority's current generation;
+  the `rollback.lock` that a writer's namespace holds, and `maki volume
+  snapshot` with that configuration is refused the same way. Do not attach
+  that configuration: attach opens the destination to write, which claims a
+  writer at the authority and forks the current generation inside the
+  snapshot directory, which then holds the volume. Attach, `check`, `volume
+  inspect`, `volume snapshot`, `volume takeover` and `volume gc` with the
+  volume's own configuration then refuse its own root as one that does not
+  hold the authority's current generation;
   `maki volume restore` does not, since the root's `remote.enrollment`
   identifies it (a root without that binding, such as an activated root an
   older release wrote, is refused by restore too, and this way back is

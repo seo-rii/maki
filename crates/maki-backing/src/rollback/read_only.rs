@@ -1,6 +1,7 @@
 //! A read-only view of a rollback-protected backing, for the commands that
 //! only read a volume (`maki check`, `maki check --deep`, `maki volume
-//! inspect`).
+//! inspect`, and `maki volume snapshot`, which copies a remote volume's
+//! current generation through it: [`ReadOnlyRollbackBacking::snapshot_remote`]).
 //!
 //! Opening a protected backing to write makes what it authenticated durable
 //! before a writer resumes: [`RollbackBacking::open`] re-dirties and syncs
@@ -33,7 +34,7 @@
 use std::fmt;
 
 use super::*;
-use crate::remote_witness::{Record, Rpc};
+use crate::remote_witness::{Descriptor, Phase, Record, Rpc};
 use crate::WitnessAnswer;
 
 use super::gc::OPERATION_LOCK;
@@ -305,7 +306,7 @@ impl ReadOnlyRollbackBacking {
     /// is reported only after the authority has been asked once more, and a
     /// record that changed meanwhile is reported instead.
     pub fn open_remote(root: &Path, rpc: Arc<dyn Rpc>) -> io::Result<Self> {
-        let disk = remote::backup_root(root)?;
+        let disk = remote::backup_root(root, remote::RootDirectory::Backing)?;
         let operation = disk
             .try_lock_shared_existing(OPERATION_LOCK)
             .map_err(|error| {
@@ -410,6 +411,45 @@ impl ReadOnlyRollbackBacking {
     pub fn capacity(&self) -> io::Result<u64> {
         self.view.check()?;
         Ok(self.view.manifest.capacity)
+    }
+
+    /// Copy the remote authority's current generation, which this view
+    /// read, into the snapshot root `target` (created if it is missing,
+    /// otherwise refused unless empty), and return the generation's
+    /// descriptor, which the caller keeps apart from the copy. It changes
+    /// nothing at the authority or in the volume's root: no claim, no new
+    /// namespace, no fence. The view's shared locks keep every operation
+    /// that changes the root, and the writer of the namespace, out while it
+    /// copies, and every page is authenticated against the manifest. The
+    /// authority is asked before the destination is touched, and refused
+    /// unless it is released, as the claim a snapshot used to send was; and
+    /// once the copy is durable, so a record that changed meanwhile is
+    /// never reported as the copy's source.
+    pub fn snapshot_remote(&self, target: &Path) -> io::Result<Descriptor> {
+        let record = match &*self.view.witness.lock() {
+            Freshness::Remote { record, .. } => record.clone(),
+            _ => return Err(input("snapshot requires remote witness backing")),
+        };
+        self.view.ask(true)?;
+        if record.phase != Phase::Released {
+            return Err(input(format!(
+                "the remote authority is not released ({:?}): a writer holds the volume, or \
+                 stopped without releasing it; stop the writer, or take the volume over, before \
+                 a snapshot",
+                record.phase
+            )));
+        }
+        let descriptor = record
+            .current
+            .ok_or_else(|| invalid("uninitialized remote backing"))?;
+        remote::write_snapshot(
+            target,
+            &descriptor,
+            &self.view.manifest,
+            self.view.arena.as_ref(),
+        )?;
+        self.view.ask(true)?;
+        Ok(descriptor)
     }
 }
 
