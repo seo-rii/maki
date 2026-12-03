@@ -28,7 +28,11 @@ uuid.workspace = true
 # aws-lc alongside our ring backend. No `tls-*-roots` feature: the provider
 # hands tonic its roots as trust anchors (tonic's native-root loader refuses
 # an empty host store, and its webpki feature pulls the 0.26 webpki-roots line).
-tonic = { version = "0.13", features = ["tls-ring"] }
+# No default features: the provider is a client, and tonic's `router` and
+# `server` features (on by default) put axum, matchit, tower-http, a second
+# socket2 and hyper's server in the production graph. The tests' servers
+# take them from the dev-dependency below.
+tonic = { version = "0.13", default-features = false, features = ["channel", "codegen", "prost", "tls-ring"] }
 # Preserve typed TLS handshake failures through tonic/hyper error wrappers.
 rustls.workspace = true
 prost = "0.13"
@@ -39,6 +43,9 @@ zeroize.workspace = true
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 
 [dev-dependencies]
+# tonic's defaults (`router`, `server`) for the test servers only; with
+# resolver 2 they do not reach a normal build.
+tonic = { version = "0.13", features = ["tls-ring"] }
 maki-backing.workspace = true
 maki-core.workspace = true
 maki-format.workspace = true

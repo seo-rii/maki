@@ -659,22 +659,12 @@ fn trusted_roots(tls: Option<&TlsSpec>) -> Result<rustls::RootCertStore, CryptoE
 /// verification are rustls's own; nothing here relaxes them.
 fn client_tls_config(tls: Option<&TlsSpec>) -> Result<rustls::ClientConfig, CryptoError> {
     let roots = trusted_roots(tls)?;
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| fatal(format!("bad TLS protocol configuration: {e}")))?
-        .with_root_certificates(roots);
-    let mut config = match tls.and_then(|tls| tls.identity_pem.as_deref()) {
-        Some(pem) => {
-            let (certificates, key) = client_identity(pem)?;
-            builder
-                .with_client_auth_cert(certificates, key)
-                .map_err(|e| fatal(format!("bad client identity: {e}")))?
-        }
-        None => builder.with_no_client_auth(),
-    };
+    let identity = tls
+        .and_then(|tls| tls.identity_pem.as_deref())
+        .map(client_identity)
+        .transpose()?;
+    let mut config = maki_crypto::tls_trust::client_config(roots, identity)
+        .map_err(|error| fatal(error.to_string()))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -834,21 +824,22 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
     // it before either classification or logging can expose query secrets.
     let e = e.without_url();
     // reqwest's Display is only the kind of failure ("error sending
-    // request"); what failed is further down the source chain. Walk it once
-    // for what classification and the message need.
+    // request"); what failed is further down the source chain. Walk it for
+    // what classification and the message need.
     //
     // The pinned hyper parser preserves typed provenance for definite HTTP
     // head and chunk-framing violations. A decode/body error by itself is not
     // proof: truncated bodies and arbitrary socket I/O remain retryable.
-    let mut cause: &(dyn std::error::Error + 'static) = &e;
     let mut framing = false;
-    let mut tls: Option<&rustls::Error> = None;
     // The deepest I/O or hyper error: the operating system's text (a
     // refused connection, a name that does not resolve) or the HTTP
     // library's own (a connection closed before the response). Neither
     // carries the URL, and no other link is shown: an unknown type may.
     let mut detail: Option<&(dyn std::error::Error + 'static)> = None;
-    loop {
+    // `causes` looks inside each io::Error, whose source() forwards to its
+    // custom owner's source and skips the owner itself, so the body
+    // parser's typed error or a rustls error is not lost inside one.
+    for cause in maki_crypto::error::causes(&e) {
         if let Some(hyper) = cause.downcast_ref::<hyper::Error>() {
             framing |= hyper.is_parse();
             detail = Some(cause);
@@ -856,27 +847,11 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
         if cause.is::<std::io::Error>() {
             detail = Some(cause);
         }
-        // EOF/reset during a handshake is still a transport failure. Only
-        // rustls's typed authentication/protocol errors prove the endpoint
-        // unusable; the connector's generic "handshake" text does not.
-        if tls.is_none() {
-            tls = cause
-                .downcast_ref::<rustls::Error>()
-                .filter(|error| maki_crypto::tls_trust::is_endpoint_tls_failure(error));
-        }
-        // io::Error::source() forwards to its custom owner's source, skipping
-        // the owner itself. Inspect that owner too so the body parser's typed
-        // error or a rustls error is not lost inside an io::Error.
-        match cause
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .map(|inner| inner as &(dyn std::error::Error + 'static))
-            .or_else(|| cause.source())
-        {
-            Some(source) => cause = source,
-            None => break,
-        }
     }
+    // EOF/reset during a handshake is still a transport failure. Only
+    // rustls's typed authentication/protocol errors prove the endpoint
+    // unusable; the connector's generic "handshake" text does not.
+    let tls = maki_crypto::tls_trust::endpoint_tls_error(&e);
     // An I/O error that holds a rustls error displays rustls's text, which
     // can carry the names a peer's certificate presents: with a TLS error
     // anywhere in the chain no detail is shown, a timeout's included.
@@ -1008,22 +983,7 @@ fn classify_status(
     if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         let mut reasons = headers.get_all("maki-crypto-error").iter();
         if let (Some(reason), None) = (reasons.next(), reasons.next()) {
-            let error = match reason.as_bytes() {
-                b"auth-tag-mismatch" => Some(CryptoError::Integrity(
-                    "remote crypto provider rejected the authentication tag".into(),
-                )),
-                b"context-mismatch" => Some(CryptoError::Integrity(
-                    "remote crypto provider rejected the crypto context".into(),
-                )),
-                b"unsupported-format-version" => Some(CryptoError::UnsupportedContext(
-                    maki_crypto::ContextField::FormatVersion,
-                )),
-                b"unsupported-compatibility-id" => Some(CryptoError::UnsupportedContext(
-                    maki_crypto::ContextField::CompatibilityId,
-                )),
-                _ => None,
-            };
-            if let Some(error) = error {
+            if let Some(error) = maki_crypto::remote::refusal_reason(reason.as_bytes()) {
                 return Some(error);
             }
         }

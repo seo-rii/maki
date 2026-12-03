@@ -277,7 +277,8 @@ like recovery, it bounds each journal segment file by the largest file a
 writer can produce under any valid `journal_segment_size` (at most 1 GiB), so
 segments written before the setting was lowered stay readable. Its
 `--journal-segment-size` flag is still accepted, but no value within that
-limit changes the verdict.
+limit changes the verdict; a value outside 1 byte to 1 GiB, which would lift
+the bound, is refused as invalid usage (status 2).
 
 A deep check that runs to its end states one of three verdicts as an
 `info: deep check verdict:` line, printed before any `warning:` and `ERROR:`
