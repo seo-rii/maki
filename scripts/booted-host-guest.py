@@ -290,11 +290,17 @@ def tee(argv, log, cwd):
     with open(log, "w", encoding="utf-8") as output:
         process = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, errors="replace")
-        for line in process.stdout:
-            sys.stdout.write(line)
-            output.write(line)
-        sys.stdout.flush()
-        return process.wait()
+        try:
+            with process.stdout:
+                for line in process.stdout:
+                    sys.stdout.write(line)
+                    output.write(line)
+            sys.stdout.flush()
+            return process.wait()
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
 
 def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
