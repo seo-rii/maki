@@ -166,16 +166,36 @@ unsafe extern "C" fn after_fork() -> c_int {
             Arc::new(move || probing.probing()),
         )
         .map_err(|error| error.to_string())?;
-        ADAPTER
-            .set(adapter)
-            .map_err(|_| "adapter already initialized")?;
-        // Publication precedes notification. If notification fails, open
-        // remains disabled and unload can still shut down the stored adapter.
-        notifier
-            .ready()
-            .map_err(|error| format!("readiness notification: {error}"))?;
-        Ok(())
+        announce_and_publish(&ADAPTER, adapter, || notifier.ready())
     })
+}
+
+/// Announce readiness, then publish `adapter` for `open`. A failure shuts
+/// the adapter down here: nbdkit exits as soon as after_fork fails, without
+/// calling unload, and statics are not dropped at exit, so an adapter left
+/// in the slot would keep its writer claim (a remote witness session stays
+/// active and refuses the next start's claim) and its control socket.
+/// nbdkit accepts no connection before after_fork returns, so nothing can
+/// use the adapter between the notification and its publication.
+fn announce_and_publish(
+    slot: &OnceLock<NbdAdapter>,
+    adapter: NbdAdapter,
+    ready: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
+    let (adapter, error) = match ready() {
+        Ok(()) => match slot.set(adapter) {
+            Ok(()) => return Ok(()),
+            Err(adapter) => (adapter, "adapter already initialized".to_string()),
+        },
+        Err(error) => (adapter, format!("readiness notification: {error}")),
+    };
+    // Should this shutdown fail, dropping the adapter still releases a
+    // remote witness session on a best-effort basis.
+    if let Err(shutdown) = adapter.shutdown() {
+        diagnostic!("maki-nbdkit: shutdown after failed startup failed: {shutdown}");
+        tracing::error!(error = %shutdown, "maki-nbdkit: shutdown after failed startup failed");
+    }
+    Err(error)
 }
 
 unsafe extern "C" fn config(key: *const c_char, value: *const c_char) -> c_int {

@@ -778,6 +778,10 @@ The native plugin initializes its adapter in `after_fork`, so recovery,
 configured provider validation, and control socket binding precede the first
 NBD client. It sends `READY=1` from nbdkit's main process only after those
 steps succeed. Initialization or configured notification failure fails startup.
+nbdkit exits at once when `after_fork` fails, without unloading the plugin, so
+a notification failure first shuts the initialized adapter down as a clean
+detach does: the writer is released (with a remote witness, its session) and
+the control socket removed.
 Manual runs without `NOTIFY_SOCKET` perform the same initialization without
 notifying a service manager. Completed recovery work and every request of the
 endpoint probes and cross-endpoint checks at attach (§34) that ends, whatever
