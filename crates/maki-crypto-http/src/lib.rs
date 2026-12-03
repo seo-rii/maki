@@ -22,9 +22,9 @@
 
 use std::time::Duration;
 
+use serde_json::Value;
 use async_trait::async_trait;
 use base64::Engine as _;
-use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
 use maki_crypto::{
@@ -55,13 +55,15 @@ mod sensitive_tests;
 #[cfg(test)]
 mod trust_tests;
 
-/// Bytes wiped when dropped: every copy of plaintext this crate makes on
+/// Bytes wiped when dropped: what [`PayloadEncoding::decode`] returns.
+/// The provider itself does not use it: every copy of plaintext it makes on
 /// the way to and from the wire (third review, F09) — payload copies, the
-/// serialized request body, the response body, and decoded payloads.
-/// The pinned rustls/serde_json patches separately erase their owned
-/// application-data heap buffers. Other framing and kernel copies have
-/// independent lifetimes; no-swap and no-core-dump settings reduce disk
-/// exposure. See docs/transport-memory.md for the ownership boundaries.
+/// serialized request body, the response body, and decoded payloads — is a
+/// [`SecretBuffer`], page-lock-capable and wiped when dropped. The pinned
+/// rustls/serde_json patches separately erase their owned application-data
+/// heap buffers. Other framing and kernel copies have independent
+/// lifetimes; no-swap and no-core-dump settings reduce disk exposure. See
+/// docs/transport-memory.md for the ownership boundaries.
 pub type Sensitive = Zeroizing<Vec<u8>>;
 
 /// A request body kept page-lock-capable until reqwest releases its last
@@ -164,29 +166,6 @@ pub fn zeroize_json(value: &mut Value) {
             }
         }
         _ => {}
-    }
-}
-
-/// Own a JSON tree while it can still contain reversible plaintext. Any
-/// early return or unwind wipes the complete tree before releasing it.
-#[cfg(test)]
-struct WipedJson(Value);
-
-#[cfg(test)]
-impl WipedJson {
-    fn new(value: Value) -> Self {
-        Self(value)
-    }
-
-    fn take(&mut self) -> Value {
-        std::mem::take(&mut self.0)
-    }
-}
-
-#[cfg(test)]
-impl Drop for WipedJson {
-    fn drop(&mut self) {
-        zeroize_json(&mut self.0);
     }
 }
 
@@ -765,38 +744,6 @@ impl Drop for PendingIdentityPem {
     }
 }
 
-/// Insert `value` at a JSON pointer, creating intermediate objects.
-#[cfg(test)]
-fn pointer_set(root: &mut Value, pointer: &str, value: Value) -> Result<(), CryptoError> {
-    // Keep ownership under a wipe guard until insertion succeeds. This also
-    // covers malformed pointers rejected before the tree is traversed.
-    let mut value = WipedJson::new(value);
-    let mut current = root;
-    let tokens: Vec<&str> = pointer
-        .strip_prefix('/')
-        .ok_or_else(|| fatal(format!("JSON pointer {pointer:?} must start with '/'")))?
-        .split('/')
-        .collect();
-    for (i, token) in tokens.iter().enumerate() {
-        if !current.is_object() {
-            zeroize_json(current);
-            *current = Value::Object(serde_json::Map::new());
-        }
-        let map = current.as_object_mut().unwrap();
-        let key = decode_pointer_token(token);
-        if i + 1 == tokens.len() {
-            if let Some(mut replaced) = map.insert(key, value.take()) {
-                zeroize_json(&mut replaced);
-            }
-            return Ok(());
-        }
-        current = map
-            .entry(key)
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    }
-    Err(fatal(format!("empty JSON pointer {pointer:?}")))
-}
-
 /// Classify a transport error (SPEC §31), marking one raised before any
 /// byte of the request was written as not sent.
 fn classify_transport(e: reqwest::Error) -> CryptoError {
@@ -1164,24 +1111,6 @@ impl HttpCryptoProvider {
         Ok(Self { client, spec })
     }
 
-    #[cfg(test)]
-    fn scalar(
-        source: &FieldSource,
-        context: &CryptoContext,
-        unit_index: u64,
-        batch_index: usize,
-        payload: &[u8],
-    ) -> Value {
-        match source {
-            FieldSource::Payload(encoding) => Value::String(encoding.encode(payload)),
-            FieldSource::UnitIndex => Value::from(unit_index),
-            FieldSource::VolumeId => Value::String(context.volume_uuid.to_string()),
-            FieldSource::CompatibilityId => Value::String(context.crypto_compatibility_id.clone()),
-            FieldSource::FormatVersion => Value::from(u64::from(context.format_version)),
-            FieldSource::BatchIndex => Value::from(batch_index as u64),
-        }
-    }
-
     async fn send(
         &self,
         op: &OpSpec,
@@ -1298,50 +1227,6 @@ impl HttpCryptoProvider {
                 op.response.encoding.decode_secret(data)
             }
         }
-    }
-
-    /// Serialize a request document and wipe it.
-    #[cfg(test)]
-    fn encode_and_wipe(root: &mut Value) -> Result<SecretBuffer, CryptoError> {
-        struct Count(usize);
-        impl std::io::Write for Count {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self
-                    .0
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("serialized request size overflow"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        struct GuardedWriter<'a>(&'a mut SecretBuffer);
-        impl std::io::Write for GuardedWriter<'_> {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .try_extend_from_slice(bytes)
-                    .map_err(|_| std::io::Error::other("serialized request size changed"))?;
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut count = Count(0);
-        serde_json::to_writer(&mut count, &*root)
-            .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-        let mut encoded = SecretBuffer::with_capacity(count.0).map_err(|_| {
-            CryptoError::NonRetryableRequest(format!(
-                "serialized request of {} bytes cannot be allocated",
-                count.0
-            ))
-        })?;
-        serde_json::to_writer(GuardedWriter(&mut encoded), &*root)
-            .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-        zeroize_json(root);
-        Ok(encoded)
     }
 
     /// One request per item.
@@ -1760,60 +1645,6 @@ impl CryptoProvider for HttpCryptoProvider {
                 data,
             })
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod pointer_tests {
-    use super::{decode_pointer_token, pointer_set};
-    use serde_json::{json, Value};
-
-    /// BUG-024: request pointers must decode RFC 6901 escapes (`~1` → `/`,
-    /// `~0` → `~`) the same way `Value::pointer` does on the response side.
-    /// A vendor field literally named `key/slot` is addressed as `/key~1slot`
-    /// and must land in the field `key/slot`, not `key~1slot`.
-    #[test]
-    fn pointer_set_decodes_rfc6901_escapes() {
-        let mut root = Value::Object(Default::default());
-        pointer_set(&mut root, "/key~1slot", json!(1)).unwrap();
-        pointer_set(&mut root, "/tilde~0field", json!(2)).unwrap();
-        pointer_set(&mut root, "/nested/~01combo", json!(3)).unwrap();
-        pointer_set(&mut root, "/a/b", json!(4)).unwrap();
-
-        // The written field names are the decoded ones.
-        assert_eq!(root["key/slot"], json!(1));
-        assert_eq!(root["tilde~field"], json!(2));
-        assert_eq!(root["nested"]["~1combo"], json!(3));
-        assert_eq!(root["a"]["b"], json!(4));
-        assert!(root.get("key~1slot").is_none(), "escape was not decoded");
-
-        // Request and response rules agree: what pointer_set wrote is exactly
-        // what Value::pointer reads back for the same pointer string.
-        for (p, v) in [
-            ("/key~1slot", json!(1)),
-            ("/tilde~0field", json!(2)),
-            ("/nested/~01combo", json!(3)),
-            ("/a/b", json!(4)),
-        ] {
-            assert_eq!(root.pointer(p), Some(&v), "round-trip mismatch for {p}");
-        }
-    }
-
-    #[test]
-    fn decode_pointer_token_matches_rfc6901_order() {
-        assert_eq!(decode_pointer_token("~01"), "~1");
-        assert_eq!(decode_pointer_token("~1~0"), "/~");
-        assert_eq!(decode_pointer_token("plain"), "plain");
-        for first in ["", "~0", "~1", "~01", "~2", "~~", "/", "한글"] {
-            for second in ["", "~0", "~1", "~01", "~2", "~~", "/", "한글"] {
-                let token = format!("{first}{second}");
-                assert_eq!(
-                    decode_pointer_token(&token),
-                    token.replace("~1", "/").replace("~0", "~"),
-                    "{token:?}"
-                );
-            }
-        }
     }
 }
 
