@@ -149,7 +149,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
+      # The runner VM boots with systemd, so every process sits in a
+      # cgroup-v2 group of its own: the memory-budget test that compares the
+      # live leaf memory.max must reach it here (on Windows it is not built).
       - name: workspace tests
+        env:
+          MAKI_TEST_REQUIRE_CGROUP_V2_LEAF: "1"
         run: python scripts/run_cargo_tests.py --workspace --locked
       # The helper's kernel NBD test connects a real /dev/nbdN. The runner's
       # kernel may ship the module only in linux-modules-extra; if neither
@@ -299,6 +304,8 @@ jobs:
         with:
           python-version: "3.11"
       - name: workspace tests
+        env:
+          MAKI_TEST_REQUIRE_CGROUP_V2_LEAF: "1"
         run: python scripts/run_cargo_tests.py --workspace --locked
 
   rhel9:
