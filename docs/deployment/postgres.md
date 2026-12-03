@@ -54,9 +54,9 @@ the values that need a decision:
 Create the volume as the daemon user, then check it:
 
 ```bash
-install -d -o maki -g maki -m 0700 /var/lib/maki/postgres
-runuser -u maki -- maki volume create /etc/maki/volumes/postgres.toml
-maki volume inspect /etc/maki/volumes/postgres.toml
+install -d -o maki -g maki -m 0700 /var/lib/maki/postgres &&
+  runuser -u maki -- maki volume create /etc/maki/volumes/postgres.toml &&
+  maki volume inspect /etc/maki/volumes/postgres.toml
 ```
 
 `inspect` reports the format-file sizes at full allocation. Size the backing
