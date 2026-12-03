@@ -442,7 +442,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
     # deadline. 0 is done; 2 is done with recoverable errors (cloud-init 23.4
     # and later), which the long status names.
     while True:
-        remaining = int(deadline - clock())
+        remaining = deadline - clock()
         if remaining <= 0:
             raise SystemExit(f"cloud-init did not finish within {timeout} s; the console's "
                              "last lines:\n" + console_tail(work))
@@ -456,7 +456,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
         if not alive(qemu_pid(work)):
             raise SystemExit("QEMU exited while cloud-init ran; the console's last lines:\n"
                              + console_tail(work))
-        sleep(interval)
+        sleep(max(0, min(interval, deadline - clock())))
     if waited not in (0, 2):
         raise SystemExit(f"cloud-init did not finish cleanly (status {waited})")
     say(f"the guest is up after {clock() - began:.0f} s")
@@ -469,7 +469,7 @@ def run(work, command, timeout=600, root=False, *, host_timeout=None):
     there `timeout` signals the command's whole process group, root children
     included, where as the CI user it could not signal the phase's root
     processes."""
-    limit = ["timeout", "--kill-after=30", str(int(timeout))]
+    limit = ["timeout", "--kill-after=30", str(timeout)]
     remote = shlex.join(["sudo", *limit, *command] if root else [*limit, *command])
     argv = ssh_command(work, remote)
     say("guest$ " + shlex.join(command))
