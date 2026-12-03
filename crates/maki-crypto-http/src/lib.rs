@@ -825,33 +825,35 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
     // Transport errors include the request URL in Display and Debug. Drop
     // it before either classification or logging can expose query secrets.
     let e = e.without_url();
-    if e.is_timeout() {
-        // A connect that ran out its time (an address's share) failed
-        // before any byte of the request was written, and can end well
-        // before the request's `timeout`: say which timeout it was.
-        let what = if e.is_connect() {
-            "connect timeout"
-        } else {
-            "request timeout"
-        };
-        return CryptoError::Retryable(format!("{what}: {e}"));
-    }
+    // reqwest's Display is only the kind of failure ("error sending
+    // request"); what failed is further down the source chain. Walk it once
+    // for what classification and the message need.
+    //
     // The pinned hyper parser preserves typed provenance for definite HTTP
     // head and chunk-framing violations. A decode/body error by itself is not
     // proof: truncated bodies and arbitrary socket I/O remain retryable.
     let mut cause: &(dyn std::error::Error + 'static) = &e;
-    let mut tls_failure = false;
+    let mut framing = false;
+    let mut tls: Option<&rustls::Error> = None;
+    // The deepest I/O or hyper error: the operating system's text (a
+    // refused connection, a name that does not resolve) or the HTTP
+    // library's own (a connection closed before the response). Neither
+    // carries the URL, and no other link is shown: an unknown type may.
+    let mut detail: Option<&(dyn std::error::Error + 'static)> = None;
     loop {
-        if cause
-            .downcast_ref::<hyper::Error>()
-            .is_some_and(hyper::Error::is_parse)
-        {
-            return CryptoError::Contract("HTTP peer sent invalid response framing".into());
+        if let Some(hyper) = cause.downcast_ref::<hyper::Error>() {
+            framing |= hyper.is_parse();
+            detail = Some(cause);
+        }
+        if cause.is::<std::io::Error>() {
+            detail = Some(cause);
         }
         // EOF/reset during a handshake is still a transport failure. Only
         // rustls's typed authentication/protocol errors prove the endpoint
         // unusable; the connector's generic "handshake" text does not.
-        tls_failure |= cause.is::<rustls::Error>();
+        if tls.is_none() {
+            tls = cause.downcast_ref::<rustls::Error>();
+        }
         // io::Error::source() forwards to its custom owner's source, skipping
         // the owner itself. Inspect that owner too so the body parser's typed
         // error or a rustls error is not lost inside an io::Error.
@@ -865,10 +867,97 @@ fn classify_transport_error(e: reqwest::Error) -> CryptoError {
             None => break,
         }
     }
-    if tls_failure {
-        return CryptoError::EndpointFatal("TLS authentication or protocol failure".into());
+    // An I/O error that holds a rustls error displays rustls's text, which
+    // can carry the names a peer's certificate presents: with a TLS error
+    // anywhere in the chain no detail is shown, a timeout's included.
+    let detail = detail.filter(|_| tls.is_none());
+    let with_detail = |what: &str| match detail {
+        Some(detail) => format!("{what}: {e}: {detail}"),
+        None => format!("{what}: {e}"),
+    };
+    if e.is_timeout() {
+        // A connect that ran out its time (an address's share) failed
+        // before any byte of the request was written, and can end well
+        // before the request's `timeout`: say which timeout it was.
+        let what = if e.is_connect() {
+            "connect timeout"
+        } else {
+            "request timeout"
+        };
+        return CryptoError::Retryable(with_detail(what));
     }
-    CryptoError::Retryable(format!("transport error: {e}"))
+    if framing {
+        return CryptoError::Contract("HTTP peer sent invalid response framing".into());
+    }
+    if let Some(tls) = tls {
+        return CryptoError::EndpointFatal(format!(
+            "TLS authentication or protocol failure: {}",
+            tls_failure(tls)
+        ));
+    }
+    CryptoError::Retryable(with_detail("transport error"))
+}
+
+/// What a TLS failure was, from rustls's typed error alone. Its Display is
+/// not used: for a certificate issued for other names it lists the names
+/// the peer's certificate presents, peer-chosen text that must not reach
+/// an error message or a log.
+fn tls_failure(error: &rustls::Error) -> String {
+    use rustls::{CertificateError as Certificate, Error};
+    match error {
+        Error::InvalidCertificate(why) => {
+            let why = match why {
+                Certificate::BadEncoding => "bad encoding",
+                Certificate::Expired | Certificate::ExpiredContext { .. } => "expired",
+                Certificate::NotValidYet | Certificate::NotValidYetContext { .. } => {
+                    "not valid yet"
+                }
+                Certificate::Revoked => "revoked",
+                Certificate::UnhandledCriticalExtension => "unhandled critical extension",
+                Certificate::UnknownIssuer => "unknown issuer",
+                Certificate::UnknownRevocationStatus => "unknown revocation status",
+                Certificate::ExpiredRevocationList
+                | Certificate::ExpiredRevocationListContext { .. } => "expired revocation list",
+                Certificate::BadSignature => "bad signature",
+                Certificate::UnsupportedSignatureAlgorithmContext { .. }
+                | Certificate::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+                    "unsupported signature algorithm"
+                }
+                Certificate::NotValidForName | Certificate::NotValidForNameContext { .. } => {
+                    "not valid for the endpoint's name"
+                }
+                Certificate::InvalidPurpose | Certificate::InvalidPurposeContext { .. } => {
+                    "not valid for this purpose"
+                }
+                Certificate::InvalidOcspResponse => "invalid OCSP response",
+                Certificate::ApplicationVerificationFailure => "application verification failure",
+                _ => "other certificate error",
+            };
+            format!("invalid peer certificate: {why}")
+        }
+        // An alert is one byte on the wire; its name comes from rustls's
+        // table (or "Unknown(n)").
+        Error::AlertReceived(alert) => format!("received fatal alert: {alert:?}"),
+        Error::NoCertificatesPresented => "the peer presented no certificate".into(),
+        Error::DecryptError => "cannot decrypt the peer's message".into(),
+        Error::EncryptError => "cannot encrypt a message".into(),
+        // Both are rustls's own names; only the ECH refusal carries data
+        // (the server's configurations), which is not shown.
+        Error::PeerIncompatible(rustls::PeerIncompatible::ServerRejectedEncryptedClientHello(
+            _,
+        )) => "peer incompatible: ServerRejectedEncryptedClientHello".into(),
+        Error::PeerIncompatible(why) => format!("peer incompatible: {why:?}"),
+        Error::PeerMisbehaved(why) => format!("peer misbehaved: {why:?}"),
+        Error::InappropriateMessage { .. } | Error::InappropriateHandshakeMessage { .. } => {
+            "unexpected message".into()
+        }
+        Error::InvalidMessage(_) => "invalid message".into(),
+        Error::PeerSentOversizedRecord => "the peer sent an oversized record".into(),
+        Error::HandshakeNotComplete => "handshake not complete".into(),
+        Error::NoApplicationProtocol => "no application protocol in common".into(),
+        Error::InvalidCertRevocationList(_) => "invalid certificate revocation list".into(),
+        _ => "other TLS error".into(),
+    }
 }
 
 /// Whether an HTTP/1.x response body ends only when the connection closes
@@ -951,6 +1040,45 @@ fn classify_status(
     })
 }
 
+/// The method and URL of an operation's requests: the endpoint URL with the
+/// operation's path appended to its path and its query, before the
+/// operation's own query pairs, which each request adds.
+fn request_target(
+    base_url: &str,
+    op: &OpSpec,
+) -> Result<(reqwest::Method, reqwest::Url), CryptoError> {
+    let method = reqwest::Method::from_bytes(op.method.as_bytes())
+        .map_err(|_| fatal(format!("bad method {:?}", op.method)))?;
+    let mut url = reqwest::Url::parse(base_url).map_err(|_| fatal("invalid HTTP endpoint URL"))?;
+    // Parse operation components separately, retaining the base path prefix.
+    // Joining an absolute path directly would discard that prefix.
+    let operation = reqwest::Url::parse(&format!("http://maki-operation.invalid{}", op.path))
+        .map_err(|_| fatal("invalid HTTP operation path"))?;
+    let combined_path = format!("{}{}", url.path().trim_end_matches('/'), operation.path());
+    url.set_path(&combined_path);
+    let combined_query = match (
+        url.query().filter(|query| !query.is_empty()),
+        operation.query().filter(|query| !query.is_empty()),
+    ) {
+        (Some(base), Some(operation)) => Some(format!("{base}&{operation}")),
+        (Some(base), None) => Some(base.to_string()),
+        (None, Some(operation)) => Some(operation.to_string()),
+        (None, None) => None,
+    };
+    url.set_query(combined_query.as_deref());
+    url.set_fragment(None);
+    Ok((method, url))
+}
+
+/// The HeaderValue rule (visible ASCII, obs-text, SP, HTAB), checked in
+/// place: `HeaderValue::from_str` would copy a credential into an
+/// allocation that is never wiped.
+fn valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
 impl HttpCryptoProvider {
     pub fn new(spec: HttpProviderSpec) -> Result<Self, CryptoError> {
         Self::with_client(spec, std::convert::identity)
@@ -963,26 +1091,52 @@ impl HttpCryptoProvider {
         spec: HttpProviderSpec,
         adjust: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<Self, CryptoError> {
+        // Public callers can bypass config validation or override its URL.
+        // Refuse what no request could be sent with, or no response read
+        // for, before constructing a usable provider, rather than failing
+        // the first request: a value reqwest refuses would fail every
+        // request as a retryable transport error, and a response mapping
+        // that cannot be read fails only after the plaintext was sent
+        // (BUG-165).
         for op in [&spec.encrypt, &spec.decrypt] {
-            if matches!(
+            let batch = matches!(
                 &op.body,
                 BodySpec::Json {
                     items_path: Some(_),
                     ..
                 }
-            ) && op.response.item_index_path.is_none()
-            {
-                return Err(fatal("batched HTTP response requires item_index_path"));
+            );
+            if batch {
+                if op.response.kind != RespKind::Json || op.response.items_path.is_none() {
+                    return Err(fatal(
+                        "batched HTTP response requires a JSON response with items_path",
+                    ));
+                }
+                if op.response.item_index_path.is_none() {
+                    return Err(fatal("batched HTTP response requires item_index_path"));
+                }
+            } else if op.response.kind == RespKind::Json && op.response.data_path.is_none() {
+                return Err(fatal("single-item HTTP JSON response requires data_path"));
             }
             maki_format::config::check_http_header_names(
                 op.headers.iter().map(|(k, _)| k.as_str()),
             )
             .map_err(|e| fatal(e.to_string()))?;
+            // Never echo a value that may be a credential.
+            if let Some((name, _)) = op
+                .headers
+                .iter()
+                .find(|(_, value)| !valid_header_value(value))
+            {
+                return Err(fatal(format!(
+                    "header {name:?} has an invalid HTTP header value (control character?)"
+                )));
+            }
+            let (_, url) = request_target(&spec.base_url, op)?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(fatal("HTTP endpoint URL scheme must be http or https"));
+            }
         }
-        // Public callers can bypass config validation or override its URL.
-        // Refuse malformed endpoints before constructing a usable provider,
-        // rather than failing the first encryption request (BUG-165).
-        reqwest::Url::parse(&spec.base_url).map_err(|_| fatal("invalid HTTP endpoint URL"))?;
         // Never follow redirects: reqwest would replay the body (plaintext
         // on encrypt) to whatever `Location` the server names — possibly a
         // different host, possibly over plaintext HTTP — and turn a POST
@@ -1050,27 +1204,7 @@ impl HttpCryptoProvider {
         body: reqwest::Body,
         json: bool,
     ) -> Result<SecretBuffer, CryptoError> {
-        let method = reqwest::Method::from_bytes(op.method.as_bytes())
-            .map_err(|_| fatal(format!("bad method {:?}", op.method)))?;
-        let mut url = reqwest::Url::parse(&self.spec.base_url)
-            .map_err(|_| fatal("invalid HTTP endpoint URL"))?;
-        // Parse operation components separately, retaining the base path prefix.
-        // Joining an absolute path directly would discard that prefix.
-        let operation = reqwest::Url::parse(&format!("http://maki-operation.invalid{}", op.path))
-            .map_err(|_| fatal("invalid HTTP operation path"))?;
-        let combined_path = format!("{}{}", url.path().trim_end_matches('/'), operation.path());
-        url.set_path(&combined_path);
-        let combined_query = match (
-            url.query().filter(|query| !query.is_empty()),
-            operation.query().filter(|query| !query.is_empty()),
-        ) {
-            (Some(base), Some(operation)) => Some(format!("{base}&{operation}")),
-            (Some(base), None) => Some(base.to_string()),
-            (None, Some(operation)) => Some(operation.to_string()),
-            (None, None) => None,
-        };
-        url.set_query(combined_query.as_deref());
-        url.set_fragment(None);
+        let (method, url) = request_target(&self.spec.base_url, op)?;
         let mut request = self.client.request(method, url).query(&op.query);
         for (name, value) in &op.headers {
             request = request.header(name, value);
@@ -1438,13 +1572,7 @@ impl HttpCryptoProvider {
                 };
                 // Likewise an invalid value; never echo a value that may be
                 // a credential.
-                // The HeaderValue rule (visible ASCII, obs-text, SP, HTAB),
-                // checked in place: HeaderValue::from_str would copy the
-                // credential into an allocation that is never wiped.
-                let valid_value = resolved
-                    .bytes()
-                    .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f));
-                if !valid_value {
+                if !valid_header_value(&resolved) {
                     return Err(fatal(format!(
                         "header {name:?} resolves to an invalid HTTP header value \
                          (control character?)"
