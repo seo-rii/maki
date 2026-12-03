@@ -323,7 +323,10 @@ jobs:
     # 9 is the public upstream of RHEL 9 (Rocky and Alma rebuild RHEL; UBI
     # lacks nbdkit-devel and CRB). The tag follows the stream on purpose. The
     # kernel is the runner's and nothing attaches a device, so RHEL's kernel,
-    # SELinux and the attach path are not covered here.
+    # SELinux and the attach path are not covered here. It installs the RPM
+    # el9-package built, the one the EL9 guests install, rather than building
+    # the release binaries and the package a second time.
+    needs: el9-package
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     timeout-minutes: 60
@@ -368,8 +371,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: rhel9
-      - name: packaged binaries
-        run: cargo build --release --locked -p maki -p maki-attach -p maki-check -p maki-nbdkit
+      # A fixed path: in a container job the runner.temp and github.workspace
+      # contexts name the host's paths, not the container's.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: el9-package
+          path: /var/lib/maki-ci-package
       - name: nbdkit ABI against the EL9 header
         run: cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture
       # The container runs as root, so the root-only targets of these crates
@@ -381,13 +388,14 @@ jobs:
         run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast -p maki-privileged -p maki-attach -p maki-nbdkit
       - name: RPM package contract
         run: python3 -B -m unittest scripts.test_rpm_package -v
-      - name: build, install and remove the RPM
+      - name: install and remove the RPM
         run: |
           set -euo pipefail
-          package="$RUNNER_TEMP/maki.rpm"
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            python3 -B packaging/rpm/build-rpm.py --release-dir target/release \
-            --version 0.0.0~ci --architecture "$(rpm --eval '%{_arch}')" --output "$package"
+          package=/var/lib/maki-ci-package/maki.rpm
+          # The package job's artifact: its checksums hold and it was built
+          # from this commit.
+          (cd /var/lib/maki-ci-package && sha256sum --check --strict SHA256SUMS)
+          test "$(cat /var/lib/maki-ci-package/source-revision)" = "$(git rev-parse --verify 'HEAD^{commit}')"
           rpm -qp --requires "$package" | tee "$RUNNER_TEMP/requires"
           # The owner of the binaries' loader, and libraries of EL9's glibc.
           grep -qx glibc "$RUNNER_TEMP/requires"
@@ -748,9 +756,9 @@ jobs:
           retention-days: 7
 
   el9-package:
-    # The RPM the EL9 guests install, built from this commit in the CentOS
-    # Stream 9 container the release workflow builds the published RPM in:
-    # against glibc 2.34, with rpm's library requirements.
+    # The RPM the EL9 guests and rhel9 install, built from this commit in the
+    # CentOS Stream 9 container the release workflow builds the published
+    # RPM in: against glibc 2.34, with rpm's library requirements.
     runs-on: ubuntu-latest
     container: quay.io/centos/centos:stream9
     # Above the sum of the step limits.
@@ -1095,16 +1103,6 @@ jobs:
           # A defined text symbol named exactly plugin_init, not an import.
           nm -D --defined-only target/release/libmaki_nbdkit.so |
             grep -Eq '[[:space:]]T[[:space:]]plugin_init$'
-      # Third review F08: the hand-mirrored nbdkit_plugin struct and the
-      # NBDKIT_* constants are checked against the distribution's header by
-      # a C probe (tests/review_abi.rs), not by comments.
-      - name: nbdkit ABI check against the installed header
-        if: ${{ !cancelled() }}
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q nbdkit-plugin-dev
-          test -f /usr/include/nbdkit-plugin.h
-          cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture
       # Review M-008: a release build must not accept the non-cryptographic
       # fake provider. (In `cargo test --workspace` feature unification turns
       # it on for the nbdkit crate's own tests, so this is checked here.)

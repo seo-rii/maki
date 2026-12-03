@@ -121,6 +121,23 @@ def run_step(name, root, environment, replacements=()):
 
 
 class ReleaseGateContract(unittest.TestCase):
+    def test_each_nbdkit_header_is_checked_once(self):
+        # The pr job's workspace suite runs review_abi.rs against Ubuntu's
+        # nbdkit-plugin.h with the baseline toolchain, failing without the
+        # header or a C compiler, and rhel9 runs it against EL9's. A
+        # nightly step against Ubuntu's header again proved nothing more.
+        pr = jobs()["pr"]
+        self.assertIn("nbdkit-plugin-dev", pr)
+        self.assertIn("test -f /usr/include/nbdkit-plugin.h\n", pr)
+        self.assertIn("run: python scripts/run_cargo_tests.py --workspace --locked\n", pr)
+        self.assertNotRegex(pr, r"(?m)^    if:")
+        self.assertRegex(WORKFLOW.read_text(), r'(?m)^  MAKI_TEST_REQUIRE_NBD_HEADERS: "1"$')
+        self.assertIn("--test review_abi", jobs()["rhel9"])
+        for name, body in jobs().items():
+            if name != "rhel9":
+                with self.subTest(job=name):
+                    self.assertNotIn("--test review_abi", body)
+
     def test_nightly_does_not_stop_at_the_first_failing_gate_binary(self):
         workflow = WORKFLOW.read_text()
         self.assertIn(
@@ -424,8 +441,13 @@ class RhelUserspaceJob(unittest.TestCase):
         self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + self.job)
         self.assertIn("\n    container: quay.io/centos/centos:stream9\n", "\n" + self.job)
         self.assertRegex(self.job, r"(?m)^    timeout-minutes: \d+$")
-        self.assertNotRegex(self.job, r"(?m)^    (?:if|needs|continue-on-error):")
+        self.assertNotRegex(self.job, r"(?m)^    (?:if|continue-on-error):")
         self.assertNotIn("continue-on-error", self.job)
+        # It installs the RPM the EL9 guests install, which el9-package
+        # builds; it builds no release binaries and no package of its own.
+        self.assertIn("\n    needs: el9-package\n", "\n" + self.job)
+        self.assertNotIn("--release", self.job)
+        self.assertNotIn("build-rpm.py", self.job)
 
     def test_uses_the_baseline_toolchain_and_its_own_cache(self):
         self.assertEqual([name for name in self.names if name.startswith("dtolnay/")],
@@ -473,7 +495,7 @@ class RhelUserspaceJob(unittest.TestCase):
         name = "root in the runner-owned workspace"
         position = self.names.index(name)
         self.assertEqual(position, self.names.index("actions/checkout") + 1)
-        self.assertLess(position, self.names.index("packaged binaries"))
+        self.assertLess(position, self.names.index("actions/download-artifact"))
         script = self.step(name)
         self.assertIn('git config --global --add safe.directory "$GITHUB_WORKSPACE"', script)
         created = re.findall(r"install -d -o root -g root -m 0755 (/\S+)", script)
@@ -486,14 +508,19 @@ class RhelUserspaceJob(unittest.TestCase):
                              directory)
         self.assertIn(f'echo "TMPDIR={directory}" >> "$GITHUB_ENV"', script)
 
-    def test_builds_tests_and_packages_what_the_debian_package_ships(self):
+    def test_tests_and_installs_the_package_the_el9_guests_install(self):
         order = [self.names.index(name) for name in (
-            "actions/checkout", "packaged binaries", "nbdkit ABI against the EL9 header",
+            "actions/checkout", "actions/download-artifact", "nbdkit ABI against the EL9 header",
             "helper, attach and plugin suites", "RPM package contract",
-            "build, install and remove the RPM")]
+            "install and remove the RPM")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("run: cargo build --release --locked -p maki -p maki-attach -p maki-check "
-                      "-p maki-nbdkit\n", self.step("packaged binaries"))
+        self.assertNotIn("packaged binaries", self.names)
+        # A fixed path: in a container job the runner.temp and
+        # github.workspace contexts name the host's paths, not the
+        # container's.
+        download = self.step("actions/download-artifact")
+        self.assertIn("name: el9-package\n", download)
+        self.assertIn("path: /var/lib/maki-ci-package\n", download)
         self.assertIn("run: cargo test --locked -p maki-nbdkit --test review_abi -- --nocapture\n",
                       self.step("nbdkit ABI against the EL9 header"))
         # One failing test binary must not hide the verdict of the others.
@@ -504,11 +531,16 @@ class RhelUserspaceJob(unittest.TestCase):
                       self.step("RPM package contract"))
 
     def test_the_built_rpm_is_installed_checked_and_refuses_removal_under_a_record(self):
-        script = self.step("build, install and remove the RPM")
+        script = self.step("install and remove the RPM")
         self.assertIn("set -euo pipefail", script)
-        self.assertIn("packaging/rpm/build-rpm.py", script)
-        self.assertIn("--release-dir target/release", script)
-        self.assertNotIn("--no-autoreq", script, "the real package keeps its native requirements")
+        # The el9-package artifact, checked against its checksums and built
+        # from this commit, before anything reads the package.
+        self.assertIn('package=/var/lib/maki-ci-package/maki.rpm\n', script)
+        verify = script.index('(cd /var/lib/maki-ci-package && sha256sum --check --strict SHA256SUMS)\n')
+        revision = script.index('test "$(cat /var/lib/maki-ci-package/source-revision)" = '
+                                '"$(git rev-parse --verify \'HEAD^{commit}\')"\n')
+        self.assertLess(max(verify, revision), script.index('rpm -qp --requires "$package"'))
+        self.assertNotIn("build-rpm.py", script)
         for check in ("grep -qx glibc", "GLIBC_2\\.34", "dnf install -y", "rpm -V maki",
                       "systemd-analyze verify", "/usr/lib/systemd/system/maki@.service",
                       "/run/maki-attach/", "rpm -e maki"):
