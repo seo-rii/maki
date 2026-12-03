@@ -570,6 +570,22 @@ a change to reqwest, or an HTTP client built on hyper-util with a connector of
 Maki's own, as the WebSocket transport dials the addresses itself. The gRPC
 transport builds hyper-util's connector itself and sets the delay (below).
 
+A server closes an idle connection when its keep-alive timeout runs out, and
+a request written while that close is on its way fails after it may have been
+sent: a retry-safe provider retries it, and one that is not retry-safe would
+return an I/O error although the endpoint is healthy. A provider declared
+`retry_safe` therefore reuses an HTTP connection only while it has been idle
+for less than 1 s (reqwest's default is 90 s), so a server whose keep-alive
+timeout is longer than 1 s plus a round trip (Node.js and uvicorn keep 5 s,
+gunicorn 2 s) never closes a connection a request is written to. A provider
+that is not retry-safe keeps no idle connection: every request opens its own
+connection, TLS handshake included, and Maki normally closes it first, so each
+one holds a local port in TCP's `TIME_WAIT` (60 s on Linux) afterwards. A
+sustained rate of some hundreds of HTTP calls a second to one endpoint address
+can then use up the host's ephemeral port range; batching
+(`body.items_path`) lowers the call rate. The bound is fixed; there is no
+setting.
+
 A per-item mapping without `body.items_path` sends one unit per HTTP call.
 Units within a parent request run concurrently only within the existing
 `limits.max_active_callbacks` budget. Declaring a larger batch size does not
