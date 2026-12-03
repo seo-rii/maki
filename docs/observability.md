@@ -10,7 +10,7 @@ Status reports these observation boundaries:
 | Field | Meaning |
 |---|---|
 | `state` | `ready` or `degraded` when the volume metadata can be observed immediately; `busy` while its lock is unavailable |
-| `last_observed_state` | Engine state associated with the reported volume metadata; a cached `ready` value does not establish current readiness |
+| `last_observed_state` | Engine state. While `busy`, the volume metadata is the cached observation, but the state is read again without the volume lock: a stopped engine, a stopped rollback session or a stopped checkpoint worker shows at once as `degraded` with its `degraded_reason`. A `ready` value while `busy` does not establish current readiness |
 | `observability.volume_snapshot` | `current` for an immediate metadata observation, or `cached` for the last completed journal/flush/checkpoint observation |
 | `observability.volume_snapshot_age_ms` | Age of that volume observation, using the engine's monotonic clock |
 | `observability.backing_space` | `cached` after an operational free-space query completes, or `unavailable` before one has completed |

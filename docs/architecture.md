@@ -236,8 +236,9 @@ prefix to the bytes accepted by its scan, rewrites and verifies that prefix,
 then synchronizes before publishing both required proofs. Changed bytes refuse
 recovery or the durability acknowledgement. Normal successful live flushes
 avoid this extra rewrite; recovery pays an additional pass over valid data.
-While a rewrite is still owed, the engine reports the volume `degraded` and
-`journal_writeback_uncertain`, and counts `journal_sync_failures_total`; a
+While a rewrite or a torn tail's truncation is still owed after a failure, the
+engine reports the volume `degraded` and `journal_writeback_uncertain`, and
+counts every failed barrier in `journal_sync_failures_total`; a
 successful barrier clears the flag, a successful checkpoint does not. Proof
 publication failure also keeps the barrier pending, including when its retry
 has no new append. Data sync alone does not advance the public durable boundary
