@@ -36,6 +36,8 @@ enum Answer {
 enum Resolution {
     Addresses(Vec<(SocketAddr, Answer)>),
     Never,
+    /// The lookup fails with this I/O error's text.
+    Fails(&'static str),
 }
 
 struct TestDialer {
@@ -119,6 +121,10 @@ impl Dialer for TestDialer {
                 Box::pin(async move { Ok(addresses) })
             }
             Resolution::Never => Box::pin(std::future::pending()),
+            Resolution::Fails(text) => {
+                let text = *text;
+                Box::pin(async move { Err(std::io::Error::other(text)) })
+            }
         }
     }
 
@@ -786,6 +792,65 @@ async fn the_connection_disables_nagles_algorithm() {
     drop(connection);
 }
 
+/// A failed connect names its cause, the I/O error the resolver or the
+/// connect reported, so a name that does not resolve reads otherwise than
+/// a refused connection.
+#[tokio::test]
+async fn a_failed_connect_names_what_the_resolver_or_the_connect_reported() {
+    for (resolution, cause) in [
+        (
+            Resolution::Fails("failed to lookup address information: Name or service not known"),
+            "failed to lookup address information: Name or service not known",
+        ),
+        (
+            Resolution::Addresses(vec![(test_net(1), Answer::Refuse)]),
+            "connection refused",
+        ),
+    ] {
+        let dialer = TestDialer::new(resolution);
+        let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+        let error = provider
+            .connect(None)
+            .await
+            .err()
+            .expect("the connect fails");
+        assert_eq!(error.class(), maki_crypto::ErrorClass::Retryable);
+        assert_eq!(
+            error.to_string(),
+            format!("retryable: websocket connection failed before upgrade completed: {cause}")
+        );
+    }
+}
+
+/// tungstenite's own failures of an unfinished upgrade are named by a fixed
+/// description; an I/O error that holds a rustls error, which displays
+/// rustls's text (names the peer's certificate presents), shows nothing.
+#[test]
+fn an_unfinished_upgrade_names_its_cause_from_a_fixed_description() {
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+    for (error, shown) in [
+        (
+            Error::Protocol(ProtocolError::HandshakeIncomplete),
+            "retryable: websocket connection failed before upgrade completed: \
+             the connection ended during the upgrade",
+        ),
+        (
+            Error::ConnectionClosed,
+            "retryable: websocket connection failed before upgrade completed: \
+             the connection was closed",
+        ),
+        (
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::EncryptError,
+            )),
+            "retryable: websocket connection failed before upgrade completed",
+        ),
+    ] {
+        assert_eq!(classify_connect(error).to_string(), shown);
+    }
+}
+
 #[tokio::test]
 async fn the_resolver_is_asked_for_the_url_host_and_the_scheme_port() {
     for (url, host, port) in [
@@ -799,7 +864,8 @@ async fn the_resolver_is_asked_for_the_url_host_and_the_scheme_port() {
         let result = provider.connect(None).await;
         assert!(
             matches!(&result, Err(CryptoError::Retryable(message))
-                if message == "websocket connection failed before upgrade completed"),
+                if message == "websocket connection failed before upgrade completed: \
+                               could not resolve to any address"),
             "{url}: a name with no address is a retryable connect failure"
         );
         assert_eq!(
