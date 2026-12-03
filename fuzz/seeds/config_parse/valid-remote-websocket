@@ -1,0 +1,33 @@
+config_schema_version = 1
+
+[volume]
+name = "seed"
+max_virtual_size = "1GiB"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "64MiB"
+
+[crypto]
+provider = "remote-websocket"
+crypto_compatibility_id = "vendor-profile-v1"
+
+[crypto.capabilities]
+mode = "declared"
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+stateless = true
+retry_safe = true
+integrity = "contractual"
+context_binding = "contractual"
+replay_protection = "none"
+
+[crypto.websocket]
+timeout = "5s"
+max_frame_bytes = "1MiB"
+
+[[crypto.websocket.endpoint]]
+name = "primary"
+url = "wss://crypto.example:8443"
+
+[backing]
+root = "/var/lib/maki/seed"

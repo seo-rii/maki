@@ -5,8 +5,12 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+# `fuzzing` builds `maki_core::fuzzing`, the fuzz harness's way into the
+# journal segment scanner recovery uses (fuzz/harness, target journal_scan).
+# Only the harness enables it; it adds no dependency.
 [features]
 failpoints = ["dep:maki-test-support"]
+fuzzing = []
 
 [dependencies]
 maki-backing.workspace = true

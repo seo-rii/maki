@@ -1116,6 +1116,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "maki-backing",
+ "maki-core",
  "maki-crypto-grpc",
  "maki-crypto-http",
  "maki-crypto-websocket",

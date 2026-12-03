@@ -1,0 +1,38 @@
+config_schema_version = 1
+
+[volume]
+name = "seed"
+max_virtual_size = "1GiB"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "64MiB"
+
+[crypto]
+provider = "remote-grpc"
+crypto_compatibility_id = "vendor-profile-v1"
+
+[crypto.capabilities]
+mode = "declared"
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+stateless = true
+retry_safe = true
+integrity = "contractual"
+context_binding = "contractual"
+replay_protection = "none"
+
+[crypto.grpc]
+timeout = "5s"
+max_message_bytes = "4MiB"
+encrypt_path = "/maki.CryptoService/EncryptBatch"
+decrypt_path = "/maki.CryptoService/DecryptBatch"
+
+[crypto.grpc.metadata]
+authorization = { source = "credential", name = "crypto-token", format = "Bearer {}" }
+
+[[crypto.grpc.endpoint]]
+name = "primary"
+url = "https://crypto.example:7443"
+
+[backing]
+root = "/var/lib/maki/seed"

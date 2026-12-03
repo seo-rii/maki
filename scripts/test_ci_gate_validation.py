@@ -1772,7 +1772,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                         "PLAN": json.dumps(plan), "RUNNER_TEMP": str(temp), "GITHUB_SHA": revision,
                         "GITHUB_STEP_SUMMARY": str(step_summary)})
                     self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                    self.assertIn("| `journal_scan` | 4,096 |", step_summary.read_text())
+                    self.assertIn("| `journal_scan` | 70,000 |", step_summary.read_text())
                     self.assertTrue((temp / "summary" / "summary.json").is_file())
 
 
