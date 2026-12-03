@@ -102,8 +102,6 @@ the normal command below intentionally refuses an unattended downgrade.
 
 ```bash
 apt install -y ./maki.deb
-systemd-sysusers
-systemd-tmpfiles --create
 ```
 
 This installs `maki`, `maki-attach`, `maki-check`, the nbdkit plugin at
