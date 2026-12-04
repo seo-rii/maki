@@ -545,7 +545,9 @@ pub(super) fn decode(
             let mut decoded = SecretBuffer::zeroed(decoded_len);
             let written = base64::engine::general_purpose::STANDARD
                 .decode_slice(data, decoded.expose_mut())
-                .map_err(|e| CryptoError::Contract(format!("bad base64: {e}")))?;
+                .map_err(|e| {
+                    CryptoError::Contract(format!("bad base64: {}", base64_refusal(&e)))
+                })?;
             if written != decoded_len {
                 return Err(CryptoError::Contract(
                     "bad base64: decoded length mismatch".into(),
@@ -554,6 +556,24 @@ pub(super) fn decode(
             Ok(decoded)
         })
         .collect()
+}
+
+/// A fixed description of a base64 decode failure. The crate's own text
+/// names the offending symbol and its offset, and the payload of a decrypt
+/// response is the unit's plaintext, so that text never reaches an error.
+fn base64_refusal(error: &base64::DecodeSliceError) -> &'static str {
+    use base64::{DecodeError, DecodeSliceError};
+    match error {
+        DecodeSliceError::DecodeError(DecodeError::InvalidByte(..)) => {
+            "a symbol outside the base64 alphabet, or misplaced padding"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLastSymbol(..)) => {
+            "non-zero trailing bits in the last base64 symbol"
+        }
+        DecodeSliceError::DecodeError(DecodeError::InvalidLength(_)) => "invalid encoded length",
+        DecodeSliceError::DecodeError(DecodeError::InvalidPadding) => "invalid padding",
+        DecodeSliceError::OutputSliceTooSmall => "decoded length mismatch",
+    }
 }
 
 /// Parse one string where it is read (`kept`) or where nothing reads it, for
