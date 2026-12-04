@@ -1,7 +1,8 @@
 //! Frozen golden vectors for the allocation map (also the v3 discard map),
 //! the shard catalog, the checkpoint state, the durable proof, the journal
-//! segment header, the journal record header and the v2/v3 superblock
-//! envelopes (SPEC §43).
+//! segment header, the journal record header, the v2/v3 superblock
+//! envelopes, the slot header, the durable mark and the key canary (SPEC
+//! §43).
 //!
 //! Each expected image is written out byte by byte from the documented
 //! layout (SPEC §14 and §21 and the codec modules' comments) instead of being
@@ -12,23 +13,27 @@
 //! `golden/*.crc` holds the CRC-32 of an image without its trailing
 //! self-checksum (the CRC of a whole self-checksummed image is the same
 //! constant for any content), which is also the value that trailer stores.
-//! If a test here fails, you broke on-disk compatibility.
+//! If a test here fails, you broke on-disk compatibility. CI refuses a change
+//! that edits or deletes a file under `golden/` (`scripts/check_golden_vectors.py`):
+//! a format change adds a `_vN` file of its own.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
 use maki_format::ab::AbRecord;
 use maki_format::allocation::AllocationMap;
+use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
 use maki_format::durable_proof::{DurableProof, DURABLE_PROOF_SIZE};
 use maki_format::geometry::Geometry;
 use maki_format::journal::{
-    encode_record, encode_record_parts, scan_segment_bounded, JournalRecord, ScanOutcome,
-    SegmentHeader, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
+    encode_record, encode_record_parts, scan_segment_bounded, DurableMark, JournalRecord,
+    ScanOutcome, SegmentHeader, DURABLE_MARK_SIZE, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
 };
+use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
 use maki_format::superblock::{
     Superblock, VolumeSuperblock, SUPERBLOCK_SIZE, SUPERBLOCK_VERSION, SUPERBLOCK_VERSION_V2,
     SUPERBLOCK_VERSION_V3,
@@ -422,6 +427,169 @@ fn superblock_envelope_v2_and_v3_golden_vectors_frozen() {
     assert_eq!(volume.superblock, model);
 }
 
+// ---------- slot header ----------
+
+#[rustfmt::skip]
+const SLOT_HEADER_LAYOUT: [u8; 60] = [
+    // SPEC §14: no version field, the magic is the format identifier
+    b'M', b'A', b'K', b'I', b'S', b'L', b'T', b'1',
+    // unit_index u64 = 42
+    0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // write_sequence u64 = 7
+    0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // ciphertext_len u32 = 4384
+    0x20, 0x11, 0x00, 0x00,
+    // flags u32 = 0
+    0x00, 0x00, 0x00, 0x00,
+    // ciphertext_crc u32 = 0xDEAD_BEEF
+    0xEF, 0xBE, 0xAD, 0xDE,
+    // reserved[24] = 0
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// The v1 slot header is frozen: a fixed 64 bytes. The model is the one
+/// `golden/slot_header_v1.crc` was taken from (`phase1.rs`), so the frozen
+/// constant is also tied to this layout.
+#[test]
+fn slot_header_golden_vector_frozen() {
+    let header = SlotHeader {
+        unit_index: 42,
+        write_sequence: 7,
+        ciphertext_len: 4384,
+        flags: 0,
+        ciphertext_crc: 0xDEAD_BEEF,
+    };
+
+    let frozen: u32 = include!("golden/slot_header_v1.crc");
+    let bytes = header.encode();
+    assert_eq!(bytes.len(), SLOT_HEADER_SIZE as usize);
+    assert_frozen("slot header", &bytes, &SLOT_HEADER_LAYOUT, frozen);
+
+    let decoded = SlotHeader::decode(&image(&SLOT_HEADER_LAYOUT, frozen)).unwrap();
+    assert_eq!(decoded, header);
+}
+
+// ---------- durable mark ----------
+
+#[rustfmt::skip]
+const DURABLE_MARK_LAYOUT: [u8; 28] = [
+    // SPEC §23
+    b'M', b'A', b'K', b'I', b'J', b'D', b'M', b'1',
+    // version u32 = 1
+    0x01, 0x00, 0x00, 0x00,
+    // segment_index u64 = 0x0102_0304_0506_0708
+    0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+    // durable_size u64 = 0x1122_3344_5566_7788
+    0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+];
+
+/// The v1 durable mark is frozen: exactly 32 bytes. The model is the one
+/// `golden/durable_mark_v1.crc` was taken from (`review_format.rs`).
+#[test]
+fn durable_mark_golden_vector_frozen() {
+    let mark = DurableMark {
+        segment_index: 0x0102_0304_0506_0708,
+        durable_size: 0x1122_3344_5566_7788,
+    };
+
+    let frozen: u32 = include!("golden/durable_mark_v1.crc");
+    let bytes = mark.encode();
+    assert_eq!(bytes.len(), DURABLE_MARK_SIZE);
+    assert_frozen("durable mark", &bytes, &DURABLE_MARK_LAYOUT, frozen);
+
+    let decoded = DurableMark::decode(&image(&DURABLE_MARK_LAYOUT, frozen)).unwrap();
+    assert_eq!(decoded, mark);
+}
+
+// ---------- key canary ----------
+
+/// The image of a key canary without its CRC-32 (SPEC §27), for the given
+/// generation (little-endian) and 64 bytes of ciphertext `0xAB`.
+fn key_canary_layout(generation: [u8; 8]) -> Vec<u8> {
+    #[rustfmt::skip]
+    let fixed: [u8; 48] = [
+        b'M', b'A', b'K', b'I', b'C', b'N', b'Y', b'1',
+        // version u32 = 1
+        0x01, 0x00, 0x00, 0x00,
+        // generation u64
+        generation[0], generation[1], generation[2], generation[3],
+        generation[4], generation[5], generation[6], generation[7],
+        // volume_uuid 01234567-89ab-cdef-0123-456789abcdef, in its text order
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        // unit_index u64 = 0x0010_0000_4D41_4B49, the reserved index
+        0x49, 0x4B, 0x41, 0x4D, 0x00, 0x00, 0x10, 0x00,
+        // ciphertext_len u32 = 64
+        0x40, 0x00, 0x00, 0x00,
+    ];
+    let mut layout = fixed.to_vec();
+    layout.extend_from_slice(&[0xAB; 64]);
+    layout
+}
+
+/// The v1 key canary record and the canary plaintext are frozen: a canary
+/// written once must verify on every later attach. The generation-1 model
+/// is the one `golden/canary_record_v1.crc` was taken from
+/// (`review_format.rs`); a second generation tells the version and
+/// generation fields apart, which that one cannot.
+#[test]
+fn key_canary_golden_vectors_frozen() {
+    let volume_uuid = Uuid::from_u128(0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF);
+    let canary = |generation| KeyCanary {
+        generation,
+        volume_uuid,
+        unit_index: CANARY_UNIT_INDEX,
+        ciphertext: vec![0xAB; 64],
+    };
+    assert_eq!(CANARY_UNIT_INDEX, 0x0010_0000_4D41_4B49);
+
+    let frozen: u32 = include!("golden/canary_record_v1.crc");
+    let layout = key_canary_layout(1u64.to_le_bytes());
+    let bytes = canary(1).try_encode().unwrap();
+    assert_frozen("key canary", &bytes, &layout, frozen);
+    assert_eq!(
+        KeyCanary::decode(&image(&layout, frozen)).unwrap(),
+        canary(1)
+    );
+
+    let generation = 0x5152_5354_5556_5758;
+    let layout = key_canary_layout([0x58, 0x57, 0x56, 0x55, 0x54, 0x53, 0x52, 0x51]);
+    let bytes = canary(generation).try_encode().unwrap();
+    let (body, trailer) = bytes.split_at(bytes.len() - 4);
+    assert_eq!(
+        body, layout,
+        "key canary: the encoding differs from the documented layout"
+    );
+    assert_eq!(trailer, crc32fast::hash(&layout).to_le_bytes());
+    let decoded = KeyCanary::decode(&bytes).unwrap();
+    assert_eq!(decoded, canary(generation));
+    assert_eq!(decoded.generation(), generation);
+
+    // The plaintext: the tag `MAKI-KEY-CANARY-V1`, then the volume's
+    // xorshift64* pattern (`canary::canary_plaintext`) to the end of the unit.
+    let frozen: u32 = include!("golden/canary_plaintext_v1.crc");
+    let plaintext = canary_plaintext(&volume_uuid, 4096);
+    assert_eq!(plaintext.len(), 4096);
+    #[rustfmt::skip]
+    let head: [u8; 32] = [
+        b'M', b'A', b'K', b'I', b'-', b'K', b'E', b'Y',
+        b'-', b'C', b'A', b'N', b'A', b'R', b'Y', b'-',
+        b'V', b'1',
+        0xB3, 0x9A, 0x00, 0xEF, 0xF4, 0xF2, 0xB7, 0x45,
+        0x07, 0x51, 0xB6, 0x94, 0xA3, 0x95,
+    ];
+    assert_eq!(plaintext[..32], head, "canary plaintext: the start changed");
+    assert_eq!(
+        plaintext[4096 - 8..],
+        [0x52, 0x96, 0x0B, 0x41, 0x91, 0x05, 0x97, 0x61],
+        "canary plaintext: the end changed"
+    );
+    let crc = crc32fast::hash(&plaintext);
+    assert_eq!(crc, frozen, "canary plaintext changed! crc={crc:#010x}");
+}
+
 // ---------- inventory ----------
 
 /// Every record magic the format crate defines, with the files under
@@ -452,28 +620,111 @@ const FROZEN_RECORDS: [(&str, &[&str]); 10] = [
     ("MAKIJDP1", &["durable_proof_v1.crc"]),
 ];
 
-/// A record magic added to the format crate fails here until it is listed
-/// with its golden vector, and so does a vector no listed record accounts
-/// for.
+/// The `.rs` files below `dir`, at any depth.
+fn rust_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(rust_sources(&path));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The lines of a Rust source that are not line comments.
+fn code_lines(source: &str) -> impl Iterator<Item = &str> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+}
+
+/// The record magic a line declares: a `const` or `static` named `MAGIC` or
+/// `*_MAGIC` whose value is a byte-string literal.
+fn declared_magic(line: &str) -> Option<String> {
+    let (declaration, literal) = line.split_once(" = b\"")?;
+    let (head, ty) = declaration.split_once(':')?;
+    let mut words = head.split_whitespace();
+    if !words.any(|word| word == "const" || word == "static") {
+        return None;
+    }
+    let name = head.split_whitespace().last()?;
+    let ty = ty.trim_start();
+    if (name == "MAGIC" || name.ends_with("_MAGIC"))
+        && (ty.starts_with("&[u8; ") || ty.starts_with("[u8; "))
+    {
+        Some(literal.split('"').next()?.to_string())
+    } else {
+        None
+    }
+}
+
+/// The `golden/` files a test source reads with `include!`, outside line
+/// comments.
+fn included_golden_files(source: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for line in code_lines(source) {
+        const OPEN: &str = "include!(\"golden/";
+        for (start, _) in line.match_indices(OPEN) {
+            if let Some((name, _)) = line[start + OPEN.len()..].split_once("\")") {
+                found.insert(name.to_string());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_inventory_reads_every_way_a_magic_or_a_vector_is_written() {
+    assert_eq!(
+        declared_magic("pub const SLOT_MAGIC: &[u8; 8] = b\"MAKISLT1\";").as_deref(),
+        Some("MAKISLT1")
+    );
+    assert_eq!(
+        declared_magic("const MAGIC: &[u8; 4] = b\"MJR2\";").as_deref(),
+        Some("MJR2")
+    );
+    assert_eq!(
+        declared_magic("pub(crate) static RECORD_MAGIC: [u8; 8] = b\"MAKIXYZ1\";").as_deref(),
+        Some("MAKIXYZ1")
+    );
+    assert_eq!(
+        declared_magic("const TAG: &[u8] = b\"MAKI-KEY-CANARY-V1\";"),
+        None
+    );
+    assert_eq!(
+        declared_magic("if &data[0..8] != SLOT_MAGIC { let x: &[u8; 8] = b\"MAKISLT1\"; }"),
+        None
+    );
+
+    let source = "let a: u32 = include!(\"golden/a_v1.crc\");\n\
+                  // let b: u32 = include!(\"golden/b_v1.crc\");\n\
+                  (1, include!(\"golden/c_v1.crc\"), include!(\"golden/d_v1.crc\")),\n";
+    assert_eq!(
+        included_golden_files(source),
+        BTreeSet::from(["a_v1.crc".into(), "c_v1.crc".into(), "d_v1.crc".into()])
+    );
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sources = rust_sources(&manifest.join("src"));
+    assert!(sources.contains(&manifest.join("src").join("config").join("http_mapping.rs")));
+}
+
+/// A record magic added to the format crate (in any module below `src/`)
+/// fails here until it is listed with its golden vector, and so does a
+/// vector no listed record accounts for, or one no test under `tests/`
+/// reads: a vector test lost in a merge leaves its file behind.
 #[test]
 fn every_record_magic_has_a_frozen_vector() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
 
     let mut defined = BTreeSet::new();
-    for entry in std::fs::read_dir(manifest.join("src")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|extension| extension != "rs") {
-            continue;
-        }
-        for line in std::fs::read_to_string(&path).unwrap().lines() {
-            let Some((declaration, literal)) = line.split_once(" = b\"") else {
-                continue;
-            };
-            if declaration.contains("_MAGIC: &[u8; ") {
-                let magic = literal.split('"').next().unwrap();
-                defined.insert(magic.to_string());
-            }
-        }
+    for path in rust_sources(&manifest.join("src")) {
+        let source = std::fs::read_to_string(&path).unwrap();
+        defined.extend(code_lines(&source).filter_map(declared_magic));
     }
     let listed: BTreeSet<String> = FROZEN_RECORDS
         .iter()
@@ -495,5 +746,20 @@ fn every_record_magic_has_a_frozen_vector() {
     assert_eq!(
         present, expected,
         "files under tests/golden and the vectors listed here differ"
+    );
+
+    let mut read = BTreeSet::new();
+    for entry in std::fs::read_dir(manifest.join("tests")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            read.extend(included_golden_files(
+                &std::fs::read_to_string(&path).unwrap(),
+            ));
+        }
+    }
+    let unread: Vec<&String> = expected.difference(&read).collect();
+    assert!(
+        unread.is_empty(),
+        "no test under tests/ reads these vectors with include!: {unread:?}"
     );
 }
