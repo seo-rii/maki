@@ -39,38 +39,38 @@
 // write fails (a closed pipe, a full disk). Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
-use std::collections::{BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(test)]
 use base64::Engine as _;
-use futures_util::future::BoxFuture;
-use futures_util::{SinkExt, StreamExt};
 use response::Value;
-use rustls::pki_types::pem::PemObject as _;
 #[cfg(test)]
 use serde_json::json;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
-use tokio::task::AbortHandle;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
-use maki_crypto::remote::OTHER_FAMILY_DELAY;
 use maki_crypto::{
     CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, ErrorClass,
     PlaintextUnit, SecretBuffer,
 };
 
+use connection::{Connection, PendingRequest};
+use dial::{Dialer, SystemDialer};
+use tls::{holds_tls_error, tls_failure};
+
+mod connection;
+mod dial;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
 mod request;
 mod response;
+mod tls;
 
 /// TLS trust and optional mutual-TLS identity for a `wss://` endpoint.
 ///
@@ -144,289 +144,6 @@ impl std::fmt::Debug for WsProviderSpec {
     }
 }
 
-/// Each connection owns its replies, including while it drains after replacement.
-type Pending = Arc<parking_lot::Mutex<PendingReplies>>;
-type Reply = oneshot::Sender<Result<Value, CryptoError>>;
-
-#[derive(Default)]
-struct PendingReplies {
-    by_id: HashMap<u64, (usize, Reply)>,
-    by_size: BTreeSet<(usize, u64)>,
-}
-
-impl PendingReplies {
-    fn insert(&mut self, id: u64, items: usize, reply: Reply) {
-        if let Some((old, _)) = self.by_id.insert(id, (items, reply)) {
-            self.by_size.remove(&(old, id));
-        }
-        self.by_size.insert((items, id));
-    }
-
-    fn remove(&mut self, id: u64) -> Option<Reply> {
-        let (items, reply) = self.by_id.remove(&id)?;
-        self.by_size.remove(&(items, id));
-        Some(reply)
-    }
-
-    fn max_items(&self) -> usize {
-        self.by_size.last().map_or(0, |(items, _)| *items)
-    }
-}
-
-struct Connection {
-    sender: mpsc::Sender<QueuedMessage>,
-    generation: u64,
-    cancellation: ConnectionCancellation,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.cancellation.stop_accepting();
-    }
-}
-
-#[derive(Clone)]
-struct ConnectionCancellation {
-    task: AbortHandle,
-    pending: Pending,
-    dead_generation: Arc<AtomicU64>,
-    generation: u64,
-    owners: Arc<parking_lot::Mutex<RequestOwners>>,
-}
-
-struct RequestOwners {
-    accepting: bool,
-    active: usize,
-}
-
-// The queue retains a revocable owner, so cancelling a queued request erases
-// its serialized frame even while another request's socket write is blocked.
-type QueuedMessage = Arc<parking_lot::Mutex<Option<Message>>>;
-
-impl ConnectionCancellation {
-    fn register(&self) -> bool {
-        let mut owners = self.owners.lock();
-        if !owners.accepting || self.dead_generation.load(Ordering::SeqCst) >= self.generation {
-            return false;
-        }
-        owners.active += 1;
-        true
-    }
-
-    fn stop_accepting(&self) {
-        let idle = {
-            let mut owners = self.owners.lock();
-            owners.accepting = false;
-            owners.active == 0
-        };
-        if idle {
-            self.retire();
-        }
-    }
-
-    fn finish_request(&self, completed: bool) {
-        let retire = {
-            let mut owners = self.owners.lock();
-            owners.active -= 1;
-            if !completed {
-                // Drain this generation without failing its live siblings.
-                // New callers get a replacement; the final owner closes it.
-                owners.accepting = false;
-            }
-            !owners.accepting && owners.active == 0
-        };
-        if retire {
-            self.retire();
-        }
-    }
-
-    fn retire(&self) {
-        self.owners.lock().accepting = false;
-        WsCryptoProvider::fail_pending_generation(
-            &self.pending,
-            &self.dead_generation,
-            self.generation,
-            &retryable("connection lost: retired"),
-        );
-        self.task.abort();
-    }
-}
-
-struct PendingRequest<'a> {
-    id: u64,
-    cancellation: ConnectionCancellation,
-    queued: QueuedMessage,
-    /// The attempt's `handed_over`, cleared again when the request ends
-    /// with its frame still in `queued`.
-    handed_over: &'a AtomicBool,
-    // Keep the writer alive when a replacement evicts a draining connection
-    // from the provider's cache while this request still awaits a response.
-    _sender: mpsc::Sender<QueuedMessage>,
-    completed: bool,
-}
-
-impl Drop for PendingRequest<'_> {
-    fn drop(&mut self) {
-        self.cancellation.pending.lock().remove(self.id);
-        // The writer takes a frame from its slot, under this mutex, before
-        // it writes a byte of it. A frame still here was never written,
-        // only queued (behind a write that has not finished, or on a
-        // connection that was lost first), and erasing it makes sure it
-        // never will be: the request was not sent.
-        if self.queued.lock().take().is_some() {
-            self.handed_over.store(false, Ordering::SeqCst);
-        }
-        self.cancellation.finish_request(self.completed);
-    }
-}
-
-struct MarkDeadOnDrop {
-    pending: Pending,
-    dead_generation: Arc<AtomicU64>,
-    generation: u64,
-    failure: CryptoError,
-}
-
-impl Drop for MarkDeadOnDrop {
-    fn drop(&mut self) {
-        WsCryptoProvider::fail_pending_generation(
-            &self.pending,
-            &self.dead_generation,
-            self.generation,
-            &self.failure,
-        );
-    }
-}
-
-/// Where a connection's TCP stream comes from: the addresses the endpoint's
-/// host resolves to, and a connection to one of them. The provider resolves
-/// and dials itself, and runs TLS and the upgrade over the stream it gets.
-/// Production uses the system resolver and a direct connection (no proxy is
-/// read); tests substitute both to give a name addresses that never answer.
-trait Dialer: Send + Sync {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>;
-    fn dial(&self, address: SocketAddr) -> BoxFuture<'static, std::io::Result<TcpStream>>;
-}
-
-struct SystemDialer;
-
-impl Dialer for SystemDialer {
-    fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
-        let host = host.to_owned();
-        // An IP literal is parsed without a lookup; a name goes to the
-        // system resolver on a blocking thread.
-        Box::pin(async move {
-            Ok(tokio::net::lookup_host((host.as_str(), port))
-                .await?
-                .collect())
-        })
-    }
-
-    fn dial(&self, address: SocketAddr) -> BoxFuture<'static, std::io::Result<TcpStream>> {
-        Box::pin(TcpStream::connect(address))
-    }
-}
-
-/// Dial the resolved `addresses`, racing the two families as hyper-util's
-/// connector does for the gRPC transport. The family of the first address
-/// goes first, the other family starts [`OTHER_FAMILY_DELAY`] later
-/// (hyper-util's delay), or once half of what is left of `deadline` has
-/// passed if that is sooner, or at once when the first family has failed
-/// outright, and each family's addresses are dialed in turn (`dial_in_turn`).
-/// Unlike that connector, which waits the 300 ms whatever its timeout, gives
-/// every address a fixed `timeout / n` and keeps a family's first error, the
-/// other family always has at least half of what is left, a family shares out
-/// what is left of `deadline`, its last address has the rest, and the last
-/// error is returned. The first stream that connects wins; the other family's
-/// attempt is dropped, which closes its socket. Only the TCP connect is
-/// raced: TLS and the upgrade run on the stream that won, and their failure
-/// is never retried at another address.
-async fn dial_addresses(
-    dialer: &dyn Dialer,
-    addresses: Vec<SocketAddr>,
-    deadline: Option<tokio::time::Instant>,
-) -> std::io::Result<TcpStream> {
-    use futures_util::future::{select, Either};
-
-    let first_is_ipv6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
-    let (first, other): (Vec<_>, Vec<_>) = addresses
-        .into_iter()
-        .partition(|address| address.is_ipv6() == first_is_ipv6);
-    if other.is_empty() {
-        return dial_in_turn(dialer, first, deadline).await;
-    }
-    let first = std::pin::pin!(dial_in_turn(dialer, first, deadline));
-    // Not polled, so not dialed, before the delay or the first family's end.
-    let other = std::pin::pin!(dial_in_turn(dialer, other, deadline));
-    // With less than 600 ms left, a fixed 300 ms would leave the other
-    // family less than half of it, or none: start it halfway instead.
-    let delay = deadline.map_or(OTHER_FAMILY_DELAY, |deadline| {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        OTHER_FAMILY_DELAY.min(left / 2)
-    });
-    let delay = std::pin::pin!(tokio::time::sleep(delay));
-    let (result, rest) = match select(first, delay).await {
-        Either::Left((result, _delay)) => (result, Either::Right(other)),
-        Either::Right(((), first)) => match select(first, other).await {
-            Either::Left((result, other)) => (result, Either::Right(other)),
-            Either::Right((result, first)) => (result, Either::Left(first)),
-        },
-    };
-    match result {
-        // Returning drops the attempt still pending.
-        Ok(socket) => Ok(socket),
-        Err(_) => rest.await,
-    }
-}
-
-/// Dial `addresses` in the resolver's order, one at a time, and return the
-/// first stream that connects, or the last failure. Each address but the
-/// last may take an equal share of the time left to `deadline`, so one that
-/// never answers leaves the others their time; the last has what remains,
-/// bounded by the connect deadline itself. An address that fails sooner
-/// leaves its time to those after it, and one whose share runs out is
-/// dropped.
-async fn dial_in_turn(
-    dialer: &dyn Dialer,
-    addresses: Vec<SocketAddr>,
-    deadline: Option<tokio::time::Instant>,
-) -> std::io::Result<TcpStream> {
-    let mut last_error = None;
-    let mut left = addresses.len();
-    for address in addresses {
-        let attempt = dialer.dial(address);
-        left -= 1;
-        let result = match deadline {
-            Some(deadline) if left > 0 => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                let share = remaining / u32::try_from(left + 1).unwrap_or(u32::MAX);
-                tokio::time::timeout(share, attempt)
-                    .await
-                    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-            }
-            _ => attempt.await,
-        };
-        match result {
-            Ok(socket) => return Ok(socket),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "could not resolve to any address",
-        )
-    }))
-}
-
 pub struct WsCryptoProvider {
     spec: WsProviderSpec,
     dialer: Arc<dyn Dialer>,
@@ -438,67 +155,6 @@ pub struct WsCryptoProvider {
     /// connection at or below this is a corpse: requests must reconnect
     /// instead of sending into it (its responses can never arrive).
     dead_generation: Arc<AtomicU64>,
-}
-
-/// What the reader takes from one message of the peer.
-enum Received {
-    /// A ping or a pong, which tungstenite answers itself.
-    Control,
-    /// A response for the request `id`, or why its frame is refused.
-    Response(u64, Result<Value, CryptoError>),
-}
-
-/// The reader's reading of one message. `items` gives how many response
-/// items to keep: as many as the largest request registered on the
-/// connection carries. An error ends the connection's generation.
-fn receive(msg: Message, items: impl FnOnce() -> usize) -> Result<Received, CryptoError> {
-    // Responses are JSON text frames with a numeric correlation id; only an
-    // unknown or stale id is discarded. Anything else breaks the receive
-    // contract and fails this generation at once, instead of leaving every
-    // request to time out and be resent or retried under `stall` (BUG-117).
-    // Payloads are still taken into guarded buffers before they drop.
-    let text = matches!(msg, Message::Text(_));
-    let control = matches!(msg, Message::Ping(_) | Message::Pong(_));
-    let closing = matches!(msg, Message::Close(_));
-    let frame = response::own_message(msg);
-    if control {
-        return Ok(Received::Control);
-    }
-    if closing {
-        return Err(retryable("connection lost: closed"));
-    }
-    let violation = |what: &str| {
-        CryptoError::Contract(format!(
-            "websocket peer sent {what}; responses are JSON text frames with a numeric id"
-        ))
-    };
-    if !text {
-        return Err(violation("a non-text frame"));
-    }
-    // Later items are only counted, so a frame of many small items costs no
-    // more than the items it may carry (`max_frame_bytes` bounds only wire
-    // bytes).
-    let Ok(value) = frame.parse(items()) else {
-        return Err(violation("a text frame that is not a JSON response"));
-    };
-    let Some(id) = value.get("id").and_then(|v| v.as_u64()) else {
-        return Err(violation("a response without a numeric id"));
-    };
-    let frame = if matches!(
-        value
-            .get("error")
-            .and_then(|error| error.get("class"))
-            .and_then(Value::as_str),
-        Some("integrity" | "unsupported-context")
-    ) && !value.valid_probe_envelope()
-    {
-        Err(CryptoError::Contract(
-            "remote crypto provider returned an invalid probe error envelope".into(),
-        ))
-    } else {
-        Ok(value)
-    };
-    Ok(Received::Response(id, frame))
 }
 
 #[cfg(test)]
@@ -566,77 +222,17 @@ const BEFORE_UPGRADE: &str = "websocket connection failed before upgrade complet
 /// nothing is shown.
 fn io_cause(error: &std::io::Error) -> Option<String> {
     let mut io = error;
-    let mut cause = Some(error as &(dyn std::error::Error + 'static));
-    while let Some(error) = cause {
-        if error.is::<rustls::Error>() {
+    // The chain walk every transport uses, which looks inside each I/O
+    // error: its `source()` skips the error it holds.
+    for cause in maki_crypto::error::causes(error) {
+        if cause.is::<rustls::Error>() {
             return None;
         }
-        if let Some(error) = error.downcast_ref::<std::io::Error>() {
-            io = error;
+        if let Some(cause) = cause.downcast_ref::<std::io::Error>() {
+            io = cause;
         }
-        // As in `holds_tls_error`: an I/O error's `source()` skips its inner
-        // error.
-        cause = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .map(|inner| inner as &(dyn std::error::Error + 'static))
-            .or_else(|| error.source());
     }
     Some(io.to_string())
-}
-
-/// A TLS authentication or protocol failure of the connection: an endpoint
-/// failure, in the connection attempt and on an established connection.
-fn tls_failure() -> CryptoError {
-    CryptoError::EndpointFatal("websocket TLS authentication or protocol failure".into())
-}
-
-/// Whether a rustls error that fails the endpoint is in `error`'s chain
-/// (`tls_trust::endpoint_tls_error`: not a write refused at the TLS 1.2
-/// record limit, which ends only its connection, and looked for inside each
-/// `io::Error` too, which is how the TLS stream reports one). An error's
-/// text never decides.
-fn holds_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
-    maki_crypto::tls_trust::endpoint_tls_error(error).is_some()
-}
-
-/// The roots this transport trusts: the host's trust store, the compiled-in
-/// public roots and the configured `ca_file`, the same for every remote
-/// transport (`maki_crypto::tls_trust`). Read when the connector is built:
-/// once with a TLS section, for every new connection without one.
-fn trusted_roots(tls: &WsTlsOptions) -> Result<rustls::RootCertStore, String> {
-    maki_crypto::tls_trust::trusted_roots(tls.ca_pem.as_deref()).map_err(|error| error.to_string())
-}
-
-fn is_wss(url: &str) -> bool {
-    url.split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss"))
-}
-
-/// Whether `url` is a plaintext `ws://` URL whose host is neither
-/// `localhost` nor a loopback address, the only hosts configuration
-/// validation allows plaintext to. A URL that does not parse or names no
-/// host is left to the handshake, which refuses it before any I/O.
-fn plaintext_to_a_remote_host(url: &str) -> bool {
-    use tokio_tungstenite::tungstenite::http::Uri;
-
-    let Ok(uri) = url.parse::<Uri>() else {
-        return false;
-    };
-    let plaintext = uri
-        .scheme_str()
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ws"));
-    let Some(host) = uri.host().filter(|_| plaintext) else {
-        return false;
-    };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    !(host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback()))
 }
 
 impl WsCryptoProvider {
@@ -649,8 +245,8 @@ impl WsCryptoProvider {
         // explicit TLS options reloads the host's trust store on every new
         // connection. Any other URL is checked now: its refusal, kept here,
         // fails every connect before any I/O.
-        let tls_connector = if spec.tls.is_some() || !is_wss(&spec.url) {
-            Self::build_tls_connector(&spec)
+        let tls_connector = if spec.tls.is_some() || !tls::is_wss(&spec.url) {
+            tls::connector(&spec)
         } else {
             Ok(None)
         };
@@ -675,72 +271,6 @@ impl WsCryptoProvider {
         Ok(provider)
     }
 
-    fn build_tls_connector(spec: &WsProviderSpec) -> Result<Option<Connector>, String> {
-        let is_wss = is_wss(&spec.url);
-        if spec.tls.is_some() && !is_wss {
-            return Err("websocket TLS options require a wss:// URL".into());
-        }
-        if !is_wss {
-            // Block plaintext never crosses the network in clear, whoever
-            // built this provider: configuration validation refuses such an
-            // endpoint too, as the gRPC provider does itself.
-            if plaintext_to_a_remote_host(&spec.url) {
-                return Err("plaintext ws:// endpoints are permitted only on loopback".into());
-            }
-            return Ok(None);
-        }
-        // Always supply our own WSS connector, including the default-root
-        // case. Without a process default, the dependency's fallback infers
-        // a provider from crate features and panics if both backends exist.
-        let default_tls = WsTlsOptions::default();
-        let tls = spec.tls.as_ref().unwrap_or(&default_tls);
-        if tls.client_cert_pem.is_some() != tls.client_key_pem.is_some() {
-            return Err("client certificate and private key must be configured together".into());
-        }
-
-        let roots = trusted_roots(tls)?;
-
-        let identity = match (&tls.client_cert_pem, &tls.client_key_pem) {
-            (Some(cert_pem), Some(key_pem)) => {
-                let certificates = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| format!("bad client certificate: {error}"))?;
-                if certificates.is_empty() {
-                    return Err("bad client certificate: PEM contains no certificates".into());
-                }
-                let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.expose())
-                    .map_err(|error| format!("bad client private key: {error}"))?;
-                Some((certificates, key))
-            }
-            (None, None) => None,
-            _ => unreachable!("certificate/key pairing checked above"),
-        };
-        // An embedder's installed crypto provider, else ring, without
-        // installing process state (`tls_trust::client_config`).
-        let config = maki_crypto::tls_trust::client_config(roots, identity)
-            .map_err(|error| error.to_string())?;
-        Ok(Some(Connector::Rustls(Arc::new(config))))
-    }
-
-    /// Fail only the requests owned by the retiring connection generation.
-    fn fail_pending_generation(
-        pending: &Pending,
-        dead_generation: &AtomicU64,
-        generation: u64,
-        failure: &CryptoError,
-    ) {
-        let mut map = pending.lock();
-        // Publish death and its verdict under the same lock. Otherwise a
-        // reconnect could see the dead flag and retire this connection with
-        // a generic Retryable sweep before its Contract reaches the callers.
-        dead_generation.fetch_max(generation, Ordering::SeqCst);
-        let replies = std::mem::take(&mut *map);
-        drop(map);
-        for (_, tx) in replies.by_id.into_values() {
-            let _ = tx.send(Err(failure.duplicate()));
-        }
-    }
-
     /// Connect within `timeout`, and no later than `until`: a request's
     /// attempt passes its own deadline, which may have run while it waited
     /// for the connection mutex.
@@ -757,7 +287,7 @@ impl WsCryptoProvider {
                 Some(connector) => Ok(Some(connector.clone())),
                 // Build an explicit WSS connector for every default-root connect,
                 // retaining native-root reloads without the implicit TLS provider.
-                None => Self::build_tls_connector(&self.spec).map_err(CryptoError::ProviderFatal),
+                None => tls::connector(&self.spec).map_err(CryptoError::ProviderFatal),
             }
         })
         .await
@@ -792,7 +322,7 @@ impl WsCryptoProvider {
                 })
                 .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
             let addresses = self.dialer.resolve(&host, port).await?;
-            let socket = dial_addresses(&*self.dialer, addresses, deadline).await?;
+            let socket = dial::dial_addresses(&*self.dialer, addresses, deadline).await?;
             // Requests are pipelined on this connection, one small frame per
             // write: with Nagle's algorithm on, each frame written while the
             // previous one is unacknowledged waits for that acknowledgement
@@ -859,120 +389,11 @@ impl WsCryptoProvider {
         }?;
 
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let (mut sink, mut source) = ws.split();
-        let (tx, mut rx) = mpsc::channel::<QueuedMessage>(64);
-
-        // One task owns both halves. Completion of either future drops the
-        // other, and aborting the owner always releases the whole socket.
-        let writer = async move {
-            while let Some(queued) = rx.recv().await {
-                let message = queued.lock().take();
-                let Some(msg) = message else { continue };
-                if sink.send(msg).await.is_err() {
-                    return;
-                }
-            }
-        };
-
-        // Correlate responses only with requests on this generation.
-        let pending = Pending::default();
-        let connection_pending = pending.clone();
-        let dead_generation = self.dead_generation.clone();
-        let reader_pending = pending.clone();
-        let reader = async move {
-            loop {
-                match source.next().await {
-                    Some(Ok(msg)) => {
-                        // A request registers before it is sent, so a frame
-                        // answering it can only reach a request registered on
-                        // this generation already: keeping as many items as
-                        // the largest of those loses none it could deliver.
-                        let received = match receive(msg, || reader_pending.lock().max_items()) {
-                            Ok(received) => received,
-                            Err(failure) => return failure,
-                        };
-                        let Received::Response(id, frame) = received else {
-                            // tungstenite answers pings itself.
-                            continue;
-                        };
-                        let response = reader_pending.lock().remove(id);
-                        match response {
-                            Some(tx) => {
-                                let _ = tx.send(frame);
-                            }
-                            None => {
-                                // Stale or foreign response (SPEC §51):
-                                // never delivered to a caller.
-                                tracing::debug!("websocket: stale response id {id} dropped");
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        tracing::debug!("websocket: reader exited: {e}");
-                        use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
-                        return match e {
-                            Error::Capacity(_) | Error::Utf8 => CryptoError::Contract(
-                                "websocket peer violated the receive size or encoding contract"
-                                    .into(),
-                            ),
-                            // EOF without a closing handshake is an ordinary
-                            // lost transport, including during peer failover.
-                            Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
-                                retryable("connection lost: closed")
-                            }
-                            Error::Protocol(_) => CryptoError::Contract(
-                                "websocket peer violated the receive framing contract".into(),
-                            ),
-                            // A TLS protocol failure under the connection (a
-                            // record that does not decrypt, a fatal alert)
-                            // is an endpoint failure, as in the connection
-                            // attempt. A request it reaches was handed to the
-                            // connection and may have been sent: `request`
-                            // does not mark it unsent, and does not send it
-                            // again on a new connection.
-                            Error::Io(error) if holds_tls_error(&error) => tls_failure(),
-                            _ => retryable("connection lost: closed"),
-                        };
-                    }
-                    None => {
-                        return retryable("connection lost: closed");
-                    }
-                }
-            }
-        };
-        let task = tokio::spawn(async move {
-            // Natural exit and abort share the same generation-scoped
-            // cleanup, including failure of the writer before a response.
-            let mut mark_dead = MarkDeadOnDrop {
-                pending,
-                dead_generation,
-                generation,
-                failure: retryable("connection lost: closed"),
-            };
-            tokio::select! {
-                // Preserve a receive verdict when the writer has also
-                // stopped. Mark/sweep atomically for this generation on drop,
-                // before callers can reconnect or retire its pending peers.
-                biased;
-                failure = reader => { mark_dead.failure = failure; },
-                _ = writer => {},
-            }
-        });
-
-        Ok(Connection {
-            sender: tx,
+        Ok(connection::start(
+            ws,
             generation,
-            cancellation: ConnectionCancellation {
-                task: task.abort_handle(),
-                pending: connection_pending,
-                dead_generation: self.dead_generation.clone(),
-                generation,
-                owners: Arc::new(parking_lot::Mutex::new(RequestOwners {
-                    accepting: true,
-                    active: 0,
-                })),
-            },
-        })
+            self.dead_generation.clone(),
+        ))
     }
 
     /// `handed_over` becomes true in the same poll that queues the request
@@ -1047,13 +468,15 @@ impl WsCryptoProvider {
                 _sender: conn.sender.clone(),
                 completed: false,
             };
-            let sent = tokio::time::timeout(self.spec.timeout, conn.sender.send(queued)).await;
-            if matches!(sent, Ok(Ok(()))) {
+            // A send that waits for room in a full queue has no timer of its
+            // own: the attempt's deadline (`request`) drops it, and the
+            // generation drains as for any request that ends unanswered.
+            if conn.sender.send(queued).await.is_ok() {
                 handed_over.store(true, Ordering::SeqCst);
             } else {
-                // Writer gone or wedged: drop this connection if it's still
-                // the registered one.
-                if reused && matches!(sent, Ok(Err(_))) {
+                // Writer gone: drop this connection if it's still the
+                // registered one.
+                if reused {
                     lost_reused.store(true, Ordering::SeqCst);
                 }
                 if guard.as_ref().map(|c| c.generation) == Some(generation) {
@@ -1065,8 +488,11 @@ impl WsCryptoProvider {
             (pending_request, reused)
         };
 
-        match tokio::time::timeout(self.spec.timeout, rx).await {
-            Ok(Ok(result)) => {
+        // The response wait, too, ends with the attempt's deadline: dropping
+        // `pending_request` stops reusing this generation, allowing live
+        // sibling requests to finish before its final owner closes it.
+        match rx.await {
+            Ok(result) => {
                 if result.is_ok() {
                     pending_request.completed = true;
                 } else if reused {
@@ -1074,16 +500,11 @@ impl WsCryptoProvider {
                 }
                 result
             }
-            Ok(Err(_)) => {
+            Err(_) => {
                 if reused {
                     lost_reused.store(true, Ordering::SeqCst);
                 }
                 Err(retryable("websocket response channel closed"))
-            }
-            Err(_) => {
-                // Stop reusing this generation, allowing live sibling
-                // requests to finish before its final owner closes it.
-                Err(retryable("websocket request timeout"))
             }
         }
     }
@@ -1155,7 +576,7 @@ impl WsCryptoProvider {
                 }
             });
             match result {
-                Ok(response) => return self.parse_response(&response, items),
+                Ok(response) => return response::decode(&response, items),
                 Err(e)
                     if e.class() == ErrorClass::Retryable && lost_reused.load(Ordering::SeqCst) =>
                 {
@@ -1165,118 +586,6 @@ impl WsCryptoProvider {
             }
         }
         Err(last_err.unwrap())
-    }
-
-    /// Every response item must echo its request unit, in request order
-    /// (review M-012): a reordered, duplicated, dropped, or foreign item is
-    /// a contract violation, never silently re-labelled by position.
-    fn parse_response(
-        &self,
-        response: &Value,
-        requested: &[(u64, &[u8])],
-    ) -> Result<Vec<SecretBuffer>, CryptoError> {
-        let expected = requested.len();
-        if let Some(error) = response.get("error") {
-            // The remote error *message* is untrusted and may reflect secrets
-            // or inject log lines: it is dropped. Only the allowlisted `class`
-            // token (from our own protocol) selects the error, and the message
-            // is a fixed description — no remote text (MAKI-016 / FUP-006).
-            let class = error.get("class").and_then(|c| c.as_str()).unwrap_or("");
-            // The error a `reason` token names, the same in every transport.
-            let reason = |error: &Value| {
-                error
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .and_then(|reason| maki_crypto::remote::refusal_reason(reason.as_bytes()))
-            };
-            return Err(match class {
-                "throttled" => {
-                    CryptoError::Throttled("remote crypto provider signalled throttling".into())
-                }
-                "retryable" => CryptoError::Retryable(
-                    "remote crypto provider signalled a retryable error".into(),
-                ),
-                "bad-request" => CryptoError::NonRetryableRequest(
-                    "remote crypto provider rejected the request".into(),
-                ),
-                // Each class takes only its own tokens.
-                "integrity" => match reason(error) {
-                    Some(error @ CryptoError::Integrity(_)) => error,
-                    _ => CryptoError::Contract(
-                        "remote crypto provider returned an unrecognized integrity reason".into(),
-                    ),
-                },
-                "unsupported-context" => match reason(error) {
-                    Some(error @ CryptoError::UnsupportedContext(_)) => error,
-                    _ => CryptoError::Contract(
-                        "remote crypto provider returned an unrecognized context refusal".into(),
-                    ),
-                },
-                _ => CryptoError::Contract(
-                    "remote crypto provider returned an unrecognized error class".into(),
-                ),
-            });
-        }
-        let (length, items) = response
-            .get("items")
-            .and_then(|i| i.as_array())
-            .ok_or_else(|| CryptoError::Contract("response missing items array".to_string()))?;
-        if length != expected {
-            return Err(CryptoError::Contract(format!(
-                "response has {length} item(s), expected {expected}"
-            )));
-        }
-        // The reader keeps as many items as the largest request registered
-        // when the frame arrived. Fewer than this request's own count means
-        // the frame arrived before the request was sent.
-        if items.len() != length {
-            return Err(CryptoError::Contract(
-                "response arrived before its request was sent".into(),
-            ));
-        }
-        items
-            .iter()
-            .zip(requested.iter())
-            .enumerate()
-            .map(|(position, (item, (unit, _)))| {
-                let echoed = item.get("unit").and_then(|u| u.as_u64());
-                if echoed != Some(*unit) {
-                    return Err(CryptoError::Contract(format!(
-                        "response item {position} echoes unit {echoed:?}, expected {unit}"
-                    )));
-                }
-                let data = item
-                    .get("data")
-                    .and_then(|d| d.as_str())
-                    .ok_or_else(|| CryptoError::Contract("item missing data".to_string()))?;
-                // STANDARD requires complete four-byte groups, including
-                // canonical padding. Divide before multiplying so the exact
-                // output length cannot overflow. A nonempty group yields
-                // three bytes before subtracting at most two padding bytes.
-                let bytes = data.as_bytes();
-                if !bytes.len().is_multiple_of(4) {
-                    return Err(CryptoError::Contract(
-                        "bad base64: invalid encoded length".into(),
-                    ));
-                }
-                let padding =
-                    usize::from(bytes.ends_with(b"=")) + usize::from(bytes.ends_with(b"=="));
-                let decoded_len = bytes.len() / 4 * 3 - padding;
-                // Own the zeroization/page-lock guard before the first
-                // decoded byte. A late decoder failure wipes partial output;
-                // a later item failure also wipes all earlier decoded items.
-                let mut decoded = SecretBuffer::zeroed(decoded_len);
-                let written = base64::engine::general_purpose::STANDARD
-                    .decode_slice(data, decoded.expose_mut())
-                    .map_err(|e| CryptoError::Contract(format!("bad base64: {e}")))?;
-                if written != decoded_len {
-                    return Err(CryptoError::Contract(
-                        "bad base64: decoded length mismatch".into(),
-                    ));
-                }
-                Ok(decoded)
-            })
-            .collect()
     }
 }
 
@@ -1374,6 +683,7 @@ mod tls_error_tests {
 
 #[cfg(test)]
 mod pending_reply_tests {
+    use super::connection::PendingReplies;
     use super::*;
 
     #[test]

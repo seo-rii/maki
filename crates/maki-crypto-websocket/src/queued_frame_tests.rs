@@ -12,7 +12,11 @@
 //! lost.
 
 use maki_crypto::ErrorClass;
+use tokio::sync::mpsc;
 
+use super::connection::{
+    fail_pending_generation, ConnectionCancellation, Pending, QueuedMessage, RequestOwners,
+};
 use super::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,7 +93,7 @@ impl Harness {
     /// Fail every request of the generation, as the reader does when the
     /// connection is lost.
     fn lose_connection(&self) {
-        WsCryptoProvider::fail_pending_generation(
+        fail_pending_generation(
             &self.pending,
             &self.dead_generation,
             1,
@@ -222,4 +226,78 @@ async fn a_frame_still_queued_when_the_attempt_timeout_drops_its_request_is_unse
         "a request whose frame the writer took was reported as unsent: {first:?}"
     );
     drop(writing);
+}
+
+/// A request waiting for room in a full send queue is ended by its attempt
+/// timeout, as one waiting for its response is: it reports a timeout, marked
+/// unsent, not a failed send.
+#[tokio::test(start_paused = true)]
+async fn a_request_waiting_for_a_full_send_queue_ends_with_its_attempt_timeout() {
+    let harness = Harness::new().await;
+    let sender = {
+        let connection = harness.provider.connection.lock().await;
+        connection.as_ref().unwrap().sender.clone()
+    };
+    // The writer takes nothing: the queue stays full.
+    while sender.capacity() > 0 {
+        sender
+            .try_send(Arc::new(parking_lot::Mutex::new(None)))
+            .unwrap();
+    }
+    let started = tokio::time::Instant::now();
+    let provider = harness.provider.clone();
+    let request = tokio::spawn(async move {
+        let context = CryptoContext {
+            volume_uuid: uuid::Uuid::from_u128(0x0a1),
+            format_version: 1,
+            crypto_compatibility_id: "decoded-response-test".into(),
+        };
+        let data = [0x42; UNIT];
+        provider
+            .request("encrypt", &context, &[(1, &data[..])])
+            .await
+    });
+
+    let error = failure(request.await);
+    assert_eq!(started.elapsed(), TIMEOUT);
+    assert_eq!(error.class(), ErrorClass::Retryable, "{error:?}");
+    assert!(error.is_not_sent(), "{error:?}");
+    assert!(
+        error.to_string().contains("websocket request timeout"),
+        "a send that waited out the attempt reported something else: {error}"
+    );
+    drop(sender);
+}
+
+/// A writer that is gone fails the send at once and retires its generation.
+#[tokio::test(start_paused = true)]
+async fn a_send_to_a_writer_that_is_gone_fails_and_retires_the_generation() {
+    let Harness {
+        provider,
+        queue,
+        dead_generation,
+        _task,
+        ..
+    } = Harness::new().await;
+    drop(queue);
+    let started = tokio::time::Instant::now();
+    let context = CryptoContext {
+        volume_uuid: uuid::Uuid::from_u128(0x0a1),
+        format_version: 1,
+        crypto_compatibility_id: "decoded-response-test".into(),
+    };
+    let data = [0x42; UNIT];
+    let error = provider
+        .request("encrypt", &context, &[(1, &data[..])])
+        .await
+        .expect_err("a request without a writer succeeded");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(error.class(), ErrorClass::Retryable, "{error:?}");
+    assert!(error.is_not_sent(), "{error:?}");
+    assert!(
+        error.to_string().contains("websocket send failed"),
+        "{error}"
+    );
+    assert!(dead_generation.load(Ordering::SeqCst) >= 1);
+    assert!(provider.connection.lock().await.is_none());
 }

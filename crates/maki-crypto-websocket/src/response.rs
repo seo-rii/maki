@@ -441,6 +441,121 @@ pub(super) fn parse(text: &str, items: usize) -> serde_json::Result<Value> {
     Ok(value)
 }
 
+/// The output of the units `requested` that a parsed response carries, or
+/// the error it signals. Every response item must echo its request unit, in
+/// request order (review M-012): a reordered, duplicated, dropped, or
+/// foreign item is a contract violation, never silently re-labelled by
+/// position.
+pub(super) fn decode(
+    response: &Value,
+    requested: &[(u64, &[u8])],
+) -> Result<Vec<SecretBuffer>, maki_crypto::CryptoError> {
+    use base64::Engine as _;
+    use maki_crypto::CryptoError;
+
+    let expected = requested.len();
+    if let Some(error) = response.get("error") {
+        // The remote error *message* is untrusted and may reflect secrets
+        // or inject log lines: it is dropped. Only the allowlisted `class`
+        // token (from our own protocol) selects the error, and the message
+        // is a fixed description — no remote text (MAKI-016 / FUP-006).
+        let class = error.get("class").and_then(|c| c.as_str()).unwrap_or("");
+        // The error a `reason` token names, the same in every transport.
+        let reason = |error: &Value| {
+            error
+                .get("reason")
+                .and_then(Value::as_str)
+                .and_then(|reason| maki_crypto::remote::refusal_reason(reason.as_bytes()))
+        };
+        return Err(match class {
+            "throttled" => {
+                CryptoError::Throttled("remote crypto provider signalled throttling".into())
+            }
+            "retryable" => {
+                CryptoError::Retryable("remote crypto provider signalled a retryable error".into())
+            }
+            "bad-request" => CryptoError::NonRetryableRequest(
+                "remote crypto provider rejected the request".into(),
+            ),
+            // Each class takes only its own tokens.
+            "integrity" => match reason(error) {
+                Some(error @ CryptoError::Integrity(_)) => error,
+                _ => CryptoError::Contract(
+                    "remote crypto provider returned an unrecognized integrity reason".into(),
+                ),
+            },
+            "unsupported-context" => match reason(error) {
+                Some(error @ CryptoError::UnsupportedContext(_)) => error,
+                _ => CryptoError::Contract(
+                    "remote crypto provider returned an unrecognized context refusal".into(),
+                ),
+            },
+            _ => CryptoError::Contract(
+                "remote crypto provider returned an unrecognized error class".into(),
+            ),
+        });
+    }
+    let (length, items) = response
+        .get("items")
+        .and_then(|i| i.as_array())
+        .ok_or_else(|| CryptoError::Contract("response missing items array".to_string()))?;
+    if length != expected {
+        return Err(CryptoError::Contract(format!(
+            "response has {length} item(s), expected {expected}"
+        )));
+    }
+    // The reader keeps as many items as the largest request registered
+    // when the frame arrived. Fewer than this request's own count means
+    // the frame arrived before the request was sent.
+    if items.len() != length {
+        return Err(CryptoError::Contract(
+            "response arrived before its request was sent".into(),
+        ));
+    }
+    items
+        .iter()
+        .zip(requested.iter())
+        .enumerate()
+        .map(|(position, (item, (unit, _)))| {
+            let echoed = item.get("unit").and_then(|u| u.as_u64());
+            if echoed != Some(*unit) {
+                return Err(CryptoError::Contract(format!(
+                    "response item {position} echoes unit {echoed:?}, expected {unit}"
+                )));
+            }
+            let data = item
+                .get("data")
+                .and_then(|d| d.as_str())
+                .ok_or_else(|| CryptoError::Contract("item missing data".to_string()))?;
+            // STANDARD requires complete four-byte groups, including
+            // canonical padding. Divide before multiplying so the exact
+            // output length cannot overflow. A nonempty group yields
+            // three bytes before subtracting at most two padding bytes.
+            let bytes = data.as_bytes();
+            if !bytes.len().is_multiple_of(4) {
+                return Err(CryptoError::Contract(
+                    "bad base64: invalid encoded length".into(),
+                ));
+            }
+            let padding = usize::from(bytes.ends_with(b"=")) + usize::from(bytes.ends_with(b"=="));
+            let decoded_len = bytes.len() / 4 * 3 - padding;
+            // Own the zeroization/page-lock guard before the first
+            // decoded byte. A late decoder failure wipes partial output;
+            // a later item failure also wipes all earlier decoded items.
+            let mut decoded = SecretBuffer::zeroed(decoded_len);
+            let written = base64::engine::general_purpose::STANDARD
+                .decode_slice(data, decoded.expose_mut())
+                .map_err(|e| CryptoError::Contract(format!("bad base64: {e}")))?;
+            if written != decoded_len {
+                return Err(CryptoError::Contract(
+                    "bad base64: decoded length mismatch".into(),
+                ));
+            }
+            Ok(decoded)
+        })
+        .collect()
+}
+
 /// Parse one string where it is read (`kept`) or where nothing reads it, for
 /// tests of owned-string adoption.
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use super::decoded_response_tests::Watch;
 use super::*;
+use tokio_tungstenite::tungstenite::Message;
 
 const SECRET_LEN: usize = 347;
 
@@ -344,9 +345,7 @@ fn escaped_strings_keys_and_duplicate_values_keep_their_wire_meaning() {
         1,
     )
     .unwrap();
-    let output = decoded_response_tests::provider()
-        .parse_response(&value, &[(3, &[])])
-        .unwrap();
+    let output = response::decode(&value, &[(3, &[])]).unwrap();
     assert_eq!(output[0].expose(), b"a");
     assert_eq!(format!("{value:?}"), "ResponseValue(redacted)");
 }

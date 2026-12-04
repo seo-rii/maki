@@ -1,6 +1,9 @@
+use super::connection::{ConnectionCancellation, Pending, RequestOwners};
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Bytes;
+use tokio_tungstenite::tungstenite::Message;
 
 struct ObservedFrame {
     bytes: Vec<u8>,
