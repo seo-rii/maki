@@ -139,9 +139,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
+      # Two commits deep: the golden-vector step compares the commit under
+      # test with its first parent.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -287,6 +290,15 @@ jobs:
         run: |
           python3 -B scripts/run_python_tests.py scripts.test_docs_links -v
           python3 -B scripts/check_docs_links.py
+      # The files under crates/maki-format/tests/golden freeze encodings that
+      # existing volumes were written with, and a failing vector test prints
+      # the value that would make it pass. The commit under test may add
+      # vectors but must leave every one its first parent has as it was: a
+      # pull request's run checks out the merge commit, whose first parent is
+      # the base branch, and a push's first parent is the earlier tip.
+      - name: frozen golden vectors unchanged (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 -B scripts/check_golden_vectors.py --base HEAD^1
       # The script tests that need root: giving a fixture to another user, an
       # unprivileged mount namespace (which a runner may refuse). The steps
       # above allow them to skip; here they must run.
