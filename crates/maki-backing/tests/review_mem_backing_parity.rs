@@ -33,6 +33,20 @@ fn file_backing_namespace_matches_the_expectations() {
     });
 }
 
+/// `RollbackBacking`, hosted on in-memory backings (no second filesystem
+/// needed), answers the table too: a rollback-protected volume must refuse
+/// what the in-memory backings that stand in for it in tests refuse, with
+/// the same kinds. Cross-directory renames and directory renames stay
+/// `RollbackBacking`'s own refusals; the table has no such case.
+#[test]
+fn rollback_backing_namespace_matches_the_expectations() {
+    check("RollbackBacking", || {
+        let disk: std::sync::Arc<dyn Backing> = std::sync::Arc::new(MemBacking::new());
+        let witness: std::sync::Arc<dyn Backing> = std::sync::Arc::new(MemBacking::new());
+        Box::new(maki_backing::RollbackBacking::create_on(disk, witness, 64 * 4096).unwrap())
+    });
+}
+
 fn check_lock_identity(backing: &dyn Backing) {
     let original = backing.try_lock("lock").unwrap();
     let displaced = backing.try_lock("renamed").unwrap();
