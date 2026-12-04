@@ -1257,7 +1257,12 @@ not start with `/`, and request pointers that would replace one another on
 the wire. Pointers are applied in order and replace what they address, so two
 pointers of one JSON object conflict when, after RFC 6901 decoding, one
 equals the other or addresses a field inside it; a batch `items_path` also
-conflicts with any top-level field at, under or above it. Validation MUST
+conflicts with any top-level field at, under or above it. Every token of a
+request pointer, a numeric one included, names an object member: the request
+body is built from objects, and its only array is the batch array at
+`items_path`, which holds one `item_fields` object per item. Response pointers follow RFC 6901:
+a token names a member of an object, including when the name is numeric, and
+indexes an array only when the current value is an array. Validation MUST
 also reject fields no request carries: a batch evaluates its top-level
 `fields` once per request, with no item, so a `payload`, `unit_index` or
 `batch_index` source there (which would be sent as an empty payload or 0)
