@@ -1020,6 +1020,10 @@ impl Workers {
                     "witness pending connection evicted",
                 );
             }
+            let left = match remaining(deadline) {
+                Ok(left) => left,
+                Err(error) => break error,
+            };
             if state.active < self.limit && state.waiting.front() == Some(&id) {
                 state.waiting.pop_front();
                 state.active += 1;
@@ -1030,10 +1034,6 @@ impl Workers {
                 }
                 return Ok(ConnectionPermit(self.clone()));
             }
-            let left = match remaining(deadline) {
-                Ok(left) => left,
-                Err(error) => break error,
-            };
             state = self
                 .changed
                 .wait_timeout(state, left)

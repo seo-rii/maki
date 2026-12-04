@@ -254,6 +254,15 @@ fn eviction_does_not_reuse_capacity_before_tls_teardown() {
     assert_eq!(table.state.lock().unwrap().live, 0);
 }
 
+#[test]
+fn an_expired_waiter_cannot_take_a_free_worker() {
+    let workers = Arc::new(Workers::new(1));
+    let result = workers.reserve_until(Instant::now(), &AtomicBool::new(false));
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert!(workers.lock().waiting.is_empty());
+    assert!(workers.try_reserve().is_ok());
+}
+
 /// Authenticated connections waiting for a worker take freed slots in the
 /// order they began waiting, each as soon as the slot before it is released:
 /// polling handed a freed slot to whichever waiter looked first, so the
