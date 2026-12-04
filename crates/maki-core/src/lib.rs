@@ -33,6 +33,7 @@ pub mod fuzzing;
 pub mod journal;
 pub mod logging;
 pub mod overlay;
+mod progress;
 pub mod recovery;
 pub mod store;
 pub mod volume;

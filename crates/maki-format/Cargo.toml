@@ -9,7 +9,7 @@ publish = false
 
 # `reference-scanner` builds `journal::scan_segment_bounded`, the in-memory
 # journal segment scanner that recovery's streaming scanner (maki-core's
-# `recovery_scan`) is checked against. It holds every payload in memory and
+# `recovery::scan`) is checked against. It holds every payload in memory and
 # no production code uses it: only this crate's and maki-core's tests and the
 # fuzz harness enable it. It adds no dependency.
 [features]
