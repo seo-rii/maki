@@ -692,10 +692,19 @@ impl System for Host {
                     std::fs::write(nbd.join("size"), "1024\n").unwrap();
                 }
                 PlannedStep::NbdDisconnect { device } => {
+                    // The kernel keeps the connection's `pid` and `backend`
+                    // while anything holds the device open, a mapping (and
+                    // with it a mount on the mapping) above all (AUD-203).
                     let nbd = host.nbd(device);
-                    std::fs::remove_file(nbd.join("pid")).unwrap();
-                    std::fs::remove_file(nbd.join("backend")).unwrap();
-                    std::fs::write(nbd.join("size"), "0\n").unwrap();
+                    let held = std::fs::read_dir(nbd.join("holders"))
+                        .unwrap()
+                        .next()
+                        .is_some();
+                    if !held {
+                        std::fs::remove_file(nbd.join("pid")).unwrap();
+                        std::fs::remove_file(nbd.join("backend")).unwrap();
+                        std::fs::write(nbd.join("size"), "0\n").unwrap();
+                    }
                 }
                 PlannedStep::MountXfs { device, mountpoint } => {
                     let vg = device.split('/').nth(2).unwrap();
