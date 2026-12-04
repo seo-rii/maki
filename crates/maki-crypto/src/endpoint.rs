@@ -707,7 +707,8 @@ pub(crate) struct DispatchObserver(Arc<ObservedDispatch>);
 struct ObservedDispatch {
     report: parking_lot::Mutex<DispatchReport>,
     /// The caller's deadline, on the caller's clock: the dispatcher's clock
-    /// may count from another epoch (the daemon gives each its own). The
+    /// may count from another epoch (a scheduler and a set are built with
+    /// independent clocks; only the daemon's attach shares one). The
     /// dispatcher can run past it before the caller's timer task runs; what
     /// it reports from then on (a failure, the start of the next RPC batch)
     /// came too late to be the caller's answer and is not recorded, so that

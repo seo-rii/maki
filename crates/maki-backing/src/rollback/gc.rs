@@ -196,7 +196,7 @@ impl<'a> OperationGuard<'a> {
         rpc: &dyn Rpc,
         only: Option<&BTreeSet<String>>,
     ) -> io::Result<GcReport> {
-        let marker = self.disk.open("rollback.format", false)?;
+        let marker = self.disk.open(super::MARKER, false)?;
         let mut bytes = [0; MAGIC.len()];
         if marker.len()? != bytes.len() as u64 {
             return Err(io::Error::new(
@@ -271,7 +271,7 @@ impl<'a> OperationGuard<'a> {
                     }
                 };
                 if [
-                    "rollback.format",
+                    super::MARKER,
                     "remote.enroll.lock",
                     "remote.operation.lock",
                     "remote.enrollment",

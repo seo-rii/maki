@@ -11,7 +11,7 @@ use maki_backing::remote_witness::{Phase, StateStore};
 use maki_backing::{Backing, RollbackBacking};
 use maki_format::config::VolumeConfig;
 use maki_nbdkit::daemon::{
-    attach_from_config, build_backing, create_volume_from_config_str, existing_volume_from_config,
+    attach_from_config, build_backing, build_backing_to_read, create_volume_from_config_str,
     parse_and_validate, DaemonError,
 };
 use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions, TlsFiles};
@@ -114,6 +114,15 @@ fn assert_capacity_error(error: DaemonError, configured: u64) {
     assert!(message.contains("mismatch"), "{message}");
     assert!(message.contains(&configured.to_string()), "{message}");
     assert!(message.contains(&CAPACITY.to_string()), "{message}");
+}
+
+/// The superblock of the volume `config` names, read as a reading command
+/// reads it: no writer is claimed at a remote authority.
+fn existing_superblock(
+    config: &VolumeConfig,
+) -> Result<maki_format::superblock::Superblock, DaemonError> {
+    let backing = build_backing_to_read(config)?;
+    Ok(maki_format::superblock::load_volume_superblock(backing.as_ref())?.superblock)
 }
 
 async fn persist(config: &VolumeConfig, value: u8) {
@@ -378,12 +387,8 @@ async fn existing_remote_volume_probe_preserves_identity_data_and_releases_sessi
     let before = engine.geometry().clone();
     engine.stop_checkpoint_worker().await;
     drop(engine);
-    let first = existing_volume_from_config(&fixture.config)
-        .unwrap()
-        .unwrap();
-    let second = existing_volume_from_config(&fixture.config)
-        .unwrap()
-        .unwrap();
+    let first = existing_superblock(&fixture.config).unwrap();
+    let second = existing_superblock(&fixture.config).unwrap();
     assert_eq!(first.volume_uuid, second.volume_uuid);
     assert_eq!(first.geometry, before);
     assert_eq!(fixture.phase(), Phase::Released);
@@ -396,9 +401,6 @@ async fn existing_remote_volume_probe_preserves_identity_data_and_releases_sessi
 fn existing_remote_volume_probe_rejects_capacity_mismatch_and_releases_session() {
     let fixture = Remote::new();
     let changed = changed_capacity(&fixture.config, CAPACITY * 2);
-    assert_capacity_error(
-        existing_volume_from_config(&changed).unwrap_err(),
-        CAPACITY * 2,
-    );
+    assert_capacity_error(existing_superblock(&changed).unwrap_err(), CAPACITY * 2);
     assert_eq!(fixture.phase(), Phase::Released);
 }

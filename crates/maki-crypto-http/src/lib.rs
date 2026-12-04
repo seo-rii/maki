@@ -1595,28 +1595,7 @@ impl HttpCryptoProvider {
         let encrypt = build_op("encrypt", encrypt_cfg)?;
         let decrypt = build_op("decrypt", decrypt_cfg)?;
 
-        let caps_cfg = &config.crypto.capabilities;
-        let capability = |s: &str| match s {
-            "verified" => Capability::Contractual,
-            "contractual" => Capability::Contractual,
-            _ => Capability::Absent,
-        };
-        let capabilities = CryptoCapabilities {
-            provider_id: "remote-http".to_string(),
-            crypto_compatibility_id: config.crypto.crypto_compatibility_id.clone(),
-            supported_plaintext_sizes: caps_cfg.supported_plaintext_sizes.clone(),
-            max_ciphertext_size: caps_cfg.max_ciphertext_size,
-            stateless: caps_cfg.stateless,
-            retry_safe: caps_cfg.retry_safe,
-            batch: maki_crypto::BatchCapability {
-                supported: true,
-                max_items: config.effective_batch_max_items(),
-                max_bytes: config.crypto.batch.max_bytes.0,
-            },
-            integrity: capability(&caps_cfg.integrity),
-            context_binding: capability(&caps_cfg.context_binding),
-            replay_protection: capability(&caps_cfg.replay_protection),
-        };
+        let capabilities = capabilities_from_config(config, "remote-http");
 
         // TLS material is fail-closed (review M-015): an unreadable CA or
         // client certificate refuses attach instead of silently falling
@@ -1677,12 +1656,48 @@ impl HttpCryptoProvider {
             encrypt,
             decrypt,
             capabilities,
-            timeout: http.timeout.map(|d| d.0).unwrap_or(Duration::from_secs(10)),
+            timeout: http
+                .timeout
+                .map(|d| d.0)
+                .unwrap_or(maki_format::config::DEFAULT_REMOTE_TIMEOUT),
             max_response_bytes: http
                 .response_byte_limit()
                 .map_err(|e| fatal(e.to_string()))?,
             tls,
         })
+    }
+}
+
+/// Declared `[crypto.capabilities]` of a remote provider as
+/// `CryptoCapabilities`, for every remote transport (HTTP here, WebSocket
+/// and gRPC in the daemon). A declaration is a contract, not verification
+/// evidence, so `verified` is taken as `Contractual`, never `Verified`
+/// (R3-010).
+pub fn capabilities_from_config(
+    config: &maki_format::config::VolumeConfig,
+    provider_id: &str,
+) -> CryptoCapabilities {
+    let caps_cfg = &config.crypto.capabilities;
+    let capability = |s: &str| match s {
+        "verified" => Capability::Contractual,
+        "contractual" => Capability::Contractual,
+        _ => Capability::Absent,
+    };
+    CryptoCapabilities {
+        provider_id: provider_id.to_string(),
+        crypto_compatibility_id: config.crypto.crypto_compatibility_id.clone(),
+        supported_plaintext_sizes: caps_cfg.supported_plaintext_sizes.clone(),
+        max_ciphertext_size: caps_cfg.max_ciphertext_size,
+        stateless: caps_cfg.stateless,
+        retry_safe: caps_cfg.retry_safe,
+        batch: maki_crypto::BatchCapability {
+            supported: true,
+            max_items: config.effective_batch_max_items(),
+            max_bytes: config.crypto.batch.max_bytes.0,
+        },
+        integrity: capability(&caps_cfg.integrity),
+        context_binding: capability(&caps_cfg.context_binding),
+        replay_protection: capability(&caps_cfg.replay_protection),
     }
 }
 

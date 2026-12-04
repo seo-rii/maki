@@ -342,6 +342,22 @@ pub struct CryptoSection {
 }
 
 impl CryptoSection {
+    /// The deadline a provider call is given: none under `stall`,
+    /// `max_operation_time` under `bounded-error`, which requires it. A
+    /// configuration that was never validated is refused here as validation
+    /// refuses it, never given a deadline nobody configured.
+    pub fn effective_max_operation_time(&self) -> Result<Option<Duration>, ConfigError> {
+        match self.availability_policy {
+            AvailabilityPolicy::Stall => Ok(None),
+            AvailabilityPolicy::BoundedError => match self.max_operation_time {
+                Some(time) => Ok(Some(time.0)),
+                None => Err(invalid(
+                    "availability_policy = \"bounded-error\" requires max_operation_time",
+                )),
+            },
+        }
+    }
+
     pub fn effective_compatibility_id(&self) -> String {
         if self.random_prefix_bytes == 0 {
             self.crypto_compatibility_id.clone()
@@ -1003,6 +1019,10 @@ fn is_credential_value(value: &str) -> bool {
     })
 }
 
+/// A remote transport's `timeout` when its section does not set one (HTTP,
+/// WebSocket and gRPC alike).
+pub const DEFAULT_REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// An HTTP provider `timeout` under this is accepted with a warning
 /// ([`VolumeConfig::warnings`]).
 pub const HTTP_SHORT_TIMEOUT: Duration = Duration::from_millis(600);
@@ -1287,6 +1307,26 @@ impl VolumeConfig {
         Ok(())
     }
 
+    /// The per-volume control socket path (SPEC §7): `control.socket`, or
+    /// `/run/maki-control/<volume>/control.sock`. The daemon binds this path
+    /// and validation compares it with [`Self::nbd_socket_path`].
+    pub fn control_socket_path(&self) -> String {
+        self.control
+            .socket
+            .clone()
+            .unwrap_or_else(|| format!("/run/maki-control/{}/control.sock", self.volume.name))
+    }
+
+    /// The NBD export socket path: `nbd.socket`, or
+    /// `/run/maki/<volume>/nbd.sock`, where the packaged unit has nbdkit
+    /// listen.
+    pub fn nbd_socket_path(&self) -> String {
+        self.nbd
+            .socket
+            .clone()
+            .unwrap_or_else(|| format!("/run/maki/{}/nbd.sock", self.volume.name))
+    }
+
     /// The block size the NBD export advertises: `nbd.device_block_size`
     /// when set (validation requires it to equal the volume's), otherwise
     /// the volume's `device_block_size`.
@@ -1568,13 +1608,7 @@ impl VolumeConfig {
                 )));
             }
         }
-        if self.crypto.availability_policy == AvailabilityPolicy::BoundedError
-            && self.crypto.max_operation_time.is_none()
-        {
-            return Err(invalid(
-                "availability_policy = \"bounded-error\" requires max_operation_time",
-            ));
-        }
+        self.crypto.effective_max_operation_time()?;
         if self.nbd.connections != 1 {
             return Err(invalid(
                 "nbd.connections must be 1 (multi-connection is disabled)",
@@ -2768,16 +2802,8 @@ impl VolumeConfig {
         // it must never share one with the NBD export socket. Compare the
         // effective paths (defaults included) component-wise, so `a//b` and
         // `a/./b` name the same file.
-        let control_socket = self
-            .control
-            .socket
-            .clone()
-            .unwrap_or_else(|| format!("/run/maki-control/{}/control.sock", self.volume.name));
-        let nbd_socket = self
-            .nbd
-            .socket
-            .clone()
-            .unwrap_or_else(|| format!("/run/maki/{}/nbd.sock", self.volume.name));
+        let control_socket = self.control_socket_path();
+        let nbd_socket = self.nbd_socket_path();
         let control = resolved_config_path(control_socket.as_ref());
         let nbd = resolved_config_path(nbd_socket.as_ref());
         if control.starts_with(&nbd) || nbd.starts_with(&control) {
