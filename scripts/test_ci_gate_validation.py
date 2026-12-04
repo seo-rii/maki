@@ -142,11 +142,47 @@ class ReleaseGateContract(unittest.TestCase):
                     self.assertNotIn("--test review_abi", body)
 
     def test_nightly_does_not_stop_at_the_first_failing_gate_binary(self):
-        workflow = WORKFLOW.read_text()
-        self.assertIn(
-            "run: cargo test --workspace --release --locked --no-fail-fast -- --ignored\n",
-            workflow,
-        )
+        command = gate_command()
+        self.assertEqual(command[:6], ["cargo", "test", "--workspace", "--release",
+                                       "--locked", "--no-fail-fast"])
+        # Every ignored test of the listed binaries runs: no name filter.
+        self.assertEqual(command[command.index("--"):], ["--", "--ignored"])
+
+    def test_nightly_links_exactly_the_test_binaries_that_hold_ignored_tests(self):
+        # Linking every test binary of the workspace again in release (about
+        # 500) to run the few that hold ignored tests cost most of the job,
+        # so it names those binaries. A name filter once dropped gates
+        # silently; this list cannot: a new ignored test outside it fails
+        # here, and a listed binary that no longer exists fails cargo.
+        # `--workspace` keeps the features unified as in the default suite.
+        found, unmapped = ignored_test_targets()
+        self.assertEqual(unmapped, [], "ignored tests outside a test target this "
+                         "check can name; list them as gates or as fixtures here")
+        command = gate_command()
+        listed = [command[i + 1] for i, word in enumerate(command[:command.index("--")])
+                  if word == "--test"]
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertEqual(sorted(listed), sorted(found))
+        self.assertGreaterEqual(len(listed), 14)
+        # Only test targets: no `--lib`, `--bins`, `--tests` or `--all-targets`
+        # widening the build back to every binary.
+        self.assertEqual([word for word in command[:command.index("--")]
+                          if word.startswith("--") and word not in (
+                              "--workspace", "--release", "--locked", "--no-fail-fast",
+                              "--test")], [])
+
+    def test_the_gate_target_discovery_sees_every_form_of_ignore(self):
+        for text, ignored in (
+            ("#[test]\n#[ignore]\nfn gate() {}\n", True),
+            ('#[ignore = "release gate"]\n', True),
+            ("#[ ignore ]\n", True),
+            ('#[cfg_attr(not(feature = "x"), ignore)]\n', True),
+            ('#[cfg_attr(miri, ignore = "slow")]\n', True),
+            ("#[test]\nfn ignores_nothing() {}\n", False),
+            ("// a test the gate job does not ignore\n", False),
+        ):
+            with self.subTest(text=text):
+                self.assertIs(bool(IGNORE_ATTRIBUTE.search(text)), ignored)
 
     def test_integration_gate_opt_in_requires_a_same_repository_pull_request(self):
         workflow = WORKFLOW.read_text()
@@ -179,7 +215,7 @@ class ReleaseGateContract(unittest.TestCase):
 
     def test_etcd_quorum_gate_is_an_opt_in_feature(self):
         # The quorum gate refuses to skip without an operator-provided etcd
-        # binary, so the unfiltered `-- --ignored` run must not compile it.
+        # binary, so the nightly `-- --ignored` run must not compile it.
         self.assertIn("\netcd-qualification = []\n", WITNESS_MANIFEST.read_text())
         gate = ETCD_GATE.read_text()
         self.assertIn(f"{ETCD_CFG}\nmod quorum {{", gate)
@@ -407,6 +443,53 @@ class NightlyArtifactGates(unittest.TestCase):
         self.assertIn('"provider \\"fake\\" is not compiled into this build (feature '
                       '`fake-provider`); \\\n', DAEMON.read_text())
         self.assertIn("provider \"fake\" is not compiled into this build", FAKE_REFUSAL)
+
+
+GATE_STEP = "phase gates (release)"
+# An `#[ignore]` attribute, plain or under `cfg_attr`.
+IGNORE_ATTRIBUTE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\((?:[^\]]*[,(\s])?ignore\b)")
+# Ignored tests outside a test target that are not release gates: the
+# subprocess fixture the command tests start (a no-op run on its own).
+NON_GATE_IGNORED = {"crates/maki-privileged/src/command_tests.rs"}
+
+
+def gate_command():
+    """The nightly gate step's command, as words: one command, plain or
+    folded (`>-`) over several lines."""
+    step = dict(steps(jobs()["nightly-gates"]))[GATE_STEP]
+    run = re.search(r"(?m)^        run: (?:>-\n((?:          .*\n)+)|(.+)\n)", step)
+    assert run is not None, f"{GATE_STEP} must run one command"
+    return shlex.split(run.group(1) or run.group(2))
+
+
+def ignored_test_targets():
+    """The test targets of the workspace members that hold an ignored test,
+    and the files holding one that map to no test target the gate step can
+    name (a `src/` file other than a known fixture, a shared module under
+    `tests/`)."""
+    import tomllib
+    found, unmapped = set(), []
+    members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
+    for member in members:
+        manifest = (ROOT / member / "Cargo.toml").read_text()
+        # Test targets are discovered by file name: a target declared in the
+        # manifest would need its own mapping here.
+        assert "[[test]]" not in manifest and "autotests" not in manifest, member
+        for path in sorted((ROOT / member).rglob("*.rs")):
+            relative = path.relative_to(ROOT / member).parts
+            if relative[0] == "target":
+                continue
+            if not IGNORE_ATTRIBUTE.search(path.read_text(encoding="utf-8")):
+                continue
+            name = path.relative_to(ROOT).as_posix()
+            if relative[0] == "tests" and len(relative) == 2:
+                found.add(path.stem)
+            elif relative[0] == "tests" and (ROOT / member / "tests" / relative[1]
+                                             / "main.rs").is_file():
+                found.add(relative[1])
+            elif name not in NON_GATE_IGNORED:
+                unmapped.append(name)
+    return found, unmapped
 
 
 def jobs():

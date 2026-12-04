@@ -68,7 +68,9 @@ SPEC §41 applies to every change:
   is one (`review_*.rs` files are the regression suites for external
   reviews; `docs/review-remediation.md` records each finding's status).
 - Extended tests live behind `#[ignore]`; their historical `phase*_gate_full`
-  names are stable identifiers.
+  names are stable identifiers. The `nightly-gates` job links only the test
+  binaries it lists: a file that gains its first ignored test is added to
+  that list (`scripts/test_ci_gate_validation.py` fails until it is).
 
 Rules the test infrastructure imposes:
 
