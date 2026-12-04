@@ -331,3 +331,6 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod config_examples_tests;

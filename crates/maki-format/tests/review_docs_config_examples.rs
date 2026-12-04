@@ -9,7 +9,9 @@
 //! configuration) is merged into the quick-start example, with every change
 //! its document asks of the reader spelled out in `complete`. A block of
 //! another schema is listed with what it is, and an unlisted block fails, so
-//! a new example cannot go unchecked.
+//! a new example cannot go unchecked. Each listed block or file of another
+//! schema names the test that loads it with that schema, and that test must
+//! name its document or file.
 //!
 //! Unix only: the documents name Unix paths, and the remote witness TLS files
 //! must be absolute on the host that validates them.
@@ -26,38 +28,53 @@ const VOLUME_SECTIONS: &[&str] = &[
     "volume", "crypto", "limits", "backing", "cache", "nbd", "control", "security",
 ];
 
+/// The test that loads the attach configurations with maki-privileged's
+/// parser.
+const ATTACH_EXAMPLES_TEST: &str = "crates/maki-privileged/tests/review_attach_config_examples.rs";
+
+/// The test that loads the witness configurations with maki-witness's
+/// structs.
+const WITNESS_EXAMPLES_TEST: &str = "bins/maki-witness/src/config_examples_tests.rs";
+
 /// TOML blocks of another schema: the document, one of the block's top-level
-/// keys, and what the block is.
-const OTHER_SCHEMAS: &[(&str, &str, &str)] = &[
+/// keys, what the block is, and the test that loads it with its own schema
+/// (which must name the document), if it is a configuration at all.
+const OTHER_SCHEMAS: &[(&str, &str, &str, Option<&str>)] = &[
     (
         "docs/configuration.md",
         "lvm_identity",
         "attach configuration (maki-privileged)",
+        Some(ATTACH_EXAMPLES_TEST),
     ),
     (
         "docs/remote-witness-service.md",
         "state_dir",
         "witness service configuration (maki-witness)",
+        Some(WITNESS_EXAMPLES_TEST),
     ),
     (
         "docs/remote-witness-service.md",
         "endpoints",
         "witness etcd initialization (maki-witness)",
+        Some(WITNESS_EXAMPLES_TEST),
     ),
     (
         "docs/remote-witness-service.md",
         "etcd",
         "witness service etcd store (maki-witness)",
+        Some(WITNESS_EXAMPLES_TEST),
     ),
     (
         "docs/remote-witness-service.md",
         "address",
         "witness admin client configuration (maki-witness)",
+        Some(WITNESS_EXAMPLES_TEST),
     ),
     (
         "SPEC.md",
         "token",
         "§9: literals a configuration must not hold",
+        None,
     ),
 ];
 
@@ -65,8 +82,20 @@ const OTHER_SCHEMAS: &[(&str, &str, &str)] = &[
 /// block's first line.
 const OUTLINES: &[(&str, &str)] = &[("SPEC.md", "Authorization = {")];
 
-/// Shipped `.toml` examples of another schema, by file name.
-const OTHER_EXAMPLE_FILES: &[&str] = &["attach.toml"];
+/// Shipped `.toml` examples of another schema, by file name, and the test
+/// that loads them with their own schema (which must name each such file).
+const OTHER_EXAMPLE_FILES: &[(&str, &str)] = &[("attach.toml", ATTACH_EXAMPLES_TEST)];
+
+/// The owning test's text names `what`: a test that stopped loading an
+/// example, or never did, fails here.
+fn assert_owned(owner: &str, what: &str) {
+    let text = std::fs::read_to_string(repository().join(owner))
+        .unwrap_or_else(|error| panic!("{what}: its test {owner}: {error}"));
+    assert!(
+        text.contains(what),
+        "{what}: {owner}, the test listed as loading it, does not name it"
+    );
+}
 
 struct Block {
     document: String,
@@ -335,7 +364,7 @@ fn documented_volume_configurations_load() {
         {
             let other = OTHER_SCHEMAS
                 .iter()
-                .find(|(document, key, _)| {
+                .find(|(document, key, _, _)| {
                     *document == block.document && fragment.contains_key(*key)
                 })
                 .unwrap_or_else(|| {
@@ -352,10 +381,16 @@ fn documented_volume_configurations_load() {
             panic!("{at}: merged into the quick-start example: {error}\n{text}")
         });
     }
+    // Every block of another schema is loaded by the test listed for it.
+    for (document, _, _, owner) in OTHER_SCHEMAS {
+        if let Some(owner) = owner {
+            assert_owned(owner, document);
+        }
+    }
     // Every listed exception still exists.
     for entry in OTHER_SCHEMAS
         .iter()
-        .map(|(document, key, _)| (*document, *key))
+        .map(|(document, key, _, _)| (*document, *key))
         .chain(OUTLINES.iter().copied())
     {
         assert!(
@@ -379,10 +414,16 @@ fn documented_volume_configurations_load() {
             shipped += 1;
         } else {
             let file = path.file_name().unwrap().to_str().unwrap();
-            assert!(
-                OTHER_EXAMPLE_FILES.contains(&file),
-                "{name}: neither a volume configuration nor a listed example of another schema"
-            );
+            let (_, owner) = OTHER_EXAMPLE_FILES
+                .iter()
+                .find(|(listed, _)| *listed == file)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name}: neither a volume configuration nor a listed example of \
+                         another schema"
+                    )
+                });
+            assert_owned(owner, &name);
         }
     }
     assert!(
