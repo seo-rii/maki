@@ -1,5 +1,12 @@
 //! An established channel can remain TCP-open while no longer making RPC
-//! progress. Retire it on retryable failure, timeout or caller cancellation.
+//! progress. Retire it on a retryable failure the peer did not answer (an
+//! HTTP/2 reset, a lost connection), a timeout or caller cancellation. A
+//! status the peer answered, a retryable one included (`Unavailable` from a
+//! server shedding load, a proxy's 503), completed the call over a working
+//! connection and keeps the channel: retiring it would add a TCP connection
+//! and TLS handshake per answer to an endpoint that is already struggling.
+//! A server that wants its clients to reconnect elsewhere closes the
+//! connection (GOAWAY).
 //! Preserve payload-free unfinished connection attempts: their separate bound
 //! allows a slow successful handshake to outlive one RPC deadline. A channel
 //! with no completed RPC is still retired after that initial progress window,
@@ -243,7 +250,8 @@ impl Exchange<'_> {
         self.finished = true;
     }
 
-    /// A completed nonretryable/throttled response needs no reconnect.
+    /// A status the peer answered, or another error that is not retryable,
+    /// needs no reconnect.
     pub(super) fn preserve(&mut self) {
         // An application error still proves the transport connected. Future
         // failures must not receive the unfinished-handshake grace period.

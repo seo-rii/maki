@@ -285,6 +285,28 @@ struct BoundedResponseBody {
     inner: tonic::body::Body,
     framing: ResponseFraming,
     finished: bool,
+    /// Set once the peer's final status has arrived (see [`Answered`]).
+    answered: Answered,
+}
+
+/// Whether the peer answered a call with a status: a valid final status in
+/// the trailers, a trailers-only status in the response headers, or an
+/// intermediary's HTTP status without a gRPC one. Such an answer completed
+/// the call over a connection that still works, so it keeps the cached
+/// channel whatever the status's class. A failure the peer did not answer
+/// (a timeout, a cancelled call, an HTTP/2 reset or a lost connection)
+/// leaves this unset.
+#[derive(Clone, Default)]
+struct Answered(Arc<AtomicBool>);
+
+impl Answered {
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// Tonic reads the first status value. Reject ambiguous or malformed metadata
@@ -349,7 +371,10 @@ impl http_body::Body for BoundedResponseBody {
                             Ok(Some(true)) if self.framing.messages == 0 => {
                                 Some("grpc response reported success without a message")
                             }
-                            Ok(Some(_)) => None,
+                            Ok(Some(_)) => {
+                                self.answered.set();
+                                None
+                            }
                         }
                     }
                 } else {
@@ -410,6 +435,7 @@ fn status_from_http(status: tonic::codegen::http::StatusCode) -> tonic::Status {
 struct BoundedResponseChannel {
     inner: Channel,
     limit: usize,
+    answered: Answered,
 }
 
 impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
@@ -426,14 +452,16 @@ impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
     fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
         let response = tonic::codegen::Service::call(&mut self.inner, request);
         let limit = self.limit;
+        let answered = self.answered.clone();
         Box::pin(async move {
             let mut response = response.await?;
             let status = response.status();
-            initial_headers(status, response.headers_mut())?;
+            initial_headers(status, response.headers_mut(), &answered)?;
             Ok(response.map(|inner| BoundedResponseBody {
                 inner,
                 framing: ResponseFraming::new(limit),
                 finished: false,
+                answered,
             }))
         })
     }
@@ -441,10 +469,13 @@ impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
 
 /// The initial headers of a response, before its body is read: refused, or
 /// mapped to the status of an intermediary's answer, or the body may follow.
+/// An intermediary's status, and a trailers-only status that tonic reads
+/// from these headers, are the peer's answer and set `answered`.
 #[allow(clippy::result_large_err)] // the status tonic's service and codec traits return
 fn initial_headers(
     status: tonic::codegen::http::StatusCode,
     headers: &mut tonic::codegen::http::HeaderMap,
+    answered: &Answered,
 ) -> Result<(), tonic::Status> {
     // Tonic reads a trailers-only status from these headers.
     discard_remote_status_text(headers);
@@ -466,7 +497,11 @@ fn initial_headers(
     // framing it would turn a transient outage into a contract
     // violation (BUG-175). Map the HTTP status instead.
     if status != tonic::codegen::http::StatusCode::OK && !headers.contains_key("grpc-status") {
+        answered.set();
         return Err(status_from_http(status));
+    }
+    if initial_status.is_some() {
+        answered.set();
     }
     Ok(())
 }
@@ -631,6 +666,7 @@ mod receive_contract_tests {
             inner: tonic::body::Body::new(frames),
             framing: ResponseFraming::new(1),
             finished: false,
+            answered: Default::default(),
         };
         for _ in 0..3 {
             let frame = std::future::poll_fn(|cx| super::Pin::new(&mut body).poll_frame(cx))
@@ -659,6 +695,7 @@ mod receive_contract_tests {
             inner: tonic::body::Body::new(frames),
             framing: ResponseFraming::new(1),
             finished: false,
+            answered: Default::default(),
         };
         std::future::poll_fn(|cx| super::Pin::new(&mut body).poll_frame(cx))
             .await
@@ -1052,11 +1089,15 @@ impl GrpcCryptoProvider {
         // reconnects through the payload-free attempt above instead of
         // tonic's own reconnect with its request queued (`retire` below).
         let tls_failed = AtomicBool::new(false);
+        // A status the peer answered completed the call over a connection
+        // that still works, so it keeps the channel whatever its class.
+        let answered = Answered::default();
         let exchange = async {
             let channel = connection.channel().await?;
             let mut grpc = tonic::client::Grpc::new(BoundedResponseChannel {
                 inner: channel,
                 limit: self.spec.max_message_bytes,
+                answered: answered.clone(),
             })
             .max_decoding_message_size(self.spec.max_message_bytes)
             .max_encoding_message_size(self.spec.max_message_bytes);
@@ -1085,11 +1126,15 @@ impl GrpcCryptoProvider {
                 response.into_inner()
             }
             Ok(Err(error)) => {
-                // A completed error response keeps the connection; a local
-                // TLS failure does not (see `tls_failed`).
+                // A status the peer answered keeps the connection, a
+                // retryable one too (`Unavailable` from a server shedding
+                // load, a proxy's 503), and so does any error that is not
+                // retryable. A retryable failure the peer did not answer (an
+                // HTTP/2 reset, a lost connection) does not, nor does a
+                // local TLS failure (see `tls_failed`).
                 if tls_failed.load(Ordering::SeqCst) {
                     connection.retire();
-                } else if error.class() != ErrorClass::Retryable {
+                } else if answered.get() || error.class() != ErrorClass::Retryable {
                     connection.preserve();
                 }
                 return Err(unsent(error));
