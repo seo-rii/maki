@@ -12,7 +12,9 @@ maki-crypto.workspace = true
 async-trait.workspace = true
 zeroize.workspace = true
 rand.workspace = true
-aes-gcm-siv = "0.11"
+# Nonces come from `rand` and sealing is in place: neither the AEAD's own
+# random source (`getrandom`) nor its allocating API (`alloc`) is used.
+aes-gcm-siv = { version = "0.11", default-features = false, features = ["aes"] }
 aes = { version = "0.8", features = ["zeroize"] }
 xts-mode = "0.5"
 
