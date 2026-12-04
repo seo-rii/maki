@@ -32,6 +32,18 @@
 //! command; their endings are swept like a command's: a refusal (exit
 //! status), an answer that never came (a timeout, a signal) and the helper
 //! dying, each before or after the kernel applied the request.
+//!
+//! An external command can also outlive the helper's hold on it: the runner
+//! gives up on a process group that SIGKILL does not empty (`mount`,
+//! `umount` or `vgchange` in an uninterruptible wait on an NBD device that
+//! stopped answering) and reports the step failed while the command may
+//! still take effect. The model lets such a command's effect land before a
+//! later command of the run, or once the run is over, and states the kernel
+//! behaviour the helper's rollback relies on meanwhile: a mount in progress
+//! holds the logical volume open, so its deactivation fails as in use; LVM
+//! serializes its commands on the volume group's lock, and the mount table
+//! its changes, so a later command of the same kind starts only once the
+//! earlier one has ended.
 
 use super::*;
 
@@ -120,6 +132,10 @@ enum End {
     TimedOut,
     /// The helper dies around it; the command itself finishes or never ran.
     HelperDies,
+    /// It exceeds its deadline and the runner cannot empty its process
+    /// group: the command keeps running and its effect lands right before
+    /// command `lands_before` of the same run, or once the run is over.
+    StillRunning { lands_before: usize },
 }
 
 const ENDS: [End; 4] = [End::Nonzero, End::Signalled, End::TimedOut, End::HelperDies];
@@ -139,6 +155,9 @@ impl End {
                 "external command exceeded its execution deadline",
             )),
             End::HelperDies => panic!("{HELPER_DIED} at {command}"),
+            End::StillRunning { .. } => {
+                ExecError::Io(io::Error::other(command::CLEANUP_UNFINISHED))
+            }
         }
     }
 }
@@ -168,6 +187,102 @@ impl Fault {
             }
         )
     }
+}
+
+/// The commands of the model that the helper runs as external processes
+/// (not its own netlink requests, sysfs reads or sentinel writes), which the
+/// runner can give up on while they still run.
+const EXTERNAL: [&str; 10] = [
+    "modprobe-nbd",
+    "set-block-size",
+    "lvm-report",
+    "vgchange-activate",
+    "vgchange-deactivate-scoped",
+    "lvm-deactivate",
+    "dmsetup-remove",
+    "verify-filesystem-identity",
+    "mount-xfs",
+    "umount",
+];
+/// The external commands that read or change the volume group's mappings,
+/// which LVM's lock on the volume group serializes (and device-mapper's own,
+/// for `dmsetup`).
+const LVM: [&str; 5] = [
+    "lvm-report",
+    "vgchange-activate",
+    "vgchange-deactivate-scoped",
+    "lvm-deactivate",
+    "dmsetup-remove",
+];
+/// The external commands that remove the LV's mapping, which fails while
+/// anything holds the LV open.
+const DEACTIVATIONS: [&str; 3] = [
+    "vgchange-deactivate-scoped",
+    "lvm-deactivate",
+    "dmsetup-remove",
+];
+const MOUNT_TABLE: [&str; 2] = ["mount-xfs", "umount"];
+/// The external commands that wait for the daemon's answers: LVM reads the
+/// volume group from the device, and a mount reads the filesystem. Such a
+/// command runs on past its deadline while the daemon is slow, and fails
+/// once the device stops being served (a disconnect fails the requests in
+/// flight). `umount` completes over a device that fails its writes (XFS
+/// shuts down), and `dmsetup remove` reads nothing.
+const READS_THE_DEVICE: [&str; 4] = [
+    "vgchange-activate",
+    "vgchange-deactivate-scoped",
+    "lvm-deactivate",
+    "mount-xfs",
+];
+
+/// What a command still running after the helper gave up on it does when it
+/// ends: the mount and mapping it leaves, where it changes them.
+#[derive(Clone, Debug)]
+struct Late {
+    command: String,
+    lands_before: usize,
+    mounted: Option<bool>,
+    mapped: Option<bool>,
+}
+
+impl Late {
+    /// `command` starts only after this one has ended.
+    fn serializes(&self, command: &str) -> bool {
+        (LVM.contains(&self.command.as_str()) && LVM.contains(&command))
+            || (MOUNT_TABLE.contains(&self.command.as_str()) && MOUNT_TABLE.contains(&command))
+    }
+
+    /// `command` fails while this one runs: a mount in progress has the LV
+    /// open.
+    fn refuses(&self, command: &str) -> bool {
+        self.command == "mount-xfs" && DEACTIVATIONS.contains(&command)
+    }
+}
+
+/// Every external command of a fault-free run (`trace`, its
+/// [`Case::commands_run`]) still running when the runner gives up on it,
+/// its effect landing before each later command, before the commands a
+/// rollback adds, or after the run.
+fn late_faults(trace: &[String]) -> Vec<Fault> {
+    let mut all = Vec::new();
+    for (index, entry) in trace.iter().enumerate() {
+        let at = index + 1;
+        let name = entry.split_once(':').map_or("", |(_, name)| name);
+        if !EXTERNAL.contains(&name) {
+            continue;
+        }
+        let effectful =
+            (LVM.contains(&name) && name != "lvm-report") || MOUNT_TABLE.contains(&name);
+        let last = if effectful { trace.len() + 8 } else { at + 1 };
+        for lands_before in at + 1..=last {
+            all.push(Fault::Command {
+                at,
+                end: End::StillRunning { lands_before },
+                took_effect: false,
+            });
+        }
+    }
+    all
 }
 
 fn faults(commands: usize, observations: usize) -> Vec<Fault> {
@@ -221,6 +336,8 @@ struct World {
     epoch: Instant,
     slept: Duration,
     sleeps: Vec<Duration>,
+    /// A command the runner gave up on that has not ended yet.
+    late: RefCell<Option<Late>>,
 }
 
 impl World {
@@ -265,6 +382,7 @@ impl World {
             epoch: Instant::now(),
             slept: Duration::ZERO,
             sleeps: Vec::new(),
+            late: RefCell::new(None),
         };
         world.publish();
         world
@@ -397,6 +515,27 @@ impl World {
         }
     }
 
+    /// The command still running ends now: what it changes lands, unless
+    /// it was waiting for a device that nothing serves any more.
+    fn land_late(&self) {
+        let Some(late) = self.late.borrow_mut().take() else {
+            return;
+        };
+        if READS_THE_DEVICE.contains(&late.command.as_str()) && !self.served() {
+            return;
+        }
+        {
+            let mut kernel = self.kernel.borrow_mut();
+            if let Some(mounted) = late.mounted {
+                kernel.mounted = mounted;
+            }
+            if let Some(mapped) = late.mapped {
+                kernel.mapped = mapped;
+            }
+        }
+        self.publish();
+    }
+
     /// One injectable external command.
     fn command(
         &mut self,
@@ -415,7 +554,26 @@ impl World {
             self.stop_daemon();
             self.publish();
         }
+        let lands = self
+            .late
+            .borrow()
+            .as_ref()
+            .is_some_and(|late| at >= late.lands_before || late.serializes(name));
+        if lands {
+            self.land_late();
+        }
         self.trace.borrow_mut().push(format!("c{at}:{name}"));
+        if let Some(late) = self
+            .late
+            .borrow()
+            .as_ref()
+            .filter(|late| late.refuses(name))
+        {
+            return Err(End::Nonzero.report(&format!(
+                "{name}: the logical volume is in use by the {} still running",
+                late.command
+            )));
+        }
         let fault = match self.fault {
             Some(Fault::Command {
                 at: faulted,
@@ -424,6 +582,31 @@ impl World {
             }) if faulted == at => Some((end, took_effect)),
             _ => None,
         };
+        if let Some((end @ End::StillRunning { lands_before }, _)) = fault {
+            // The command's effect is decided now, against the state it
+            // started on, and lands when it ends.
+            let before = {
+                let kernel = self.kernel.borrow();
+                (kernel.mounted, kernel.mapped)
+            };
+            let result = effect(self);
+            let after = {
+                let mut kernel = self.kernel.borrow_mut();
+                let after = (kernel.mounted, kernel.mapped);
+                (kernel.mounted, kernel.mapped) = before;
+                after
+            };
+            self.publish();
+            if result.is_ok() && after != before {
+                *self.late.borrow_mut() = Some(Late {
+                    command: name.into(),
+                    lands_before,
+                    mounted: (after.0 != before.0).then_some(after.0),
+                    mapped: (after.1 != before.1).then_some(after.1),
+                });
+            }
+            return Err(end.report(name));
+        }
         if let Some((end, false)) = fault {
             return Err(end.report(name));
         }
@@ -884,6 +1067,9 @@ impl Case {
         }));
         self.world.fault = None;
         self.world.schedule = Schedule::default();
+        // A command the helper gave up on ends after the helper did, before
+        // anything else runs.
+        self.world.land_late();
         match result {
             Ok(Ok(())) => Outcome::Done,
             Ok(Err(error)) => Outcome::Refused(error.to_string()),
@@ -1044,9 +1230,14 @@ fn a_failed_attach_start_converges_through_the_packaged_recovery() {
     assert_eq!(baseline.run(None, Verb::Attach), Outcome::Done);
     assert!(baseline.fully_attached());
     let (commands, observations) = baseline.points();
+    let trace = baseline.commands_run();
+    let late = late_faults(&trace);
     let mut problems = Vec::new();
     for lvm_select_matches_nothing in [false, true] {
-        for fault in faults(commands, observations) {
+        for fault in faults(commands, observations)
+            .into_iter()
+            .chain(late.iter().copied())
+        {
             let mut case = Case::new();
             case.world.lvm_select_matches_nothing = lvm_select_matches_nothing;
             let first = case.run(Some(fault), Verb::Attach);
@@ -1057,6 +1248,25 @@ fn a_failed_attach_start_converges_through_the_packaged_recovery() {
                 }
             };
             check(case.record_covers_live_state());
+            // An activation the runner gave up on can still land after the
+            // rollback looked and before its disconnect: the mapping then
+            // holds the device as an opener does, the disconnect is
+            // acknowledged, the connection lingers and the record stays.
+            // Nothing serves the device any more, so this ends as the
+            // documented interrupted activation nothing serves: one manual
+            // removal of the unused mapping, then cleanup.
+            let activation_still_running = matches!(
+                fault,
+                Fault::Command {
+                    at,
+                    end: End::StillRunning { .. },
+                    ..
+                } if trace[at - 1].ends_with(":vgchange-activate")
+            );
+            if case.lingering() && activation_still_running {
+                check(case.converge(true, 0));
+                continue;
+            }
             match &first {
                 Outcome::Done => {
                     check(case.fully_attached().then_some(()).ok_or_else(|| {
@@ -1101,7 +1311,10 @@ fn a_faulted_teardown_converges_when_cleanup_is_retried() {
         assert_eq!(baseline.run(None, verb), Outcome::Done, "{name}");
         assert!(baseline.clean(), "{name}");
         let (commands, observations) = baseline.points();
-        for fault in faults(commands, observations) {
+        for fault in faults(commands, observations)
+            .into_iter()
+            .chain(late_faults(&baseline.commands_run()))
+        {
             let mut case = prepare();
             let first = case.run(Some(fault), verb);
             let context = format!("{name}: {fault:?} -> {first:?}");
