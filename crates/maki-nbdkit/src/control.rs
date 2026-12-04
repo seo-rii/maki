@@ -469,8 +469,8 @@ impl ControlBackend for EngineControlBackend {
                 }
                 Ok(())
             }
-            // Listed as hot-reloadable by SPEC §20 but not applied by this
-            // engine yet: say so instead of pretending.
+            // SPEC §20: these sections require a daemon restart (and a
+            // self-test); refuse explicitly instead of pretending.
             "retry" | "circuit-breaker" | "batch" | "limits" | "timeouts" | "semaphores" => {
                 Err(format!(
                     "section {section:?} is not applied at runtime by this build: \
