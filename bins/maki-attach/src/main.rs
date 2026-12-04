@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use maki_privileged::config::{self, AttachConfig, AttachOverrides};
+#[cfg(target_os = "linux")]
+use maki_privileged::plan::unpinned_identity_warnings;
 use maki_privileged::plan::{
     plan_attach, plan_detach, plan_grow, AttachRequest, GrowRequest, Plan,
 };
@@ -688,6 +690,13 @@ fn main() -> ExitCode {
 
     #[cfg(target_os = "linux")]
     {
+        // An unpinned attach still runs (a compatibility mode), but every
+        // boot's journal says so, with the file and the pins to add.
+        if verb == "attach" {
+            for warning in unpinned_identity_warnings(&request, &config_path) {
+                diagnostic!("warning: {warning}");
+            }
+        }
         let result = match verb {
             "recover" => maki_privileged::exec::recover(&plan),
             "cleanup" => maki_privileged::exec::cleanup(&plan),

@@ -440,7 +440,21 @@ impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "# {}", self.description)?;
         for (i, step) in self.steps.iter().enumerate() {
-            writeln!(f, "{}. {}", i + 1, step)?;
+            write!(f, "{}. {}", i + 1, step)?;
+            // The step carries the VG name only; the pins travel in the
+            // plan's attachment identity, which the executor checks.
+            if matches!(step, PlannedStep::LvmActivate { .. }) {
+                let pinned = self
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|identity| identity.lvm_identity.is_some());
+                f.write_str(if pinned {
+                    " (LVM identity pinned by [lvm_identity])"
+                } else {
+                    " (LVM identity unpinned)"
+                })?;
+            }
+            writeln!(f)?;
         }
         Ok(())
     }
@@ -494,6 +508,38 @@ pub fn plan_attach(request: &AttachRequest) -> Plan {
         attachment: Some(request.into()),
         steps,
     }
+}
+
+/// What an executing attach of `request` warns about: each identity pin
+/// that the attach configuration at `config` leaves out. Without
+/// `[lvm_identity]` the helper activates whatever PV, VG and LV UUIDs it
+/// discovers on the device, and without `fs_uuid` (or `--fs-uuid`) it mounts
+/// an XFS filesystem whose UUID it does not check. Both remain accepted for
+/// compatibility, outside the production profile, so the attach goes on and
+/// only the journal shows that it ran unpinned.
+pub fn unpinned_identity_warnings(
+    request: &AttachRequest,
+    config: &std::path::Path,
+) -> Vec<String> {
+    let volume = &request.volume;
+    let config = config.display();
+    let mut warnings = Vec::new();
+    if request.lvm_identity.is_none() {
+        warnings.push(format!(
+            "volume {volume}: the attach configuration {config} has no [lvm_identity] table, so \
+             LVM activation trusts the PV, VG and LV UUIDs it discovers on the device. Add \
+             [lvm_identity] with pv_uuids, vg_uuid and lv_uuid from a separately verified \
+             inventory: an attach without it is outside the production profile"
+        ));
+    }
+    if request.fs_uuid.is_none() {
+        warnings.push(format!(
+            "volume {volume}: the attach configuration {config} sets no fs_uuid, so the XFS \
+             filesystem is mounted without its UUID being checked. Set fs_uuid to the \
+             filesystem's UUID (blkid): an attach without it is outside the production profile"
+        ));
+    }
+    warnings
 }
 
 /// Where the executor records the NBD device it bound for `volume` at

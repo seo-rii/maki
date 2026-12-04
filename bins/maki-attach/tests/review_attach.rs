@@ -89,6 +89,8 @@ fn attach_config_drives_the_plan() {
         plan.contains("fs uuid 11111111-2222-3333-4444-555555555555"),
         "{plan}"
     );
+    // The file has no [lvm_identity]: the activation step says so.
+    assert!(plan.contains("(LVM identity unpinned)"), "{plan}");
     assert!(
         plan.contains("volume 0f7c2b1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c"),
         "{plan}"

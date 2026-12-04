@@ -2057,5 +2057,9 @@ before any mutation.
 Omitting the table remains accepted for old configurations and records, but
 does not authenticate the discovered LVM metadata against an administrator's
 expected identity. Do not use that compatibility mode for the production
-profile. Obtain the identifiers from a separately verified host inventory; the
-helper never learns or rewrites them.
+profile. An executing attach without `[lvm_identity]`, or without `fs_uuid`
+(or `--fs-uuid`), still runs but writes one `warning:` line for each missing
+pin to stderr, the unit's journal, naming the attach configuration file and
+what to add, and the plan's activation step ends in
+`(LVM identity unpinned)`. Obtain the identifiers from a separately verified
+host inventory; the helper never learns or rewrites them.
