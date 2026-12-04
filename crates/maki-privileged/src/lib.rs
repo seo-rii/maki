@@ -18,6 +18,11 @@
 // (a closed pipe, a full disk). Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+// The helper ships in the same package as the daemon, which is built for
+// 64-bit targets only (see maki-backing); refuse a 32-bit target here too.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("Maki supports 64-bit targets only: volume files need a 64-bit off_t");
+
 pub mod config;
 pub mod logging;
 pub mod plan;
