@@ -1,29 +1,16 @@
 use super::*;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+use crate::test_support::TempRoot;
 
 /// The cases below observe the kernel only: no trusted record names a device.
 fn choose(sysfs: &Path, mountinfo: &[u8]) -> Result<String, ExecError> {
     super::choose(sysfs, mountinfo, &BTreeSet::new())
 }
 
-struct Fixture(PathBuf);
+struct Fixture(TempRoot);
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "maki-allocation-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let fixture = Self(root);
+        let fixture = Self(TempRoot::new("allocation"));
         fixture.device("nbd2", "43:32");
         fixture.device("nbd3", "43:48");
         fixture
@@ -38,12 +25,6 @@ impl Fixture {
     fn partition(&self) {
         self.device("nbd2p1", "43:33");
         std::fs::write(self.0.join("nbd2p1/partition"), "1\n").unwrap();
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

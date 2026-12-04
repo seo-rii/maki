@@ -1,39 +1,18 @@
 //! BUG-076: unsupported PV topology is rejected before in-place mutation.
 
 use super::*;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use crate::test_support::{open_state, TempRoot};
 use std::path::PathBuf;
 
-struct Fixture(PathBuf);
+struct Fixture(TempRoot);
 
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "maki-review-grow-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
+        Self(TempRoot::new("review-grow"))
     }
 
     fn state(&self) -> TrustedState {
-        TrustedState::open_beneath(
-            File::open(&self.0).unwrap(),
-            Path::new("state"),
-            self.0.metadata().unwrap().uid(),
-        )
-        .unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        open_state(&self.0).unwrap()
     }
 }
 

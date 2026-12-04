@@ -43,3 +43,6 @@ mod detach;
 
 #[cfg(target_os = "linux")]
 mod sysfs;
+
+#[cfg(all(test, target_os = "linux"))]
+mod test_support;
