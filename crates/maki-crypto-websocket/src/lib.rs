@@ -557,6 +557,30 @@ fn classify_connect(error: tokio_tungstenite::tungstenite::Error) -> CryptoError
 
 const BEFORE_UPGRADE: &str = "websocket connection failed before upgrade completed";
 
+/// The largest header of a frame the client sends: two bytes, an eight-byte
+/// extended length and the four-byte mask.
+const MAX_CLIENT_FRAME_HEADER: usize = 14;
+
+/// The connection's limits: `max_frame_bytes` bounds every frame received
+/// and every request sent, and the output buffer holds one such request
+/// beside tungstenite's write buffer. Unlimited (tungstenite's default), the
+/// output buffer took a pong for every ping read while the socket could not
+/// take more bytes, so a peer that sends pings and never reads grew the heap
+/// without bound. Bounded, a pong that does not fit waits in tungstenite's
+/// single reply slot, where the next ping's pong replaces it, and a request
+/// that does not fit fails its connection's writer, which retires the
+/// generation.
+fn websocket_config(max_frame_bytes: usize) -> WebSocketConfig {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(max_frame_bytes))
+        .max_frame_size(Some(max_frame_bytes));
+    let max_write_buffer_size = config
+        .write_buffer_size
+        .saturating_add(max_frame_bytes)
+        .saturating_add(MAX_CLIENT_FRAME_HEADER);
+    config.max_write_buffer_size(max_write_buffer_size)
+}
+
 /// What a connect that failed before the upgrade shows of its cause: the
 /// text of the deepest I/O error in `error`'s chain, the operating system's
 /// (a refused connection), the resolver's (a name that does not resolve)
@@ -839,9 +863,7 @@ impl WsCryptoProvider {
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(retryable("websocket connect timeout"));
         }
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(self.spec.max_frame_bytes))
-            .max_frame_size(Some(self.spec.max_frame_bytes));
+        let config = websocket_config(self.spec.max_frame_bytes);
         // Resolution, the TCP connect and the HTTP upgrade have no timeout of
         // their own: a peer that accepts and never answers would hold the
         // connection mutex forever, and with it every request on this
