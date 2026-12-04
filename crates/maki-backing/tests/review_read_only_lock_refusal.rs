@@ -21,6 +21,8 @@
 //! copy is restored onto it.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/other_filesystem.rs"]
 mod other_filesystem;
 #[path = "support/private_dir.rs"]
@@ -30,6 +32,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use authority::StoreRpc;
 use maki_backing::remote_witness::{Action, Phase, Record, Request, Role, Rpc, StateStore};
 use maki_backing::{Backing, ReadOnlyRollbackBacking, RollbackBacking};
 
@@ -44,24 +47,12 @@ const RECREATED: &str = "(opening the backing where it can be written recreates 
 const NOT_CURRENT: &str =
     "this backing root does not hold the remote authority's current generation";
 
-/// An authority over a local state store, in one role.
-struct Authority {
-    store: Arc<Mutex<StateStore>>,
-    role: Role,
-}
-
-impl Rpc for Authority {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.store.lock().unwrap().handle(self.role, request)
-    }
-}
-
 /// A remote root that holds one committed file, released again.
 struct Remote {
     root: tempfile::TempDir,
     _state: tempfile::TempDir,
-    rpc: Arc<Authority>,
-    admin: Arc<Authority>,
+    rpc: Arc<StoreRpc>,
+    admin: Arc<StoreRpc>,
 }
 
 impl Remote {
@@ -71,14 +62,8 @@ impl Remote {
         let store = Arc::new(Mutex::new(
             StateStore::create(state.path(), [1; 16]).unwrap(),
         ));
-        let rpc = Arc::new(Authority {
-            store: store.clone(),
-            role: Role::Writer,
-        });
-        let admin = Arc::new(Authority {
-            store,
-            role: Role::Admin,
-        });
+        let rpc = StoreRpc::new(store.clone(), Role::Writer);
+        let admin = StoreRpc::new(store, Role::Admin);
         let backing = RollbackBacking::create_remote(root.path(), rpc.clone(), 32 * PAGE).unwrap();
         write_payload(&backing, 0x42);
         drop(backing);

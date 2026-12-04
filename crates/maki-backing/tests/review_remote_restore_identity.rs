@@ -1,31 +1,14 @@
 #![cfg(target_os = "linux")]
 
-use maki_backing::remote_witness::{
-    Action, Descriptor, Phase, Record, Request, Role, Rpc, StateStore,
-};
-use maki_backing::{Backing, MemBacking, RollbackBacking};
+#[path = "support/authority.rs"]
+mod authority;
+
+use authority::{inspect, StoreRpc};
+use maki_backing::remote_witness::{Descriptor, Phase, Record, Role};
+use maki_backing::{Backing, RollbackBacking};
 use std::ffi::OsString;
-use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-
-struct LocalRpc(Mutex<StateStore>);
-
-impl Rpc for LocalRpc {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.0.lock().unwrap().handle(Role::Admin, request)
-    }
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-        authorization: None,
-    })
-    .unwrap()
-}
+use std::sync::Arc;
 
 fn entries(root: &Path) -> Vec<OsString> {
     let mut names: Vec<_> = std::fs::read_dir(root)
@@ -45,7 +28,7 @@ fn read(backing: &RollbackBacking) -> Vec<u8> {
 
 struct Fixture {
     root: tempfile::TempDir,
-    rpc: Arc<LocalRpc>,
+    rpc: Arc<StoreRpc>,
 }
 
 impl Fixture {
@@ -55,9 +38,7 @@ impl Fixture {
 
     fn with_capacity(identity: [u8; 16], payload: &[u8], capacity: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let rpc = Arc::new(LocalRpc(Mutex::new(
-            StateStore::create_backing(Arc::new(MemBacking::new()), identity).unwrap(),
-        )));
+        let rpc = StoreRpc::in_memory(identity, Role::Admin);
         let backing = RollbackBacking::create_remote(root.path(), rpc.clone(), capacity).unwrap();
         let file = backing.open("payload", true).unwrap();
         file.write_at(0, payload).unwrap();
