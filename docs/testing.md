@@ -66,6 +66,14 @@ The default (debug) suite also runs the core sanitizers: `Overlay`,
 `JournalWriter`, and `Volume` check their invariants after every mutation and
 panic on the first violation. Release builds compile the checks out, so run the
 default suite, not only the release gates, after touching those structures.
+The workspace's `release-checked` profile is the release profile with debug
+assertions on in the workspace crates, which compiles the checks back in; the
+scheduled job runs maki-core's gates under it as well
+([Automated CI](#automated-ci)), and so can you:
+
+```bash
+cargo test -p maki-core --profile release-checked --locked -- --ignored
+```
 
 ## Automated CI
 
@@ -85,7 +93,7 @@ which runs only when dispatched by hand ([Fuzz qualification](#fuzz-qualificatio
 | Kernel lifecycle | Pull requests and pushes | Disposable Ubuntu runner VM: its kernel, udev and systemd, Rust 1.94.0 | A whole attachment through kernel NBD, LVM, device-mapper and XFS with the privileged runner (attach, a capture of what the helper's readers parse, a detach held open by another process, a second attach, a cleanup after nbdkit is killed, a third attach, a second kill with the device disconnected and released by hand and cleanup's disconnected recovery, a fourth attach, a final detach), then the Debian install steps, quick start and first-volume bootstrap on the package built from the commit, the same with the bootstrap stopped once at `mkfs.xfs` and once at `vgchange` and continued from its record, and three volumes stopping together with every device held open, block independently |
 | RHEL 9 userspace | Pull requests and pushes | CentOS Stream 9 container on Ubuntu, Rust 1.94.0 | Packaged build, nbdkit ABI against EL9's header, the `maki-privileged`, `maki-attach` and `maki-nbdkit` suites with EL9's nbdkit, the RPM contract, and install, check and removal of the built RPM block independently |
 | Booted hosts | Pull requests and pushes | Cloud images of Debian 12 and of Rocky Linux 9 (SELinux enforcing on Rocky) booted as KVM guests under QEMU on Ubuntu runner VMs, not on bare metal; packages built in `debian:12` and CentOS Stream 9 containers, Rust 1.94.0 | In a fresh guest per suite, on the guest's kernel: as root, the installation guide's host steps, the quick start and the first-volume bootstrap with the package built from the commit; as the guest's user `ci` with passwordless sudo, the privileged runner's lifecycle with that package's binaries; on Rocky Linux also auditd active, no AVC naming Maki or NBD, `maki@`'s nbdkit in `unconfined_service_t` and the guide's file labels; each guest and suite blocks independently |
-| Extended | Scheduled run | Ubuntu, Rust 1.94.0 | Ignored model, crash, HA, database, and power-loss gates block |
+| Extended | Scheduled run | Ubuntu, Rust 1.94.0 | Ignored model, crash, HA, database, and power-loss gates block; maki-core's run again with the debug sanitizers compiled in (`release-checked`) and block |
 | etcd qualification | Scheduled run | Ubuntu, Rust 1.94.0, digest-pinned etcd v3.6.5 | Real three-member etcd quorum and witness frontend gate blocks |
 | Big-endian seeds | Pull requests and pushes | Ubuntu, Rust 1.94.0, `s390x-unknown-linux-gnu` under `qemu-user` | The replay of every committed [fuzz seed](#fuzzing), cross-built for s390x and run under user-mode emulation, blocks |
 | Fuzzing | Scheduled run | Ubuntu, pinned nightly `nightly-2026-11-24`, `cargo-fuzz` 0.13.2 | Every [fuzz target](#fuzzing) runs for 30 seconds from its committed seeds under libFuzzer and AddressSanitizer; a crash blocks |
@@ -634,6 +642,20 @@ The scheduled `nightly-gates` job runs:
 | `ab_torn_reuse_gate_full` | Chains of A/B stores cut at the record's sync, 2,000 to 4,000 seeds per record and torn-write unit (maps of five sectors, one page and 9000 bytes, checkpoint state, the durable proof through `advance`), and 1,000 to 2,000 seeds of mixed disturbances on the proof and the page-sized maps |
 | `rollback_power_loss_gate_full` | Rollback-protected backing in the crash model: a volume workload (writes with and without FUA, FLUSH, checkpoints, discards and the checkpoints that reclaim them) cut before each of its 1,894 backing operations of the backing and the witness machine, each cut ended as a restart, as a power loss losing everything volatile and as one keeping a random subset with torn writes → open against the witness, recovery and the reference model; the default suite runs every fifth cut in one of the three ways (`review_rollback_power_loss.rs`) |
 | `phase_r5_rollback_write_cost_gate_full` | Rollback-protected backing: the median 64 KiB write with 128 MiB committed costs at most four times the one with 8 MiB committed, timed in the same run, with loose absolute bounds on the write and the fill (Linux, witness on a second filesystem) |
+
+The gates above run in release builds, which leave the core sanitizers out
+(they are compiled only with debug assertions). The job's next step therefore
+runs every maki-core binary that holds an ignored test (`phase3`, `phase4`,
+`phase11_dbsim`, `phase12_powerloss`, `review_r3b_durability`,
+`review_trim_power_loss`, `review_write_path_cuts`,
+`review_rollback_power_loss`) again under the `release-checked` profile, the
+release profile with debug assertions on in the workspace crates: `Overlay`,
+`JournalWriter` and `Volume` check their invariants after every mutation
+through the full seed ranges, so an accounting error that only a longer or
+rarer schedule reaches fails the job even where the oracle reads no wrong
+data. It also runs after a failing release gate, and
+`scripts/test_ci_gate_validation.py` fails a change that adds an ignored test
+to another maki-core binary without listing it there.
 
 The durability sweeps behind these gates also run in the default suite over
 fewer seeds (`review_r3b_durability.rs`, `review_trim_power_loss.rs`). A

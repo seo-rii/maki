@@ -171,6 +171,42 @@ class ReleaseGateContract(unittest.TestCase):
                               "--workspace", "--release", "--locked", "--no-fail-fast",
                               "--test")], [])
 
+    def test_the_core_gates_also_run_with_the_debug_sanitizers(self):
+        # The overlay, journal and volume sanitizers are compiled only with
+        # debug assertions, which the release profile turns off, so the
+        # release gates run the long sweeps without them. Every maki-core
+        # binary that holds an ignored test runs again under a profile that
+        # is the release profile with debug assertions on.
+        command = gate_command(SANITIZER_GATE_STEP)
+        self.assertEqual(command[:7], ["cargo", "test", "--workspace", "--profile",
+                                       SANITIZER_PROFILE, "--locked", "--no-fail-fast"])
+        self.assertEqual(command[command.index("--"):], ["--", "--ignored"])
+        listed = [command[i + 1] for i, word in enumerate(command[:command.index("--")])
+                  if word == "--test"]
+        self.assertEqual(len(listed), len(set(listed)))
+        found, _ = ignored_test_targets(members=["crates/maki-core"])
+        self.assertEqual(sorted(listed), sorted(found))
+        self.assertGreaterEqual(len(listed), 8)
+        self.assertEqual([word for word in command[:command.index("--")]
+                          if word.startswith("--") and word not in (
+                              "--workspace", "--profile", "--locked", "--no-fail-fast",
+                              "--test")], [])
+        # It runs after a failing release gate as well.
+        step = dict(steps(jobs()["nightly-gates"]))[SANITIZER_GATE_STEP]
+        self.assertEqual(step_condition(step), NOT_CANCELLED)
+
+    def test_the_sanitizer_profile_is_release_with_debug_assertions(self):
+        import tomllib
+        profiles = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]
+        profile = profiles[SANITIZER_PROFILE]
+        # Only what makes it the release build with the checks compiled in:
+        # the release overflow checks and line tables come by inheritance.
+        self.assertEqual({key: value for key, value in profile.items() if key != "package"},
+                         {"inherits": "release", "debug-assertions": True})
+        # Dependencies stay as release ships them; no override reaches a
+        # workspace crate.
+        self.assertEqual(profile.get("package", {}), {"*": {"debug-assertions": False}})
+
     def test_the_gate_target_discovery_sees_every_form_of_ignore(self):
         for text, ignored in (
             ("#[test]\n#[ignore]\nfn gate() {}\n", True),
@@ -446,6 +482,8 @@ class NightlyArtifactGates(unittest.TestCase):
 
 
 GATE_STEP = "phase gates (release)"
+SANITIZER_GATE_STEP = "core gates with the debug sanitizers (release-checked)"
+SANITIZER_PROFILE = "release-checked"
 # An `#[ignore]` attribute, plain or under `cfg_attr`.
 IGNORE_ATTRIBUTE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\((?:[^\]]*[,(\s])?ignore\b)")
 # Ignored tests outside a test target that are not release gates: the
@@ -454,23 +492,24 @@ FIXTURE_PATH = "crates/maki-privileged/src/command_tests.rs"
 FIXTURE_ATTRIBUTE = '#[ignore = "subprocess fixture, invoked explicitly by the command tests"]'
 
 
-def gate_command():
-    """The nightly gate step's command, as words: one command, plain or
+def gate_command(name=GATE_STEP):
+    """A nightly gate step's command, as words: one command, plain or
     folded (`>-`) over several lines."""
-    step = dict(steps(jobs()["nightly-gates"]))[GATE_STEP]
+    step = dict(steps(jobs()["nightly-gates"]))[name]
     run = re.search(r"(?m)^        run: (?:>-\n((?:          .*\n)+)|(.+)\n)", step)
-    assert run is not None, f"{GATE_STEP} must run one command"
+    assert run is not None, f"{name} must run one command"
     return shlex.split(run.group(1) or run.group(2))
 
 
-def ignored_test_targets():
-    """The test targets of the workspace members that hold an ignored test,
-    and the files holding one that map to no test target the gate step can
-    name (a `src/` file other than a known fixture, a shared module under
-    `tests/`)."""
+def ignored_test_targets(members=None):
+    """The test targets of the workspace members (or of the members named)
+    that hold an ignored test, and the files holding one that map to no test
+    target the gate step can name (a `src/` file other than a known fixture,
+    a shared module under `tests/`)."""
     import tomllib
     found, unmapped = set(), []
-    members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
+    if members is None:
+        members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
     for member in members:
         manifest = (ROOT / member / "Cargo.toml").read_text()
         # Test targets are discovered by file name: a target declared in the
@@ -1134,6 +1173,7 @@ STEP_CONDITIONS = {
     "el9-guest": [],
     "nightly-gates": SETUP + [
         ("phase gates (release)", None),
+        (SANITIZER_GATE_STEP, NOT_CANCELLED),
         (PLUGIN_STEP, NOT_CANCELLED),
         (FAKE_STEP, NOT_CANCELLED),
     ],

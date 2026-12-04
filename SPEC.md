@@ -3280,8 +3280,10 @@ valid power-loss evidence.
 # 55. CI Strategy
 
 The checked-in workflow runs the pull-request suite on Linux and Windows.
-Scheduled nightly jobs run every ignored release gate (no name filter), the
-plugin build/ABI check, fake-provider refusal, and every fuzz target for 30
+Scheduled nightly jobs run every ignored release gate (no name filter),
+maki-core's gates again with the debug-build sanitizers compiled in (the
+`release-checked` profile), the plugin build/ABI check, fake-provider
+refusal, and every fuzz target for 30
 seconds from its committed seeds, which the pull-request suite replays. The DB gate is a simulated commit
 ledger; it does not run SQLite, PostgreSQL or a kernel XFS stack. The broader
 tiers below are qualification targets. Continued fuzzing, systemd sandbox,

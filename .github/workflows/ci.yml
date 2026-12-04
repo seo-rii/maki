@@ -864,8 +864,9 @@ jobs:
   nightly-gates:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/integration-'))
     runs-on: ubuntu-latest
-    # 22 to 32 minutes from a warm cache (November 2026); the limit leaves
-    # room for a cold cache's release builds.
+    # 22 to 32 minutes from a warm cache (November 2026), before the
+    # sanitizer step, whose gates took about 6 minutes on 4 cores (December
+    # 2026); the limit leaves room for a cold cache's release builds.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -907,6 +908,28 @@ jobs:
           --test review_endpoint_probes
           --test memory_budget
           --test etcd_ha
+          -- --ignored
+      # The release profile compiles out the overlay, journal and volume
+      # sanitizers (`check_invariants` after every mutation, debug assertions
+      # only), so the step above runs the long sweeps without them and the
+      # default suite runs them only at its small seed counts. maki-core's
+      # gate binaries run again under `release-checked`, the release profile
+      # with debug assertions on in the workspace crates: an accounting error
+      # that only a longer schedule reaches panics here even when the oracle
+      # reads no wrong data. scripts/test_ci_gate_validation.py requires
+      # every maki-core binary that holds an ignored test to be listed.
+      - name: core gates with the debug sanitizers (release-checked)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --workspace --profile release-checked --locked --no-fail-fast
+          --test phase3
+          --test phase4
+          --test phase11_dbsim
+          --test phase12_powerloss
+          --test review_r3b_durability
+          --test review_trim_power_loss
+          --test review_write_path_cuts
+          --test review_rollback_power_loss
           -- --ignored
       - name: nbdkit plugin build (cdylib + plugin_init symbol)
         if: ${{ !cancelled() }}
