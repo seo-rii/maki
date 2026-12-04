@@ -97,6 +97,10 @@ pub fn all() -> Vec<Seed> {
         "websocket_response",
         maki_crypto_websocket::fuzzing::seeds(),
     );
+    add(
+        "websocket_frames",
+        maki_crypto_websocket::fuzzing::frame_seeds(),
+    );
     add("grpc_response", maki_crypto_grpc::fuzzing::seeds());
     #[cfg(target_os = "linux")]
     add("helper_reports", crate::nbd::report_seeds());

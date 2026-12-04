@@ -13,7 +13,9 @@
 //! crypto providers' response readers and of the helper's readers of
 //! command output and of sysfs: before them, no fuzzer read what a witness
 //! peer, etcd, a crypto endpoint, LVM, blkid, dmsetup or the kernel's block
-//! topology hands those readers.
+//! topology hands those readers. `websocket_frames` reads the WebSocket
+//! provider's connection bytes with the vendored tungstenite that
+//! production links: before it, no fuzzer reached its frame reader.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +24,7 @@ use maki_fuzz_harness::seeds::{self, Expect};
 use maki_fuzz_harness::TARGETS;
 
 /// Every fuzz target there must be.
-const REQUIRED: [&str; 16] = [
+const REQUIRED: [&str; 17] = [
     "format_decoders",
     "format_records",
     "journal_scan",
@@ -36,6 +38,7 @@ const REQUIRED: [&str; 16] = [
     "witness_etcd",
     "http_response",
     "websocket_response",
+    "websocket_frames",
     "grpc_response",
     "helper_reports",
     "helper_sysfs",
