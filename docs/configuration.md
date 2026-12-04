@@ -716,7 +716,11 @@ on it finish, as after a cancelled request (below). Any other malformed answer
 to one request, such as an unknown error class or reason or a missing item, is
 a contract error for that request and leaves the connection in use. Ping and
 pong frames are ignored, and a close frame ends the connection. Pending requests are scoped to a connection
-generation, and both inbound and outbound frame sizes are bounded. Each
+generation, and both inbound and outbound frame sizes are bounded. The client
+answers each ping with a pong; its output buffer holds at most one request
+frame of `max_frame_bytes` beside a 128 KiB write buffer, so the pongs to a peer
+that sends pings and never reads stop there (a newer pong replaces the one
+waiting), and a request that no longer fits ends that connection. Each
 response item must carry the `unit` of the request item it answers, in request
 order; a missing, reordered, or mislabelled item is a contract error.
 A response frame is parsed against this protocol: only its `id`, the error's

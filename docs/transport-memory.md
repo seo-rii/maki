@@ -255,6 +255,11 @@ unread strings and keys, and the read keys, never to be copied.
 `maki-crypto-websocket/tests/review_response_memory.rs` bounds the peak heap of
 one response within the default frame cap to three times the frame; a frame of
 small values previously held 43 times its size as tree nodes.
+`maki-crypto-websocket/tests/review_pong_backlog.rs` bounds what pings from a
+peer that never reads its socket add to the heap: tungstenite's output buffer,
+which took one pong per ping once the socket stopped taking bytes, is limited
+to one request frame and its 128 KiB write buffer (unlimited, 48 MiB of pings
+grew the heap by 84 MB).
 
 ## gRPC provider-owned messages
 
