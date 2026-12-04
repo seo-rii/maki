@@ -1026,23 +1026,64 @@ pub(super) fn recorded_deactivation_command(scope: &RecordedScope, vg_name: &str
     command
 }
 
-/// Growth of the recorded LV within the recorded devices. `lvextend` takes
-/// no `--select`; with `--devices` it finds the VG name only there.
-pub(super) fn recorded_extend_command(
+/// Growth of the recorded LV within the recorded devices: the `lvextend`
+/// and, for a record that names a VG UUID, the `lvchange --refresh` that
+/// must follow it.
+///
+/// `lvextend` takes no `--select`; with `--devices` it finds the VG name
+/// only there, but the VG and LV UUIDs it works with are whatever the
+/// metadata on those devices says, and the daemon chooses those bytes.
+/// LVM suspends and reloads the LV's mapping by its device-mapper uuid,
+/// `LVM-<VG UUID><LV UUID>`, so metadata that gives the recorded names the
+/// UUIDs of a host LV would have `lvextend` suspend that LV under a table of
+/// the daemon's choosing. Where the record names the VG UUID, `lvextend`
+/// therefore runs with `--driverloaded n`, which changes the metadata on
+/// the recorded devices and no mapping, and the refresh, selected by the
+/// recorded VG UUID, reloads the mapping: it acts only on metadata that
+/// carries that UUID, whose mappings are the attachment's, and selects
+/// nothing otherwise (exit 0, which the caller checks for by the size of
+/// the mapping). The refresh keeps the `lvextend`'s refusal of a VG whose
+/// PV appears on two devices, which LVM applies to activation too. A record without a VG UUID, from before proofs and
+/// intents and without pins, keeps the one `lvextend` that reloads the
+/// mapping itself.
+pub(super) fn recorded_growth_commands(
     scope: &RecordedScope,
     vg_name: &str,
     lv_name: &str,
     target_bytes: u64,
-) -> Command {
-    let mut command = scoped("lvextend", scope);
-    command.args([
+) -> (Command, Option<Command>) {
+    let target = format!("{vg_name}/{lv_name}");
+    let mut extend = scoped("lvextend", scope);
+    if scope.vg_uuid.is_some() {
+        extend.args(["--driverloaded", "n"]);
+    }
+    extend.args([
         "--config",
         NO_DUPLICATE_PV_CHANGES,
         "-L",
         &format!("{target_bytes}b"),
-        &format!("{vg_name}/{lv_name}"),
+        &target,
     ]);
-    command
+    let refresh = scope.vg_uuid.as_ref().map(|uuid| {
+        let mut refresh = scoped("lvchange", scope);
+        refresh.args([
+            "--refresh",
+            "--select",
+            &format!("vg_uuid={uuid}"),
+            "--config",
+            NO_DUPLICATE_PV_CHANGES,
+            &target,
+        ]);
+        refresh
+    });
+    (extend, refresh)
+}
+
+impl RecordedScope {
+    /// The recorded VG UUID, in LVM's spelling, where the record names one.
+    pub(super) fn vg_uuid(&self) -> Option<&str> {
+        self.vg_uuid.as_deref()
+    }
 }
 
 fn deactivation_command(verified: &VerifiedLvm) -> Command {

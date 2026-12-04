@@ -4,12 +4,19 @@
 //! LVM's own scan sees both, not when the host's LVM configuration leaves
 //! the NBD devices out of that scan (attach reaches them with `--devices`),
 //! and not when the daemon behind the connection serves no reads.
+//!
+//! Nor is a mapping outside the attachment: the daemon chooses the VG UUID
+//! its metadata names, and LVM finds the mapping it reloads by that UUID.
 
 use super::*;
 use crate::plan::{plan_grow, GrowRequest};
 
 /// The UUID of a VG named like pg's on another disk.
 const NAMESAKE: &str = "ffffff-bbbb-cccc-dddd-eeee-ffff-gggggg";
+
+/// The UUID of the host's own VG, whose LV (the root filesystem, say) is
+/// active: readable by anyone in `/sys/block/dm-N/dm/uuid`.
+const HOST_VG: &str = "rootvg-bbbb-cccc-dddd-eeee-ffff-gggggg";
 
 /// What LVM's own scan covers on the host.
 #[derive(Clone, Copy, Debug)]
@@ -81,7 +88,9 @@ fn grow(request: &AttachRequest, target_bytes: u64) -> Plan {
 }
 
 /// `lvextend` finds the recorded LV on the recorded device, whatever LVM's
-/// own scan covers and whatever else carries the VG's name.
+/// own scan covers and whatever else carries the VG's name. It changes the
+/// metadata alone; `lvchange --refresh`, selected by the recorded VG UUID,
+/// reloads the mapping.
 #[test]
 fn grow_extends_the_recorded_lv_and_never_a_namesake() {
     for (scan, namesake) in CASES {
@@ -98,12 +107,91 @@ fn grow_extends_the_recorded_lv_and_never_a_namesake() {
         );
         assert_eq!(
             host.lvm.borrow().acted_on,
-            [("lvextend", PG.vg_uuid)],
+            [("lvextend", PG.vg_uuid), ("lvchange", PG.vg_uuid)],
             "{case}"
         );
-        assert_eq!(host.commands, ["lvextend", "xfs-growfs"], "{case}");
+        assert_eq!(host.lvm.borrow().reloaded, [PG.vg_uuid], "{case}");
+        assert_eq!(
+            host.commands,
+            ["lvextend", "lvchange-refresh", "xfs-growfs"],
+            "{case}"
+        );
         assert_namesake_untouched(&host, &case);
     }
+}
+
+/// The daemon (or its crypto provider) serves the bytes LVM reads, so its
+/// metadata can give the recorded VG name the UUID of a host VG. An
+/// `lvextend` that reloads the mapping itself would then find the host's LV
+/// by its device-mapper uuid and suspend it under a table of the daemon's
+/// choosing, with or without administrator pins: the pins are compared
+/// with the record, never with what the device serves at grow time. The
+/// metadata change reaches no mapping, and the reload is selected by the
+/// recorded VG UUID, so it selects nothing; the grow then fails, before
+/// `xfs_growfs`, and keeps the record.
+#[test]
+fn grow_never_reloads_a_mapping_that_served_metadata_names() {
+    for pinned in [false, true] {
+        let mut host = Host::new();
+        let state = host.state();
+        let pg = if pinned {
+            super::pinned(&PG)
+        } else {
+            request(&PG)
+        };
+        execute_with(&plan_attach(&pg), Some(&state), &mut host).unwrap();
+        let record = state.read("pg").unwrap().unwrap();
+        host.commands.clear();
+        host.lvm.borrow_mut().served_vg_uuid = Some(HOST_VG);
+
+        let error = execute_with(&grow(&pg, 2 << 30), Some(&state), &mut host)
+            .expect_err(&format!(
+                "pinned {pinned}: grew through another VG's metadata"
+            ))
+            .to_string();
+
+        let lvm = host.lvm.borrow();
+        assert!(
+            lvm.reloaded.is_empty(),
+            "pinned {pinned}: {:?}",
+            lvm.reloaded
+        );
+        assert_eq!(lvm.acted_on, [("lvextend", HOST_VG)], "pinned {pinned}");
+        assert_eq!(
+            host.commands,
+            ["lvextend", "lvchange-refresh"],
+            "pinned {pinned}"
+        );
+        assert!(error.contains(PG.vg_uuid), "pinned {pinned}: {error}");
+        assert_eq!(host.lv_size("vg_maki_pg", "data").unwrap(), 1 << 30);
+        assert_eq!(state.read("pg").unwrap(), Some(record), "pinned {pinned}");
+    }
+}
+
+/// A grow killed between the metadata change and the reload leaves the
+/// metadata at the target and the mapping short. LVM refuses to extend an
+/// LV to the size it already has, so the retry reloads the mapping anyway
+/// and goes on once it has the target size.
+#[test]
+fn grow_retried_after_the_metadata_change_reloads_the_mapping() {
+    let (mut host, state, pg) = attached(Scan::Everything, false);
+    host.killed_after = Some("lvextend");
+    assert!(killed(|| {
+        let _ = execute_with(&grow(&pg, 2 << 30), Some(&state), &mut host);
+    }));
+    assert_eq!(host.lv_size("vg_maki_pg", "data").unwrap(), 1 << 30);
+    assert_eq!(host.lvm.borrow().export_bytes[PG.vg_uuid], 2 << 30);
+    host.killed_after = None;
+    host.commands.clear();
+
+    execute_with(&grow(&pg, 2 << 30), Some(&state), &mut host).unwrap();
+
+    assert_eq!(host.lv_size("vg_maki_pg", "data").unwrap(), 2 << 30);
+    assert_eq!(
+        host.commands,
+        ["lvextend", "lvchange-refresh", "xfs-growfs"]
+    );
+    assert_eq!(host.lvm.borrow().reloaded, [PG.vg_uuid]);
 }
 
 /// Detach, and cleanup while the daemon serves, deactivate the recorded VG
@@ -249,23 +337,35 @@ fn every_kind_of_record_scopes_its_commands_to_what_attach_verified() {
             )),
             expected
         );
+        let (extend, refresh) =
+            lvm_preflight::recorded_growth_commands(&scope, "vg_maki_pg", "data", 2 << 30);
+        let mut expected = vec!["lvextend", "--devices", "/dev/nbd3"];
+        if select.is_some() {
+            expected.extend(["--driverloaded", "n"]);
+        }
+        expected.extend([
+            "--config",
+            NO_DUPLICATE_PV_CHANGES,
+            "-L",
+            "2147483648b",
+            "vg_maki_pg/data",
+        ]);
+        assert_eq!(argv(&extend), expected);
         assert_eq!(
-            argv(&lvm_preflight::recorded_extend_command(
-                &scope,
-                "vg_maki_pg",
-                "data",
-                2 << 30
-            )),
-            [
-                "lvextend",
+            refresh.as_ref().map(argv),
+            select.map(|select| [
+                "lvchange",
                 "--devices",
                 "/dev/nbd3",
+                "--refresh",
+                "--select",
+                select,
                 "--config",
                 NO_DUPLICATE_PV_CHANGES,
-                "-L",
-                "2147483648b",
                 "vg_maki_pg/data"
             ]
+            .map(str::to_owned)
+            .to_vec())
         );
     }
 
@@ -279,7 +379,7 @@ fn every_kind_of_record_scopes_its_commands_to_what_attach_verified() {
 /// The plan is rendered before any record is read, and the same text names
 /// a failed step. It states the scope every record gets: the recorded PVs,
 /// and a selection by VG UUID only where the record names one; `lvextend`
-/// is never selected by UUID.
+/// is never selected by UUID, the reload of its mapping is.
 #[test]
 fn the_plan_states_the_scope_each_kind_of_record_gets() {
     let pg = request(&PG);
@@ -293,8 +393,11 @@ fn the_plan_states_the_scope_each_kind_of_record_gets() {
     );
     let grow = grow(&pg, 2 << 30).to_string();
     assert!(
-        grow.contains("lvextend -L 2147483648b vg_maki_pg/data, on the recorded PVs only"),
+        grow.contains(
+            "lvextend -L 2147483648b vg_maki_pg/data, on the recorded PVs only; where the \
+             record names a VG UUID, without device-mapper, then lvchange --refresh \
+             vg_maki_pg/data by that VG UUID"
+        ),
         "{grow}"
     );
-    assert!(!grow.contains("UUID"), "{grow}");
 }
