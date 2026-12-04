@@ -815,7 +815,7 @@ async fn a_failed_connect_names_what_the_resolver_or_the_connect_reported() {
         ),
     ] {
         let dialer = TestDialer::new(resolution);
-        let provider = provider(&format!("ws://{HOST}:{PORT}/"), None, &dialer);
+        let provider = provider(&format!("ws://{PLAIN_HOST}:{PORT}/"), None, &dialer);
         let error = provider
             .connect(None)
             .await
