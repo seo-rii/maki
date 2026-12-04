@@ -1,5 +1,5 @@
 //! Safe subprocess fixtures: even the baseline implementation finishes within
-//! three seconds. These tests never call a storage utility or touch a device.
+//! ten seconds. These tests never call a storage utility or touch a device.
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -14,9 +14,21 @@ use super::command::{capture, finish_by, state_parent_and_group, step_deadline, 
 /// unique.
 static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The limit a timed fixture runs under. Each fixture is a fresh copy of
+/// this test binary, which must start, pass libtest's dispatch and write its
+/// pid file within that limit while the rest of the suite runs beside it, so
+/// the limit is far above a normal start; the scenarios that hang outlast it
+/// by far ([`HANG`]).
+const TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a hanging fixture, or the descendant it leaves, runs on its own.
+const HANG: Duration = Duration::from_secs(10);
+/// A timed-out command has been ended well before it would have ended on its
+/// own.
+const ENDED_WITHIN: Duration = Duration::from_secs(5);
+
 fn policy() -> Policy {
     Policy {
-        timeout: Duration::from_millis(150),
+        timeout: TIMEOUT,
         terminate_grace: Duration::from_millis(50),
         reap_timeout: Duration::from_millis(500),
         max_output_bytes: 64 * 1024,
@@ -54,10 +66,13 @@ impl Fixture {
         cmd
     }
     fn pid(&self, name: &str) -> i32 {
-        std::fs::read_to_string(self.0.join(name))
-            .unwrap()
-            .parse()
-            .unwrap()
+        let pid = std::fs::read_to_string(self.0.join(name)).unwrap_or_else(|error| {
+            panic!(
+                "the fixture wrote no {name} pid file ({error}): the child did not start \
+                 before the command was ended, so this run tested nothing about reaping"
+            )
+        });
+        pid.parse().unwrap()
     }
     fn assert_reaped(&self, name: &str) {
         let pid = self.pid(name);
@@ -71,7 +86,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Each fixture also exits naturally after three seconds. Clean up
+        // Each fixture also exits naturally after ten seconds. Clean up
         // the known descendant if an assertion fails before its normal exit.
         if let Ok(pid) = std::fs::read_to_string(self.0.join("descendant")) {
             if let Ok(pid) = pid.parse::<i32>() {
@@ -93,7 +108,7 @@ fn hung_command_has_a_deadline_and_is_reaped() {
     let started = Instant::now();
     let error = capture(&mut fixture.command("hang"), policy()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < ENDED_WITHIN, "{:?}", started.elapsed());
     fixture.assert_reaped("parent");
 }
 
@@ -102,22 +117,27 @@ fn hung_command_has_a_deadline_and_is_reaped() {
 /// none is started once it has passed.
 #[test]
 fn a_callers_deadline_ends_a_command_before_its_own_timeout() {
+    // Longer than the bound below, so only the caller's deadline ends the
+    // command within it.
     let patient = Policy {
-        timeout: Duration::from_secs(3),
+        timeout: Duration::from_secs(8),
         ..policy()
     };
     let fixture = Fixture::new();
     let started = Instant::now();
     {
-        let _bounded = finish_by(Instant::now() + Duration::from_millis(150));
+        let deadline = Instant::now() + TIMEOUT;
+        let _bounded = finish_by(deadline);
         let error = capture(&mut fixture.command("hang"), patient).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < ENDED_WITHIN, "{:?}", started.elapsed());
         fixture.assert_reaped("parent");
 
         // Past the deadline nothing is spawned: a program that does not
         // exist is not even looked up.
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+        );
         let error = capture(&mut Command::new("/nonexistent/maki-command"), patient).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
@@ -133,7 +153,7 @@ fn a_callers_deadline_ends_a_command_before_its_own_timeout() {
 fn excessive_stdout_is_rejected_and_child_is_reaped() {
     let fixture = Fixture::new();
     let error = capture(&mut fixture.command("stdout"), policy()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     fixture.assert_reaped("parent");
 }
 
@@ -141,7 +161,7 @@ fn excessive_stdout_is_rejected_and_child_is_reaped() {
 fn excessive_stderr_is_rejected_and_child_is_reaped() {
     let fixture = Fixture::new();
     let error = capture(&mut fixture.command("stderr"), policy()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     fixture.assert_reaped("parent");
 }
 
@@ -151,7 +171,7 @@ fn exited_parent_with_descendant_holding_pipe_still_times_out() {
     let started = Instant::now();
     let error = capture(&mut fixture.command("descendant"), policy()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < ENDED_WITHIN, "{:?}", started.elapsed());
     fixture.assert_reaped("parent");
     fixture.assert_reaped("descendant");
 }
@@ -329,13 +349,15 @@ fn child_fixture() {
             unsafe {
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(HANG);
         }
         "stdout" => io::stdout().write_all(&vec![b'x'; 70 * 1024]).unwrap(),
         "stderr" => io::stderr().write_all(&vec![b'x'; 70 * 1024]).unwrap(),
         "descendant" | "daemon" => {
             let mut descendant = Command::new("/bin/sleep");
-            descendant.arg("3").stdin(Stdio::null());
+            descendant
+                .arg(HANG.as_secs().to_string())
+                .stdin(Stdio::null());
             if scenario == "daemon" {
                 descendant.stdout(Stdio::null()).stderr(Stdio::null());
             }

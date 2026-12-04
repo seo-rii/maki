@@ -1869,18 +1869,23 @@ fn the_failed_start_hook_waits_for_an_opener_after_its_disconnect() {
         let budget = Duration::from_millis(1950);
         let mut case = interrupted_activation(lvm_select_matches_nothing);
         case.world.set_opener(true);
+        let started = Instant::now();
         let outcome = {
-            let _bounded = command::finish_by(Instant::now() + budget);
+            let _bounded = command::finish_by(started + budget);
             case.run(None, Verb::FailedStartHook)
         };
         assert!(
             matches!(&outcome, Outcome::Refused(text) if text.contains("disconnect has not completed")),
             "{context}, {budget:?}: {outcome:?}"
         );
+        // The wait sleeps on the world's clock, the budget runs on the real
+        // one: the wait takes what the steps before it left of the budget,
+        // which on a loaded host can be nothing.
         let waited = case.world.sleeps.iter().sum::<Duration>();
         assert!(
-            !waited.is_zero() && waited <= budget,
-            "{context}: waited {waited:?}"
+            waited <= budget && waited + started.elapsed() >= budget,
+            "{context}: waited {waited:?} of {budget:?} after {:?}",
+            started.elapsed()
         );
         assert!(case.lingering() && case.record().is_some(), "{context}");
         case.checks().unwrap();
