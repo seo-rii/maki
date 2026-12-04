@@ -1125,7 +1125,8 @@ fn unpublished_slot(disk: &dyn Backing, index: usize) -> io::Result<bool> {
     let mut header = [0; 8];
     file.read_at(0, &mut header)?;
     let len = u64::from_le_bytes(header);
-    if len == 0 || len > manifest_bound(MAX_CAPACITY) - 8 || len > size - 8 {
+    let bound = initial_record_bound();
+    if len == 0 || len > bound - 8 || len > size - 8 {
         return Ok(false);
     }
     let mut bytes = vec![0; len as usize];
@@ -1140,7 +1141,7 @@ fn unpublished_slot(disk: &dyn Backing, index: usize) -> io::Result<bool> {
     if !initial {
         return Ok(false);
     }
-    zeros_from(file.as_ref(), initial_record_bound().max(8 + len), size)
+    zeros_from(file.as_ref(), bound, size)
 }
 
 /// The length of the longest slot record a creation writes: the length

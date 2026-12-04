@@ -20,8 +20,6 @@
 //! reclaimed arena slots are reused across crashes.
 #![cfg(target_os = "linux")]
 
-use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use maki_backing::RollbackBacking;
@@ -29,6 +27,7 @@ use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::geometry::Geometry;
 use maki_format::init;
 use maki_format::superblock::Superblock;
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::{CrashableBacking, ReferenceBlockModel};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -60,9 +59,10 @@ fn options() -> VolumeOptions {
 
 /// Ciphertext unique to (unit, stamp), never all zeros.
 fn ciphertext(unit: u64, stamp: u32) -> Vec<u8> {
-    (0..CIPHERTEXT)
-        .map(|i| ((i as u32 + stamp * 7 + unit as u32 * 13) as u8) | 1)
-        .collect()
+    let mut data = vec![0x5a; CIPHERTEXT];
+    data[..8].copy_from_slice(&unit.to_le_bytes());
+    data[8..12].copy_from_slice(&stamp.to_le_bytes());
+    data
 }
 
 fn zeros() -> Vec<u8> {
@@ -99,42 +99,13 @@ impl Machines {
         Volume::recover(Arc::new(backing), options()).map_err(|error| format!("recover: {error}"))
     }
 
-    /// Count the backing operations of both machines, or fail those whose
-    /// index `fails` selects, as ENOSPC: the process stops reaching either
-    /// directory.
-    fn hook(&self, fails: impl Fn(usize) -> bool + Send + Sync + 'static) -> Arc<AtomicUsize> {
-        let count = Arc::new(AtomicUsize::new(0));
-        let fails = Arc::new(fails);
-        for machine in [&self.root, &self.witness] {
-            let (count, fails) = (count.clone(), fails.clone());
-            machine.set_fault_hook(Some(Arc::new(move |_| {
-                fails(count.fetch_add(1, Ordering::SeqCst))
-                    .then(|| io::Error::new(io::ErrorKind::StorageFull, "injected"))
-            })));
-        }
-        count
+    fn backings(&self) -> [&CrashableBacking; 2] {
+        [&self.root, &self.witness]
     }
 
-    fn heal(&self) {
-        self.root.set_fault_hook(None);
-        self.witness.set_fault_hook(None);
-    }
-
-    /// `None` is a restart; `Some(0)` a power loss of both machines that
-    /// loses everything volatile, any other seed one that keeps any subset
-    /// of it, with torn writes.
     fn end(&self, how: Option<u64>) {
-        match how {
-            None => {}
-            Some(0) => {
-                self.root.crash_all_lost();
-                self.witness.crash_all_lost();
-            }
-            Some(seed) => {
-                let mut rng = StdRng::seed_from_u64(seed);
-                self.root.crash(&mut rng);
-                self.witness.crash(&mut rng);
-            }
+        if let Some(seed) = how {
+            sweep::power_loss(&self.backings(), seed);
         }
     }
 }
@@ -229,13 +200,12 @@ fn workload_operations() -> usize {
     let machines = Machines::new();
     let mut volume = machines.volume().unwrap();
     let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
-    let count = machines.hook(|_| false);
-    for step in WORKLOAD {
-        let result = run(&mut volume, &mut model, *step);
-        assert!(result.ends_with("Ok(())"), "undisturbed: {result}");
-    }
-    let operations = count.load(Ordering::SeqCst);
-    machines.heal();
+    let operations = sweep::count_operations(&machines.backings(), || {
+        for step in WORKLOAD {
+            let result = run(&mut volume, &mut model, *step);
+            assert!(result.ends_with("Ok(())"), "undisturbed: {result}");
+        }
+    });
     drop(volume);
     verify(&machines, &mut model, "undisturbed");
     operations
@@ -255,13 +225,17 @@ fn cut_workload(cut: usize, how: Option<u64>) {
     let machines = Machines::new();
     let mut volume = machines.volume().unwrap();
     let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
-    machines.hook(move |index| index >= cut);
+    sweep::fail_operations(
+        &machines.backings(),
+        move |index| index >= cut,
+        sweep::no_space,
+    );
     let history: Vec<String> = WORKLOAD
         .iter()
         .map(|step| run(&mut volume, &mut model, *step))
         .collect();
     drop(volume);
-    machines.heal();
+    sweep::heal(&machines.backings());
     machines.end(how);
     let context = format!(
         "cut before operation {cut}, {}:\n  {}",
