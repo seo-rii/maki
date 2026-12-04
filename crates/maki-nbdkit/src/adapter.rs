@@ -257,7 +257,11 @@ impl NbdAdapter {
             .enable_all()
             .build()
             .map_err(|e| AdapterError::new(EIO, e.to_string()))?;
-        let (engine, crypto_stats, endpoints) = runtime
+        let daemon::Attached {
+            engine,
+            scheduler_stats: crypto_stats,
+            endpoints,
+        } = runtime
             .block_on(daemon::attach_from_config_with_progress(
                 &config, recovery, probing,
             ))
