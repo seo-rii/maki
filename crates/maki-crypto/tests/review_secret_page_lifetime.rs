@@ -180,12 +180,18 @@ fn drop_effective_capability(capability: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn locking_failure_case() {
+/// How a case ended in its child process, when it did not panic.
+enum Outcome {
+    Passed,
+    /// The case could not run here; the reason is reported by the parent.
+    Skipped(String),
+}
+
+fn locking_failure_case() -> Outcome {
     // RLIMIT_MEMLOCK does not bind a process with CAP_IPC_LOCK (root).
     const CAP_IPC_LOCK: u32 = 14;
     if let Err(error) = drop_effective_capability(CAP_IPC_LOCK) {
-        eprintln!("skipping the locking failure case: cannot drop CAP_IPC_LOCK ({error})");
-        return;
+        return Outcome::Skipped(format!("cannot drop CAP_IPC_LOCK ({error})"));
     }
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -204,6 +210,31 @@ fn locking_failure_case() {
     assert_eq!(page_lock_failures(), before + 1);
     drop(buffer);
     zeroization_case();
+    Outcome::Passed
+}
+
+/// The line a child prints to its stdout once its case has ended without
+/// a panic. The parent requires it: a child whose filter matched no test
+/// also exits 0, after printing "running 0 tests".
+const PASSED: &str = "secret page case passed: ";
+const SKIPPED: &str = "secret page case skipped: ";
+
+/// The libtest name of the test function this expands in (its module path
+/// below the crate, then the function), which the children are filtered
+/// on: derived rather than written out, so a rename or a move into a module
+/// cannot leave the children running nothing.
+macro_rules! this_test_name {
+    () => {{
+        fn marker() {}
+        fn type_name_of<T>(_: T) -> &'static str {
+            std::any::type_name::<T>()
+        }
+        type_name_of(marker)
+            .strip_suffix("::marker")
+            .and_then(|path| path.split_once("::"))
+            .map(|(_crate, test)| test)
+            .expect("a test function sits below its crate")
+    }};
 }
 
 #[test]
@@ -211,14 +242,36 @@ fn secret_page_lifetimes() {
     const CASE_ENV: &str = "MAKI_SECRET_PAGE_TEST_CASE";
     if let Ok(case) = std::env::var(CASE_ENV) {
         set_page_locking(true);
-        match case.as_str() {
-            "drop" => shared_page_case(false, false),
-            "into_vec" => shared_page_case(true, false),
-            "duplicate" => shared_page_case(false, true),
-            "zeroize" => zeroization_case(),
-            "spare_capacity_lock" => spare_capacity_lock_case(),
+        let outcome = match case.as_str() {
+            "drop" => {
+                shared_page_case(false, false);
+                Outcome::Passed
+            }
+            "into_vec" => {
+                shared_page_case(true, false);
+                Outcome::Passed
+            }
+            "duplicate" => {
+                shared_page_case(false, true);
+                Outcome::Passed
+            }
+            "zeroize" => {
+                zeroization_case();
+                Outcome::Passed
+            }
+            "spare_capacity_lock" => {
+                spare_capacity_lock_case();
+                Outcome::Passed
+            }
             "locking_failure" => locking_failure_case(),
             _ => panic!("unknown case"),
+        };
+        // On a line of its own: with one test thread (RUST_TEST_THREADS=1,
+        // which the child inherits) libtest prints "test <name> ... " before
+        // the test runs, and output without a newline first continues it.
+        match outcome {
+            Outcome::Passed => println!("\n{PASSED}{case}"),
+            Outcome::Skipped(reason) => println!("\n{SKIPPED}{case}: {reason}"),
         }
         return;
     }
@@ -233,11 +286,22 @@ fn secret_page_lifetimes() {
         "locking_failure",
     ] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "secret_page_lifetimes", "--nocapture"])
+            .args(["--exact", this_test_name!(), "--nocapture"])
             .env(CASE_ENV, case)
             .output()
             .unwrap();
-        if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let passed = stdout.lines().any(|line| line == format!("{PASSED}{case}"));
+        let skipped = stdout.lines().find_map(|line| {
+            line.strip_prefix(SKIPPED)?
+                .strip_prefix(case)?
+                .strip_prefix(": ")
+        });
+        if let (true, Some(reason)) = (output.status.success(), skipped) {
+            // Visible in this test's own output (`--show-output`), not only
+            // in the child's, which nothing showed.
+            eprintln!("skipping the {case} case: {reason}");
+        } else if !output.status.success() || !passed {
             failures.push(case);
             eprintln!(
                 "{case}: {}{}",
