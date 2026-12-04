@@ -1,14 +1,43 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::ops::Deref;
 use core::{cmp, mem};
 #[cfg(feature = "std")]
 use std::io;
 #[cfg(feature = "std")]
 use std::io::Read;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 #[cfg(feature = "std")]
 use crate::msgs::message::OutboundChunks;
+
+/// One appended byte vector.
+struct Chunk {
+    bytes: Vec<u8>,
+    /// Whether releasing this chunk erases its allocation.
+    erase: bool,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.erase {
+            // One pass over the whole allocation: the live bytes and any
+            // spare capacity an earlier owner wrote.
+            self.bytes.clear();
+            self.bytes
+                .spare_capacity_mut()
+                .zeroize();
+        }
+    }
+}
+
+impl Deref for Chunk {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// This is a byte buffer that is built from a deque of byte vectors.
 ///
@@ -21,18 +50,33 @@ pub(crate) struct ChunkVecBuffer {
     /// Invariant: 0 <= `prefix_used` < `chunks[0].len()`
     prefix_used: usize,
 
-    chunks: VecDeque<Zeroizing<Vec<u8>>>,
+    chunks: VecDeque<Chunk>,
 
     /// The total upper limit (in bytes) of this object.
     limit: Option<usize>,
+
+    /// Whether consumed bytes and released chunks are erased.
+    erase: bool,
 }
 
 impl ChunkVecBuffer {
+    /// A buffer of plaintext: consumed bytes are erased, and so is the whole
+    /// allocation of every chunk released.
     pub(crate) fn new(limit: Option<usize>) -> Self {
         Self {
             prefix_used: 0,
             chunks: VecDeque::new(),
             limit,
+            erase: true,
+        }
+    }
+
+    /// A buffer of encoded TLS records, which go to the transport exactly as
+    /// they are held, so nothing is erased.
+    pub(crate) fn new_wire(limit: Option<usize>) -> Self {
+        Self {
+            erase: false,
+            ..Self::new(limit)
         }
     }
 
@@ -74,7 +118,10 @@ impl ChunkVecBuffer {
 
     /// Take and append the given `bytes`.
     pub(crate) fn append(&mut self, bytes: Vec<u8>) -> usize {
-        let bytes = Zeroizing::new(bytes);
+        let bytes = Chunk {
+            bytes,
+            erase: self.erase,
+        };
         let len = bytes.len();
 
         if !bytes.is_empty() {
@@ -92,22 +139,23 @@ impl ChunkVecBuffer {
     ///
     /// This function returns `None` if the object `is_empty`.
     pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
-        let mut first = self.chunks.pop_front();
+        let mut first = self.chunks.pop_front()?;
 
-        if let Some(first) = &mut first {
-            // slice off `prefix_used` if needed (uncommon)
-            let prefix = mem::take(&mut self.prefix_used);
-            if prefix > 0 {
-                let remaining = first.len() - prefix;
-                first.copy_within(prefix.., 0);
-                first[remaining..].zeroize();
-                first.truncate(remaining);
+        // slice off `prefix_used` if needed (uncommon)
+        let prefix = mem::take(&mut self.prefix_used);
+        if prefix > 0 {
+            let remaining = first.bytes.len() - prefix;
+            first.bytes.copy_within(prefix.., 0);
+            if first.erase {
+                first.bytes[remaining..].zeroize();
             }
+            first.bytes.truncate(remaining);
         }
 
-        // The returned live bytes transfer to the caller. The guard retains
-        // no allocation, and any obsolete compacted suffix was erased above.
-        first.map(|mut bytes| mem::take(&mut *bytes))
+        // The returned live bytes transfer to the caller. The chunk retains
+        // no allocation, and a plaintext buffer erased any obsolete compacted
+        // suffix above.
+        Some(mem::take(&mut first.bytes))
     }
 
     #[cfg(read_buf)]
@@ -130,7 +178,7 @@ impl ChunkVecBuffer {
     pub(crate) fn peek(&self) -> Option<&[u8]> {
         self.chunks
             .front()
-            .map(|ch| ch.as_slice())
+            .map(|ch| &ch.bytes[..])
     }
 }
 
@@ -182,13 +230,17 @@ impl ChunkVecBuffer {
         let mut remaining = used;
         while let Some(buf) = self.chunks.front_mut() {
             let taken = cmp::min(remaining, buf.len() - self.prefix_used);
-            buf[self.prefix_used..self.prefix_used + taken].zeroize();
+            let start = self.prefix_used;
             self.prefix_used += taken;
             remaining -= taken;
             if self.prefix_used == buf.len() {
+                // Releasing the chunk erases its whole allocation in one pass.
                 self.prefix_used = 0;
                 self.chunks.pop_front();
             } else {
+                if buf.erase {
+                    buf.bytes[start..self.prefix_used].zeroize();
+                }
                 return;
             }
             if remaining == 0 {
@@ -267,6 +319,36 @@ mod tests {
         assert_eq!(&rest, b" application record");
         assert!(cvb.is_empty());
         watch.assert_zeroized();
+    }
+
+    #[test]
+    fn maki_consumed_chunk_spare_capacity_is_zero_at_release() {
+        let mut chunk = Vec::with_capacity(64);
+        chunk.extend_from_slice(b"plaintext left in spare capacity");
+        chunk.truncate(9);
+        let watch = maki_test_allocator::watch(chunk.as_ptr());
+        let mut cvb = ChunkVecBuffer::new(None);
+        cvb.append(chunk);
+
+        let mut read = [0; 9];
+        assert_eq!(cvb.read(&mut read).unwrap(), read.len());
+        assert_eq!(&read, b"plaintext");
+        assert!(cvb.is_empty());
+        watch.assert_zeroized();
+    }
+
+    #[test]
+    fn maki_wire_chunks_are_not_erased() {
+        let mut cvb = ChunkVecBuffer::new_wire(None);
+        let chunk = b"encoded TLS record".to_vec();
+        let watch = maki_test_allocator::watch(chunk.as_ptr());
+        cvb.append(chunk);
+
+        let mut prefix = [0; 8];
+        assert_eq!(cvb.read(&mut prefix).unwrap(), prefix.len());
+        assert_eq!(cvb.peek().unwrap(), b"encoded TLS record");
+        assert_eq!(cvb.pop().unwrap(), b"TLS record");
+        watch.assert_released_unerased();
     }
 
     #[test]
