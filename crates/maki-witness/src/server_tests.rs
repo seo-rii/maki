@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
 struct Fixture {
@@ -88,9 +89,18 @@ struct Counts {
     tls: Arc<AtomicUsize>,
 }
 
-fn count_live(count: &Arc<AtomicUsize>) -> ConnectionPermit {
+/// Counts one live object of a kind until it is dropped.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn count_live(count: &Arc<AtomicUsize>) -> Live {
     count.fetch_add(1, Ordering::AcqRel);
-    ConnectionPermit(count.clone())
+    Live(count.clone())
 }
 
 type ClientStream = rustls::StreamOwned<rustls::ClientConnection, DeadlineIo>;
@@ -151,7 +161,7 @@ fn authenticated_waiter(
 fn evicted_authenticated_waiters_release_threads_and_tls_before_deadline() {
     let fixture = Fixture::new();
     let occupied = fixture.server.try_reserve_connection().unwrap();
-    let table = Arc::new(Handshakes::new(1));
+    let table = fixture.server.handshakes();
     let counts = Counts::default();
     let mut clients = Vec::new();
     let mut workers = Vec::new();
@@ -198,7 +208,7 @@ fn evicted_authenticated_waiters_release_threads_and_tls_before_deadline() {
 fn eviction_does_not_reuse_capacity_before_tls_teardown() {
     let fixture = Fixture::new();
     let occupied = fixture.server.try_reserve_connection().unwrap();
-    let table = Arc::new(Handshakes::new(1));
+    let table = fixture.server.handshakes();
     let counts = Counts::default();
     let mut connections = Vec::new();
     let mut releases = Vec::new();
@@ -245,9 +255,74 @@ fn eviction_does_not_reuse_capacity_before_tls_teardown() {
 }
 
 #[test]
+fn an_expired_waiter_cannot_take_a_free_worker() {
+    let workers = Arc::new(Workers::new(1));
+    let result = workers.reserve_until(Instant::now(), &AtomicBool::new(false));
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    assert!(workers.lock().waiting.is_empty());
+    assert!(workers.try_reserve().is_ok());
+}
+
+/// Authenticated connections waiting for a worker take freed slots in the
+/// order they began waiting, each as soon as the slot before it is released:
+/// polling handed a freed slot to whichever waiter looked first, so the
+/// oldest, the one eviction cuts off first, could be overtaken.
+#[test]
+fn waiting_connections_take_freed_workers_in_arrival_order() {
+    let fixture = Fixture::new();
+    let table = fixture.server.handshakes();
+    let occupied = fixture.server.try_reserve_connection().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (served_tx, served) = mpsc::channel();
+    let mut releases = Vec::new();
+    let mut waiters = Vec::new();
+    let mut clients = Vec::new();
+    for index in 0..4 {
+        let (client, socket) = fixture.sockets();
+        clients.push(client);
+        let ticket = table.admit(&socket, deadline).unwrap();
+        let server = fixture.server.clone();
+        let served_tx = served_tx.clone();
+        let (release, hold) = mpsc::channel::<()>();
+        releases.push(release);
+        waiters.push(std::thread::spawn(move || {
+            let _socket = socket;
+            let permit = server.reserve_until(deadline, &ticket).unwrap();
+            ticket.worker_acquired().unwrap();
+            served_tx.send(index).unwrap();
+            hold.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(permit);
+        }));
+        // Start the next waiter only once this one is in line.
+        let lined_up = Instant::now() + Duration::from_secs(5);
+        while fixture.server.workers.lock().waiting.len() < index + 1 {
+            assert!(Instant::now() < lined_up, "waiter {index} never waited");
+            std::thread::yield_now();
+        }
+    }
+    // A free slot is not taken past the waiters either.
+    assert!(fixture.server.try_reserve_connection().is_err());
+    drop(occupied);
+    for (index, release) in releases.into_iter().enumerate() {
+        assert_eq!(served.recv_timeout(Duration::from_secs(5)).unwrap(), index);
+        assert!(
+            served.try_recv().is_err(),
+            "a second waiter was served while one held the only worker"
+        );
+        release.send(()).unwrap();
+    }
+    for waiter in waiters {
+        waiter.join().unwrap();
+    }
+    assert_eq!(fixture.server.workers.lock().active, 0);
+    assert!(fixture.server.workers.lock().waiting.is_empty());
+    assert_eq!(table.state.lock().unwrap().live, 0);
+}
+
+#[test]
 fn failed_thread_spawn_releases_connection_and_serves_next_client() {
     let fixture = Fixture::new();
-    let table = Arc::new(Handshakes::new(1));
+    let table = fixture.server.handshakes();
     let server = fixture.server.clone();
     let listener = fixture.listener;
     let handshakes = table.clone();
@@ -300,7 +375,7 @@ fn failed_thread_spawn_releases_connection_and_serves_next_client() {
     );
     acceptor.join().unwrap();
     assert_eq!(handled.load(Ordering::Acquire), 1);
-    assert_eq!(fixture.server.active.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.server.workers.lock().active, 0);
     assert_eq!(table.state.lock().unwrap().live, 0);
 }
 
@@ -345,7 +420,7 @@ fn serve_inline<C: Send + 'static>(
             .serve_incoming(
                 fixture.listener.incoming().take(connections),
                 handler,
-                Arc::new(Handshakes::new(1)),
+                fixture.server.handshakes(),
                 |task| {
                     task();
                     Ok(())
@@ -458,7 +533,7 @@ fn accept_failures_are_logged_with_the_os_error_once_per_interval() {
             .serve_incoming(
                 (0..2).map(|_| Err(io::Error::from_raw_os_error(libc_emfile()))),
                 Arc::new(never) as Arc<Handler>,
-                Arc::new(Handshakes::new(1)),
+                fixture.server.handshakes(),
                 |_| unreachable!("nothing is accepted"),
             )
             .unwrap()
@@ -491,7 +566,7 @@ fn failed_thread_spawns_are_logged_with_their_error() {
             .serve_incoming(
                 [Ok(socket)],
                 Arc::new(never) as Arc<Handler>,
-                Arc::new(Handshakes::new(1)),
+                fixture.server.handshakes(),
                 |_| {
                     Err(io::Error::new(
                         io::ErrorKind::WouldBlock,

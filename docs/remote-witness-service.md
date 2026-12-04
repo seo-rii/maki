@@ -769,9 +769,13 @@ connect, TLS handshake, request and response. Failover clients share a deadline
 across frontend attempts. Backend operations share a deadline across quorum
 reads, exact-CAS attempts and backend endpoint failures: `[etcd] timeout_ms`
 from the start of the operation, or the connection's deadline if that comes
-first. Backend state is limited to 64 KiB, JSON envelopes to 256 KiB and key
-paths to 1024 ASCII bytes under `/maki/witness/`; 1–8 unique backend endpoints
-are supported.
+first. Each range read gives every endpoint not yet tried an equal share of
+what is left. A transaction, sent to the endpoint whose read just answered,
+waits for half of what is left and keeps the other half for resolving an
+unanswered commit through a fresh read on the next endpoint; the last of the
+2n + 2 attempts (n endpoints) waits for all of it. Backend state is limited to
+64 KiB, JSON envelopes to 256 KiB and key paths to 1024 ASCII bytes under
+`/maki/witness/`; 1–8 unique backend endpoints are supported.
 
 A lost reply may follow a durable mutation. Failover and the volume protocol
 retry the exact request; the authority remembers its latest role-bound
@@ -788,8 +792,10 @@ the allow-list does not name never takes one: the server reads its single
 request while it holds a pending slot and answers it with a denial bound to that
 request, never calling the authority. Until it acquires a worker,
 it occupies one of four pending slots per worker, including while waiting after
-authentication. If these slots fill, a new arrival evicts the oldest pending
-connection and closes its socket. An authenticated waiter can therefore be
+authentication. Authenticated connections waiting for a worker take one in the
+order they began waiting, as soon as a worker is released. If these slots
+fill, a new arrival evicts the oldest pending connection and closes its
+socket. An authenticated waiter can therefore be
 disconnected before its deadline; it observes eviction as `ConnectionAborted`
 on the server, not as a guaranteed protocol error response to the client.
 

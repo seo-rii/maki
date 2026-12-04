@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub use maki_backing::remote_witness::Role;
@@ -775,8 +775,7 @@ pub struct Server {
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     principals: BTreeMap<String, Role>,
     timeout: Duration,
-    max_connections: usize,
-    active: Arc<AtomicUsize>,
+    workers: Arc<Workers>,
     connection_failures: Throttle,
 }
 
@@ -820,6 +819,8 @@ struct Handshakes {
     task_capacity: usize,
     state: Mutex<HandshakeState>,
     released: Condvar,
+    /// Woken when an authenticated waiter among the pending is evicted.
+    workers: Arc<Workers>,
 }
 
 struct HandshakeState {
@@ -843,16 +844,17 @@ struct HandshakeTicket {
 }
 
 impl Handshakes {
-    fn new(workers: usize) -> Self {
+    fn new(workers: Arc<Workers>) -> Self {
         Self {
-            capacity: workers * 4,
-            task_capacity: workers * 5,
+            capacity: workers.limit * 4,
+            task_capacity: workers.limit * 5,
             state: Mutex::new(HandshakeState {
                 next_id: 0,
                 live: 0,
                 pending: VecDeque::new(),
             }),
             released: Condvar::new(),
+            workers,
         }
     }
 
@@ -873,6 +875,7 @@ impl Handshakes {
                 // capacity until its connection task actually exits.
                 oldest.cancelled.store(true, Ordering::Release);
                 let _ = oldest.socket.shutdown(Shutdown::Both);
+                self.workers.wake();
             }
         }
         while state.live >= self.task_capacity {
@@ -940,10 +943,115 @@ impl Drop for HandshakeTicket {
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Its drop releases capacity on success, authentication failure, and unwind.
-pub struct ConnectionPermit(Arc<AtomicUsize>);
+pub struct ConnectionPermit(Arc<Workers>);
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut state = self.0.lock();
+        state.active -= 1;
+        // Only the oldest waiter may take the slot, and a condition
+        // variable wakes an arbitrary one: wake them all.
+        self.0.changed.notify_all();
+    }
+}
+
+/// A server's worker slots. At most `limit` authenticated connections are
+/// served at once; those waiting for a slot take one in the order they
+/// began waiting, woken when a slot is released or a waiter is evicted,
+/// never by polling.
+struct Workers {
+    limit: usize,
+    state: Mutex<WorkerState>,
+    changed: Condvar,
+}
+
+struct WorkerState {
+    active: usize,
+    next_id: u64,
+    /// The waiting connections, oldest first.
+    waiting: VecDeque<u64>,
+}
+
+impl Workers {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(WorkerState {
+                active: 0,
+                next_id: 0,
+                waiting: VecDeque::new(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WorkerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn try_reserve(self: &Arc<Self>) -> io::Result<ConnectionPermit> {
+        let mut state = self.lock();
+        if state.active >= self.limit || !state.waiting.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "witness connection limit reached",
+            ));
+        }
+        state.active += 1;
+        Ok(ConnectionPermit(self.clone()))
+    }
+
+    /// Wait in line for a slot until `deadline` or until `cancelled` is set
+    /// (and [`Workers::wake`] called).
+    fn reserve_until(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<ConnectionPermit> {
+        let mut state = self.lock();
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.waiting.push_back(id);
+        let refused = loop {
+            if cancelled.load(Ordering::Acquire) {
+                break io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "witness pending connection evicted",
+                );
+            }
+            let left = match remaining(deadline) {
+                Ok(left) => left,
+                Err(error) => break error,
+            };
+            if state.active < self.limit && state.waiting.front() == Some(&id) {
+                state.waiting.pop_front();
+                state.active += 1;
+                if state.active < self.limit && !state.waiting.is_empty() {
+                    // More than one slot was freed: the next waiter may
+                    // have looked before this one took its slot.
+                    self.changed.notify_all();
+                }
+                return Ok(ConnectionPermit(self.clone()));
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        };
+        let first = state.waiting.front() == Some(&id);
+        state.waiting.retain(|waiting| *waiting != id);
+        if first && state.active < self.limit && !state.waiting.is_empty() {
+            self.changed.notify_all();
+        }
+        Err(refused)
+    }
+
+    /// Wake every waiter to look at its cancellation flag again.
+    fn wake(&self) {
+        let _state = self.lock();
+        self.changed.notify_all();
     }
 }
 
@@ -1005,32 +1113,15 @@ impl Server {
             verifier,
             principals,
             timeout,
-            max_connections: options.max_connections,
-            active: Arc::new(AtomicUsize::new(0)),
+            workers: Arc::new(Workers::new(options.max_connections)),
             connection_failures: Throttle::default(),
         })
     }
 
+    /// A worker slot if one is free and no authenticated connection is
+    /// waiting for one.
     pub fn try_reserve_connection(&self) -> io::Result<ConnectionPermit> {
-        let mut current = self.active.load(Ordering::Acquire);
-        loop {
-            if current >= self.max_connections {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "witness connection limit reached",
-                ));
-            }
-            match self.active.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
-            }
-        }
-        Ok(ConnectionPermit(self.active.clone()))
+        self.workers.try_reserve()
     }
 
     /// Handle exactly one connection, sharing one absolute network deadline.
@@ -1201,7 +1292,8 @@ impl Server {
     ///
     /// A worker slot (`max_connections`) is taken only after TLS has
     /// authenticated a listed certificate, and an authenticated connection
-    /// waits for one until its deadline or eviction. Before
+    /// waits for one, in line behind those that began waiting before it,
+    /// until its deadline or eviction. Before
     /// that, a connection only holds a handshake slot: those are bounded at
     /// four per worker, and when they are all taken the oldest pending
     /// handshake is cancelled and cut off. A separate lifetime charge bounds
@@ -1221,7 +1313,7 @@ impl Server {
         listener: TcpListener,
         handler: Arc<Handler<R>>,
     ) -> io::Result<()> {
-        let handshakes = Arc::new(Handshakes::new(self.max_connections));
+        let handshakes = self.handshakes();
         self.serve_incoming(listener.incoming(), handler, handshakes, |task| {
             std::thread::Builder::new()
                 .name("maki-witness-rpc".into())
@@ -1314,20 +1406,18 @@ impl Server {
         Ok(())
     }
 
+    /// The pending-connection table of one `serve` loop over these workers.
+    fn handshakes(&self) -> Arc<Handshakes> {
+        Arc::new(Handshakes::new(self.workers.clone()))
+    }
+
     /// Wait for a worker slot until `deadline`, observing handshake eviction.
     fn reserve_until(
         &self,
         deadline: Instant,
         ticket: &HandshakeTicket,
     ) -> io::Result<ConnectionPermit> {
-        loop {
-            ticket.check_cancelled()?;
-            let remaining = remaining(deadline)?;
-            if let Ok(permit) = self.try_reserve_connection() {
-                return Ok(permit);
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(2)));
-        }
+        self.workers.reserve_until(deadline, &ticket.cancelled)
     }
 }
 

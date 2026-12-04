@@ -123,6 +123,21 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "etcd operation deadline expired"))
 }
 
+/// How long a compare-and-put waits for its answer, out of the `left` of
+/// the operation's deadline, with `attempts_left` attempts (this one
+/// included) still allowed.
+///
+/// The range just read answered on the same endpoint, so the transaction is
+/// given half of what is left and the other half is kept for resolving an
+/// unanswered one through a fresh range elsewhere. An equal share of every
+/// attempt that could follow (1/(2n+2) of the timeout at first) abandoned a
+/// commit that was merely slow, such as one behind a WAL fsync stall, and
+/// proposed it again on another endpoint up to 2n+2 times. The last attempt
+/// has nothing left to keep time for and waits for all of it.
+fn transaction_budget(left: Duration, attempts_left: usize) -> Duration {
+    left / attempts_left.clamp(1, 2) as u32
+}
+
 fn retryable(error: &io::Error) -> bool {
     !matches!(
         error.kind(),
@@ -340,7 +355,7 @@ impl EtcdStore {
                 "success":[{"request_put":{"key":self.key,"value":encoded(&bytes)}}],
                 "failure":[{"request_range":{"key":self.key,"serializable":false}}]
             });
-            let budget = remaining(deadline)? / (attempts - attempt) as u32;
+            let budget = transaction_budget(remaining(deadline)?, attempts - attempt);
             match self.post(endpoint, "/v3/kv/txn", &body, budget) {
                 Ok(response) => match transaction(&response)? {
                     Transaction::Committed => return Ok(candidate.record().clone()),
@@ -883,6 +898,25 @@ pub(crate) mod fuzzing {
             input(CREATE, &compared_with(one(&initial))),
         );
         seeds
+    }
+}
+
+#[cfg(test)]
+mod transaction_budget_tests {
+    use super::*;
+
+    /// A transaction on the endpoint whose range just answered waits for
+    /// half of what is left, not for an equal share of every attempt that
+    /// could still follow: with three endpoints and 3000 ms (eight
+    /// attempts), an equal share abandoned a commit slower than 375 ms and
+    /// proposed it again elsewhere. The last attempt waits for all of it.
+    #[test]
+    fn a_transaction_waits_for_half_of_the_time_left() {
+        let left = Duration::from_millis(3000);
+        assert_eq!(transaction_budget(left, 8), Duration::from_millis(1500));
+        assert_eq!(transaction_budget(left, 3), Duration::from_millis(1500));
+        assert_eq!(transaction_budget(left, 2), Duration::from_millis(1500));
+        assert_eq!(transaction_budget(left, 1), left);
     }
 }
 
