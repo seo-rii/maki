@@ -319,7 +319,9 @@ impl fmt::Display for PlannedStep {
                 ..
             } => write!(
                 f,
-                "lvextend -L {target_bytes}b {vg_name}/{lv_name}, on the recorded PVs only"
+                "lvextend -L {target_bytes}b {vg_name}/{lv_name}, on the recorded PVs only; \
+                 where the record names a VG UUID, without device-mapper, then lvchange \
+                 --refresh {vg_name}/{lv_name} by that VG UUID"
             ),
             PlannedStep::XfsGrowfs { mountpoint } => write!(f, "xfs_growfs {}", shell_word(mountpoint)),
         }

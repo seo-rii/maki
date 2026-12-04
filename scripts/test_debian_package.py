@@ -532,9 +532,22 @@ class DebianPackageTests(unittest.TestCase):
         self.build_failure("aarch64-as-amd64.deb", architecture="amd64")
 
         self.write_release_files(machine=EM_386, elf_class=32)
-        self.build_failure("i386-as-amd64.deb", architecture="amd64")
-        i386 = self.build("i386.deb", architecture="i386")
-        self.assertEqual(self.field(i386, "Architecture"), "i386")
+        self.assertIn("x86 (i386), 32-bit",
+                      self.build_failure("i386-as-amd64.deb", architecture="amd64"))
+
+    def test_32_bit_architectures_are_refused_with_the_reason(self):
+        # The workspace builds for 64-bit targets only: a 32-bit glibc
+        # target's off_t cannot address a volume file past 2 GiB, and the
+        # crates refuse such a target at compile time. Matching 32-bit
+        # artifacts used to be accepted although none can be built.
+        for architecture, machine, flags in (("i386", EM_386, 0),
+                                             ("armhf", EM_ARM, 0x05000400),
+                                             ("armel", EM_ARM, 0x05000200)):
+            with self.subTest(architecture=architecture):
+                self.write_release_files(machine, 32, e_flags=flags)
+                stderr = self.build_failure(f"{architecture}.deb", architecture=architecture)
+                self.assertIn(architecture, stderr)
+                self.assertIn("64-bit", stderr)
 
     def test_foreign_os_abi_is_rejected_for_each_release_file(self):
         for name in RELEASE_NAMES:
@@ -622,38 +635,6 @@ class DebianPackageTests(unittest.TestCase):
                     self.assertIn(name, error)
                     self.assertIn("LP64D", error)
 
-    def test_arm_packages_accept_matching_float_abi(self):
-        # AAELF32: absent float flags imply the base PCS, just like FLOAT_SOFT.
-        for architecture, flags in (("armhf", 0x05000400),
-                                    ("armel", 0x05000200), ("armel", 0x05000000)):
-            with self.subTest(architecture=architecture, flags=flags):
-                self.write_release_files(EM_ARM, 32, e_flags=flags)
-                package = self.build(f"{architecture}-{flags:x}.deb", architecture=architecture)
-                self.assertEqual(self.field(package, "Architecture"), architecture)
-
-    def test_every_arm_artifact_must_match_package_float_abi(self):
-        for architecture, good, bad in (("armhf", 0x05000400, 0x05000200),
-                                       ("armhf", 0x05000400, 0x05000000),
-                                       ("armel", 0x05000200, 0x05000400)):
-            for name in RELEASE_NAMES:
-                with self.subTest(architecture=architecture, artifact=name, flags=bad):
-                    self.write_release_files(EM_ARM, 32, e_flags=good)
-                    kind = ET_DYN if name.endswith(".so") else ET_EXEC
-                    (self.release / name).write_bytes(elf_stub(EM_ARM, kind, 32, e_flags=bad))
-                    stderr = self.build_failure("wrong-arm-abi.deb", architecture=architecture)
-                    self.assertIn(name, stderr)
-                    self.assertIn("ABI", stderr)
-                    self.assertIn(architecture, stderr)
-
-    def test_arm_abi_flags_must_be_unambiguous_eabi5(self):
-        for architecture in ("armhf", "armel"):
-            for flags, reason in ((0x05000600, "conflicting"),
-                                  (0x04000400, "version 5"), (0, "version 5")):
-                with self.subTest(architecture=architecture, flags=flags):
-                    self.write_release_files(EM_ARM, 32, e_flags=flags)
-                    stderr = self.build_failure("invalid-arm-abi.deb", architecture=architecture)
-                    self.assertIn(reason, stderr)
-
     def test_release_files_must_be_elf_images_of_the_right_kind(self):
         (self.release / "maki-check").write_bytes(b"#!/bin/sh\necho not a binary\n")
         stderr = self.build_failure("text.deb")
@@ -674,7 +655,6 @@ class DebianPackageTests(unittest.TestCase):
     def test_plugin_rejects_pie_markers_without_section_headers(self):
         for architecture, machine, elf_class, endian in (
             ("amd64", EM_X86_64, 64, "little"),
-            ("i386", EM_386, 32, "little"),
             ("s390x", 0x16, 64, "big"),
         ):
             # Older PIE may have only PT_INTERP; static PIE has no interpreter.
@@ -692,7 +672,6 @@ class DebianPackageTests(unittest.TestCase):
     def test_shared_plugin_and_cli_pie_metadata_remain_allowed(self):
         for architecture, machine, elf_class, endian in (
             ("amd64", EM_X86_64, 64, "little"),
-            ("i386", EM_386, 32, "little"),
             ("s390x", 0x16, 64, "big"),
         ):
             with self.subTest(architecture=architecture):
@@ -708,7 +687,6 @@ class DebianPackageTests(unittest.TestCase):
     def test_cli_rejects_shared_libraries_and_missing_entry_points(self):
         for architecture, machine, elf_class, endian in (
             ("amd64", EM_X86_64, 64, "little"),
-            ("i386", EM_386, 32, "little"),
             ("s390x", 0x16, 64, "big"),
         ):
             for name in RELEASE_NAMES[:-1]:

@@ -12,9 +12,11 @@ mod volume_config;
 #[path = "support/other_filesystem.rs"]
 mod other_filesystem;
 
+#[path = "support/other_user.rs"]
+mod other_user;
+
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -40,10 +42,7 @@ fn maki(args: &[&str], user: Option<(u32, u32)>) -> Output {
         "MAKI_CREDENTIAL_LOCAL_WITNESS_OWNER_KEY",
         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     );
-    if let Some((uid, gid)) = user {
-        command.uid(uid).gid(gid);
-    }
-    command.output().expect("spawn maki")
+    other_user::output(&mut command, user)
 }
 
 fn succeeded(what: &str, output: &Output) {

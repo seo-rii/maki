@@ -179,7 +179,7 @@ fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backin
                         if to_attach {
                             refuse_before_claim(config, rollback, current)
                         } else {
-                            Ok(())
+                            refuse_unfinished_remote_creation(current)
                         }
                     },
                 )?,
@@ -240,6 +240,33 @@ fn refuse_unfinished_creation(backing: &dyn Backing) -> Result<(), DaemonError> 
     Ok(())
 }
 
+/// A remote `volume create` that stopped after the authority's first
+/// activation (killed, a power loss, or one witness request that failed
+/// while the volume was initialized inside the backing) left an authority
+/// whose current generation holds no volume. Neither `volume create` nor
+/// `resume-enrollment` continues it, so say what it is and the way out, in
+/// place of a bare "no valid superblock", before a writer is claimed.
+///
+/// `current` is the authority's current generation, authenticated against
+/// its descriptor, as a local pair is against its anchor: what judges it
+/// ([`init::unfinished_creation`]) is exactly what was committed, and a
+/// volume that was ever attached holds a superblock copy, so it is never
+/// judged unfinished.
+#[cfg(target_os = "linux")]
+fn refuse_unfinished_remote_creation(current: &dyn Backing) -> Result<(), DaemonError> {
+    if init::unfinished_creation(current)? {
+        return Err(DaemonError::Format(FormatError::Invalid(
+            "no valid superblock: this volume's creation did not complete (the remote \
+             witness authority's current generation holds only an unfinished creation, which \
+             was never attached); neither `maki volume create` nor `maki volume \
+             resume-enrollment` continues it: initialize a new authority with a new storage \
+             identity, empty the backing root and run `maki volume create` again"
+                .to_string(),
+        )));
+    }
+    Ok(())
+}
+
 /// What attach refuses once it has opened and recovered a remote-protected
 /// volume, refused before it claims a writer: a configured capacity that is
 /// not the stored one, then a setting fixed at creation that the superblock
@@ -250,20 +277,33 @@ fn refuse_unfinished_creation(backing: &dyn Backing) -> Result<(), DaemonError> 
 ///
 /// Only the two superblock copies are read, each page authenticated against
 /// the manifest the authority selects (at most two 4 KiB pages), and
-/// nothing else: the open has already sent its one inspection and read and
+/// nothing else (when neither holds a valid superblock, the manifest's
+/// entries and the durable mark's length are looked at too, which reads no
+/// page): the open has already sent its one inspection and read and
 /// authenticated the manifest, as it did before. A read that fails (a page
 /// that does not authenticate) is refused here too, where the claim would
 /// otherwise have been sent and the copy then failed. A generation that
-/// holds no valid superblock has nothing to compare with: recovery refuses
-/// it after the claim, as before.
+/// holds no valid superblock has nothing to compare with: one that holds
+/// only an unfinished creation is refused here
+/// ([`refuse_unfinished_remote_creation`]), any other by recovery after the
+/// claim, as before.
 #[cfg(target_os = "linux")]
 fn refuse_before_claim(
     config: &VolumeConfig,
     rollback: &maki_format::config::RollbackProtectionSection,
     current: &ReadOnlyRollbackBacking,
 ) -> Result<(), DaemonError> {
-    check_protected_capacity(rollback, current.capacity()?)?;
-    match maki_format::superblock::load_volume_superblock(current) {
+    // Read before the superblock: a page that does not authenticate stops
+    // the view.
+    let stored = current.capacity()?;
+    let loaded = maki_format::superblock::load_volume_superblock(current);
+    // There is no volume yet whose capacity a configuration could
+    // contradict: name the unfinished creation first, as the local open does.
+    if matches!(loaded, Err(ref error) if !matches!(error, FormatError::Io(_))) {
+        refuse_unfinished_remote_creation(current)?;
+    }
+    check_protected_capacity(rollback, stored)?;
+    match loaded {
         Ok(envelope) => refuse_configuration_mismatch(config, &envelope.superblock),
         Err(error @ FormatError::Io(_)) => Err(error.into()),
         Err(_) => Ok(()),
@@ -326,7 +366,11 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
             use maki_backing::configured::WITNESS_ROOT;
             let backing = match &rollback.remote {
                 Some(remote) => {
-                    ReadOnlyRollbackBacking::open_remote(root, remote_witness_client(remote)?)?
+                    let backing =
+                        ReadOnlyRollbackBacking::open_remote(root, remote_witness_client(remote)?)?;
+                    refuse_unfinished_remote_creation(&backing)
+                        .map_err(|error| refused_after_reading(&backing, error))?;
+                    backing
                 }
                 None => {
                     let witness = Path::new(&rollback.witness_root);
@@ -1056,9 +1100,30 @@ struct EndpointProbe<'a> {
     /// How many endpoints, counted from the first in configuration order,
     /// have finished their probe without refusing the attach.
     finished: tokio::sync::watch::Sender<usize>,
+    /// The endpoint whose canary check established the volume's key canary
+    /// in this attach, if one did: the canary stays when a later endpoint
+    /// cannot decrypt it, and that refusal names it.
+    established: std::sync::Mutex<Option<String>>,
 }
 
 impl EndpointProbe<'_> {
+    /// `message`, of a key canary refusal, with the endpoint that
+    /// established the canary in this attach, if one did. The canary stays
+    /// (SPEC §34 makes the first endpoint in configuration order whose
+    /// check succeeds establish it), so the volume is bound to that
+    /// endpoint's key, which may be the wrong one: the endpoint the refusal
+    /// names is only the one that disagrees with it.
+    fn binding(&self, message: String) -> String {
+        match &*self.established.lock().expect("established endpoint") {
+            Some(first) => format!(
+                "{message} (the key canary was established in this attach by endpoint \
+                 {first:?}, which bound the volume to that endpoint's key and stays bound; if \
+                 {first:?} holds the wrong key, delete and recreate the volume)"
+            ),
+            None => message,
+        }
+    }
+
     /// Wait until every endpoint listed before endpoint `index` has
     /// finished its probe without refusing the attach. An endpoint whose
     /// probe refuses the attach never ends its turn, so no endpoint after it
@@ -1134,7 +1199,7 @@ impl EndpointProbe<'_> {
                     }
                     let caps = validation_provider.capabilities().await?;
                     let checked = CheckedProvider::pinned(validation_provider.clone(), unit as u32);
-                    match maki_core::engine::verify_key_canary(
+                    match maki_core::engine::check_key_canary(
                         self.volume.clone(),
                         &checked,
                         context,
@@ -1142,13 +1207,20 @@ impl EndpointProbe<'_> {
                     )
                     .await
                     {
-                        Ok(()) => {
+                        Ok(check) => {
+                            if check == maki_core::engine::KeyCanaryCheck::Established {
+                                *self.established.lock().expect("established endpoint") =
+                                    Some(name.to_owned());
+                            }
                             last = None;
                             break;
                         }
                         Err(AttachError::Crypto(e)) if transport_failure(&e) => {
                             note_probe_failure(&e, &mut endpoint_fatal, &mut maybe_sent);
                             last = Some(e);
+                        }
+                        Err(AttachError::KeyMismatch(message)) => {
+                            return Err(AttachError::KeyMismatch(self.binding(message)).into())
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -1383,6 +1455,7 @@ async fn dispatch_endpoint_set(
         delay: config.crypto.retry.initial_delay.0,
         progress: &progress,
         finished: tokio::sync::watch::Sender::new(0),
+        established: std::sync::Mutex::new(None),
     };
     let mut outcomes = Vec::with_capacity(endpoints.len());
     {

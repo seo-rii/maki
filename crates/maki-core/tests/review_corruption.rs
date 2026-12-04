@@ -79,6 +79,10 @@ fn options() -> EngineOptions {
             max_pending_bytes: 64 << 20,
             emergency_reserve_bytes: 0,
             low_space_checkpoint_bytes: 0,
+            // With the watermarks far above the workloads and an interval
+            // of an hour, nothing wakes the background worker, which holds
+            // the engine only during a pass: dropping the engine releases
+            // the volume at once, with no pass left to wait for.
             interval: Duration::from_secs(3600),
         },
         ..Default::default()
@@ -137,7 +141,6 @@ async fn workload_from(backing: &Arc<CrashableBacking>, seed: u64) -> BTreeMap<u
     // Leave a checkpointed body plus a journal tail; everything durable.
     engine.flush().await.unwrap();
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(20)).await;
     acked
 }
 
@@ -270,7 +273,6 @@ async fn allocation_map_fallback_never_reads_checkpointed_data_as_zeros() {
     // checkpoint rewrites them.
     engine.checkpoint().await.unwrap();
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(20)).await;
     let report = deep_check(backing.clone() as Arc<dyn Backing>, SEGMENT).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let store = SlotStore::open(backing.clone() as Arc<dyn Backing>, geometry()).unwrap();
@@ -312,7 +314,6 @@ async fn deep_check_reports_allocation_repair_and_idle_checkpoint_persists_it() 
         // records to apply.
         engine.checkpoint().await.unwrap();
         drop(engine);
-        tokio::time::sleep(Duration::from_millis(20)).await;
         for name in backing.list(layout::DATA_DIR).unwrap() {
             if name.ends_with(".alloc.a") {
                 let stem = name.trim_end_matches(".alloc.a");
@@ -344,7 +345,6 @@ async fn deep_check_reports_allocation_repair_and_idle_checkpoint_persists_it() 
         }
         engine.checkpoint().await.unwrap(); // nothing new, repair only
         drop(engine);
-        tokio::time::sleep(Duration::from_millis(20)).await;
         let store = SlotStore::open(backing.clone() as Arc<dyn Backing>, geometry()).unwrap();
         assert!(
             store.repaired_allocations() == 0,
@@ -422,7 +422,6 @@ async fn catalog_fallback_never_hides_a_shard() {
         .unwrap();
     engine.checkpoint().await.unwrap(); // generation 2 adds the last shard
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(20)).await;
 
     drop_newest_side::<ShardCatalog>(
         backing.as_ref(),
@@ -440,7 +439,6 @@ async fn catalog_fallback_never_hides_a_shard() {
     );
     engine.checkpoint().await.unwrap();
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(20)).await;
     // The newest valid catalog copy now lists both shards (no adoption
     // needed any more).
     let catalog = AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B)

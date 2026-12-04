@@ -589,6 +589,14 @@ Consequences for operations:
 - Attach a new volume once with the intended production key before handing it
   to a workload. If the wrong key was used on an empty volume, delete and
   recreate the volume rather than trying to re-bind it.
+- With several endpoints, the first one in configuration order whose canary
+  check succeeds establishes the canary, and the canary stays when a later
+  endpoint then refuses the attach because it cannot decrypt it: a refused
+  first attach still binds the first endpoint's key. That refusal names the
+  endpoint that cannot decrypt the canary and adds `the key canary was
+  established in this attach by endpoint "<name>"`. If the endpoint it names
+  as establishing the canary is the misconfigured one, correcting it is not
+  enough: delete and recreate the volume.
 - Key rotation is a migration (new volume, copy data), not a config change.
 - A remote endpoint that returns from an outage (its circuit opened) checks
   the canary again, with its self-test and, when a validated peer serves,
@@ -768,8 +776,8 @@ maki status /etc/maki/volumes/example.toml
 maki metrics /etc/maki/volumes/example.toml
 maki checkpoint /etc/maki/volumes/example.toml
 maki drain /etc/maki/volumes/example.toml
-maki reload /etc/maki/volumes/example.toml cache --max-bytes 268435456
-maki reload /etc/maki/volumes/example.toml cache --max-bytes 268435456 --ttl 1s
+maki reload /etc/maki/volumes/example.toml cache --max-bytes 256MiB
+maki reload /etc/maki/volumes/example.toml cache --max-bytes 256MiB --ttl 1s
 ```
 
 The control commands read the configured socket path and skip attach-time
@@ -781,7 +789,7 @@ of `maki-admin` also use this form.
 ```bash
 maki status --socket /run/maki-control/example/control.sock
 maki drain --socket /run/maki-control/example/control.sock
-maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 268435456
+maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 256MiB
 ```
 
 Each command prints the daemon's JSON answer on stdout. A request the daemon
@@ -820,7 +828,9 @@ succeeded.
 
 `reload cache` takes a new size with `--max-bytes`, between one crypto unit
 (`volume.crypto_unit_size`) and the
-device size, a new TTL with `--ttl`, or both; omitting either keeps its
+device size, written as `cache.max_bytes` is (a byte count such as
+`268435456`, or one with a `B`, `KiB`, `MiB`, `GiB` or `TiB` suffix such as
+`256MiB`), a new TTL with `--ttl`, or both; omitting either keeps its
 current value. A size outside that range is refused (not silently
 accepted),
 also on a volume smaller than its configured `cache.max_bytes`, which startup
@@ -936,9 +946,11 @@ Before its LVM activation, attach inventories the recorded NBD and its kernel
 partitions, compares independently probed PV identifiers with the complete VG
 report, and limits activation to those devices and the discovered VG UUID.
 It refuses incomplete or foreign membership, duplicate PV labels, existing
-holders, overlapping PV regions, blank or unclassified candidates, shared VGs,
-nonempty VG system IDs, cachevol layouts, and thin, VDO and classic snapshot
-LVs, whose name-layered mappings it could not verify after activation. This
+holders, a VG UUID that a device-mapper device on the host already carries
+under any name, overlapping PV regions, blank or unclassified candidates,
+shared VGs, nonempty VG system IDs, cachevol layouts, and thin, VDO and
+classic snapshot LVs, whose name-layered mappings it could not verify after
+activation. This
 requires compatible LVM2 report and scoped activation options.
 When `[lvm_identity]` is present, attach additionally requires the observed PV
 set and VG/target-LV UUIDs to equal the administrator pins before activation.
@@ -1145,6 +1157,23 @@ the recorded one. A VG of the same name on another disk (a second disk, a
 cloned image) is therefore never extended or deactivated, and because
 `--devices` replaces the host's own LVM device scan, a devices file or filter
 that leaves `/dev/nbd*` out does not stop detach or grow either.
+
+The VG and LV UUIDs `lvextend` works with are still those of the metadata the
+NBD device serves, which the daemon and its crypto provider choose, and LVM
+suspends and reloads the mapping it finds under those UUIDs: metadata naming
+a host LV's UUIDs would have it suspend that LV, the root LV for example, with
+a table of the daemon's choosing. Where the record names the VG UUID (a
+mapping proof, an activation intent or `[lvm_identity]` pins), grow therefore
+runs `lvextend --driverloaded n`, which changes the metadata on the recorded
+PVs and no mapping, and then reloads the LV with
+`lvchange --devices <recorded> --refresh --select vg_uuid=<recorded> <vg>/<lv>`.
+Metadata that does not carry the recorded VG UUID selects nothing, and grow
+then fails before `xfs_growfs` because the LV is still smaller than the
+target, and keeps the record. The refresh also runs after a failed
+`lvextend`: a retry finds the metadata already at the target, which LVM
+refuses to extend to again, and the refresh gives the mapping that size. A
+record from before proofs and intents without pins still runs one
+`lvextend` that reloads the mapping itself.
 
 For a record with a mapping proof, or one from before proofs and intents, the
 deactivation also names the VG: when LVM cannot read it, as after the daemon
@@ -1816,7 +1845,7 @@ Growing the mounted filesystem is a privileged LVM and XFS operation exposed by
 `maki-attach grow`. The configured maximum virtual size does not change.
 
 The read-cache size and TTL are runtime settings. Send the desired values
-through the control socket with `maki reload <config> cache --max-bytes N
+through the control socket with `maki reload <config> cache --max-bytes SIZE
 [--ttl DURATION]`; editing the configuration file alone does not apply them.
 Reducing the byte limit evicts entries immediately. The control command
 requires a limit of at least one crypto unit, as attach validation does;

@@ -15,6 +15,13 @@ from unittest import mock
 from scripts.check_vendor_erasure import check, main, resolve
 
 
+# The patched packages in the order check() reports them (upstream.json's).
+PACKAGES = {
+    "serde_json": "1.0.151", "rustls": "0.23.46", "bytes": "1.12.1",
+    "hyper": "1.11.1", "tungstenite": "0.26.2",
+}
+
+
 class VendorErasureContract(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -26,11 +33,7 @@ class VendorErasureContract(unittest.TestCase):
         self.metadata = {"packages": []}
         manifest = "[patch.crates-io]\n"
         lock = "version = 4\n"
-        for name, version in (
-            ("serde_json", "1.0.151"), ("rustls", "0.23.46"),
-            ("bytes", "1.12.1"), ("hyper", "1.11.1"),
-            ("tungstenite", "0.26.2"),
-        ):
+        for name, version in PACKAGES.items():
             path = self.root / "vendor" / name
             path.mkdir()
             text = f'[package]\nname = "{name}"\nversion = "{version}"\n'
@@ -58,6 +61,9 @@ class VendorErasureContract(unittest.TestCase):
         (self.root / "vendor/upstream.json").write_text(json.dumps(upstream))
         (self.root / "vendor/patches.json").write_text(json.dumps(patches))
         (self.root / "vendor/test-ca-provenance.json").write_text(json.dumps({"files": {}}))
+
+    def errors_of_every_package(self, error):
+        return [f"{name}: {error}" for name in PACKAGES]
 
     def features(self, name):
         return next(node for node in self.metadata["resolve"]["nodes"]
@@ -93,23 +99,27 @@ class VendorErasureContract(unittest.TestCase):
                                 errors)
 
     def test_missing_resolve_section_is_rejected(self):
+        expected = ["resolved dependency features are missing",
+                    *self.errors_of_every_package("resolved features are missing")]
         for resolve in (None, {}, {"nodes": []}):
             with self.subTest(resolve=resolve):
                 self.metadata["resolve"] = resolve
-                self.assertTrue(check(self.root, self.metadata))
+                self.assertEqual(check(self.root, self.metadata), expected)
         del self.metadata["resolve"]
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata), expected)
 
     def test_patched_package_missing_from_resolve_is_rejected(self):
         nodes = self.metadata["resolve"]["nodes"]
         nodes[:] = [node for node in nodes if node["id"] != "tungstenite"]
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["tungstenite: resolved features are missing"])
 
     def test_nested_target_directory_is_inventoried(self):
         path = self.root / "vendor/rustls/src/target"
         path.mkdir(parents=True)
         (path / "unrecorded.rs").write_text("// unreviewed source\n")
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["rustls: source inventory differs from the recorded patch"])
 
     def test_top_level_build_directory_is_ignored(self):
         path = self.root / "vendor/rustls/target/debug"
@@ -119,25 +129,29 @@ class VendorErasureContract(unittest.TestCase):
 
     def test_unrecorded_source_edit_is_rejected(self):
         (self.root / "vendor/rustls/Cargo.toml").write_text("changed")
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["rustls: source hash differs for Cargo.toml"])
 
     def test_transport_source_inventory_cannot_be_removed(self):
         path = self.root / "vendor/upstream.json"
         record = json.loads(path.read_text())
         del record["packages"]["bytes"]
         path.write_text(json.dumps(record))
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["required plaintext-erasure source inventory is missing"])
 
     def test_transport_patch_cannot_be_bypassed_transitively(self):
         package = next(p for p in self.metadata["packages"] if p["name"] == "bytes")
         package["source"] = "registry"
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["bytes: resolved dependency bypasses the pinned patch"])
 
     def test_second_registry_version_is_rejected(self):
         self.metadata["packages"].append({
             "name": "rustls", "version": "0.23.47", "source": "registry", "id": "other"
         })
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["rustls: expected exactly one resolved version"])
 
     def test_reviewed_float_roundtrip_feature_is_allowed(self):
         for features in (["std", "float_roundtrip"],
@@ -161,7 +175,8 @@ class VendorErasureContract(unittest.TestCase):
 
     def test_dependency_patch_removal_is_rejected(self):
         (self.root / "Cargo.toml").write_text("[patch.crates-io]\n")
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         self.errors_of_every_package("workspace dependency patch is missing"))
 
     def test_public_fixture_roots_require_a_provenance_entry_for_each_file(self):
         vendor = self.root / "vendor"
@@ -188,7 +203,8 @@ class VendorErasureContract(unittest.TestCase):
         (self.root / "vendor/test-ca-provenance.json").write_text(json.dumps({
             "files": {"test-ca/certificate.der": {"sha256": "0" * 64}}
         }))
-        self.assertTrue(check(self.root, self.metadata))
+        self.assertEqual(check(self.root, self.metadata),
+                         ["rustls: public test fixture hash differs for test-ca/certificate.der"])
 
     # CI gates on the command's exit status, which only a failure can prove.
     def run_main(self, metadata, *args):
