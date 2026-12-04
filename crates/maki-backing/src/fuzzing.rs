@@ -346,6 +346,21 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
             used_json.replace("\"len\":8197", "\"len\":4096").as_bytes(),
         ),
     );
+    // The count limit's both sides: a manifest of as many entries as it may
+    // list and one of one more, and one of one file more (a run cannot
+    // grow one this long unaided).
+    add(
+        "valid-manifest-entries-at-the-limit",
+        input(MANIFEST, &rollback::counted(rollback::MAX_ENTRIES, 0)),
+    );
+    add(
+        "refused-manifest-entries-beyond-the-limit",
+        input(MANIFEST, &rollback::counted(rollback::MAX_ENTRIES + 1, 0)),
+    );
+    add(
+        "refused-manifest-files-beyond-the-limit",
+        input(MANIFEST, &rollback::counted(0, rollback::MAX_ENTRIES + 1)),
+    );
     add("refused-manifest-not-json", input(MANIFEST, &used[..40]));
     add("noise-manifest-used", input(MANIFEST, &flipped(used, 60)));
 

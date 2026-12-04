@@ -1937,6 +1937,28 @@ pub(crate) mod fuzzing {
             .map(|(name, manifest)| (name, manifest.encode().expect("a sample manifest")))
             .collect()
     }
+
+    /// How many entries, and how many files, a manifest may list.
+    pub(crate) const MAX_ENTRIES: usize = super::MAX_ENTRIES;
+
+    /// The encoding of a manifest that lists `directories` top-level
+    /// directories and `files` empty files, which no entry links, each
+    /// under the shortest names and identities it can have: the counts
+    /// beyond [`MAX_ENTRIES`] are refused.
+    pub(crate) fn counted(directories: usize, files: usize) -> Vec<u8> {
+        let manifest = Manifest {
+            format: 1,
+            identity: [17; 16],
+            generation: 3,
+            capacity: 16384,
+            next_id: files as u64 + 1,
+            entries: (0..directories)
+                .map(|name| (name.to_string(), Entry::Directory))
+                .collect(),
+            files: (1..=files as u64).map(|id| (id, Node::default())).collect(),
+        };
+        serde_json::to_vec(&manifest).expect("a counted manifest encodes")
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
