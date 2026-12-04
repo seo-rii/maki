@@ -765,6 +765,232 @@ fn lvm_report_fixture() -> serde_json::Value {
     }]})
 }
 
+/// A test system that wraps another and changes some of its answers.
+///
+/// The implementations of [`System`] and [`Clock`] below hand every method
+/// to the layer's method of the same name, whose default hands it on to
+/// [`SystemLayer::Inner`]: a layer overrides only what it changes. A
+/// hand-written wrapper that forgot a method compiled and took the trait's
+/// provided default, which refuses or does less than the wrapped system. A
+/// method added to `System` is added both here and below. A provided method
+/// of `System` that calls another (`verify_rollback_lvm` calls
+/// `verify_activated_lvm`) is handed on whole, so it reaches the inner
+/// system's version of the other: a layer that changes one overrides both.
+trait SystemLayer {
+    type Inner: System;
+    fn inner(&self) -> &Self::Inner;
+    fn inner_mut(&mut self) -> &mut Self::Inner;
+
+    fn now(&self) -> Instant {
+        self.inner().now()
+    }
+    fn sleep(&mut self, duration: Duration) {
+        self.inner_mut().sleep(duration);
+    }
+    fn lvm_preflight(
+        &mut self,
+        record: &BoundDeviceRecord,
+    ) -> Result<lvm_preflight::VerifiedLvm, ExecError> {
+        self.inner_mut().lvm_preflight(record)
+    }
+    fn activate_lvm(
+        &mut self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+        attempted: &mut bool,
+    ) -> Result<(), ExecError> {
+        self.inner_mut().activate_lvm(record, verified, attempted)
+    }
+    fn verify_activated_lvm(
+        &self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> io::Result<()> {
+        self.inner().verify_activated_lvm(record, verified)
+    }
+    fn verify_rollback_lvm(
+        &self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> io::Result<()> {
+        self.inner().verify_rollback_lvm(record, verified)
+    }
+    fn deactivate_lvm(
+        &mut self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> Result<(), ExecError> {
+        self.inner_mut().deactivate_lvm(record, verified)
+    }
+    fn recover_deactivate_lvm(
+        &mut self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> Result<(), ExecError> {
+        self.inner_mut().recover_deactivate_lvm(record, verified)
+    }
+    fn deactivate_lvm_from_proof(&mut self, record: &BoundDeviceRecord) -> Result<(), ExecError> {
+        self.inner_mut().deactivate_lvm_from_proof(record)
+    }
+    fn recovery_proof(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<Option<recover::RecoveryProof>> {
+        self.inner().recovery_proof(record)
+    }
+    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        self.inner().recovery_observation(record)
+    }
+    fn disconnected_recovery_observation(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        self.inner().disconnected_recovery_observation(record)
+    }
+    fn lv_size(&self, vg: &str, lv: &str) -> Result<u64, ExecError> {
+        self.inner().lv_size(vg, lv)
+    }
+    fn announce_bound_device(&mut self, device: &str) {
+        self.inner_mut().announce_bound_device(device);
+    }
+    fn run_step(&mut self, step: &PlannedStep, identifier: Option<&str>) -> Result<(), ExecError> {
+        self.inner_mut().run_step(step, identifier)
+    }
+    fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError> {
+        self.inner_mut().wait_ready(step, device)
+    }
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
+        self.inner_mut().allocate_excluding(reserved)
+    }
+    fn backend(&self, device: &str) -> io::Result<Option<String>> {
+        self.inner().backend(device)
+    }
+    fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        self.inner().detach_observation(record)
+    }
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        self.inner_mut().run_scoped_lvm(step, command)
+    }
+    fn displaced_remains(
+        &self,
+        record: &BoundDeviceRecord,
+        vg_uuid: &str,
+    ) -> io::Result<Option<String>> {
+        self.inner().displaced_remains(record, vg_uuid)
+    }
+}
+
+impl<L: SystemLayer> Clock for L {
+    fn now(&self) -> Instant {
+        SystemLayer::now(self)
+    }
+    fn sleep(&mut self, duration: Duration) {
+        SystemLayer::sleep(self, duration);
+    }
+}
+
+impl<L: SystemLayer> System for L {
+    fn lvm_preflight(
+        &mut self,
+        record: &BoundDeviceRecord,
+    ) -> Result<lvm_preflight::VerifiedLvm, ExecError> {
+        SystemLayer::lvm_preflight(self, record)
+    }
+    fn activate_lvm(
+        &mut self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+        attempted: &mut bool,
+    ) -> Result<(), ExecError> {
+        SystemLayer::activate_lvm(self, record, verified, attempted)
+    }
+    fn verify_activated_lvm(
+        &self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> io::Result<()> {
+        SystemLayer::verify_activated_lvm(self, record, verified)
+    }
+    fn verify_rollback_lvm(
+        &self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> io::Result<()> {
+        SystemLayer::verify_rollback_lvm(self, record, verified)
+    }
+    fn deactivate_lvm(
+        &mut self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> Result<(), ExecError> {
+        SystemLayer::deactivate_lvm(self, record, verified)
+    }
+    fn recover_deactivate_lvm(
+        &mut self,
+        record: &BoundDeviceRecord,
+        verified: &lvm_preflight::VerifiedLvm,
+    ) -> Result<(), ExecError> {
+        SystemLayer::recover_deactivate_lvm(self, record, verified)
+    }
+    fn deactivate_lvm_from_proof(&mut self, record: &BoundDeviceRecord) -> Result<(), ExecError> {
+        SystemLayer::deactivate_lvm_from_proof(self, record)
+    }
+    fn recovery_proof(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<Option<recover::RecoveryProof>> {
+        SystemLayer::recovery_proof(self, record)
+    }
+    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        SystemLayer::recovery_observation(self, record)
+    }
+    fn disconnected_recovery_observation(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<DetachObservation> {
+        SystemLayer::disconnected_recovery_observation(self, record)
+    }
+    fn lv_size(&self, vg: &str, lv: &str) -> Result<u64, ExecError> {
+        SystemLayer::lv_size(self, vg, lv)
+    }
+    fn announce_bound_device(&mut self, device: &str) {
+        SystemLayer::announce_bound_device(self, device);
+    }
+    fn run_step(&mut self, step: &PlannedStep, identifier: Option<&str>) -> Result<(), ExecError> {
+        SystemLayer::run_step(self, step, identifier)
+    }
+    fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError> {
+        SystemLayer::wait_ready(self, step, device)
+    }
+    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
+        SystemLayer::allocate_excluding(self, reserved)
+    }
+    fn backend(&self, device: &str) -> io::Result<Option<String>> {
+        SystemLayer::backend(self, device)
+    }
+    fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        SystemLayer::detach_observation(self, record)
+    }
+    fn run_scoped_lvm(
+        &mut self,
+        step: &PlannedStep,
+        command: std::process::Command,
+    ) -> Result<(), ExecError> {
+        SystemLayer::run_scoped_lvm(self, step, command)
+    }
+    fn displaced_remains(
+        &self,
+        record: &BoundDeviceRecord,
+        vg_uuid: &str,
+    ) -> io::Result<Option<String>> {
+        SystemLayer::displaced_remains(self, record, vg_uuid)
+    }
+}
+
 /// Activation of the fixture report creates one kernel mapping per reported
 /// LV, so the production mapping verification, proof capture and recovery
 /// observers see the whole inventory that preflight admitted.
@@ -799,21 +1025,14 @@ impl InventorySystem {
     }
 }
 
-impl Clock for InventorySystem {
-    fn now(&self) -> Instant {
-        self.inner.now()
+/// Every call that can change the host settles the additional mappings.
+impl SystemLayer for InventorySystem {
+    type Inner = ObservedSystem;
+    fn inner(&self) -> &ObservedSystem {
+        &self.inner
     }
-    fn sleep(&mut self, duration: Duration) {
-        self.inner.sleep(duration);
-    }
-}
-
-impl System for InventorySystem {
-    fn lvm_preflight(
-        &mut self,
-        record: &BoundDeviceRecord,
-    ) -> Result<lvm_preflight::VerifiedLvm, ExecError> {
-        self.inner.lvm_preflight(record)
+    fn inner_mut(&mut self) -> &mut ObservedSystem {
+        &mut self.inner
     }
     fn activate_lvm(
         &mut self,
@@ -823,20 +1042,6 @@ impl System for InventorySystem {
     ) -> Result<(), ExecError> {
         let result = self.inner.activate_lvm(record, verified, attempted);
         self.settle(result)
-    }
-    fn verify_activated_lvm(
-        &self,
-        record: &BoundDeviceRecord,
-        verified: &lvm_preflight::VerifiedLvm,
-    ) -> io::Result<()> {
-        self.inner.verify_activated_lvm(record, verified)
-    }
-    fn verify_rollback_lvm(
-        &self,
-        record: &BoundDeviceRecord,
-        verified: &lvm_preflight::VerifiedLvm,
-    ) -> io::Result<()> {
-        self.inner.verify_rollback_lvm(record, verified)
     }
     fn deactivate_lvm(
         &mut self,
@@ -854,36 +1059,13 @@ impl System for InventorySystem {
         let result = self.inner.recover_deactivate_lvm(record, verified);
         self.settle(result)
     }
-    fn recovery_proof(
-        &self,
-        record: &BoundDeviceRecord,
-    ) -> io::Result<Option<recover::RecoveryProof>> {
-        self.inner.recovery_proof(record)
-    }
-    fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        self.inner.recovery_observation(record)
-    }
-    fn disconnected_recovery_observation(
-        &self,
-        record: &BoundDeviceRecord,
-    ) -> io::Result<DetachObservation> {
-        self.inner.disconnected_recovery_observation(record)
+    fn deactivate_lvm_from_proof(&mut self, record: &BoundDeviceRecord) -> Result<(), ExecError> {
+        let result = self.inner.deactivate_lvm_from_proof(record);
+        self.settle(result)
     }
     fn run_step(&mut self, step: &PlannedStep, identifier: Option<&str>) -> Result<(), ExecError> {
         let result = self.inner.run_step(step, identifier);
         self.settle(result)
-    }
-    fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError> {
-        self.inner.wait_ready(step, device)
-    }
-    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
-        self.inner.allocate_excluding(reserved)
-    }
-    fn backend(&self, device: &str) -> io::Result<Option<String>> {
-        self.inner.backend(device)
-    }
-    fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        self.inner.detach_observation(record)
     }
     fn run_scoped_lvm(
         &mut self,
@@ -987,6 +1169,38 @@ fn hidden_lvm_names_persist_activation_intent_and_attach() {
     for count in [3, 64] {
         assert_inventory_attaches(count, true);
     }
+}
+
+/// Cleanup's fallback after LVM exits nonzero removes the recorded mappings
+/// directly: every LV's, not only the configured one's. The inventory
+/// fixture must hand that fallback to the system it wraps, as it does every
+/// other call, rather than take the trait's refusing default.
+#[test]
+fn cleanup_falls_back_to_every_recorded_lv_mapping_when_lvm_exits_nonzero() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut system = inventory_system(&fixture, 3, false);
+    execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+    assert!(system.inner.sysfs.join("dm-2").exists());
+    system.inner.fake.steps.clear();
+    system.inner.fake.nonzero_at = Some("lvm-deactivate");
+
+    let result = cleanup_with(&plan_detach(&request()), &state, &mut system);
+
+    assert!(result.is_ok(), "the fallback was not reached: {result:?}");
+    assert_eq!(
+        system.inner.fake.steps,
+        [
+            "umount",
+            "lvm-deactivate",
+            "dm-proof-deactivate",
+            "nbd-disconnect"
+        ]
+    );
+    for mapping in ["dm-0", "dm-1", "dm-2"] {
+        assert!(!system.inner.sysfs.join(mapping).exists(), "{mapping}");
+    }
+    assert!(state.read("pg").unwrap().is_none());
 }
 
 #[test]
@@ -2741,43 +2955,15 @@ impl ReviewForeignMountSystem {
     }
 }
 
-impl Clock for ReviewForeignMountSystem {
-    fn now(&self) -> Instant {
-        self.inner.now()
+/// Mount verification and the observations read the fixture's mountinfo
+/// and sysfs; everything else is the fake's.
+impl SystemLayer for ReviewForeignMountSystem {
+    type Inner = FakeSystem;
+    fn inner(&self) -> &FakeSystem {
+        &self.inner
     }
-    fn sleep(&mut self, duration: Duration) {
-        self.inner.sleep(duration);
-    }
-}
-
-impl System for ReviewForeignMountSystem {
-    fn lvm_preflight(
-        &mut self,
-        record: &BoundDeviceRecord,
-    ) -> Result<lvm_preflight::VerifiedLvm, ExecError> {
-        self.inner.lvm_preflight(record)
-    }
-    fn activate_lvm(
-        &mut self,
-        record: &BoundDeviceRecord,
-        verified: &lvm_preflight::VerifiedLvm,
-        attempted: &mut bool,
-    ) -> Result<(), ExecError> {
-        self.inner.activate_lvm(record, verified, attempted)
-    }
-    fn verify_activated_lvm(
-        &self,
-        record: &BoundDeviceRecord,
-        verified: &lvm_preflight::VerifiedLvm,
-    ) -> io::Result<()> {
-        self.inner.verify_activated_lvm(record, verified)
-    }
-    fn deactivate_lvm(
-        &mut self,
-        record: &BoundDeviceRecord,
-        verified: &lvm_preflight::VerifiedLvm,
-    ) -> Result<(), ExecError> {
-        self.inner.deactivate_lvm(record, verified)
+    fn inner_mut(&mut self) -> &mut FakeSystem {
+        &mut self.inner
     }
     fn run_step(&mut self, step: &PlannedStep, identifier: Option<&str>) -> Result<(), ExecError> {
         self.inner.run_step(step, identifier)?;
@@ -2815,18 +3001,6 @@ impl System for ReviewForeignMountSystem {
         }
     }
 
-    fn wait_ready(&mut self, step: &str, device: &str) -> Result<(), ExecError> {
-        self.inner.wait_ready(step, device)
-    }
-
-    fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError> {
-        self.inner.allocate_excluding(reserved)
-    }
-
-    fn backend(&self, device: &str) -> io::Result<Option<String>> {
-        self.inner.backend(device)
-    }
-
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
         crate::detach::observe_kernel(record, self.mountinfo.as_bytes(), &self.sysfs)
     }
@@ -2837,22 +3011,14 @@ impl System for ReviewForeignMountSystem {
     }
 
     fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        self.detach_observation(record)
+        SystemLayer::detach_observation(self, record)
     }
 
     fn disconnected_recovery_observation(
         &self,
         record: &BoundDeviceRecord,
     ) -> io::Result<DetachObservation> {
-        self.detach_observation(record)
-    }
-
-    fn run_scoped_lvm(
-        &mut self,
-        step: &PlannedStep,
-        command: std::process::Command,
-    ) -> Result<(), ExecError> {
-        self.inner.run_scoped_lvm(step, command)
+        SystemLayer::detach_observation(self, record)
     }
 }
 
@@ -2901,7 +3067,7 @@ fn review_next_attach_rejects_a_logical_volume_backed_by_an_unrelated_disk() {
     };
     // Positive control: the production topology observer rejects this exact
     // mapping, and the fixture resolves its leaf to the unrelated local disk.
-    let topology_error = system.detach_observation(&expected_record).unwrap_err();
+    let topology_error = System::detach_observation(&system, &expected_record).unwrap_err();
     assert!(
         topology_error
             .to_string()
