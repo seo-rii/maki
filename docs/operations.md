@@ -768,8 +768,8 @@ maki status /etc/maki/volumes/example.toml
 maki metrics /etc/maki/volumes/example.toml
 maki checkpoint /etc/maki/volumes/example.toml
 maki drain /etc/maki/volumes/example.toml
-maki reload /etc/maki/volumes/example.toml cache --max-bytes 268435456
-maki reload /etc/maki/volumes/example.toml cache --max-bytes 268435456 --ttl 1s
+maki reload /etc/maki/volumes/example.toml cache --max-bytes 256MiB
+maki reload /etc/maki/volumes/example.toml cache --max-bytes 256MiB --ttl 1s
 ```
 
 The control commands read the configured socket path and skip attach-time
@@ -781,7 +781,7 @@ of `maki-admin` also use this form.
 ```bash
 maki status --socket /run/maki-control/example/control.sock
 maki drain --socket /run/maki-control/example/control.sock
-maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 268435456
+maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 256MiB
 ```
 
 Each command prints the daemon's JSON answer on stdout. A request the daemon
@@ -820,7 +820,9 @@ succeeded.
 
 `reload cache` takes a new size with `--max-bytes`, between one crypto unit
 (`volume.crypto_unit_size`) and the
-device size, a new TTL with `--ttl`, or both; omitting either keeps its
+device size, written as `cache.max_bytes` is (a byte count such as
+`268435456`, or one with a `B`, `KiB`, `MiB`, `GiB` or `TiB` suffix such as
+`256MiB`), a new TTL with `--ttl`, or both; omitting either keeps its
 current value. A size outside that range is refused (not silently
 accepted),
 also on a volume smaller than its configured `cache.max_bytes`, which startup
@@ -1815,7 +1817,7 @@ Growing the mounted filesystem is a privileged LVM and XFS operation exposed by
 `maki-attach grow`. The configured maximum virtual size does not change.
 
 The read-cache size and TTL are runtime settings. Send the desired values
-through the control socket with `maki reload <config> cache --max-bytes N
+through the control socket with `maki reload <config> cache --max-bytes SIZE
 [--ttl DURATION]`; editing the configuration file alone does not apply them.
 Reducing the byte limit evicts entries immediately. The control command
 requires a limit of at least one crypto unit, as attach validation does;

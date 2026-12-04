@@ -31,7 +31,7 @@ const USAGE: &str = "usage:
   maki metrics <config.toml>           metrics snapshot (control socket)
   maki checkpoint <config.toml>        graceful checkpoint (control socket)
   maki drain <config.toml>             close I/O admission, flush and checkpoint
-  maki reload <config.toml> cache [--max-bytes <bytes>] [--ttl <duration>]
+  maki reload <config.toml> cache [--max-bytes <size>] [--ttl <duration>]
   maki reload <config.toml> <section>  hot config reload (control socket); sections:
     cache, retry, circuit-breaker, batch, limits, timeouts, semaphores, endpoints, credentials
     control commands take --socket <path> in place of <config.toml>, e.g.
@@ -648,10 +648,12 @@ fn reload_cache(target: &ControlTarget<'_>, flags: &[&str], timeout: Duration) -
                 if max_bytes.is_some() {
                     return misuse("reload cache: duplicate --max-bytes".into());
                 }
-                let Ok(value) = value.parse::<u64>() else {
-                    return misuse(format!("--max-bytes: {value:?} is not an integer"));
+                // The syntax of `cache.max_bytes`: a byte count, bare or with
+                // a B/KiB/MiB/GiB/TiB suffix. The daemon takes the count.
+                let Ok(value) = value.parse::<maki_format::config::ByteSize>() else {
+                    return misuse(format!("--max-bytes: {value:?} is not a byte size"));
                 };
-                max_bytes = Some(value);
+                max_bytes = Some(value.0);
             }
             "--ttl" => {
                 if ttl.is_some() {
@@ -666,7 +668,7 @@ fn reload_cache(target: &ControlTarget<'_>, flags: &[&str], timeout: Duration) -
         }
     }
     if max_bytes.is_none() && ttl.is_none() {
-        return misuse("reload cache needs a new size, a new TTL or both: maki reload <config> cache [--max-bytes <bytes>] [--ttl <duration>]".into());
+        return misuse("reload cache needs a new size, a new TTL or both: maki reload <config> cache [--max-bytes <size>] [--ttl <duration>]".into());
     }
     // An omitted setting keeps its current value.
     let mut payload = serde_json::json!({});
