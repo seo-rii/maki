@@ -574,9 +574,10 @@ included: the request is built from objects, and the only array in it is the
 batch array at `items_path`, one `item_fields` object per item. A request
 field `/requests/0/data` is therefore sent as
 `{"requests": {"0": {"data": ...}}}`, not as an array holding one object, and
-`/-` names a member called `-`. This differs from response pointers, where a
-numeric token selects an array element (`/results/0/data` reads the first
-element of `results`). A vendor API that takes its items as an array of
+`/-` names a member called `-`. A response pointer instead follows the
+structure the server sends: `/results/0/data` reads the `data` field of
+the first element when `results` is an array, or of the member named `0`
+when `results` is an object. A vendor API that takes its items as an array of
 objects is mapped as a batch: `items_path = "/requests"`, `item_fields`
 mapping `/data` to the `payload` and `/unit` to the `unit_index`, and the
 response's `items_path` and `item_index_path` (the server must echo each unit
