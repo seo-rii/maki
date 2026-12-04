@@ -21,6 +21,31 @@ pub trait Clock: Send + Sync + 'static {
     fn sleep(&self, duration: Duration) -> SleepFuture;
 }
 
+/// Run `operation` until the absolute `deadline` on `clock`; `None` when
+/// the deadline came first. One absolute budget covers every await. If
+/// polling was delayed, both futures can be ready, and even synchronous work
+/// in the operation's final poll can take it past the deadline after the
+/// timer was checked: a result that arrives at or after the deadline is
+/// discarded. With no time left the operation is not polled at all.
+pub(crate) async fn deadline_race<T>(
+    clock: &dyn Clock,
+    deadline: Option<Duration>,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(deadline) = deadline else {
+        return Some(operation.await);
+    };
+    let remaining = deadline.saturating_sub(clock.now());
+    if remaining.is_zero() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = clock.sleep(remaining) => None,
+        result = operation => (clock.now() < deadline).then_some(result),
+    }
+}
+
 /// Real clock backed by `std::time::Instant` and `tokio::time::sleep`.
 ///
 /// Tokio's timer rounds every deadline up to its one-millisecond tick, so a

@@ -46,7 +46,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot, Notify, OnceCell};
 
-use crate::clock::Clock;
+use crate::clock::{deadline_race, Clock};
 use crate::endpoint::{deadline_error, observe_dispatch, DispatchObserver};
 use crate::error::CryptoError;
 use crate::flow::{DualPermit, DualSemaphore};
@@ -967,24 +967,10 @@ impl BatchScheduler {
         // the dispatcher sees then arrived too late for this caller.
         let observer = DispatchObserver::until(self.clock.clone(), deadline);
         let operation = observe_dispatch(vec![observer.clone()], operation);
-        // `None`: the caller's own budget ran out first.
-        let result = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_sub(self.clock.now());
-                if remaining.is_zero() {
-                    None
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = self.clock.sleep(remaining) => None,
-                        // The timer may wake on a later tick. Check the clock
-                        // after the operation's final poll, as the dispatcher does.
-                        result = operation => (self.clock.now() < deadline).then_some(result),
-                    }
-                }
-            }
-            None => Some(operation.await),
-        };
+        // `None`: the caller's own budget ran out first. The timer may wake
+        // on a later tick: the race checks the clock after the operation's
+        // final poll, as the dispatcher does.
+        let result = deadline_race(self.clock.as_ref(), deadline, operation).await;
         let report = observer.take();
         // The caller owns this outcome, whether its queue timer or the inner
         // dispatcher's timer expired first, and whatever error it returns.

@@ -56,7 +56,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell};
 
 use crate::breaker::{BreakerConfig, CircuitBreaker, CircuitState, CircuitTransition};
 use crate::checked::{validate_decrypt_result, validate_owned_encrypt_result, CheckedProvider};
-use crate::clock::Clock;
+use crate::clock::{deadline_race, Clock};
 use crate::error::{CryptoError, ErrorClass};
 use crate::flow::{semaphore_limits, DualPermit, DualSemaphore};
 use crate::provider::{private::ValidationCaller, CryptoProvider};
@@ -988,31 +988,15 @@ impl EndpointSet {
         }
     }
 
-    /// One absolute budget covers every await. If polling was delayed, both
-    /// futures can be ready; even synchronous work in the operation's poll
-    /// can take us past the deadline after checking the timer. A result
-    /// that arrives at or after the deadline is discarded.
+    /// [`deadline_race`] on the set's clock.
     async fn until_deadline<T>(
         &self,
         deadline: Option<Duration>,
         operation: impl std::future::Future<Output = T>,
     ) -> Result<T, Expired> {
-        let Some(deadline) = deadline else {
-            return Ok(operation.await);
-        };
-        let remaining = deadline.saturating_sub(self.clock.now());
-        if !remaining.is_zero() {
-            tokio::select! {
-                biased;
-                _ = self.clock.sleep(remaining) => {},
-                result = operation => {
-                    if self.clock.now() < deadline {
-                        return Ok(result);
-                    }
-                }
-            }
-        }
-        Err(Expired)
+        deadline_race(self.clock.as_ref(), deadline, operation)
+            .await
+            .ok_or(Expired)
     }
 
     /// Every deadline exit of an operation ends here, exactly once,

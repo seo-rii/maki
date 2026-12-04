@@ -252,21 +252,29 @@ impl UnitLocks {
     /// a workload that *holds* many locks (large requests on small units,
     /// many parallel callbacks) does not pay a full-table scan per unit
     /// (K-04).
+    ///
+    /// The table is locked once for the whole range: every unit's entry is
+    /// taken (and held, so no sweep removes it) before the first wait, and a
+    /// sweep that falls due part way through the range runs there.
     async fn lock_range(&self, first: u64, last: u64) -> Vec<OwnedMutexGuard<()>> {
-        let mut guards = Vec::with_capacity((last - first + 1) as usize);
-        for unit in first..=last {
-            let mutex = {
-                let mut map = self.locks.lock();
-                if map.len() > self.sweep_threshold.load(Ordering::Relaxed) {
-                    map.retain(|_, m| Arc::strong_count(m) > 1);
-                    self.sweeps.fetch_add(1, Ordering::Relaxed);
-                    self.sweep_threshold
-                        .store(map.len().saturating_mul(2).max(8192), Ordering::Relaxed);
-                }
-                map.entry(unit)
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                    .clone()
-            };
+        let mutexes: Vec<_> = {
+            let mut map = self.locks.lock();
+            (first..=last)
+                .map(|unit| {
+                    if map.len() > self.sweep_threshold.load(Ordering::Relaxed) {
+                        map.retain(|_, m| Arc::strong_count(m) > 1);
+                        self.sweeps.fetch_add(1, Ordering::Relaxed);
+                        self.sweep_threshold
+                            .store(map.len().saturating_mul(2).max(8192), Ordering::Relaxed);
+                    }
+                    map.entry(unit)
+                        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                        .clone()
+                })
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(mutexes.len());
+        for mutex in mutexes {
             guards.push(mutex.lock_owned().await);
         }
         guards
@@ -523,12 +531,57 @@ fn enospc(msg: impl Into<String>) -> CoreError {
     ))
 }
 
-/// Encoded on-disk size of one journal record for `ct`: the fixed record
-/// header plus its ciphertext payload — the amount `JournalWriter::append`
-/// advances the active segment by. Journal admission's incoming-byte total and
-/// its append-footprint accounting must agree on this, so both go through here.
-fn record_len(ct: &CiphertextUnit) -> u64 {
-    maki_format::journal::RECORD_HEADER_SIZE as u64 + ct.data.len() as u64
+/// Encoded on-disk size of one journal record with `payload_len` bytes of
+/// ciphertext: the fixed record header plus its payload — the amount
+/// `JournalWriter::append` advances the active segment by. Journal
+/// admission's incoming-byte total and its append-footprint accounting must
+/// agree on this, so both go through here.
+fn record_len(payload_len: usize) -> u64 {
+    maki_format::journal::RECORD_HEADER_SIZE as u64 + payload_len as u64
+}
+
+/// The records one request journals: writes or tombstones, never both.
+enum JournalBatch {
+    /// Encrypted units. None is empty: an empty ciphertext is refused
+    /// before it gets here, by `CheckedProvider` and by the write path.
+    Writes(Vec<CiphertextUnit>),
+    /// Tombstones, each unit with its class from the last probe (see
+    /// [`Engine::classify_tombstones`]); a unit never probed is
+    /// [`DiscardProbe::Unreadable`], which is probed like an unreadable one.
+    Discards(Vec<(u64, DiscardProbe)>),
+}
+
+impl JournalBatch {
+    /// Tombstones for the whole units `first..end`, none probed yet.
+    fn discards(first: u64, end: u64) -> Self {
+        Self::Discards(
+            (first..end)
+                .map(|unit| (unit, DiscardProbe::Unreadable))
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Writes(cts) => cts.is_empty(),
+            Self::Discards(units) => units.is_empty(),
+        }
+    }
+
+    /// Each record's unit and payload length, in append order.
+    fn records(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let (writes, discards) = match self {
+            Self::Writes(cts) => (
+                Some(cts.iter().map(|ct| (ct.unit_index, ct.data.len()))),
+                None,
+            ),
+            Self::Discards(units) => (None, Some(units.iter().map(|&(unit, _)| (unit, 0)))),
+        };
+        writes
+            .into_iter()
+            .flatten()
+            .chain(discards.into_iter().flatten())
+    }
 }
 
 /// One journal-admission pass of a request, under the volume write lock.
@@ -1350,7 +1403,8 @@ impl Engine {
                 bad.data.len()
             ))));
         }
-        self.publish_ciphertexts(cts, fua, admission, guards).await
+        self.publish_batch(JournalBatch::Writes(cts), fua, admission, guards)
+            .await
     }
 
     /// Discard complete crypto units covered by the range. Partial edge
@@ -1469,18 +1523,13 @@ impl Engine {
         );
         self.check_freshness(admission.clone()).await?;
         let guards = Arc::new(self.inner.unit_locks.lock_range(first, end - 1).await);
-        let cts = (first..end)
-            .map(|unit_index| CiphertextUnit {
-                unit_index,
-                data: Vec::new(),
-            })
-            .collect();
-        self.publish_ciphertexts(cts, fua, admission, guards).await
+        self.publish_batch(JournalBatch::discards(first, end), fua, admission, guards)
+            .await
     }
 
-    async fn publish_ciphertexts(
+    async fn publish_batch(
         &self,
-        mut cts: Vec<CiphertextUnit>,
+        mut batch: JournalBatch,
         fua: bool,
         admission: Arc<maki_crypto::flow::DualPermit>,
         guards: Arc<Vec<OwnedMutexGuard<()>>>,
@@ -1495,22 +1544,17 @@ impl Engine {
             let (_admission, _guards) = (admission, guards);
             let mut ticket: Option<ReclaimTicket> = None;
             let mut reclaims = 0;
-            // A tombstone batch's classification survives a queued or
-            // reclaiming pass (see `classify_tombstones`).
-            let mut probes: Option<Vec<DiscardProbe>> = None;
             loop {
                 let mut volume = engine.inner.write_volume().await?;
                 let io_engine = engine.clone();
                 let io_admission = _admission.clone();
                 let io_guards = _guards.clone();
                 let mut io_ticket = ticket.take();
-                let mut io_probes = probes.take();
-                let (outcome, next_cts, io_ticket, io_probes) = storage_task(move || {
+                let (outcome, next_batch, io_ticket) = storage_task(move || {
                     let (_admission, _guards) = (io_admission, io_guards);
                     let outcome = io_engine.journal_request(
                         &mut volume,
-                        &mut cts,
-                        &mut io_probes,
+                        &mut batch,
                         fua,
                         &mut io_ticket,
                         reclaims,
@@ -1523,12 +1567,11 @@ impl Engine {
                     {
                         io_engine.inner.checkpoint_notify.notify_one();
                     }
-                    (outcome, cts, io_ticket, io_probes)
+                    (outcome, batch, io_ticket)
                 })
                 .await?;
-                cts = next_cts;
+                batch = next_batch;
                 ticket = io_ticket;
-                probes = io_probes;
                 match outcome? {
                     Admission::Admit => return Ok(()),
                     Admission::Queue => {
@@ -1563,77 +1606,99 @@ impl Engine {
     /// Admit, append and publish one request's records; with `fua`, sync
     /// them (SPEC §24) and account the FUA latency. Returns
     /// [`Admission::Admit`] once appended; otherwise nothing was appended.
+    /// The caller notes the journal ([`EngineInner::note_journal`]) after
+    /// every return, so the syncs of the pass do not.
     fn journal_request(
         &self,
         volume: &mut Volume,
-        cts: &mut Vec<CiphertextUnit>,
-        probes: &mut Option<Vec<DiscardProbe>>,
+        batch: &mut JournalBatch,
         fua: bool,
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
-        // All records in a request are either writes or tombstones.
-        let recheck = if probes.is_some() || cts.first().is_some_and(|ct| ct.data.is_empty()) {
-            Self::classify_tombstones(volume, cts, probes)?
-        } else {
-            false
+        let recheck = match batch {
+            JournalBatch::Discards(units) => Self::classify_tombstones(volume, units)?,
+            JournalBatch::Writes(_) => false,
         };
-        if !cts.is_empty() {
-            match self.admit_journal(volume, cts, ticket, reclaims)? {
+        if !batch.is_empty() {
+            match self.admit_journal(volume, batch, ticket, reclaims)? {
                 Admission::Admit => {}
                 refused => return Ok(refused),
             }
         }
-        // Reserve every new slot of the request before its first append,
-        // with one barrier per touched shard instead of one per unit; each
-        // append below then finds its slot reserved.
-        if cts.first().is_some_and(|ct| !ct.data.is_empty()) {
-            let writes: Vec<(u64, usize)> = cts
-                .iter()
-                .map(|ct| (ct.unit_index, ct.data.len()))
-                .collect();
-            volume.reserve_writes(&writes)?;
-        }
-        for ct in cts {
-            if volume
-                .journal_pending_bytes()
-                .saturating_add(record_len(ct))
-                > self.inner.policy.max_pending_bytes
-            {
-                self.inner.sync_journal(volume)?;
-            }
-            if ct.data.is_empty() {
-                if recheck {
-                    volume.discard_ct(ct.unit_index, false)?;
-                } else {
-                    volume.check_freshness()?;
-                    volume.append_discard(ct.unit_index, false)?;
+        match batch {
+            JournalBatch::Writes(cts) => {
+                // Reserve every new slot of the request before its first
+                // append, with one barrier per touched shard instead of one
+                // per unit; each append below then finds its slot reserved.
+                if !cts.is_empty() {
+                    let writes: Vec<(u64, usize)> = cts
+                        .iter()
+                        .map(|ct| (ct.unit_index, ct.data.len()))
+                        .collect();
+                    volume.reserve_writes(&writes)?;
                 }
-            } else {
-                // Admission has committed to this batch. The overlay can take
-                // the provider buffer after the journal append succeeds.
-                volume.write_ciphertext(
-                    ct.unit_index,
-                    std::mem::take(&mut ct.data).into(),
-                    false,
-                )?;
+                for ct in cts {
+                    self.make_room_for_record(volume, ct.data.len())?;
+                    // Admission has committed to this batch. The overlay can
+                    // take the provider buffer after the journal append
+                    // succeeds.
+                    volume.write_ciphertext(
+                        ct.unit_index,
+                        std::mem::take(&mut ct.data).into(),
+                        false,
+                    )?;
+                    self.invalidate_cached(ct.unit_index);
+                }
             }
-            // Any cached plaintext of an older version is now dead. The
-            // version key alone already prevents stale reads; this frees
-            // the space eagerly, and keeps a read of the older version that
-            // is still decrypting from caching it afterwards.
-            if let Some(cache) = &self.inner.cache {
-                cache.invalidate(ct.unit_index);
+            JournalBatch::Discards(units) => {
+                for &(unit, _) in units.iter() {
+                    self.make_room_for_record(volume, 0)?;
+                    if recheck {
+                        volume.discard_ct(unit, false)?;
+                    } else {
+                        volume.check_freshness()?;
+                        volume.append_discard(unit, false)?;
+                    }
+                    self.invalidate_cached(unit);
+                }
             }
         }
         if fua {
             let started = self.inner.clock.now();
-            self.inner.sync_journal(volume)?;
+            self.inner.sync_journal_unnoted(volume)?;
             self.inner
                 .fua_latency
                 .record(self.inner.clock.now().saturating_sub(started));
         }
         Ok(Admission::Admit)
+    }
+
+    /// Sync the journal first if appending a record of `payload_len` bytes
+    /// would take its unsynced tail past the pending-bytes bound.
+    fn make_room_for_record(
+        &self,
+        volume: &mut Volume,
+        payload_len: usize,
+    ) -> Result<(), CoreError> {
+        if volume
+            .journal_pending_bytes()
+            .saturating_add(record_len(payload_len))
+            > self.inner.policy.max_pending_bytes
+        {
+            self.inner.sync_journal_unnoted(volume)?;
+        }
+        Ok(())
+    }
+
+    /// Any cached plaintext of an older version of `unit` is now dead. The
+    /// version key alone already prevents stale reads; this frees the space
+    /// eagerly, and keeps a read of the older version that is still
+    /// decrypting from caching it afterwards.
+    fn invalidate_cached(&self, unit: u64) {
+        if let Some(cache) = &self.inner.cache {
+            cache.invalidate(unit);
+        }
     }
 
     /// Drop the units of a tombstone batch that are already zero: an
@@ -1643,34 +1708,26 @@ impl Engine {
     /// instead of failing the discard with EIO (R5-012). Returns whether a
     /// kept unit could not be read, so its records re-probe at append.
     ///
-    /// `probes` holds the class of each unit still in `cts` and lets a
-    /// later pass of the same request (after [`Admission::Queue`] or
+    /// Each unit keeps its class in the batch, which lets a later pass of
+    /// the same request (after [`Admission::Queue`] or
     /// [`Admission::Reclaim`]) skip the slot reads: the request holds its
     /// units' locks throughout, so no write can turn a hole into a written
     /// unit in between, and a checkpoint only moves a version into its slot
     /// or a tombstone onto its discard bit, which keeps each class. Only
-    /// units that could not be read are probed again.
+    /// units that could not be read (or were never probed) are probed again.
     fn classify_tombstones(
         volume: &mut Volume,
-        cts: &mut Vec<CiphertextUnit>,
-        probes: &mut Option<Vec<DiscardProbe>>,
+        units: &mut Vec<(u64, DiscardProbe)>,
     ) -> Result<bool, CoreError> {
-        let classes = probes.get_or_insert_with(|| {
-            // A unit never probed is probed like an unreadable one.
-            cts.iter().map(|_| DiscardProbe::Unreadable).collect()
-        });
-        debug_assert_eq!(classes.len(), cts.len());
-        for (ct, class) in cts.iter().zip(classes.iter_mut()) {
+        for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
-                *class = volume.reclaim_unwritten(ct.unit_index)?;
+                *class = volume.reclaim_unwritten(*unit)?;
             }
         }
-        let mut keep = classes
+        units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
+        Ok(units
             .iter()
-            .map(|class| *class != DiscardProbe::Unwritten);
-        cts.retain(|_| keep.next().unwrap_or(true));
-        classes.retain(|class| *class != DiscardProbe::Unwritten);
-        Ok(classes.contains(&DiscardProbe::Unreadable))
+            .any(|(_, class)| *class == DiscardProbe::Unreadable))
     }
 
     /// Journal admission for one request (SPEC §30 "journal queue"; review
@@ -1705,7 +1762,7 @@ impl Engine {
     fn admit_journal(
         &self,
         volume: &mut Volume,
-        cts: &[CiphertextUnit],
+        batch: &JournalBatch,
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
@@ -1718,8 +1775,9 @@ impl Engine {
             return Ok(Admission::Queue);
         }
         let policy = &self.inner.policy;
-        let footprint =
-            |volume: &Volume| volume.journal_append_footprint(cts.iter().map(record_len));
+        let footprint = |volume: &Volume| {
+            volume.journal_append_footprint(batch.records().map(|(_, len)| record_len(len)))
+        };
         if policy.emergency_reserve_bytes > 0 {
             // A recent observation cannot authorize a new write: another
             // filesystem user or an earlier operation may have consumed the
@@ -1728,8 +1786,7 @@ impl Engine {
             // Tombstones carry no payload and their checkpoint writes no slot
             // data, so they need no checkpoint headroom: discard is how the
             // workload gives space back and must work inside it (R5-011).
-            let tombstones = cts.iter().all(|ct| ct.data.is_empty());
-            let headroom = if tombstones {
+            let headroom = if matches!(batch, JournalBatch::Discards(_)) {
                 0
             } else {
                 policy.low_space_checkpoint_bytes
@@ -1778,7 +1835,7 @@ impl Engine {
                 )));
             }
         }
-        let over_overlay = self.inner.would_exceed_overlay_limit(volume, cts);
+        let over_overlay = self.inner.would_exceed_overlay_limit(volume, batch);
         let over_journal = volume
             .journal_total_bytes()
             .saturating_add(footprint(volume))
@@ -1818,7 +1875,7 @@ impl Engine {
         // overlay retires what a checkpoint applies. The caller drops volume
         // before acquiring the checkpoint gate, then repeats admission
         // against current space and footprint.
-        self.inner.sync_journal(volume)?;
+        self.inner.sync_journal_unnoted(volume)?;
         Ok(Admission::Reclaim)
     }
 
@@ -2148,11 +2205,19 @@ impl EngineInner {
     /// provider, volume-lock and blocking-pool wait; public callback guards
     /// measure those waits in the full request latency instead.
     fn sync_journal(&self, volume: &mut Volume) -> Result<(), CoreError> {
+        let result = self.sync_journal_unnoted(volume);
+        self.note_journal(volume);
+        result
+    }
+
+    /// [`Self::sync_journal`] for a caller that calls [`Self::note_journal`]
+    /// itself before it releases the volume lock, whatever the outcome: a
+    /// request's journal pass, whose task notes the journal once after it.
+    fn sync_journal_unnoted(&self, volume: &mut Volume) -> Result<(), CoreError> {
         let started = self.clock.now();
         let result = volume.flush();
         self.journal_sync_latency
             .record(self.clock.now().saturating_sub(started));
-        self.note_journal(volume);
         result
     }
 
@@ -2341,7 +2406,7 @@ impl EngineInner {
             && volume.journal_sealed_segment_count() > 0
     }
 
-    fn would_exceed_overlay_limit(&self, volume: &Volume, records: &[CiphertextUnit]) -> bool {
+    fn would_exceed_overlay_limit(&self, volume: &Volume, batch: &JournalBatch) -> bool {
         if self.max_overlay_entries == 0 && self.max_overlay_bytes == 0 {
             return false;
         }
@@ -2358,18 +2423,20 @@ impl EngineInner {
                     && bytes.saturating_add(growth.saturating_mul(2)) > self.max_overlay_bytes)
         };
         // Skip overlay lookups while even a wholly new batch would fit.
-        let payload = records.iter().map(|ct| ct.data.len() as u64).sum();
-        if !exceeds(records.len() as u64, payload) {
+        let (records, payload) = batch
+            .records()
+            .fold((0, 0), |(n, sum), (_, len)| (n + 1, sum + len as u64));
+        if !exceeds(records, payload) {
             return false;
         }
         let mut new_entries = 0;
         let mut growth = 0;
-        for ct in records {
-            let previous = volume.overlay_ciphertext_len(ct.unit_index);
+        for (unit, len) in batch.records() {
+            let previous = volume.overlay_ciphertext_len(unit);
             new_entries += u64::from(previous.is_none());
             // Never spend space from a later shrinking overwrite. Every
             // prefix must fit even if an append fails partway through.
-            growth += ct.data.len().saturating_sub(previous.unwrap_or(0)) as u64;
+            growth += len.saturating_sub(previous.unwrap_or(0)) as u64;
         }
         exceeds(new_entries, growth)
     }
@@ -2393,33 +2460,21 @@ impl EngineInner {
     /// first so they can be applied; when that sync fails, the records that
     /// are already durable are still checkpointed).
     async fn worker_pass(self: &Arc<Self>) {
-        let (
+        let PassSnapshot {
             by_size,
+            by_overlay,
             appended,
-            checkpointed,
             durable,
-            covered,
-            repairs,
+            checkpointed,
+            covered_work,
             cleanup,
             reclaim,
-            deferred,
-            by_overlay,
-        ) = {
+            deferred_reclaim,
+        } = {
             let v = self.volume.read().await;
-            (
-                self.journal_above_watermark(&v),
-                v.journal_appended_sequence(),
-                v.checkpoint_sequence(),
-                v.journal_durable_sequence(),
-                v.journal_covered_segment_count(),
-                v.has_pending_metadata_repairs(),
-                v.has_pending_checkpoint_cleanup(),
-                v.has_pending_reclamation(),
-                v.has_deferred_reclamation(),
-                self.overlay_above_watermark(&v),
-            )
+            self.pass_snapshot(&v)
         };
-        let retry_reclaim = deferred
+        let retry_reclaim = deferred_reclaim
             && self
                 .reclamation_retry_at
                 .lock()
@@ -2428,10 +2483,7 @@ impl EngineInner {
         // cleanup finished. Physical-release failures have their own retry
         // interval while the remaining healthy ranges progress immediately.
         if appended <= checkpointed
-            && covered == 0
-            && !repairs
-            && !cleanup
-            && !reclaim
+            && !covered_work
             && !retry_reclaim
             && !self.space_refused.load(Ordering::SeqCst)
         {
@@ -2502,10 +2554,7 @@ impl EngineInner {
                     // this sync was for, read under the same lock.
                     let durable_work = volume.journal_durable_sequence()
                         > volume.checkpoint_sequence()
-                        || volume.journal_covered_segment_count() > 0
-                        || volume.has_pending_metadata_repairs()
-                        || volume.has_pending_checkpoint_cleanup()
-                        || volume.has_pending_reclamation();
+                        || has_covered_work(&volume);
                     (error.to_string(), durable_work)
                 })
             })
@@ -2556,10 +2605,60 @@ impl EngineInner {
         }
     }
 
+    /// What a pass of the checkpoint worker reads of the volume, under one
+    /// read guard.
+    fn pass_snapshot(&self, volume: &Volume) -> PassSnapshot {
+        PassSnapshot {
+            by_size: self.journal_above_watermark(volume),
+            by_overlay: self.overlay_above_watermark(volume),
+            appended: volume.journal_appended_sequence(),
+            durable: volume.journal_durable_sequence(),
+            checkpointed: volume.checkpoint_sequence(),
+            covered_work: has_covered_work(volume),
+            cleanup: volume.has_pending_checkpoint_cleanup(),
+            reclaim: volume.has_pending_reclamation(),
+            deferred_reclaim: volume.has_deferred_reclamation(),
+        }
+    }
+
     /// Postpone the worker's next attempt by the regular interval.
     fn defer_checkpoint_retry(&self) {
         *self.checkpoint_retry_at.lock() = Some(self.clock.now() + self.policy.interval);
     }
+}
+
+/// The volume state one checkpoint-worker pass starts from
+/// ([`EngineInner::pass_snapshot`]).
+struct PassSnapshot {
+    /// The journal is above its watermark with a sealed segment to delete.
+    by_size: bool,
+    /// The overlay is above its watermark.
+    by_overlay: bool,
+    appended: u64,
+    durable: u64,
+    checkpointed: u64,
+    /// [`has_covered_work`].
+    covered_work: bool,
+    /// An earlier checkpoint's cleanup is unfinished.
+    cleanup: bool,
+    /// Reclamation is pending and not in backoff.
+    reclaim: bool,
+    /// Reclamation is pending but stalled until its retry interval.
+    deferred_reclaim: bool,
+}
+
+/// Work a checkpoint can do without applying a record newer than the
+/// checkpoint: delete covered journal segments, repair metadata, finish an
+/// earlier checkpoint's cleanup, release space pending reclamation. The
+/// worker's idle test and its fallback after a failed journal sync both
+/// start from it, each adding its own sequence comparison (appended records
+/// for the first, durable ones for the second), so a new kind of pending
+/// work belongs here.
+fn has_covered_work(volume: &Volume) -> bool {
+    volume.journal_covered_segment_count() > 0
+        || volume.has_pending_metadata_repairs()
+        || volume.has_pending_checkpoint_cleanup()
+        || volume.has_pending_reclamation()
 }
 
 /// The background checkpoint worker. Holds only a weak reference so it

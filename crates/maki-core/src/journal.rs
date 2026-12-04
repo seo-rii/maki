@@ -104,7 +104,7 @@ struct ActiveSegment {
     /// Fingerprint of exactly the records accepted after synced_offset.
     /// Ephemeral state only: CRC32 cannot fingerprint self-checksummed
     /// record headers, which all have the same CRC residue.
-    pending_fingerprint: DefaultHasher,
+    pending_fingerprint: StreamFingerprint,
 }
 
 /// The writer is constructed by volume recovery after validating required
@@ -253,22 +253,11 @@ impl JournalWriter {
     /// Sealed segments whose every record is at or below
     /// `checkpoint_sequence` (deletable).
     pub fn covered_segment_count(&self, checkpoint_sequence: u64) -> usize {
-        let covered = |segment: &SegmentInfo| segment.last_sequence() <= checkpoint_sequence;
-        // Recovery permits discontinuities among checkpoint-covered survivors.
-        // At or above that checkpoint they form a covered prefix, followed by
-        // contiguous newer segments. A historical query can split the survivors.
-        if checkpoint_sequence < self.holes_allowed_below {
-            return self
-                .sealed
-                .iter()
-                .filter(|segment| covered(segment))
-                .count();
-        }
-        if self.sealed.first().is_some_and(covered) {
-            self.sealed.partition_point(covered)
-        } else {
-            0
-        }
+        // The rule `delete_covered` deletes by.
+        self.sealed
+            .iter()
+            .filter(|segment| segment.last_sequence() <= checkpoint_sequence)
+            .count()
     }
 
     /// Bytes appended but not yet durable (admission control input).
@@ -381,7 +370,7 @@ impl JournalWriter {
         active.unsynced = false;
         active.needs_tail_cleanup = false;
         active.needs_redirty = false;
-        active.pending_fingerprint = DefaultHasher::new();
+        active.pending_fingerprint = StreamFingerprint::new();
         active.synced_offset = active.write_offset;
         self.durable_sequence = self.appended_sequence;
         let mark = DurableMark {
@@ -530,7 +519,7 @@ impl JournalWriter {
                     unsynced: false,
                     needs_tail_cleanup: false,
                     needs_redirty: false,
-                    pending_fingerprint: DefaultHasher::new(),
+                    pending_fingerprint: StreamFingerprint::new(),
                 });
                 // Point the mark at the new segment (header only) so it
                 // names the newest segment index even before the first
@@ -675,11 +664,11 @@ impl JournalWriter {
     /// Make all appended records durable (FLUSH barrier / FUA tail).
     pub fn sync(&mut self) -> Result<u64, CoreError> {
         self.cleanup_failed_creation()?;
-        self.sync_active()?;
         // Every sealed segment was synced before it was sealed (a failed
         // seal keeps the segment active), so the active segment is the only
-        // possible holder of pending records.
-        self.durable_sequence = self.appended_sequence;
+        // possible holder of pending records: its sync advances
+        // `durable_sequence`, and with nothing pending the two are equal.
+        self.sync_active()?;
         self.sanitize();
         Ok(self.durable_sequence)
     }
@@ -891,6 +880,68 @@ impl JournalWriter {
     }
 }
 
+/// An ephemeral content fingerprint whose value depends only on the bytes
+/// fed to it, never on how a caller splits them into [`Self::write`] calls:
+/// the writer feeds one call per record, recovery one per header and
+/// payload chunk, and [`rewrite_verified_range`] one per read chunk.
+///
+/// The [`Hasher`] trait does not promise that adjacent `write` calls hash
+/// like one, and `DefaultHasher`'s algorithm is unspecified, so the bytes
+/// reach the hasher in fixed blocks: the same byte stream always makes the
+/// same sequence of hasher calls, whatever the toolchain's hasher does
+/// with them. Never written to disk.
+#[derive(Clone)]
+pub(crate) struct StreamFingerprint<H = DefaultHasher> {
+    hasher: H,
+    block: [u8; FINGERPRINT_BLOCK],
+    filled: usize,
+}
+
+const FINGERPRINT_BLOCK: usize = 64;
+
+impl StreamFingerprint {
+    pub(crate) fn new() -> Self {
+        Self::with_hasher(DefaultHasher::new())
+    }
+}
+
+impl<H: Hasher + Clone> StreamFingerprint<H> {
+    fn with_hasher(hasher: H) -> Self {
+        Self {
+            hasher,
+            block: [0; FINGERPRINT_BLOCK],
+            filled: 0,
+        }
+    }
+
+    pub(crate) fn write(&mut self, mut bytes: &[u8]) {
+        if self.filled > 0 {
+            let take = (FINGERPRINT_BLOCK - self.filled).min(bytes.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+            self.filled += take;
+            bytes = &bytes[take..];
+            if self.filled < FINGERPRINT_BLOCK {
+                return;
+            }
+            self.hasher.write(&self.block);
+            self.filled = 0;
+        }
+        let mut blocks = bytes.chunks_exact(FINGERPRINT_BLOCK);
+        for block in &mut blocks {
+            self.hasher.write(block);
+        }
+        let rest = blocks.remainder();
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        let mut hasher = self.hasher.clone();
+        hasher.write(&self.block[..self.filled]);
+        hasher.finish()
+    }
+}
+
 /// Redirty the accepted journal image using bounded scratch space, and
 /// verify that re-read bytes still match the original in-memory fingerprint.
 /// No successful durability boundary may follow a changed or lost cache
@@ -910,7 +961,7 @@ pub(crate) fn rewrite_verified_range_with_progress(
     progress: &crate::recovery::RecoveryProgress<'_>,
 ) -> Result<(), CoreError> {
     let mut buffer = [0u8; 64 * 1024];
-    let mut fingerprint = DefaultHasher::new();
+    let mut fingerprint = StreamFingerprint::new();
     let mut offset = range.start;
     while offset < range.end {
         let len = (range.end - offset).min(buffer.len() as u64) as usize;
@@ -933,4 +984,90 @@ pub(crate) fn rewrite_verified_range_with_progress(
 /// (a floor keeps the header plus one small record possible).
 pub fn effective_segment_size(configured: u64) -> u64 {
     configured.max(SEGMENT_HEADER_SIZE as u64 + 64)
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use std::hash::Hasher;
+
+    use super::StreamFingerprint;
+
+    fn fingerprint(bytes: &[u8], chunk: usize) -> u64 {
+        let mut fingerprint = StreamFingerprint::new();
+        for piece in bytes.chunks(chunk) {
+            fingerprint.write(piece);
+        }
+        fingerprint.write(&[]);
+        fingerprint.finish()
+    }
+
+    /// The writer, recovery's scanner and the verified rewrite each split
+    /// the same bytes differently; their fingerprints must still agree.
+    #[test]
+    fn the_fingerprint_does_not_depend_on_write_boundaries() {
+        let bytes: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        for len in [0, 1, 63, 64, 65, 127, 128, 4_096, 70_000] {
+            let bytes = &bytes[..len];
+            let whole = fingerprint(bytes, len.max(1));
+            for chunk in [1, 7, 32, 37, 48, 63, 64, 65, 4_096, 64 * 1024] {
+                assert_eq!(fingerprint(bytes, chunk), whole, "{len} bytes in {chunk}");
+            }
+        }
+    }
+
+    /// A hasher that, unlike std's SipHash today, does not merge adjacent
+    /// `write` calls: each call's length is part of the hash.
+    #[derive(Clone, Default)]
+    struct Unmerged(Vec<u8>);
+
+    impl Hasher for Unmerged {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0
+                .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            self.0.extend_from_slice(bytes);
+        }
+        fn finish(&self) -> u64 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            hasher.write(&self.0);
+            hasher.finish()
+        }
+    }
+
+    /// The agreement holds for a hasher whose value depends on its `write`
+    /// boundaries, which the `Hasher` trait allows: the fingerprint makes
+    /// the same hasher calls however the bytes were split.
+    #[test]
+    fn the_fingerprint_does_not_rely_on_the_hasher_merging_writes() {
+        let bytes: Vec<u8> = (0..5_000u32).map(|i| (i * 17 % 253) as u8).collect();
+        let unmerged = |chunk: usize| {
+            let mut fingerprint = StreamFingerprint::with_hasher(Unmerged::default());
+            for piece in bytes.chunks(chunk) {
+                fingerprint.write(piece);
+            }
+            fingerprint.finish()
+        };
+        let whole = unmerged(bytes.len());
+        for chunk in [1, 7, 32, 48, 63, 64, 65, 1_000] {
+            assert_eq!(unmerged(chunk), whole, "chunks of {chunk}");
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_binds_content_and_length() {
+        let bytes = vec![0x5a; 200];
+        let whole = fingerprint(&bytes, 200);
+        let mut changed = bytes.clone();
+        changed[130] ^= 1;
+        assert_ne!(fingerprint(&changed, 200), whole);
+        assert_ne!(fingerprint(&bytes[..199], 199), whole);
+        let mut longer = bytes.clone();
+        longer.push(0x5a);
+        assert_ne!(fingerprint(&longer, 201), whole);
+        // A clone continues the same stream (recovery forks per record).
+        let mut fork = StreamFingerprint::new();
+        fork.write(&bytes[..100]);
+        let mut clone = fork.clone();
+        clone.write(&bytes[100..]);
+        assert_eq!(clone.finish(), whole);
+    }
 }

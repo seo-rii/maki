@@ -2,8 +2,6 @@
 //! Differential regressions and the `journal_scan` fuzz target keep its
 //! clean/torn/corrupt outcomes aligned.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
 use std::ops::Range;
 
 use maki_backing::BackingFile;
@@ -14,6 +12,7 @@ use maki_format::journal::{
 };
 
 use super::{RecoveryError, RecoveryProgress};
+use crate::journal::StreamFingerprint;
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -212,9 +211,9 @@ impl SegmentScanner<'_> {
             == Payloads::Read {
                 retain_uncovered: true,
             };
-        let mut fingerprint = DefaultHasher::new();
+        let mut fingerprint = StreamFingerprint::new();
         fingerprint.write(self.header);
-        let mut header_fingerprint = DefaultHasher::new();
+        let mut header_fingerprint = StreamFingerprint::new();
         header_fingerprint.write(self.header);
         let mut reader = BodyReader::new(
             self.file,
