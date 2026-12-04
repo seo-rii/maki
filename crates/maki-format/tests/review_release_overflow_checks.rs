@@ -9,7 +9,8 @@
 //! The same profile builds the packaged binaries, which both packages carry
 //! byte for byte, unstripped: it emits line tables only (symbolised
 //! backtraces with file and line), not full debug info, which made each
-//! package about 95 MB.
+//! package about 95 MB. The `dev` profile, which builds the hundreds of
+//! test executables of the default suite, emits line tables only as well.
 
 use std::panic;
 use std::path::Path;
@@ -98,6 +99,48 @@ fn the_release_profile_emits_line_tables_only() {
                             | "\"none\""
                     ),
                     "[{header}] sets {line}: the packaged binaries would carry full debug info"
+                );
+            }
+        }
+    }
+}
+
+/// The default suite builds hundreds of test executables with the `dev`
+/// profile (`test` inherits from it); with full debug info an all-targets
+/// debug build took tens of gigabytes of disk. Line tables keep panic
+/// backtraces symbolised with file and line.
+#[test]
+fn the_dev_profile_emits_line_tables_only() {
+    let sections = workspace_profile_sections();
+    let dev = sections
+        .iter()
+        .find(|(header, _)| header == "profile.dev")
+        .expect("the workspace manifest defines [profile.dev]");
+    assert!(
+        dev.1
+            .iter()
+            .any(|line| line == "debug = \"line-tables-only\""),
+        "[profile.dev] must set debug = \"line-tables-only\": {:?}",
+        dev.1
+    );
+    // No dev-derived profile or package override may bring full debug info
+    // back into the debug test executables.
+    for (header, lines) in &sections {
+        if !header.starts_with("profile.dev") && !header.starts_with("profile.test") {
+            continue;
+        }
+        for line in lines {
+            if let Some(value) = line.strip_prefix("debug = ") {
+                assert!(
+                    matches!(
+                        value,
+                        "\"line-tables-only\""
+                            | "\"line-directives-only\""
+                            | "false"
+                            | "0"
+                            | "\"none\""
+                    ),
+                    "[{header}] sets {line}: every debug test executable would carry full debug info"
                 );
             }
         }

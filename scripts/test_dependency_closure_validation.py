@@ -7,7 +7,9 @@ crate anywhere in its normal and build dependencies. The production graph
 keeps one `webpki-roots` line (`crates/maki-crypto/Cargo.toml`), no
 `aws-lc` beside the ring backend, and none of the server side of tonic, whose
 default features the gRPC client does not take
-(`crates/maki-crypto-grpc/Cargo.toml`).
+(`crates/maki-crypto-grpc/Cargo.toml`). A crate it builds in more than one
+version is one of the accepted duplicates below, each with the reason the
+project cannot drop a copy.
 """
 
 from pathlib import Path
@@ -168,6 +170,53 @@ class ProductionTlsGraphContract(unittest.TestCase):
         hyper = features_of("hyper")
         self.assertIn("client", hyper)
         self.assertNotIn("server", hyper)
+
+
+# The crates the production graph builds in more than one version, with the
+# number of versions and why no copy can be dropped from this workspace. A
+# new duplicate fails `DuplicateVersionsContract` until it is removed or
+# recorded here; a copy that goes away fails it too, so the list stays true.
+ACCEPTED_DUPLICATES = {
+    # 0.2 through ring (rustls's backend); 0.3 through rand_core 0.9, from
+    # rand 0.9, which the vendored tungstenite uses as well as Maki's
+    # crates; 0.4 through uuid and tempfile. Moving maki-backing's own
+    # `getrandom = "0.3"` to 0.4 drops no copy while rand 0.9 needs 0.3.
+    "getrandom": 3,
+    # The UEFI bindings of getrandom 0.3 (5.x) and 0.4 (6.x); only built
+    # for UEFI targets.
+    "r-efi": 2,
+    # 0.52 through ring, 0.61 through tokio, mio, socket2, rustix and the
+    # rest; only built for Windows targets.
+    "windows-sys": 2,
+    # 2 and 3, both only in proc-macros and their helper libraries, which
+    # choose their own major (prost-derive, tracing-attributes and
+    # zeroize_derive use 2; async-trait, serde_derive and tokio-macros 3).
+    "syn": 2,
+}
+
+
+def duplicated(packages):
+    """`{name: number of versions}` of the names `packages` holds twice or more."""
+    versions = {}
+    for name, version in packages:
+        versions.setdefault(name, set()).add(version)
+    return {name: len(found) for name, found in versions.items() if len(found) > 1}
+
+
+class DuplicateVersionsContract(unittest.TestCase):
+    def test_duplicates_are_counted_by_version(self):
+        packages = {("a", "1.0.0"), ("a", "2.0.0"), ("b", "1.0.0"), ("c", "0.1.0"),
+                    ("c", "0.2.0"), ("c", "0.3.0")}
+        self.assertEqual(duplicated(packages), {"a": 2, "c": 3})
+
+    def test_only_the_accepted_duplicates_are_built(self):
+        packages = cargo_tree("--workspace", "--exclude", "maki-test-support")
+        # The graph was read: the duplicated crate is in it.
+        self.assertIn("getrandom", {name for name, _ in packages})
+        self.assertEqual(
+            duplicated(packages), ACCEPTED_DUPLICATES,
+            "a crate built in more than one version must be removed or recorded, "
+            "with the reason, in ACCEPTED_DUPLICATES")
 
 
 if __name__ == "__main__":

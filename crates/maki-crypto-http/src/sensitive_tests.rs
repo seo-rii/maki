@@ -411,6 +411,9 @@ fn owned_response_whole_declared_body_in_one_chunk_is_adopted() {
 fn response_owner_is_page_lock_capable_before_plaintext_is_written() {
     use maki_crypto::secret::{page_lock_failures, set_page_locking};
 
+    let _guard = super::response::PAGE_LOCKING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     set_page_locking(true);
     let before = page_lock_failures();
     let mut response = SecretBuffer::with_capacity(PAYLOAD_LEN).unwrap();
@@ -581,8 +584,8 @@ fn http_json_duplicate_keys_are_erased_before_discarding() {
     let wire = format!(r#"{{"{secret}":null,"{secret}":false,"data":"YQ=="}}"#);
     let (parsed, inspection) = inspect_parse(&wire, &[format!("/{secret}"), "/data".into()]);
     assert!(parsed);
-    // The kept key and the discarded duplicate.
-    assert_sensitive_allocations_wiped(inspection, 2);
+    // The kept key. Its duplicate is matched where it lies, never copied.
+    assert_sensitive_allocations_wiped(inspection, 1);
 
     let op = json_op("/data");
     let body = SecretBuffer::from_slice(wire.as_bytes());

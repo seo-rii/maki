@@ -18,6 +18,7 @@ Last updated: 2026-12-03. External campaign evidence below runs through
 | Production approval | **Pending.** No configuration of Maki is production-qualified |
 | Recommended use | Evaluation and development on disposable Linux hosts |
 | Primary platform | Debian 12 (bookworm), Linux 6.1, systemd 252, on Google Compute Engine VMs |
+| Architectures | 64-bit Linux targets only: a 32-bit glibc target's `off_t` cannot address a volume file past 2 GiB, so the crates refuse such a target at compile time and the Debian builder refuses `i386`, `armhf` and `armel` |
 | Prebuilt packages | Only in GitHub pre-releases from the [release workflow](releasing.md#publishing-a-pre-release): a Debian 12 amd64 `.deb`, a RHEL 9 x86_64 `.rpm` and the source, unsigned, with `SHA256SUMS`; otherwise build from source ([Debian](getting-started/installation-debian.md), [RHEL 9](getting-started/installation-rhel.md)) |
 | RHEL 9 | Not qualified: an RPM and an [installation guide](getting-started/installation-rhel.md) exist; CI checks the userspace in a CentOS Stream 9 container and, on every change, attaches through the kernel of a booted Rocky Linux 9 KVM guest with SELinux enforcing ([testing](testing.md#automated-ci)), a virtual machine on GitHub's hardware; Rocky Linux is a rebuild of RHEL, not RHEL, and no RHEL host, bare-metal host or campaign has run |
 
@@ -79,7 +80,7 @@ maps the original findings to corrections and their remaining scope.
 ## Runtime cache settings
 
 An enabled read cache accepts byte-limit and TTL updates through the control
-socket and `maki reload <config> cache --max-bytes N [--ttl DURATION]`.
+socket and `maki reload <config> cache --max-bytes SIZE [--ttl DURATION]`.
 Omitting TTL preserves it. Invalid fields leave both settings unchanged;
 cache mode and payload verification still require a restart.
 See [cache reload](operations.md#growth-and-cache-reload).

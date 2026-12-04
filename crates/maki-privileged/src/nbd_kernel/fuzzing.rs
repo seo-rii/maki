@@ -280,6 +280,18 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
         .chain(command_ack.clone())
         .collect();
     let oversized = vec![0u8; MAX_DATAGRAM + 4];
+    // The lookup's reply and acknowledgement in one datagram that fills the
+    // buffer: the reply carries an attribute the helper skips (the
+    // family's multicast groups) as long as the rest leaves room for.
+    let filled = {
+        let room = MAX_DATAGRAM - both.len() - 4;
+        let mut reply = lookup.clone();
+        reply.extend(attribute(7, &vec![0; room]));
+        let length = reply.len() as u32;
+        reply[..4].copy_from_slice(&length.to_ne_bytes());
+        [reply, acked.clone()].concat()
+    };
+    assert_eq!(filled.len(), MAX_DATAGRAM);
     let positive = {
         let mut verdict = command_ack.clone();
         verdict[NLMSG_HDRLEN..NLMSG_HDRLEN + 4].copy_from_slice(&5i32.to_ne_bytes());
@@ -299,6 +311,10 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
         (
             "valid-lookup-one-datagram",
             input(Request::Lookup, &[(0, &both)]),
+        ),
+        (
+            "valid-lookup-datagram-at-the-buffer",
+            input(Request::Lookup, &[(0, &filled)]),
         ),
         (
             "valid-connect",

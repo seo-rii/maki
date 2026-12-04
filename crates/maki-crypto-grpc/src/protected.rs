@@ -32,6 +32,45 @@ impl WireItem {
     }
 }
 
+/// Read one occurrence of an item's `data` into `data`, which is empty.
+///
+/// A server can repeat the field as often as the message limit allows, and
+/// every fresh guarded allocation is a page lock (an `mlock`, and usually a
+/// `munlock` at release, under one process-wide lock). A replacement that
+/// fits the allocation is written into it, so repeats cost no new lock; a
+/// larger one replaces the allocation, whose drop erases all of it.
+fn merge_data(
+    data: &mut SecretBuffer,
+    wire_type: WireType,
+    buf: &mut impl Buf,
+) -> Result<(), DecodeError> {
+    encoding::check_wire_type(WireType::LengthDelimited, wire_type)?;
+    let len = encoding::decode_varint(buf)?;
+    if len > buf.remaining() as u64 {
+        return Err(DecodeError::new("buffer underflow"));
+    }
+    // The comparison bounds the conversion by an existing usize.
+    let mut remaining = len as usize;
+    if remaining > data.capacity() {
+        *data = SecretBuffer::with_capacity(remaining)
+            .map_err(|_| DecodeError::new("bytes field allocation failed"))?;
+    }
+    // Do not use bytes::merge's intermediate copy_to_bytes: a generic Buf
+    // may allocate an unprotected temporary there. Copy from its chunks.
+    while remaining > 0 {
+        let chunk = buf.chunk();
+        let count = chunk.len().min(remaining);
+        if count == 0 {
+            return Err(DecodeError::new("buffer underflow"));
+        }
+        data.try_extend_from_slice(&chunk[..count])
+            .map_err(|_| DecodeError::new("bytes field exceeds its allocation"))?;
+        buf.advance(count);
+        remaining -= count;
+    }
+    Ok(())
+}
+
 impl Default for WireItem {
     fn default() -> Self {
         Self {
@@ -74,20 +113,15 @@ impl Message for WireItem {
             1 => encoding::uint64::merge(wire_type, &mut self.unit_index, buf, ctx),
             2 => {
                 // A repeated singular bytes field replaces its prior value.
-                // Erase BEFORE validation or growth: a bad replacement also
-                // retires the old secret, and realloc must never abandon it.
-                self.data = SecretBuffer::zeroed(0);
-                encoding::check_wire_type(WireType::LengthDelimited, wire_type)?;
-                let len = encoding::decode_varint(buf)?;
-                if len > buf.remaining() as u64 {
-                    return Err(DecodeError::new("buffer underflow"));
+                // Erase it BEFORE validation or growth: a bad replacement
+                // also retires the old secret (its allocation is released),
+                // and realloc must never abandon it.
+                self.data.truncate(0);
+                let merged = merge_data(&mut self.data, wire_type, buf);
+                if merged.is_err() {
+                    self.data = SecretBuffer::zeroed(0);
                 }
-                // The comparison bounds the conversion by an existing usize.
-                self.data = SecretBuffer::zeroed(len as usize);
-                // Do not use bytes::merge's intermediate copy_to_bytes: a
-                // generic Buf may allocate an unprotected temporary there.
-                buf.copy_to_slice(self.data.expose_mut());
-                Ok(())
+                merged
             }
             _ => encoding::skip_field(wire_type, tag, buf, ctx),
         }

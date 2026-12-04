@@ -617,7 +617,8 @@ class Assembly(unittest.TestCase):
         subprocess.run(["git", "init", "--quiet", str(self.work)], check=True)
         subprocess.run(["git", "-C", str(self.work), "add", "Cargo.toml"], check=True)
         subprocess.run(["git", "-C", str(self.work), "-c", "user.name=fixture",
-                        "-c", "user.email=fixture@example.com", "commit", "--quiet", "-m", "candidate"], check=True)
+                        "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false",
+                        "commit", "--quiet", "-m", "candidate"], check=True)
         self.commit = subprocess.check_output(["git", "-C", str(self.work), "rev-parse", "HEAD"],
                                               text=True).strip()
         self.version = f"0.1.0~rc+rev1.git{self.commit[:12]}"

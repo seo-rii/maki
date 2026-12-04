@@ -409,6 +409,17 @@ pub fn rpc_seeds() -> Vec<(String, Vec<u8>)> {
         "refused-client-frame-beyond-limit",
         input(CLIENT, &((MAX_FRAME_BYTES + 1) as u32).to_be_bytes()),
     );
+    // The frame limit's other side: an answer padded with the whitespace
+    // JSON allows after it to a frame of exactly the limit.
+    let mut padded = active_json.clone();
+    padded.extend(std::iter::repeat_n(
+        ' ',
+        MAX_FRAME_BYTES - active_json.len(),
+    ));
+    add(
+        "valid-client-frame-at-the-limit",
+        input(CLIENT, &raw(&padded)),
+    );
     let whole = answer(&active);
     add(
         "refused-client-frame-cut",
