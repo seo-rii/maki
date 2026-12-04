@@ -1494,6 +1494,10 @@ fn new_auto_and_fixed_attachments_record_and_verify_the_kernel_identifier() {
 }
 
 const UNREAD_STDOUT_CHILD: &str = "MAKI_PRIVILEGED_EXEC_TEST_UNREAD_STDOUT";
+/// The child's status for an attach that succeeded. The harness cannot
+/// report on the closed stdout, and it exits 0 also when the filter matches
+/// no test, so only this status shows that the child ran the attach.
+const UNREAD_STDOUT_ATTACHED: i32 = 42;
 
 /// Runs in a copy of this test binary (see the test below): an attach that
 /// allocates its device, with a stdout nobody reads.
@@ -1520,7 +1524,7 @@ fn child_attaches_with_an_allocated_device_and_an_unread_stdout() {
         && system.mounted
         && state.read("pg").is_ok_and(|record| record.is_some());
     drop(fixture);
-    std::process::exit(if attached { 0 } else { 1 });
+    std::process::exit(if attached { UNREAD_STDOUT_ATTACHED } else { 1 });
 }
 
 /// The executor announces the device it allocated on stdout, after loading
@@ -1541,7 +1545,7 @@ fn an_attach_that_allocates_its_device_survives_an_unread_stdout() {
         .unwrap();
     assert_eq!(
         output.status.code(),
-        Some(0),
+        Some(UNREAD_STDOUT_ATTACHED),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

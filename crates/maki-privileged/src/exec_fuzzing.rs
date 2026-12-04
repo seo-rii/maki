@@ -563,10 +563,34 @@ fn read(reader: u8, mounts: &[u8], sysfs: &Path) -> bool {
         INTENT => {
             let mut record = record(true);
             record.recovery_intent = Some(recover::RecoveryIntent::new(&verified()));
-            let accepted = recover::observe_disconnected(&record, mounts, sysfs).is_ok();
-            let _ = recover::observe(&record, mounts, sysfs);
-            let _ = recover::fuzzing::inventory(&record, sysfs);
-            accepted
+            let disconnected = recover::observe_disconnected(&record, mounts, sysfs);
+            // A disconnect only takes from what a connected recovery saw:
+            // what it accepted, the recovery after the disconnect accepts
+            // as the same observation, or an interrupted activation could
+            // be rolled back while connected but not finished after it.
+            if let Ok(connected) = recover::observe(&record, mounts, sysfs) {
+                assert_eq!(
+                    disconnected
+                        .as_ref()
+                        .map(|observed| format!("{observed:?}"))
+                        .ok(),
+                    Some(format!("{connected:?}")),
+                    "a disconnected recovery refused what a connected one accepted"
+                );
+            }
+            let Ok(observed) = disconnected else {
+                return false;
+            };
+            // An intent never authorized an upper layer, and a holder of the
+            // device is acceptable only as the intent's own mapping. The
+            // device's connection is not this reader's: the executor checks
+            // the backend around it.
+            assert!(!observed.mounted, "{observed:?}");
+            assert!(observed.vg_active || !observed.nbd_in_use, "{observed:?}");
+            let nodes = recover::fuzzing::inventory(&record, sysfs)
+                .expect("the inventory an accepted observation read is read again");
+            assert!(nodes.iter().any(|node| node == "nbd3"), "{nodes:?}");
+            true
         }
         PREFLIGHT => {
             let Ok(devices) = lvm_preflight::fuzzing::discover_at(sysfs, "/dev/nbd3", number)
@@ -601,7 +625,22 @@ fn read(reader: u8, mounts: &[u8], sysfs: &Path) -> bool {
             let mut record = record(true);
             record.recovery_intent = Some(recover::RecoveryIntent::new(&verified()));
             let vg = displaced::recorded_vg_uuid(&record).expect("the record names its VG");
-            displaced::remains(&record, &vg, mounts, sysfs).is_ok_and(|remains| remains.is_none())
+            if !displaced::remains(&record, &vg, mounts, sysfs)
+                .is_ok_and(|remains| remains.is_none())
+            {
+                return false;
+            }
+            // Nothing remains, so the record is retired: no mapping of the
+            // recorded LV that activation would verify may be left, and
+            // detach must not find the recorded mount.
+            assert!(
+                lvm_preflight::verify_mapping(&record, &verified(), sysfs).is_err(),
+                "the recorded LV is still mapped"
+            );
+            if let Ok(observed) = crate::detach::observe_kernel(&record, mounts, sysfs) {
+                assert!(!observed.mounted, "{observed:?}");
+            }
+            true
         }
         _ => {
             // One reader answers for the busy retries, allocation, readiness

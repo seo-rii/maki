@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::command::{capture, finish_by, state_parent_and_group, step_deadline, Policy};
+use super::command::{
+    capture, finish_by, state_parent_and_group, step_deadline, Policy, CLEANUP_UNFINISHED,
+};
 
 /// Fixture directories are named by pid + wall clock; the clock can repeat
 /// within one process (coarse ticks), so a per-process sequence keeps them
@@ -260,6 +262,60 @@ fn an_ended_member_its_parent_has_not_reaped_yet_still_holds_the_group() {
     fixture.assert_reaped("descendant");
 }
 
+/// A member of a failed command's group that the cleanup cannot get rid of
+/// within its bounds fails the command with a result of its own, which says
+/// that the command may not be over. Here the member ended on SIGTERM but
+/// its parent, a process outside the group, does not reap it in time; in
+/// production it is more likely a task that SIGKILL cannot end, `mount`,
+/// `umount`, `vgchange` or `blkid` in an uninterruptible wait on an NBD
+/// device nobody serves, which can still take effect afterwards. The
+/// cleanup must neither wait for it without bound nor report the command's
+/// own exit status as if the group were gone.
+#[test]
+fn a_group_member_the_cleanup_cannot_reap_fails_the_command_as_unfinished() {
+    let patient = Policy {
+        timeout: Duration::from_secs(5),
+        ..policy()
+    };
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    let error = capture(&mut fixture.command("unreaped-member"), patient)
+        .expect_err("a group that is still there is not a finished command");
+    assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+    assert_eq!(error.to_string(), CLEANUP_UNFINISHED);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cleanup waited for the member: {:?}",
+        started.elapsed()
+    );
+    fixture.assert_reaped("parent");
+    // The member is still there, a zombie in the command's group whose
+    // parent is the reaper. Ending the reaper hands both to this process,
+    // the child subreaper of everything its commands leave.
+    let member = fixture.pid("descendant");
+    assert_eq!(unsafe { libc::kill(member, 0) }, 0, "the member is gone");
+    let reaper = fixture.pid("reaper");
+    unsafe {
+        libc::kill(reaper, libc::SIGKILL);
+        assert_eq!(libc::waitpid(reaper, std::ptr::null_mut(), 0), reaper);
+        assert_eq!(libc::waitpid(member, std::ptr::null_mut(), 0), member);
+    }
+    fixture.assert_reaped("descendant");
+    // Its pid may be reused now: the fixture's drop must not signal it.
+    std::fs::remove_file(fixture.0.join("descendant")).unwrap();
+
+    // The reap bound itself: a member that SIGKILL does not end keeps every
+    // look at the group from finding it gone until the bound has passed. A
+    // zero bound stands for it here, after the first look.
+    let unbounded = Policy {
+        reap_timeout: Duration::ZERO,
+        ..patient
+    };
+    let error = capture(&mut fixture_failure(), unbounded)
+        .expect_err("a cleanup out of time is not a finished command");
+    assert_eq!(error.to_string(), CLEANUP_UNFINISHED);
+}
+
 /// A process's group is read from its `/proc` status line, whose command
 /// name can hold parentheses and spaces of its own.
 #[test]
@@ -388,9 +444,12 @@ fn child_fixture() {
             }
             std::process::exit(7);
         }
-        "late-reaper" => {
+        "late-reaper" | "unreaped-member" => {
             // A reaper in a group of its own starts a member of this group
-            // that ends at once on SIGTERM, and reaps it only a second later.
+            // that ends at once on SIGTERM, and reaps it only a second later,
+            // or, for the second scenario, long after any cleanup has given
+            // up on it.
+            let reap_after = if scenario == "late-reaper" { 1 } else { 3 };
             let mut reaper = Command::new(std::env::current_exe().unwrap());
             reaper
                 .args([
@@ -401,6 +460,7 @@ fn child_fixture() {
                 ])
                 .env("MAKI_COMMAND_SCENARIO", "reaper")
                 .env("MAKI_COMMAND_GROUP", std::process::id().to_string())
+                .env("MAKI_COMMAND_REAP_AFTER", reap_after.to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -419,8 +479,13 @@ fn child_fixture() {
                 .unwrap()
                 .parse()
                 .unwrap();
+            let reap_after: u64 = std::env::var("MAKI_COMMAND_REAP_AFTER")
+                .unwrap()
+                .parse()
+                .unwrap();
             // The reaper overwrote "parent"; the leader is the one to check.
             std::fs::write(directory.join("parent"), group.to_string()).unwrap();
+            std::fs::write(directory.join("reaper"), std::process::id().to_string()).unwrap();
             let mut member = Command::new("/bin/sh");
             member
                 .args([
@@ -434,7 +499,7 @@ fn child_fixture() {
                 .process_group(group);
             let mut member = member.spawn().unwrap();
             std::fs::write(directory.join("descendant"), member.id().to_string()).unwrap();
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(reap_after));
             member.wait().unwrap();
         }
         "failure" => {
