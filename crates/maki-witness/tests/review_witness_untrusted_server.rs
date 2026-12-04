@@ -128,6 +128,7 @@ impl Fixture {
 struct Service {
     address: SocketAddr,
     accepted: Arc<AtomicUsize>,
+    #[cfg(target_os = "linux")]
     presents: Arc<Mutex<Presents>>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -165,12 +166,14 @@ impl Service {
         Self {
             address,
             accepted,
+            #[cfg(target_os = "linux")]
             presents,
             stop,
             worker: Some(worker),
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn present(&self, presents: Presents) {
         *self.presents.lock().unwrap() = presents;
     }
