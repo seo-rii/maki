@@ -13,6 +13,14 @@ use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::{failpoints, CrashableBacking};
 use rand::SeedableRng;
 
+/// How long foreground work may take while a checkpoint is parked in its
+/// slot I/O. The property is that it does not wait for the checkpoint, not
+/// that it is fast: the budget only turns a blocked foreground into a clear
+/// failure, so it is generous for a loaded shared runner, and below the
+/// gate's own limit, which releases the checkpoint after it.
+const FOREGROUND_LIMIT: Duration = Duration::from_secs(10);
+const GATE_LIMIT: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 struct Gate {
     once: AtomicBool,
@@ -34,7 +42,7 @@ impl Gate {
                 let released = gate.released.lock().unwrap();
                 let (_released, timeout) = gate
                     .wake
-                    .wait_timeout_while(released, Duration::from_secs(5), |r| !*r)
+                    .wait_timeout_while(released, GATE_LIMIT, |r| !*r)
                     .unwrap();
                 assert!(!timeout.timed_out(), "checkpoint gate was never released");
                 fail.then(|| io::Error::other("checkpoint data write failed"))
@@ -102,7 +110,7 @@ async fn concurrent_writes_during_checkpoint(failure: Option<&str>) {
     let checkpoint = tokio::spawn(async move { checkpoint_engine.checkpoint().await });
     gate.entered.notified().await;
 
-    let progress = tokio::time::timeout(Duration::from_millis(500), async {
+    let progress = tokio::time::timeout(FOREGROUND_LIMIT, async {
         // Read the live overlay and an unrelated checkpointed slot.
         assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0x41; 1024]);
         assert_eq!(engine.read(2 * 1024, 1024).await.unwrap(), vec![0x31; 1024]);
@@ -195,11 +203,8 @@ async fn cancelled_checkpoint_keeps_publication_serialized() {
     gate.entered.notified().await;
     first.abort();
     let _ = first.await;
-    let progress = tokio::time::timeout(
-        Duration::from_millis(500),
-        engine.write(0, &[0x43; 1024], true),
-    )
-    .await;
+    let progress =
+        tokio::time::timeout(FOREGROUND_LIMIT, engine.write(0, &[0x43; 1024], true)).await;
     let second_engine = engine.clone();
     let second = tokio::spawn(async move { second_engine.checkpoint().await });
     tokio::task::yield_now().await;
