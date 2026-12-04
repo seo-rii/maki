@@ -1,6 +1,5 @@
 """The background runner must not mistake interruption or empty runs for a pass."""
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -15,6 +14,8 @@ import types
 import unittest
 from unittest import mock
 
+from scripts import fixtures
+
 
 class BackgroundStorageTests(unittest.TestCase):
     def setUp(self):
@@ -23,10 +24,7 @@ class BackgroundStorageTests(unittest.TestCase):
         umask = os.umask(0o077)
         os.umask(umask)
         self.addCleanup(os.umask, umask)
-        spec = importlib.util.spec_from_file_location(
-            "storage_runner", Path(__file__).with_name("storage-repeat-validation.py"))
-        self.runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.runner)
+        self.runner = fixtures.load_script("storage-repeat-validation.py", "storage_runner")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

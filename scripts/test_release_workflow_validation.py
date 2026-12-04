@@ -25,6 +25,9 @@ import sys
 import tempfile
 import unittest
 
+from scripts import fixtures
+from scripts.fixtures import run_script, steps
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
@@ -39,33 +42,9 @@ ALLOWED_ACTIONS = {"actions/checkout", "actions/upload-artifact", "actions/downl
 TOOLCHAIN = "dtolnay/rust-toolchain"
 
 
-def body(text, after):
-    return text.split(after, 1)[1]
-
-
 def jobs():
-    """Each job's body, by name."""
-    text = body(WORKFLOW.read_text(), "\njobs:\n")
-    return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", text))
-
-
-def steps(job):
-    """(name or action, body) of each step, comments removed. An action is
-    named without the commit it is pinned to (test_ci_security_validation
-    checks the pins)."""
-    text = "".join(line for line in job.splitlines(keepends=True) if not line.lstrip().startswith("#"))
-    found = re.findall(r"(?ms)^      - (?:name: ([^\n]+)|uses: ([^\n]+))\n(.*?)(?=^      - |\Z)", text)
-    return [(name or uses.split("@", 1)[0], rest) for name, uses, rest in found]
-
-
-def run_script(step):
-    """The `run` block of a step as the runner's shell receives it."""
-    block = re.search(r"(?m)^        run: \|\n((?:          .*\n|\n)+)", step)
-    if block:
-        return "".join(line[10:] + "\n" for line in block.group(1).splitlines())
-    line = re.search(r"(?m)^        run: (.+)$", step)
-    assert line is not None, step
-    return line.group(1) + "\n"
+    """Each job of the release workflow, by name."""
+    return fixtures.jobs(WORKFLOW)
 
 
 def sha256(path):
@@ -98,7 +77,7 @@ class Workflow(unittest.TestCase):
         self.jobs = jobs()
 
     def step(self, job, name):
-        return dict(steps(self.jobs[job]))[name]
+        return fixtures.step(self.jobs[job], name)
 
     def test_it_runs_only_when_dispatched_with_a_required_tag(self):
         trigger = self.text.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0]
@@ -181,7 +160,7 @@ class Workflow(unittest.TestCase):
     def test_every_checkout_is_the_dispatched_commit_and_the_builds_have_its_history(self):
         for name, job in self.jobs.items():
             with self.subTest(job=name):
-                checkout = dict(steps(job))["actions/checkout"]
+                checkout = fixtures.step(job, "actions/checkout")
                 self.assertIn("          ref: ${{ github.sha }}\n", checkout)
                 if name in ("deb", "rpm"):
                     self.assertIn("          fetch-depth: 0\n", checkout)
@@ -459,11 +438,11 @@ else:
                 self.assertEqual(cleanup.returncode, 0)
                 self.assertIn("Nothing was created", cleanup.stderr)
                 self.assertEqual(self.published()["releases"], releases, "what existed is left alone")
-                check = self.run_step(run_script(dict(steps(jobs()["check"]))["no release and no tag of that name"]))
+                check = self.run_step(run_script(fixtures.step(jobs()["check"], "no release and no tag of that name")))
                 self.assertNotEqual(check.returncode, 0)
                 self.assertIn("is taken", check.stderr)
         self.github()
-        check = self.run_step(run_script(dict(steps(jobs()["check"]))["no release and no tag of that name"]))
+        check = self.run_step(run_script(fixtures.step(jobs()["check"], "no release and no tag of that name")))
         self.assertEqual(check.returncode, 0, check.stderr)
 
     def test_a_query_that_fails_is_never_read_as_a_free_tag(self):
@@ -473,7 +452,7 @@ else:
         draft = {"tag_name": "v0.1.0-rc.1", "draft": True, "prerelease": True}
         other = {"tag_name": "v0.1.0-rc.10", "draft": False, "prerelease": True}
         tag = {"ref": "refs/tags/v0.1.0-rc.1", "object": {"sha": OTHER}}
-        check_step = run_script(dict(steps(jobs()["check"]))["no release and no tag of that name"])
+        check_step = run_script(fixtures.step(jobs()["check"], "no release and no tag of that name"))
         for failure, releases, refs in (
             ("api", [draft], [tag]),
             ("api-releases", [draft], []),
@@ -702,11 +681,8 @@ class Assembly(unittest.TestCase):
         self.assertEqual(listed, sorted(expected))
 
     def test_changed_input_during_assembly_is_refused(self):
-        import importlib.util
         from unittest import mock
-        spec = importlib.util.spec_from_file_location("release_assets", HELPER)
-        assets = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(assets)
+        assets = fixtures.load_script(HELPER)
         deb, rpm = self.work / "deb", self.work / "rpm"
         write_bundle(deb, self.deb_files, self.deb_manifest)
         write_bundle(rpm, self.rpm_files, self.rpm_manifest)

@@ -16,77 +16,26 @@ import pathlib
 import re
 import shutil
 import stat
-import struct
 import subprocess
 import tempfile
 import unittest
+
+from scripts import fixtures
+from scripts.fixtures import (
+    DF_1_PIE, EM_AARCH64, EM_PPC64, EM_X86_64, ET_DYN, ET_EXEC, RELEASE_NAMES, elf_stub,
+    elf_with_segments, fake_systemctl, guard_under_test,
+)
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILDER = ROOT / "packaging" / "rpm" / "build-rpm.py"
 DEB_BUILDER = ROOT / "packaging" / "debian" / "build-deb.py"
-RELEASE_NAMES = ("maki", "maki-attach", "maki-check", "libmaki_nbdkit.so")
 EPOCH = "1789689600"
 VERSION = "0.1.0~rc+rev12.gitabcdef012345"
 REQUIRE_DPKG_DEB = "MAKI_TEST_REQUIRE_DPKG_DEB"
 STATIC_REQUIRES = ["nbdkit-server >= 1.32.5", "lvm2", "xfsprogs", "util-linux", "systemd >= 249", "kmod"]
 DEBIAN_NBDKIT = "ExecStart=/usr/bin/nbdkit \\"
 RPM_NBDKIT = "ExecStart=/usr/sbin/nbdkit \\"
-
-ET_EXEC = 2
-ET_DYN = 3
-EM_X86_64 = 0x3E
-EM_AARCH64 = 0xB7
-EM_PPC64 = 0x15
-DF_1_PIE = 0x08000000
-
-
-def elf_stub(machine, e_type, elf_class=64, endian="little", e_flags=0):
-    """A minimal ELF header (no sections) with the given identity fields."""
-    order = "<" if endian == "little" else ">"
-    ident = b"\x7fELF" + bytes([2 if elf_class == 64 else 1, 1 if endian == "little" else 2, 1, 0])
-    ident += b"\0" * 8
-    if elf_class == 64:
-        header = struct.pack(f"{order}HHIQQQIHHHHHH",
-                             e_type, machine, 1, 0x1000, 0, 0, e_flags, 64, 56, 0, 64, 0, 0)
-    else:
-        header = struct.pack(f"{order}HHIIIIIHHHHHH",
-                             e_type, machine, 1, 0x1000, 0, 0, e_flags, 52, 32, 0, 40, 0, 0)
-    return ident + header
-
-
-def elf_with_dynamic_flags(machine, flags_1):
-    """ET_DYN with one PT_DYNAMIC segment holding DT_FLAGS_1, no sections."""
-    header = bytearray(elf_stub(machine, ET_DYN))
-    dynamic = struct.pack("<qQ", 0x6FFFFFFB, flags_1) + struct.pack("<qQ", 0, 0)
-    struct.pack_into("<Q", header, 32, len(header))
-    struct.pack_into("<HH", header, 54, 56, 1)
-    offset = len(header) + 56
-    program = struct.pack("<IIQQQQQQ", 2, 4, offset, 0, 0, len(dynamic), len(dynamic), 1)
-    return bytes(header) + program + dynamic
-
-
-def fake_systemctl(path, active_units=()):
-    """A stand-in `systemctl` whose `list-units` prints the given unit names."""
-    lines = "".join(f"echo '{unit} loaded active running Maki fixture'\n" for unit in active_units)
-    path.write_text("#!/bin/sh\n" + lines + "exit 0\n")
-    path.chmod(0o755)
-    return path
-
-
-# The host paths the shipped removal guard reads. The guard takes neither
-# from the environment, so the tests run a copy of it with both moved into
-# their own directory, and find their stand-in `systemctl` first on PATH.
-GUARD_PATHS = ("/run/maki-attach", "/run/systemd/system")
-
-
-def guard_under_test(script, state_dir, systemd_dir):
-    """The removal guard `script` with its state directory and its "systemd
-    is running" directory replaced by the test's own."""
-    for shipped, replacement in zip(GUARD_PATHS, (state_dir, systemd_dir)):
-        assert script.count(shipped) == 1, (shipped, script)
-        script = script.replace(shipped, str(replacement))
-    return script
 
 
 def query(package, query_format):
@@ -144,12 +93,7 @@ class RpmPackageTests(unittest.TestCase):
         self.environment = dict(os.environ, SOURCE_DATE_EPOCH=EPOCH)
 
     def write_release_files(self, machine=EM_X86_64, elf_class=64, endian="little", e_flags=0):
-        for name in RELEASE_NAMES:
-            e_type = ET_DYN if name.endswith(".so") else ET_EXEC
-            path = self.release / name
-            path.write_bytes(elf_stub(machine, e_type, elf_class, endian, e_flags)
-                             + f"artifact:{name}\n".encode())
-            path.chmod(0o755)
+        fixtures.write_release_files(self.release, machine, elf_class, endian, e_flags)
 
     def builder_command(self, name, version=VERSION, architecture="x86_64", extra=()):
         output = self.work / name
@@ -565,12 +509,12 @@ class RpmPackageTests(unittest.TestCase):
         self.assertIn("OS ABI", error)
         self.assertNotIn("Debian", error)
         self.write_release_files()
-        (self.release / "libmaki_nbdkit.so").write_bytes(elf_with_dynamic_flags(EM_X86_64, DF_1_PIE))
+        (self.release / "libmaki_nbdkit.so").write_bytes(elf_with_segments(EM_X86_64, flags_1=DF_1_PIE))
         error = self.build_failure("pie-plugin.rpm")
         self.assertIn("PIE", error)
         self.assertTrue(error.startswith("build-rpm: "), error)
         self.write_release_files()
-        (self.release / "maki").write_bytes(elf_with_dynamic_flags(EM_X86_64, 1))
+        (self.release / "maki").write_bytes(elf_with_segments(EM_X86_64, flags_1=1))
         self.assertIn("not a shared library", self.build_failure("shared-cli.rpm"))
         self.write_release_files()
         (self.release / "maki-attach").unlink()

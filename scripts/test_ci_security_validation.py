@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts import fixtures
+
 
 WORKFLOW = Path(__file__).parents[1] / ".github" / "workflows" / "ci.yml"
 WORKFLOWS = sorted(WORKFLOW.parent.glob("*.yml"))
@@ -29,7 +31,7 @@ def called_workflows():
 class DependencyAuditContract(unittest.TestCase):
     def test_audit_is_an_independent_always_enabled_job(self):
         workflow = WORKFLOW.read_text()
-        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow))
+        jobs = fixtures.jobs(workflow)
         audit = jobs["dependency-audit"]
         self.assertIn("runs-on: ubuntu-latest", audit)
         self.assertIn('cargo audit --deny warnings --file "$lockfile"', audit)

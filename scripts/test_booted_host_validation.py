@@ -6,7 +6,6 @@ nothing here downloads, boots or runs as root."""
 import contextlib
 import dataclasses
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -21,17 +20,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts import fixtures
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = Path(__file__).with_name("booted-host-validation.py")
 GUEST_SCRIPT = Path(__file__).with_name("booted-host-guest.py")
-
-
-def load(path, name):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 # Stands in for every external command the driver runs, by the name it is
@@ -167,7 +161,7 @@ def quiet():
 
 class PinnedImages(unittest.TestCase):
     def setUp(self):
-        self.driver = load(DRIVER, "booted_host_validation")
+        self.driver = fixtures.load_script(DRIVER, "booted_host_validation")
 
     def test_each_guest_is_a_pinned_image_of_its_distribution(self):
         guests = self.driver.GUESTS
@@ -196,7 +190,7 @@ class PinnedImages(unittest.TestCase):
 
 class Fetch(unittest.TestCase):
     def setUp(self):
-        self.driver = load(DRIVER, "booted_host_validation")
+        self.driver = fixtures.load_script(DRIVER, "booted_host_validation")
         self.stubs = Stubs(self)
         self.guest = dataclasses.replace(
             self.driver.GUESTS["el9"], urls=("https://first.example/image", "https://second.example/image"),
@@ -288,7 +282,7 @@ class Fetch(unittest.TestCase):
 @unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "git and Bash")
 class Payload(unittest.TestCase):
     def setUp(self):
-        self.driver = load(DRIVER, "booted_host_validation")
+        self.driver = fixtures.load_script(DRIVER, "booted_host_validation")
         directory = tempfile.TemporaryDirectory(prefix="maki-booted-payload-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -449,7 +443,7 @@ class Payload(unittest.TestCase):
 
 class Boot(unittest.TestCase):
     def setUp(self):
-        self.driver = load(DRIVER, "booted_host_validation")
+        self.driver = fixtures.load_script(DRIVER, "booted_host_validation")
         self.stubs = Stubs(self)
         self.guest = dataclasses.replace(self.driver.GUESTS["debian12"],
                                          digest=hashlib.sha512(b"image\n").hexdigest())
@@ -661,7 +655,7 @@ class Boot(unittest.TestCase):
 
 class RunAndFinish(unittest.TestCase):
     def setUp(self):
-        self.driver = load(DRIVER, "booted_host_validation")
+        self.driver = fixtures.load_script(DRIVER, "booted_host_validation")
         self.stubs = Stubs(self)
         self.work = self.stubs.root / "work"
         self.work.mkdir()
@@ -876,7 +870,7 @@ class RunAndFinish(unittest.TestCase):
 
 class GuestPhases(unittest.TestCase):
     def setUp(self):
-        self.guest = load(GUEST_SCRIPT, "booted_host_guest")
+        self.guest = fixtures.load_script(GUEST_SCRIPT, "booted_host_guest")
         directory = tempfile.TemporaryDirectory(prefix="maki-booted-guest-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -1108,7 +1102,7 @@ class GuestPhases(unittest.TestCase):
                 self.assertIn(program.split("\n")[0].split()[1], (quickstart / "quickstart.log").read_text())
 
     def test_the_guides_phase_requires_the_writers_completion_line(self):
-        writer = load(ROOT / "scripts/documented_quickstart.py", "documented_quickstart")
+        writer = fixtures.load_script(ROOT / "scripts/documented_quickstart.py", "documented_quickstart")
         self.assertEqual(self.guest.QUICKSTART_COMPLETION, writer.COMPLETION)
 
     def test_the_runner_runs_as_ci_with_the_packages_binaries_on_nbd15(self):

@@ -14,6 +14,8 @@ import subprocess
 import sys
 import unittest
 
+from scripts.fixtures import bash_blocks
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs/getting-started/installation-rhel.md"
@@ -23,13 +25,9 @@ RPM_README = ROOT / "packaging/rpm/README.md"
 LINKED_FROM = ("README.md", "docs/README.md", "docs/status.md", "docs/deployment/support-matrix.md")
 
 
-def bash_blocks(path):
-    return re.findall(r"^```bash\n(.*?)^```", path.read_text(), re.M | re.S)
-
-
 def commands(path):
     """Shell commands of the bash blocks, continuation lines joined."""
-    joined = [block.replace("\\\n", " ") for block in bash_blocks(path)]
+    joined = [block.replace("\\\n", " ") for block in bash_blocks(path.read_text())]
     return [line.strip() for block in joined for line in block.splitlines()
             if line.strip() and not line.strip().startswith("#")]
 

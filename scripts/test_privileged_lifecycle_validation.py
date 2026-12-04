@@ -8,7 +8,6 @@ sysfs tree, and the opener runs against a scripted device and clock. No
 kernel device is opened and nothing runs as root.
 """
 import errno
-import importlib.util
 import io
 import json
 import os
@@ -22,6 +21,9 @@ import time
 import unittest
 from unittest import mock
 
+from scripts import fixtures
+from scripts.fixtures import fragment
+
 
 SCRIPT = Path(__file__).with_name("privileged-linux-validation.sh")
 OPENER = Path(__file__).with_name("privileged_validation_opener.py")
@@ -32,15 +34,7 @@ ATTACHMENT = "maki-0f7c2b1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c"
 
 
 def load_opener():
-    spec = importlib.util.spec_from_file_location("privileged_validation_opener", OPENER)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def fragment(source, start, end):
-    begin = source.index(start)
-    return source[begin:source.index(end, begin)]
+    return fixtures.load_script(OPENER)
 
 
 class LifecycleOrder(unittest.TestCase):
@@ -846,10 +840,7 @@ class Opener(unittest.TestCase):
         self.assertIn(f"closing after holding it 2.0 s more at CLOCK_MONOTONIC {closing:.6f} s; "
                       "the device shows backend 'maki-1'", output)
         # The stop-together driver reads that time from this very output.
-        spec = importlib.util.spec_from_file_location(
-            "stop_together_validation", OPENER.with_name("stop-together-validation.py"))
-        driver = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(driver)
+        driver = fixtures.load_script("stop-together-validation.py")
         self.assertEqual(driver.opener_closed(output, 0.0), round(closing, 3))
 
     def test_late_read_failure_misses_the_disconnect_deadline(self):
@@ -983,10 +974,7 @@ class Opener(unittest.TestCase):
 
 
 def load_capture():
-    spec = importlib.util.spec_from_file_location("privileged_validation_capture", CAPTURE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return fixtures.load_script(CAPTURE)
 
 
 def rust_literals(text):

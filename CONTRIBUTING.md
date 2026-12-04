@@ -55,7 +55,13 @@ The script suites under `scripts/` run in CI through
 to skip in the runner user's steps of the `pr` job and named in its step that
 runs script tests as root (`scripts/test_ci_gate_validation.py` holds the two
 lists equal); a test that skips for want of a tool needs the tool installed
-in the job instead.
+in the job instead. A script test reads a workflow's jobs, steps and step
+scripts, loads the script it tests and builds the package tests' stand-ins
+with `scripts/fixtures.py` (`scripts/test_fixtures_validation.py` holds
+its readings): extend that module rather than copy a parser into a test
+module or load another test module as a library. A Python test compares a
+document with the source it quotes, such as a message string; what the code
+does is held by a test in the crate.
 
 ## Test-first, always
 

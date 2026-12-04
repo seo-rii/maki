@@ -1,7 +1,6 @@
 """Candidate bundles bind packaged native artifacts to committed source."""
 
 import hashlib
-import importlib.util
 import json
 import os
 import pathlib
@@ -13,6 +12,8 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+
+from scripts import fixtures
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -280,9 +281,7 @@ class ReleasePreparationTests(unittest.TestCase):
         self.assertFalse(self.cargo_trace.exists())
 
     def test_candidate_hashes_each_published_artifact_once(self):
-        spec = importlib.util.spec_from_file_location("prepare", self.repo / "scripts/prepare_release.py")
-        builder = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(builder)
+        builder = fixtures.load_script(self.repo / "scripts/prepare_release.py", "prepare")
         with mock.patch.dict(os.environ, self.environment, clear=True), mock.patch.object(
                 builder, "digest", wraps=builder.digest) as trace:
             builder.prepare(self.work / "result")

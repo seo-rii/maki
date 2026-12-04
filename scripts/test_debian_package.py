@@ -11,90 +11,15 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts import fixtures
+from scripts.fixtures import (
+    DF_1_PIE, EM_386, EM_AARCH64, EM_ARM, EM_X86_64, ET_DYN, ET_EXEC, RELEASE_NAMES, elf_stub,
+    elf_with_segments, fake_systemctl, guard_under_test,
+)
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILDER = ROOT / "packaging" / "debian" / "build-deb.py"
-RELEASE_NAMES = ("maki", "maki-attach", "maki-check", "libmaki_nbdkit.so")
-
-ET_EXEC = 2
-ET_DYN = 3
-EM_386 = 0x03
-EM_X86_64 = 0x3E
-EM_AARCH64 = 0xB7
-EM_ARM = 0x28
-DF_1_PIE = 0x08000000
-
-
-def elf_stub(machine, e_type, elf_class=64, endian="little", e_flags=0):
-    """A minimal ELF header (no sections) with the given identity fields."""
-    order = "<" if endian == "little" else ">"
-    ident = b"\x7fELF" + bytes([2 if elf_class == 64 else 1, 1 if endian == "little" else 2, 1, 0])
-    ident += b"\0" * 8
-    if elf_class == 64:
-        header = struct.pack(
-            f"{order}HHIQQQIHHHHHH",
-            e_type, machine, 1, 0x1000, 0, 0, e_flags, 64, 56, 0, 64, 0, 0,
-        )
-    else:
-        header = struct.pack(
-            f"{order}HHIIIIIHHHHHH",
-            e_type, machine, 1, 0x1000, 0, 0, e_flags, 52, 32, 0, 40, 0, 0,
-        )
-    return ident + header
-
-
-def elf_with_segments(machine, elf_class=64, endian="little", *, interpreter=False, flags_1=None,
-                      extra_segments=(), e_type=ET_DYN):
-    """ET_DYN fixture with program headers, deliberately without section headers."""
-    order = "<" if endian == "little" else ">"
-    header = bytearray(elf_stub(machine, e_type, elf_class, endian))
-    segments = list(extra_segments)
-    if interpreter:
-        segments.append((3, b"/fixture/ld.so\0"))  # PT_INTERP
-    if flags_1 is not None:
-        dynamic_format = f"{order}{'qQ' if elf_class == 64 else 'iI'}"
-        segments.append((2, struct.pack(dynamic_format, 0x6FFFFFFB, flags_1)
-                         + struct.pack(dynamic_format, 0, 0)))  # DT_FLAGS_1, DT_NULL
-    program_size = 56 if elf_class == 64 else 32
-    struct.pack_into(f"{order}{'Q' if elf_class == 64 else 'I'}", header,
-                     32 if elf_class == 64 else 28, len(header))
-    struct.pack_into(f"{order}HH", header, 54 if elf_class == 64 else 42,
-                     program_size, len(segments))
-    programs = bytearray()
-    payload = bytearray()
-    for kind, contents in segments:
-        offset = len(header) + program_size * len(segments) + len(payload)
-        if elf_class == 64:
-            programs.extend(struct.pack(f"{order}IIQQQQQQ", kind, 4, offset, 0, 0,
-                                        len(contents), len(contents), 1))
-        else:
-            programs.extend(struct.pack(f"{order}IIIIIIII", kind, offset, 0, 0,
-                                        len(contents), len(contents), 4, 1))
-        payload.extend(contents)
-    return header + programs + payload
-
-
-def fake_systemctl(path, active_units=()):
-    """A stand-in `systemctl` whose `list-units` prints the given unit names."""
-    lines = "".join(f"echo '{unit} loaded active running Maki fixture'\n" for unit in active_units)
-    path.write_text("#!/bin/sh\n" + lines + "exit 0\n")
-    path.chmod(0o755)
-    return path
-
-
-# The host paths the shipped removal guard reads. The guard takes neither
-# from the environment, so the tests run a copy of it with both moved into
-# their own directory, and find their stand-in `systemctl` first on PATH.
-GUARD_PATHS = ("/run/maki-attach", "/run/systemd/system")
-
-
-def guard_under_test(script, state_dir, systemd_dir):
-    """The removal guard `script` with its state directory and its "systemd
-    is running" directory replaced by the test's own."""
-    for shipped, replacement in zip(GUARD_PATHS, (state_dir, systemd_dir)):
-        assert script.count(shipped) == 1, (shipped, script)
-        script = script.replace(shipped, str(replacement))
-    return script
 
 
 class DebianPackageTests(unittest.TestCase):
@@ -110,13 +35,7 @@ class DebianPackageTests(unittest.TestCase):
     def write_release_files(self, machine=EM_X86_64, elf_class=64, endian="little", e_flags=0):
         # Release artifacts are ELF images; the builder must check them
         # against the requested Debian architecture (R4-007).
-        for name in RELEASE_NAMES:
-            e_type = ET_DYN if name.endswith(".so") else ET_EXEC
-            path = self.release / name
-            path.write_bytes(
-                elf_stub(machine, e_type, elf_class, endian, e_flags) + f"artifact:{name}\n".encode()
-            )
-            path.chmod(0o755)
+        fixtures.write_release_files(self.release, machine, elf_class, endian, e_flags)
 
     def builder_command(self, name, version, architecture="amd64", extra=()):
         output = self.work / name

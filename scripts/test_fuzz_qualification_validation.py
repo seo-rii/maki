@@ -6,7 +6,6 @@ summary."""
 
 import base64
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -23,6 +22,8 @@ import time
 import unittest
 import unittest.mock
 
+from scripts import fixtures
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "fuzz_campaign.py"
@@ -31,10 +32,7 @@ SEEDS = ROOT / "fuzz" / "seeds"
 
 
 def campaign():
-    spec = importlib.util.spec_from_file_location("fuzz_campaign", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return fixtures.load_script(SCRIPT)
 
 
 def targets():
@@ -1330,15 +1328,6 @@ class Merge(Fixture):
             "its record counted 143,835 inputs of 519,875,759 bytes"]))
 
 
-def gates():
-    """scripts/test_ci_gate_validation.py, which reads the workflow's steps."""
-    spec = importlib.util.spec_from_file_location(
-        "ci_gates", ROOT / "scripts" / "test_ci_gate_validation.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def running(pid):
     """Whether `pid` is a process that has not ended (a zombie has)."""
     try:
@@ -1372,7 +1361,7 @@ class StepCancellation(Fixture):
 
     def setUp(self):
         super().setUp()
-        self.jobs = gates().qualification_jobs()
+        self.jobs = fixtures.jobs(ROOT / ".github" / "workflows" / "fuzz-qualification.yml")
         # A target name of the test's own: its temporary directory on
         # /dev/shm is found and removed by it.
         self.target = f"cancel_probe_{os.getpid()}"
@@ -1396,7 +1385,7 @@ class StepCancellation(Fixture):
         """Run the step, cancel it like the runner once `ready()` holds, and
         return the signal it ended after and the pids it started."""
         script = self.root / "step.sh"
-        script.write_text(gates().job_step_script(self.jobs[job], name))
+        script.write_text(fixtures.run_script(fixtures.step(self.jobs[job], name)))
         log = open(self.root / "step.log", "wb")
         self.addCleanup(log.close)
         process = subprocess.Popen(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script)],

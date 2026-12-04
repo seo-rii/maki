@@ -1,7 +1,6 @@
 """Whole-GCE-reset host oracle and native guest durability contracts."""
 import argparse
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -14,12 +13,7 @@ import types
 import unittest
 from unittest import mock
 
-
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).with_name(filename))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from scripts import fixtures
 
 
 class HostContracts(unittest.TestCase):
@@ -29,7 +23,7 @@ class HostContracts(unittest.TestCase):
         umask = os.umask(0o077)
         os.umask(umask)
         self.addCleanup(os.umask, umask)
-        self.host = load("gcp_reset_host", "gcp-reset-validation.py")
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_reset_host")
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = pathlib.Path(self.directory.name)
@@ -563,7 +557,7 @@ class ResourceIdentityContracts(unittest.TestCase):
     """Resource descriptions must identify the disk actually attached to the VM."""
 
     def setUp(self):
-        self.host = load("gcp_resource_identity", "gcp-reset-validation.py")
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_resource_identity")
         self.args = types.SimpleNamespace(
             gcloud="never-run-gcloud", project="test-project", zone="test-zone-a",
             instance="fixture", data_disk="expected-disk",
@@ -715,7 +709,7 @@ class ResourceIdentityContracts(unittest.TestCase):
 
 class ResourceDeadlineContracts(unittest.TestCase):
     def setUp(self):
-        self.host = load("gcp_resource_deadline", "gcp-reset-validation.py")
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_resource_deadline")
         self.args = types.SimpleNamespace(
             gcloud="fixture-gcloud", project="fixture-project", zone="fixture-zone",
             instance="fixture-instance", data_disk="fixture-data",
@@ -839,8 +833,8 @@ class ResourceDeadlineContracts(unittest.TestCase):
 
 class GuestContracts(unittest.TestCase):
     def setUp(self):
-        self.guest = load("gcp_reset_guest", "gcp-reset-guest.py")
-        self.host = load("gcp_reset_host_guest_test", "gcp-reset-validation.py")
+        self.guest = fixtures.load_script("gcp-reset-guest.py", "gcp_reset_guest")
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_reset_host_guest_test")
 
     def test_final_shutdown_checks_status_unload_errors_and_forced_kill(self):
         for label, status, log_data, error in (
