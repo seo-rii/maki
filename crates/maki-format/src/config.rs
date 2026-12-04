@@ -70,6 +70,12 @@ const REQUIRED_TOP_LEVEL: [(&str, &str); 4] = [
 /// The only `config_schema_version` this release reads.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+/// The largest byte limit `[limits]` accepts: the per-acquisition ceiling
+/// of maki-crypto's admission (`maki_crypto::flow::MAX_ADMISSION_BYTES`),
+/// repeated here because the crates do not depend on each other;
+/// maki-nbdkit's `review_admission_ceiling.rs` checks that the two agree.
+pub const MAX_ADMISSION_BYTES: u64 = (u32::MAX >> 1) as u64;
+
 /// Parse a volume configuration.
 ///
 /// An integer `config_schema_version` other than [`CONFIG_SCHEMA_VERSION`]
@@ -2616,7 +2622,7 @@ impl VolumeConfig {
         // budgets also retain DualSemaphore's per-acquire ceiling.
         let max_permits = tokio::sync::Semaphore::MAX_PERMITS as u64;
         let count_capacity = max_permits;
-        let byte_capacity = max_permits.min(u64::from(u32::MAX >> 1));
+        let byte_capacity = max_permits.min(MAX_ADMISSION_BYTES);
         for (name, value, capacity) in [
             (
                 "limits.max_active_callbacks",
