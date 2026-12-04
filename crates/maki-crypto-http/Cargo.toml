@@ -30,6 +30,7 @@ base64.workspace = true
 zeroize.workspace = true
 bytes.workspace = true
 hyper = { version = "=1.11.1", default-features = false }
+tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -43,7 +44,6 @@ tempfile.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
 log = "0.4"
-tracing.workspace = true
 
 # O_NONBLOCK so a FIFO at a configured TLS path cannot hang attach.
 [target.'cfg(unix)'.dependencies]
