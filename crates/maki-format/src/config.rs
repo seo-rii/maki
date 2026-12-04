@@ -1,11 +1,22 @@
-//! Volume configuration schema (SPEC §57), TOML-backed.
+//! Volume configuration schema (SPEC §57), TOML-backed, and its validation.
 //!
-//! Rules enforced here:
-//! - unknown fields are rejected everywhere (typo safety, and the reason an
-//!   inline `token = "…"` cannot even parse),
-//! - secrets are never accepted as literals in sensitive headers — they must
-//!   be `{ source = "credential", name = "…" }` references (SPEC §9),
-//! - human-friendly sizes ("128MiB"), durations ("150us"), rates ("1/s").
+//! - [`parse_config`] reads the typed schema. Unknown fields are rejected
+//!   everywhere (typo safety, and the reason an inline `token = "…"` cannot
+//!   even parse); sizes ("128MiB"), durations ("150us") and rates ("1/s")
+//!   are human-friendly; parse errors never echo the document.
+//! - [`VolumeConfig::validate`] checks what the schema cannot: the volume
+//!   name and geometry, the backing root and rollback witness, literal
+//!   secrets in sensitive headers and metadata (they must be credential
+//!   references, SPEC §9), every runtime setting, each provider's required
+//!   and forbidden sections with their endpoints, TLS material and wire-size
+//!   bounds (`transport_size`), and conflicts between the socket, key,
+//!   backing and witness paths. It reads the host (TLS files, symlinks in
+//!   path ancestors); [`VolumeConfig::validate_document`] applies the same
+//!   rules to the document alone.
+//! - [`VolumeConfig::warnings`] reports accepted settings that are likely
+//!   mistakes.
+//! - The HTTP request mappings (`http_mapping`) and gRPC method paths
+//!   (`grpc_method_path`) have modules of their own.
 
 mod grpc_method_path;
 mod http_mapping;
@@ -216,7 +227,11 @@ impl FromStr for MakiDuration {
             "us" => Duration::from_micros(value),
             "ms" => Duration::from_millis(value),
             "s" => Duration::from_secs(value),
-            "m" => Duration::from_secs(value.checked_mul(60).ok_or("overflow")?),
+            "m" => Duration::from_secs(
+                value
+                    .checked_mul(60)
+                    .ok_or_else(|| format!("duration {s:?}: overflow"))?,
+            ),
             other => return Err(format!("duration {s:?}: unknown unit {other:?}")),
         };
         Ok(MakiDuration(dur))
@@ -313,6 +328,16 @@ pub enum AvailabilityPolicy {
     BoundedError,
 }
 
+impl AvailabilityPolicy {
+    /// The policy as `availability_policy` spells it in the configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AvailabilityPolicy::Stall => "stall",
+            AvailabilityPolicy::BoundedError => "bounded-error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CryptoSection {
@@ -356,13 +381,6 @@ impl CryptoSection {
                 "maki-random-prefix-v1:{}:{}",
                 self.random_prefix_bytes, self.crypto_compatibility_id
             )
-        }
-    }
-
-    pub fn availability_policy_default(&self) -> &'static str {
-        match self.availability_policy {
-            AvailabilityPolicy::Stall => "stall",
-            AvailabilityPolicy::BoundedError => "bounded-error",
         }
     }
 }
@@ -526,6 +544,10 @@ pub struct TlsConfig {
     pub client_cert_file: Option<String>,
     #[serde(default)]
     pub client_key: Option<CredentialRef>,
+    /// Always refused by validation, which names the endpoint url as the
+    /// place for the certificate's name: the key stays in the schema so that
+    /// a configuration setting it gets that message instead of an unknown-key
+    /// parse error (review M-015).
     #[serde(default)]
     pub server_name: Option<String>,
 }
@@ -1326,12 +1348,139 @@ impl VolumeConfig {
             })
     }
 
+    /// Check everything the schema cannot express, on this host: TLS files
+    /// must be readable regular files, and the socket, key, backing and
+    /// witness paths are compared with symlinks in their existing ancestors
+    /// resolved. The daemon and every `maki` command that reads a
+    /// configuration run this, so a file only another user can read, or a
+    /// path that resolves differently later, can give them different
+    /// verdicts.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_on(HostView::Live)
+    }
+
+    /// [`Self::validate`] without consulting the host: the same rules, with
+    /// the paths compared as written and the TLS files checked only for
+    /// absolute paths. Its verdict depends on the document alone (the fuzz
+    /// target and schema tests use it). It can differ from
+    /// [`Self::validate`] wherever the host decides: a TLS file that is not
+    /// readable, or a symlink or `..` that makes two written paths meet or
+    /// part. Anything that is about to use the configuration calls
+    /// [`Self::validate`].
+    pub fn validate_document(&self) -> Result<(), ConfigError> {
+        self.validate_on(HostView::Lexical)
+    }
+
+    fn validate_on(&self, host: HostView) -> Result<(), ConfigError> {
         if self.config_schema_version != CONFIG_SCHEMA_VERSION {
             return Err(unsupported_schema_version(
                 self.config_schema_version.into(),
             ));
         }
+        self.validate_volume_name()?;
+        if !KNOWN_PROVIDERS.contains(&self.crypto.provider.as_str()) {
+            return Err(invalid(format!(
+                "unknown crypto provider {:?}",
+                self.crypto.provider
+            )));
+        }
+        self.validate_backing(host)?;
+        if self.crypto.random_prefix_bytes != 0
+            && (!(16..=256).contains(&self.crypto.random_prefix_bytes)
+                || !self.crypto.random_prefix_bytes.is_multiple_of(16))
+        {
+            return Err(invalid(format!(
+                "crypto.random_prefix_bytes {} must be 0 or a multiple of 16 in 16..=256",
+                self.crypto.random_prefix_bytes
+            )));
+        }
+        if self
+            .crypto
+            .crypto_compatibility_id
+            .starts_with("maki-random-prefix-v1:")
+        {
+            return Err(invalid(
+                "crypto_compatibility_id uses the reserved maki-random-prefix-v1: namespace",
+            ));
+        }
+        let provider_plaintext_size = self.provider_plaintext_size()?;
+
+        // These strings are stored in fixed superblock fields.
+        let max = crate::superblock::MAX_STR;
+        let effective_compatibility_id = self.crypto.effective_compatibility_id();
+        if effective_compatibility_id.len() > max {
+            return Err(invalid(format!(
+                "effective crypto_compatibility_id exceeds {max} bytes"
+            )));
+        }
+        if let Some(key) = &self.crypto.key {
+            if key.name.len() > max {
+                return Err(invalid(format!("crypto key name exceeds {max} bytes")));
+            }
+        }
+        self.geometry().map_err(|e| invalid(e.to_string()))?;
+        // Validate credential names before using file references in layout checks.
+        self.validate_credential_sources()?;
+        self.validate_settings(host)?;
+        self.validate_provider_sections(host)?;
+        if !self
+            .crypto
+            .capabilities
+            .supported_plaintext_sizes
+            .contains(&provider_plaintext_size)
+        {
+            return Err(invalid(format!(
+                "provider plaintext size {provider_plaintext_size} not in supported_plaintext_sizes"
+            )));
+        }
+        if self.crypto.capabilities.max_ciphertext_size < provider_plaintext_size {
+            return Err(invalid(format!(
+                "max_ciphertext_size {} must be at least provider plaintext size {provider_plaintext_size}",
+                self.crypto.capabilities.max_ciphertext_size
+            )));
+        }
+        let local_min_ciphertext = match self.crypto.provider.as_str() {
+            "local-aes-gcm-siv" => provider_plaintext_size.checked_add(28).ok_or_else(|| {
+                invalid("provider plaintext size plus local AES-GCM-SIV overhead overflows u32")
+            })?,
+            "local-aes-xts" => provider_plaintext_size,
+            _ => 0,
+        };
+        if self.crypto.capabilities.max_ciphertext_size < local_min_ciphertext {
+            return Err(invalid(format!(
+                "max_ciphertext_size {} must be at least {local_min_ciphertext} for provider {:?}",
+                self.crypto.capabilities.max_ciphertext_size, self.crypto.provider
+            )));
+        }
+        for s in [
+            &self.crypto.capabilities.integrity,
+            &self.crypto.capabilities.context_binding,
+            &self.crypto.capabilities.replay_protection,
+        ] {
+            if !["none", "contractual", "verified"].contains(&s.as_str()) {
+                return Err(invalid(format!(
+                    "capability level {s:?} must be none|contractual|verified"
+                )));
+            }
+        }
+        if self.crypto.availability_policy == AvailabilityPolicy::BoundedError
+            && self.crypto.max_operation_time.is_none()
+        {
+            return Err(invalid(
+                "availability_policy = \"bounded-error\" requires max_operation_time",
+            ));
+        }
+        if self.nbd.connections != 1 {
+            return Err(invalid(
+                "nbd.connections must be 1 (multi-connection is disabled)",
+            ));
+        }
+        self.validate_literal_secrets()?;
+        Ok(())
+    }
+
+    /// The volume name, which names the runtime directories and sockets.
+    fn validate_volume_name(&self) -> Result<(), ConfigError> {
         if self.volume.name.len() > MAX_VOLUME_NAME_BYTES {
             return Err(invalid(format!(
                 "volume name must be at most {MAX_VOLUME_NAME_BYTES} ASCII bytes (got {})",
@@ -1351,12 +1500,11 @@ impl VolumeConfig {
                 self.volume.name
             )));
         }
-        if !KNOWN_PROVIDERS.contains(&self.crypto.provider.as_str()) {
-            return Err(invalid(format!(
-                "unknown crypto provider {:?}",
-                self.crypto.provider
-            )));
-        }
+        Ok(())
+    }
+
+    /// The backing root and the rollback protection's witness.
+    fn validate_backing(&self, host: HostView) -> Result<(), ConfigError> {
         // The backing root is resolved by whoever starts the daemon: a
         // relative path would land wherever nbdkit's working directory is
         // (SPEC §8 places volumes under /var/lib/maki/<volume>).
@@ -1457,8 +1605,8 @@ impl VolumeConfig {
                         "backing.rollback_protection.witness_root {witness:?} must be an absolute path without NUL"
                     )));
                 }
-                let root_path = resolved_config_path(std::path::Path::new(root));
-                let witness_path = resolved_config_path(std::path::Path::new(witness));
+                let root_path = host.resolve(std::path::Path::new(root));
+                let witness_path = host.resolve(std::path::Path::new(witness));
                 if root_path == witness_path {
                     return Err(invalid(
                         "rollback witness and backing root must be distinct",
@@ -1496,96 +1644,12 @@ impl VolumeConfig {
                 )));
             }
         }
-        if self.crypto.random_prefix_bytes != 0
-            && (!(16..=256).contains(&self.crypto.random_prefix_bytes)
-                || !self.crypto.random_prefix_bytes.is_multiple_of(16))
-        {
-            return Err(invalid(format!(
-                "crypto.random_prefix_bytes {} must be 0 or a multiple of 16 in 16..=256",
-                self.crypto.random_prefix_bytes
-            )));
-        }
-        if self
-            .crypto
-            .crypto_compatibility_id
-            .starts_with("maki-random-prefix-v1:")
-        {
-            return Err(invalid(
-                "crypto_compatibility_id uses the reserved maki-random-prefix-v1: namespace",
-            ));
-        }
-        let provider_plaintext_size = self.provider_plaintext_size()?;
+        Ok(())
+    }
 
-        // These strings are stored in fixed superblock fields.
-        let max = crate::superblock::MAX_STR;
-        let effective_compatibility_id = self.crypto.effective_compatibility_id();
-        if effective_compatibility_id.len() > max {
-            return Err(invalid(format!(
-                "effective crypto_compatibility_id exceeds {max} bytes"
-            )));
-        }
-        if let Some(key) = &self.crypto.key {
-            if key.name.len() > max {
-                return Err(invalid(format!("crypto key name exceeds {max} bytes")));
-            }
-        }
-        self.geometry().map_err(|e| invalid(e.to_string()))?;
-        // Validate credential names before using file references in layout checks.
-        self.validate_credential_sources()?;
-        self.validate_settings()?;
-        self.validate_provider_sections()?;
-        if !self
-            .crypto
-            .capabilities
-            .supported_plaintext_sizes
-            .contains(&provider_plaintext_size)
-        {
-            return Err(invalid(format!(
-                "provider plaintext size {provider_plaintext_size} not in supported_plaintext_sizes"
-            )));
-        }
-        if self.crypto.capabilities.max_ciphertext_size < provider_plaintext_size {
-            return Err(invalid(format!(
-                "max_ciphertext_size {} must be at least provider plaintext size {provider_plaintext_size}",
-                self.crypto.capabilities.max_ciphertext_size
-            )));
-        }
-        let local_min_ciphertext = match self.crypto.provider.as_str() {
-            "local-aes-gcm-siv" => provider_plaintext_size.checked_add(28).ok_or_else(|| {
-                invalid("provider plaintext size plus local AES-GCM-SIV overhead overflows u32")
-            })?,
-            "local-aes-xts" => provider_plaintext_size,
-            _ => 0,
-        };
-        if self.crypto.capabilities.max_ciphertext_size < local_min_ciphertext {
-            return Err(invalid(format!(
-                "max_ciphertext_size {} must be at least {local_min_ciphertext} for provider {:?}",
-                self.crypto.capabilities.max_ciphertext_size, self.crypto.provider
-            )));
-        }
-        for s in [
-            &self.crypto.capabilities.integrity,
-            &self.crypto.capabilities.context_binding,
-            &self.crypto.capabilities.replay_protection,
-        ] {
-            if !["none", "contractual", "verified"].contains(&s.as_str()) {
-                return Err(invalid(format!(
-                    "capability level {s:?} must be none|contractual|verified"
-                )));
-            }
-        }
-        if self.crypto.availability_policy == AvailabilityPolicy::BoundedError
-            && self.crypto.max_operation_time.is_none()
-        {
-            return Err(invalid(
-                "availability_policy = \"bounded-error\" requires max_operation_time",
-            ));
-        }
-        if self.nbd.connections != 1 {
-            return Err(invalid(
-                "nbd.connections must be 1 (multi-connection is disabled)",
-            ));
-        }
+    /// Header and metadata values, which must never hold a literal secret
+    /// (SPEC §9), and the credential references in their place.
+    fn validate_literal_secrets(&self) -> Result<(), ConfigError> {
         if self.crypto.provider == "remote-http" {
             if let Some(http) = &self.crypto.http {
                 for (location, op) in [
@@ -1946,7 +2010,8 @@ impl VolumeConfig {
     }
 }
 
-// ---------------------------------------------------------------- settings validation (review M-013/M-015)
+// ---------------------------------------------------------------- validation helpers
+// Paths, endpoint URLs, gRPC metadata keys, TLS material and HTTP operations.
 
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(message.into())
@@ -1960,6 +2025,27 @@ fn located(location: &str) -> impl FnOnce(ConfigError) -> ConfigError + '_ {
     move |error| match error {
         ConfigError::Invalid(message) => ConfigError::Invalid(format!("{location}: {message}")),
         parse => parse,
+    }
+}
+
+/// Whether validation consults the host it runs on.
+#[derive(Debug, Clone, Copy)]
+enum HostView {
+    /// Resolve symlinks in the paths' existing ancestors and check that the
+    /// TLS files are readable ([`VolumeConfig::validate`]).
+    Live,
+    /// Compare paths as written and read no file
+    /// ([`VolumeConfig::validate_document`]).
+    Lexical,
+}
+
+impl HostView {
+    /// A path in the form the conflict checks compare.
+    fn resolve(self, path: &std::path::Path) -> std::path::PathBuf {
+        match self {
+            HostView::Live => resolved_config_path(path),
+            HostView::Lexical => path.to_owned(),
+        }
     }
 }
 
@@ -2271,7 +2357,7 @@ fn validate_endpoints(
 /// and validation admits.
 pub const MAX_TLS_FILE_BYTES: u64 = 1 << 20;
 
-fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
+fn validate_tls(section: &str, tls: &TlsConfig, host: HostView) -> Result<(), ConfigError> {
     if tls.server_name.is_some() {
         return Err(invalid(format!(
             "[crypto.{section}.tls] server_name is not supported; put the certificate's name \
@@ -2289,6 +2375,9 @@ fn validate_tls(section: &str, tls: &TlsConfig) -> Result<(), ConfigError> {
                 return Err(invalid(format!(
                     "[crypto.{section}.tls] {field} {path:?} must be an absolute path"
                 )));
+            }
+            if matches!(host, HostView::Lexical) {
+                continue;
             }
             // Check the type before opening: opening a FIFO would block.
             let Some(meta) = std::fs::metadata(path).ok().filter(|meta| meta.is_file()) else {
@@ -2493,53 +2582,97 @@ fn validate_http_op(name: &str, op: &HttpOpConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- settings and provider sections
+// Every runtime setting (review M-013) and each provider's sections (review
+// M-013/M-014/M-015).
+
 impl VolumeConfig {
     /// Cross-field checks for every numeric, duration, and enumerated
     /// setting the runtime consumes (review M-013): a zero count would park
     /// a semaphore forever, a NaN rate would panic in `Duration::from_secs_f64`,
     /// and an inverted range would silently disable a bound.
-    fn validate_settings(&self) -> Result<(), ConfigError> {
+    fn validate_settings(&self, host: HostView) -> Result<(), ConfigError> {
+        self.validate_admission_limits()?;
+        self.validate_retry_settings()?;
+        self.validate_batch()?;
+        let mode = self.crypto.capabilities.mode.as_str();
+        if mode != "declared" {
+            return Err(invalid(format!(
+                "crypto.capabilities.mode {mode:?} is unsupported; use declared (capability discovery is not implemented)"
+            )));
+        }
+        if let Some(t) = &self.crypto.max_operation_time {
+            if t.0.is_zero() {
+                return Err(invalid("crypto.max_operation_time must be positive"));
+            }
+        }
+
+        self.validate_cache()?;
+        self.validate_nbd_io()?;
+        self.validate_runtime_paths(host)?;
+        self.validate_security()?;
+        Ok(())
+    }
+
+    /// The admission limits: positive, and representable by the semaphores
+    /// that enforce them.
+    fn validate_admission_limits(&self) -> Result<(), ConfigError> {
         let l = &self.limits;
-        for (name, value) in [
-            ("limits.max_active_callbacks", l.max_active_callbacks as u64),
+        // Keep both budgets representable by Tokio on this target. Byte
+        // budgets also retain DualSemaphore's per-acquire ceiling.
+        let max_permits = tokio::sync::Semaphore::MAX_PERMITS as u64;
+        let count_capacity = max_permits;
+        let byte_capacity = max_permits.min(MAX_ADMISSION_BYTES);
+        for (name, value, capacity) in [
+            (
+                "limits.max_active_callbacks",
+                l.max_active_callbacks as u64,
+                count_capacity,
+            ),
             (
                 "limits.max_pending_crypto_items",
                 l.max_pending_crypto_items as u64,
+                count_capacity,
             ),
             (
                 "limits.max_crypto_inflight_batches",
                 l.max_crypto_inflight_batches as u64,
+                count_capacity,
             ),
             (
                 "limits.max_inflight_per_endpoint",
                 l.max_inflight_per_endpoint as u64,
+                count_capacity,
             ),
-            ("limits.max_plaintext_bytes", l.max_plaintext_bytes.0),
-            ("limits.max_ciphertext_bytes", l.max_ciphertext_bytes.0),
+            (
+                "limits.max_plaintext_bytes",
+                l.max_plaintext_bytes.0,
+                byte_capacity,
+            ),
+            (
+                "limits.max_ciphertext_bytes",
+                l.max_ciphertext_bytes.0,
+                byte_capacity,
+            ),
             (
                 "limits.max_pending_crypto_bytes",
                 l.max_pending_crypto_bytes.0,
+                byte_capacity,
             ),
             (
                 "limits.max_crypto_inflight_bytes",
                 l.max_crypto_inflight_bytes.0,
+                byte_capacity,
             ),
             (
                 "limits.max_inflight_bytes_per_endpoint",
                 l.max_inflight_bytes_per_endpoint.0,
+                byte_capacity,
             ),
         ] {
             if value == 0 {
                 return Err(invalid(format!("{name} must be positive")));
             }
-            // Keep both budgets representable by Tokio on this target. Byte
-            // budgets also retain DualSemaphore's per-acquire ceiling.
-            let max_permits = tokio::sync::Semaphore::MAX_PERMITS as u64;
-            let capacity = if name.contains("_bytes") {
-                max_permits.min(MAX_ADMISSION_BYTES)
-            } else {
-                max_permits
-            };
             if value > capacity {
                 return Err(invalid(format!(
                     "{name} ({value}) exceeds the admission capacity of {capacity}"
@@ -2551,6 +2684,11 @@ impl VolumeConfig {
                 "limits.max_ciphertext_bytes must be at least limits.max_plaintext_bytes",
             ));
         }
+        Ok(())
+    }
+
+    /// Retry delays, the retry budget and the circuit breaker.
+    fn validate_retry_settings(&self) -> Result<(), ConfigError> {
         let r = &self.crypto.retry;
         if r.strategy != "exponential-full-jitter" {
             return Err(invalid(format!(
@@ -2604,6 +2742,12 @@ impl VolumeConfig {
             ));
         }
 
+        Ok(())
+    }
+
+    /// `[crypto.batch]`, and for a remote provider the budgets that must hold
+    /// a full batch.
+    fn validate_batch(&self) -> Result<(), ConfigError> {
         let bt = &self.crypto.batch;
         let unit = u64::from(self.provider_plaintext_size()?);
         if bt.max_items == 0 {
@@ -2629,18 +2773,11 @@ impl VolumeConfig {
             self.validate_remote_batch_budgets(unit)?;
         }
 
-        let mode = self.crypto.capabilities.mode.as_str();
-        if mode != "declared" {
-            return Err(invalid(format!(
-                "crypto.capabilities.mode {mode:?} is unsupported; use declared (capability discovery is not implemented)"
-            )));
-        }
-        if let Some(t) = &self.crypto.max_operation_time {
-            if t.0.is_zero() {
-                return Err(invalid("crypto.max_operation_time must be positive"));
-            }
-        }
+        Ok(())
+    }
 
+    /// The plaintext cache's budget and lifetime.
+    fn validate_cache(&self) -> Result<(), ConfigError> {
         if self.cache.mode == CacheMode::Read {
             if self.cache.max_bytes.0 == 0 {
                 return Err(invalid(
@@ -2664,6 +2801,11 @@ impl VolumeConfig {
             }
         }
 
+        Ok(())
+    }
+
+    /// The NBD export's thread count and I/O sizes.
+    fn validate_nbd_io(&self) -> Result<(), ConfigError> {
         let n = &self.nbd;
         if !(1..=256).contains(&n.threads) {
             return Err(invalid("nbd.threads must be in 1..=256"));
@@ -2740,6 +2882,13 @@ impl VolumeConfig {
             self.volume.max_virtual_size.0,
         )?;
 
+        Ok(())
+    }
+
+    /// The control and NBD socket paths and the local key file, each of
+    /// which must name a place of its own, apart from the backing root's and
+    /// the local witness's layout; and the control socket's group.
+    fn validate_runtime_paths(&self, host: HostView) -> Result<(), ConfigError> {
         // Socket paths are resolved by nbdkit and the helper against *their*
         // working directories: only an absolute path names one place.
         for (name, socket) in [
@@ -2784,20 +2933,20 @@ impl VolumeConfig {
             .socket
             .clone()
             .unwrap_or_else(|| format!("/run/maki/{}/nbd.sock", self.volume.name));
-        let control = resolved_config_path(control_socket.as_ref());
-        let nbd = resolved_config_path(nbd_socket.as_ref());
+        let control = host.resolve(control_socket.as_ref());
+        let nbd = host.resolve(nbd_socket.as_ref());
         if control.starts_with(&nbd) || nbd.starts_with(&control) {
             return Err(invalid(format!(
                 "control.socket {control_socket:?} and nbd.socket {nbd_socket:?} require separate socket filenames"
             )));
         }
-        let root = resolved_config_path(self.backing.root.as_ref());
+        let root = host.resolve(self.backing.root.as_ref());
         let witness = self
             .backing
             .rollback_protection
             .as_ref()
             .filter(|rollback| rollback.remote.is_none())
-            .map(|rollback| resolved_config_path(rollback.witness_root.as_ref()));
+            .map(|rollback| host.resolve(rollback.witness_root.as_ref()));
         // Creation records the local AES key identity before the daemon reads
         // the file. Its path must remain available after backing initialization.
         let key = self
@@ -2811,7 +2960,7 @@ impl VolumeConfig {
                         "local-aes-gcm-siv" | "local-aes-xts"
                     )
             })
-            .map(|key| resolved_config_path(key.name.as_ref()));
+            .map(|key| host.resolve(key.name.as_ref()));
         if key.as_ref().is_some_and(|key| {
             [&control, &nbd]
                 .iter()
@@ -2847,7 +2996,11 @@ impl VolumeConfig {
                 return Err(invalid("control.group must not be empty or contain NUL"));
             }
         }
+        Ok(())
+    }
 
+    /// `[security]`, and the cache's memory locking that depends on it.
+    fn validate_security(&self) -> Result<(), ConfigError> {
         let lock = self.security.memory_lock_mode.as_str();
         if !["secure-buffers", "all", "off"].contains(&lock) {
             return Err(invalid(format!(
@@ -2951,7 +3104,7 @@ impl VolumeConfig {
     /// section the selected provider needs must be present and complete,
     /// sections it cannot use must be absent, endpoints must parse, and a
     /// plaintext transport may only talk to loopback.
-    fn validate_provider_sections(&self) -> Result<(), ConfigError> {
+    fn validate_provider_sections(&self, host: HostView) -> Result<(), ConfigError> {
         let provider = self.crypto.provider.as_str();
         let crypto = &self.crypto;
         let unused = |section: &str, present: bool| -> Result<(), ConfigError> {
@@ -2985,96 +3138,7 @@ impl VolumeConfig {
                 }
                 unused("websocket", crypto.websocket.is_some())?;
                 unused("grpc", crypto.grpc.is_some())?;
-                let http = crypto
-                    .http
-                    .as_ref()
-                    .ok_or_else(|| invalid("provider \"remote-http\" requires [crypto.http]"))?;
-                validate_endpoints("http", &http.endpoint, "http", "https", http.tls.is_some())?;
-                let encrypt = http.encrypt.as_ref().ok_or_else(|| {
-                    invalid("provider \"remote-http\" requires [crypto.http.encrypt]")
-                })?;
-                let decrypt = http.decrypt.as_ref().ok_or_else(|| {
-                    invalid("provider \"remote-http\" requires [crypto.http.decrypt]")
-                })?;
-                validate_http_op("encrypt", encrypt)?;
-                validate_http_op("decrypt", decrypt)?;
-                // A provider can only bind ciphertext to a context it
-                // receives: a declared context binding needs every context
-                // field on the wire, or the attach self-test's probes fail
-                // late with a confusing "decrypts to the original plaintext"
-                // (R3-006). WebSocket and gRPC always send all three, and
-                // the unit index of every item.
-                if crypto.capabilities.context_binding != "none" {
-                    for (name, op) in [("encrypt", encrypt), ("decrypt", decrypt)] {
-                        // Only mappings that reach the wire count: a raw body
-                        // sends the payload alone, item_fields are sent only
-                        // inside a batch (BUG-093), and pointers that would
-                        // replace a counted field were refused above.
-                        let mapping = match op.body.as_ref().filter(|b| b.body_type == "json") {
-                            Some(body) => Some(body.request_mapping(name)?),
-                            None => None,
-                        };
-                        let sent: Vec<HttpFieldSource> = mapping
-                            .iter()
-                            .flat_map(HttpRequestMapping::sent_fields)
-                            .map(|(_, source)| *source)
-                            .collect();
-                        for (required, label) in [
-                            (HttpFieldSource::VolumeId, "volume_id"),
-                            (HttpFieldSource::CompatibilityId, "compatibility_id"),
-                            (HttpFieldSource::FormatVersion, "format_version"),
-                        ] {
-                            if !sent.contains(&required) {
-                                return Err(invalid(format!(
-                                    "[crypto.http.{name}.body]: capabilities.context_binding = \
-                                     {:?} but no field has source = {label:?}; a provider \
-                                     cannot bind ciphertext to a context it never receives",
-                                    crypto.capabilities.context_binding
-                                )));
-                            }
-                        }
-                        // The attach self-test also moves a ciphertext to
-                        // another unit index. Only per-item fields carry it:
-                        // top-level fields of a batch belong to no item.
-                        let unit_per_item = mapping.as_ref().is_some_and(|m| {
-                            m.per_item_fields()
-                                .iter()
-                                .any(|(_, source)| *source == HttpFieldSource::UnitIndex)
-                        });
-                        if !unit_per_item {
-                            return Err(invalid(format!(
-                                "[crypto.http.{name}.body]: capabilities.context_binding = {:?} \
-                                 but no per-item field has source = \"unit_index\" (in fields \
-                                 of a per-item body, in item_fields of a batch); the attach \
-                                 self-test refuses a binding that ignores the unit index",
-                                crypto.capabilities.context_binding
-                            )));
-                        }
-                    }
-                }
-                if let Some(tls) = &http.tls {
-                    validate_tls("http", tls)?;
-                }
-                if let Some(t) = &http.timeout {
-                    if t.0.is_zero() {
-                        return Err(invalid("[crypto.http] timeout must be positive"));
-                    }
-                }
-                let limit = http.response_byte_limit()? as u64;
-                for (name, op, is_encrypt) in
-                    [("encrypt", encrypt, true), ("decrypt", decrypt, false)]
-                {
-                    let encoded = self
-                        .http_response_bound(op, is_encrypt)
-                        .map_err(located(&format!("[crypto.http.{name}.response]")))?;
-                    if encoded > limit {
-                        return Err(invalid(format!(
-                            "[crypto.http] max_response_bytes {limit} cannot carry a full {name} \
-                             response ({encoded} serialized bytes); lower crypto.batch.max_items \
-                             or crypto.batch.max_bytes, or raise max_response_bytes"
-                        )));
-                    }
-                }
+                self.validate_http_provider(host)?;
             }
             "remote-websocket" => {
                 if crypto.key.is_some() {
@@ -3082,26 +3146,7 @@ impl VolumeConfig {
                 }
                 unused("http", crypto.http.is_some())?;
                 unused("grpc", crypto.grpc.is_some())?;
-                let ws = crypto.websocket.as_ref().ok_or_else(|| {
-                    invalid("provider \"remote-websocket\" requires [crypto.websocket]")
-                })?;
-                if let Some(tls) = &ws.tls {
-                    validate_tls("websocket", tls)?;
-                }
-                validate_endpoints("websocket", &ws.endpoint, "ws", "wss", ws.tls.is_some())?;
-                if ws.timeout.is_some_and(|t| t.0.is_zero()) {
-                    return Err(invalid("[crypto.websocket] timeout must be positive"));
-                }
-                let frame = ws.frame_byte_limit()? as u64;
-                let encoded = self.websocket_frame_bound()?;
-                if encoded > frame {
-                    return Err(invalid(format!(
-                        "[crypto.websocket] max_frame_bytes {frame} cannot carry a full \
-                         crypto batch ({encoded} serialized bytes); lower \
-                         crypto.batch.max_items or crypto.batch.max_bytes, or raise \
-                         max_frame_bytes"
-                    )));
-                }
+                self.validate_websocket_provider(host)?;
             }
             "remote-grpc" => {
                 if crypto.key.is_some() {
@@ -3109,54 +3154,184 @@ impl VolumeConfig {
                 }
                 unused("http", crypto.http.is_some())?;
                 unused("websocket", crypto.websocket.is_some())?;
-                let grpc = crypto
-                    .grpc
-                    .as_ref()
-                    .ok_or_else(|| invalid("provider \"remote-grpc\" requires [crypto.grpc]"))?;
-                if let Some(tls) = &grpc.tls {
-                    validate_tls("grpc", tls)?;
-                }
-                validate_endpoints("grpc", &grpc.endpoint, "http", "https", grpc.tls.is_some())?;
-                for (field, path) in [
-                    (
-                        "encrypt_path",
-                        grpc.encrypt_path
-                            .as_deref()
-                            .unwrap_or(DEFAULT_GRPC_ENCRYPT_PATH),
-                    ),
-                    (
-                        "decrypt_path",
-                        grpc.decrypt_path
-                            .as_deref()
-                            .unwrap_or(DEFAULT_GRPC_DECRYPT_PATH),
-                    ),
+                self.validate_grpc_provider(host)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `[crypto.http]` for the `remote-http` provider.
+    fn validate_http_provider(&self, host: HostView) -> Result<(), ConfigError> {
+        let crypto = &self.crypto;
+        let http = crypto
+            .http
+            .as_ref()
+            .ok_or_else(|| invalid("provider \"remote-http\" requires [crypto.http]"))?;
+        validate_endpoints("http", &http.endpoint, "http", "https", http.tls.is_some())?;
+        let encrypt = http
+            .encrypt
+            .as_ref()
+            .ok_or_else(|| invalid("provider \"remote-http\" requires [crypto.http.encrypt]"))?;
+        let decrypt = http
+            .decrypt
+            .as_ref()
+            .ok_or_else(|| invalid("provider \"remote-http\" requires [crypto.http.decrypt]"))?;
+        validate_http_op("encrypt", encrypt)?;
+        validate_http_op("decrypt", decrypt)?;
+        // A provider can only bind ciphertext to a context it
+        // receives: a declared context binding needs every context
+        // field on the wire, or the attach self-test's probes fail
+        // late with a confusing "decrypts to the original plaintext"
+        // (R3-006). WebSocket and gRPC always send all three, and
+        // the unit index of every item.
+        if crypto.capabilities.context_binding != "none" {
+            for (name, op) in [("encrypt", encrypt), ("decrypt", decrypt)] {
+                // Only mappings that reach the wire count: a raw body
+                // sends the payload alone, item_fields are sent only
+                // inside a batch (BUG-093), and pointers that would
+                // replace a counted field were refused above.
+                let mapping = match op.body.as_ref().filter(|b| b.body_type == "json") {
+                    Some(body) => Some(body.request_mapping(name)?),
+                    None => None,
+                };
+                let sent: Vec<HttpFieldSource> = mapping
+                    .iter()
+                    .flat_map(HttpRequestMapping::sent_fields)
+                    .map(|(_, source)| *source)
+                    .collect();
+                for (required, label) in [
+                    (HttpFieldSource::VolumeId, "volume_id"),
+                    (HttpFieldSource::CompatibilityId, "compatibility_id"),
+                    (HttpFieldSource::FormatVersion, "format_version"),
                 ] {
-                    for endpoint in &grpc.endpoint {
-                        grpc_request_path(&endpoint.url, path)
-                            .map_err(|reason| invalid(format!("[crypto.grpc] {field} {reason}")))?;
+                    if !sent.contains(&required) {
+                        return Err(invalid(format!(
+                            "[crypto.http.{name}.body]: capabilities.context_binding = \
+                             {:?} but no field has source = {label:?}; a provider \
+                             cannot bind ciphertext to a context it never receives",
+                            crypto.capabilities.context_binding
+                        )));
                     }
                 }
-                if grpc.timeout.is_some_and(|t| t.0.is_zero()) {
-                    return Err(invalid("[crypto.grpc] timeout must be positive"));
-                }
-                check_grpc_metadata_keys(grpc.metadata.keys().map(String::as_str))
-                    .map_err(located("[crypto.grpc.metadata]"))?;
-                for value in grpc.metadata.values() {
-                    if let HeaderValue::Credential(c) = value {
-                        validate_credential(c).map_err(located("[crypto.grpc.metadata]"))?;
-                    }
-                }
-                let message = grpc.message_byte_limit()? as u64;
-                let wire = self.grpc_message_bound()?;
-                if wire > message {
+                // The attach self-test also moves a ciphertext to
+                // another unit index. Only per-item fields carry it:
+                // top-level fields of a batch belong to no item.
+                let unit_per_item = mapping.as_ref().is_some_and(|m| {
+                    m.per_item_fields()
+                        .iter()
+                        .any(|(_, source)| *source == HttpFieldSource::UnitIndex)
+                });
+                if !unit_per_item {
                     return Err(invalid(format!(
-                        "[crypto.grpc] max_message_bytes {message} cannot carry a full \
-                         crypto batch ({wire} serialized bytes); lower crypto.batch.max_items or \
-                         crypto.batch.max_bytes, or raise max_message_bytes"
+                        "[crypto.http.{name}.body]: capabilities.context_binding = {:?} \
+                         but no per-item field has source = \"unit_index\" (in fields \
+                         of a per-item body, in item_fields of a batch); the attach \
+                         self-test refuses a binding that ignores the unit index",
+                        crypto.capabilities.context_binding
                     )));
                 }
             }
-            _ => {}
+        }
+        if let Some(tls) = &http.tls {
+            validate_tls("http", tls, host)?;
+        }
+        if let Some(t) = &http.timeout {
+            if t.0.is_zero() {
+                return Err(invalid("[crypto.http] timeout must be positive"));
+            }
+        }
+        let limit = http.response_byte_limit()? as u64;
+        for (name, op, is_encrypt) in [("encrypt", encrypt, true), ("decrypt", decrypt, false)] {
+            let encoded = self
+                .http_response_bound(op, is_encrypt)
+                .map_err(located(&format!("[crypto.http.{name}.response]")))?;
+            if encoded > limit {
+                return Err(invalid(format!(
+                    "[crypto.http] max_response_bytes {limit} cannot carry a full {name} \
+                     response ({encoded} serialized bytes); lower crypto.batch.max_items \
+                     or crypto.batch.max_bytes, or raise max_response_bytes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `[crypto.websocket]` for the `remote-websocket` provider.
+    fn validate_websocket_provider(&self, host: HostView) -> Result<(), ConfigError> {
+        let crypto = &self.crypto;
+        let ws = crypto
+            .websocket
+            .as_ref()
+            .ok_or_else(|| invalid("provider \"remote-websocket\" requires [crypto.websocket]"))?;
+        if let Some(tls) = &ws.tls {
+            validate_tls("websocket", tls, host)?;
+        }
+        validate_endpoints("websocket", &ws.endpoint, "ws", "wss", ws.tls.is_some())?;
+        if ws.timeout.is_some_and(|t| t.0.is_zero()) {
+            return Err(invalid("[crypto.websocket] timeout must be positive"));
+        }
+        let frame = ws.frame_byte_limit()? as u64;
+        let encoded = self.websocket_frame_bound()?;
+        if encoded > frame {
+            return Err(invalid(format!(
+                "[crypto.websocket] max_frame_bytes {frame} cannot carry a full \
+                 crypto batch ({encoded} serialized bytes); lower \
+                 crypto.batch.max_items or crypto.batch.max_bytes, or raise \
+                 max_frame_bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `[crypto.grpc]` for the `remote-grpc` provider.
+    fn validate_grpc_provider(&self, host: HostView) -> Result<(), ConfigError> {
+        let crypto = &self.crypto;
+        let grpc = crypto
+            .grpc
+            .as_ref()
+            .ok_or_else(|| invalid("provider \"remote-grpc\" requires [crypto.grpc]"))?;
+        if let Some(tls) = &grpc.tls {
+            validate_tls("grpc", tls, host)?;
+        }
+        validate_endpoints("grpc", &grpc.endpoint, "http", "https", grpc.tls.is_some())?;
+        for (field, path) in [
+            (
+                "encrypt_path",
+                grpc.encrypt_path
+                    .as_deref()
+                    .unwrap_or(DEFAULT_GRPC_ENCRYPT_PATH),
+            ),
+            (
+                "decrypt_path",
+                grpc.decrypt_path
+                    .as_deref()
+                    .unwrap_or(DEFAULT_GRPC_DECRYPT_PATH),
+            ),
+        ] {
+            for endpoint in &grpc.endpoint {
+                grpc_request_path(&endpoint.url, path)
+                    .map_err(|reason| invalid(format!("[crypto.grpc] {field} {reason}")))?;
+            }
+        }
+        if grpc.timeout.is_some_and(|t| t.0.is_zero()) {
+            return Err(invalid("[crypto.grpc] timeout must be positive"));
+        }
+        check_grpc_metadata_keys(grpc.metadata.keys().map(String::as_str))
+            .map_err(located("[crypto.grpc.metadata]"))?;
+        for value in grpc.metadata.values() {
+            if let HeaderValue::Credential(c) = value {
+                validate_credential(c).map_err(located("[crypto.grpc.metadata]"))?;
+            }
+        }
+        let message = grpc.message_byte_limit()? as u64;
+        let wire = self.grpc_message_bound()?;
+        if wire > message {
+            return Err(invalid(format!(
+                "[crypto.grpc] max_message_bytes {message} cannot carry a full \
+                 crypto batch ({wire} serialized bytes); lower crypto.batch.max_items or \
+                 crypto.batch.max_bytes, or raise max_message_bytes"
+            )));
         }
         Ok(())
     }

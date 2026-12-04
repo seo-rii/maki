@@ -1006,7 +1006,7 @@ impl CryptoProvider for BatchScheduler {
         let max_items = (self.encrypt.max_admit_items as u64)
             .min(self.decrypt.max_admit_logical_bytes / decrypt_unit)
             .min(self.decrypt.admission.max_bytes() / u64::from(caps.max_ciphertext_size.max(1)));
-        caps.batch.max_items = u64::from(caps.batch.max_items).min(max_items) as u32;
+        caps.batch.max_items = u64::from(caps.batch.effective_max_items()).min(max_items) as u32;
         caps.batch.max_bytes = caps
             .batch
             .max_bytes

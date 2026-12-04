@@ -492,9 +492,9 @@ replay_protection = "none"
 "#;
 
 /// A transport's TLS section (`transport` is `http`, `websocket` or
-/// `grpc`) holding `fields`. Validation opens a configured CA or certificate
-/// file, so a valid seed names none (the section is optional) and the TLS
-/// seeds are refused by rules that do not depend on the host's files.
+/// `grpc`) holding `fields`. The target validates the document alone
+/// (`validate_document`), which opens no CA or certificate file; the TLS
+/// seeds are refused by rules about the text.
 fn tls(transport: &str, fields: &str) -> String {
     format!("\n[crypto.{transport}.tls]\n{fields}")
 }

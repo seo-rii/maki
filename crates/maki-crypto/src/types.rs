@@ -68,12 +68,29 @@ impl Capability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchCapability {
     pub supported: bool,
-    /// Maximum items per batch (1 if batching unsupported).
+    /// Maximum items per batch as the provider declares it. Consumers read
+    /// the limit through [`BatchCapability::effective_max_items`], which is
+    /// 1 when batching is unsupported.
     pub max_items: u32,
     /// Maximum total plaintext bytes per batch, in both directions: a decrypt
     /// batch counts each item as the plaintext unit size it decrypts to, not
     /// its ciphertext length (see the contract on `CryptoProvider`).
     pub max_bytes: u64,
+}
+
+impl BatchCapability {
+    /// The most items one call may carry: `max_items` when batching is
+    /// supported, and at most one when it is not, whatever `max_items` says.
+    /// Every consumer that splits work into calls reads the limit through
+    /// this, so the attach probes send the shapes the volume sends. A zero
+    /// limit stays zero, for the consumers that refuse it.
+    pub fn effective_max_items(&self) -> u32 {
+        if self.supported {
+            self.max_items
+        } else {
+            self.max_items.min(1)
+        }
+    }
 }
 
 impl Default for BatchCapability {

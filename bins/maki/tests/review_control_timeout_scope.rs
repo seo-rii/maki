@@ -3,7 +3,8 @@
 //! `maki check` accepted it and silently ignored it (a volume was created),
 //! and `maki check <config> --timeout 0` failed on the value of an option
 //! the command never uses. Commands without a control round trip refuse it
-//! as misuse (status 2, usage on stderr), before doing anything.
+//! as misuse (status 2, usage on stderr), before doing anything, and say
+//! why: the usage alone did not name the refused option.
 
 #[path = "support/volume_config.rs"]
 mod volume_config;
@@ -77,6 +78,13 @@ fn commands_without_a_control_round_trip_refuse_timeout() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with(
+                "error: --timeout applies only to the control commands \
+                 (status, metrics, checkpoint, drain, reload)\n"
+            ),
+            "{args:?}: {stderr}"
+        );
         assert!(
             out.stdout.is_empty(),
             "{args:?} ran: {}",
