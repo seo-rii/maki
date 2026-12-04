@@ -450,7 +450,8 @@ GATE_STEP = "phase gates (release)"
 IGNORE_ATTRIBUTE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\((?:[^\]]*[,(\s])?ignore\b)")
 # Ignored tests outside a test target that are not release gates: the
 # subprocess fixture the command tests start (a no-op run on its own).
-NON_GATE_IGNORED = {"crates/maki-privileged/src/command_tests.rs"}
+FIXTURE_PATH = "crates/maki-privileged/src/command_tests.rs"
+FIXTURE_ATTRIBUTE = '#[ignore = "subprocess fixture, invoked explicitly by the command tests"]'
 
 
 def gate_command():
@@ -479,15 +480,18 @@ def ignored_test_targets():
             relative = path.relative_to(ROOT / member).parts
             if relative[0] == "target":
                 continue
-            if not IGNORE_ATTRIBUTE.search(path.read_text(encoding="utf-8")):
-                continue
             name = path.relative_to(ROOT).as_posix()
+            source = path.read_text(encoding="utf-8")
+            if name == FIXTURE_PATH:
+                source = source.replace(FIXTURE_ATTRIBUTE + "\nfn child_fixture()", "", 1)
+            if not IGNORE_ATTRIBUTE.search(source):
+                continue
             if relative[0] == "tests" and len(relative) == 2:
                 found.add(path.stem)
             elif relative[0] == "tests" and (ROOT / member / "tests" / relative[1]
                                              / "main.rs").is_file():
                 found.add(relative[1])
-            elif name not in NON_GATE_IGNORED:
+            else:
                 unmapped.append(name)
     return found, unmapped
 
