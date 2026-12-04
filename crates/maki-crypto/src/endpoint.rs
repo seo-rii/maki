@@ -537,7 +537,7 @@ impl ValidationProvider {
     }
 
     async fn admit(&self, bytes: u64) -> Result<EndpointAdmission, CryptoError> {
-        if !rpc_capacity(&self.global, &self.endpoint.capacity).is_some_and(|max| bytes <= max) {
+        if rpc_capacity(&self.global, &self.endpoint.capacity).is_none_or(|max| bytes > max) {
             // The set's own limit refused the RPC before it was sent.
             return Err(self.failure(
                 "admission",
@@ -1555,8 +1555,7 @@ impl EndpointSet {
         sent: &mut bool,
     ) -> Result<Vec<D::Output>, CryptoError> {
         let bytes = items.iter().map(|item| item.data_len() as u64).sum();
-        if !rpc_capacity(&self.global, &self.endpoints[0].capacity).is_some_and(|max| bytes <= max)
-        {
+        if rpc_capacity(&self.global, &self.endpoints[0].capacity).is_none_or(|max| bytes > max) {
             return Err(CryptoError::NonRetryableRequest(
                 "request exceeds global or endpoint admission capacity".into(),
             ));
