@@ -9,6 +9,9 @@
 //!   see the module's documented rename persistence assumption),
 //! - [`fake_provider::FakeCryptoProvider`] — deterministic, integrity-checking
 //!   crypto fake with fault/misbehavior injection,
+//! - [`intercept::InterceptBacking`] — a backing that forwards every method
+//!   to the one it wraps and runs a test's hook before each file operation
+//!   (gates, delays, read faults the crash model's fault hook cannot give),
 //! - [`clock::ManualClock`] — manually advanced `Clock`,
 //! - [`sched::DeterministicScheduler`] — seeded single-thread interleaving
 //!   executor,
@@ -19,6 +22,7 @@ pub mod crash_backing;
 pub mod failpoints;
 pub mod fake_provider;
 pub mod http_chaos;
+pub mod intercept;
 pub mod model;
 pub mod oracle;
 pub mod sched;

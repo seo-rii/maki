@@ -352,11 +352,7 @@ impl NbdAdapter {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(map_core_error(&e)),
             Err(panic) => {
-                let msg = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic in engine".to_string());
+                let msg = crate::panic_report::caught(panic);
                 log_caught_panic(&CAUGHT_PANICS, Instant::now(), &msg);
                 Err(AdapterError::with_cause(
                     EIO,
