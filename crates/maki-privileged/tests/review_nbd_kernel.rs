@@ -6,17 +6,27 @@
 //! with FUA). A write and an fsync go through the device, and after the
 //! disconnect the device is free again.
 //!
-//! This needs root (the `nbd` family requires `CAP_SYS_ADMIN`), the `nbd`
-//! kernel module and nbdkit. Without any of them the test says what is
-//! missing and is skipped; `MAKI_TEST_REQUIRE_NBD=1`, which CI's root-only
-//! step sets after loading the module, makes that a failure.
+//! These tests change the host's kernel state: they load the `nbd` module
+//! when it is not loaded and connect real `/dev/nbdN` devices. They run only
+//! when `MAKI_TEST_REQUIRE_NBD=1` asks for them, which CI's root-only step
+//! and `scripts/run_root_tests.py` pass on; otherwise each says so and is
+//! skipped, also as root, so an ordinary test run never touches the kernel.
+//! Asked for, they need root (the `nbd` family requires `CAP_SYS_ADMIN`),
+//! the `nbd` module and nbdkit, and a missing one fails.
+//!
+//! On a host where the attach helper has run (`/run/maki-attach` exists),
+//! each test holds the attach lock while it uses devices, as the helper
+//! does, and refuses to run while any volume's attach record is there: the
+//! tests choose devices from sysfs alone, and a recorded device can show no
+//! connection while it is still that volume's. The tests never create that
+//! directory.
 #![cfg(target_os = "linux")]
 
 #[path = "support/nbdkit.rs"]
 mod nbdkit;
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::FileExt;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -54,13 +64,98 @@ fn free_device_from_the_top(below: usize) -> String {
     format!("/dev/nbd{index}")
 }
 
-/// Report what is missing: a skip, or a failure when NBD is required.
-fn missing(what: &str) {
-    assert!(
-        std::env::var_os(REQUIRE).is_none_or(|value| value != "1"),
-        "{REQUIRE}=1, but {what}"
-    );
-    eprintln!("kernel NBD connect skipped: {what} (set {REQUIRE}=1 to fail instead)");
+/// The attach helper's state directory and its lock (`maki_privileged`'s
+/// `BOUND_DEVICE_RECORD_DIR` and `ATTACH_LOCK_FILE`).
+const ATTACH_STATE: &str = "/run/maki-attach";
+const ATTACH_LOCK: &str = "attach.lock";
+
+/// What a test holds while it uses the host's NBD devices: this binary's
+/// turn, and the attach lock where the helper has state on this host.
+struct Kernel {
+    _attach: Option<AttachLock>,
+    _one_at_a_time: std::sync::MutexGuard<'static, ()>,
+}
+
+/// The held attach lock. It unlocks before it closes: a child forked while
+/// it was held (nbdkit) would otherwise keep the lock past the test.
+struct AttachLock(File);
+
+impl Drop for AttachLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Whether `test` may use the kernel's NBD devices, and what it holds while
+/// it does: `None` (with a notice) unless `MAKI_TEST_REQUIRE_NBD=1` asks for
+/// the kernel tests. Asked for, every missing precondition fails.
+fn kernel(test: &str) -> Option<Kernel> {
+    if std::env::var_os(REQUIRE).is_none_or(|value| value != "1") {
+        eprintln!(
+            "{test}: skipped: it loads the nbd kernel module and connects this host's NBD \
+             devices, which only {REQUIRE}=1 allows"
+        );
+        return None;
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        panic!("{REQUIRE}=1, but the nbd netlink family needs root (CAP_SYS_ADMIN)");
+    }
+    if let Err(what) = nbd_module_loaded() {
+        panic!("{REQUIRE}=1, but {what}");
+    }
+    if !nbdkit::available(test) {
+        panic!("{REQUIRE}=1, but nbdkit is not installed");
+    }
+    let one_at_a_time = KERNEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let attach = attach_lock().unwrap_or_else(|what| panic!("{test}: {what}"));
+    Some(Kernel {
+        _attach: attach,
+        _one_at_a_time: one_at_a_time,
+    })
+}
+
+/// The attach lock, where the helper keeps state on this host, once no
+/// volume's attach record is there. Without the directory no helper has run
+/// since boot; one that starts meanwhile is not held off.
+fn attach_lock() -> Result<Option<AttachLock>, String> {
+    let state = Path::new(ATTACH_STATE);
+    match std::fs::symlink_metadata(state) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{ATTACH_STATE} cannot be examined: {error}")),
+        Ok(_) => {}
+    }
+    let path = state.join(ATTACH_LOCK);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
+    let lock = AttachLock(file);
+    let mut records: Vec<String> = std::fs::read_dir(state)
+        .map_err(|error| format!("cannot list {ATTACH_STATE}: {error}"))?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            name.ends_with(".nbd").then_some(name)
+        })
+        .collect();
+    if !records.is_empty() {
+        records.sort();
+        return Err(format!(
+            "{ATTACH_STATE} holds attach records ({}): the kernel NBD tests choose devices from \
+             sysfs alone and could take one that a volume's record still names. Run them on a \
+             host without Maki attachments",
+            records.join(", ")
+        ));
+    }
+    Ok(Some(lock))
 }
 
 fn nbd_module_loaded() -> Result<(), String> {
@@ -117,19 +212,9 @@ impl Drop for Connected {
 
 #[test]
 fn the_helper_connects_and_disconnects_a_kernel_nbd_device() {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return missing("the nbd netlink family needs root (CAP_SYS_ADMIN)");
-    }
-    if let Err(what) = nbd_module_loaded() {
-        return missing(&what);
-    }
-    if !nbdkit::available("the_helper_connects_and_disconnects_a_kernel_nbd_device") {
-        return missing("nbdkit is not installed");
-    }
-    let _one_at_a_time = KERNEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(_kernel) = kernel("the_helper_connects_and_disconnects_a_kernel_nbd_device") else {
+        return;
+    };
     let server = nbdkit::Server::start(&["memory", "64M"]);
     let device = maki_privileged::exec::allocate_nbd_device()
         .unwrap_or_else(|error| panic!("no free NBD device: {error}"));
@@ -208,20 +293,11 @@ fn the_helper_connects_and_disconnects_a_kernel_nbd_device() {
 fn a_provisioning_connection_is_disconnected_only_under_its_own_identifier() {
     use maki_privileged::exec::{connect_raw, disconnect_raw};
 
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return missing("the nbd netlink family needs root (CAP_SYS_ADMIN)");
-    }
-    if let Err(what) = nbd_module_loaded() {
-        return missing(&what);
-    }
-    if !nbdkit::available("a_provisioning_connection_is_disconnected_only_under_its_own_identifier")
-    {
-        return missing("nbdkit is not installed");
-    }
-    let _one_at_a_time = KERNEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(_kernel) =
+        kernel("a_provisioning_connection_is_disconnected_only_under_its_own_identifier")
+    else {
+        return;
+    };
     let server = nbdkit::Server::start(&["memory", "64M"]);
     let device = free_device_from_the_top(0);
     let index: u32 = device.strip_prefix("/dev/nbd").unwrap().parse().unwrap();
@@ -265,19 +341,9 @@ fn a_provisioning_connection_is_disconnected_only_under_its_own_identifier() {
 /// connection it negotiated, and connects once the opener has let go.
 #[test]
 fn a_device_held_open_is_connected_once_it_is_released() {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return missing("the nbd netlink family needs root (CAP_SYS_ADMIN)");
-    }
-    if let Err(what) = nbd_module_loaded() {
-        return missing(&what);
-    }
-    if !nbdkit::available("a_device_held_open_is_connected_once_it_is_released") {
-        return missing("nbdkit is not installed");
-    }
-    let _one_at_a_time = KERNEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(_kernel) = kernel("a_device_held_open_is_connected_once_it_is_released") else {
+        return;
+    };
     let server = nbdkit::Server::start(&["memory", "64M"]);
     let device = free_device_from_the_top(1);
     let index: u32 = device.strip_prefix("/dev/nbd").unwrap().parse().unwrap();

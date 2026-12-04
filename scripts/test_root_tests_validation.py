@@ -27,8 +27,9 @@ STEP = """      - name: root-only tests (Linux)
           MAKI_TEST_REQUIRE_NBD: "1"
         run: python3 -B scripts/run_root_tests.py --open-build-tree --workspace --locked
 """
-# The kernel NBD test runs in the root step only: it skips without root, and
-# with the variable set the unprivileged run would fail it.
+# The kernel NBD test runs in the root step only: it runs only when the
+# variable asks for it, and with the variable set the unprivileged run would
+# fail it.
 NBD_MODULE = """      - name: load the NBD kernel module (Linux)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
 """

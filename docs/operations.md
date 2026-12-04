@@ -947,8 +947,9 @@ metadata again: it checks the identity persisted from attach's report against
 the pins, and the live device-mapper mappings against that identity or the
 post-activation mapping proof. A grow or detach whose current configuration
 omits or changes them is refused before mutation. Omitting the table is
-supported only for compatibility and is outside the production profile. The
-checks do not coordinate host udev or other
+supported only for compatibility and is outside the production profile; such
+an attach warns about it in the journal on every run. The checks do not
+coordinate host udev or other
 privileged processes. See [the support limits](storage-recovery.md#checking-lvm-before-activation)
 before using an existing partition layout or host activation policy.
 
