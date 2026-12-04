@@ -74,7 +74,12 @@ above 1 s, more likely a slipped unit than a choice; and a
 .B crypto.max_operation_time
 that the
 .B stall
-availability policy does not apply.
+availability policy does not apply, or that, under
+.B bounded-error
+with two or more endpoints, is not longer than the transport
+.B timeout
+(twice it for a retry-safe WebSocket provider), which can leave an unanswered
+call no time to fail over.
 A
 .B volume.device_block_size
 above 4096: the kernel NBD device is served only on a host whose page size is

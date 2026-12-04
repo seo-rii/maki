@@ -277,8 +277,11 @@ serves badly passes with a `warning:` line, which `maki volume create` prints
 too and attach logs, each naming its key: an HTTP provider `timeout` under
 600 ms ([remote HTTP mapping](configuration.md#remote-http-mapping)), a remote
 transport `timeout` above 60 s, a remote provider's `crypto.batch.max_wait`
-above 1 s, and a `crypto.max_operation_time` that the `stall` policy does not
-apply ([configuration](configuration.md#crypto)).
+above 1 s, a `crypto.max_operation_time` that the `stall` policy does not
+apply, and, with `bounded-error` and two or more endpoints, one not longer
+than the transport `timeout` (twice it for a `retry_safe` WebSocket provider),
+which can leave an unanswered call no time to fail over
+([configuration](configuration.md#crypto)).
 It also reports HTTP mapping keys that an operation never reads, such as an
 `item_index_path` on a raw response whose unit echo is then not checked.
 `maki-check <root>` reads no configuration and compares none. `maki volume
