@@ -141,7 +141,40 @@ pub fn observe_aligned<T>(alignment: usize, operation: impl FnOnce() -> T) -> (T
     observe_with_alignment(alignment, operation)
 }
 
+/// Reporting a panic is not part of the observed operation: the default hook
+/// formats the message and, with `RUST_BACKTRACE` set, captures and resolves a
+/// backtrace, which allocates more selected buffers than the observer holds.
+/// The hook installed here pauses tracking on the panicking thread while the
+/// previous hook runs. Its allocations that outlive it are not tracked, so
+/// their later release is not inspected either.
+fn pause_tracking_while_panics_are_reported() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let paused = TRACKING
+                .try_with(|cell| {
+                    let mut tracking = cell.get();
+                    let enabled = tracking.enabled;
+                    tracking.enabled = false;
+                    cell.set(tracking);
+                    enabled
+                })
+                .unwrap_or(false);
+            previous(info);
+            if paused {
+                let _ = TRACKING.try_with(|cell| {
+                    let mut tracking = cell.get();
+                    tracking.enabled = true;
+                    cell.set(tracking);
+                });
+            }
+        }));
+    });
+}
+
 fn observe_with_alignment<T>(alignment: usize, operation: impl FnOnce() -> T) -> (T, Inspection) {
+    pause_tracking_while_panics_are_reported();
     TRACKING.with(|cell| {
         assert!(!cell.get().enabled);
         cell.set(Tracking {
@@ -211,5 +244,28 @@ pub fn assert_watched(inspection: Inspection) {
     assert_eq!(
         inspection.watched_wiped_frees, 1,
         "watched allocation was not fully erased: {inspection:?}"
+    );
+}
+
+/// A panic inside an observation runs the panic hook there, and the default
+/// hook's backtrace capture (`RUST_BACKTRACE=1` or `full`) allocates more
+/// selected buffers than the observer can hold. Every test of this binary
+/// that panics or unwinds inside an observation must pass with it too.
+#[test]
+fn observed_regions_pass_with_backtrace_capture() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["panic", "unwind", "--test-threads=1"])
+        .env("RUST_BACKTRACE", "full")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the panicking tests failed with backtraces enabled:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        !stdout.contains("running 0 tests"),
+        "no panicking test was run:\n{stdout}"
     );
 }

@@ -115,7 +115,7 @@
         "src/value/de.rs": "8200de72b3505f390710c6be6d7530121de01997325158dd0cb2b939c5a9fc9b",
         "src/value/ser.rs": "3ecf73694723b97285b27a03e8183db34824fcee27c718fe4d49c7eae444db46",
         "tests/lexical/math.rs": "68a89bd07fb4eff1b86d9533832fba15ae36449d0ec5806f71000aa8900dee4c",
-        "tests/maki_allocator.rs": "4ed253579b7836110e2b3c9859d9c1376be040a5d615fae6153f8cb2dcd1def7",
+        "tests/maki_allocator.rs": "dbd55bbaa3864ed074bde53d4b73becfec527e14d473081cf6bf1e5782a7a9f1",
         "tests/maki_float.rs": "483283fd449a3cf16086ee5c807459b62c9a211c10055bd6bca621e8344544e8",
         "tests/maki_number.rs": "5ea38c10030d35caf532a8b694cef180c6210e7fac9edfd9037b10ca90ca6014",
         "tests/maki_raw.rs": "8fa0f62c3c7461b04f4ab3020628b6a62498e3ffc030d9432d0fb097f07d4de9",
