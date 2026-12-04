@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Client, ClientOptions};
-use maki_backing::remote_witness::{Record, Request, Rpc};
+use maki_backing::remote_witness::{is_final_answer, Record, Request, Rpc};
 
 /// Each call tries every configured frontend at most once, sharing one deadline.
 /// The operation, including its idempotency key and predecessor, stays identical.
@@ -99,17 +99,7 @@ impl Rpc for FailoverClient {
                     self.preferred.store(index, Ordering::Release);
                     return Ok(record);
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::InvalidInput
-                            | io::ErrorKind::InvalidData
-                            | io::ErrorKind::PermissionDenied
-                            | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    return Err(error)
-                }
+                Err(error) if is_final_answer(&error) => return Err(error),
                 Err(error) => last = error,
             }
         }

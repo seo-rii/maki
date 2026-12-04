@@ -7,6 +7,9 @@
 //! swallows that error, so retired namespaces (each a full arena) piled up.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -15,6 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use authority::inspect;
 use maki_backing::remote_gc::OperationGuard;
 use maki_backing::remote_witness::{
     namespace, Action, Descriptor, Phase, Record, Request, Role, Rpc, StateStore,
@@ -265,16 +269,6 @@ fn authority() -> (Arc<LocalRpc>, Arc<LocalRpc>) {
         })
     };
     (make(Role::Writer), make(Role::Admin))
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
 }
 
 #[test]

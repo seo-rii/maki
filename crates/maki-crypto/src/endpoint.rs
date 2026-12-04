@@ -589,7 +589,7 @@ impl CryptoProvider for ValidationProvider {
         let unit_budget = u64::from(largest_plaintext.max(caps.max_ciphertext_size).max(1));
         caps.batch.max_items = caps
             .batch
-            .max_items
+            .effective_max_items()
             .min((byte_budget / unit_budget).max(1).min(u64::from(u32::MAX)) as u32);
         caps.batch.max_bytes = caps.batch.max_bytes.min(byte_budget);
         Ok(caps)
@@ -961,9 +961,7 @@ impl EndpointSet {
                 common.retry_safe &= self.config.retry_safe;
                 common.supported_plaintext_sizes.sort_unstable();
                 common.supported_plaintext_sizes.dedup();
-                if !common.batch.supported {
-                    common.batch.max_items = 1;
-                }
+                common.batch.max_items = common.batch.effective_max_items();
                 if let Some(size) = self.plaintext_size {
                     if !common.supported_plaintext_sizes.contains(&size)
                         || u64::from(size) > common.batch.max_bytes

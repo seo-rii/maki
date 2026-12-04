@@ -1,8 +1,11 @@
 //! `maki-format` — configuration schema and on-disk format (SPEC §43).
 //!
-//! Everything here is deterministic, panic-free on malformed input, and
-//! CRC-protected. Multi-copy metadata uses the A/B generation protocol
-//! ([`ab`]). Golden vectors freeze the v1 encodings.
+//! Everything here is panic-free on malformed input, and every on-disk
+//! record is CRC-protected. The codecs are deterministic; configuration
+//! validation reads the host it runs on, and
+//! [`config::VolumeConfig::validate_document`] is its deterministic form.
+//! Multi-copy metadata uses the A/B generation protocol ([`ab`]). Golden
+//! vectors freeze the v1 encodings.
 
 // Diagnostics go through `tracing`: the `print!` family panics when the
 // write fails (a closed pipe, a full disk). Tests may print.

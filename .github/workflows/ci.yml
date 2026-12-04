@@ -866,12 +866,35 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # SPEC §55 nightly tier: full property tests, crash cycles, queue
       # saturation, retry storm — every ignored release gate. No name filter:
-      # a filter silently dropped the R3b sweeps, so new gates run by default.
-      # `--no-fail-fast`: one failing gate binary must not hide the verdict
-      # of every binary after it. Gates that need operator infrastructure
-      # (cgroup-qualification, etcd-qualification) are opt-in features.
+      # a filter silently dropped the R3b sweeps. The step links only the
+      # test binaries that hold an ignored test, not the whole workspace's
+      # (about 500); scripts/test_ci_gate_validation.py fails every pull
+      # request until a binary with a new ignored test is listed here, and
+      # cargo fails on a listed one that no longer exists. `--workspace`
+      # unifies features as the default suite does (a name shared by two
+      # packages builds both). `--no-fail-fast`: one failing gate binary
+      # must not hide the verdict of every binary after it. Gates that need
+      # operator infrastructure (cgroup-qualification, etcd-qualification)
+      # are opt-in features, so their binaries run no test here.
       - name: phase gates (release)
-        run: cargo test --workspace --release --locked --no-fail-fast -- --ignored
+        run: >-
+          cargo test --workspace --release --locked --no-fail-fast
+          --test phase0
+          --test phase3
+          --test phase4
+          --test phase11_dbsim
+          --test phase12_powerloss
+          --test review_r3b_durability
+          --test review_trim_power_loss
+          --test phase5_flow
+          --test review_ab_torn_reuse
+          --test review_interrupted_volume_create
+          --test review_release_overflow_checks
+          --test rollback_write_cost
+          --test review_endpoint_probes
+          --test memory_budget
+          --test etcd_ha
+          -- --ignored
       - name: nbdkit plugin build (cdylib + plugin_init symbol)
         if: ${{ !cancelled() }}
         run: |

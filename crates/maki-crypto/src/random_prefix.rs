@@ -4,7 +4,6 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use rand::{rngs::OsRng, TryRngCore};
-use zeroize::Zeroize;
 
 use crate::{
     checked::CheckedProvider, provider::private::SelfTestCaller, BatchCapability, CiphertextUnit,
@@ -75,11 +74,7 @@ impl RandomPrefixProvider {
             ));
         }
         let byte_items = inner_caps.batch.max_bytes / u64::from(wire_unit_size);
-        let declared_items = if inner_caps.batch.supported {
-            u64::from(inner_caps.batch.max_items)
-        } else {
-            1
-        };
+        let declared_items = u64::from(inner_caps.batch.effective_max_items());
         let max_items = byte_items.min(declared_items);
         if max_items == 0 {
             return Err(CryptoError::ProviderFatal(
@@ -277,22 +272,17 @@ impl CryptoProvider for RandomPrefixProvider {
                 })
             },
         )?;
-        let mut encrypted = self.inner.encrypt_batch(&inner_context, &expanded).await?;
-        if expanded
+        // A no-op inner provider returns prefix || plaintext, which differs
+        // from the caller's logical unit. `self.inner` is a `CheckedProvider`,
+        // whose result check (`check_encrypt_result`, run by it or by the
+        // in-crate wrapper below it that reports doing so) has already
+        // refused, and erased, any ciphertext that carries its expanded
+        // plaintext (BUG-105).
+        let encrypted = self.inner.encrypt_batch(&inner_context, &expanded).await?;
+        debug_assert!(expanded
             .iter()
             .zip(&encrypted)
-            .any(|(plain, cipher)| plain.data.expose() == cipher.data)
-        {
-            // A no-op provider would otherwise evade the outer self-test because
-            // prefix || logical plaintext differs from the caller's logical unit.
-            // Scrub any unchanged plaintext returned in the ciphertext buffers.
-            for item in &mut encrypted {
-                item.data.zeroize();
-            }
-            return Err(CryptoError::ProviderFatal(
-                "ciphertext equals expanded plaintext: the inner provider is not encrypting".into(),
-            ));
-        }
+            .all(|(plain, cipher)| plain.data.expose() != cipher.data));
         Ok(encrypted)
     }
 

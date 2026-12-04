@@ -78,7 +78,10 @@ fn increment(value: u64, maximum: u64) -> io::Result<u64> {
         .filter(|v| *v <= maximum)
         .ok_or_else(|| input("remote witness counter exhausted"))
 }
-fn namespace_fence(value: &str) -> io::Result<u64> {
+/// The fence of a remote namespace's name: `remote-`, the nonzero fence
+/// and the nonzero session in lower-case hex. Records and GC read a name
+/// with this one rule.
+pub(crate) fn namespace_fence(value: &str) -> io::Result<u64> {
     if value.len() != 56 || !value.starts_with("remote-") || value.as_bytes()[23] != b'-' {
         return Err(invalid("invalid remote namespace"));
     }
@@ -372,6 +375,36 @@ pub trait Rpc: Send + Sync {
     fn call(&self, request: &Request) -> io::Result<Record>;
 }
 
+/// Whether `error` is the authority's final answer to a request: a conflict
+/// (`WouldBlock`), a denial (`PermissionDenied`) or a rejection
+/// (`InvalidInput`, `InvalidData`). These are the refusals the witness
+/// server answers (it answers every other failure as unavailable), and its
+/// client reports a socket-layer error of these kinds as a transport
+/// failure, so over the wire only the server's answers and TLS failures
+/// carry them. Every caller takes them as final: the failover client asks
+/// no other frontend, a writer does not send a possibly committed
+/// transaction again, and a remote session stops.
+pub fn is_final_answer(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+    )
+}
+
+/// Whether a failed request stops a remote rollback session for good: a
+/// final answer ([`is_final_answer`]), or `NotFound`, a missing authority.
+/// Only an in-process [`Rpc`] answers `NotFound`: a [`StateStore`] whose
+/// `remote.state` vanished, or a store over an etcd key that is missing.
+/// The witness server answers that as unavailable, which refuses only the
+/// operation; an Inspect that could not be asked changes nothing, and the
+/// next check either matches again or observes the change (BUG-103).
+pub(crate) fn stops_remote_session(error: &io::Error) -> bool {
+    is_final_answer(error) || error.kind() == io::ErrorKind::NotFound
+}
+
 pub fn namespace(fence: u64, session: [u8; 16]) -> String {
     let suffix: String = session.iter().map(|b| format!("{b:02x}")).collect();
     format!("remote-{fence:016x}-{suffix}")
@@ -580,8 +613,8 @@ impl CanonicalState {
 /// poisons the handle: reopen and resolve the exact request before
 /// proceeding. An error before it leaves the published state unchanged and
 /// fails only its request. A storage failure that proves nothing about the
-/// record never fails a request with a verdict's kind (see `verdict`). The
-/// authority directory must never follow data restores.
+/// record never fails a request with a kind that stops a remote session.
+/// The authority directory must never follow data restores.
 pub struct StateStore {
     backing: Arc<dyn Backing>,
     stored: Stored,
@@ -757,31 +790,16 @@ impl StateStore {
     }
 }
 
-/// Whether an error of `kind` is the authority's verdict on a request: a
-/// conflict (`WouldBlock`), a denial (`PermissionDenied`), a rejection
-/// (`InvalidInput`, `InvalidData`) or a missing authority (`NotFound`). A
-/// caller takes it as final: a remote session stops on it (the kinds of
-/// `rollback::remote::stops_remote_session`), and the witness server
-/// answers the first four as refusals.
-fn verdict(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::WouldBlock
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::InvalidInput
-            | io::ErrorKind::InvalidData
-            | io::ErrorKind::NotFound
-    )
-}
-
 /// A failure of the state directory's own I/O that proves nothing about the
 /// record, as the answer to the request that met it. Its kind is no verdict
 /// even where the backing's is one: EACCES and EPERM are `PermissionDenied`,
 /// EINVAL and `FileBacking`'s refusal of a second hard link or of an entry
 /// that is not a regular file are `InvalidInput`. Answered with those
-/// kinds, they stopped sessions the authority had never refused.
+/// kinds, they stopped sessions the authority had never refused. The kinds
+/// rewritten are the ones a remote session stops on
+/// ([`stops_remote_session`]).
 fn outage(error: io::Error) -> io::Error {
-    if verdict(error.kind()) {
+    if stops_remote_session(&error) {
         io::Error::other(error)
     } else {
         error
@@ -1076,10 +1094,6 @@ pub(crate) mod fuzzing {
         let end = bytes.len() - 32;
         let checksum = digest(STATE_DOMAIN, &bytes[..end]);
         bytes[end..].copy_from_slice(&checksum);
-    }
-
-    pub(crate) fn namespace_fence(value: &str) -> io::Result<u64> {
-        super::namespace_fence(value)
     }
 
     /// States an authority stores: released before its first claim,

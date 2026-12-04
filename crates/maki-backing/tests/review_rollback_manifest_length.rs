@@ -7,18 +7,19 @@
 //! 1 GiB capacity's bound (72 MiB) for a slot file of about 8 MiB.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/other_filesystem.rs"]
 mod other_filesystem;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use maki_backing::remote_witness::{Action, Record, Request, Role, Rpc, StateStore};
-use maki_backing::{Backing, MemBacking, RollbackBacking};
+use authority::{inspect, StoreRpc};
+use maki_backing::remote_witness::{Role, Rpc};
+use maki_backing::{Backing, RollbackBacking};
 
 struct Counting;
 
@@ -144,36 +145,13 @@ fn local_manifest_length_beyond_its_slot_is_refused_before_allocating() {
     );
 }
 
-struct LocalRpc {
-    store: Arc<Mutex<StateStore>>,
-}
-
-impl Rpc for LocalRpc {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.store.lock().unwrap().handle(Role::Writer, request)
-    }
-}
-
 fn current_namespace(rpc: &dyn Rpc) -> String {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
-    .current
-    .unwrap()
-    .namespace
+    inspect(rpc).current.unwrap().namespace
 }
 
 #[test]
 fn remote_manifest_length_beyond_its_slot_is_refused_before_allocating() {
-    let rpc = Arc::new(LocalRpc {
-        store: Arc::new(Mutex::new(
-            StateStore::create_backing(Arc::new(MemBacking::new()), [1; 16]).unwrap(),
-        )),
-    });
+    let rpc = StoreRpc::in_memory([1; 16], Role::Writer);
     let root = tempfile::tempdir().unwrap();
     let backing = RollbackBacking::create_remote(root.path(), rpc.clone(), 16 * PAGE).unwrap();
     write_payload(&backing, b"committed");

@@ -1,8 +1,11 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
+use authority::inspect;
 use maki_backing::remote_witness::{Action, Record, Request, Role, Rpc, StateStore};
 use maki_backing::{Backing, RollbackBacking};
 use std::io;
@@ -68,15 +71,6 @@ impl Rpc for LocalRpc {
         }
         Ok(result)
     }
-}
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
 }
 struct Fixture {
     root: tempfile::TempDir,

@@ -1,6 +1,11 @@
-//! Format checker (`maki check` / `maki-check`): offline consistency
-//! verification of a volume's metadata (SPEC §43; deep slot checks are
-//! exercised further by recovery in Phase 3).
+//! Fast format checker (`maki check` / `maki-check`, and the first step of
+//! `--deep`): offline consistency verification of a volume's metadata
+//! (SPEC §43). It looks at the superblock, the required durable proof, the
+//! checkpoint state copies, the shard catalog, the allocation and discard
+//! maps and the presence and size of the data files, and applies recovery's
+//! rules for shards the loaded catalog copy does not list (SPEC §22). It
+//! reads no slot and no journal: those, and the checkpoint contents, are
+//! checked by `maki_core::check::deep_check` (`--deep`).
 
 use std::io::ErrorKind;
 

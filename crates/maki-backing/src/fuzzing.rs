@@ -14,7 +14,7 @@
 //!   before it decodes it, and a manifest slot, which a check of an
 //!   interrupted creation reads without that authentication;
 //! - the name of a remote namespace in a backing root, which GC and the
-//!   witness's records both read.
+//!   witness's records read with one parser.
 //!
 //! The rollback format marker is compared byte for byte and the arena's
 //! pages by their digests: neither has a decoder. The durable proof is
@@ -153,13 +153,7 @@ fn namespace(body: &[u8]) -> bool {
     let Ok(name) = std::str::from_utf8(body) else {
         return false;
     };
-    let fence = rollback::namespace_fence(name);
-    assert_eq!(
-        fence,
-        remote_witness::fuzzing::namespace_fence(name).ok(),
-        "GC and the witness's records read {name:?} differently"
-    );
-    let Some(fence) = fence else {
+    let Ok(fence) = remote_witness::namespace_fence(name) else {
         return false;
     };
     let mut session = [0; 16];

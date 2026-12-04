@@ -7,7 +7,8 @@ use crate::types::{CiphertextUnit, CryptoCapabilities, CryptoContext, PlaintextU
 use crate::SecretBuffer;
 
 /// Consecutive sub-ranges of `items`, each within the provider's batch limits
-/// (`max_items` items and `max_bytes` by `size`), always at least one item.
+/// (`effective_max_items` items, so one when batching is unsupported, and
+/// `max_bytes` by `size`), always at least one item.
 /// The self-test must respect a provider's advertised limits — a single-item
 /// or small-batch provider is still valid — so it splits its fixed patterns
 /// into admissible RPCs rather than sending one oversized batch the provider
@@ -17,7 +18,7 @@ fn batch_ranges<T>(
     caps: &CryptoCapabilities,
     size: impl Fn(&T) -> u64,
 ) -> Vec<std::ops::Range<usize>> {
-    let max_items = caps.batch.max_items.max(1) as usize;
+    let max_items = caps.batch.effective_max_items().max(1) as usize;
     let max_bytes = caps.batch.max_bytes.max(1);
     let mut ranges = Vec::new();
     let mut start = 0;
@@ -82,10 +83,19 @@ async fn decrypt_chunked(
     Ok(out)
 }
 
+/// A probe unit of `unit_size` bytes of `fill`, built in place: the probe
+/// patterns are not secret, but wrapping a bare `Vec` would count as
+/// plaintext leaving guarded memory (`unguarded_wraps`).
+fn filled(unit_index: u64, unit_size: usize, fill: u8) -> PlaintextUnit {
+    let mut data = SecretBuffer::zeroed(unit_size);
+    data.expose_mut().fill(fill);
+    PlaintextUnit { unit_index, data }
+}
+
 fn patterns(unit_size: usize) -> Vec<PlaintextUnit> {
-    let mut pseudo = vec![0u8; unit_size];
+    let mut pseudo = SecretBuffer::zeroed(unit_size);
     let mut x: u32 = 0x2545_F491;
-    for b in pseudo.iter_mut() {
+    for b in pseudo.expose_mut() {
         // xorshift — deterministic, not secret
         x ^= x << 13;
         x ^= x >> 17;
@@ -93,17 +103,11 @@ fn patterns(unit_size: usize) -> Vec<PlaintextUnit> {
         *b = x as u8;
     }
     vec![
-        PlaintextUnit {
-            unit_index: 0,
-            data: SecretBuffer::from_vec(vec![0x00; unit_size]),
-        },
-        PlaintextUnit {
-            unit_index: 1,
-            data: SecretBuffer::from_vec(vec![0xFF; unit_size]),
-        },
+        filled(0, unit_size, 0x00),
+        filled(1, unit_size, 0xFF),
         PlaintextUnit {
             unit_index: 2,
-            data: SecretBuffer::from_vec(pseudo),
+            data: pseudo,
         },
     ]
 }
@@ -272,17 +276,13 @@ pub async fn provider_self_test(
 
     // A provider in pass-through mode (debug/no-op endpoint, a response
     // mapping that echoes the request) round-trips perfectly; attaching it
-    // would persist plaintext. Ciphertext must never equal its plaintext
-    // (C-09).
-    if cts
+    // would persist plaintext (C-09). `encrypt_chunked` has already refused
+    // any ciphertext that carries its plaintext, in `check_encrypt_result`
+    // here or in the wrapper that reports checking it (BUG-105).
+    debug_assert!(cts
         .iter()
         .zip(items.iter())
-        .any(|(ct, pt)| ct.data == pt.data.expose())
-    {
-        return Err(CryptoError::ProviderFatal(
-            "ciphertext equals plaintext: the provider is not encrypting".to_string(),
-        ));
-    }
+        .all(|(ct, pt)| ct.data != pt.data.expose()));
 
     // A claimed context binding is *exercised*, not trusted. The capability
     // (per `CryptoContext`) binds the ciphertext to the whole context, so
@@ -391,10 +391,7 @@ pub async fn provider_conformance(
     let caps = provider.capabilities().await?;
     let n = 32usize;
     let items: Vec<PlaintextUnit> = (0..n)
-        .map(|i| PlaintextUnit {
-            unit_index: 1000 + i as u64,
-            data: SecretBuffer::from_vec(vec![i as u8 ^ 0x5A; unit_size]),
-        })
+        .map(|i| filled(1000 + i as u64, unit_size, i as u8 ^ 0x5A))
         .collect();
     let cts = encrypt_chunked(provider, context, &items, &caps).await?;
     let pts = decrypt_chunked(provider, context, &cts, &caps, unit_size).await?;

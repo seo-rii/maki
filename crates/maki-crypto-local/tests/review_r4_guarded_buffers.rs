@@ -16,6 +16,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use maki_crypto::{
     secret::{page_lock_failures, set_page_locking, unguarded_wraps},
+    selftest::{provider_conformance, provider_self_test},
     CiphertextUnit, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBuffer,
 };
 use maki_crypto_local::keysource::{EnvKeySource, FileKeySource, KeySource, MapKeySource};
@@ -247,4 +248,29 @@ async fn locked_key_schedules_still_encrypt_and_decrypt() {
     set_page_locking(false);
     round_trip_without_unguarded_wraps(&gcm, &ctx("gcm-v1")).await;
     round_trip_without_unguarded_wraps(&xts, &ctx("xts-v1")).await;
+}
+
+/// The attach self-test and the conformance suite build their probe units
+/// in guarded memory too: over a local provider they leave the counter
+/// where it was, so a window that spans an attach does not report wraps
+/// that are no plaintext leaving guarded memory.
+#[tokio::test]
+async fn the_self_test_and_conformance_wrap_no_unguarded_buffer() {
+    let _serial = serial();
+    let gcm: Box<dyn CryptoProvider> =
+        Box::new(AesGcmSivProvider::new(&keys(), "gcm", UNIT, "gcm-v1").unwrap());
+    let xts: Box<dyn CryptoProvider> =
+        Box::new(AesXtsProvider::new(&keys(), "xts", UNIT, "xts-v1").unwrap());
+    for (provider, profile) in [(gcm, "gcm-v1"), (xts, "xts-v1")] {
+        let context = ctx(profile);
+        let before = unguarded_wraps();
+        provider_self_test(provider.as_ref(), &context, UNIT as usize, profile)
+            .await
+            .unwrap();
+        assert_eq!(unguarded_wraps(), before, "{profile}: provider_self_test");
+        provider_conformance(provider.as_ref(), &context, UNIT as usize, profile)
+            .await
+            .unwrap();
+        assert_eq!(unguarded_wraps(), before, "{profile}: provider_conformance");
+    }
 }
