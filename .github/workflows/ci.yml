@@ -886,6 +886,7 @@ jobs:
           --test phase12_powerloss
           --test review_r3b_durability
           --test review_trim_power_loss
+          --test review_write_path_cuts
           --test phase5_flow
           --test review_ab_torn_reuse
           --test review_interrupted_volume_create
