@@ -1080,6 +1080,7 @@ STEP_CONDITIONS = {
         ("workspace tests", NOT_CANCELLED),
         ("load the NBD kernel module (Linux)", NOT_CANCELLED_LINUX),
         ("root-only tests (Linux)", NOT_CANCELLED_LINUX),
+        ("release feature set CLI tests (Linux)", NOT_CANCELLED_LINUX),
         ("standalone gRPC TLS provider selection (Linux)", NOT_CANCELLED_LINUX),
         ("pinned plaintext-erasure dependency contract (Linux)", NOT_CANCELLED_LINUX),
         ("parser erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
