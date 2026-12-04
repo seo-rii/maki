@@ -611,7 +611,8 @@ of allocated pages; each commit currently serializes the complete manifest.
 Page writes keep the committed and working slot sets incrementally, so a
 write into an already reserved range no longer scales with committed data (a
 release-build 64 KiB write at 128 MiB committed takes well under a
-millisecond, gated by `phase_r5_rollback_write_cost_gate_full`). A write that
+millisecond; `phase_r5_rollback_write_cost_gate_full` requires it to cost at
+most four times one at 8 MiB committed, timed in the same run). A write that
 extends a reservation still commits, and each commit serializes the complete
 manifest.
 There are at most 4096 namespace entries, 4096 live file identities and 1024 bytes
