@@ -1901,6 +1901,13 @@ too high or its checkpoints too slow. A refusal below the reserve also wakes
 the worker, whose pass `maki_checkpoints_total` counts even when it has
 nothing to apply.
 
+Physical release of discarded slots on a `--discard` volume is reported by
+`maki_reclamation_pending`, `maki_reclamation_deferred`,
+`maki_reclamation_failures_total` and `maki_hole_punch_unsupported` (in
+`maki status`, the `reclamation` object). A backing that cannot punch holes
+completes every TRIM logically and releases no space; see
+[space reclamation monitoring](space-reclamation.md#monitoring).
+
 `maki_checkpoint_lag_bytes` counts durable journal records newer than the
 published checkpoint, in bytes including record headers. Repeated writes to
 one unit count once per journal record. A TRIM tombstone counts its header.
