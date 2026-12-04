@@ -5,12 +5,13 @@
 //! without it this test prints why it is skipped.
 #![cfg(target_os = "linux")]
 
+#[path = "support/other_user.rs"]
+mod other_user;
 #[path = "support/shared_dir.rs"]
 mod shared_dir;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -27,10 +28,7 @@ const DAEMON: (u32, u32) = (65534, 65533);
 fn run(args: &[&str], user: Option<(u32, u32)>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_maki-check"));
     command.args(args);
-    if let Some((uid, gid)) = user {
-        command.uid(uid).gid(gid);
-    }
-    command.output().expect("spawn maki-check")
+    other_user::output(&mut command, user)
 }
 
 fn succeeded(what: &str, output: &Output) {

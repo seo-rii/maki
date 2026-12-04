@@ -138,10 +138,22 @@ struct Lvm {
     nbd_unreadable: bool,
     /// The volume each connection identifier exports.
     exports: BTreeMap<String, &'static str>,
-    /// LV sizes of the NBD exports, by VG UUID; 1 GiB until extended.
+    /// LV sizes in the metadata of the NBD exports, by VG UUID; 1 GiB
+    /// until extended.
     export_bytes: BTreeMap<&'static str, u64>,
+    /// LV sizes of the active mappings, by the VG UUID in their
+    /// device-mapper uuid; 1 GiB until a command reloads the mapping.
+    mapped_bytes: BTreeMap<&'static str, u64>,
+    /// The VG UUID the daemon's metadata gives every export's VG in place of
+    /// its own: metadata that names a host VG, whose mapping LVM would then
+    /// find by its device-mapper uuid.
+    served_vg_uuid: Option<&'static str>,
     /// Each command that acted on a VG, and that VG's UUID.
     acted_on: Vec<(&'static str, &'static str)>,
+    /// The VG UUIDs whose LV mapping a command reloaded in the kernel: LVM
+    /// looks the mapping up by device-mapper uuid, `LVM-<VG UUID><LV UUID>`,
+    /// whatever the mapping is named.
+    reloaded: Vec<&'static str>,
 }
 
 /// One volume group a command can find.
@@ -304,7 +316,7 @@ impl Host {
                 found.push(Found {
                     device,
                     vg_name: format!("vg_maki_{}", export.volume),
-                    vg_uuid: export.vg_uuid,
+                    vg_uuid: lvm.served_vg_uuid.unwrap_or(export.vg_uuid),
                     lv_name: "data",
                 });
             }
@@ -322,7 +334,10 @@ impl Host {
         found
     }
 
-    /// Run `vgchange` or `lvextend` with `args` against [`Lvm`].
+    /// Run `vgchange`, `lvextend` or `lvchange --refresh` with `args`
+    /// against [`Lvm`]. `lvextend` changes the metadata and, unless
+    /// `--driverloaded n` keeps it away from device-mapper, reloads the
+    /// mapping; `lvchange --refresh` reloads the mapping from the metadata.
     fn simulate_lvm(
         &self,
         step: &PlannedStep,
@@ -332,6 +347,8 @@ impl Host {
         let mut devices = None;
         let mut selected = None;
         let mut deactivate = false;
+        let mut driver_loaded = true;
+        let mut refresh = false;
         let mut bytes = None;
         let mut positional = Vec::new();
         let mut args = args.iter();
@@ -345,6 +362,8 @@ impl Host {
                     args.next().unwrap();
                 }
                 "-an" => deactivate = true,
+                "--driverloaded" => driver_loaded = args.next().unwrap() != "n",
+                "--refresh" => refresh = true,
                 "--activate" => deactivate = args.next().unwrap() == "n",
                 "-L" => {
                     bytes = Some(
@@ -373,7 +392,7 @@ impl Host {
         let targets: Vec<&Found> = match (program, positional.as_slice()) {
             ("vgchange", [name]) if deactivate => named(name)?,
             ("vgchange", []) if deactivate => found.iter().collect(),
-            ("lvextend", [path]) => {
+            ("lvextend", [path]) | ("lvchange", [path]) if program == "lvextend" || refresh => {
                 let (vg, lv) = path.split_once('/').unwrap();
                 named(vg)?
                     .into_iter()
@@ -389,14 +408,19 @@ impl Host {
         {
             let mut lvm = self.lvm.borrow_mut();
             lvm.acted_on.push((
-                if program == "lvextend" {
-                    "lvextend"
-                } else {
-                    "vgchange"
+                match program {
+                    "lvextend" => "lvextend",
+                    "lvchange" => "lvchange",
+                    _ => "vgchange",
                 },
                 target.vg_uuid,
             ));
             let on_nbd = target.device.starts_with("/dev/nbd");
+            if refresh || (bytes.is_some() && driver_loaded) {
+                // LVM's suspend and reload find the mapping by its
+                // device-mapper uuid, from the VG UUID of the metadata.
+                lvm.reloaded.push(target.vg_uuid);
+            }
             match bytes {
                 Some(bytes) => {
                     let current = if on_nbd {
@@ -413,6 +437,9 @@ impl Host {
                     }
                     if on_nbd {
                         lvm.export_bytes.insert(target.vg_uuid, bytes);
+                        if driver_loaded {
+                            lvm.mapped_bytes.insert(target.vg_uuid, bytes);
+                        }
                     } else {
                         lvm.disks
                             .iter_mut()
@@ -420,6 +447,10 @@ impl Host {
                             .unwrap()
                             .lv_bytes = bytes;
                     }
+                }
+                None if refresh => {
+                    let metadata = *lvm.export_bytes.get(target.vg_uuid).unwrap_or(&(1 << 30));
+                    lvm.mapped_bytes.insert(target.vg_uuid, metadata);
                 }
                 None if on_nbd => {
                     drop(lvm);
@@ -585,7 +616,7 @@ impl System for Host {
     ) -> io::Result<DetachObservation> {
         recover::observe_disconnected(record, &self.mounts(), &self.sysfs)
     }
-    /// The size `blockdev` reports for the active LV `vg/lv`.
+    /// The size `blockdev` reports for the active LV `vg/lv`: its mapping's.
     fn lv_size(&self, vg: &str, lv: &str) -> Result<u64, ExecError> {
         let mapping = self
             .mapping(vg)
@@ -599,7 +630,7 @@ impl System for Host {
         Ok(*self
             .lvm
             .borrow()
-            .export_bytes
+            .mapped_bytes
             .get(export.vg_uuid)
             .unwrap_or(&(1 << 30)))
     }
@@ -748,7 +779,12 @@ impl System for Host {
             .get_args()
             .map(|arg| arg.to_str().unwrap().to_owned())
             .collect();
-        self.command(step.kind(), |host| host.simulate_lvm(step, &program, &args))
+        let kind = if program == "lvchange" {
+            "lvchange-refresh"
+        } else {
+            step.kind()
+        };
+        self.command(kind, |host| host.simulate_lvm(step, &program, &args))
     }
     fn displaced_remains(
         &self,

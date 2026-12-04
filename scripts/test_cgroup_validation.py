@@ -174,7 +174,9 @@ class OracleTests(unittest.TestCase):
         connections.write_text('old connection=1 Connect export="" fua=1\n')
         receiver, sender = campaign.socket.socketpair()
         with campaign.socket.socket(campaign.socket.AF_UNIX) as listener, receiver, sender:
-            listener.bind(str(path))
+            # Bound as the client connects, so a long TMPDIR cannot exceed sun_path.
+            with campaign.unix_socket_path(path) as address:
+                listener.bind(address)
             listener.listen(1)
             listener.settimeout(1)
             receiver.settimeout(1)

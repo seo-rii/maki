@@ -1,9 +1,13 @@
 //! The fuzz harness's way into the WebSocket provider's reading of what its
-//! peer sends (`fuzz/harness`, target `websocket_response`). Built only with
-//! the `fuzzing` feature, which only the harness enables: nothing here is
-//! part of the provider.
+//! peer sends (`fuzz/harness`, targets `websocket_response` and
+//! `websocket_frames`). Built only with the `fuzzing` feature, which only
+//! the harness enables: nothing here is part of the provider.
 //!
-//! An input is one message. Its first byte selects the message's type (its
+//! [`stream`] (`websocket_frames`) reads a connection's bytes through
+//! tungstenite's frame codec; [`message`] (`websocket_response`) starts
+//! from one message tungstenite has read.
+//!
+//! An input of [`message`] is one message. Its first byte selects the message's type (its
 //! low three bits: text, binary, ping, pong, close, and text again for the
 //! other three), how many units the request it may answer carries (bits
 //! 3-4: one to four, units 20 upwards) and whether a request of two more
@@ -22,8 +26,8 @@ use base64::Engine as _;
 use maki_crypto::CryptoError;
 use serde_json::Value as Document;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocket};
+use tokio_tungstenite::tungstenite::{Bytes, Error as TungsteniteError, Message, Utf8Bytes};
 
 use crate::connection::{receive, Received};
 use crate::response;
@@ -380,5 +384,390 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
     let mut noise = three.clone().into_bytes();
     noise[30] ^= 0x01;
     add("noise-three-items", input(text(3), &noise));
+    seeds
+}
+
+/// Bits 0-2 of the first byte of a [`stream`] input: the frame and message
+/// limit is `16 << bits` bytes.
+pub const LIMIT_MASK: u8 = 7;
+/// Bits 3-5 of the first byte: the read buffer starts at `16 << bits`
+/// bytes.
+pub const READ_BUFFER_SHIFT: u8 = 3;
+/// Every other read of the connection's bytes would block.
+pub const BLOCK_READS: u8 = 0x40;
+/// Every other write to the connection would block.
+pub const BLOCK_WRITES: u8 = 0x80;
+
+/// The connection's bytes as tokio-tungstenite hands them to tungstenite:
+/// reads of at most `chunk` bytes, a `WouldBlock` before every other read
+/// where `block_reads` is set (the stream is not ready, as tokio's `Pending`
+/// becomes), and the end of the stream after the input. Writes (the pongs
+/// and the close reply tungstenite sends by itself) are taken and dropped,
+/// every other one refused with `WouldBlock` where `block_writes` is set.
+struct Wire<'a> {
+    input: &'a [u8],
+    chunk: usize,
+    block_reads: bool,
+    block_writes: bool,
+    read_blocked: bool,
+    write_blocked: bool,
+}
+
+impl std::io::Read for Wire<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.block_reads {
+            self.read_blocked = !self.read_blocked;
+            if self.read_blocked {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+        }
+        let n = self.input.len().min(self.chunk).min(buf.len());
+        let (read, rest) = self.input.split_at(n);
+        buf[..n].copy_from_slice(read);
+        self.input = rest;
+        Ok(n)
+    }
+}
+
+impl std::io::Write for Wire<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.block_writes {
+            self.write_blocked = !self.write_blocked;
+            if self.write_blocked {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Read the bytes of a connection, as the server sends them, through the
+/// tungstenite that production links (the vendored, patched one: its frame
+/// codec reads into the spare capacity of its buffer), configured as the
+/// provider configures it (`websocket_config`) with the limit the input
+/// selects, and hand every message to the connection reader's `receive`,
+/// as the reader task does, until the connection ends or fails. Returns
+/// whether the reader read a response.
+///
+/// The first input byte selects the frame and message limit (bits 0-2),
+/// the size the read buffer starts at (bits 3-5), and whether reads
+/// ([`BLOCK_READS`]) and writes ([`BLOCK_WRITES`]) alternate with
+/// `WouldBlock`. The second is the largest read (`0` for no limit beyond
+/// the buffer's). The rest is what the server sends. Production's read
+/// buffer starts at tungstenite's 128 KiB and its limit is 8 MiB by
+/// default; the small sizes here make a frame longer than the buffer, the
+/// buffer's growth and its reuse after a frame was split off reachable in
+/// inputs of a few KiB.
+///
+/// Panics where tungstenite delivers a message beyond the limit or a
+/// control message beyond 125 bytes, or reads on without consuming input.
+pub fn stream(data: &[u8]) -> bool {
+    let [selector, chunk, ref server @ ..] = *data else {
+        return false;
+    };
+    let limit = 16usize << (selector & LIMIT_MASK);
+    let read_buffer = 16usize << ((selector >> READ_BUFFER_SHIFT) & 7);
+    let wire = Wire {
+        input: server,
+        chunk: if chunk == 0 {
+            usize::MAX
+        } else {
+            usize::from(chunk)
+        },
+        block_reads: selector & BLOCK_READS != 0,
+        block_writes: selector & BLOCK_WRITES != 0,
+        read_blocked: false,
+        write_blocked: false,
+    };
+    let config = crate::websocket_config(limit).read_buffer_size(read_buffer);
+    let mut socket = WebSocket::from_raw_socket(wire, Role::Client, Some(config));
+    let mut responded = false;
+    // A message takes at least two input bytes and a read that would block
+    // is followed by one that does not: no connection takes more calls.
+    let mut calls_left = 2 * server.len() + 8;
+    loop {
+        assert!(calls_left > 0, "the reader reads on without input");
+        calls_left -= 1;
+        let message = match socket.read() {
+            Ok(message) => message,
+            Err(TungsteniteError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                continue
+            }
+            // The reader task ends the connection here.
+            Err(_) => return responded,
+        };
+        match &message {
+            Message::Text(_) | Message::Binary(_) => {
+                assert!(message.len() <= limit, "a message beyond the limit");
+            }
+            Message::Ping(_) | Message::Pong(_) => {
+                assert!(message.len() <= 125, "a control message beyond 125 bytes");
+            }
+            _ => {}
+        }
+        match receive(message, || 1) {
+            Ok(Received::Response(..)) => responded = true,
+            Ok(Received::Control) => {}
+            Err(_) => return responded,
+        }
+    }
+}
+
+/// A frame the server sends: `first` is its first byte (FIN, the reserved
+/// bits and the opcode), `mask` masks it.
+fn server_frame(first: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    let mut frame = vec![first];
+    let masked = if mask.is_some() { 0x80 } else { 0 };
+    match payload.len() {
+        len @ 0..=125 => frame.push(masked | len as u8),
+        len @ 126..=0xffff => {
+            frame.push(masked | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        len => {
+            frame.push(masked | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+    }
+    match mask {
+        Some(mask) => {
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+        }
+        None => frame.extend_from_slice(payload),
+    }
+    frame
+}
+
+const FIN: u8 = 0x80;
+const OP_CONTINUATION: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xa;
+
+/// The selector of a [`stream`] input whose limit is `16 << limit` bytes
+/// and whose read buffer starts at `16 << read_buffer` bytes.
+fn stream_selector(limit: u8, read_buffer: u8) -> u8 {
+    limit | (read_buffer << READ_BUFFER_SHIFT)
+}
+
+/// The committed seeds of `websocket_frames`: what a server speaking Maki's
+/// WebSocket protocol sends on a connection, in whole reads and in small
+/// ones, and frames and messages tungstenite or the reader must refuse. A
+/// seed's name says what [`stream`] returns for it (`valid-` true,
+/// `refused-` false, `noise-` either).
+pub fn frame_seeds() -> Vec<(String, Vec<u8>)> {
+    let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, selector: u8, chunk: u8, frames: &[Vec<u8>]| {
+        let mut input = vec![selector, chunk];
+        input.extend(frames.concat());
+        seeds.push((name.to_string(), input));
+    };
+    let response = format!(
+        r#"{{"id":5,"items":[{{"unit":20,"data":"{}"}}]}}"#,
+        base64::engine::general_purpose::STANDARD.encode([7u8; 40])
+    );
+    let text = |payload: &[u8]| server_frame(FIN | OP_TEXT, payload, None);
+    let close = server_frame(FIN | OP_CLOSE, &1000u16.to_be_bytes(), None);
+    let ping = |payload: &[u8]| server_frame(FIN | OP_PING, payload, None);
+    // A limit of 2 KiB (16 << 7) and a read buffer of as much.
+    let wide = stream_selector(7, 7);
+
+    add(
+        "valid-response",
+        wide,
+        0,
+        &[text(response.as_bytes()), close.clone()],
+    );
+    add(
+        "valid-response-read-byte-by-byte-blocking",
+        wide | BLOCK_READS | BLOCK_WRITES,
+        1,
+        &[ping(b"p"), text(response.as_bytes()), close.clone()],
+    );
+    add(
+        "valid-two-responses-in-one-read",
+        wide,
+        0,
+        &[text(br#"{"id":4,"items":[]}"#), text(response.as_bytes())],
+    );
+    add(
+        "valid-response-in-fragments-around-control-frames",
+        wide | BLOCK_WRITES,
+        7,
+        &[
+            server_frame(OP_TEXT, br#"{"id":"#, None),
+            ping(b"keepalive"),
+            server_frame(OP_CONTINUATION, b"5,", None),
+            server_frame(FIN | OP_PONG, b"", None),
+            server_frame(FIN | OP_CONTINUATION, br#""items":[]}"#, None),
+            close.clone(),
+        ],
+    );
+    // A read buffer of 16 bytes: pings split off it, then a frame longer
+    // than it grows it.
+    let pings: Vec<Vec<u8>> = (0..12u8).map(|i| ping(&[i; 5])).collect();
+    add(
+        "valid-response-beyond-a-small-read-buffer",
+        stream_selector(7, 0) | BLOCK_READS,
+        5,
+        &[pings.concat(), text(response.as_bytes()), close.clone()],
+    );
+    // A limit of 256 bytes (16 << 4).
+    let at_limit = format!("{response:<256}");
+    add(
+        "valid-response-at-the-limit",
+        stream_selector(4, 7),
+        0,
+        &[text(at_limit.as_bytes())],
+    );
+    let beyond = format!("{response:<257}");
+    add(
+        "refused-frame-beyond-the-limit",
+        stream_selector(4, 7),
+        0,
+        &[text(beyond.as_bytes())],
+    );
+    add(
+        "refused-fragments-beyond-the-limit",
+        stream_selector(4, 2),
+        0,
+        &[
+            server_frame(OP_TEXT, &at_limit.as_bytes()[..200], None),
+            server_frame(OP_CONTINUATION, &at_limit.as_bytes()[200..], None),
+            server_frame(FIN | OP_CONTINUATION, b" ", None),
+        ],
+    );
+    add(
+        "refused-fragments-one-byte-beyond-the-limit",
+        stream_selector(4, 2),
+        0,
+        &[
+            server_frame(OP_TEXT, &beyond.as_bytes()[..200], None),
+            server_frame(FIN | OP_CONTINUATION, &beyond.as_bytes()[200..], None),
+        ],
+    );
+    add(
+        "refused-length-beyond-any-limit",
+        wide,
+        0,
+        &[
+            vec![FIN | OP_TEXT, 127],
+            (u64::MAX >> 1).to_be_bytes().to_vec(),
+        ],
+    );
+    add(
+        "refused-masked-frame",
+        wide,
+        0,
+        &[server_frame(
+            FIN | OP_TEXT,
+            response.as_bytes(),
+            Some([1, 2, 3, 4]),
+        )],
+    );
+    add(
+        "refused-reserved-bit",
+        wide,
+        0,
+        &[server_frame(
+            FIN | 0x40 | OP_TEXT,
+            response.as_bytes(),
+            None,
+        )],
+    );
+    add(
+        "refused-reserved-data-opcode",
+        wide,
+        0,
+        &[server_frame(FIN | 0x3, response.as_bytes(), None)],
+    );
+    add(
+        "refused-reserved-control-opcode",
+        wide,
+        0,
+        &[
+            server_frame(FIN | 0xb, b"", None),
+            text(response.as_bytes()),
+        ],
+    );
+    add(
+        "refused-fragmented-ping",
+        wide,
+        0,
+        &[server_frame(OP_PING, b"p", None), text(response.as_bytes())],
+    );
+    add(
+        "refused-ping-beyond-125-bytes",
+        wide,
+        0,
+        &[ping(&[b'p'; 126]), text(response.as_bytes())],
+    );
+    add(
+        "refused-continuation-without-a-start",
+        wide,
+        0,
+        &[server_frame(
+            FIN | OP_CONTINUATION,
+            response.as_bytes(),
+            None,
+        )],
+    );
+    add(
+        "refused-text-inside-a-fragmented-message",
+        wide,
+        0,
+        &[
+            server_frame(OP_TEXT, br#"{"id":"#, None),
+            text(response.as_bytes()),
+        ],
+    );
+    add(
+        "refused-binary-message",
+        wide,
+        0,
+        &[server_frame(FIN | OP_BINARY, response.as_bytes(), None)],
+    );
+    add(
+        "refused-text-not-utf8",
+        wide,
+        0,
+        &[text(b"{\"id\":5,\"x\":\"\xc3\"}")],
+    );
+    add(
+        "refused-fragments-not-utf8",
+        wide,
+        3,
+        &[
+            server_frame(OP_TEXT, b"{\"id\":5,\"x\":\"\xe2\x82", None),
+            server_frame(FIN | OP_CONTINUATION, b"\"}", None),
+        ],
+    );
+    let mut cut = text(response.as_bytes());
+    cut.pop();
+    add("refused-frame-cut-short", wide, 9, &[cut]);
+    add(
+        "refused-close-before-a-response",
+        wide,
+        0,
+        &[close.clone(), text(response.as_bytes())],
+    );
+    add(
+        "refused-close-of-one-byte",
+        wide,
+        0,
+        &[server_frame(FIN | OP_CLOSE, b"x", None)],
+    );
+    add("refused-no-bytes", wide, 0, &[]);
+    let mut noise = [ping(b"p"), text(response.as_bytes()), close].concat();
+    noise[12] ^= 0x10;
+    noise[3] ^= 0x01;
+    add("noise-response", wide | BLOCK_READS, 4, &[noise]);
     seeds
 }

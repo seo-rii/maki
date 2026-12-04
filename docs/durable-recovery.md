@@ -117,8 +117,10 @@ live handles and unknown artifacts remain protected. Recovery does not accept
 corrupt or differently bound enrollment metadata. A successful
 activation, even when its reply was lost, permanently rules out enrollment
 reset. Ordinary takeover retains that selected manifest; incomplete inner
-volume initialization after activation still requires explicit inspection and
-recovery. See [initial enrollment recovery](rollback-protection.md#resume-interrupted-initial-enrollment).
+volume initialization after activation is not continued: the daemon and the
+offline commands report a current generation that holds only an unfinished
+creation as such, and starting over takes a new authority and an emptied
+backing root. See [initial enrollment recovery](rollback-protection.md#resume-interrupted-initial-enrollment).
 
 Remote namespace retirement preserves the same outer format. GC first takes
 the exclusive lifetime lock of an old lower-fence namespace, retaining the

@@ -1,5 +1,5 @@
 //! Safe subprocess fixtures: even the baseline implementation finishes within
-//! three seconds. These tests never call a storage utility or touch a device.
+//! ten seconds. These tests never call a storage utility or touch a device.
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -7,16 +7,30 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::command::{capture, finish_by, state_parent_and_group, step_deadline, Policy};
+use super::command::{
+    capture, finish_by, state_parent_and_group, step_deadline, Policy, CLEANUP_UNFINISHED,
+};
 
 /// Fixture directories are named by pid + wall clock; the clock can repeat
 /// within one process (coarse ticks), so a per-process sequence keeps them
 /// unique.
 static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The limit a timed fixture runs under. Each fixture is a fresh copy of
+/// this test binary, which must start, pass libtest's dispatch and write its
+/// pid file within that limit while the rest of the suite runs beside it, so
+/// the limit is far above a normal start; the scenarios that hang outlast it
+/// by far ([`HANG`]).
+const TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a hanging fixture, or the descendant it leaves, runs on its own.
+const HANG: Duration = Duration::from_secs(10);
+/// A timed-out command has been ended well before it would have ended on its
+/// own.
+const ENDED_WITHIN: Duration = Duration::from_secs(5);
+
 fn policy() -> Policy {
     Policy {
-        timeout: Duration::from_millis(150),
+        timeout: TIMEOUT,
         terminate_grace: Duration::from_millis(50),
         reap_timeout: Duration::from_millis(500),
         max_output_bytes: 64 * 1024,
@@ -54,10 +68,13 @@ impl Fixture {
         cmd
     }
     fn pid(&self, name: &str) -> i32 {
-        std::fs::read_to_string(self.0.join(name))
-            .unwrap()
-            .parse()
-            .unwrap()
+        let pid = std::fs::read_to_string(self.0.join(name)).unwrap_or_else(|error| {
+            panic!(
+                "the fixture wrote no {name} pid file ({error}): the child did not start \
+                 before the command was ended, so this run tested nothing about reaping"
+            )
+        });
+        pid.parse().unwrap()
     }
     fn assert_reaped(&self, name: &str) {
         let pid = self.pid(name);
@@ -71,7 +88,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Each fixture also exits naturally after three seconds. Clean up
+        // Each fixture also exits naturally after ten seconds. Clean up
         // the known descendant if an assertion fails before its normal exit.
         if let Ok(pid) = std::fs::read_to_string(self.0.join("descendant")) {
             if let Ok(pid) = pid.parse::<i32>() {
@@ -93,7 +110,7 @@ fn hung_command_has_a_deadline_and_is_reaped() {
     let started = Instant::now();
     let error = capture(&mut fixture.command("hang"), policy()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < ENDED_WITHIN, "{:?}", started.elapsed());
     fixture.assert_reaped("parent");
 }
 
@@ -102,22 +119,27 @@ fn hung_command_has_a_deadline_and_is_reaped() {
 /// none is started once it has passed.
 #[test]
 fn a_callers_deadline_ends_a_command_before_its_own_timeout() {
+    // Longer than the bound below, so only the caller's deadline ends the
+    // command within it.
     let patient = Policy {
-        timeout: Duration::from_secs(3),
+        timeout: Duration::from_secs(8),
         ..policy()
     };
     let fixture = Fixture::new();
     let started = Instant::now();
     {
-        let _bounded = finish_by(Instant::now() + Duration::from_millis(150));
+        let deadline = Instant::now() + TIMEOUT;
+        let _bounded = finish_by(deadline);
         let error = capture(&mut fixture.command("hang"), patient).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < ENDED_WITHIN, "{:?}", started.elapsed());
         fixture.assert_reaped("parent");
 
         // Past the deadline nothing is spawned: a program that does not
         // exist is not even looked up.
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+        );
         let error = capture(&mut Command::new("/nonexistent/maki-command"), patient).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
@@ -133,7 +155,7 @@ fn a_callers_deadline_ends_a_command_before_its_own_timeout() {
 fn excessive_stdout_is_rejected_and_child_is_reaped() {
     let fixture = Fixture::new();
     let error = capture(&mut fixture.command("stdout"), policy()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     fixture.assert_reaped("parent");
 }
 
@@ -141,7 +163,7 @@ fn excessive_stdout_is_rejected_and_child_is_reaped() {
 fn excessive_stderr_is_rejected_and_child_is_reaped() {
     let fixture = Fixture::new();
     let error = capture(&mut fixture.command("stderr"), policy()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     fixture.assert_reaped("parent");
 }
 
@@ -151,7 +173,7 @@ fn exited_parent_with_descendant_holding_pipe_still_times_out() {
     let started = Instant::now();
     let error = capture(&mut fixture.command("descendant"), policy()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < ENDED_WITHIN, "{:?}", started.elapsed());
     fixture.assert_reaped("parent");
     fixture.assert_reaped("descendant");
 }
@@ -260,6 +282,60 @@ fn an_ended_member_its_parent_has_not_reaped_yet_still_holds_the_group() {
     fixture.assert_reaped("descendant");
 }
 
+/// A member of a failed command's group that the cleanup cannot get rid of
+/// within its bounds fails the command with a result of its own, which says
+/// that the command may not be over. Here the member ended on SIGTERM but
+/// its parent, a process outside the group, does not reap it in time; in
+/// production it is more likely a task that SIGKILL cannot end, `mount`,
+/// `umount`, `vgchange` or `blkid` in an uninterruptible wait on an NBD
+/// device nobody serves, which can still take effect afterwards. The
+/// cleanup must neither wait for it without bound nor report the command's
+/// own exit status as if the group were gone.
+#[test]
+fn a_group_member_the_cleanup_cannot_reap_fails_the_command_as_unfinished() {
+    let patient = Policy {
+        timeout: Duration::from_secs(5),
+        ..policy()
+    };
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    let error = capture(&mut fixture.command("unreaped-member"), patient)
+        .expect_err("a group that is still there is not a finished command");
+    assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+    assert_eq!(error.to_string(), CLEANUP_UNFINISHED);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cleanup waited for the member: {:?}",
+        started.elapsed()
+    );
+    fixture.assert_reaped("parent");
+    // The member is still there, a zombie in the command's group whose
+    // parent is the reaper. Ending the reaper hands both to this process,
+    // the child subreaper of everything its commands leave.
+    let member = fixture.pid("descendant");
+    assert_eq!(unsafe { libc::kill(member, 0) }, 0, "the member is gone");
+    let reaper = fixture.pid("reaper");
+    unsafe {
+        libc::kill(reaper, libc::SIGKILL);
+        assert_eq!(libc::waitpid(reaper, std::ptr::null_mut(), 0), reaper);
+        assert_eq!(libc::waitpid(member, std::ptr::null_mut(), 0), member);
+    }
+    fixture.assert_reaped("descendant");
+    // Its pid may be reused now: the fixture's drop must not signal it.
+    std::fs::remove_file(fixture.0.join("descendant")).unwrap();
+
+    // The reap bound itself: a member that SIGKILL does not end keeps every
+    // look at the group from finding it gone until the bound has passed. A
+    // zero bound stands for it here, after the first look.
+    let unbounded = Policy {
+        reap_timeout: Duration::ZERO,
+        ..patient
+    };
+    let error = capture(&mut fixture_failure(), unbounded)
+        .expect_err("a cleanup out of time is not a finished command");
+    assert_eq!(error.to_string(), CLEANUP_UNFINISHED);
+}
+
 /// A process's group is read from its `/proc` status line, whose command
 /// name can hold parentheses and spaces of its own.
 #[test]
@@ -329,13 +405,15 @@ fn child_fixture() {
             unsafe {
                 libc::signal(libc::SIGTERM, libc::SIG_IGN);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(HANG);
         }
         "stdout" => io::stdout().write_all(&vec![b'x'; 70 * 1024]).unwrap(),
         "stderr" => io::stderr().write_all(&vec![b'x'; 70 * 1024]).unwrap(),
         "descendant" | "daemon" => {
             let mut descendant = Command::new("/bin/sleep");
-            descendant.arg("3").stdin(Stdio::null());
+            descendant
+                .arg(HANG.as_secs().to_string())
+                .stdin(Stdio::null());
             if scenario == "daemon" {
                 descendant.stdout(Stdio::null()).stderr(Stdio::null());
             }
@@ -388,9 +466,12 @@ fn child_fixture() {
             }
             std::process::exit(7);
         }
-        "late-reaper" => {
+        "late-reaper" | "unreaped-member" => {
             // A reaper in a group of its own starts a member of this group
-            // that ends at once on SIGTERM, and reaps it only a second later.
+            // that ends at once on SIGTERM, and reaps it only a second later,
+            // or, for the second scenario, long after any cleanup has given
+            // up on it.
+            let reap_after = if scenario == "late-reaper" { 1 } else { 3 };
             let mut reaper = Command::new(std::env::current_exe().unwrap());
             reaper
                 .args([
@@ -401,6 +482,7 @@ fn child_fixture() {
                 ])
                 .env("MAKI_COMMAND_SCENARIO", "reaper")
                 .env("MAKI_COMMAND_GROUP", std::process::id().to_string())
+                .env("MAKI_COMMAND_REAP_AFTER", reap_after.to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -419,8 +501,13 @@ fn child_fixture() {
                 .unwrap()
                 .parse()
                 .unwrap();
+            let reap_after: u64 = std::env::var("MAKI_COMMAND_REAP_AFTER")
+                .unwrap()
+                .parse()
+                .unwrap();
             // The reaper overwrote "parent"; the leader is the one to check.
             std::fs::write(directory.join("parent"), group.to_string()).unwrap();
+            std::fs::write(directory.join("reaper"), std::process::id().to_string()).unwrap();
             let mut member = Command::new("/bin/sh");
             member
                 .args([
@@ -434,7 +521,7 @@ fn child_fixture() {
                 .process_group(group);
             let mut member = member.spawn().unwrap();
             std::fs::write(directory.join("descendant"), member.id().to_string()).unwrap();
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(reap_after));
             member.wait().unwrap();
         }
         "failure" => {

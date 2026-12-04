@@ -42,6 +42,12 @@ class DuplicateAttachQualification(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="maki-duplicate-")
         self.addCleanup(temporary.cleanup)
         self.root = pathlib.Path(temporary.name)
+        # The script's runtime directories are short ones below /run, and the
+        # fake nbdkit binds its sockets there: under a long TMPDIR a pathname
+        # beyond sun_path's 108 bytes would fail the bind, not the lock check.
+        runtime = tempfile.TemporaryDirectory(prefix="maki-dup-", dir="/tmp")
+        self.addCleanup(runtime.cleanup)
+        self.runtime = pathlib.Path(runtime.name)
         self.binary = self.root / "bin"
         self.binary.mkdir()
         fake = self.binary / "nbdkit"
@@ -108,13 +114,15 @@ sys.exit(0 if mode == "successful-exit" else 42 if mode == "other-status" else 1
         run = case / "run"
         run.mkdir()
         observation = case / "observed.json"
+        runtime = self.runtime / mode
+        runtime.mkdir()
         if stale_log:
             (run / "duplicate-nbdkit.log").write_text(LOCK_ERROR + "\n")
         environment = dict(os.environ, PATH=str(self.binary) + os.pathsep + os.environ["PATH"],
                            work_dir=str(work), run_dir=str(run), volume_name="duplicate-proof",
-                           runtime_dir=str(case), control_runtime_dir=str(case),
-                           socket_path=str(case / "original.sock"),
-                           control_socket_path=str(case / "original-control.sock"),
+                           runtime_dir=str(runtime), control_runtime_dir=str(runtime),
+                           socket_path=str(runtime / "original.sock"),
+                           control_socket_path=str(runtime / "original-control.sock"),
                            plugin_path=str(case / "not-loaded.so"),
                            OBSERVATION=str(observation), REJECTION_MODE=mode)
         setup = '''set -euo pipefail

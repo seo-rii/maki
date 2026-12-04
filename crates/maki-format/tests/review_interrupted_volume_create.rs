@@ -386,15 +386,15 @@ fn an_acknowledged_volume_is_never_created_over_whatever_cuts_its_commits() {
             let created = machines.create().unwrap();
             let (volume, _) = machines.volume().unwrap();
             machines.inject(move |index| index >= cut);
-            let file = volume
+            let acknowledged = volume
                 .create_dir_all(layout::JOURNAL_DIR)
-                .and_then(|()| volume.open("journal/payload", true));
-            if let Ok(file) = file {
-                let _ = file
-                    .write_at(0, b"kept")
-                    .and_then(|()| file.sync_data())
-                    .and_then(|()| volume.sync_dir(layout::JOURNAL_DIR));
-            }
+                .and_then(|()| volume.open("journal/payload", true))
+                .and_then(|file| {
+                    file.write_at(0, b"kept")?;
+                    file.sync_data()
+                })
+                .and_then(|()| volume.sync_dir(layout::JOURNAL_DIR))
+                .is_ok();
             drop(volume);
             machines.heal();
             if let Some(seed) = seed {
@@ -406,8 +406,11 @@ fn an_acknowledged_volume_is_never_created_over_whatever_cuts_its_commits() {
                 .volume()
                 .unwrap_or_else(|error| panic!("{context}: {error}"));
             assert_eq!(superblock.volume_uuid, created.volume_uuid, "{context}");
-            if let Ok(bytes) = payload(&reopened) {
-                assert_eq!(&bytes, b"kept", "{context}");
+            // Once its directory sync was acknowledged the payload is
+            // durable; before, it may or may not have survived.
+            match payload(&reopened) {
+                Ok(bytes) => assert_eq!(&bytes, b"kept", "{context}"),
+                Err(error) => assert!(!acknowledged, "{context}: acknowledged, then {error}"),
             }
         }
     }

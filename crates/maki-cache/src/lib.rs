@@ -612,7 +612,10 @@ mod monitoring_tests {
             let cache = cache.clone();
             std::thread::spawn(move || tx.send(cache.try_stats()).unwrap())
         };
-        let during = rx.recv_timeout(Duration::from_millis(250));
+        // Generous: the property is not waiting for the lock, not how soon
+        // a fresh thread runs on a loaded runner. A blocking implementation
+        // still fails here instead of hanging on this thread's guard.
+        let during = rx.recv_timeout(Duration::from_secs(10));
         drop(mutation);
         observer.join().unwrap();
         assert_eq!(during.expect("monitoring waited for cache mutation"), None);
@@ -799,7 +802,10 @@ mod lock_hold_tests {
             let cache = cache.clone();
             std::thread::spawn(move || tx.send(cache.can_hold(4096)).unwrap())
         };
-        let during = rx.recv_timeout(Duration::from_millis(250));
+        // Generous: the property is not waiting for the lock, not how soon
+        // a fresh thread runs on a loaded runner. A blocking implementation
+        // still fails here instead of hanging on this thread's guard.
+        let during = rx.recv_timeout(Duration::from_secs(10));
         drop(mutation);
         checker.join().unwrap();
         assert_eq!(

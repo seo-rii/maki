@@ -1742,7 +1742,9 @@ Creating a volume with a remote witness claims a writer at the authority
 and releases it once the volume is initialized. `volume create` MUST NOT
 report success before the authority has confirmed that release; when it
 cannot be confirmed, the command MUST fail with an error that says the
-volume was created.
+volume was created. A remote creation that stopped after the authority's
+first activation and before the superblock is not continued; opening it
+fails with an error that says the creation did not complete.
 
 A remote witness configuration MUST select exactly one numeric `address` or
 `addresses` set (1–8 distinct nonzero socket ports). A set MUST include the
@@ -2609,6 +2611,8 @@ that do not answer delay the attach by about one probe however many are
 configured. The canary checks, which load the volume's canary and may write
 it, run one at a time in configuration order, so on a new volume the first
 endpoint in that order whose canary check succeeds establishes the canary.
+That canary stays when a later endpoint's check then refuses the attach,
+and the refusal names the endpoint that established it in that attach.
 An endpoint whose check fails with a transport failure keeps that turn
 through its remaining attempts, so endpoints that pass their self-test and
 then fail their canary check delay the endpoints after them one after
@@ -2903,11 +2907,21 @@ for compatibility; that does not establish the filesystem UUID match required
 by this production profile. The filesystem probe follows LVM activation.
 The separate pre-activation check compares independently probed PV labels
 with complete LVM metadata and scopes the helper's activation to verified
-NBD candidates and the discovered VG UUID. Detach and recovery MUST deactivate
+NBD candidates and the discovered VG UUID. It MUST refuse activation when any
+device-mapper device on the host already carries the discovered VG UUID in its
+device-mapper UUID, whatever its name: LVM finds an LV's mapping by that UUID
+and would take another VG's mapping over. Detach and recovery MUST deactivate
 the VG within the same scope, as the trusted record holds it: its candidate
 devices and, where the record names it, its VG UUID. Growth MUST extend the LV
 within the recorded candidate devices, after the live check that the mapping
-is the recorded one; `lvextend` cannot select a VG by UUID. These commands
+is the recorded one. `lvextend` cannot select a VG by UUID, and the VG and LV
+UUIDs it works with are those of the metadata the device serves, which the
+daemon chooses; LVM reloads the mapping it finds under those UUIDs, which can
+be a host LV's. Where the record names its VG UUID, growth therefore MUST
+change only the metadata with `lvextend` (`--driverloaded n`), reload the
+mapping only with a command selected by the recorded VG UUID
+(`lvchange --refresh --select vg_uuid=`), and refuse to grow the filesystem
+unless the mapping then has the target size. These commands
 MUST NOT resolve the VG name over the host's own LVM device scan, where
 another disk's VG can carry the same name. For the production profile, the
 root-owned attachment configuration MUST also provide the complete PV UUID set,

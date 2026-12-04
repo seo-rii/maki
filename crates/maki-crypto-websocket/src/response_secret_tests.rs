@@ -473,3 +473,98 @@ fn replacing_a_duplicate_field_wipes_its_previous_string() {
     assert_eq!(inspection.freed, 1);
     assert!(inspection.all_zero);
 }
+
+/// Parse `wire` with page locking on, and return the value and the page
+/// locks the parse attempted.
+fn parse_counting_page_locks(wire: &str) -> (response::Value, u64) {
+    use maki_crypto::secret::{page_lock_attempts, page_locking_enabled, set_page_locking};
+
+    let previous = page_locking_enabled();
+    set_page_locking(true);
+    let before = page_lock_attempts();
+    let value = response::parse(wire, 1);
+    let attempts = page_lock_attempts() - before;
+    set_page_locking(previous);
+    (value.unwrap(), attempts)
+}
+
+/// A frame can repeat a read member as often as `max_frame_bytes` allows;
+/// only the last occurrence counts. Each fresh guarded string is a page lock
+/// (an `mlock`, and a `munlock` at release, under one process-wide lock), so
+/// a later occurrence reuses the strings that replaced values gave back.
+#[test]
+fn repeated_read_members_reuse_their_guarded_strings() {
+    const REPEATS: usize = 20_000;
+    // One lock per kept string of the first occurrence; the margin absorbs
+    // other tests' buffers created meanwhile, far below one per repeat.
+    let bound = REPEATS as u64 / 10;
+
+    let wire = format!(
+        r#"{{"id":1,"items":[{{"unit":7,"data":"QUJDRA=="{}, "data":"Qg=="}}]}}"#,
+        r#","data":"QQ==""#.repeat(REPEATS)
+    );
+    let (value, attempts) = parse_counting_page_locks(&wire);
+    assert!(attempts < bound, "{attempts} page locks for repeated data");
+    assert_eq!(first_data(&value), Some("Qg=="));
+
+    let wire = format!(
+        r#"{{"id":1,{}"items":[{{"unit":7,"data":"Qg=="}}]}}"#,
+        r#""items":[{"unit":7,"data":"QUJDRA=="}],"#.repeat(REPEATS)
+    );
+    let (value, attempts) = parse_counting_page_locks(&wire);
+    assert!(attempts < bound, "{attempts} page locks for repeated items");
+    assert_eq!(first_data(&value), Some("Qg=="));
+    let output = response::decode(&value, &[(7, &[])]).unwrap();
+    assert_eq!(output[0].expose(), b"B");
+
+    let wire = format!(
+        r#"{{"id":1,{}"error":{{"class":"integrity","reason":"x"}}}}"#,
+        r#""error":{"class":"retryable","reason":"slow down"},"#.repeat(REPEATS)
+    );
+    let (value, attempts) = parse_counting_page_locks(&wire);
+    assert!(
+        attempts < bound,
+        "{attempts} page locks for repeated errors"
+    );
+    let error = value.get("error").unwrap();
+    assert_eq!(error.get("class").unwrap().as_str(), Some("integrity"));
+    assert_eq!(error.get("reason").unwrap().as_str(), Some("x"));
+    assert!(!value.valid_probe_envelope());
+
+    // An occurrence that keeps no string in between (another type) must not
+    // cost the next one a new allocation either.
+    let wire = format!(
+        r#"{{"id":1,{}"items":[{{"unit":7{}, "data":"Qg=="}}]}}"#,
+        r#""error":{"class":"retryable","reason":"slow down"},"error":0,"#.repeat(REPEATS / 2)
+            + &r#""items":[{"unit":7,"data":"QUJDRA=="}],"items":[0],"#.repeat(REPEATS / 2),
+        r#","data":"QQ==","data":0"#.repeat(REPEATS)
+    );
+    let (value, attempts) = parse_counting_page_locks(&wire);
+    assert!(
+        attempts < bound,
+        "{attempts} page locks for alternating members"
+    );
+    assert!(value.get("error").unwrap().as_str().is_none());
+    assert_eq!(first_data(&value), Some("Qg=="));
+}
+
+/// A later occurrence replaces the whole value: members only an earlier
+/// occurrence had are gone, and a shorter string keeps no byte of the one
+/// it replaces.
+#[test]
+fn reused_strings_keep_only_the_last_occurrence() {
+    let value = response::parse(
+        r#"{"error":{"class":"integrity","reason":"longer"},"error":{"reason":"r"},
+            "items":[{"unit":1,"data":"QUJDRA=="},{"unit":2,"data":"QQ=="}],
+            "items":[{"data":"Qg=="}]}"#,
+        2,
+    )
+    .unwrap();
+    let error = value.get("error").unwrap();
+    assert!(error.get("class").is_none());
+    assert_eq!(error.get("reason").unwrap().as_str(), Some("r"));
+    let (length, items) = value.get("items").unwrap().as_array().unwrap();
+    assert_eq!((length, items.len()), (1, 1));
+    assert!(items[0].get("unit").is_none());
+    assert_eq!(items[0].get("data").unwrap().as_str(), Some("Qg=="));
+}

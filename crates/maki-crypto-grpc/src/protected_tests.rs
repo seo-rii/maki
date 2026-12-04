@@ -172,6 +172,53 @@ fn malformed_replacement_erases_the_previous_bytes_field() {
     }
 }
 
+/// A server can repeat an item's `data` field as often as the message
+/// limit allows; only the last occurrence counts. Each fresh guarded
+/// allocation is a page lock (an `mlock`, and a `munlock` at release, under
+/// one process-wide lock), so a replacement that fits reuses the buffer.
+#[test]
+fn repeated_bytes_field_reuses_its_guarded_allocation() {
+    const REPEATS: usize = 10_000;
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut item = vec![0x08, 7, 0x12, 4, b'w', b'x', b'y', b'z'];
+    for _ in 0..REPEATS {
+        item.extend_from_slice(&[0x12, 1, b'A']);
+    }
+    item.extend_from_slice(&[0x12, 2, b'B', b'C']);
+    let mut message = vec![0x0a];
+    prost::encoding::encode_varint(item.len() as u64, &mut message);
+    message.extend_from_slice(&item);
+
+    let previous = maki_crypto::secret::page_locking_enabled();
+    maki_crypto::secret::set_page_locking(true);
+    let before = maki_crypto::secret::page_lock_attempts();
+    let decoded = WireResponse::decode_bounded(message.as_slice(), 1);
+    let attempts = maki_crypto::secret::page_lock_attempts() - before;
+    maki_crypto::secret::set_page_locking(previous);
+
+    let decoded = decoded.unwrap();
+    assert_eq!(decoded.items.len(), 1);
+    assert_eq!(decoded.items[0].unit_index, 7);
+    assert_eq!(decoded.items[0].data.expose(), b"BC");
+    // One lock for the first occurrence; the margin absorbs other tests'
+    // buffers created meanwhile, far below one lock per occurrence.
+    assert!(
+        attempts < REPEATS as u64 / 10,
+        "{attempts} page locks for {REPEATS} repeats of one field"
+    );
+}
+
+/// A shorter replacement keeps no byte of the value it replaces.
+#[test]
+fn reused_bytes_field_keeps_no_byte_of_a_longer_predecessor() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut item = WireItem::decode(&[0x12, 4, b'w', b'x', b'y', b'z'][..]).unwrap();
+    item.merge(&[0x12, 1, b'A'][..]).unwrap();
+    assert_eq!(item.data.expose(), b"A");
+    item.merge(&[0x12, 0][..]).unwrap();
+    assert!(item.data.is_empty());
+}
+
 #[test]
 fn parent_message_clear_erases_child_allocations() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

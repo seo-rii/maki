@@ -1366,7 +1366,9 @@ maki reload <config> cache --ttl 1s
 ```
 
 Omitting `--ttl` preserves the current TTL, and omitting `--max-bytes` preserves
-the current size; at least one is required. The control payload takes an integer
+the current size; at least one is required. `--max-bytes` takes the byte-size
+syntax of `cache.max_bytes` (`1048576` or `1MiB`), and the CLI sends it as a
+byte count. The control payload takes an integer
 `max_bytes`, a `ttl` string using the same duration syntax as this
 configuration, or both. Startup accepts a `cache.max_bytes` of at least one crypto unit, even one
 larger than the device (such a cache can at most hold every unit), but a reload

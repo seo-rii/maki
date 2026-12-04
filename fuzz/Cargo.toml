@@ -129,6 +129,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "websocket_frames"
+path = "fuzz_targets/websocket_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "grpc_response"
 path = "fuzz_targets/grpc_response.rs"
 test = false
@@ -158,7 +165,11 @@ debug = 1
 # etcd's answers and the providers' JSON responses), bytes, hyper (the HTTP
 # provider's client and the gRPC provider's transport), rustls (the
 # witness's and the providers' TLS) and tungstenite (the WebSocket
-# provider's frames), not their crates.io releases.
+# provider's frames), not their crates.io releases. Linked is not fuzzed:
+# serde_json is read by the JSON targets, tungstenite and the bytes buffer
+# it reads into by websocket_frames, while no target feeds bytes to hyper's
+# HTTP/1 reader or to rustls's deframer (docs/testing.md, "What no target
+# reads").
 [patch.crates-io]
 bytes = { path = "../vendor/bytes" }
 hyper = { path = "../vendor/hyper" }
