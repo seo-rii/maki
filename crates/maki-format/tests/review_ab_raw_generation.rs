@@ -15,7 +15,7 @@ use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
 use maki_format::durable_proof::DurableProof;
 use maki_format::geometry::Geometry;
-use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V3};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock};
 use maki_format::FormatError;
 use uuid::Uuid;
 
@@ -86,7 +86,7 @@ fn every_ab_record_type_encodes_its_generation_where_the_store_ranks_it() {
                 format_version: 1,
                 created_unix: 1_700_000_000,
             },
-            metadata_version: SUPERBLOCK_VERSION_V3,
+            metadata_envelope: MetadataEnvelope::V3,
         },
     );
 }
