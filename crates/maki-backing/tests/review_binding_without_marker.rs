@@ -17,6 +17,8 @@
 //! claimed or activated.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
@@ -25,6 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use authority::inspect;
 use maki_backing::remote_witness::{
     namespace, Action, CanonicalState, Phase, Record, Request, Role, Rpc, SessionAuthorization,
 };
@@ -69,16 +72,6 @@ fn authority_of(identity: [u8; 16]) -> (Arc<dyn Rpc>, Arc<dyn Rpc>) {
 
 fn authority() -> (Arc<dyn Rpc>, Arc<dyn Rpc>) {
     authority_of(IDENTITY)
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        operation_id: [0; 16],
-        expected: None,
-        action: Action::Inspect,
-        authorization: None,
-    })
-    .unwrap()
 }
 
 /// Every entry of the root with its bytes; a directory has none.

@@ -20,6 +20,8 @@
 //!   diagnostic lines.
 //! - `panic_strategy`: refuses to compile unless panics unwind, which the
 //!   panic boundaries rely on.
+//! - `panic_report`: the message every panic boundary reports and the count
+//!   of panics caught, which `status` and `metrics` report.
 //! - `plugin` (Linux only): the `nbdkit_plugin` C ABI shim exporting
 //!   `plugin_init`. Its `plugin::startup` (`src/startup.rs`) holds the
 //!   one-shot startup latch and systemd readiness notification.
@@ -28,6 +30,10 @@
 // `print!` family panics when the write fails (a closed pipe, a full disk),
 // and nbdkit's stderr can be either. Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+// The C shim and the hardening code use `unsafe`: every block says why it
+// is sound where it is written (a `SAFETY:` comment), and an `unsafe fn`
+// marks each unsafe operation in its body too.
+#![deny(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 
 pub mod adapter;
 pub mod config_file;
@@ -37,6 +43,8 @@ mod drain;
 mod failure_log;
 // Refuses to compile unless panics unwind; the panic boundaries rely on it.
 mod panic_strategy;
+// What a panic boundary reports: the message, and the count of caught panics.
+mod panic_report;
 pub mod security;
 
 #[cfg(target_os = "linux")]

@@ -458,7 +458,7 @@ fn holds_written_slot(
     in_device: u64,
     len: u64,
     scope: u64,
-    progress: &crate::recovery::RecoveryProgress<'_>,
+    progress: &crate::progress::RecoveryProgress<'_>,
 ) -> Result<bool, CoreError> {
     let mut buffer = vec![0u8; scope.min(PROBE_CHUNK) as usize];
     for in_shard in 0..in_device {
@@ -505,7 +505,7 @@ fn probe_shard(
     shard: &mut Shard,
     shard_idx: u64,
     in_device: u64,
-    progress: &crate::recovery::RecoveryProgress<'_>,
+    progress: &crate::progress::RecoveryProgress<'_>,
 ) -> Result<u64, CoreError> {
     let len = shard.data.len()?;
     let per_shard = geometry.units_per_shard();
@@ -598,7 +598,7 @@ impl SlotStore {
     pub(crate) fn open_with_progress(
         backing: Arc<dyn Backing>,
         geometry: Geometry,
-        progress: &crate::recovery::RecoveryProgress<'_>,
+        progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<Self, CoreError> {
         let envelope = load_volume_superblock(backing.as_ref())?;
         if geometry != envelope.superblock.geometry {
@@ -612,7 +612,7 @@ impl SlotStore {
     pub(crate) fn open_from_superblock(
         backing: Arc<dyn Backing>,
         envelope: &VolumeSuperblock,
-        progress: &crate::recovery::RecoveryProgress<'_>,
+        progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<Self, CoreError> {
         let geometry = envelope.superblock.geometry.clone();
         let discard_enabled = envelope.metadata_version == SUPERBLOCK_VERSION_V3;
@@ -1473,7 +1473,7 @@ impl SlotStore {
     /// the size proof that followed failed.
     fn prove_unproven_data_files(
         &mut self,
-        progress: &crate::recovery::RecoveryProgress<'_>,
+        progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<(), CoreError> {
         let unproven: Vec<u64> = self
             .shards
@@ -1591,7 +1591,7 @@ impl SlotStore {
 
     pub(crate) fn persist_allocations_with_progress(
         &mut self,
-        progress: &crate::recovery::RecoveryProgress<'_>,
+        progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<(), CoreError> {
         self.list_served_unlisted();
         // Loaded pairs awaiting proof are stored here too, before the catalog
@@ -1658,7 +1658,7 @@ impl SlotStore {
     pub(crate) fn publish_metadata<I>(
         &mut self,
         records: I,
-        progress: &crate::recovery::RecoveryProgress<'_>,
+        progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<(), CoreError>
     where
         I: IntoIterator<Item = (u64, bool)>,
@@ -1710,7 +1710,7 @@ impl SlotStore {
 
     pub(crate) fn persist_discards_with_progress(
         &mut self,
-        progress: &crate::recovery::RecoveryProgress<'_>,
+        progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<(), CoreError> {
         let dirty: Vec<u64> = self
             .shards

@@ -399,6 +399,17 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   that is not a header or metadata value (see
   [credentials](#credentials-and-secrets)).
 
+Two of these rules read the host that validates: the TLS files must be
+readable there, and the control and NBD sockets, a local key file, the backing
+root and a local witness are compared with the symlinks in their existing
+ancestors resolved. The verdict can therefore differ by user and by time: a
+`maki check` run by an operator who cannot read a TLS file only the daemon's
+user can read refuses a configuration the daemon accepts. The library's
+`VolumeConfig::validate_document` applies the same rules to the document
+alone (paths as written, TLS paths only checked for being absolute); the
+`config_parse` fuzz target uses it. The remote witness's TLS files are only
+checked for being absolute paths.
+
 The providers additionally refuse unreadable or invalid TLS material at
 construction or handshake, and read `client_key` from its credential source to
 complete the client identity. Certificate and hostname failures prevent
@@ -713,9 +724,10 @@ A response frame is parsed against this protocol: only its `id`, the error's
 largest request awaiting a response on that connection are kept. Other values
 are validated but not kept, so the frame-size limit also bounds the memory a
 response takes, not only its wire bytes.
-Once a request has registered on an established connection, cancelling it or
-expiring its overall attempt deadline or response-wait timeout removes that
-request and stops new requests from joining its connection generation.
+Once a request has registered on an established connection, cancelling it,
+or its attempt deadline expiring while it waits for room in the send queue or
+for its response, removes that request and stops new requests from joining
+its connection generation.
 Other in-flight requests
 keep their socket and reader/writer task until they finish; the final request
 then releases the draining generation. New requests use a replacement
@@ -724,9 +736,7 @@ one. Dropping the provider also closes an otherwise idle connection.
 
 Connection loss, a send failure reported by the transport, or a fatal frame
 error still fails the requests on that generation whose responses have not
-already arrived. A timeout reported by the transport send queue can retire the
-generation; expiration of the request's overall attempt deadline while waiting
-to send follows the drain behavior above. Connection loss is retryable, while
+already arrived. Connection loss is retryable, while
 malformed frames are contract errors as described above. A provider with
 `retry_safe = false` returns errors without resending those requests. A
 `retry_safe` provider sends a request once more on a new connection, at once,
@@ -826,7 +836,9 @@ address information: Name or service not known". A WebSocket peer that
 closes the connection during the upgrade reads "... the connection ended
 during the upgrade". The endpoint URL is never shown, and neither is any
 cause when the failure holds a TLS error, whose text can name what the
-peer's certificate presents.
+peer's certificate presents. A gRPC connection attempt still unfinished four
+times `timeout` after it started, its TLS handshake included, is given up as
+"grpc connection timed out".
 
 Providers that do not declare `retry_safe` are sent every request at most
 once (`crypto.capabilities.retry_safe` defaults to `false`; declare

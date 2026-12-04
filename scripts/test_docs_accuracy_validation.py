@@ -528,9 +528,12 @@ class HelperAndWitnessStatements(DocumentTest):
         stops = session[session.index("fn stops_session("):]
         self.has(stops[:stops.index("fn ", 3)], "Self::Remote(_) => stops_remote_session(error)",
                  "stops_session")
-        remote = session[session.index("fn stops_remote_session("):]
-        self.has(remote[:remote.index("fn ", 3)], "-> bool { matches!( error.kind(), "
-                 "io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput", "stops_remote_session")
+        remote = store[store.index("fn stops_remote_session("):]
+        self.has(remote[:remote.index("fn ", 3)], "-> bool { is_final_answer(error) ||",
+                 "stops_remote_session")
+        final = store[store.index("fn is_final_answer("):]
+        self.has(final[:final.index("fn ", 3)], "-> bool { matches!( error.kind(), "
+                 "io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput", "is_final_answer")
         guide = prose("docs/remote-witness-service.md")
         self.lacks(guide, "stops decoding while `serve` holds its lock also makes it answer "
                           "unavailable until a restart", "remote-witness-service.md")

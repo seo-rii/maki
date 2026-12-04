@@ -6,7 +6,7 @@
 //!
 //! - endpoint selection: validated + healthy + circuit admits + least
 //!   inflight (§34),
-//! - global and per-endpoint count+byte semaphores held **only** around the
+//! - global and per-endpoint count+byte budgets held **only** around the
 //!   RPC — never across a backoff sleep (§31),
 //! - within one pass, failure on one endpoint fails over to the next (§34);
 //! - between passes: full-jitter backoff; retries into an endpoint are gated
@@ -47,7 +47,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ use crate::breaker::{BreakerConfig, CircuitBreaker, CircuitState, CircuitTransit
 use crate::checked::{validate_decrypt_result, validate_owned_encrypt_result, CheckedProvider};
 use crate::clock::{deadline_race, Clock};
 use crate::error::{CryptoError, ErrorClass};
-use crate::flow::{semaphore_limits, DualPermit, DualSemaphore};
+use crate::flow::semaphore_limits;
 use crate::provider::{private::ValidationCaller, CryptoProvider};
 use crate::retry::{
     full_jitter_delay, RetryAdmission, RetryBudget, RetryBudgetConfig, RetryPolicy,
@@ -181,8 +181,10 @@ struct Endpoint {
     provider: Arc<dyn CryptoProvider>,
     breaker: CircuitBreaker,
     budget: RetryBudget,
-    semaphore: DualSemaphore,
-    inflight: AtomicU32,
+    /// RPCs admitted to this endpoint and their bytes, from admission until
+    /// the RPC ends: its share of the set's [`RpcBudget`] and its inflight
+    /// count (SPEC §34).
+    capacity: Arc<RpcBudget>,
     /// Cross-endpoint validation passed (at attach or later). In a set with
     /// a validator the endpoint serves only while its circuit has not
     /// opened since: see [`EndpointSet::serves`].
@@ -204,6 +206,11 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    /// RPCs admitted to this endpoint that have not ended.
+    fn inflight(&self) -> u32 {
+        u32::try_from(self.capacity.inflight().0).unwrap_or(u32::MAX)
+    }
+
     /// Keep a failure charged to this endpoint for its status, and log the
     /// circuit transition it caused: the breaker knows neither the
     /// endpoint nor the error. A transition is rate-limited by the open
@@ -316,29 +323,14 @@ fn proves_another_contract(error: &CryptoError) -> bool {
 /// Order admission candidates by their inflight count, least first, ties in
 /// configuration order (so with one request at a time the first configured
 /// endpoint serves them all, SPEC §34). The count is the endpoint's held
-/// admission permits: a serving admission takes its permit under the
-/// admission turn, while `inflight` rises only once the RPC starts after the
-/// turn is released, so an admission decided in between would read an old
-/// count. RPCs start and finish on other tasks meanwhile, so each count is
-/// read once and the sort compares that snapshot: a key read again on every
-/// comparison is no total order, and the standard sort panics on detecting
-/// that in a slice of more than 20 endpoints.
+/// admission permits, which a serving admission takes under the admission
+/// turn, so an admission decided after it reads the new count. RPCs start
+/// and finish on other tasks meanwhile, so each count is read once and the
+/// sort compares that snapshot: a key read again on every comparison is no
+/// total order, and the standard sort panics on detecting that in a slice
+/// of more than 20 endpoints.
 fn least_inflight_first(candidates: &mut [Arc<Endpoint>]) {
-    candidates.sort_by_cached_key(|e| {
-        e.semaphore
-            .max_items()
-            .saturating_sub(e.semaphore.available_items())
-    });
-}
-
-/// Decrements the endpoint's inflight count when dropped, so an RPC future
-/// abandoned at the deadline still returns its slot (C-06).
-struct InflightGuard<'a>(&'a AtomicU32);
-
-impl Drop for InflightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
+    candidates.sort_by_cached_key(|e| e.inflight());
 }
 
 /// Snapshot of one endpoint's admission state, read in one walk over the
@@ -360,7 +352,7 @@ pub struct EndpointStatus {
 
 pub struct EndpointSet {
     endpoints: Vec<Arc<Endpoint>>,
-    global: Arc<GlobalRpcBudget>,
+    global: Arc<RpcBudget>,
     admission_gate: AsyncMutex<()>,
     capacity_changed: Arc<Notify>,
     policy: RetryPolicy,
@@ -379,15 +371,17 @@ pub struct EndpointSet {
     plaintext_size: Option<u32>,
 }
 
-/// Serving and validation RPCs try to reserve both dimensions together. The
-/// admission waiters already use `capacity_changed` to await a release.
-struct GlobalRpcBudget {
+/// A count and byte budget of RPCs in flight: the set's global one and each
+/// endpoint's own. Serving and validation RPCs reserve both dimensions
+/// together and never wait on the budget itself: the admission waiters use
+/// `capacity_changed` to await a release.
+struct RpcBudget {
     max_batches: u64,
     max_bytes: u64,
     inflight: parking_lot::Mutex<(u64, u64)>,
 }
 
-impl GlobalRpcBudget {
+impl RpcBudget {
     fn new(max_batches: u32, max_bytes: u64) -> Self {
         let (max_batches, max_bytes) = semaphore_limits(max_batches, max_bytes);
         Self {
@@ -397,26 +391,39 @@ impl GlobalRpcBudget {
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, bytes: u64) -> Option<GlobalRpcPermit> {
+    fn try_acquire(self: &Arc<Self>, bytes: u64) -> Option<RpcPermit> {
         let mut usage = self.inflight.lock();
         if usage.0 >= self.max_batches || bytes > self.max_bytes - usage.1 {
             return None;
         }
         usage.0 += 1;
         usage.1 += bytes;
-        Some(GlobalRpcPermit {
+        Some(RpcPermit {
             budget: self.clone(),
             bytes,
         })
     }
+
+    /// RPCs and bytes holding a permit, read together.
+    fn inflight(&self) -> (u64, u64) {
+        *self.inflight.lock()
+    }
 }
 
-struct GlobalRpcPermit {
-    budget: Arc<GlobalRpcBudget>,
+/// The most bytes one RPC can carry through both budgets, or `None` when
+/// either admits no RPC at all: whether a request can ever be admitted,
+/// whatever is in flight.
+fn rpc_capacity(global: &RpcBudget, endpoint: &RpcBudget) -> Option<u64> {
+    (global.max_batches > 0 && endpoint.max_batches > 0)
+        .then(|| global.max_bytes.min(endpoint.max_bytes))
+}
+
+struct RpcPermit {
+    budget: Arc<RpcBudget>,
     bytes: u64,
 }
 
-impl Drop for GlobalRpcPermit {
+impl Drop for RpcPermit {
     fn drop(&mut self) {
         let mut usage = self.budget.inflight.lock();
         usage.0 -= 1;
@@ -428,8 +435,8 @@ impl Drop for GlobalRpcPermit {
 /// Release capacity before notifying the FIFO admission waiter.
 struct EndpointAdmission {
     endpoint: Arc<Endpoint>,
-    global: Option<GlobalRpcPermit>,
-    local: Option<DualPermit>,
+    global: Option<RpcPermit>,
+    local: Option<RpcPermit>,
     changed: Arc<Notify>,
 }
 
@@ -466,7 +473,7 @@ impl Drop for ValidationGuard {
 /// calls the other peer, including when global capacity is just one RPC.
 struct ValidationProvider {
     endpoint: Arc<Endpoint>,
-    global: Arc<GlobalRpcBudget>,
+    global: Arc<RpcBudget>,
     changed: Arc<Notify>,
     reference: bool,
 }
@@ -474,8 +481,6 @@ struct ValidationProvider {
 impl ValidationProvider {
     async fn raw_capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
         let _admission = self.admit(0).await?;
-        self.endpoint.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightGuard(&self.endpoint.inflight);
         self.endpoint
             .provider
             .capabilities()
@@ -532,11 +537,7 @@ impl ValidationProvider {
     }
 
     async fn admit(&self, bytes: u64) -> Result<EndpointAdmission, CryptoError> {
-        if self.global.max_batches == 0
-            || self.endpoint.semaphore.max_items() == 0
-            || bytes > self.global.max_bytes
-            || bytes > self.endpoint.semaphore.max_bytes()
-        {
+        if rpc_capacity(&self.global, &self.endpoint.capacity).is_none_or(|max| bytes > max) {
             // The set's own limit refused the RPC before it was sent.
             return Err(self.failure(
                 "admission",
@@ -551,7 +552,7 @@ impl ValidationProvider {
             changed.as_mut().enable();
             // Never wait with either permit retained. A fixed validation
             // target cannot block serving admission's FIFO candidate search.
-            if let Some(local) = self.endpoint.semaphore.try_acquire(bytes) {
+            if let Some(local) = self.endpoint.capacity.try_acquire(bytes) {
                 if let Some(global) = self.global.try_acquire(bytes) {
                     return Ok(EndpointAdmission {
                         endpoint: self.endpoint.clone(),
@@ -576,10 +577,7 @@ impl CryptoProvider for ValidationProvider {
         let mut caps = self.raw_capabilities().await?;
         // Split self-test probes to fit both logical batch limits and the
         // worst-case resident ciphertext budget of this validation endpoint.
-        let byte_budget = self
-            .global
-            .max_bytes
-            .min(self.endpoint.semaphore.max_bytes());
+        let byte_budget = self.global.max_bytes.min(self.endpoint.capacity.max_bytes);
         let largest_plaintext = caps
             .supported_plaintext_sizes
             .iter()
@@ -589,7 +587,7 @@ impl CryptoProvider for ValidationProvider {
         let unit_budget = u64::from(largest_plaintext.max(caps.max_ciphertext_size).max(1));
         caps.batch.max_items = caps
             .batch
-            .max_items
+            .effective_max_items()
             .min((byte_budget / unit_budget).max(1).min(u64::from(u32::MAX)) as u32);
         caps.batch.max_bytes = caps.batch.max_bytes.min(byte_budget);
         Ok(caps)
@@ -602,8 +600,6 @@ impl CryptoProvider for ValidationProvider {
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
         let bytes = items.iter().map(|item| item.data.len() as u64).sum();
         let _admission = self.admit(bytes).await?;
-        self.endpoint.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightGuard(&self.endpoint.inflight);
         self.endpoint
             .provider
             .encrypt_batch(context, items)
@@ -618,8 +614,6 @@ impl CryptoProvider for ValidationProvider {
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
         let bytes = items.iter().map(|item| item.data.len() as u64).sum();
         let _admission = self.admit(bytes).await?;
-        self.endpoint.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightGuard(&self.endpoint.inflight);
         self.endpoint
             .provider
             .decrypt_batch(context, items)
@@ -628,22 +622,92 @@ impl CryptoProvider for ValidationProvider {
     }
 }
 
-enum Request<'a> {
-    Encrypt(&'a [PlaintextUnit]),
-    Decrypt(&'a [CiphertextUnit]),
+type BatchFuture<'a, T> = Pin<Box<dyn Future<Output = Result<Vec<T>, CryptoError>> + Send + 'a>>;
+
+/// One direction of a batch call: the units an endpoint is sent, what it
+/// returns for them and the checks that result must pass before dispatch
+/// charges a successful verdict.
+trait Direction: Sync + Sized {
+    type Output: Send;
+
+    fn data_len(&self) -> usize;
+
+    fn send<'a>(
+        provider: &'a dyn CryptoProvider,
+        context: &'a CryptoContext,
+        items: &'a [Self],
+    ) -> BatchFuture<'a, Self::Output>;
+
+    /// Check `output` against the common contract `caps` and, for a set
+    /// bound to one, the selected plaintext size.
+    fn check(
+        provider: &dyn CryptoProvider,
+        items: &[Self],
+        output: Vec<Self::Output>,
+        caps: &CryptoCapabilities,
+        plaintext_size: Option<u32>,
+    ) -> Result<Vec<Self::Output>, CryptoError>;
 }
 
-enum Response {
-    Encrypted(Vec<CiphertextUnit>),
-    Decrypted(Vec<PlaintextUnit>),
+impl Direction for PlaintextUnit {
+    type Output = CiphertextUnit;
+
+    fn data_len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn send<'a>(
+        provider: &'a dyn CryptoProvider,
+        context: &'a CryptoContext,
+        items: &'a [Self],
+    ) -> BatchFuture<'a, CiphertextUnit> {
+        provider.encrypt_batch(context, items)
+    }
+
+    fn check(
+        provider: &dyn CryptoProvider,
+        items: &[Self],
+        output: Vec<CiphertextUnit>,
+        caps: &CryptoCapabilities,
+        _: Option<u32>,
+    ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+        validate_owned_encrypt_result(provider, items, output, caps)
+    }
 }
 
-impl Request<'_> {
-    fn bytes(&self) -> u64 {
-        match self {
-            Request::Encrypt(items) => items.iter().map(|i| i.data.len() as u64).sum(),
-            Request::Decrypt(items) => items.iter().map(|i| i.data.len() as u64).sum(),
+impl Direction for CiphertextUnit {
+    type Output = PlaintextUnit;
+
+    fn data_len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn send<'a>(
+        provider: &'a dyn CryptoProvider,
+        context: &'a CryptoContext,
+        items: &'a [Self],
+    ) -> BatchFuture<'a, PlaintextUnit> {
+        provider.decrypt_batch(context, items)
+    }
+
+    fn check(
+        _: &dyn CryptoProvider,
+        items: &[Self],
+        output: Vec<PlaintextUnit>,
+        caps: &CryptoCapabilities,
+        plaintext_size: Option<u32>,
+    ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+        validate_decrypt_result(items, &output, caps)?;
+        if let Some(size) = plaintext_size {
+            if let Some(unit) = output.iter().find(|unit| unit.data.len() != size as usize) {
+                return Err(CryptoError::Contract(format!(
+                    "decrypt of unit {} returned {} bytes, selected plaintext unit is {size}",
+                    unit.unit_index,
+                    unit.data.len()
+                )));
+            }
         }
+        Ok(output)
     }
 }
 
@@ -707,7 +771,8 @@ pub(crate) struct DispatchObserver(Arc<ObservedDispatch>);
 struct ObservedDispatch {
     report: parking_lot::Mutex<DispatchReport>,
     /// The caller's deadline, on the caller's clock: the dispatcher's clock
-    /// may count from another epoch (the daemon gives each its own). The
+    /// may count from another epoch (a scheduler and a set are built with
+    /// independent clocks; only the daemon's attach shares one). The
     /// dispatcher can run past it before the caller's timer task runs; what
     /// it reports from then on (a failure, the start of the next RPC batch)
     /// came too late to be the caller's answer and is not recorded, so that
@@ -835,11 +900,10 @@ impl EndpointSet {
                     provider: Arc::new(CheckedProvider::new(provider)),
                     breaker: CircuitBreaker::new(config.breaker.clone(), clock.clone()),
                     budget: RetryBudget::new(config.budget.clone(), clock.clone()),
-                    semaphore: DualSemaphore::new(
+                    capacity: Arc::new(RpcBudget::new(
                         config.per_endpoint_max_inflight,
                         config.per_endpoint_max_bytes,
-                    ),
-                    inflight: AtomicU32::new(0),
+                    )),
                     validated: AtomicBool::new(validated),
                     validated_through: AtomicU64::new(0),
                     rejected: AtomicBool::new(false),
@@ -852,7 +916,7 @@ impl EndpointSet {
             .collect();
         Self {
             endpoints,
-            global: Arc::new(GlobalRpcBudget::new(
+            global: Arc::new(RpcBudget::new(
                 config.global_max_inflight_batches,
                 config.global_max_inflight_bytes,
             )),
@@ -883,14 +947,10 @@ impl EndpointSet {
         self
     }
 
-    /// All serving endpoints have the same semaphore limits. Use the actual,
+    /// All serving endpoints have the same budget limits. Use the actual,
     /// platform-clamped budget shared by both directions.
     fn rpc_byte_limit(&self) -> u64 {
-        let endpoint = &self.endpoints[0].semaphore;
-        if self.global.max_batches == 0 || endpoint.max_items() == 0 {
-            return 0;
-        }
-        self.global.max_bytes.min(endpoint.max_bytes())
+        rpc_capacity(&self.global, &self.endpoints[0].capacity).unwrap_or(0)
     }
 
     /// Freeze the contract across serving peers and the available contracts
@@ -961,9 +1021,7 @@ impl EndpointSet {
                 common.retry_safe &= self.config.retry_safe;
                 common.supported_plaintext_sizes.sort_unstable();
                 common.supported_plaintext_sizes.dedup();
-                if !common.batch.supported {
-                    common.batch.max_items = 1;
-                }
+                common.batch.max_items = common.batch.effective_max_items();
                 if let Some(size) = self.plaintext_size {
                     if !common.supported_plaintext_sizes.contains(&size)
                         || u64::from(size) > common.batch.max_bytes
@@ -1039,7 +1097,7 @@ impl EndpointSet {
     pub fn endpoint_inflight(&self) -> Vec<(String, u32)> {
         self.endpoints
             .iter()
-            .map(|e| (e.name.clone(), e.inflight.load(Ordering::SeqCst)))
+            .map(|e| (e.name.clone(), e.inflight()))
             .collect()
     }
 
@@ -1055,7 +1113,7 @@ impl EndpointSet {
     /// RPCs and bytes currently holding the set's global permits
     /// (`maki_crypto_inflight_batches`, `maki_crypto_inflight_bytes`).
     pub fn global_inflight(&self) -> (u64, u64) {
-        *self.global.inflight.lock()
+        self.global.inflight()
     }
 
     /// Every endpoint's state in one walk; the control plane builds both
@@ -1070,7 +1128,7 @@ impl EndpointSet {
                 circuit_opened_total: e.breaker.times_opened(),
                 validated: self.serves(e),
                 rejected: e.rejected.load(Ordering::SeqCst),
-                inflight: e.inflight.load(Ordering::SeqCst),
+                inflight: e.inflight(),
                 retry_budget_tokens: e.budget.tokens(),
                 last_failure: e.last_failure.lock().as_ref().map(|(class, message, at)| {
                     EndpointFailure {
@@ -1325,7 +1383,7 @@ impl EndpointSet {
                     return None;
                 }
                 for endpoint in candidates {
-                    let Some(local) = endpoint.semaphore.try_acquire(bytes) else {
+                    let Some(local) = endpoint.capacity.try_acquire(bytes) else {
                         continue;
                     };
                     let Some(global) = self.global.try_acquire(bytes) else {
@@ -1370,31 +1428,73 @@ impl EndpointSet {
         self.until_deadline(deadline, admit).await
     }
 
-    async fn call_endpoint(
+    /// Record a failed attempt as this request's latest endpoint error.
+    /// Once the deadline has passed, that ends the operation: the error is
+    /// what [`Self::expire`] returns.
+    fn fail_attempt(
+        &self,
+        last_error: &mut Option<CryptoError>,
+        err: CryptoError,
+        deadline: Option<Duration>,
+    ) -> Result<(), CryptoError> {
+        record_failure(last_error, err);
+        if deadline.is_some_and(|deadline| self.clock.now() >= deadline) {
+            return Err(self.expire(last_error.take()));
+        }
+        Ok(())
+    }
+
+    /// The deadline of an operation that starts now.
+    fn operation_deadline(&self) -> Option<Duration> {
+        self.config
+            .max_operation_time
+            .map(|limit| self.clock.now().saturating_add(limit))
+    }
+
+    /// Send `items` in order, as requests of whole items of at most
+    /// `max_items` items and `max_bytes` bytes each. The caller has checked
+    /// that every item fits one request.
+    async fn dispatch_chunks<D: Direction>(
+        &self,
+        context: &CryptoContext,
+        items: &[D],
+        max_items: usize,
+        max_bytes: u64,
+        deadline: Option<Duration>,
+        caps: &CryptoCapabilities,
+    ) -> Result<Vec<D::Output>, CryptoError> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < items.len() {
+            let end =
+                start + rpc_chunk_len(items[start..].iter().map(D::data_len), max_items, max_bytes);
+            let mut result = self
+                .dispatch(context, &items[start..end], deadline, caps.retry_safe, caps)
+                .await
+                // Earlier chunks of this call were sent.
+                .map_err(|error| if start > 0 { error.maybe_sent() } else { error })?;
+            if start == 0 {
+                if end == items.len() {
+                    return Ok(result);
+                }
+                out.reserve_exact(items.len());
+            }
+            out.append(&mut result);
+            start = end;
+        }
+        Ok(out)
+    }
+
+    async fn call_endpoint<D: Direction>(
         &self,
         endpoint: &Endpoint,
         context: &CryptoContext,
-        request: &Request<'_>,
+        items: &[D],
         caps: &CryptoCapabilities,
-    ) -> Result<Response, CryptoError> {
+    ) -> Result<Vec<D::Output>, CryptoError> {
         // The dispatcher already holds both permits for this RPC.
-        endpoint.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightGuard(&endpoint.inflight);
         let started = self.clock.now();
-        let call = async {
-            match request {
-                Request::Encrypt(items) => endpoint
-                    .provider
-                    .encrypt_batch(context, items)
-                    .await
-                    .map(Response::Encrypted),
-                Request::Decrypt(items) => endpoint
-                    .provider
-                    .decrypt_batch(context, items)
-                    .await
-                    .map(Response::Decrypted),
-            }
-        };
+        let call = async { D::send(endpoint.provider.as_ref(), context, items).await };
         // A panic of this endpoint's call is this endpoint's failure: it
         // charges the breaker and a retry-safe request fails over, rather
         // than unwinding out of the dispatch with the permit dropped without
@@ -1409,28 +1509,14 @@ impl EndpointSet {
         // Validate that contract in the same attempt as the transport and
         // per-peer checks, so an invalid Ok response charges its breaker and
         // follows the existing retry-safe failover path (BUG-056).
-        let result = result.and_then(|response| {
-            match (request, response) {
-                (Request::Encrypt(items), Response::Encrypted(output)) => {
-                    validate_owned_encrypt_result(endpoint.provider.as_ref(), items, output, caps)
-                        .map(Response::Encrypted)
-                }
-                (Request::Decrypt(items), Response::Decrypted(output)) => {
-                    validate_decrypt_result(items, &output, caps)?;
-                    if let Some(size) = self.plaintext_size {
-                        if let Some(unit) = output.iter().find(|unit| unit.data.len() != size as usize)
-                        {
-                            return Err(CryptoError::Contract(format!(
-                                "decrypt of unit {} returned {} bytes, selected plaintext unit is {size}",
-                                unit.unit_index,
-                                unit.data.len()
-                            )));
-                        }
-                    }
-                    Ok(Response::Decrypted(output))
-                }
-                _ => unreachable!(),
-            }
+        let result = result.and_then(|output| {
+            D::check(
+                endpoint.provider.as_ref(),
+                items,
+                output,
+                caps,
+                self.plaintext_size,
+            )
         });
         let elapsed = self.clock.now().saturating_sub(started);
         let mut rpc = self.metrics.rpc.lock();
@@ -1439,17 +1525,17 @@ impl EndpointSet {
         result
     }
 
-    async fn dispatch(
+    async fn dispatch<D: Direction>(
         &self,
         context: &CryptoContext,
-        request: Request<'_>,
+        items: &[D],
         deadline: Option<Duration>,
         retry_safe: bool,
         caps: &CryptoCapabilities,
-    ) -> Result<Response, CryptoError> {
+    ) -> Result<Vec<D::Output>, CryptoError> {
         let mut sent = false;
         let result = self
-            .dispatch_attempts(context, request, deadline, retry_safe, caps, &mut sent)
+            .dispatch_attempts(context, items, deadline, retry_safe, caps, &mut sent)
             .await;
         // The not-sent mark describes the whole operation: once any attempt
         // may have reached a provider, its error no longer proves that.
@@ -1458,21 +1544,17 @@ impl EndpointSet {
 
     /// `sent` becomes true once an attempt may have reached a provider:
     /// every attempt except one whose error the transport marked not sent.
-    async fn dispatch_attempts(
+    async fn dispatch_attempts<D: Direction>(
         &self,
         context: &CryptoContext,
-        request: Request<'_>,
+        items: &[D],
         deadline: Option<Duration>,
         retry_safe: bool,
         caps: &CryptoCapabilities,
         sent: &mut bool,
-    ) -> Result<Response, CryptoError> {
-        let bytes = request.bytes();
-        if self.global.max_batches == 0
-            || self.endpoints[0].semaphore.max_items() == 0
-            || bytes > self.global.max_bytes
-            || bytes > self.endpoints[0].semaphore.max_bytes()
-        {
+    ) -> Result<Vec<D::Output>, CryptoError> {
+        let bytes = items.iter().map(|item| item.data_len() as u64).sum();
+        if rpc_capacity(&self.global, &self.endpoints[0].capacity).is_none_or(|max| bytes > max) {
             return Err(CryptoError::NonRetryableRequest(
                 "request exceeds global or endpoint admission capacity".into(),
             ));
@@ -1550,14 +1632,13 @@ impl EndpointSet {
                     // Another attempt. A request that may already have
                     // reached a provider is never re-sent unless retry-safe;
                     // one every earlier attempt proved unsent may go out.
-                    if !retry_safe && *sent {
-                        self.metrics
-                            .retries_refused_unsafe
-                            .fetch_add(1, Ordering::SeqCst);
-                        return Err(last_error.unwrap_or_else(|| {
-                            CryptoError::Retryable("provider is not retry-safe".to_string())
-                        }));
-                    }
+                    // The exits after a failed attempt enforce this: one
+                    // that is not retry-safe ends at a failure that may have
+                    // been sent and at any contract failure.
+                    debug_assert!(
+                        retry_safe || !*sent,
+                        "a request that may have been sent reached another attempt"
+                    );
                     let repeat = tried.iter().any(|t| Arc::ptr_eq(t, &endpoint));
                     if repeat {
                         // Endpoint-local retry budget (SPEC §32).
@@ -1585,7 +1666,7 @@ impl EndpointSet {
                 attempted = true;
                 // A nested set reports to this one through its result only.
                 let call = DISPATCH_OBSERVERS
-                    .scope(None, self.call_endpoint(&endpoint, context, &request, caps));
+                    .scope(None, self.call_endpoint(&endpoint, context, items, caps));
                 match self.until_deadline(deadline, call).await {
                     Err(Expired) => {
                         // Our timer canceled the RPC. Its delivery is unknown;
@@ -1613,12 +1694,7 @@ impl EndpointSet {
                                     probe.on_failure()
                                 };
                                 endpoint.charge(self.clock.now(), &err, transition);
-                                record_failure(&mut last_error, err);
-                                if let Some(dl) = deadline {
-                                    if self.clock.now() >= dl {
-                                        return Err(self.expire(last_error));
-                                    }
-                                }
+                                self.fail_attempt(&mut last_error, err, deadline)?;
                                 if !retry_safe && !unsent {
                                     // The request may have reached the
                                     // provider: never send it again. An
@@ -1669,12 +1745,7 @@ impl EndpointSet {
                                 if !peer_left {
                                     return Err(err);
                                 }
-                                record_failure(&mut last_error, err);
-                                if let Some(dl) = deadline {
-                                    if self.clock.now() >= dl {
-                                        return Err(self.expire(last_error));
-                                    }
-                                }
+                                self.fail_attempt(&mut last_error, err, deadline)?;
                             }
                             ErrorClass::NonRetryableRequest | ErrorClass::ProviderFatal => {
                                 // Not the endpoint's fault (or fatal for the
@@ -1726,9 +1797,7 @@ impl CryptoProvider for EndpointSet {
     }
 
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
-        let deadline = self
-            .max_operation_time()
-            .map(|limit| self.clock.now().saturating_add(limit));
+        let deadline = self.operation_deadline();
         let mut caps = self.common_caps_with_deadline(deadline).await?.clone();
         let budget = self.rpc_byte_limit();
         // Callers may plan either direction. Account for the largest ciphertext
@@ -1767,10 +1836,7 @@ impl CryptoProvider for EndpointSet {
         context: &CryptoContext,
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
-        let deadline = self
-            .config
-            .max_operation_time
-            .map(|d| self.clock.now().saturating_add(d));
+        let deadline = self.operation_deadline();
         let caps = self.common_caps_with_deadline(deadline).await?;
         let max_bytes = caps.batch.max_bytes.min(self.rpc_byte_limit());
         // Validate the entire input before sending even the first chunk.
@@ -1785,41 +1851,15 @@ impl CryptoProvider for EndpointSet {
                 "plaintext unit exceeds the common endpoint contract".into(),
             ));
         }
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < items.len() {
-            let end = start
-                + rpc_chunk_len(
-                    items[start..].iter().map(|item| item.data.len()),
-                    caps.batch.max_items as usize,
-                    max_bytes,
-                );
-            let chunk = &items[start..end];
-            let result = self
-                .dispatch(
-                    context,
-                    Request::Encrypt(chunk),
-                    deadline,
-                    caps.retry_safe,
-                    caps,
-                )
-                .await;
-            // Earlier chunks of this call were sent.
-            match result.map_err(|error| if start > 0 { error.maybe_sent() } else { error })? {
-                Response::Encrypted(mut result) => {
-                    if start == 0 {
-                        if end == items.len() {
-                            return Ok(result);
-                        }
-                        out.reserve_exact(items.len());
-                    }
-                    out.append(&mut result);
-                }
-                Response::Decrypted(_) => unreachable!(),
-            }
-            start = end;
-        }
-        Ok(out)
+        self.dispatch_chunks(
+            context,
+            items,
+            caps.batch.max_items as usize,
+            max_bytes,
+            deadline,
+            caps,
+        )
+        .await
     }
 
     async fn decrypt_batch(
@@ -1827,10 +1867,7 @@ impl CryptoProvider for EndpointSet {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        let deadline = self
-            .config
-            .max_operation_time
-            .map(|d| self.clock.now().saturating_add(d));
+        let deadline = self.operation_deadline();
         let caps = self.common_caps_with_deadline(deadline).await?;
         let budget = self.rpc_byte_limit();
         if items.iter().any(|item| {
@@ -1859,41 +1896,8 @@ impl CryptoProvider for EndpointSet {
                 "plaintext unit exceeds the common endpoint batch byte limit".into(),
             ));
         }
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < items.len() {
-            let end = start
-                + rpc_chunk_len(
-                    items[start..].iter().map(|item| item.data.len()),
-                    chunk_size,
-                    budget,
-                );
-            let chunk = &items[start..end];
-            let result = self
-                .dispatch(
-                    context,
-                    Request::Decrypt(chunk),
-                    deadline,
-                    caps.retry_safe,
-                    caps,
-                )
-                .await;
-            // Earlier chunks of this call were sent.
-            match result.map_err(|error| if start > 0 { error.maybe_sent() } else { error })? {
-                Response::Decrypted(mut result) => {
-                    if start == 0 {
-                        if end == items.len() {
-                            return Ok(result);
-                        }
-                        out.reserve_exact(items.len());
-                    }
-                    out.append(&mut result);
-                }
-                Response::Encrypted(_) => unreachable!(),
-            }
-            start = end;
-        }
-        Ok(out)
+        self.dispatch_chunks(context, items, chunk_size, budget, deadline, caps)
+            .await
     }
 }
 
@@ -1975,7 +1979,7 @@ mod admission_order_tests {
         let mut held = Vec::new();
         for (endpoint, admitted) in set.endpoints.iter().zip([2, 0, 1, 0, 2]) {
             for _ in 0..admitted {
-                held.push(endpoint.semaphore.try_acquire(0).expect("a free permit"));
+                held.push(endpoint.capacity.try_acquire(0).expect("a free permit"));
             }
         }
         let mut candidates = set.endpoints.clone();
@@ -2030,7 +2034,7 @@ mod admission_order_tests {
                 scope.spawn(move || {
                     for i in 0..TOGGLES_PER_THREAD {
                         let endpoint = &endpoints[(i * 7 + thread * 11) % ENDPOINTS];
-                        drop(endpoint.semaphore.try_acquire(0).expect("a free permit"));
+                        drop(endpoint.capacity.try_acquire(0).expect("a free permit"));
                     }
                     running.fetch_sub(1, Ordering::SeqCst);
                 });

@@ -6,6 +6,10 @@
 //! is BUG-187, `review_remote_restore_identity.rs`).
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
+
+use authority::inspect;
 use maki_backing::remote_witness::{
     namespace, Action, Phase, Record, Request, Role, Rpc, StateStore,
 };
@@ -105,16 +109,6 @@ impl Authority {
         assert_eq!(namespaces(root), std::slice::from_ref(&candidate));
         (record, candidate)
     }
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
 }
 
 fn entries(root: &Path) -> Vec<String> {

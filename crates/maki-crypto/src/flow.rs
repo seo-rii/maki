@@ -1,12 +1,10 @@
-//! Flow-control primitives (SPEC §30): dual count+byte semaphores and
-//! bounded queues with byte limits. All internal queues are bounded; all
-//! major queues also have byte limits (SPEC §12).
+//! Flow-control primitives (SPEC §30): a dual count+byte semaphore. The
+//! engine's request admission and the batch scheduler's lanes bound their
+//! queues with it, by item count and by bytes (SPEC §12).
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::CryptoError;
 
@@ -24,13 +22,21 @@ pub struct DualPermit {
     _bytes: OwnedSemaphorePermit,
 }
 
+/// The largest byte budget an admission supports: one acquisition of a
+/// Tokio semaphore takes at most `u32::MAX` permits. A configured byte limit
+/// above it is refused by maki-format's validation, which keeps its own copy
+/// of this value (`maki_format::config::MAX_ADMISSION_BYTES`; the crates do
+/// not depend on each other, and maki-nbdkit's `review_admission_ceiling.rs`
+/// checks that the two agree).
+pub const MAX_ADMISSION_BYTES: u64 = (u32::MAX >> 1) as u64;
+
 /// Count and byte ceilings supported by both local and global admission.
 /// Tokio bounds the permit count and each multi-permit acquisition.
 pub(crate) fn semaphore_limits(max_items: u32, max_bytes: u64) -> (usize, u64) {
     (
         (max_items as usize).min(Semaphore::MAX_PERMITS),
         max_bytes
-            .min(u64::from(u32::MAX >> 1))
+            .min(MAX_ADMISSION_BYTES)
             .min(Semaphore::MAX_PERMITS as u64),
     )
 }
@@ -117,67 +123,5 @@ impl DualSemaphore {
 
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
-    }
-}
-
-/// FIFO queue bounded by item count and bytes; `push` applies backpressure.
-pub struct BoundedQueue<T> {
-    capacity: DualSemaphore,
-    inner: parking_lot::Mutex<VecDeque<(T, DualPermit)>>,
-    notify: Notify,
-    len: AtomicUsize,
-}
-
-impl<T> BoundedQueue<T> {
-    pub fn new(max_items: u32, max_bytes: u64) -> Self {
-        Self {
-            capacity: DualSemaphore::new(max_items, max_bytes),
-            inner: parking_lot::Mutex::new(VecDeque::new()),
-            notify: Notify::new(),
-            len: AtomicUsize::new(0),
-        }
-    }
-
-    /// Enqueue, waiting for capacity (count and bytes).
-    pub async fn push(&self, item: T, bytes: u64) -> Result<(), CryptoError> {
-        let permit = self.capacity.acquire(bytes).await?;
-        let mut inner = self.inner.lock();
-        inner.push_back((item, permit));
-        // Publish the count before a consumer can remove this item and
-        // decrement it. Insertion and removal use the same critical section.
-        self.len.fetch_add(1, Ordering::SeqCst);
-        drop(inner);
-        self.notify.notify_one();
-        Ok(())
-    }
-
-    fn try_pop(&self) -> Option<T> {
-        let mut inner = self.inner.lock();
-        let (item, permit) = inner.pop_front()?;
-        self.len.fetch_sub(1, Ordering::SeqCst);
-        drop(inner);
-        drop(permit); // capacity released only once the item leaves the queue
-        Some(item)
-    }
-
-    /// Dequeue, waiting for an item.
-    pub async fn pop(&self) -> T {
-        loop {
-            let notified = self.notify.notified();
-            if let Some(item) = self.try_pop() {
-                // Wake the next waiter in case multiple pops raced.
-                self.notify.notify_one();
-                return item;
-            }
-            notified.await;
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len.load(Ordering::SeqCst)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }

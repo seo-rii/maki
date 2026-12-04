@@ -10,7 +10,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use maki_backing::{Backing, BackingFile, VolumeLock};
 use maki_control::server::ControlBackend;
 use maki_core::engine::{CheckpointPolicy, Engine, EngineLimits, EngineOptions};
 use maki_crypto::{
@@ -19,6 +18,7 @@ use maki_crypto::{
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
 use maki_nbdkit::control::EngineControlBackend;
 use maki_test_support::crash_backing::FaultOp;
+use maki_test_support::intercept::{FileOp, InterceptBacking};
 use maki_test_support::{CrashableBacking, FakeCryptoProvider, ManualClock};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -107,79 +107,33 @@ struct WriteGate {
     wake: Condvar,
 }
 
-#[derive(Default)]
+/// The crash model behind a hook that can hold a write back until the test
+/// releases it (the crash model's own fault hook runs under its lock).
 struct MetricBacking {
-    inner: CrashableBacking,
+    storage: Arc<InterceptBacking<CrashableBacking>>,
     gate: Arc<WriteGate>,
 }
 
-struct MetricFile {
-    inner: Arc<dyn BackingFile>,
-    gate: Arc<WriteGate>,
-}
-
-impl BackingFile for MetricFile {
-    fn read_at(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        self.inner.read_at(offset, data)
-    }
-
-    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        if self.gate.armed.swap(false, Ordering::SeqCst) {
-            self.gate.entered.notify_one();
-            let released = self.gate.released.lock().unwrap();
-            let (_released, timeout) = self
-                .gate
-                .wake
-                .wait_timeout_while(released, Duration::from_secs(10), |released| !*released)
-                .unwrap();
-            if timeout.timed_out() {
-                return Err(io::Error::other("test storage gate was not released"));
+impl Default for MetricBacking {
+    fn default() -> Self {
+        let storage = Arc::new(InterceptBacking::<CrashableBacking>::default());
+        let gate = Arc::new(WriteGate::default());
+        let held = gate.clone();
+        storage.set_file_hook(Some(Arc::new(move |op| {
+            if matches!(op, FileOp::WriteAt { .. }) && held.armed.swap(false, Ordering::SeqCst) {
+                held.entered.notify_one();
+                let released = held.released.lock().unwrap();
+                let (_released, timeout) = held
+                    .wake
+                    .wait_timeout_while(released, Duration::from_secs(10), |released| !*released)
+                    .unwrap();
+                if timeout.timed_out() {
+                    return Err(io::Error::other("test storage gate was not released"));
+                }
             }
-        }
-        self.inner.write_at(offset, data)
-    }
-
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        self.inner.set_len(len)
-    }
-
-    fn len(&self) -> io::Result<u64> {
-        self.inner.len()
-    }
-
-    fn sync_data(&self) -> io::Result<()> {
-        self.inner.sync_data()
-    }
-}
-
-impl Backing for MetricBacking {
-    fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
-        Ok(Arc::new(MetricFile {
-            inner: self.inner.open(path, create)?,
-            gate: self.gate.clone(),
-        }))
-    }
-
-    fn exists(&self, path: &str) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn remove(&self, path: &str) -> io::Result<()> {
-        self.inner.remove(path)
-    }
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.inner.rename(from, to)
-    }
-    fn create_dir_all(&self, path: &str) -> io::Result<()> {
-        self.inner.create_dir_all(path)
-    }
-    fn list(&self, path: &str) -> io::Result<Vec<String>> {
-        self.inner.list(path)
-    }
-    fn sync_dir(&self, path: &str) -> io::Result<()> {
-        self.inner.sync_dir(path)
-    }
-    fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
-        self.inner.try_lock(path)
+            Ok(())
+        })));
+        Self { storage, gate }
     }
 }
 
@@ -195,7 +149,7 @@ async fn fixture(
 ) {
     let backing = Arc::new(MetricBacking::default());
     init::create_volume_with_discard(
-        backing.as_ref(),
+        backing.storage.as_ref(),
         Superblock {
             generation: 0,
             volume_uuid: uuid::Uuid::from_u128(0x4E7A1C5),
@@ -219,7 +173,7 @@ async fn fixture(
     let provider = Arc::new(GatedProvider::default());
     let clock = Arc::new(ManualClock::new());
     let engine = Engine::attach(
-        backing.clone(),
+        backing.storage.clone(),
         provider.clone(),
         EngineOptions {
             clock: Some(clock.clone()),
@@ -324,7 +278,8 @@ async fn failed_flush_records_sync_and_full_request_latency() {
     engine.write(0, &[1; UNIT as usize], false).await.unwrap();
     let advancing = clock.clone();
     backing
-        .inner
+        .storage
+        .inner()
         .set_fault_hook(Some(Arc::new(move |op| match op {
             FaultOp::SyncData { path } if path.starts_with("journal/seg-") => {
                 advancing.advance(Duration::from_secs(4));
@@ -333,7 +288,7 @@ async fn failed_flush_records_sync_and_full_request_latency() {
             _ => None,
         })));
     assert!(engine.flush().await.is_err());
-    backing.inner.set_fault_hook(None);
+    backing.storage.inner().set_fault_hook(None);
     let failed = control.metrics().await;
     engine.flush().await.unwrap();
     let metrics = control.metrics().await;
@@ -460,7 +415,8 @@ async fn failed_fua_full_latency_includes_provider_wait_and_sync_error() {
     clock.advance(Duration::from_secs(2));
     let advancing = clock.clone();
     backing
-        .inner
+        .storage
+        .inner()
         .set_fault_hook(Some(Arc::new(move |op| match op {
             FaultOp::SyncData { path } if path.starts_with("journal/seg-") => {
                 advancing.advance(Duration::from_secs(4));
@@ -470,7 +426,7 @@ async fn failed_fua_full_latency_includes_provider_wait_and_sync_error() {
         })));
     provider.release.notify_waiters();
     assert!(write.await.unwrap().is_err());
-    backing.inner.set_fault_hook(None);
+    backing.storage.inner().set_fault_hook(None);
     let metrics = control.metrics().await;
     assert_eq!(metrics["maki_requests_error_total"], json!(1));
     assert_eq!(metrics["maki_requests_cancelled_total"], json!(0));
@@ -495,7 +451,8 @@ async fn failed_flush_full_latency_includes_wait_for_volume_lock() {
     clock.advance(Duration::from_secs(3));
     let advancing = clock.clone();
     backing
-        .inner
+        .storage
+        .inner()
         .set_fault_hook(Some(Arc::new(move |op| match op {
             FaultOp::SyncData { path } if path.starts_with("journal/seg-") => {
                 advancing.advance(Duration::from_secs(4));
@@ -507,7 +464,7 @@ async fn failed_flush_full_latency_includes_wait_for_volume_lock() {
     backing.gate.wake.notify_all();
     write.await.unwrap().unwrap();
     assert!(flush.await.is_err());
-    backing.inner.set_fault_hook(None);
+    backing.storage.inner().set_fault_hook(None);
     let metrics = control.metrics().await;
     assert_eq!(active["maki_active_requests"], json!(2));
     assert_latency(&metrics, "maki_flush_request_seconds", 1, 7.0);

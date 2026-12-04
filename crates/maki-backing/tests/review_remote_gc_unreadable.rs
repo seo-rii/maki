@@ -19,6 +19,8 @@
 //! may not rename (its directory is immutable).
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/seccomp.rs"]
 mod seccomp;
 #[path = "support/shared_dir.rs"]
@@ -31,37 +33,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
+use authority::{inspect, StoreRpc};
 use maki_backing::remote_gc::{GcUnfinished, GcUnreadable};
-use maki_backing::remote_witness::{
-    namespace, Action, CanonicalState, Record, Request, Role, Rpc, StateStore,
-};
-use maki_backing::{Backing, MemBacking, RollbackBacking};
+use maki_backing::remote_witness::{namespace, Action, CanonicalState, Record, Request, Role, Rpc};
+use maki_backing::{Backing, RollbackBacking};
 
 const CAPACITY: u64 = 16 * 4096;
 const IDENTITY: [u8; 16] = [0x6c; 16];
 
-struct LocalRpc(Mutex<StateStore>);
-
-impl Rpc for LocalRpc {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.0.lock().unwrap().handle(Role::Writer, request)
-    }
-}
-
 fn authority() -> Arc<dyn Rpc> {
-    Arc::new(LocalRpc(Mutex::new(
-        StateStore::create_backing(Arc::new(MemBacking::new()), IDENTITY).unwrap(),
-    )))
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
+    StoreRpc::in_memory(IDENTITY, Role::Writer)
 }
 
 fn commit(backing: &RollbackBacking, tag: &[u8]) {

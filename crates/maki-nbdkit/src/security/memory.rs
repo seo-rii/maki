@@ -75,27 +75,14 @@ mod linux {
     /// bytes. The kernel escapes nothing else in these fields, so any other
     /// backslash sequence is a malformed table.
     fn unescape_mount(bytes: &[u8]) -> Result<Vec<u8>, String> {
-        let mut result = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                let escaped = bytes
-                    .get(i + 1..i + 4)
-                    .ok_or("truncated mountinfo escape")?;
-                result.push(match escaped {
-                    b"040" => b' ',
-                    b"011" => b'\t',
-                    b"012" => b'\n',
-                    b"134" => b'\\',
-                    _ => return Err("invalid mountinfo escape".into()),
-                });
-                i += 4;
-            } else {
-                result.push(bytes[i]);
-                i += 1;
+        use crate::security::KernelEscapeError;
+        crate::security::unescape_kernel_path(bytes).map_err(|error| {
+            match error {
+                KernelEscapeError::Truncated => "truncated mountinfo escape",
+                KernelEscapeError::Unknown => "invalid mountinfo escape",
             }
-        }
-        Ok(result)
+            .to_string()
+        })
     }
 
     /// A path of the cgroup-v2 mount record, which admission resolves and

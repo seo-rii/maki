@@ -9,7 +9,7 @@ use maki_backing::{ReadOnlyRollbackBacking, RollbackBacking};
 use maki_core::engine::{AttachError, Engine, EngineLimits, EngineOptions};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_crypto::endpoint::EndpointSet;
-use maki_crypto::CryptoProvider;
+use maki_crypto::{Clock, CryptoProvider, SystemClock};
 use maki_crypto_local::keysource::{
     systemd_credential_source, EnvKeySource, FileKeySource, KeySource,
 };
@@ -211,7 +211,7 @@ fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backin
     // A protected root is never silently reinterpreted as a plain directory
     // if its configuration stanza is accidentally removed.
     if root
-        .join("rollback.format")
+        .join(maki_backing::ROLLBACK_MARKER)
         .try_exists()
         .map_err(|error| BACKING_ROOT.refusal(root, error))?
     {
@@ -364,7 +364,7 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
     }
     // As `build_backing` refuses it: a protected root is never read as a
     // plain one because its configuration stanza went missing.
-    if view.exists("rollback.format")? {
+    if view.exists(maki_backing::ROLLBACK_MARKER)? {
         return Err(DaemonError::Refused(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
@@ -517,24 +517,9 @@ pub fn volume_layout_present(config: &VolumeConfig) -> Result<bool, DaemonError>
             .try_exists()
             .map_err(|error| maki_backing::configured::BACKING_ROOT.refusal(root, error))
     };
-    Ok(present("rollback.format")?
+    Ok(present(maki_backing::ROLLBACK_MARKER)?
         || present(maki_format::layout::SUPERBLOCK_A)?
         || present(maki_format::layout::SUPERBLOCK_B)?)
-}
-
-/// Open and validate an existing volume before a tool chooses creation or
-/// explicitly authorized reuse. Protected backing must be opened through its
-/// witness; trying enrollment first cannot classify its AlreadyExists error.
-/// A present format marker with incomplete contents is an error, never a reset.
-pub fn existing_volume_from_config(
-    config: &VolumeConfig,
-) -> Result<Option<Superblock>, DaemonError> {
-    if !volume_layout_present(config)? {
-        return Ok(None);
-    }
-    let backing = build_backing(config)?;
-    let envelope = maki_format::superblock::load_volume_superblock(backing.as_ref())?;
-    Ok(Some(envelope.superblock))
 }
 
 /// Build the configured crypto provider. A remote provider's endpoints are
@@ -542,6 +527,13 @@ pub fn existing_volume_from_config(
 /// the configuration ([`configuration_mismatches`]) before any probe; a local
 /// provider is only built, and attach compares the configuration before it
 /// builds one.
+///
+/// A library entry point (SPEC §20, "a remote provider built on its own"):
+/// no binary of this workspace calls it, the daemon builds its provider
+/// inside attach ([`attach_from_config`]), and only tests reach it. It takes
+/// a configuration that may never have been validated, so the credential
+/// references and the `bounded-error` deadline are checked again on this
+/// path.
 pub async fn build_provider(config: &VolumeConfig) -> Result<Arc<dyn CryptoProvider>, DaemonError> {
     Ok(build_provider_with_endpoints(config).await?.0)
 }
@@ -554,7 +546,7 @@ pub async fn build_provider_with_endpoints(
 ) -> Result<(Arc<dyn CryptoProvider>, Option<Arc<EndpointSet>>), DaemonError> {
     prepare_provider(config)
         .await?
-        .verify(config, None, None)
+        .verify(config, None, None, Arc::new(SystemClock::new()))
         .await
 }
 
@@ -569,11 +561,12 @@ impl PreparedProvider {
         config: &VolumeConfig,
         volume: Option<&Arc<Volume>>,
         progress: Option<Arc<ProbeProgress>>,
+        clock: Arc<dyn Clock>,
     ) -> Result<(Arc<dyn CryptoProvider>, Option<Arc<EndpointSet>>), DaemonError> {
         let set = match self {
             Self::Local(provider) => return Ok((provider, None)),
             Self::Remote(endpoints) => {
-                dispatch_endpoint_set(config, endpoints, volume, progress).await?
+                dispatch_endpoint_set(config, endpoints, volume, progress, clock).await?
             }
         };
         // Expand before entering the dispatcher, so retry and admission account
@@ -806,11 +799,14 @@ fn websocket_endpoints(
         let provider = maki_crypto_websocket::WsCryptoProvider::new_checked(
             maki_crypto_websocket::WsProviderSpec {
                 url: endpoint.url.clone(),
-                capabilities: capabilities_from_config(config, "remote-websocket"),
+                capabilities: maki_crypto_http::capabilities_from_config(
+                    config,
+                    "remote-websocket",
+                ),
                 timeout: ws
                     .timeout
                     .map(|d| d.0)
-                    .unwrap_or(std::time::Duration::from_secs(10)),
+                    .unwrap_or(maki_format::config::DEFAULT_REMOTE_TIMEOUT),
                 max_frame_bytes,
                 tls: tls.clone(),
             },
@@ -871,11 +867,11 @@ fn grpc_endpoints(
             .clone()
             .unwrap_or_else(|| maki_format::config::DEFAULT_GRPC_DECRYPT_PATH.to_string()),
         metadata: Vec::new(),
-        capabilities: capabilities_from_config(config, "remote-grpc"),
+        capabilities: maki_crypto_http::capabilities_from_config(config, "remote-grpc"),
         timeout: grpc
             .timeout
             .map(|d| d.0)
-            .unwrap_or(std::time::Duration::from_secs(10)),
+            .unwrap_or(maki_format::config::DEFAULT_REMOTE_TIMEOUT),
         max_message_bytes: grpc.message_byte_limit()?,
     };
     for (name, value) in &grpc.metadata {
@@ -902,36 +898,6 @@ fn grpc_endpoints(
         endpoints.push((endpoint.name.clone(), Arc::new(provider)));
     }
     Ok(endpoints)
-}
-
-/// Declared `[crypto.capabilities]` as `CryptoCapabilities` (the same
-/// mapping the HTTP provider applies inside `from_config`).
-fn capabilities_from_config(
-    config: &VolumeConfig,
-    provider_id: &str,
-) -> maki_crypto::CryptoCapabilities {
-    let caps_cfg = &config.crypto.capabilities;
-    let capability = |s: &str| match s {
-        "verified" => maki_crypto::Capability::Contractual,
-        "contractual" => maki_crypto::Capability::Contractual,
-        _ => maki_crypto::Capability::Absent,
-    };
-    maki_crypto::CryptoCapabilities {
-        provider_id: provider_id.to_string(),
-        crypto_compatibility_id: config.crypto.crypto_compatibility_id.clone(),
-        supported_plaintext_sizes: caps_cfg.supported_plaintext_sizes.clone(),
-        max_ciphertext_size: caps_cfg.max_ciphertext_size,
-        stateless: caps_cfg.stateless,
-        retry_safe: caps_cfg.retry_safe,
-        batch: maki_crypto::BatchCapability {
-            supported: true,
-            max_items: config.effective_batch_max_items(),
-            max_bytes: config.crypto.batch.max_bytes.0,
-        },
-        integrity: capability(&caps_cfg.integrity),
-        context_binding: capability(&caps_cfg.context_binding),
-        replay_protection: capability(&caps_cfg.replay_protection),
-    }
 }
 
 /// Resolve a metadata value: literal as-is (validation already rejected
@@ -1358,34 +1324,33 @@ async fn cross_validate_reachable(
 /// endpoint's failure. The one exception is a lone endpoint that failed
 /// only transiently and whose probe request may be sent again: it is
 /// retried under the availability policy.
+///
+/// `volume` is `None` only for a provider built on its own
+/// ([`build_provider_with_endpoints`]), which recovers the volume here as
+/// attach does ([`recover_volume`]). `clock` is the set's clock; attach
+/// passes the one its engine and batch scheduler use.
 async fn dispatch_endpoint_set(
     config: &VolumeConfig,
     endpoints: Vec<(String, Arc<dyn CryptoProvider>)>,
     volume: Option<&Arc<Volume>>,
     progress: Option<Arc<ProbeProgress>>,
+    clock: Arc<dyn Clock>,
 ) -> Result<Arc<EndpointSet>, DaemonError> {
+    // Validation requires a deadline under `bounded-error`; a provider built
+    // on its own may be handed a configuration that never was validated, and
+    // is refused as validation refuses it, before any volume is opened.
+    let dispatch = dispatch_config(config)?;
     // Provider-only construction still needs a real, exclusively held volume;
     // constructing transports first retains early credential/config errors.
     let recovered;
     let volume = match volume {
         Some(volume) => volume,
         None => {
-            let backing = build_backing_to_attach(config)?;
-            let options = engine_options(config).volume;
-            recovered = Arc::new(
-                tokio::task::spawn_blocking(move || Volume::recover(backing, options))
-                    .await
-                    .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?
-                    .map_err(AttachError::from)?,
-            );
+            recovered = recover_volume(config, engine_options(config).volume, None).await?;
             &recovered
         }
     };
     refuse_configuration_mismatch(config, volume.superblock())?;
-    use maki_crypto::checked::CheckedProvider;
-    use maki_crypto::clock::SystemClock;
-    use maki_crypto::endpoint::{DispatchConfig, EndpointValidator};
-    use maki_crypto::selftest::{cross_endpoint_self_test, provider_self_test};
 
     let unit = config.volume.crypto_unit_size as usize;
     let prefix_bytes = config.crypto.random_prefix_bytes;
@@ -1431,62 +1396,11 @@ async fn dispatch_endpoint_set(
             outcomes.push(outcome?);
         }
     }
-    let mut reachable: Vec<(String, Arc<dyn CryptoProvider>)> = Vec::new();
-    // A failed endpoint with the failure to report and whether the
-    // dispatcher may send the probe's request to it again.
-    let mut failed: Vec<(
-        String,
-        Arc<dyn CryptoProvider>,
-        maki_crypto::CryptoError,
-        bool,
-    )> = Vec::new();
-    let lone = endpoints.len() == 1;
     let configured: Vec<String> = endpoints.iter().map(|(name, _)| name.clone()).collect();
-    for ((name, provider), outcome) in endpoints.into_iter().zip(outcomes) {
-        match outcome {
-            ProbeOutcome::Reachable => reachable.push((name, provider)),
-            ProbeOutcome::Failed(e, resendable) => failed.push((name, provider, e, resendable)),
-        }
-    }
-    // A lone endpoint has no peer to serve while it is away. When no probe
-    // attempt gave an endpoint failure and the dispatcher may send the
-    // probe's request again (the provider is retry-safe, or no attempt may
-    // have reached the endpoint), the engine self-test retries it through
-    // the dispatcher under the availability policy: `stall` waits for it,
-    // `bounded-error` gives up at `max_operation_time`. Otherwise the
-    // probe's failure is final, as the dispatcher would make it: an endpoint
-    // failure (TLS authentication, a refused or misrouted request) in any
-    // attempt shows the endpoint cannot serve as configured, and a request of
-    // a provider that is not retry-safe that may have reached the endpoint
-    // is never sent again (SPEC §18).
-    if lone && matches!(&failed[..], [(_, _, _, true)]) {
-        let (name, provider, e, _) = failed.pop().expect("one failed endpoint");
-        let policy = match config.crypto.availability_policy {
-            maki_format::config::AvailabilityPolicy::Stall => "stall",
-            maki_format::config::AvailabilityPolicy::BoundedError => "bounded-error",
-        };
-        tracing::warn!(
-            "endpoint {name:?} unreachable at attach ({e}); it is the only endpoint, so the \
-             attach keeps retrying it under the `{policy}` availability policy"
-        );
-        reachable.push((name, provider));
-    }
-    let mut quarantined: Vec<(String, Arc<dyn CryptoProvider>)> = Vec::new();
-    let mut unreachable: Vec<String> = Vec::new();
-    for (name, provider, e, _) in failed {
-        // A lone endpoint left here refuses the attach, whose error says why.
-        if !lone {
-            tracing::warn!("endpoint {name:?} quarantined: unreachable at attach ({e})");
-        }
-        unreachable.push(format!("{name:?}: {e}"));
-        quarantined.push((name, provider));
-    }
-    if reachable.is_empty() {
-        return Err(DaemonError::Unreachable(format!(
-            "no remote endpoint is reachable; attach refused ({})",
-            unreachable.join("; ")
-        )));
-    }
+    let ProbedEndpoints {
+        reachable,
+        quarantined,
+    } = classify_probe_outcomes(endpoints, outcomes, config.crypto.availability_policy)?;
 
     // 2. Interchangeability among the reachable ones (SPEC 34).
     let mut flagged =
@@ -1512,26 +1426,120 @@ async fn dispatch_endpoint_set(
     })
     .await
     .map_err(|e| DaemonError::Internal(format!("canary storage worker failed: {e}")))??;
-    // The set runs this validation for an endpoint quarantined at attach and
-    // again for one whose circuit opened, which may have come back as
-    // another backend; with no other validated endpoint admitting requests
-    // the latter is its own reference, so the canary decrypt below is what
-    // tells its key. The set excludes the candidate for good when this
-    // validation fails with `ProviderFatal` or `UnsupportedContext`
-    // (`EndpointValidator`).
-    // `reference` and `candidate` are the set's validation views, which
-    // relabel every failure an endpoint returns that proves nothing, so the
-    // checks below reach such a verdict only from the candidate's own
-    // replies. The random-prefix wrapper stacked on the views here has
-    // errors of its own, but none that a configuration attach accepted can
-    // produce: it checks the capabilities, unit size and RPC byte budgets
-    // that configuration validation, the reachability probe and `verify`
-    // already checked, and the checks split their requests by its batch
-    // limits. Its one runtime failure, an operating-system random source
-    // that fails, fails every encrypt the volume serves as well.
-    let validation_context = context.clone();
-    let validator: EndpointValidator = Arc::new(move |reference, candidate, _request_context| {
-        let context = validation_context.clone();
+    let validator = endpoint_validator(context, canary, unit, prefix_bytes);
+    Ok(Arc::new(
+        EndpointSet::with_quarantine(flagged, Some(validator), dispatch, clock)
+            .with_plaintext_size(config.provider_plaintext_size()?),
+    ))
+}
+
+/// The endpoints the attach probes leave a set with: those the cross-check
+/// validates against each other, in configuration order, and those it
+/// quarantines as unreachable.
+struct ProbedEndpoints {
+    reachable: Vec<NamedEndpoint>,
+    quarantined: Vec<NamedEndpoint>,
+}
+
+/// Sort the endpoints by their probe's outcome (`outcomes` holds one per
+/// endpoint, in the same order), logging each one quarantined. At least
+/// one endpoint must be reachable, or the attach is refused with each
+/// endpoint's failure.
+fn classify_probe_outcomes(
+    endpoints: Vec<NamedEndpoint>,
+    outcomes: Vec<ProbeOutcome>,
+    policy: maki_format::config::AvailabilityPolicy,
+) -> Result<ProbedEndpoints, DaemonError> {
+    let mut reachable: Vec<NamedEndpoint> = Vec::new();
+    // A failed endpoint with the failure to report and whether the
+    // dispatcher may send the probe's request to it again.
+    let mut failed: Vec<(
+        String,
+        Arc<dyn CryptoProvider>,
+        maki_crypto::CryptoError,
+        bool,
+    )> = Vec::new();
+    let lone = endpoints.len() == 1;
+    for ((name, provider), outcome) in endpoints.into_iter().zip(outcomes) {
+        match outcome {
+            ProbeOutcome::Reachable => reachable.push((name, provider)),
+            ProbeOutcome::Failed(e, resendable) => failed.push((name, provider, e, resendable)),
+        }
+    }
+    // A lone endpoint has no peer to serve while it is away. When no probe
+    // attempt gave an endpoint failure and the dispatcher may send the
+    // probe's request again (the provider is retry-safe, or no attempt may
+    // have reached the endpoint), the engine self-test retries it through
+    // the dispatcher under the availability policy: `stall` waits for it,
+    // `bounded-error` gives up at `max_operation_time`. Otherwise the
+    // probe's failure is final, as the dispatcher would make it: an endpoint
+    // failure (TLS authentication, a refused or misrouted request) in any
+    // attempt shows the endpoint cannot serve as configured, and a request of
+    // a provider that is not retry-safe that may have reached the endpoint
+    // is never sent again (SPEC §18).
+    if lone && matches!(&failed[..], [(_, _, _, true)]) {
+        let (name, provider, e, _) = failed.pop().expect("one failed endpoint");
+        let policy = match policy {
+            maki_format::config::AvailabilityPolicy::Stall => "stall",
+            maki_format::config::AvailabilityPolicy::BoundedError => "bounded-error",
+        };
+        tracing::warn!(
+            "endpoint {name:?} unreachable at attach ({e}); it is the only endpoint, so the \
+             attach keeps retrying it under the `{policy}` availability policy"
+        );
+        reachable.push((name, provider));
+    }
+    let mut quarantined: Vec<NamedEndpoint> = Vec::new();
+    let mut unreachable: Vec<String> = Vec::new();
+    for (name, provider, e, _) in failed {
+        // A lone endpoint left here refuses the attach, whose error says why.
+        if !lone {
+            tracing::warn!("endpoint {name:?} quarantined: unreachable at attach ({e})");
+        }
+        unreachable.push(format!("{name:?}: {e}"));
+        quarantined.push((name, provider));
+    }
+    if reachable.is_empty() {
+        return Err(DaemonError::Unreachable(format!(
+            "no remote endpoint is reachable; attach refused ({})",
+            unreachable.join("; ")
+        )));
+    }
+    Ok(ProbedEndpoints {
+        reachable,
+        quarantined,
+    })
+}
+
+/// The validation an [`EndpointSet`] runs for an endpoint quarantined at
+/// attach and again for one whose circuit opened, which may have come back
+/// as another backend; with no other validated endpoint admitting requests
+/// the latter is its own reference, so the decrypt of the volume's key
+/// `canary` (none before the volume has one) is what tells its key. The set
+/// excludes the candidate for good when this validation fails with
+/// `ProviderFatal` or `UnsupportedContext` (`EndpointValidator`).
+///
+/// `reference` and `candidate` are the set's validation views, which
+/// relabel every failure an endpoint returns that proves nothing, so the
+/// checks below reach such a verdict only from the candidate's own
+/// replies. The random-prefix wrapper stacked on the views here has
+/// errors of its own, but none that a configuration attach accepted can
+/// produce: it checks the capabilities, unit size and RPC byte budgets
+/// that configuration validation, the reachability probe and `verify`
+/// already checked, and the checks split their requests by its batch
+/// limits. Its one runtime failure, an operating-system random source
+/// that fails, fails every encrypt the volume serves as well.
+fn endpoint_validator(
+    context: maki_crypto::CryptoContext,
+    canary: Option<maki_format::canary::KeyCanary>,
+    unit: usize,
+    prefix_bytes: u32,
+) -> maki_crypto::endpoint::EndpointValidator {
+    use maki_crypto::checked::CheckedProvider;
+    use maki_crypto::selftest::{cross_endpoint_self_test, provider_self_test};
+
+    Arc::new(move |reference, candidate, _request_context| {
+        let context = context.clone();
         let canary = canary.clone();
         Box::pin(async move {
             let candidate = apply_random_prefix(
@@ -1589,23 +1597,19 @@ async fn dispatch_endpoint_set(
             }
             cross_endpoint_self_test(reference.as_ref(), candidate.as_ref(), &context, unit).await
         })
-    });
+    })
+}
 
+/// The endpoint set's retry, retry budget, circuit breaker, inflight
+/// limits and deadline, as `[crypto]` and `[limits]` configure them.
+fn dispatch_config(
+    config: &VolumeConfig,
+) -> Result<maki_crypto::endpoint::DispatchConfig, ConfigError> {
     let retry = &config.crypto.retry;
     let budget = &config.crypto.retry_budget;
     let breaker = &config.crypto.circuit_breaker;
     let limits = &config.limits;
-    let max_operation_time = match config.crypto.availability_policy {
-        maki_format::config::AvailabilityPolicy::Stall => None,
-        maki_format::config::AvailabilityPolicy::BoundedError => Some(
-            config
-                .crypto
-                .max_operation_time
-                .map(|d| d.0)
-                .unwrap_or(std::time::Duration::from_secs(30)),
-        ),
-    };
-    let dispatch = DispatchConfig {
+    Ok(maki_crypto::endpoint::DispatchConfig {
         retry: maki_crypto::retry::RetryPolicy {
             initial_delay: retry.initial_delay.0,
             max_delay: retry.max_delay.0,
@@ -1627,19 +1631,10 @@ async fn dispatch_endpoint_set(
         per_endpoint_max_inflight: limits.max_inflight_per_endpoint,
         per_endpoint_max_bytes: limits.max_inflight_bytes_per_endpoint.0,
         max_attempts: None,
-        max_operation_time,
+        max_operation_time: config.crypto.effective_max_operation_time()?,
         retry_safe: config.crypto.capabilities.retry_safe,
         validation_interval: breaker.open_initial.0,
-    };
-    Ok(Arc::new(
-        EndpointSet::with_quarantine(
-            flagged,
-            Some(validator),
-            dispatch,
-            Arc::new(SystemClock::new()),
-        )
-        .with_plaintext_size(config.provider_plaintext_size()?),
-    ))
+    })
 }
 
 pub fn engine_options(config: &VolumeConfig) -> EngineOptions {
@@ -1737,7 +1732,7 @@ impl From<ConfigurationMismatch> for DaemonError {
 /// does not store, in the order attach compares them: the geometry, the NBD
 /// sizes it must serve, the provider type, the key identity and the
 /// compatibility id. Nothing here loads a credential or contacts a provider.
-pub fn configuration_mismatches(
+pub(crate) fn configuration_mismatches(
     config: &VolumeConfig,
     superblock: &Superblock,
 ) -> Result<Vec<ConfigurationMismatch>, DaemonError> {
@@ -1987,25 +1982,25 @@ pub fn report_configuration_mismatches(
     Ok(())
 }
 
+/// An attached volume: the ready engine, and when the provider is remote
+/// the batch scheduler's stats handle and the endpoint dispatcher (SPEC 30:
+/// remote calls are coalesced through a bounded batch scheduler; local
+/// providers are called directly). Both feed the control plane's metrics.
+pub struct Attached {
+    pub engine: Engine,
+    pub scheduler_stats: Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
+    pub endpoints: Option<Arc<EndpointSet>>,
+}
+
 /// Recovery + provider verification + ready engine (SPEC §27).
 pub async fn attach_from_config(config: &VolumeConfig) -> Result<Engine, DaemonError> {
-    Ok(attach_from_config_with_stats(config).await?.0)
+    Ok(attach_from_config_with_stats(config).await?.engine)
 }
 
 /// Like [`attach_from_config`], also returning the batch scheduler's stats
-/// handle and the endpoint dispatcher when the provider is remote (SPEC
-/// 30: remote calls are coalesced through a bounded batch scheduler; local
-/// providers are called directly). Both feed the control plane's metrics.
-pub async fn attach_from_config_with_stats(
-    config: &VolumeConfig,
-) -> Result<
-    (
-        Engine,
-        Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
-        Option<Arc<EndpointSet>>,
-    ),
-    DaemonError,
-> {
+/// handle and the endpoint dispatcher when the provider is remote
+/// ([`Attached`]).
+pub async fn attach_from_config_with_stats(config: &VolumeConfig) -> Result<Attached, DaemonError> {
     attach_from_config_with_progress(config, None, None).await
 }
 
@@ -2015,14 +2010,7 @@ pub(crate) async fn attach_from_config_with_progress(
     config: &VolumeConfig,
     recovery: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
     probing: Option<Arc<ProbeProgress>>,
-) -> Result<
-    (
-        Engine,
-        Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
-        Option<Arc<EndpointSet>>,
-    ),
-    DaemonError,
-> {
+) -> Result<Attached, DaemonError> {
     // Process hardening first (SPEC 36-37): nothing secret exists yet.
     crate::security::apply(config)?;
     attach_hardened(config, recovery, probing, None).await
@@ -2033,33 +2021,18 @@ async fn attach_hardened(
     progress: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
     probing: Option<Arc<ProbeProgress>>,
     prepared: Option<PreparedProvider>,
-) -> Result<
-    (
-        Engine,
-        Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
-        Option<Arc<EndpointSet>>,
-    ),
-    DaemonError,
-> {
+) -> Result<Attached, DaemonError> {
     // Every cataloged shard keeps a descriptor (BUG-124). A refusal leaves
     // the inherited limit; an open that then fails reports EMFILE.
     if let Err(e) = maki_backing::raise_open_file_limit() {
         tracing::warn!("cannot raise the open-file soft limit: {e}");
     }
-    let backing = build_backing_to_attach(config)?;
     let mut options = engine_options(config);
-    let recovery_options = options.volume.clone();
-    let volume = Arc::new(
-        tokio::task::spawn_blocking(move || match progress {
-            Some(progress) => {
-                Volume::recover_with_progress(backing, recovery_options, progress.as_ref())
-            }
-            None => Volume::recover(backing, recovery_options),
-        })
-        .await
-        .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?
-        .map_err(AttachError::from)?,
-    );
+    // One clock for the engine, the batch scheduler and the endpoint set, so
+    // the assembled daemon runs on one timeline.
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    options.clock = Some(clock.clone());
+    let volume = recover_volume(config, options.volume.clone(), progress).await?;
     // Everything the configuration fixes at creation, before any provider
     // credential is loaded or transport built; `maki check` reports the same
     // comparison. Opening the backing and recovery come first: the
@@ -2077,12 +2050,14 @@ async fn attach_hardened(
         Some(provider) => provider,
         None => prepare_provider(config).await?,
     };
-    let (provider, endpoints) = prepared.verify(config, Some(&volume), probing).await?;
-    let (provider, stats) = if config.crypto.provider.starts_with("remote-") {
+    let (provider, endpoints) = prepared
+        .verify(config, Some(&volume), probing, clock.clone())
+        .await?;
+    let (provider, scheduler_stats) = if config.crypto.provider.starts_with("remote-") {
         let scheduler = maki_crypto::scheduler::BatchScheduler::with_unit_size(
             provider,
             scheduler_config(config),
-            Arc::new(maki_crypto::SystemClock::new()),
+            clock,
             config.volume.crypto_unit_size,
         );
         let stats = scheduler.stats();
@@ -2095,7 +2070,31 @@ async fn attach_hardened(
     })?;
     let engine = Engine::attach_recovered(volume, provider, options).await?;
     crate::security::recheck_memory_budget(config)?;
-    Ok((engine, stats, endpoints))
+    Ok(Attached {
+        engine,
+        scheduler_stats,
+        endpoints,
+    })
+}
+
+/// Open the configured backing for a writer ([`build_backing_to_attach`])
+/// and recover the volume in it on a blocking worker, reporting each
+/// completed unit of recovery work to `progress`: attach, and a remote
+/// provider built on its own.
+async fn recover_volume(
+    config: &VolumeConfig,
+    options: VolumeOptions,
+    progress: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
+) -> Result<Arc<Volume>, DaemonError> {
+    let backing = build_backing_to_attach(config)?;
+    let volume = tokio::task::spawn_blocking(move || match progress {
+        Some(progress) => Volume::recover_with_progress(backing, options, progress.as_ref()),
+        None => Volume::recover(backing, options),
+    })
+    .await
+    .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?
+    .map_err(AttachError::from)?;
+    Ok(Arc::new(volume))
 }
 
 /// `[crypto.batch]` targets and maxima plus the `[limits]` pending bounds
@@ -2172,7 +2171,7 @@ impl VolumeCreationConfig {
         self.create(false)?;
         Ok(attach_hardened(&self.0, None, None, Some(prepared))
             .await?
-            .0)
+            .engine)
     }
 }
 
@@ -2195,11 +2194,6 @@ pub fn create_volume_from_config_str(raw: &str) -> Result<Superblock, DaemonErro
 /// Initialize a new v3 volume with discard support.
 pub fn create_volume_with_discard_from_config_str(raw: &str) -> Result<Superblock, DaemonError> {
     VolumeCreationConfig::parse(raw)?.create(true)
-}
-
-/// Create and attach a new volume using the supplied configuration.
-pub async fn create_and_attach_from_config_str(raw: &str) -> Result<Engine, DaemonError> {
-    VolumeCreationConfig::parse(raw)?.create_and_attach().await
 }
 
 fn create_volume_from_config(
@@ -2360,11 +2354,7 @@ fn new_superblock(config: &VolumeConfig) -> Result<Superblock, DaemonError> {
 /// The per-volume control socket path (SPEC §7): `control.socket`, or
 /// `/run/maki-control/<volume>/control.sock`.
 pub fn control_socket_path(config: &VolumeConfig) -> String {
-    config
-        .control
-        .socket
-        .clone()
-        .unwrap_or_else(|| format!("/run/maki-control/{}/control.sock", config.volume.name))
+    config.control_socket_path()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -2504,7 +2494,7 @@ mod capability_mode_tests {
                 config.crypto.capabilities.integrity = level.into();
                 config.crypto.capabilities.context_binding = level.into();
                 config.crypto.capabilities.replay_protection = level.into();
-                let capabilities = capabilities_from_config(&config, provider);
+                let capabilities = maki_crypto_http::capabilities_from_config(&config, provider);
                 assert_eq!(capabilities.integrity, expected, "{provider}: {level}");
                 assert_eq!(
                     capabilities.context_binding, expected,
@@ -2534,6 +2524,10 @@ mod capability_mode_tests {
 #[cfg(all(test, feature = "fake-provider"))]
 #[path = "endpoint_probe_tests.rs"]
 mod endpoint_probe_tests;
+
+#[cfg(all(test, feature = "fake-provider"))]
+#[path = "endpoint_set_tests.rs"]
+mod endpoint_set_tests;
 
 #[cfg(all(test, feature = "fake-provider"))]
 mod startup_reference_tests {

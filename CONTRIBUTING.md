@@ -68,7 +68,9 @@ SPEC §41 applies to every change:
   is one (`review_*.rs` files are the regression suites for external
   reviews; `docs/review-remediation.md` records each finding's status).
 - Extended tests live behind `#[ignore]`; their historical `phase*_gate_full`
-  names are stable identifiers.
+  names are stable identifiers. The `nightly-gates` job links only the test
+  binaries it lists: a file that gains its first ignored test is added to
+  that list (`scripts/test_ci_gate_validation.py` fails until it is).
 
 Rules the test infrastructure imposes:
 
@@ -80,6 +82,10 @@ Rules the test infrastructure imposes:
   (`drop` + `recover`, page cache survives) from a power loss (`crash*`), and
   start each process of the code under test on `backing.process()`, which a
   power loss kills.
+- A test that must hold back or fail a file operation wraps its backing in
+  `maki_test_support::intercept::InterceptBacking`, which forwards every
+  trait method, rather than a forwarding wrapper of its own, which silently
+  takes the trait defaults for the methods it does not forward.
 - Debug builds run `check_invariants()` after every mutation; a sanitizer
   panic is a real bug, not flakiness.
 

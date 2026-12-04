@@ -5,7 +5,7 @@ use std::sync::Arc;
 use maki_crypto::breaker::CircuitState;
 use maki_crypto::CryptoProvider;
 use maki_nbdkit::daemon::{
-    attach_from_config_with_stats, create_volume_from_config_str, parse_and_validate,
+    attach_from_config_with_stats, create_volume_from_config_str, parse_and_validate, Attached,
 };
 use maki_test_support::http_chaos::{Handler, ResponseSpec, TestServer};
 
@@ -86,7 +86,11 @@ async fn roundtrip(prefix: u32) {
     );
     let cfg = parse_and_validate(&raw).unwrap();
     create_volume_from_config_str(&raw).unwrap();
-    let (engine, stats, set) = attach_from_config_with_stats(&cfg)
+    let Attached {
+        engine,
+        scheduler_stats: stats,
+        endpoints: set,
+    } = attach_from_config_with_stats(&cfg)
         .await
         .expect("a supported 512-byte volume must attach under its own valid byte limit");
     assert!(stats.is_some(), "use the actual remote scheduler at attach");
@@ -113,7 +117,7 @@ async fn roundtrip(prefix: u32) {
     engine.checkpoint().await.unwrap();
     drop((engine, set));
     left.set_handler(reversible());
-    let (engine, _, _) = attach_from_config_with_stats(&cfg).await.unwrap();
+    let engine = attach_from_config_with_stats(&cfg).await.unwrap().engine;
     assert_eq!(engine.read(0, 1024).await.unwrap(), expected);
 }
 

@@ -9,7 +9,7 @@ use rand::SeedableRng;
 
 use maki_crypto::breaker::{BreakerConfig, CircuitBreaker, CircuitState};
 use maki_crypto::endpoint::{DispatchConfig, EndpointSet};
-use maki_crypto::flow::{BoundedQueue, DualSemaphore};
+use maki_crypto::flow::DualSemaphore;
 use maki_crypto::retry::{full_jitter_delay, RetryBudget, RetryBudgetConfig, RetryPolicy};
 use maki_crypto::{CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBuffer};
 use maki_test_support::fake_provider::FakeCryptoProvider;
@@ -127,76 +127,6 @@ async fn oversized_acquire_is_rejected() {
     assert!(sem.try_acquire(4096).is_none());
     let r = tokio::time::timeout(Duration::from_millis(100), sem.acquire(4096)).await;
     assert!(matches!(r, Ok(Err(CryptoError::NonRetryableRequest(_)))));
-}
-
-// ---------- bounded queue ----------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bounded_queue_blocks_at_capacity_and_preserves_fifo() {
-    let queue = Arc::new(BoundedQueue::<u32>::new(4, 10_000));
-    // Fill to capacity.
-    for i in 0..4u32 {
-        queue.push(i, 100).await.unwrap();
-    }
-    assert_eq!(queue.len(), 4);
-    // Fifth push must block until a pop.
-    let q2 = queue.clone();
-    let pusher = tokio::spawn(async move {
-        q2.push(4, 100).await.unwrap();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!pusher.is_finished(), "push beyond capacity must block");
-    assert_eq!(queue.pop().await, 0, "FIFO order");
-    pusher.await.unwrap();
-    for expect in 1..=4u32 {
-        assert_eq!(queue.pop().await, expect);
-    }
-    assert_eq!(queue.len(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bounded_queue_enforces_byte_limit() {
-    let queue = Arc::new(BoundedQueue::<Vec<u8>>::new(100, 2048));
-    queue.push(vec![0; 1024], 1024).await.unwrap();
-    queue.push(vec![0; 1024], 1024).await.unwrap();
-    let q2 = queue.clone();
-    let pusher = tokio::spawn(async move {
-        q2.push(vec![0; 512], 512).await.unwrap();
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!pusher.is_finished(), "byte-full queue must block pushes");
-    queue.pop().await;
-    pusher.await.unwrap();
-}
-
-/// SPEC §47 "100,000 pending requests": bounded memory, all delivered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hundred_thousand_requests_through_bounded_queue() {
-    let queue = Arc::new(BoundedQueue::<u64>::new(512, 1 << 20));
-    let total = 100_000u64;
-    let producer = {
-        let queue = queue.clone();
-        tokio::spawn(async move {
-            for i in 0..total {
-                queue.push(i, 8).await.unwrap();
-                assert!(queue.len() <= 512, "queue bound violated");
-            }
-        })
-    };
-    let consumer = {
-        let queue = queue.clone();
-        tokio::spawn(async move {
-            let mut sum = 0u64;
-            for _ in 0..total {
-                sum += queue.pop().await;
-            }
-            sum
-        })
-    };
-    producer.await.unwrap();
-    let sum = consumer.await.unwrap();
-    assert_eq!(sum, total * (total - 1) / 2, "lost or duplicated items");
-    assert_eq!(queue.len(), 0);
 }
 
 // ---------- full jitter ----------

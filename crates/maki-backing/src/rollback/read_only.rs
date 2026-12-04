@@ -108,7 +108,7 @@ impl Freshness {
     fn stops_view(&self, error: &io::Error) -> bool {
         match self {
             Self::Local(witness) => witness.is_poisoned(),
-            Self::Remote { .. } => remote::stops_remote_session(error),
+            Self::Remote { .. } => crate::remote_witness::stops_remote_session(error),
             Self::BeforeClaim => false,
         }
     }
@@ -555,23 +555,15 @@ impl View {
     }
 
     /// Read and authenticate one committed page, as a writer's view does
-    /// (`State::read_page`).
+    /// ([`read_committed_page`]).
     fn read_page(&self, page: &PageRef, bytes: &mut [u8]) -> io::Result<()> {
-        if let Err(error) = self.arena.read_at(page.slot * PAGE, bytes) {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-            ) {
-                self.stop(&format_args!("arena page read failed: {error}"));
-            }
-            return Err(error);
-        }
-        if page_digest(&self.manifest.identity, bytes) != page.hash {
-            let error = invalid("rollback arena page authentication failed");
-            self.stop(&error);
-            return Err(error);
-        }
-        Ok(())
+        read_committed_page(
+            self.arena.as_ref(),
+            &self.manifest.identity,
+            page,
+            bytes,
+            |cause| self.stop(cause),
+        )
     }
 }
 
@@ -589,39 +581,17 @@ impl BackingFile for ViewFile {
             return Ok(());
         }
         let node = view.node(self.id)?;
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or_else(|| input("read overflow"))?;
-        if end > node.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "read beyond rollback file",
-            ));
-        }
-        // Authenticate into private scratch before exposing any bytes of a
-        // page. A hole-only read never needs to allocate it.
-        let mut bytes = Vec::new();
-        let mut at = offset;
-        while at < end {
-            let dest = (at - offset) as usize;
-            let Some((&index, page)) = node.pages.range(at / PAGE..=(end - 1) / PAGE).next() else {
-                buf[dest..].fill(0);
-                break;
-            };
-            let page_start = index * PAGE;
-            if at < page_start {
-                buf[dest..(page_start - offset) as usize].fill(0);
-                at = page_start;
-            }
-            bytes.resize(PAGE as usize, 0);
-            view.read_page(page, &mut bytes)?;
-            let count = (PAGE - at % PAGE).min(end - at) as usize;
-            let start = (at % PAGE) as usize;
-            let dest = (at - offset) as usize;
-            buf[dest..dest + count].copy_from_slice(&bytes[start..start + count]);
-            at += count as u64;
-        }
-        Ok(())
+        read_file(
+            &mut (),
+            node.len,
+            offset,
+            buf,
+            |_, pages| {
+                let (&index, page) = node.pages.range(pages).next()?;
+                Some((index, page.clone()))
+            },
+            |_, page, bytes| view.read_page(page, bytes),
+        )
     }
     fn write_at(&self, _offset: u64, _data: &[u8]) -> io::Result<()> {
         Err(read_only())
