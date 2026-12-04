@@ -1138,6 +1138,99 @@ fn the_largest_inventory_preflight_admits_is_proven_and_recorded() {
     assert!(recover::capture(&record, b"", &sysfs).is_err());
 }
 
+/// Recovery reads at most 65 holders of a device and 65 slaves of a
+/// mapping, the larger of preflight's two bounds: a mapping can span the
+/// NBD device and its 64 partitions, and a device can carry 64 LVs. One
+/// more name refuses the inventory before anything is compared, and up to
+/// the bound the names are read and held to the topology.
+#[test]
+fn recovery_reads_at_most_65_holders_or_slaves_of_a_node() {
+    let fixture = Fixture::new();
+    let sysfs = fixture.0.join("sys");
+    let block = |name: &str, number: String| {
+        for directory in ["holders", "slaves"] {
+            std::fs::create_dir_all(sysfs.join(name).join(directory)).unwrap();
+        }
+        std::fs::write(sysfs.join(name).join("dev"), number).unwrap();
+    };
+    // One mapping of the configured LV, whose slaves are the device and
+    // every partition: the device's own holder and theirs.
+    let mapping = "dm-0";
+    let stack = |name: &str| {
+        std::fs::write(sysfs.join(mapping).join("slaves").join(name), "").unwrap();
+        std::fs::write(sysfs.join(name).join("holders").join(mapping), "").unwrap();
+    };
+    let partition = |index: usize| {
+        let name = format!("nbd3p{index}");
+        block(&name, format!("43:{}\n", 48 + index));
+        std::fs::write(sysfs.join(&name).join("partition"), format!("{index}\n")).unwrap();
+        name
+    };
+    block("nbd3", "43:48\n".into());
+    block(mapping, "253:0\n".into());
+    std::fs::create_dir_all(sysfs.join(mapping).join("dm")).unwrap();
+    std::fs::write(sysfs.join(mapping).join("dm/name"), "vg_maki_pg-data\n").unwrap();
+    std::fs::write(
+        sysfs.join(mapping).join("dm/uuid"),
+        "LVM-aaaaaabbbbccccddddeeeeffffgggggghhhhhhiiiijjjjkkkkllllmmmmnnnnnn\n",
+    )
+    .unwrap();
+    stack("nbd3");
+    for index in 1..=64 {
+        stack(&partition(index));
+    }
+    let record = BoundDeviceRecord {
+        version: 1,
+        volume: "pg".into(),
+        attachment: (&request()).into(),
+        device: "/dev/nbd3".into(),
+        connection_id: "maki-11111111-2222-4333-8444-555555555555".into(),
+        recovery: None,
+        recovery_intent: None,
+    };
+    let refusal = || {
+        recover::capture(&record, b"", &sysfs)
+            .unwrap_err()
+            .to_string()
+    };
+    let bound = "recovery topology exceeds the supported bound";
+
+    let proof =
+        recover::capture(&record, b"", &sysfs).expect("a mapping with 65 slaves is read whole");
+    let nodes = serde_json::to_value(&proof).unwrap()["nodes"].clone();
+    assert_eq!(nodes.as_array().map(Vec::len), Some(66));
+    assert_eq!(
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["name"] == mapping)
+            .and_then(|node| node["slaves"].as_array())
+            .map(Vec::len),
+        Some(65)
+    );
+
+    // A 66th slave is more than recovery reads.
+    stack(&partition(65));
+    assert!(refusal().contains(bound), "{}", refusal());
+    std::fs::remove_file(sysfs.join(mapping).join("slaves/nbd3p65")).unwrap();
+    std::fs::remove_dir_all(sysfs.join("nbd3p65")).unwrap();
+    recover::capture(&record, b"", &sysfs).expect("the 65 slaves are read again");
+
+    // The device's holders: its mapping and 64 more names are read and found
+    // unrecorded, a 66th name is more than recovery reads.
+    for index in 1..=64 {
+        std::fs::write(sysfs.join("nbd3/holders").join(format!("dm-{index}")), "").unwrap();
+    }
+    assert!(
+        refusal().contains("unrecorded holder or inconsistent recovery topology"),
+        "{}",
+        refusal()
+    );
+    std::fs::write(sysfs.join("nbd3/holders/dm-65"), "").unwrap();
+    assert!(refusal().contains(bound), "{}", refusal());
+}
+
 /// The same inventory is taken when an activation outlived the helper: the
 /// persisted intent names all 64 LVs, and recovery has to see every one of
 /// their mappings before it deactivates them and retires the record.
