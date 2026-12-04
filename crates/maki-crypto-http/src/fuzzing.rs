@@ -271,7 +271,7 @@ fn received(body: &[u8]) -> Option<SecretBuffer> {
         shared,
         bytes::Bytes::copy_from_slice(third),
     ] {
-        if append_owned_response_chunk(&mut out, chunk, MAX_RESPONSE_BYTES).is_err() {
+        if append_owned_response_chunk(&mut out, chunk, None, MAX_RESPONSE_BYTES).is_err() {
             within = false;
             break;
         }
