@@ -29,7 +29,7 @@ fn buf(fill: u8, len: usize) -> SecretBuffer {
 #[test]
 fn hit_requires_matching_write_sequence() {
     let (cache, _clock) = cache(1 << 20, Duration::from_secs(60));
-    cache.put(7, 3, buf(0xAA, 512));
+    cache.put_read_unit(7, 3, buf(0xAA, 512));
     // Same unit + same sequence: hit.
     assert_eq!(cache.get(7, 3).unwrap().expose(), &vec![0xAA; 512][..]);
     // Same unit, NEWER sequence (concurrent overwrite happened): miss —
@@ -42,11 +42,11 @@ fn hit_requires_matching_write_sequence() {
 #[test]
 fn overwrite_replaces_cached_version() {
     let (cache, _clock) = cache(1 << 20, Duration::from_secs(60));
-    cache.put(1, 1, buf(0x01, 256));
-    cache.put(1, 2, buf(0x02, 256));
+    cache.put_read_unit(1, 1, buf(0x01, 256));
+    cache.put_read_unit(1, 2, buf(0x02, 256));
     assert!(cache.get(1, 1).is_none(), "old version unreachable");
     // put(1,2) evicted (1,1); the get(1,1) miss dropped nothing extra.
-    cache.put(1, 2, buf(0x02, 256));
+    cache.put_read_unit(1, 2, buf(0x02, 256));
     assert_eq!(cache.get(1, 2).unwrap().expose(), &vec![0x02; 256][..]);
     let stats = cache.stats();
     assert_eq!(stats.entries, 1);
@@ -56,7 +56,7 @@ fn overwrite_replaces_cached_version() {
 #[test]
 fn invalidate_removes_unit() {
     let (cache, _clock) = cache(1 << 20, Duration::from_secs(60));
-    cache.put(5, 1, buf(0x05, 128));
+    cache.put_read_unit(5, 1, buf(0x05, 128));
     cache.invalidate(5);
     assert!(cache.get(5, 1).is_none());
     assert_eq!(cache.stats().entries, 0);
@@ -67,7 +67,7 @@ fn invalidate_removes_unit() {
 #[test]
 fn entries_expire_after_ttl() {
     let (cache, clock) = cache(1 << 20, Duration::from_secs(30));
-    cache.put(1, 1, buf(0x11, 100));
+    cache.put_read_unit(1, 1, buf(0x11, 100));
     clock.advance(Duration::from_secs(29));
     assert!(cache.get(1, 1).is_some(), "within TTL");
     clock.advance(Duration::from_secs(2));
@@ -80,12 +80,12 @@ fn entries_expire_after_ttl() {
 #[test]
 fn lru_evicts_least_recently_used_within_byte_budget() {
     let (cache, _clock) = cache(1024, Duration::from_secs(600));
-    cache.put(1, 1, buf(1, 400));
-    cache.put(2, 1, buf(2, 400));
+    cache.put_read_unit(1, 1, buf(1, 400));
+    cache.put_read_unit(2, 1, buf(2, 400));
     // Touch unit 1 so unit 2 is LRU.
     assert!(cache.get(1, 1).is_some());
     // Inserting 400 more exceeds 1024: unit 2 must go, not unit 1.
-    cache.put(3, 1, buf(3, 400));
+    cache.put_read_unit(3, 1, buf(3, 400));
     assert!(cache.get(1, 1).is_some(), "recently used survives");
     assert!(cache.get(2, 1).is_none(), "LRU evicted");
     assert!(cache.get(3, 1).is_some());
@@ -95,24 +95,32 @@ fn lru_evicts_least_recently_used_within_byte_budget() {
 #[test]
 fn retained_capacity_is_charged_on_insert_replacement_and_eviction() {
     let (cache, _) = cache(1024, Duration::from_secs(60));
-    let buffer = |capacity| {
+    let padded = |fill, capacity| {
         let mut data = SecretBuffer::with_capacity(capacity).unwrap();
-        data.try_extend_from_slice(&[1]).unwrap();
+        data.try_extend_from_slice(&[fill; 256]).unwrap();
         data
     };
 
-    cache.put(1, 1, buffer(512));
-    cache.put(2, 1, buffer(256));
-    assert_eq!(cache.stats().bytes, 768);
-    cache.put(1, 2, buffer(1024));
+    // Padding is kept while enough of the four 256-byte units are vacant.
+    cache.put_read_unit(1, 1, padded(1, 512));
+    assert_eq!(cache.stats().bytes, 512);
+    cache.put_read_unit(2, 1, padded(2, 384));
+    assert_eq!(cache.stats().bytes, 896);
+    cache.put_read_unit(1, 2, buf(1, 256));
+    assert_eq!(cache.stats().bytes, 640, "replacement releases the padding");
+    cache.reconfigure(256, None);
     assert!(cache.get(2, 1).is_none());
-    assert_eq!(cache.stats().bytes, 1024);
-    cache.set_max_bytes(512);
-    assert!(cache.get(1, 2).is_none());
-    assert_eq!(cache.stats().bytes, 0);
-    cache.put(1, 3, buffer(1024));
-    cache.put(2, 2, SecretBuffer::with_capacity(256).unwrap());
-    assert_eq!(cache.stats().entries, 0);
+    assert_eq!(cache.stats().bytes, 256, "eviction releases the padding");
+    assert_eq!(cache.get(1, 2).unwrap().expose(), &[1; 256]);
+    cache.put_read_unit(1, 3, padded(3, 1024));
+    assert_eq!(
+        cache.stats().bytes,
+        256,
+        "the padding beyond the limit is dropped"
+    );
+    assert_eq!(cache.get(1, 3).unwrap().capacity(), 256);
+    cache.put_read_unit(2, 2, SecretBuffer::with_capacity(256).unwrap());
+    assert_eq!(cache.stats().entries, 1);
 }
 
 #[test]
@@ -130,7 +138,7 @@ fn prefixed_units_recover_the_logical_working_set_after_a_resize() {
     assert_eq!(held.capacity(), 72);
     assert_eq!(cache.stats().bytes, 288);
 
-    cache.set_max_bytes(256);
+    cache.reconfigure(256, None);
     for _ in 0..3 {
         for unit in 0..4 {
             if cache.get(unit, 1).is_none() {
@@ -161,7 +169,7 @@ fn fixed_units_with_large_provider_allocations_stay_within_the_active_limit() {
     }
     assert_eq!(cache.get(2, 1).unwrap().capacity(), 64);
 
-    cache.set_max_bytes(63);
+    cache.reconfigure(63, None);
     cache.put_read_unit(0, 2, buf(5, 64));
     assert_eq!(cache.stats().entries, 0);
 }
@@ -169,7 +177,7 @@ fn fixed_units_with_large_provider_allocations_stay_within_the_active_limit() {
 #[test]
 fn oversized_entry_is_not_cached() {
     let (cache, _clock) = cache(512, Duration::from_secs(60));
-    cache.put(1, 1, buf(1, 4096));
+    cache.put_read_unit(1, 1, buf(1, 4096));
     assert!(cache.get(1, 1).is_none());
     assert_eq!(cache.stats().bytes, 0);
 }
@@ -180,11 +188,11 @@ fn oversized_entry_is_not_cached() {
 fn runtime_resize_shrinks_and_grows() {
     let (cache, _clock) = cache(4096, Duration::from_secs(600));
     for unit in 0..8u64 {
-        cache.put(unit, 1, buf(unit as u8, 512));
+        cache.put_read_unit(unit, 1, buf(unit as u8, 512));
     }
     assert_eq!(cache.stats().entries, 8);
     // Shrink: immediate eviction down to the new budget.
-    cache.set_max_bytes(1024);
+    cache.reconfigure(1024, None);
     let stats = cache.stats();
     assert!(
         stats.bytes <= 1024,
@@ -193,9 +201,9 @@ fn runtime_resize_shrinks_and_grows() {
     );
     assert!(stats.entries <= 2);
     // Grow: capacity available again.
-    cache.set_max_bytes(4096);
+    cache.reconfigure(4096, None);
     for unit in 10..16u64 {
-        cache.put(unit, 1, buf(unit as u8, 512));
+        cache.put_read_unit(unit, 1, buf(unit as u8, 512));
     }
     assert!(cache.stats().entries >= 6);
 }
@@ -204,10 +212,10 @@ fn runtime_resize_shrinks_and_grows() {
 #[test]
 fn zero_budget_disables_cache() {
     let (cache, _clock) = cache(4096, Duration::from_secs(60));
-    cache.put(1, 1, buf(1, 100));
-    cache.set_max_bytes(0);
+    cache.put_read_unit(1, 1, buf(1, 100));
+    cache.reconfigure(0, None);
     assert_eq!(cache.stats().entries, 0);
-    cache.put(2, 1, buf(2, 100));
+    cache.put_read_unit(2, 1, buf(2, 100));
     assert!(cache.get(2, 1).is_none());
 }
 
@@ -216,7 +224,7 @@ fn zero_budget_disables_cache() {
 #[test]
 fn hit_and_miss_counters() {
     let (cache, _clock) = cache(1 << 20, Duration::from_secs(60));
-    cache.put(1, 1, buf(1, 64));
+    cache.put_read_unit(1, 1, buf(1, 64));
     let _ = cache.get(1, 1); // hit
     let _ = cache.get(1, 1); // hit
     let _ = cache.get(2, 1); // miss
@@ -234,8 +242,8 @@ fn hit_and_miss_counters() {
 #[test]
 fn eviction_drops_buffers() {
     let (cache, clock) = cache(1024, Duration::from_secs(5));
-    cache.put(1, 1, buf(0xEE, 800));
-    cache.put(2, 1, buf(0xDD, 800)); // evicts unit 1 (byte budget)
+    cache.put_read_unit(1, 1, buf(0xEE, 800));
+    cache.put_read_unit(2, 1, buf(0xDD, 800)); // evicts unit 1 (byte budget)
     assert!(cache.get(1, 1).is_none());
     clock.advance(Duration::from_secs(6));
     assert!(cache.get(2, 1).is_none(), "TTL eviction");
@@ -253,13 +261,13 @@ fn eviction_drops_buffers() {
 fn eviction_order_survives_many_entries_and_touches() {
     let (cache, _clock) = cache(64 * 100, Duration::from_secs(3600));
     for unit in 0..100u64 {
-        cache.put(unit, 1, buf(unit as u8, 100));
+        cache.put_read_unit(unit, 1, buf(unit as u8, 100));
     }
     assert_eq!(cache.stats().entries, 64);
     // Units 0..36 were evicted (oldest); touch unit 40 so it survives.
     assert!(cache.get(40, 1).is_some());
     for unit in 100..163u64 {
-        cache.put(unit, 1, buf(0, 100));
+        cache.put_read_unit(unit, 1, buf(0, 100));
     }
     assert_eq!(cache.stats().entries, 64);
     assert!(
@@ -274,17 +282,17 @@ fn eviction_order_survives_many_entries_and_touches() {
 fn empty_entries_cannot_grow_metadata_without_payload() {
     let (cache, _) = cache(1, Duration::from_secs(1));
     for unit in 0..10_000 {
-        cache.put(unit, 1, buf(0, 0));
+        cache.put_read_unit(unit, 1, buf(0, 0));
     }
     assert_eq!(cache.stats().entries, 0);
     assert_eq!(cache.stats().bytes, 0);
-    cache.put(7, 3, buf(7, 1));
-    cache.put(7, 2, buf(0, 0));
+    cache.put_read_unit(7, 3, buf(7, 1));
+    cache.put_read_unit(7, 2, buf(0, 0));
     assert!(
         cache.get(7, 3).is_some(),
         "older empty insert preserves current version"
     );
-    cache.put(7, 4, buf(0, 0));
+    cache.put_read_unit(7, 4, buf(0, 0));
     assert_eq!(
         cache.stats().entries,
         0,
@@ -295,7 +303,7 @@ fn empty_entries_cannot_grow_metadata_without_payload() {
 #[test]
 fn ttl_and_eviction_release_only_the_cache_owner() {
     let (cache, clock) = cache(16, Duration::from_secs(1));
-    cache.put(1, 1, buf(0x42, 16));
+    cache.put_read_unit(1, 1, buf(0x42, 16));
     let retained = cache.get(1, 1).unwrap();
     let weak = Arc::downgrade(&retained);
     clock.advance(Duration::from_secs(2));

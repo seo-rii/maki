@@ -543,22 +543,28 @@ impl Rpc for Client {
 /// Parsing precedes the lock; poison makes all subsequent calls fail closed.
 pub fn state_handler(store: StateStore) -> Arc<Handler> {
     let handler = record_handler(store);
-    Arc::new(move |role, bytes| {
-        serde_json::to_value(handler(role, bytes)?).map_err(|_| corrupt("invalid witness state"))
+    Arc::new(move |role, bytes, deadline| {
+        serde_json::to_value(handler(role, bytes, deadline)?)
+            .map_err(|_| corrupt("invalid witness state"))
     })
 }
 
 /// Return native records for direct serialization by the server.
+///
+/// The wait for the store's lock has no deadline (a blocked filesystem
+/// operation cannot be cancelled), but an operation whose connection
+/// deadline passed meanwhile is not applied: its answer would never be sent.
 pub fn record_handler(store: StateStore) -> Arc<Handler<Record>> {
     let store = Mutex::new(store);
     let reported = AtomicBool::new(false);
-    Arc::new(move |role, request| {
+    Arc::new(move |role, request, deadline| {
         let request = operation(request)?;
         let mut store = store.lock().map_err(|_| {
             let error = io::Error::other("witness store poisoned");
             report_poisoned(&reported, &error);
             error
         })?;
+        remaining(deadline)?;
         let result = store.handle(role, &request);
         if let Err(error) = &result {
             if store.is_poisoned() {
@@ -757,7 +763,12 @@ fn alert_error(alert: rustls::AlertDescription, finished_full_handshake: bool) -
 
 /// Request bytes borrow guarded frame storage; parse capabilities directly into
 /// their zeroizing type, never through an ordinary `serde_json::Value` tree.
-pub type Handler<R = serde_json::Value> = dyn Fn(Role, &[u8]) -> io::Result<R> + Send + Sync;
+///
+/// The [`Instant`] is the connection's deadline, which started when the
+/// connection was accepted. An answer produced after it is never sent (the
+/// server drops the connection instead), so a handler stops its work by it.
+pub type Handler<R = serde_json::Value> =
+    dyn Fn(Role, &[u8], Instant) -> io::Result<R> + Send + Sync;
 
 pub struct Server {
     config: Arc<rustls::ServerConfig>,
@@ -1131,7 +1142,7 @@ impl Server {
                 remaining(deadline).map_err(failed)?;
                 let operation = request.request.get().as_bytes();
                 let outcome = match role {
-                    Some(role) => handler(role, operation),
+                    Some(role) => handler(role, operation, deadline),
                     None => Err(unlisted()),
                 };
                 let result = role.map(|_| ()).ok_or_else(unlisted);

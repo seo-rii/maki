@@ -3,6 +3,13 @@
 //! independent reference model. Checks exact hit/miss semantics (version
 //! match, TTL), LRU eviction order, byte accounting, the size bound after
 //! every operation, and that a stale version is never served.
+//!
+//! The engine caches fixed-size read units whose provider buffers can carry
+//! spare capacity, which the cache may keep or compact. The padded runs give
+//! every buffer of a run one length and random spare capacity: the cache
+//! must then hold exactly the entries an unpadded cache would (padding never
+//! costs a logical unit, also after a shrink), while its byte count includes
+//! the retained spare capacity and stays within the limit.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,25 +107,46 @@ impl Model {
 }
 
 fn data(unit: u64, seq: u64, len: usize) -> SecretBuffer {
-    let mut v = vec![0u8; len];
-    for (i, b) in v.iter_mut().enumerate() {
-        *b = (unit as u8) ^ (seq as u8).wrapping_mul(7) ^ (i as u8);
-    }
-    SecretBuffer::from_slice(&v)
+    data_with_spare(unit, seq, len, 0)
+}
+
+/// `len` bytes of plaintext in a buffer of `len + spare` bytes' capacity.
+fn data_with_spare(unit: u64, seq: u64, len: usize, spare: usize) -> SecretBuffer {
+    let mut v = Vec::with_capacity(len + spare);
+    v.extend((0..len).map(|i| (unit as u8) ^ (seq as u8).wrapping_mul(7) ^ (i as u8)));
+    let buffer = SecretBuffer::from_vec(v);
+    assert_eq!(buffer.capacity(), len + spare);
+    buffer
 }
 
 #[test]
 fn cache_matches_reference_model_under_random_operations() {
     for seed in 0..12u64 {
-        run(seed);
+        run(seed, None);
     }
 }
 
-fn run(seed: u64) {
+#[test]
+fn padded_read_units_match_reference_model_under_random_operations() {
+    for seed in 0..12u64 {
+        let len = [64usize, 128, 256, 512][seed as usize % 4];
+        run(seed, Some(len));
+    }
+}
+
+/// `unit_len`: every buffer has this length and random spare capacity;
+/// otherwise lengths vary and buffers have none.
+fn run(seed: u64, unit_len: Option<usize>) {
     let mut rng = StdRng::seed_from_u64(0xCAC4E + seed);
+    // Padded runs also take limits that are no multiple of the unit length,
+    // where a unit's share of the limit exceeds its length.
+    let limit = |rng: &mut StdRng| match unit_len {
+        None => rng.random_range(1..=24u64) * 256,
+        Some(_) => rng.random_range(1..=6144u64),
+    };
     let clock = Arc::new(ManualClock::new());
     let ttl = Duration::from_millis(rng.random_range(50..500));
-    let max_bytes = rng.random_range(1..=24u64) * 256;
+    let max_bytes = limit(&mut rng);
     let cache = VersionedLruCache::new(
         CacheConfig {
             max_bytes,
@@ -148,8 +176,19 @@ fn run(seed: u64) {
                 } else {
                     latest_seq.get(&unit).copied().unwrap_or(1)
                 };
-                let len = [64usize, 128, 256, 512, 1024][rng.random_range(0..5)];
-                cache.put(unit, seq, data(unit, seq, len));
+                let (len, spare) = match unit_len {
+                    None => ([64usize, 128, 256, 512, 1024][rng.random_range(0..5)], 0),
+                    Some(len) => (
+                        len,
+                        match rng.random_range(0..4u32) {
+                            0 => 0,
+                            1 => rng.random_range(1..=len / 4),
+                            2 => rng.random_range(1..=len),
+                            _ => rng.random_range(1..=3 * len),
+                        },
+                    ),
+                };
+                cache.put_read_unit(unit, seq, data_with_spare(unit, seq, len, spare));
                 model.put(unit, seq, len as u64, now);
             }
             40..=79 => {
@@ -192,9 +231,9 @@ fn run(seed: u64) {
                 let new_max = if rng.random_bool(0.1) {
                     0
                 } else {
-                    rng.random_range(1..=24u64) * 256
+                    limit(&mut rng)
                 };
-                cache.set_max_bytes(new_max);
+                cache.reconfigure(new_max, None);
                 model.resize(new_max);
             }
             96..=97 => {
@@ -203,8 +242,15 @@ fn run(seed: u64) {
                 model.ttl = new_ttl;
             }
             _ => {
-                cache.clear();
-                model.entries.clear();
+                let new_max = if rng.random_bool(0.1) {
+                    0
+                } else {
+                    limit(&mut rng)
+                };
+                let new_ttl = Duration::from_millis(rng.random_range(10..800));
+                cache.reconfigure(new_max, Some(new_ttl));
+                model.resize(new_max);
+                model.ttl = new_ttl;
             }
         }
         let stats = cache.stats();
@@ -213,11 +259,18 @@ fn run(seed: u64) {
             model.entries.len(),
             "seed {seed} step {step}: entry count"
         );
-        assert_eq!(
-            stats.bytes,
-            model.bytes(),
-            "seed {seed} step {step}: byte accounting"
-        );
+        if unit_len.is_none() {
+            assert_eq!(
+                stats.bytes,
+                model.bytes(),
+                "seed {seed} step {step}: byte accounting"
+            );
+        } else {
+            assert!(
+                stats.bytes >= model.bytes(),
+                "seed {seed} step {step}: retained capacity is charged"
+            );
+        }
         assert!(
             stats.bytes <= model.max_bytes,
             "seed {seed} step {step}: over budget"
@@ -241,12 +294,12 @@ fn resize_evicts_in_recency_order() {
         clock,
     );
     for unit in 0..4u64 {
-        cache.put(unit, 1, SecretBuffer::from_slice(&[unit as u8; 100]));
+        cache.put_read_unit(unit, 1, SecretBuffer::from_slice(&[unit as u8; 100]));
     }
     // Touch 0 and 1 so 2 and 3 become the oldest.
     assert!(cache.get(0, 1).is_some());
     assert!(cache.get(1, 1).is_some());
-    cache.set_max_bytes(200);
+    cache.reconfigure(200, None);
     assert!(cache.get(2, 1).is_none());
     assert!(cache.get(3, 1).is_none());
     assert!(cache.get(0, 1).is_some());

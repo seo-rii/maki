@@ -127,7 +127,7 @@ fn headers(data: &[u8]) -> bool {
     let status = StatusCode::from_u16(100 + u16::from_be_bytes([*high, *low]) % 500)
         .expect("a three-digit status");
     let mut headers = header_map(lines);
-    match initial_headers(status, &mut headers) {
+    match initial_headers(status, &mut headers, &Default::default()) {
         Ok(()) => {
             assert!(headers.get("grpc-message").is_none());
             assert!(headers.get("grpc-status-details-bin").is_none());
@@ -176,6 +176,7 @@ fn body(mut data: &[u8]) -> bool {
         inner: tonic::body::Body::new(Frames(frames)),
         framing: ResponseFraming::new(LIMIT),
         finished: false,
+        answered: Default::default(),
     };
     let mut context = Context::from_waker(Waker::noop());
     let mut message = Vec::new();

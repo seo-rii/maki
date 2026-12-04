@@ -139,9 +139,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
+      # A multi-commit push may start before HEAD’s first parent.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && runner.os == 'Linux' && '0' || '2' }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.94.0
@@ -287,6 +289,13 @@ jobs:
         run: |
           python3 -B scripts/run_python_tests.py scripts.test_docs_links -v
           python3 -B scripts/check_docs_links.py
+      # Compare PR merge commits with the target branch, and pushes with the
+      # previous branch tip so earlier commits in the same push are checked.
+      - name: frozen golden vectors unchanged (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          GOLDEN_BASE: ${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1' }}
+        run: python3 -B scripts/check_golden_vectors.py --base "$GOLDEN_BASE"
       # The script tests that need root: giving a fixture to another user, an
       # unprivileged mount namespace (which a runner may refuse). The steps
       # above allow them to skip; here they must run.

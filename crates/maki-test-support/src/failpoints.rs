@@ -1,6 +1,6 @@
 //! Named failpoints for persistence boundaries (SPEC §42, §45).
 //!
-//! Production code calls `failpoints::hit("journal.append.pre_sync")?` behind
+//! Production code calls `failpoints::hit("journal.sync")?` behind
 //! a `failpoints` cargo feature; with no action registered this is a no-op.
 //! Tests register actions via [`set`], scoped by the returned guard.
 //!

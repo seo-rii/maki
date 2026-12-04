@@ -686,22 +686,15 @@ fn apply_replay_batch(
         progress();
     }
     // Preserve evidence of every accepted write, even when a later discard
-    // skipped its slot data. This also creates any required shard before
-    // publishing its final discard state; metadata ordering is unchanged.
-    for record in records.iter() {
-        if !allow_discard || !record.payload.is_empty() {
-            store.mark_allocated(record.unit_index)?;
-            progress();
-        }
-    }
-    if allow_discard {
-        for record in records.iter() {
-            store.set_discarded(record.unit_index, record.payload.is_empty())?;
-            progress();
-        }
-        store.persist_discards_with_progress(progress)?;
-    }
-    store.persist_allocations_with_progress(progress)?;
+    // skipped its slot data: every record goes in, not only the latest
+    // writes. Marking it also creates any required shard before its final
+    // discard state is published; the order is the checkpoint's.
+    store.publish_metadata(
+        records
+            .iter()
+            .map(|record| (record.unit_index, record.payload.is_empty())),
+        progress,
+    )?;
     records.clear();
     progress();
     Ok(())

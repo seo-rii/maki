@@ -191,6 +191,11 @@ crates included) keep their release default through
 release gates build with the same profile, and maki-format's
 `review_release_overflow_checks.rs` holds the setting and, as a release gate,
 checks that the build panics on an overflow.
+The profile emits line tables only (`debug = "line-tables-only"`): both
+packages carry the binaries byte for byte, unstripped and without a separate
+debug-symbol package, so backtraces stay symbolised with file and line, while
+the full debug info the profile once emitted made each package about 95 MB.
+The same test holds that setting.
 The recorded environment overrides are diagnostic metadata;
 they are not a hermetic-build attestation. Review the recorded values and
 configuration paths before sharing the manifest. Checksums establish bundle consistency, not publisher

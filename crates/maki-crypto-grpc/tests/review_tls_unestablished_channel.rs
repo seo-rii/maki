@@ -4,8 +4,11 @@
 //! A channel no RPC has completed on is otherwise kept for its first
 //! `4 x timeout` (the initial progress window, `connection.rs`), so that a
 //! slow handshake can finish for the next call. When the calls on it so far
-//! were only answered retryably (here `Unavailable`, a server warming up),
-//! the channel is still in that window when the connection under it closes
+//! only failed retryably without an answer from the peer (here the
+//! provider's own timeout, a server that stalls while it warms up; a status
+//! the peer answers, even a retryable one, completes an RPC and ends the
+//! window, `review_answered_status_keeps_channel.rs`), the channel is still
+//! in that window when the connection under it closes
 //! and tonic's reconnect inside it fails its TLS handshake (a server
 //! restarted with a certificate the client does not trust). That call fails
 //! as an endpoint failure counted as sent: tonic held its request while it
@@ -89,11 +92,12 @@ async fn encrypt(provider: &GrpcCryptoProvider) -> Result<(), CryptoError> {
         .map(|_| ())
 }
 
-/// An XOR service; while `unavailable` is set, every call is answered
-/// `Unavailable`, a retryable status that completes no RPC.
+/// An XOR service; while `stalled` is set, every call is left unanswered,
+/// so it ends with the provider's timeout, a retryable failure that
+/// completes no RPC.
 #[derive(Clone)]
 struct Xor {
-    unavailable: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
 }
 
 impl tonic::server::NamedService for Xor {
@@ -114,7 +118,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let unavailable = self.unavailable.load(Ordering::SeqCst);
+        let stalled = self.stalled.load(Ordering::SeqCst);
         Box::pin(async move {
             struct Unary(bool);
             impl tonic::server::UnaryService<CryptoBatchRequest> for Unary {
@@ -122,10 +126,10 @@ where
                 type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
                 fn call(&mut self, request: tonic::Request<CryptoBatchRequest>) -> Self::Future {
-                    let unavailable = self.0;
+                    let stalled = self.0;
                     Box::pin(async move {
-                        if unavailable {
-                            return Err(tonic::Status::unavailable("warming up"));
+                        if stalled {
+                            std::future::pending::<()>().await;
                         }
                         let items = request
                             .into_inner()
@@ -143,7 +147,7 @@ where
             let codec =
                 tonic::codec::ProstCodec::<CryptoBatchResponse, CryptoBatchRequest>::default();
             Ok(tonic::server::Grpc::new(codec)
-                .unary(Unary(unavailable), request)
+                .unary(Unary(stalled), request)
                 .await)
         })
     }
@@ -165,7 +169,7 @@ impl tonic::codegen::tokio_stream::Stream for Incoming {
 
 /// A TLS gRPC server with a new self-signed certificate for `127.0.0.1`;
 /// returns its address and certificate.
-async fn tls_server(unavailable: Arc<AtomicBool>) -> (std::net::SocketAddr, String) {
+async fn tls_server(stalled: Arc<AtomicBool>) -> (std::net::SocketAddr, String) {
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let pem = certificate.cert.pem();
     let tls =
@@ -179,7 +183,7 @@ async fn tls_server(unavailable: Arc<AtomicBool>) -> (std::net::SocketAddr, Stri
         tonic::transport::Server::builder()
             .tls_config(tls)
             .unwrap()
-            .add_service(Xor { unavailable })
+            .add_service(Xor { stalled })
             .serve_with_incoming(Incoming(listener))
             .await
             .unwrap();
@@ -210,8 +214,8 @@ struct AfterTlsFailure {
     connections: Arc<AtomicUsize>,
 }
 
-/// A provider whose first call was answered (`first_ok`) or refused
-/// `Unavailable`, and whose second call reconnected inside its channel to a
+/// A provider whose first call was answered (`first_ok`) or timed out
+/// unanswered, and whose second call reconnected inside its channel to a
 /// server with a certificate the client does not trust: a TLS failure
 /// inside the call.
 ///
@@ -225,8 +229,8 @@ struct AfterTlsFailure {
 /// (bounded).
 async fn after_a_tls_failure_in_a_call(first_ok: bool) -> AfterTlsFailure {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unavailable = Arc::new(AtomicBool::new(!first_ok));
-    let (trusted, trusted_pem) = tls_server(unavailable.clone()).await;
+    let stalled = Arc::new(AtomicBool::new(!first_ok));
+    let (trusted, trusted_pem) = tls_server(stalled.clone()).await;
     let (other, _) = tls_server(Arc::new(AtomicBool::new(false))).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -267,7 +271,7 @@ async fn after_a_tls_failure_in_a_call(first_ok: bool) -> AfterTlsFailure {
     });
     for _ in 0..20 {
         replaced.store(false, Ordering::SeqCst);
-        unavailable.store(!first_ok, Ordering::SeqCst);
+        stalled.store(!first_ok, Ordering::SeqCst);
         let provider = Arc::new(provider(port, &trusted_pem));
         let first = encrypt(&provider).await;
         if first_ok {
@@ -276,7 +280,7 @@ async fn after_a_tls_failure_in_a_call(first_ok: bool) -> AfterTlsFailure {
             let first = first.unwrap_err();
             assert_eq!(first.class(), ErrorClass::Retryable, "{first}");
         }
-        unavailable.store(false, Ordering::SeqCst);
+        stalled.store(false, Ordering::SeqCst);
 
         // Replace the server and cut the connection under the cached
         // channel; wait until the client has closed its end.

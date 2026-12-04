@@ -98,6 +98,8 @@ Any change to bytes on disk needs a format-version bump, new golden vectors
 (`tests/golden/*.crc` failing means compatibility broke), a migration note in
 `docs/durable-recovery.md`, and an entry in `CHANGELOG.md`. There is no
 in-place upgrade between envelopes; say so wherever the change is described.
+An existing vector is never edited or deleted, even when its test prints the
+new value: CI fails a change that does (`scripts/check_golden_vectors.py`).
 
 ## Documentation
 

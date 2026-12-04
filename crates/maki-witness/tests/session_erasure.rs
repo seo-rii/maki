@@ -89,9 +89,9 @@ fn session_capability_and_tls_frames_are_erased_on_success_and_rejected_requests
         tls: writer_files,
     })
     .unwrap();
-    let observe_request = move |role, json: &[u8]| {
+    let observe_request = move |role, json: &[u8], deadline| {
         REQUEST_BYTE.store(json.as_ptr().addr(), Ordering::SeqCst);
-        handler(role, json)
+        handler(role, json, deadline)
     };
     let worker = std::thread::spawn(move || {
         for _ in 0..3 {

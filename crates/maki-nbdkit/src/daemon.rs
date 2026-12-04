@@ -15,7 +15,7 @@ use maki_crypto_local::keysource::{
 };
 use maki_crypto_local::{AesGcmSivProvider, AesXtsProvider};
 use maki_format::checker::CheckReport;
-use maki_format::config::{parse_config, ConfigError, CredentialRef, VolumeConfig};
+use maki_format::config::{parse_config, ConfigError, VolumeConfig};
 use maki_format::superblock::Superblock;
 use maki_format::{init, FormatError};
 
@@ -386,22 +386,65 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
 /// that. Any other backing answers as it answers before each of its
 /// operations.
 pub fn read_failure(backing: &dyn Backing, failure: String) -> Reported {
-    match backing.ask_witness_again() {
-        WitnessAnswer::Selects => Reported {
-            error: backing.session_stopped().unwrap_or(failure),
+    match after_asking(backing, &failure) {
+        AfterAsking::Failure => Reported {
+            error: failure,
             witness_selects: true,
         },
-        WitnessAnswer::Stopped(reason) => Reported {
+        AfterAsking::Stopped {
+            reason,
+            witness_selects,
+        } => Reported {
             error: reason,
+            witness_selects,
+        },
+        AfterAsking::Unanswered(error) => Reported {
+            error,
             witness_selects: false,
         },
-        WitnessAnswer::Unanswered(error) => Reported {
-            error: unanswered(
-                &backing.session_stopped().unwrap_or(failure),
-                &error.to_string(),
-            ),
+    }
+}
+
+/// What a command that read through a backing reports in place of a
+/// failure once it has asked the witness again ([`read_failure`]): the one
+/// precedence (SPEC §27) that [`read_failure`] and `refused_after_reading`
+/// each express in their own error type.
+enum AfterAsking {
+    /// The witness still selects what was read and the view has not
+    /// stopped: the failure stands.
+    Failure,
+    /// The view stopped for `reason`, which is reported instead of the
+    /// failure: the witness's own answer when it no longer selects what was
+    /// read, otherwise the reason the view stopped on what it read.
+    Stopped {
+        reason: String,
+        witness_selects: bool,
+    },
+    /// The witness could not be asked: the failure, or the reason the view
+    /// stopped, saying so.
+    Unanswered(String),
+}
+
+fn after_asking(backing: &dyn Backing, failure: &dyn std::fmt::Display) -> AfterAsking {
+    match backing.ask_witness_again() {
+        WitnessAnswer::Selects => match backing.session_stopped() {
+            Some(reason) => AfterAsking::Stopped {
+                reason,
+                witness_selects: true,
+            },
+            None => AfterAsking::Failure,
+        },
+        WitnessAnswer::Stopped(reason) => AfterAsking::Stopped {
+            reason,
             witness_selects: false,
         },
+        WitnessAnswer::Unanswered(error) => AfterAsking::Unanswered(format!(
+            "{}; the witness could not be asked again whether it still selects what was \
+             read: {error}",
+            backing
+                .session_stopped()
+                .unwrap_or_else(|| failure.to_string()),
+        )),
     }
 }
 
@@ -449,30 +492,13 @@ impl std::fmt::Display for Reported {
 /// [`read_failure`] for a refusal of [`build_backing_to_read`] itself.
 #[cfg(target_os = "linux")]
 fn refused_after_reading(backing: &dyn Backing, refusal: DaemonError) -> DaemonError {
-    match backing.ask_witness_again() {
-        WitnessAnswer::Selects => match backing.session_stopped() {
-            Some(reason) => {
-                DaemonError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
-            }
-            None => refusal,
-        },
-        WitnessAnswer::Stopped(reason) => {
+    match after_asking(backing, &refusal) {
+        AfterAsking::Failure => refusal,
+        AfterAsking::Stopped { reason, .. } => {
             DaemonError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
         }
-        WitnessAnswer::Unanswered(error) => DaemonError::Io(std::io::Error::other(unanswered(
-            &backing
-                .session_stopped()
-                .unwrap_or_else(|| refusal.to_string()),
-            &error.to_string(),
-        ))),
+        AfterAsking::Unanswered(error) => DaemonError::Io(std::io::Error::other(error)),
     }
-}
-
-fn unanswered(failure: &dyn std::fmt::Display, error: &str) -> String {
-    format!(
-        "{failure}; the witness could not be asked again whether it still selects what was \
-         read: {error}"
-    )
 }
 
 /// Check for volume markers without opening a writer session or contacting the witness.
@@ -509,34 +535,6 @@ pub fn existing_volume_from_config(
     let backing = build_backing(config)?;
     let envelope = maki_format::superblock::load_volume_superblock(backing.as_ref())?;
     Ok(Some(envelope.superblock))
-}
-
-fn resolve_key_source(cred: &CredentialRef) -> Result<(Box<dyn KeySource>, String), DaemonError> {
-    match cred.source.as_str() {
-        "env" => Ok((Box::new(EnvKeySource), cred.name.clone())),
-        "file" => {
-            let path = std::path::Path::new(&cred.name);
-            let dir = path.parent().unwrap_or(std::path::Path::new("."));
-            let name = path
-                .file_name()
-                .ok_or_else(|| DaemonError::Refused("bad credential path".into()))?
-                .to_string_lossy()
-                .into_owned();
-            Ok((Box::new(FileKeySource::new(dir)), name))
-        }
-        "credential" => {
-            let source = systemd_credential_source().ok_or_else(|| {
-                DaemonError::Refused(
-                    "CREDENTIALS_DIRECTORY not set — credential unavailable, failing closed"
-                        .to_string(),
-                )
-            })?;
-            Ok((Box::new(source), cred.name.clone()))
-        }
-        other => Err(DaemonError::Unsupported(format!(
-            "credential source {other:?}"
-        ))),
-    }
 }
 
 /// Build the configured crypto provider. A remote provider's endpoints are
@@ -595,6 +593,7 @@ async fn prepare_provider(config: &VolumeConfig) -> Result<PreparedProvider, Dae
     // Public callers can supply an unvalidated configuration. Refuse name
     // collisions before the name-only credential router loads any secret.
     config.validate_credential_sources()?;
+    let keys = RoutedKeySource::from_config(config);
     let unit = config.provider_plaintext_size()?;
     let compat = config.crypto.crypto_compatibility_id.as_str();
     let provider: Arc<dyn CryptoProvider> = match config.crypto.provider.as_str() {
@@ -604,7 +603,7 @@ async fn prepare_provider(config: &VolumeConfig) -> Result<PreparedProvider, Dae
             let cred = config.crypto.key.as_ref().ok_or_else(|| {
                 DaemonError::Refused("local provider requires [crypto].key".to_string())
             })?;
-            let (source, name) = resolve_key_source(cred)?;
+            let (source, name) = keys.route(&cred.name)?;
             if config.crypto.provider == "local-aes-gcm-siv" {
                 Arc::new(AesGcmSivProvider::new(
                     source.as_ref(),
@@ -616,9 +615,13 @@ async fn prepare_provider(config: &VolumeConfig) -> Result<PreparedProvider, Dae
                 Arc::new(AesXtsProvider::new(source.as_ref(), &name, unit, compat)?)
             }
         }
-        "remote-http" => return Ok(PreparedProvider::Remote(http_endpoints(config)?)),
-        "remote-websocket" => return Ok(PreparedProvider::Remote(websocket_endpoints(config)?)),
-        "remote-grpc" => return Ok(PreparedProvider::Remote(grpc_endpoints(config)?)),
+        "remote-http" => return Ok(PreparedProvider::Remote(http_endpoints(config, &keys)?)),
+        "remote-websocket" => {
+            return Ok(PreparedProvider::Remote(websocket_endpoints(
+                config, &keys,
+            )?))
+        }
+        "remote-grpc" => return Ok(PreparedProvider::Remote(grpc_endpoints(config, &keys)?)),
         other => return Err(DaemonError::Unsupported(format!("provider {other:?}"))),
     };
     Ok(PreparedProvider::Local(
@@ -688,7 +691,8 @@ impl KeySource for RoutedKeySource {
 
 impl RoutedKeySource {
     /// The source a credential name is declared with, and the name to look
-    /// up in it.
+    /// up in it: the one rule for the local provider's key and every remote
+    /// provider's header, metadata and TLS-key secret.
     fn route(&self, name: &str) -> Result<(Box<dyn KeySource>, String), maki_crypto::CryptoError> {
         let fatal = |m: String| maki_crypto::CryptoError::ProviderFatal(m);
         let Some(source) = self.sources.get(name) else {
@@ -696,19 +700,14 @@ impl RoutedKeySource {
                 "credential {name:?} is not declared in the configuration"
             )));
         };
-        match source.as_str() {
-            "env" => Ok((Box::new(EnvKeySource), name.to_string())),
-            "file" => {
-                let path = std::path::Path::new(name);
-                let dir = path.parent().unwrap_or(std::path::Path::new("."));
-                let file = path
-                    .file_name()
-                    .ok_or_else(|| fatal(format!("credential path {name:?} has no file name")))?
-                    .to_string_lossy()
-                    .into_owned();
-                Ok((Box::new(FileKeySource::new(dir)), file))
-            }
-            "credential" => {
+        let path = std::path::Path::new(name);
+        match (source.as_str(), path.parent(), path.file_name()) {
+            ("env", ..) => Ok((Box::new(EnvKeySource), name.to_string())),
+            ("file", Some(dir), Some(file)) => Ok((
+                Box::new(FileKeySource::new(dir)),
+                file.to_string_lossy().into_owned(),
+            )),
+            ("credential", ..) => {
                 let source = systemd_credential_source().ok_or_else(|| {
                     fatal(format!(
                         "credential {name:?}: CREDENTIALS_DIRECTORY not set, failing closed"
@@ -716,15 +715,22 @@ impl RoutedKeySource {
                 })?;
                 Ok((Box::new(source), name.to_string()))
             }
-            other => Err(fatal(format!(
-                "credential {name:?}: unsupported source {other:?}"
+            // `validate_credential_sources`, which `prepare_provider` runs
+            // before it builds a router, refuses any other source and a
+            // `file` name that is not an absolute path ending in a file name.
+            (other, ..) => Err(fatal(format!(
+                "credential {name:?}: source {other:?} with this name is refused by \
+                 configuration validation"
             ))),
         }
     }
 }
 
 /// Construct the HTTP transports and resolve their local configuration.
-fn http_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonError> {
+fn http_endpoints(
+    config: &VolumeConfig,
+    keys: &RoutedKeySource,
+) -> Result<Vec<NamedEndpoint>, DaemonError> {
     let http = config
         .crypto
         .http
@@ -737,11 +743,8 @@ fn http_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonErr
     }
     let mut endpoints: Vec<NamedEndpoint> = Vec::new();
     for endpoint in &http.endpoint {
-        let provider = maki_crypto_http::HttpCryptoProvider::from_config(
-            config,
-            &endpoint.url,
-            &RoutedKeySource::from_config(config),
-        )?;
+        let provider =
+            maki_crypto_http::HttpCryptoProvider::from_config(config, &endpoint.url, keys)?;
         endpoints.push((endpoint.name.clone(), Arc::new(provider)));
     }
     Ok(endpoints)
@@ -763,7 +766,10 @@ fn read_tls_file(
 }
 
 /// Construct the WS/WSS transports and verify their TLS configuration.
-fn websocket_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonError> {
+fn websocket_endpoints(
+    config: &VolumeConfig,
+    keys: &RoutedKeySource,
+) -> Result<Vec<NamedEndpoint>, DaemonError> {
     let ws = config
         .crypto
         .websocket
@@ -789,7 +795,7 @@ fn websocket_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, Daem
                 client_key_pem: tls
                     .client_key
                     .as_ref()
-                    .map(|key| RoutedKeySource::from_config(config).load_text(&key.name))
+                    .map(|key| keys.load_text(&key.name))
                     .transpose()?
                     .map(Arc::new),
             })
@@ -817,7 +823,10 @@ fn websocket_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, Daem
 /// `remote-grpc`: fixed reference contract
 /// (`packaging/examples/maki-crypto.proto`) at configurable method paths,
 /// with credential-resolved ASCII metadata and verified HTTPS/mTLS support.
-fn grpc_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonError> {
+fn grpc_endpoints(
+    config: &VolumeConfig,
+    keys: &RoutedKeySource,
+) -> Result<Vec<NamedEndpoint>, DaemonError> {
     let grpc = config
         .crypto
         .grpc
@@ -828,7 +837,6 @@ fn grpc_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonErr
             "remote-grpc requires at least one [[crypto.grpc.endpoint]]".to_string(),
         ));
     }
-    let keys = std::cell::LazyCell::new(|| RoutedKeySource::from_config(config));
     let tls = grpc
         .tls
         .as_ref()
@@ -873,7 +881,7 @@ fn grpc_endpoints(config: &VolumeConfig) -> Result<Vec<NamedEndpoint>, DaemonErr
     for (name, value) in &grpc.metadata {
         template
             .metadata
-            .push((name.clone(), resolve_metadata_value(&keys, value)?));
+            .push((name.clone(), resolve_metadata_value(keys, value)?));
     }
     let mut endpoints: Vec<NamedEndpoint> = Vec::new();
     for endpoint in &grpc.endpoint {

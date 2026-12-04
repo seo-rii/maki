@@ -120,18 +120,14 @@ fn from_engine_negotiates_block_sizes_within_the_engine_and_wire_limits() {
 
 // ---------- capability flags ----------
 
+// The plugin answers the fixed capabilities (write, FLUSH, FUA, zero, fast
+// zero, multi-connection) itself; its unit tests pin them. Only TRIM
+// depends on the volume.
 #[test]
-fn trim_and_multiconn_are_disabled_and_zero_is_native() {
+fn trim_is_disabled_without_opt_in() {
     let backing = Arc::new(CrashableBacking::new());
     let adapter = adapter_over(&backing);
     assert!(!adapter.can_trim(), "trim disabled (SPEC §48)");
-    assert!(!adapter.can_multi_conn(), "multi-connection disabled");
-    assert!(
-        adapter.can_write_zeroes(),
-        "native zero: nbdkit's fallback is one oversized pwrite (R5-036)"
-    );
-    assert!(adapter.can_flush());
-    assert!(adapter.can_fua());
 }
 
 // ---------- read/write/FUA/FLUSH ----------

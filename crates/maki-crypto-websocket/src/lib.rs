@@ -472,9 +472,9 @@ fn receive(msg: Message, items: impl FnOnce() -> usize) -> Result<Received, Cryp
             "websocket peer sent {what}; responses are JSON text frames with a numeric id"
         ))
     };
-    let Some(frame) = frame.filter(|_| text) else {
+    if !text {
         return Err(violation("a non-text frame"));
-    };
+    }
     // Later items are only counted, so a frame of many small items costs no
     // more than the items it may carry (`max_frame_bytes` bounds only wire
     // bytes).

@@ -3,8 +3,8 @@
 //! does not show passing tests' output then reports a pass without
 //! anything having run. `MAKI_TEST_REQUIRE_OTHER_FILESYSTEM=1`, which CI and
 //! the background runner's rollback profile set, makes it a failure. The
-//! helper is copied into each crate whose fixtures use it; the copies must
-//! not drift apart.
+//! helper is copied into each crate whose fixtures use it, as are the other
+//! `tests/support` helpers; no two copies of the same name may drift apart.
 #![cfg(target_os = "linux")]
 
 #[path = "support/other_filesystem.rs"]
@@ -75,25 +75,4 @@ fn a_missing_second_filesystem_fails_only_when_one_is_required() {
         "{text}"
     );
     assert!(!text.contains("skipped"), "{text}");
-}
-
-#[test]
-fn every_copy_of_the_helper_is_the_same() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let read = |copy: &str| {
-        std::fs::read_to_string(workspace.join(copy))
-            .unwrap_or_else(|error| panic!("{copy}: {error}"))
-    };
-    let original = read("crates/maki-backing/tests/support/other_filesystem.rs");
-    for copy in [
-        "crates/maki-core/tests/support/other_filesystem.rs",
-        "crates/maki-nbdkit/tests/support/other_filesystem.rs",
-        "bins/maki-benchmark/tests/support/other_filesystem.rs",
-        "bins/maki/tests/support/other_filesystem.rs",
-    ] {
-        assert!(
-            read(copy) == original,
-            "{copy} differs from maki-backing's copy"
-        );
-    }
 }

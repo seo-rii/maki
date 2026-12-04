@@ -83,7 +83,7 @@ fn descriptor_exhaustion_does_not_stop_the_server() {
     // No descriptor left: the first accept fails with EMFILE.
     let previous = set_soft_limit(open_descriptors());
     let (done_tx, done_rx) = mpsc::channel();
-    let handler: Arc<maki_witness::Handler> = Arc::new(|_, request: &[u8]| {
+    let handler: Arc<maki_witness::Handler> = Arc::new(|_, request: &[u8], _| {
         serde_json::from_slice(request).map_err(std::io::Error::other)
     });
     std::thread::spawn(move || {

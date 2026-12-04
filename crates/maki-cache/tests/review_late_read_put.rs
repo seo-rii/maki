@@ -75,18 +75,18 @@ fn clearing_or_disabling_the_cache_keeps_the_invalidations() {
     let cache = cache();
     let mark = cache.invalidation_mark();
     cache.invalidate(7);
-    cache.clear();
-    cache.set_max_bytes(0);
-    cache.set_max_bytes(1 << 20);
+    cache.reconfigure(0, None);
+    cache.reconfigure(1 << 20, None);
     cache.put_read_unit_since(7, 1, buf(1), mark);
     assert_eq!(cache.stats().entries, 0);
 }
 
 #[test]
-fn clear_rejects_pending_reads_of_units_without_individual_invalidations() {
+fn disabling_rejects_pending_reads_of_units_without_individual_invalidations() {
     let cache = cache();
     let before = cache.invalidation_mark();
-    cache.clear();
+    cache.reconfigure(0, None);
+    cache.reconfigure(1 << 20, None);
     cache.put_read_unit_since(9, 1, buf(1), before);
     assert!(cache.get(9, 1).is_none());
     let after = cache.invalidation_mark();
