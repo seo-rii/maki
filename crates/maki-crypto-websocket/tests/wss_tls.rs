@@ -57,7 +57,33 @@ struct ServerIdentity {
 }
 
 fn identity(san: &str) -> ServerIdentity {
-    let certified = rcgen::generate_simple_self_signed(vec![san.into()]).unwrap();
+    identity_from(rcgen::generate_simple_self_signed(vec![san.into()]).unwrap())
+}
+
+/// A self-signed identity for `san` that is valid only from `not_before` to
+/// `not_after` (year, month, day); rcgen's default runs to the year 4096.
+fn identity_valid(
+    san: &str,
+    not_before: (i32, u8, u8),
+    not_after: (i32, u8, u8),
+) -> ServerIdentity {
+    let mut params = rcgen::CertificateParams::new(vec![san.to_string()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+    params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    identity_from(rcgen::CertifiedKey { cert, key_pair })
+}
+
+fn expired(san: &str) -> ServerIdentity {
+    identity_valid(san, (1990, 1, 1), (2000, 1, 1))
+}
+
+fn not_yet_valid(san: &str) -> ServerIdentity {
+    identity_valid(san, (2999, 1, 1), (3000, 1, 1))
+}
+
+fn identity_from(certified: rcgen::CertifiedKey) -> ServerIdentity {
     ServerIdentity {
         cert_pem: certified.cert.pem().into_bytes(),
         key_pem: certified.key_pair.serialize_pem().into_bytes(),
@@ -354,4 +380,54 @@ async fn plaintext_ws_to_a_host_that_is_not_loopback_is_refused() {
             "{url}: refused"
         );
     }
+}
+
+/// Certificate validity is rustls's own check: no transport installs a
+/// verifier or a time provider of its own. A server certificate from a
+/// trusted CA that has expired or is not valid yet is an endpoint failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_certificate_outside_its_validity_period_is_endpoint_fatal() {
+    for (server, why) in [
+        (expired(TLS_HOST), "expired"),
+        (not_yet_valid(TLS_HOST), "not valid yet"),
+    ] {
+        let ca_pem = server.cert_pem.clone();
+        let addr = wss_server(server, None, "/").await;
+        let error = provider(
+            addr,
+            Some(WsTlsOptions {
+                ca_pem: Some(ca_pem),
+                ..Default::default()
+            }),
+        )
+        .encrypt_batch(&ctx(), &[pt()])
+        .await
+        .unwrap_err();
+        assert_eq!(error.class(), ErrorClass::EndpointFatal, "{why}: {error:?}");
+        assert!(error.is_not_sent(), "{why}: {error:?}");
+    }
+}
+
+/// The server (TLS 1.2, where the refusal ends the handshake) refuses an
+/// expired client certificate it would otherwise trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_client_certificate_is_refused_as_an_endpoint_failure() {
+    let client = expired("maki-client");
+    let client_ca = client.cert_der.clone();
+    let server = identity(TLS_HOST);
+    let ca_pem = server.cert_pem.clone();
+    let addr = wss_server(server, Some(client_ca), "/").await;
+    let error = provider(
+        addr,
+        Some(WsTlsOptions {
+            ca_pem: Some(ca_pem),
+            client_cert_pem: Some(client.cert_pem),
+            client_key_pem: Some(Arc::new(SecretBuffer::from_vec(client.key_pem))),
+        }),
+    )
+    .encrypt_batch(&ctx(), &[pt()])
+    .await
+    .unwrap_err();
+    assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error:?}");
+    assert!(error.is_not_sent(), "{error:?}");
 }

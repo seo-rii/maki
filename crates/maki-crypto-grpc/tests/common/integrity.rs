@@ -6,8 +6,8 @@ use maki_crypto::endpoint::{DispatchConfig, EndpointSet};
 use maki_crypto::retry::{RetryBudgetConfig, RetryPolicy};
 use maki_crypto::scheduler::{BatchScheduler, SchedulerConfig};
 use maki_crypto::{
-    CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBuffer,
-    SystemClock,
+    Capability, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit,
+    SecretBuffer, SystemClock,
 };
 use maki_crypto_local::{keysource::MapKeySource, AesGcmSivProvider};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
@@ -176,4 +176,18 @@ pub async fn verify_probes(provider: &dyn CryptoProvider) {
         provider.decrypt_batch(&other_volume, &ct).await,
         Err(CryptoError::Integrity(_))
     ));
+}
+
+/// SPEC §51's provider conformance suite against this transport's
+/// authenticated fake. The phase tests' fakes declare neither integrity nor
+/// context binding, so the suite's tamper and context probes run only here,
+/// over ciphertext that is longer than its plaintext.
+pub async fn verify_conformance(provider: &dyn CryptoProvider) {
+    let capabilities = provider.capabilities().await.unwrap();
+    assert_eq!(capabilities.integrity, Capability::Verified);
+    assert_eq!(capabilities.context_binding, Capability::Verified);
+    assert!(capabilities.max_ciphertext_size as usize > UNIT);
+    maki_crypto::selftest::provider_conformance(provider, &context(), UNIT, PROFILE)
+        .await
+        .unwrap();
 }
