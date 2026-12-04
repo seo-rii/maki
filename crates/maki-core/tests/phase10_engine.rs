@@ -200,7 +200,7 @@ async fn cache_resize_at_runtime() {
         engine.read(i * UNIT as u64, UNIT as usize).await.unwrap();
     }
     assert!(engine.stats().await.cache_bytes > 0);
-    engine.resize_cache(0); // hot resize to zero = disable
+    engine.configure_cache(Some(0), None); // hot resize to zero = disable
     assert_eq!(engine.stats().await.cache_bytes, 0);
     let base = provider.decrypt_calls();
     engine.read(0, UNIT as usize).await.unwrap();
@@ -209,7 +209,7 @@ async fn cache_resize_at_runtime() {
         base + 1,
         "no cache after resize to 0"
     );
-    engine.resize_cache(1 << 20);
+    engine.configure_cache(Some(1 << 20), None);
     engine.read(0, UNIT as usize).await.unwrap(); // repopulates
     let base = provider.decrypt_calls();
     engine.read(0, UNIT as usize).await.unwrap();
@@ -384,7 +384,7 @@ async fn partial_writes_skip_caches_that_cannot_hold_a_unit() {
             .unwrap();
         engine.checkpoint().await.unwrap();
         if resize {
-            engine.resize_cache(0);
+            engine.configure_cache(Some(0), None);
         }
         let before = backing.read_bytes();
         let misses = engine.stats().await.cache_misses;

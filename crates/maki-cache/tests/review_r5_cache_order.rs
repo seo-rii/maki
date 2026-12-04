@@ -30,8 +30,8 @@ fn buf(fill: u8) -> SecretBuffer {
 #[test]
 fn an_older_put_keeps_the_newer_entry() {
     let cache = cache();
-    cache.put(7, 5, buf(0x55));
-    cache.put(7, 3, buf(0x33));
+    cache.put_read_unit(7, 5, buf(0x55));
+    cache.put_read_unit(7, 3, buf(0x33));
     assert_eq!(cache.get(7, 5).unwrap().expose(), &[0x55; 512][..]);
     assert!(cache.get(7, 3).is_none());
 }
@@ -39,7 +39,7 @@ fn an_older_put_keeps_the_newer_entry() {
 #[test]
 fn an_older_lookup_keeps_the_newer_entry() {
     let cache = cache();
-    cache.put(7, 5, buf(0x55));
+    cache.put_read_unit(7, 5, buf(0x55));
     assert!(cache.get(7, 3).is_none());
     assert_eq!(cache.get(7, 5).unwrap().expose(), &[0x55; 512][..]);
 }
@@ -47,11 +47,11 @@ fn an_older_lookup_keeps_the_newer_entry() {
 #[test]
 fn a_newer_version_still_replaces_and_evicts_the_older_one() {
     let cache = cache();
-    cache.put(7, 3, buf(0x33));
-    cache.put(7, 5, buf(0x55));
+    cache.put_read_unit(7, 3, buf(0x33));
+    cache.put_read_unit(7, 5, buf(0x55));
     assert!(cache.get(7, 3).is_none());
     assert_eq!(cache.get(7, 5).unwrap().expose(), &[0x55; 512][..]);
-    cache.put(8, 3, buf(0x33));
+    cache.put_read_unit(8, 3, buf(0x33));
     assert!(cache.get(8, 4).is_none(), "a stale entry misses");
     assert_eq!(cache.stats().entries, 1, "and is dropped");
 }

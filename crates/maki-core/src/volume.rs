@@ -603,22 +603,6 @@ impl Volume {
         Ok(())
     }
 
-    /// The write sequence of a unit's current version without reading its
-    /// payload (overlay first, then the slot header); `None` = unwritten
-    /// zeros. Under the same volume lock this equals the sequence `read_ct`
-    /// would return, so a plaintext-cache entry keyed by it is current
-    /// (R4-006).
-    pub fn current_sequence(&self, unit: u64) -> Result<Option<u64>, CoreError> {
-        self.check_freshness()?;
-        if let Some(v) = self.overlay.get(unit) {
-            if self.supports_discard() && v.ciphertext.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(v.sequence));
-        }
-        self.store.slot_sequence(unit)
-    }
-
     /// Under one volume read guard, an absent shard with no overlay record is
     /// a known hole. Materialized shards still need their normal slot checks.
     pub(crate) fn is_unmaterialized(&self, unit: u64) -> bool {

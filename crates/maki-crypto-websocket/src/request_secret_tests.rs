@@ -241,3 +241,54 @@ fn full_ciphertext_request_uses_the_exact_serialized_frame_boundary() {
         }
     }
 }
+
+#[test]
+fn the_length_pass_counts_payloads_without_encoding_them_and_matches_the_wire() {
+    let mut context = context();
+    for profile in ["request-secrets", "quotes\" slash\\ line\n nul\0 한글"] {
+        context.crypto_compatibility_id = profile.into();
+        for lengths in [
+            vec![],
+            vec![0],
+            (0..10).collect(),
+            vec![767, 768, 769, 4096],
+        ] {
+            let items: Vec<_> = lengths
+                .into_iter()
+                .enumerate()
+                .map(|(index, len)| PlaintextUnit {
+                    unit_index: u64::MAX - index as u64,
+                    data: SecretBuffer::from_slice(&vec![0xFF - index as u8; len]),
+                })
+                .collect();
+            let expected = golden(&context, &items).len();
+            let payloads: Vec<_> = items
+                .iter()
+                .map(|item| (item.unit_index, item.data.expose()))
+                .collect();
+            for limit in [expected, expected + 1, usize::MAX] {
+                assert_eq!(
+                    request::encoded_length(1, "encrypt", &context, &payloads, limit).unwrap(),
+                    expected
+                );
+            }
+            assert!(matches!(
+                request::encoded_length(1, "encrypt", &context, &payloads, expected - 1),
+                Err(CryptoError::NonRetryableRequest(ref error)) if error.contains("frame limit")
+            ));
+        }
+    }
+}
+
+#[test]
+fn the_payload_length_arithmetic_refuses_overflow() {
+    for (len, encoded) in [(0, 0), (1, 4), (2, 4), (3, 4), (4, 8), (UNIT, 344)] {
+        assert_eq!(request::base64_length(len), Some(encoded));
+        assert_eq!(b64(&vec![0; len]).len(), encoded);
+    }
+    assert_eq!(request::base64_length(usize::MAX), None);
+    assert_eq!(
+        request::base64_length(usize::MAX / 4 * 3),
+        Some(usize::MAX / 4 * 4)
+    );
+}

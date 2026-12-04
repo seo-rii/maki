@@ -158,7 +158,11 @@ fn server(selector: u8, stream: &[u8]) -> bool {
         Ok(parsed) => {
             let request = parsed.request.get().as_bytes();
             let outcome = match role {
-                Some(role) => handler(role, request),
+                Some(role) => handler(
+                    role,
+                    request,
+                    std::time::Instant::now() + std::time::Duration::from_secs(60),
+                ),
                 None => Err(unlisted()),
             };
             (parsed.id, outcome, Some(request))

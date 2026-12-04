@@ -282,13 +282,20 @@ key_file = "/etc/maki-witness/etcd-service.key.pem"
 ```
 
 Exactly one of `state_dir` and `[etcd]` is required. `serve` opens and verifies
-existing quorum state before binding its listener. Multiple frontends can serve
-this shared key; etcd serializes their concurrent full-state CAS transactions.
-The same deterministic state machine and canonical version 2 value serve both
-backends. Each transaction compares its predecessor's complete bytes and
-modification revision. Each response verifies the pinned cluster ID, and every
-selected record verifies the pinned storage identity. An endpoint's cluster
-pin is checked by a read before mutation on that endpoint.
+existing quorum state before binding its listener. Keep `[etcd] timeout_ms`
+below `[server] timeout_ms`, as in these examples (3000 and 5000): an etcd
+operation also ends at the connection's deadline, which starts when the
+connection is accepted, so with an etcd budget that is not below it an
+operation that needs its whole budget ends there and its client gets no
+answer. `serve` warns about such a configuration on stderr when it starts
+(see [Failure and resource behavior](#failure-and-resource-behavior)).
+Multiple frontends can serve this shared key; etcd serializes their
+concurrent full-state CAS transactions. The same deterministic state machine
+and canonical version 2 value serve both backends. Each transaction compares
+its predecessor's complete bytes and modification revision. Each response
+verifies the pinned cluster ID, and every selected record verifies the pinned
+storage identity. An endpoint's cluster pin is checked by a read before
+mutation on that endpoint.
 
 Etcd leader failover and frontend failover retain the same history. Etcd
 snapshot rollback, cluster recreation and changing the cluster pin require a
@@ -359,7 +366,7 @@ A standalone client configuration selects one frontend:
 ```toml
 address = "192.0.2.10:9443"
 server_name = "witness.example.net"
-timeout_ms = 5000
+timeout_ms = 7000
 
 [tls]
 ca_file = "/etc/maki-witness/server-ca.pem"
@@ -429,7 +436,7 @@ capacity = "128MiB"
 addresses = ["192.0.2.10:9443", "192.0.2.11:9443", "192.0.2.12:9443"]
 storage_identity = "01234567-89ab-cdef-0123-456789abcdef"
 server_name = "witness.example.net"
-timeout_ms = 5000
+timeout_ms = 7000
 ca_file = "/etc/maki/witness/server-ca.pem"
 client_cert_file = "/etc/maki/witness/writer.cert.pem"
 client_key_file = "/etc/maki/witness/writer.key.pem"
@@ -760,9 +767,11 @@ Frames and serialization output are limited to 64 KiB. All timeout fields must
 be in `1..=60000` milliseconds. Single-endpoint clients share a deadline across
 connect, TLS handshake, request and response. Failover clients share a deadline
 across frontend attempts. Backend operations share a deadline across quorum
-reads, exact-CAS attempts and backend endpoint failures. Backend state is
-limited to 64 KiB, JSON envelopes to 256 KiB and key paths to 1024 ASCII bytes
-under `/maki/witness/`; 1–8 unique backend endpoints are supported.
+reads, exact-CAS attempts and backend endpoint failures: `[etcd] timeout_ms`
+from the start of the operation, or the connection's deadline if that comes
+first. Backend state is limited to 64 KiB, JSON envelopes to 256 KiB and key
+paths to 1024 ASCII bytes under `/maki/witness/`; 1–8 unique backend endpoints
+are supported.
 
 A lost reply may follow a durable mutation. Failover and the volume protocol
 retry the exact request; the authority remembers its latest role-bound
@@ -791,10 +800,19 @@ until its TLS state and request processing end, including error and unwinding
 paths. The accept loop waits for capacity before creating another thread, within
 the accepted connection's deadline. Accept and thread-creation failures are
 retried with backoff; a failed thread creation releases that connection's socket
-and capacity. One absolute deadline covers admission, authentication, worker
-waiting, framing and replies; slow fragments cannot extend it. A blocked local
-filesystem operation cannot be forcibly cancelled by the socket deadline, but
-workers remain bounded and clients time out.
+and capacity. One absolute deadline, `[server] timeout_ms` from accept, covers
+admission, authentication, worker waiting, framing, the authority's work and
+the reply; slow fragments cannot extend it, and an answer ready after it is
+never sent.
+An etcd operation ends by it, and a local authority does not apply an
+operation whose deadline passed while it waited for the state lock. A blocked
+local filesystem operation cannot be forcibly cancelled by the socket
+deadline, but workers remain bounded and clients time out. Order the
+timeouts so that each layer finishes before the one that waits for it: the
+etcd timeout below the server's, which leaves the rest for admission, TLS and
+the wait for a worker. Give the client additional time to connect and
+receive the reply (7000 ms in the examples, with a 5000 ms server
+timeout). Failover attempts share the client's remaining budget.
 
 TLS/protocol failures are logged without request payloads or peer-provided
 error text (see [Server log](#server-log)).

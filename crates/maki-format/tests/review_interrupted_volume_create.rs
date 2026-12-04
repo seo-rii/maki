@@ -246,10 +246,11 @@ fn interrupted(cut: usize, power_loss: Option<u64>) -> Machines {
     machines
 }
 
-/// The command has several hundred operations, and each image costs a few
-/// opens of two 8 MiB manifest slots in the crash model. The tests below
-/// cut at every third, fifth or seventh operation, so together at most of
-/// them; the release gate at the end of this group cuts at every one.
+/// The command has several hundred operations, and each image costs a
+/// creation and a few opens of the rollback backing, whose SHA-256 page
+/// digests take most of a debug build's run time. The tests below cut at
+/// every third, fifth or seventh operation, so together at most of them;
+/// the release gate at the end of this group cuts at every one.
 fn every(step: usize, operations: usize) -> impl Iterator<Item = usize> {
     (0..=operations).filter(move |cut| cut % step == 0 || *cut == operations)
 }

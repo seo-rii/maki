@@ -229,7 +229,7 @@ fn a_remote_protected_volume_the_daemon_wrote_is_checked_read_only() {
     let worker = std::thread::spawn({
         let (store, actions, stop) = (store.clone(), actions.clone(), stop.clone());
         move || {
-            let handler = move |role, value: &[u8]| {
+            let handler = move |role, value: &[u8], _| {
                 let request: Request =
                     serde_json::from_slice(value).map_err(std::io::Error::other)?;
                 actions

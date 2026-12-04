@@ -23,14 +23,19 @@ struct Request<'a> {
     volume: &'a uuid::Uuid,
 }
 
-struct Items<'a>(&'a [(u64, &'a [u8])]);
+struct Items<'a> {
+    items: &'a [(u64, &'a [u8])],
+    /// Whether the payloads are encoded, or written as empty strings for
+    /// the length pass, which adds their encoded lengths by arithmetic.
+    encoded: bool,
+}
 
 impl Serialize for Items<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for (unit, data) in self.0 {
+        let mut sequence = serializer.serialize_seq(Some(self.items.len()))?;
+        for (unit, data) in self.items {
             sequence.serialize_element(&Item {
-                data: EncodedPayload(data),
+                data: EncodedPayload(if self.encoded { data } else { &[] }),
                 unit: *unit,
             })?;
         }
@@ -75,6 +80,61 @@ impl Write for LengthCounter {
     }
 }
 
+fn request<'a>(
+    id: u64,
+    op: &'a str,
+    context: &'a CryptoContext,
+    items: &'a [(u64, &'a [u8])],
+    encoded: bool,
+) -> Request<'a> {
+    Request {
+        format: context.format_version,
+        id,
+        items: Items { items, encoded },
+        op,
+        profile: &context.crypto_compatibility_id,
+        volume: &context.volume_uuid,
+    }
+}
+
+/// The length of standard, padded base64 for `len` bytes, or `None` when it
+/// does not fit in `usize`.
+pub(super) fn base64_length(len: usize) -> Option<usize> {
+    len.div_ceil(3).checked_mul(4)
+}
+
+/// The exact length of the encoded request, refused beyond the frame limit
+/// or Vec's addressable range. The envelope (ids, `op`, `profile` with its
+/// escapes, the UUID) is counted by the same serializer with every payload
+/// written as an empty string; each payload then adds its base64 length,
+/// which is exact because the base64 alphabet and padding need no JSON
+/// escaping. No payload byte is read or encoded.
+pub(super) fn encoded_length(
+    id: u64,
+    op: &str,
+    context: &CryptoContext,
+    items: &[(u64, &[u8])],
+    max_frame_bytes: usize,
+) -> Result<usize, CryptoError> {
+    let too_large = || {
+        CryptoError::NonRetryableRequest(format!("request exceeds frame limit {max_frame_bytes}"))
+    };
+    let mut counter = LengthCounter {
+        bytes: 0,
+        limit: max_frame_bytes,
+    };
+    serde_json::to_writer(&mut counter, &request(id, op, context, items, false))
+        .map_err(|_| too_large())?;
+    items
+        .iter()
+        .try_fold(counter.bytes, |total, (_, data)| {
+            base64_length(data.len())
+                .and_then(|payload| total.checked_add(payload))
+                .filter(|total| *total <= max_frame_bytes && *total <= isize::MAX as usize)
+        })
+        .ok_or_else(too_large)
+}
+
 pub(super) fn encode_request(
     id: u64,
     op: &str,
@@ -82,26 +142,13 @@ pub(super) fn encode_request(
     items: &[(u64, &[u8])],
     max_frame_bytes: usize,
 ) -> Result<SecretBuffer, CryptoError> {
-    let request = Request {
-        format: context.format_version,
-        id,
-        items: Items(items),
-        op,
-        profile: &context.crypto_compatibility_id,
-        volume: &context.volume_uuid,
-    };
-    // Count with the same serializer before any output allocation. The
-    // immutable borrowed request makes both passes deterministic; checked
-    // arithmetic, Vec's addressable range, and the frame limit reject
-    // impossible capacities before SecretBuffer allocates its storage.
-    let mut counter = LengthCounter {
-        bytes: 0,
-        limit: max_frame_bytes,
-    };
-    serde_json::to_writer(&mut counter, &request).map_err(|_| {
-        CryptoError::NonRetryableRequest(format!("request exceeds frame limit {max_frame_bytes}"))
-    })?;
-    serialize_fixed(&request, counter.bytes)
+    // Count before any output allocation: checked arithmetic, Vec's
+    // addressable range, and the frame limit reject impossible capacities
+    // before SecretBuffer allocates its storage. The immutable borrowed
+    // request makes the length exact, and serialize_fixed fails closed if
+    // the written length differs from it anyway.
+    let length = encoded_length(id, op, context, items, max_frame_bytes)?;
+    serialize_fixed(&request(id, op, context, items, true), length)
 }
 
 pub(super) fn serialize_fixed<T: Serialize>(

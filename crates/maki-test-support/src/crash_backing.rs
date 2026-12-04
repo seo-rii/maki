@@ -438,7 +438,7 @@ fn write_back_page(durable: &mut Vec<u8>, image: &[u8], page: u64) {
     }
     let cached = (start + PAGE_SIZE).min(image.len());
     if durable.len() < cached {
-        durable.resize(cached, 0);
+        resize_zeroed(durable, cached);
     }
     durable[start..cached].copy_from_slice(&image[start..cached]);
     let page_end = (start + PAGE_SIZE).min(durable.len());
@@ -485,11 +485,33 @@ fn apply(data: &mut Vec<u8>, p: &Pend) {
             let start = *offset as usize;
             let end = start + src.len();
             if data.len() < end {
-                data.resize(end, 0);
+                resize_zeroed(data, end);
             }
             data[start..end].copy_from_slice(src);
         }
-        Pend::SetLen(len) => data.resize(*len as usize, 0),
+        Pend::SetLen(len) => resize_zeroed(data, *len as usize),
+    }
+}
+
+/// Zeros [`resize_zeroed`] copies from.
+static ZEROS: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+
+/// `data.resize(len, 0)`, but growing by copying zero pages. Files of the
+/// code under test reach several MiB through `set_len` (an 8 MiB rollback
+/// manifest slot, a shard data file created at full size), and an
+/// unoptimized `Vec::resize` fills byte by byte with a checked add each:
+/// that fill, not the code under test, was most of a creation's run time
+/// in the default (debug) suite. Copying a slice is a `memcpy` in every
+/// build.
+fn resize_zeroed(data: &mut Vec<u8>, len: usize) {
+    if len <= data.len() {
+        data.truncate(len);
+        return;
+    }
+    data.reserve(len - data.len());
+    while data.len() < len {
+        let chunk = (len - data.len()).min(ZEROS.len());
+        data.extend_from_slice(&ZEROS[..chunk]);
     }
 }
 
@@ -552,7 +574,7 @@ fn apply_torn(data: &mut Vec<u8>, offset: u64, src: &[u8], gran: usize, rng: &mu
             } else if data.len() < end {
                 // The hole is the final sector: the file still grew to cover
                 // it (sectors persist in any order), holding stale bytes.
-                data.resize(end, 0);
+                resize_zeroed(data, end);
             }
         }
         _ => {
@@ -570,7 +592,7 @@ fn apply_torn(data: &mut Vec<u8>, offset: u64, src: &[u8], gran: usize, rng: &mu
             }
             // As for a final hole, the file grew to cover the whole write.
             if data.len() < end {
-                data.resize(end, 0);
+                resize_zeroed(data, end);
             }
         }
     }
@@ -716,7 +738,9 @@ impl CrashableBacking {
         let live = inner.settle_names(selected);
         for id in live {
             let inode = inner.inodes.get_mut(&id).unwrap();
-            let mut data = inode.durable.clone();
+            // The inode is rebuilt below: move its durable content, never
+            // copy it (a sparse file costs its full size here).
+            let mut data = std::mem::take(&mut inode.durable);
             // Keep each pending op independently. With tearing enabled *any*
             // kept write may persist partially at sector granularity — not
             // only the last one: sectors of unsynced writes reach the platter
@@ -761,13 +785,15 @@ impl CrashableBacking {
         let mut inner = self.inner.lock();
         inner.power_loss();
         let torn = inner.volatile(path).expect("file must exist");
-        let inode = inner.inodes[&torn].clone();
-        let mut data = inode.durable.clone();
-        let last_write_idx = inode
-            .pending
+        // The torn inode is rebuilt below from `data`: move its durable
+        // content and dirty operations out instead of copying them.
+        let inode = inner.inodes.get_mut(&torn).unwrap();
+        let mut data = std::mem::take(&mut inode.durable);
+        let pending = std::mem::take(&mut inode.pending);
+        let last_write_idx = pending
             .iter()
             .rposition(|p| matches!(p, Pend::Write { .. }));
-        for (i, p) in inode.pending.iter().enumerate() {
+        for (i, p) in pending.iter().enumerate() {
             if Some(i) == last_write_idx {
                 if let Pend::Write { offset, data: src } = p {
                     let keep = keep_bytes.min(src.len());
@@ -800,10 +826,11 @@ impl CrashableBacking {
             ancestor = parent(ancestor);
         }
         inner.dirs.retain(|_, durable| *durable);
+        let mut data = Some(data);
         for id in inner.settle_names(selected) {
             let inode = inner.inodes.get_mut(&id).unwrap();
             let content = if id == torn {
-                data.clone()
+                data.take().expect("an inode is settled once")
             } else {
                 std::mem::take(&mut inode.durable)
             };
@@ -1342,5 +1369,92 @@ mod tests {
         file.sync_data().unwrap();
         backing.crash_all_lost();
         assert_eq!(backing.open("f", false).unwrap().len().unwrap(), 3);
+    }
+
+    fn durable_address(backing: &CrashableBacking, path: &str) -> *const u8 {
+        let inner = backing.inner.lock();
+        inner.inodes[&inner.volatile(path).unwrap()]
+            .durable
+            .as_ptr()
+    }
+
+    /// A power loss rebuilds each surviving inode from its durable content
+    /// without copying that content first: a large sparse file (an 8 MiB
+    /// manifest slot) is not duplicated by every crash.
+    #[test]
+    fn a_crash_moves_the_durable_content_instead_of_copying_it() {
+        use rand::SeedableRng;
+        let backing = CrashableBacking::new().with_tearing(512);
+        let file = backing.open("f", true).unwrap();
+        backing.sync_dir("").unwrap();
+        file.write_at(0, &[1; 2 * PAGE_SIZE]).unwrap();
+        file.sync_data().unwrap();
+        // A write inside the durable length, which a crash may keep.
+        file.write_at(16, &[2; 16]).unwrap();
+        drop(file);
+        let address = durable_address(&backing, "f");
+        backing.crash(&mut rand_chacha::ChaCha8Rng::seed_from_u64(7));
+        assert_eq!(durable_address(&backing, "f"), address);
+
+        let file = backing.open("f", false).unwrap();
+        file.write_at(32, &[3; 16]).unwrap();
+        drop(file);
+        let address = durable_address(&backing, "f");
+        backing.crash_keep_torn_prefix("f", 4);
+        assert_eq!(durable_address(&backing, "f"), address);
+        let mut buf = [0; 48];
+        backing
+            .open("f", false)
+            .unwrap()
+            .read_at(0, &mut buf)
+            .unwrap();
+        assert_eq!(buf[32..36], [3; 4], "the torn write keeps its prefix");
+        assert_eq!(buf[36..48], [1; 12]);
+    }
+
+    /// Growing a file reads as zeros past its old end, also where a
+    /// truncation left earlier bytes in the buffer's spare capacity, in the
+    /// page-cache image and in the durable content.
+    #[test]
+    fn growth_after_a_truncation_reads_as_zeros() {
+        let backing = CrashableBacking::new();
+        let file = backing.open("f", true).unwrap();
+        backing.sync_dir("").unwrap();
+        file.write_at(0, &[9; 3 * PAGE_SIZE]).unwrap();
+        file.sync_data().unwrap();
+        file.set_len(5).unwrap();
+        file.sync_data().unwrap();
+        file.set_len(3 * PAGE_SIZE as u64).unwrap();
+        file.write_at(3 * PAGE_SIZE as u64 + 10, &[4]).unwrap();
+        let mut expected = vec![0; 3 * PAGE_SIZE + 11];
+        expected[..5].fill(9);
+        expected[3 * PAGE_SIZE + 10] = 4;
+        let mut buf = vec![0xAA; expected.len()];
+        file.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, expected, "page-cache image");
+        file.sync_data().unwrap();
+        drop(file);
+        backing.crash_all_lost();
+        let mut buf = vec![0xAA; expected.len()];
+        backing
+            .open("f", false)
+            .unwrap()
+            .read_at(0, &mut buf)
+            .unwrap();
+        assert_eq!(buf, expected, "durable content");
+    }
+
+    /// The zero extension used for every growth matches `Vec::resize`.
+    #[test]
+    fn zero_extension_matches_resize() {
+        for (old, new) in [(0, 0), (0, 1), (3, 2), (5, ZEROS.len() * 2 + 3), (10, 10)] {
+            let mut grown = vec![7u8; old];
+            grown.truncate(old / 2);
+            grown.resize(old, 7);
+            let mut expected = grown.clone();
+            expected.resize(new, 0);
+            resize_zeroed(&mut grown, new);
+            assert_eq!(grown, expected, "{old} -> {new}");
+        }
     }
 }

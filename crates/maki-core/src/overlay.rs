@@ -11,7 +11,7 @@
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OverlayVersion {
     pub sequence: u64,
     pub ciphertext: Vec<u8>,
@@ -91,7 +91,7 @@ impl Overlay {
     }
 
     /// (oldest, newest) latest-version sequence across all units. O(units).
-    pub fn sequence_bounds(&self) -> Option<(u64, u64)> {
+    pub(crate) fn sequence_bounds(&self) -> Option<(u64, u64)> {
         self.units
             .values()
             .map(|e| e.latest.sequence)
