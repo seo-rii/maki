@@ -227,6 +227,17 @@ pub fn validate_decrypt_result(
                 pt.data.len()
             )));
         }
+        // The decrypt side of the echo check above: on a length-preserving
+        // profile without integrity, an endpoint that echoes its request
+        // returns the stored ciphertext as a unit-sized "plaintext", which a
+        // read would serve and a partial write re-encrypt. A real cipher has
+        // a fixed point over a whole unit with negligible probability. The
+        // error charges the endpoint that answered.
+        if pt.data.expose() == item.data.as_slice() {
+            return Err(CryptoError::Contract(format!(
+                "decrypt result {i} is its ciphertext: the provider is not decrypting"
+            )));
+        }
     }
     Ok(())
 }
