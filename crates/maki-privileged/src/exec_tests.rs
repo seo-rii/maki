@@ -13,6 +13,27 @@ use crate::plan::{
     plan_attach, plan_detach, plan_grow, AttachRequest, GrowRequest, AUTO_NBD_DEVICE,
 };
 
+/// Starts the text of every panic with which a fixture stands for the
+/// helper process being killed.
+pub(super) const FIXTURE_KILL: &str = "fixture: helper killed";
+
+/// Whether `run`, which a fixture is set to kill, died by that kill. Any
+/// other panic (an executor bug, a fixture refusing a command it does not
+/// model) goes on unwinding: it is the test's failure, not the kill.
+pub(super) fn killed(run: impl FnOnce()) -> bool {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) else {
+        return false;
+    };
+    let text = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&'static str>().copied());
+    if text.is_some_and(|text| text.starts_with(FIXTURE_KILL)) {
+        return true;
+    }
+    std::panic::resume_unwind(payload)
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -2970,7 +2991,7 @@ impl System for ObservedSystem {
         attempted: &mut bool,
     ) -> Result<(), ExecError> {
         if self.fake.process_death_before_activation {
-            panic!("fixture process died after intent publication, before LVM activation");
+            panic!("{FIXTURE_KILL} after intent publication, before LVM activation");
         }
         if &self.fake.lvm_preflight(record)? != verified {
             return Err(identity_error("fixture LVM metadata changed"));
@@ -2989,7 +3010,7 @@ impl System for ObservedSystem {
         verified: &lvm_preflight::VerifiedLvm,
     ) -> io::Result<()> {
         if self.fake.process_death_after_activation {
-            panic!("fixture process died after LVM activation");
+            panic!("{FIXTURE_KILL} after LVM activation");
         }
         lvm_preflight::verify_mapping(record, verified, &self.sysfs)
     }
