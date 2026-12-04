@@ -8,7 +8,8 @@
 //! The keystream is seeded from the provider key and (when context binding is
 //! enabled) the volume UUID, compatibility ID and unit index — so ciphertext
 //! moved to another unit or volume fails integrity, like a real bound AEAD.
-//! The padding must be zeros. With integrity disabled neither the magic, the
+//! Fixed-length padding is zero; variable-length padding is keystream.
+//! With integrity disabled neither the magic, the
 //! CRC nor the padding is checked: like an unauthenticated cipher, any
 //! ciphertext of the right length decrypts.
 //!
@@ -422,12 +423,19 @@ impl CryptoProvider for FakeCryptoProvider {
                 )));
             }
             let (body, pad) = ct[8..].split_at(self.unit_size as usize);
-            // Like an AEAD, the check covers every byte issued, the
-            // padding included.
-            if self.integrity_check && pad.iter().any(|&b| b != 0) {
-                return Err(CryptoError::Integrity("bad padding".to_string()));
+            let variable = self.variable_ciphertext.is_some();
+            let stream_len = if variable { ct.len() - 8 } else { body.len() };
+            let ks = self.keystream(context, item.unit_index, stream_len);
+            if self.integrity_check {
+                let valid_padding = if variable {
+                    pad == &ks[body.len()..]
+                } else {
+                    pad.iter().all(|&byte| byte == 0)
+                };
+                if !valid_padding {
+                    return Err(CryptoError::Integrity("bad padding".to_string()));
+                }
             }
-            let ks = self.keystream(context, item.unit_index, body.len());
             let pt: Vec<u8> = body.iter().zip(ks.iter()).map(|(c, k)| c ^ k).collect();
             if self.integrity_check && crc32fast::hash(&pt) != crc {
                 return Err(CryptoError::Integrity(
