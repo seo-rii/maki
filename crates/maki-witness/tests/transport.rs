@@ -145,6 +145,12 @@ fn trusted_but_unlisted_certificate_never_reaches_handler() {
     );
 }
 
+/// The client's own refusal of the server certificate, reported as
+/// `InvalidData` with rustls's certificate error: a final answer, which
+/// failover does not take for an outage
+/// (`review_witness_untrusted_server.rs`), and not a timeout or a refused
+/// connection, which this test also passed with when it checked only that
+/// the call failed.
 #[test]
 fn wrong_hostname_and_untrusted_server_are_rejected() {
     let fixture = Fixture::new();
@@ -156,10 +162,20 @@ fn wrong_hostname_and_untrusted_server_are_rejected() {
         } else {
             options.tls.ca_file = fixture.bob.cert_file.clone();
         }
-        assert!(Client::new(options)
+        let error = Client::new(options)
             .unwrap()
             .call::<_, Value>(&json!({}))
-            .is_err());
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error:?}");
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(_))
+            ),
+            "{error:?}"
+        );
         assert!(worker.join().unwrap().is_err());
     }
 }

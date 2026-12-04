@@ -285,15 +285,7 @@ impl EtcdStore {
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
         let response = store.post(endpoint, "/v3/kv/txn", &body, remaining(deadline)?)?;
-        if let Transaction::Compared(range) = transaction(&response)? {
-            store
-                .snapshot(range)?
-                .ok_or_else(|| corrupt("etcd enrollment comparison returned no existing state"))?;
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "etcd witness initialization comparison failed",
-            ));
-        }
+        created(&response, &store.key, &store.identity)?;
         Ok((store, state.record().clone()))
     }
 
@@ -357,12 +349,16 @@ impl EtcdStore {
             });
             let budget = transaction_budget(remaining(deadline)?, attempts - attempt);
             match self.post(endpoint, "/v3/kv/txn", &body, budget) {
-                Ok(response) => match transaction(&response)? {
-                    Transaction::Committed => return Ok(candidate.record().clone()),
-                    Transaction::Compared(response) => {
-                        return compared(self.snapshot(response)?, role, request);
-                    }
-                },
+                Ok(response) => {
+                    return transacted(
+                        &response,
+                        &self.key,
+                        &self.identity,
+                        &candidate,
+                        role,
+                        request,
+                    );
+                }
                 Err(error) if retryable(&error) => {
                     // Commit may have occurred. The next fresh Range resolves the
                     // persisted operation digest before any mutation is retried.
@@ -502,6 +498,39 @@ fn transaction(response: &Value) -> io::Result<Transaction<'_>> {
     }
 }
 
+/// What the answer to the creating transaction says: the initial state was
+/// put, or the key already holds a state, which the comparison's range
+/// answer must show (`AlreadyExists`).
+fn created(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<()> {
+    if let Transaction::Compared(range) = transaction(response)? {
+        snapshot(range, key, identity)?
+            .ok_or_else(|| corrupt("etcd enrollment comparison returned no existing state"))?;
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "etcd witness initialization comparison failed",
+        ));
+    }
+    Ok(())
+}
+
+/// The record that the answer to the compare-and-put transaction of
+/// `request`, which was to put `candidate`, leaves the authority with: the
+/// candidate's when it was committed, and otherwise what [`compared`] reads
+/// from the state the comparison's range answer shows.
+fn transacted(
+    response: &Value,
+    key: &str,
+    identity: &[u8; 16],
+    candidate: &CanonicalState,
+    role: Role,
+    request: &Request,
+) -> io::Result<Record> {
+    match transaction(response)? {
+        Transaction::Committed => Ok(candidate.record().clone()),
+        Transaction::Compared(range) => compared(snapshot(range, key, identity)?, role, request),
+    }
+}
+
 /// After a failed comparison: the record of `request` if the state the key
 /// holds is the one this exact request already produced (a retry of a
 /// commit whose answer was lost), and a conflict otherwise.
@@ -607,7 +636,9 @@ pub fn record_handler(store: EtcdStore) -> Arc<Handler<Record>> {
 /// it answers (modulo 3: the range read of the witness key, the
 /// compare-and-put transaction of an operation, the creating transaction),
 /// and the rest is the body as etcd's JSON gateway sends it. The body goes
-/// through [`answer`], then to the reader of that request's answer.
+/// through [`answer`], then to the function the store reads that request's
+/// answer with ([`snapshot`], [`transacted`], [`created`]), never to a copy
+/// of it.
 #[cfg(feature = "fuzzing")]
 pub(crate) mod fuzzing {
     use super::*;
@@ -655,25 +686,45 @@ pub(crate) mod fuzzing {
                 Ok(None) => true,
                 Err(_) => false,
             },
-            TRANSACTION => match transaction(&response) {
-                Ok(Transaction::Committed) => true,
-                Ok(Transaction::Compared(range)) => {
-                    let Ok(observed) = snapshot(range, &key, &crate::fuzzing::IDENTITY) else {
-                        return false;
-                    };
-                    if let Some(observed) = &observed {
-                        checked(observed);
+            TRANSACTION => {
+                // A state the comparison shows meets what a range read's
+                // must.
+                if let Ok(Transaction::Compared(range)) = transaction(&response) {
+                    if let Ok(Some(observed)) = snapshot(range, &key, &crate::fuzzing::IDENTITY) {
+                        checked(&observed);
                     }
-                    let (request, claimed) = claim();
-                    let Ok(record) = compared(observed, Role::Writer, &request) else {
-                        return false;
-                    };
-                    assert_eq!(&record, claimed.record(), "a replay of another operation");
-                    true
                 }
-                Err(_) => false,
+                let (request, claimed) = claim();
+                let Ok(record) = transacted(
+                    &response,
+                    &key,
+                    &crate::fuzzing::IDENTITY,
+                    &claimed,
+                    Role::Writer,
+                    &request,
+                ) else {
+                    return false;
+                };
+                assert_eq!(&record, claimed.record(), "a replay of another operation");
+                true
+            }
+            _ => match created(&response, &key, &crate::fuzzing::IDENTITY) {
+                Ok(()) => true,
+                Err(error) => {
+                    // A key that holds a state is the one refusal that is
+                    // not about the answer itself.
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        let Ok(Transaction::Compared(range)) = transaction(&response) else {
+                            panic!("a creation refused without a failed comparison");
+                        };
+                        let observed = snapshot(range, &key, &crate::fuzzing::IDENTITY)
+                            .expect("a refused creation read the state the key holds")
+                            .expect("a refused creation saw a state");
+                        checked(&observed);
+                    }
+                    false
+                }
             },
-            _ => matches!(transaction(&response), Ok(Transaction::Committed)),
         }
     }
 
@@ -897,6 +948,14 @@ pub(crate) mod fuzzing {
             "refused-create-key-exists",
             input(CREATE, &compared_with(one(&initial))),
         );
+        add(
+            "refused-create-comparison-without-state",
+            input(CREATE, &compared_with(range(Vec::new()))),
+        );
+        add(
+            "refused-create-comparison-other-identity",
+            input(CREATE, &compared_with(one(&other))),
+        );
         seeds
     }
 }
@@ -939,5 +998,62 @@ mod range_shape_tests {
             assert!(matches!(snapshot(&answer, "key", &[0; 16]),
                 Err(error) if error.kind() == io::ErrorKind::InvalidData));
         }
+    }
+}
+
+#[cfg(test)]
+mod creation_answer_tests {
+    use super::*;
+
+    const IDENTITY: [u8; 16] = [0x5a; 16];
+
+    fn key() -> String {
+        encoded(b"/maki/witness/volume-a")
+    }
+
+    fn holding(state: &[u8]) -> Value {
+        json!({
+            "succeeded": false,
+            "responses": [{ "response_range": {
+                "count": "1",
+                "kvs": [{
+                    "key": key(),
+                    "create_revision": "2",
+                    "mod_revision": "7",
+                    "version": "1",
+                    "value": encoded(state)
+                }]
+            }}]
+        })
+    }
+
+    fn refused(answer: &Value) -> io::ErrorKind {
+        created(answer, &key(), &IDENTITY).unwrap_err().kind()
+    }
+
+    /// A creation refused because the key holds a state is `AlreadyExists`;
+    /// only a comparison whose range shows a state of this authority says
+    /// so, and any other answer to a failed comparison is `InvalidData`.
+    #[test]
+    fn a_failed_creation_is_read_from_the_state_its_comparison_shows() {
+        assert!(created(&json!({ "succeeded": true }), &key(), &IDENTITY).is_ok());
+        let initial = CanonicalState::initial(IDENTITY)
+            .and_then(|state| state.encode())
+            .unwrap();
+        assert_eq!(refused(&holding(&initial)), io::ErrorKind::AlreadyExists);
+
+        let other = CanonicalState::initial([0x6b; 16])
+            .and_then(|state| state.encode())
+            .unwrap();
+        assert_eq!(refused(&holding(&other)), io::ErrorKind::InvalidData);
+        let mut damaged = initial.clone();
+        damaged[20] ^= 1;
+        assert_eq!(refused(&holding(&damaged)), io::ErrorKind::InvalidData);
+        let empty = json!({ "succeeded": false, "responses": [{ "response_range": {} }] });
+        assert_eq!(refused(&empty), io::ErrorKind::InvalidData);
+        assert_eq!(
+            refused(&json!({ "succeeded": false })),
+            io::ErrorKind::InvalidData
+        );
     }
 }
