@@ -36,7 +36,9 @@ use remote::Witness;
 const PAGE: u64 = 4096;
 const MAX_CAPACITY: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 4096;
-const MARKER: &str = "rollback.format";
+/// The format marker of a rollback-protected root. A plain root that holds
+/// it is refused, never read as an unprotected volume.
+pub const MARKER: &str = "rollback.format";
 /// The format marker while a creation writes it, before it is renamed into
 /// place (`publish_marker`).
 const MARKER_NEXT: &str = "rollback.format.next";

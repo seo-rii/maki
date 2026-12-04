@@ -149,7 +149,7 @@ fn main() -> ExitCode {
     }
     // A rollback-protected root keeps the volume inside an outer format that
     // only the configured daemon path can open (BUG-110).
-    if root.join("rollback.format").exists() {
+    if root.join(maki_backing::ROLLBACK_MARKER).exists() {
         diagnostic!(
             "error: {display} is a rollback-protected backing; maki-check cannot open its \
              outer format. Run `maki check <config.toml> [--deep]` with the volume configuration"

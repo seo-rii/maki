@@ -203,7 +203,7 @@ fn the_dispatch_settings_are_the_configured_ones() {
     limits.max_inflight_per_endpoint = 23;
     limits.max_inflight_bytes_per_endpoint = ByteSize(24);
 
-    let dispatch = dispatch_config(&config);
+    let dispatch = dispatch_config(&config).unwrap();
     assert_eq!(dispatch.retry.initial_delay, Duration::from_millis(11));
     assert_eq!(dispatch.retry.max_delay, Duration::from_millis(12));
     assert_eq!(dispatch.budget.retry_ratio, 0.13);
@@ -230,10 +230,10 @@ fn only_bounded_error_gives_the_dispatcher_a_deadline() {
     let mut config = remote_config();
     config.crypto.max_operation_time = Some(MakiDuration(Duration::from_secs(7)));
     config.crypto.availability_policy = AvailabilityPolicy::Stall;
-    assert_eq!(dispatch_config(&config).max_operation_time, None);
+    assert_eq!(dispatch_config(&config).unwrap().max_operation_time, None);
     config.crypto.availability_policy = AvailabilityPolicy::BoundedError;
     assert_eq!(
-        dispatch_config(&config).max_operation_time,
+        dispatch_config(&config).unwrap().max_operation_time,
         Some(Duration::from_secs(7))
     );
 }

@@ -15,6 +15,11 @@ use maki_test_support::fake_provider::FakeCryptoProvider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// The endpoint set's clock, as `build_provider_with_endpoints` gives it.
+fn system_clock() -> Arc<dyn Clock> {
+    Arc::new(SystemClock::new())
+}
+
 const COMPATIBILITY_ID: &str = "endpoint-probes-v1";
 /// `crypto.retry.initial_delay`: the spacing of a probe's attempts.
 const DELAY: Duration = Duration::from_millis(100);
@@ -194,7 +199,7 @@ async fn probe(
     endpoints: &[Arc<Scripted>],
 ) -> (Duration, Result<Arc<EndpointSet>, DaemonError>) {
     let started = tokio::time::Instant::now();
-    let result = dispatch_endpoint_set(config, named(endpoints), None, None).await;
+    let result = dispatch_endpoint_set(config, named(endpoints), None, None, system_clock()).await;
     (started.elapsed(), result)
 }
 
@@ -389,9 +394,15 @@ async fn probe_reporting(
         Arc::new(move || reports.lock().push(tokio::time::Instant::now()))
     };
     let started = tokio::time::Instant::now();
-    let set = dispatch_endpoint_set(&volume.config, named(endpoints), None, Some(progress))
-        .await
-        .unwrap();
+    let set = dispatch_endpoint_set(
+        &volume.config,
+        named(endpoints),
+        None,
+        Some(progress),
+        system_clock(),
+    )
+    .await
+    .unwrap();
     let ended = tokio::time::Instant::now();
     let mut times = vec![started];
     times.extend(reports.lock().iter().copied());
@@ -590,7 +601,7 @@ async fn a_key_canary_refusal_names_the_endpoint() {
         picky(None),
         picky(Some((Refuse::Canary, another_key))),
     ]);
-    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None)
+    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None, system_clock())
         .await
         .err()
         .expect("an endpoint with another key refuses the attach");
@@ -616,7 +627,7 @@ async fn a_cross_endpoint_refusal_names_both_endpoints() {
         picky(Some((Refuse::AfterCanary, another_key))),
         picky(None),
     ]);
-    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None)
+    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None, system_clock())
         .await
         .err()
         .expect("endpoints that are not interchangeable refuse the attach");
@@ -653,7 +664,7 @@ async fn the_set_keeps_the_configuration_order() {
         picky(None),
         picky(None),
     ]);
-    let set = dispatch_endpoint_set(&volume.config, endpoints, None, None)
+    let set = dispatch_endpoint_set(&volume.config, endpoints, None, None, system_clock())
         .await
         .unwrap();
     let listed: Vec<_> = set
