@@ -406,7 +406,10 @@ returning. A caller that keeps a `Deserializer` alive retains its latest
 scratch until reuse or Drop; a visitor can borrow that scratch during parsing.
 
 TLS plaintext queues erase consumed bytes immediately and wipe their complete
-allocations when replaced or dropped. Deframer compaction erases obsolete tails;
+allocations, in one pass, when replaced or dropped. The queue of encoded
+records waiting for the transport holds only what is written to the socket as
+it is (encrypted records, and the handshake messages sent before encryption),
+so it erases nothing. Deframer compaction erases obsolete tails;
 growth and shrink copy into a replacement and erase the retired allocation.
 Encryption staging and owned record payloads retain guards through errors and
 unwinding. Inbound borrowed payloads erase data on decryption errors, and

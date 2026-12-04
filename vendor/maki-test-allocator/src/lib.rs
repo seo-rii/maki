@@ -119,6 +119,16 @@ impl Watch {
             );
         });
     }
+
+    /// Assert that the allocation was released still holding a nonzero byte,
+    /// for buffers that are deliberately not erased (such as wire records).
+    pub fn assert_released_unerased(&self) {
+        RECORDS.with(|records| {
+            let record = records.get()[self.slot];
+            assert_eq!(record.releases, 1, "watched allocation was not released");
+            assert!(!record.all_zero, "allocation was erased before release");
+        });
+    }
 }
 
 impl Drop for Watch {

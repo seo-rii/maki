@@ -37,8 +37,11 @@ protocol uses to borrow its request payload; `arbitrary_precision` and
 
 `rustls` erases consumed plaintext queues and deframer regions, including
 obsolete compaction tails. Replacing or releasing these buffers erases their
-full capacity. Inbound payload guards erase data on errors and erase excluded
-ranges on truncation; encryption staging is guarded through errors and growth.
+full capacity, a released plaintext chunk in one pass. The queue of encoded
+records for the transport (`sendable_tls`) holds only bytes written to the
+socket as they are, so it is not erased. Inbound payload guards erase data on
+errors and erase excluded ranges on truncation; encryption staging is guarded
+through errors and growth.
 Successful API transfers retain the receiving caller's ownership.
 
 The 0.23.46 update imports the published upstream fixes for

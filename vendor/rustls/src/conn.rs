@@ -24,6 +24,8 @@ use crate::vecbuf::ChunkVecBuffer;
 pub mod kernel;
 pub(crate) mod unbuffered;
 
+#[cfg(all(test, feature = "std"))]
+mod maki_queue_erasure_tests;
 #[cfg(all(test, feature = "std", feature = "tls12"))]
 mod maki_tls12_record_limit_tests;
 
