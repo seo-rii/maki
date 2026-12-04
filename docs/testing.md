@@ -50,6 +50,14 @@ build outputs. On other platforms it invokes Cargo directly, and so does a
 and they never load the plugin. Use `CARGO` to select a Cargo executable, or
 `RUSTUP_TOOLCHAIN=1.94.0` for the baseline.
 
+The workspace's `dev` profile, which the default suite builds with (`test`
+inherits from it), emits line tables only (`debug = "line-tables-only"`): panic
+backtraces keep file and line, while full debug info in each of the hundreds of
+test executables took tens of gigabytes for an all-targets debug build. Set
+`CARGO_PROFILE_DEV_DEBUG=true` for a debugger session. The release profile
+does the same ([releasing](releasing.md)), and maki-format's
+`review_release_overflow_checks.rs` holds both settings.
+
 The ignored release-mode suite is substantially more expensive than the default
 workspace suite. It uses simulated backing stores and does not perform real
 power cuts or privileged device operations.
