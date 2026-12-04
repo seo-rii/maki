@@ -586,6 +586,14 @@ Consequences for operations:
 - Attach a new volume once with the intended production key before handing it
   to a workload. If the wrong key was used on an empty volume, delete and
   recreate the volume rather than trying to re-bind it.
+- With several endpoints, the first one in configuration order whose canary
+  check succeeds establishes the canary, and the canary stays when a later
+  endpoint then refuses the attach because it cannot decrypt it: a refused
+  first attach still binds the first endpoint's key. That refusal names the
+  endpoint that cannot decrypt the canary and adds `the key canary was
+  established in this attach by endpoint "<name>"`. If the endpoint it names
+  as establishing the canary is the misconfigured one, correcting it is not
+  enough: delete and recreate the volume.
 - Key rotation is a migration (new volume, copy data), not a config change.
 - A remote endpoint that returns from an outage (its circuit opened) checks
   the canary again, with its self-test and, when a validated peer serves,

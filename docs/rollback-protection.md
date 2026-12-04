@@ -261,8 +261,23 @@ If inspection shows a current descriptor after an uncertain activation, use
 the ordinary exact-current takeover/recovery procedure and preserve its
 manifest. Enrollment recovery never clears it. If inner volume initialization
 itself stopped after outer activation, this command does not automatically
-complete or reset that initialized backing; inspect its existing volume
-evidence before choosing an explicit recovery procedure.
+complete or reset that initialized backing, and neither does `maki volume
+create`, which refuses an authority with a current descriptor. A kill, a
+power loss or a single witness request that fails while the volume is
+initialized gets there: each backing operation of the initialization asks
+the authority again, and one inspection that times out fails the command.
+When the authority's current generation, authenticated against its
+descriptor, holds nothing but what a creation writes before its superblock
+(the rule of [local creation](#local-configuration-and-creation)), the
+daemon, `maki check` and `maki volume inspect` refuse it with `no valid
+superblock: this volume's creation did not complete`, and attach says so
+before it claims a writer. A volume that was ever attached holds a
+superblock copy and is never reported so. Nothing was acknowledged; to start
+over, initialize a new authority with a new storage identity (set it as
+`storage_identity` where the configuration names one), empty the backing
+root and run `maki volume create` again. For any other current generation
+without a superblock, inspect its existing volume evidence before choosing
+an explicit recovery procedure.
 
 ## Local configuration and creation
 
