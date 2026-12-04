@@ -467,7 +467,7 @@ root = "/var/lib/maki/t"
     .unwrap();
     assert_eq!(cfg.volume.device_block_size, 4096);
     assert_eq!(cfg.volume.crypto_unit_size, 4096);
-    assert_eq!(cfg.crypto.availability_policy_default(), "stall");
+    assert_eq!(cfg.crypto.availability_policy.as_str(), "stall");
     cfg.validate().unwrap();
 }
 
@@ -675,6 +675,16 @@ fn byte_size_and_duration_parsing() {
     assert_eq!("5s".parse::<MakiDuration>().unwrap().0.as_secs(), 5);
     assert_eq!("2m".parse::<MakiDuration>().unwrap().0.as_secs(), 120);
     assert!("5 parsecs".parse::<MakiDuration>().is_err());
+}
+
+#[test]
+fn an_overflowing_duration_names_the_value_like_every_other_error() {
+    use maki_format::config::MakiDuration;
+    // `reload cache` prints this text ("invalid ttl: ..."): it must say what
+    // was refused, as the other duration errors do.
+    let minutes = format!("{}m", u64::MAX / 60 + 1);
+    let error = minutes.parse::<MakiDuration>().unwrap_err();
+    assert_eq!(error, format!("duration {minutes:?}: overflow"));
 }
 
 // ---------- malformed input: parser panic = 0 ----------

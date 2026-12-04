@@ -5,7 +5,7 @@
 //! remote peer's extra metadata, whitespace or redundant escaping still counts
 //! against the hard response cap; no finite config can bound arbitrary extras.
 
-use super::{invalid, BodyConfig, ConfigError, HttpOpConfig, VolumeConfig};
+use super::{invalid, BodyConfig, ConfigError, HttpOpConfig, HttpPayloadEncoding, VolumeConfig};
 
 fn base64_len(bytes: u64) -> u64 {
     bytes.div_ceil(3).saturating_mul(4)
@@ -153,12 +153,16 @@ impl VolumeConfig {
             }
             return Ok(payload);
         }
-        let encoded = match response.encoding.as_deref().unwrap_or("base64") {
-            "base64" => base64_len(payload),
-            "base64url" => payload.saturating_mul(4).div_ceil(3),
-            "hex" | "hex-lower" | "hex-upper" => payload.saturating_mul(2),
-            _ => return Err(invalid("unsupported HTTP response payload encoding")),
-        };
+        // The spellings the request side and the provider accept.
+        let encoded =
+            match HttpPayloadEncoding::parse(response.encoding.as_deref().unwrap_or("base64")) {
+                Some(HttpPayloadEncoding::Base64) => base64_len(payload),
+                Some(HttpPayloadEncoding::Base64Url) => payload.saturating_mul(4).div_ceil(3),
+                Some(HttpPayloadEncoding::HexLower | HttpPayloadEncoding::HexUpper) => {
+                    payload.saturating_mul(2)
+                }
+                None => return Err(invalid("unsupported HTTP response payload encoding")),
+            };
         let data_path = response.data_path.as_deref().unwrap_or("");
         if !batch && response.data_path.is_none() {
             return Err(invalid("single-item HTTP JSON response requires data_path"));

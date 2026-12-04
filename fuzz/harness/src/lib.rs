@@ -309,8 +309,10 @@ pub fn journal_scan(data: &[u8]) -> bool {
 
 /// TOML config parsing, validation, and geometry derivation. Any input must
 /// resolve to Ok/Err without panicking; a parsed config must survive
-/// `validate()` and `geometry()` without panicking on any
+/// `validate_document()` and `geometry()` without panicking on any
 /// accepted-then-inspected value. An input is accepted when it validates.
+/// `validate_document` is `validate` without the host: it opens no TLS file
+/// and compares paths as written, so the verdict depends on the input alone.
 pub fn config_parse(data: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(data) else {
         return false;
@@ -318,7 +320,7 @@ pub fn config_parse(data: &[u8]) -> bool {
     let Ok(cfg) = parse_config(text) else {
         return false;
     };
-    let valid = cfg.validate().is_ok();
+    let valid = cfg.validate_document().is_ok();
     let _ = cfg.geometry();
     valid
 }
