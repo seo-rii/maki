@@ -13,6 +13,18 @@ def manifest(path):
     return tomllib.loads((ROOT / path).read_text())
 
 
+def production_features(package):
+    """Resolved features of `package` in the production dependency graph."""
+    output = subprocess.check_output([
+        "cargo", "tree", "--locked", "--workspace", "--exclude", "maki-test-support",
+        "--target", "all", "--edges", "normal,build", "--invert", package,
+        "--depth", "0", "--prefix", "none", "--format", "{f}",
+    ], cwd=ROOT, text=True)
+    if not output.strip():
+        raise AssertionError(f"expected {package} in the production graph")
+    return {feature for line in output.splitlines() for feature in line.split(",") if feature}
+
+
 class TokioFeatureContract(unittest.TestCase):
     def test_workspace_tokio_omits_test_util(self):
         # `test-util` makes the runtime clock pausable and is meant for
@@ -47,6 +59,39 @@ class TokioFeatureContract(unittest.TestCase):
                 tokio.get("features", []) if isinstance(tokio, dict) else [],
                 f"{crate.name} uses tokio's paused clock in tests",
             )
+
+
+class UnusedFeatureContract(unittest.TestCase):
+    """Features no code uses stay out of the plugin and the root helper."""
+
+    def test_reqwest_adds_no_root_store_and_no_json_helpers(self):
+        # Both client builders hand reqwest a preconfigured rustls
+        # configuration, so reqwest's own root store is never consulted, and
+        # no request or response goes through its JSON helpers.
+        features = production_features("reqwest")
+        self.assertIn("rustls-tls-manual-roots", features)
+        for unused in ("json", "rustls-tls", "rustls-tls-webpki-roots",
+                       "rustls-tls-webpki-roots-no-provider", "rustls-tls-native-roots"):
+            self.assertNotIn(unused, features)
+
+    def test_aes_gcm_siv_does_not_bring_its_own_random_source(self):
+        # Nonces come from `rand`; the AEAD's getrandom feature only added a
+        # second rand_core line.
+        self.assertNotIn("getrandom", production_features("aes-gcm-siv"))
+        common = production_features("crypto-common")
+        self.assertNotIn("getrandom", common)
+        self.assertNotIn("rand_core", common)
+
+    def test_tracing_subscriber_omits_ansi_and_keeps_the_log_bridge(self):
+        # Every subscriber is built with `.with_ansi(false)`. The `log`
+        # bridge stays: maki-core caps the `log` records of tungstenite and
+        # reqwest, which reach it only through the LogTracer `try_init`
+        # installs with that feature.
+        features = production_features("tracing-subscriber")
+        self.assertNotIn("ansi", features)
+        self.assertNotIn("nu-ansi-term", features)
+        self.assertIn("tracing-log", features)
+        self.assertIn("env-filter", features)
 
 
 if __name__ == "__main__":

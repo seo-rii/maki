@@ -353,7 +353,7 @@ class MaxLen(unittest.TestCase):
             # longer than the journal scanner's read chunk.
             "journal_scan": rust_const("fuzz/harness/src/journal.rs", "INPUT_HEADER")
             + rust_const("crates/maki-format/src/journal.rs", "RECORD_HEADER_SIZE")
-            + rust_const("crates/maki-core/src/recovery_scan.rs", "READ_CHUNK") + 1,
+            + rust_const("crates/maki-core/src/recovery/scan.rs", "READ_CHUNK") + 1,
             # A method path one byte longer than the limit, in a configuration.
             "config_parse": rust_const("crates/maki-format/src/config/grpc_method_path.rs",
                                        "MAX_GRPC_METHOD_PATH_BYTES") + 1 + 1024,
@@ -380,7 +380,7 @@ class MaxLen(unittest.TestCase):
         # input, not the drain of a command's output, which it does not run.
         # The harness names the scanner's read chunk for its seeds.
         self.assertEqual(rust_const("fuzz/harness/src/journal.rs", "SCANNER_READ_CHUNK"),
-                         rust_const("crates/maki-core/src/recovery_scan.rs", "READ_CHUNK"))
+                         rust_const("crates/maki-core/src/recovery/scan.rs", "READ_CHUNK"))
         sources = {path: (ROOT / "crates/maki-privileged/src" / path).read_text()
                    for path in ("lvm_preflight.rs", "exec.rs", "recover.rs", "exec_fuzzing.rs")}
         self.assertIn("if bytes.len() > MAX_REPORT ||", sources["lvm_preflight.rs"])

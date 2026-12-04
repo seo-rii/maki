@@ -76,15 +76,50 @@ fn adapter() -> Option<&'static NbdAdapter> {
     STARTUP.ready().then(|| ADAPTER.get()).flatten()
 }
 
+/// The adapter behind a connection handle, for the callback that got it.
+///
+/// # Safety
+///
+/// `handle` must point to an adapter that stays alive while the returned
+/// reference is used and is only ever used through shared references. A
+/// handle `open` returned is one: it points to the adapter in `ADAPTER`, a
+/// `OnceLock` static that is set once and never cleared or moved out of.
+/// nbdkit passes a connection's callbacks only the handle its successful
+/// `open` returned (a failed one returns NULL and gets no callbacks).
+unsafe fn handle_adapter<'a>(handle: *mut c_void) -> &'a NbdAdapter {
+    // SAFETY: the caller passes a pointer to a live adapter (see above).
+    unsafe { &*(handle as *const NbdAdapter) }
+}
+
+/// The refusal of a data request nbdkit cannot send: its server requires
+/// `count > 0` (`backend_valid_range`) and passes its own buffer, so only a
+/// filter in front of the plugin could send one. Building a slice from a
+/// NULL pointer is undefined behaviour even for length 0, so the callbacks
+/// refuse it before they build one; the adapter refuses a zero-length
+/// request with the same errno.
+fn without_buffer(buf: *const c_void, count: u32) -> Option<AdapterError> {
+    (buf.is_null() || count == 0).then(|| AdapterError {
+        errno: libc::EINVAL,
+        cause: "adapter",
+        message: "request has no buffer or no length".to_string(),
+    })
+}
+
 /// Run one callback body. A panic must never unwind into nbdkit's C frames
 /// (that aborts the whole server): it is logged and the callback fails with
 /// EIO instead (BUG-098). The adapter's engine calls have their own boundary;
 /// this one also covers allocation, copying and the configuration callbacks.
+/// The line carries the panic's message, and the panic is counted
+/// ([`crate::panic_report`]).
 fn guarded<T>(callback: &'static str, failure: T, body: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(value) => value,
-        Err(_) => {
-            tracing::error!(callback, "panic caught at the nbdkit callback boundary");
+        Err(payload) => {
+            let message = crate::panic_report::caught(payload);
+            tracing::error!(
+                callback,
+                "panic caught at the nbdkit callback boundary: {message}"
+            );
             set_errno(libc::EIO);
             failure
         }
@@ -190,7 +225,10 @@ fn announce_and_publish(
 
 unsafe extern "C" fn config(key: *const c_char, value: *const c_char) -> c_int {
     guarded("config", -1, || {
+        // SAFETY: nbdkit passes every `key=value` parameter as two non-NULL,
+        // NUL-terminated strings that stay valid for the callback.
         let key = unsafe { CStr::from_ptr(key) }.to_string_lossy();
+        // SAFETY: as for `key`.
         let value = unsafe { CStr::from_ptr(value) };
         if key == "config" {
             // A lossy conversion would store a different path (BUG-120).
@@ -293,7 +331,8 @@ unsafe extern "C" fn close(_handle: *mut c_void) {
 
 unsafe extern "C" fn get_size(handle: *mut c_void) -> i64 {
     guarded("get_size", -1, || {
-        let a = unsafe { &*(handle as *const NbdAdapter) };
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let a = unsafe { handle_adapter(handle) };
         a.get_size() as i64
     })
 }
@@ -305,9 +344,11 @@ unsafe extern "C" fn block_size(
     maximum: *mut u32,
 ) -> c_int {
     guarded("block_size", -1, || {
-        let a = unsafe { &*(handle as *const NbdAdapter) };
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let a = unsafe { handle_adapter(handle) };
         let sizes = a.block_sizes();
-        // nbdkit supplies valid output pointers for the negotiation callback.
+        // SAFETY: nbdkit passes three valid, aligned `uint32_t` output
+        // pointers for the negotiation callback.
         unsafe {
             *minimum = sizes.0;
             *preferred = sizes.1;
@@ -331,7 +372,8 @@ unsafe extern "C" fn is_rotational(_h: *mut c_void) -> c_int {
 
 unsafe extern "C" fn can_trim(handle: *mut c_void) -> c_int {
     guarded("can_trim", -1, || {
-        let adapter = unsafe { &*(handle as *const NbdAdapter) };
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let adapter = unsafe { handle_adapter(handle) };
         c_int::from(adapter.can_trim())
     })
 }
@@ -367,6 +409,8 @@ pub fn can_fua_value() -> c_int {
 
 fn set_errno(errno: i32) {
     // errno_is_preserved = 1: nbdkit reads errno on failure.
+    // SAFETY: `__errno_location` returns the calling thread's errno, valid
+    // and aligned for as long as the thread runs.
     unsafe {
         *libc_errno_location() = errno;
     }
@@ -385,7 +429,16 @@ unsafe extern "C" fn pread_v2(
     _flags: u32,
 ) -> c_int {
     guarded("pread", -1, || {
-        let a = unsafe { &*(handle as *const NbdAdapter) };
+        if let Some(error) = without_buffer(buf, count) {
+            return fail("pread", offset, count, &error);
+        }
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let a = unsafe { handle_adapter(handle) };
+        // SAFETY: `buf` is non-NULL and `count` non-zero (checked above).
+        // nbdkit passes its thread-local request buffer of at least `count`
+        // bytes, zeroed when it is allocated, so initialized; no other
+        // reference to it exists while the callback runs, and it outlives
+        // the call.
         let slice = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, count as usize) };
         match a.pread(slice, offset) {
             Ok(()) => 0,
@@ -402,7 +455,14 @@ unsafe extern "C" fn pwrite_v2(
     flags: u32,
 ) -> c_int {
     guarded("pwrite", -1, || {
-        let a = unsafe { &*(handle as *const NbdAdapter) };
+        if let Some(error) = without_buffer(buf, count) {
+            return fail("pwrite", offset, count, &error);
+        }
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let a = unsafe { handle_adapter(handle) };
+        // SAFETY: `buf` is non-NULL and `count` non-zero (checked above).
+        // nbdkit passes the `count` bytes of the request it received, which
+        // nothing writes while the callback runs and which outlive the call.
         let slice = unsafe { std::slice::from_raw_parts(buf as *const u8, count as usize) };
         let fua = flags & NBDKIT_FLAG_FUA != 0;
         match a.pwrite(slice, offset, fua) {
@@ -414,7 +474,8 @@ unsafe extern "C" fn pwrite_v2(
 
 unsafe extern "C" fn flush_v2(handle: *mut c_void, _flags: u32) -> c_int {
     guarded("flush", -1, || {
-        let a = unsafe { &*(handle as *const NbdAdapter) };
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let a = unsafe { handle_adapter(handle) };
         match a.flush() {
             Ok(()) => 0,
             Err(e) => fail("flush", 0, 0, &e),
@@ -424,7 +485,8 @@ unsafe extern "C" fn flush_v2(handle: *mut c_void, _flags: u32) -> c_int {
 
 unsafe extern "C" fn trim_v2(handle: *mut c_void, count: u32, offset: u64, flags: u32) -> c_int {
     guarded("trim", -1, || {
-        let adapter = unsafe { &*(handle as *const NbdAdapter) };
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let adapter = unsafe { handle_adapter(handle) };
         match adapter.trim(offset, count as usize, flags & NBDKIT_FLAG_FUA != 0) {
             Ok(()) => 0,
             Err(error) => fail("trim", offset, count, &error),
@@ -441,7 +503,8 @@ unsafe extern "C" fn zero_v2(handle: *mut c_void, count: u32, offset: u64, flags
         return -1;
     }
     guarded("zero", -1, || {
-        let adapter = unsafe { &*(handle as *const NbdAdapter) };
+        // SAFETY: nbdkit passes the handle `open` returned.
+        let adapter = unsafe { handle_adapter(handle) };
         match adapter.zero(
             offset,
             count as usize,
@@ -529,6 +592,10 @@ struct nbdkit_plugin {
     block_size: Option<unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> c_int>,
 }
 
+// SAFETY: the only `nbdkit_plugin` is `PLUGIN`, an immutable static: its
+// pointers name `'static` C string literals and nothing writes through them,
+// and its function pointers are plain code addresses. Sharing it between
+// threads therefore only ever reads constant data.
 unsafe impl Sync for nbdkit_plugin {}
 
 static PLUGIN: nbdkit_plugin = nbdkit_plugin {
@@ -677,6 +744,13 @@ pub fn abi_layout() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
 
+    /// The calling thread's errno, as nbdkit reads it after a callback.
+    fn errno() -> c_int {
+        // SAFETY: `__errno_location` returns the calling thread's errno,
+        // valid and aligned for as long as the thread runs.
+        unsafe { *libc_errno_location() }
+    }
+
     /// nbdkit reads the fixed capabilities from the plugin table, so they
     /// are pinned here, where no nbdkit is needed: writes, FLUSH and native
     /// WRITE_ZEROES (0 from `can_zero` brings back nbdkit's single
@@ -709,14 +783,15 @@ mod tests {
     /// handle is read, with ENOTSUP, whatever else the request asks for.
     #[test]
     fn fast_zero_is_advertised_and_every_request_refused_with_enotsup() {
+        // SAFETY: the callback does not read the handle.
         assert_eq!(unsafe { can_fast_zero(std::ptr::null_mut()) }, 1);
         for extra in [0, NBDKIT_FLAG_MAY_TRIM, NBDKIT_FLAG_FUA] {
             set_errno(0);
             let flags = NBDKIT_FLAG_FAST_ZERO | extra;
-            // SAFETY: a fast zero request is refused before the handle is used.
+            // SAFETY: a fast zero is refused before the handle is read.
             let status = unsafe { zero_v2(std::ptr::null_mut(), 4096, 0, flags) };
             assert_eq!(status, -1, "flags {flags:#x}");
-            assert_eq!(unsafe { *libc_errno_location() }, libc::ENOTSUP);
+            assert_eq!(errno(), libc::ENOTSUP);
         }
     }
 
@@ -842,6 +917,38 @@ mod tests {
         }
     }
 
+    /// nbdkit never passes a data callback a zero-length request or a NULL
+    /// buffer (`backend_valid_range` requires `count > 0`, and the buffer is
+    /// its thread-local one), but a filter in front of the plugin could:
+    /// such a request is refused with EINVAL before a slice is built from
+    /// the pointer, which a NULL one would make undefined behaviour.
+    #[cfg(feature = "fake-provider")]
+    #[test]
+    fn a_request_without_a_buffer_is_refused_before_a_slice_is_built() {
+        let backing = Arc::new(maki_test_support::CrashableBacking::new());
+        let adapter = crash_model_adapter(&backing, true);
+        let handle = &adapter as *const NbdAdapter as *mut c_void;
+        let mut byte = 0u8;
+        let some = std::ptr::addr_of_mut!(byte).cast::<c_void>();
+        for (buffer, count) in [
+            (std::ptr::null_mut(), 0),
+            (std::ptr::null_mut(), 4096),
+            (some, 0),
+        ] {
+            set_errno(0);
+            // SAFETY: `handle` is a live adapter; the buffer is NULL or a
+            // live byte, passed with a count the callback must refuse.
+            let status = unsafe { pread_v2(handle, buffer, count, 0, 0) };
+            assert_eq!(status, -1, "pread of {count} bytes");
+            assert_eq!(errno(), libc::EINVAL);
+            set_errno(0);
+            // SAFETY: as above.
+            let status = unsafe { pwrite_v2(handle, buffer, count, 0, NBDKIT_FLAG_FUA) };
+            assert_eq!(status, -1, "pwrite of {count} bytes");
+            assert_eq!(errno(), libc::EINVAL);
+        }
+    }
+
     /// The published prefix ends right after `block_size` (nbdkit >= 1.30),
     /// the last callback the shim populates: 384 bytes on LP64, with
     /// `block_size` at offset 376 (BUG-011; the C probe in
@@ -868,9 +975,103 @@ mod tests {
         set_errno(0);
         let status = guarded("pwrite", -1, || -> c_int { panic!("simulated") });
         assert_eq!(status, -1);
-        assert_eq!(unsafe { *libc_errno_location() }, libc::EIO);
+        assert_eq!(errno(), libc::EIO);
         assert!(guarded("open", std::ptr::null_mut::<c_void>(), || panic!()).is_null());
         assert_eq!(guarded("get_size", -1i64, || 7), 7);
+    }
+
+    /// The level, message and `callback` field of every event.
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<(tracing::Level, String, String)>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct Fields(String, String);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "callback" {
+                        self.1 = value.to_string();
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    match field.name() {
+                        "message" => self.0 = format!("{value:?}"),
+                        "callback" => self.1 = format!("{value:?}"),
+                        _ => {}
+                    }
+                }
+            }
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .push((*event.metadata().level(), fields.0, fields.1));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A panic caught at a callback boundary was logged without its
+    /// message, which reached the log only as the default panic hook's
+    /// stderr line, with no level, target or callback; and nothing counted
+    /// it. The ERROR line carries the message, whatever its payload type,
+    /// and the panic is counted for `maki status` and `maki metrics`.
+    #[test]
+    fn a_caught_callback_panic_is_logged_with_its_message_and_counted() {
+        let capture = Arc::new(Capture::default());
+        let _default = tracing::subscriber::set_default(capture.clone());
+        let before = crate::panic_report::caught_total();
+        let owned = format!("simulated {} panic", "callback");
+        assert_eq!(guarded("pwrite", -1, || -> c_int { panic!("{owned}") }), -1);
+        assert_eq!(guarded("get_size", -1i64, || panic!("static payload")), -1);
+        assert_eq!(
+            guarded("flush", -1, || -> c_int { std::panic::panic_any(7u32) }),
+            -1
+        );
+        // Other tests may catch panics meanwhile: the count is process-wide.
+        assert!(crate::panic_report::caught_total() >= before + 3);
+        let line = |message: &str, callback: &str| {
+            (
+                tracing::Level::ERROR,
+                format!("panic caught at the nbdkit callback boundary: {message}"),
+                callback.to_string(),
+            )
+        };
+        assert_eq!(
+            *capture.0.lock(),
+            vec![
+                line("simulated callback panic", "pwrite"),
+                line("static payload", "get_size"),
+                line("panic payload is not a string", "flush"),
+            ]
+        );
+    }
+
+    /// A panic during startup was reported as `startup failed: panic during
+    /// startup`, to systemd and to every refused connection, without what
+    /// panicked.
+    #[test]
+    fn a_startup_panic_is_reported_with_its_message() {
+        let panicked = startup::Startup::new();
+        assert_eq!(panicked.run(|| panic!("fixture startup panic")), -1);
+        let reason = unready_reason(&panicked).expect("startup failed");
+        assert!(
+            reason.contains("panic during startup: fixture startup panic"),
+            "{reason}"
+        );
     }
 
     /// BUG-098: per-request failures reach the log, at most one line per
@@ -955,6 +1156,7 @@ mod tests {
         // A trailing /. requires a directory. Anchoring must not turn it into a
         // valid regular-file path. Path equality normalizes this case, so
         // compare the OS strings as they will be passed to open.
+        // SAFETY: both arguments are NUL-terminated string literals.
         let status = unsafe { config(c"config".as_ptr(), c"relative-volume.toml/.".as_ptr()) };
         let stored = CONFIG_PATH.lock().clone().unwrap();
         assert_eq!(status, 0);
@@ -965,6 +1167,7 @@ mod tests {
                 .join("relative-volume.toml/.")
                 .as_os_str()
         );
+        // SAFETY: both arguments are NUL-terminated string literals.
         let status = unsafe { config(c"config".as_ptr(), c"/tmp/\xff.toml".as_ptr()) };
         assert_eq!(status, -1);
         assert_eq!(
@@ -982,9 +1185,11 @@ mod tests {
     fn a_repeated_config_parameter_is_refused() {
         let _turn = CONFIG_PATH_TEST.lock();
         let before = CONFIG_PATH.lock().take();
+        // SAFETY: both arguments are NUL-terminated string literals.
         let first = unsafe { config(c"config".as_ptr(), c"/etc/maki/volumes/a.toml".as_ptr()) };
         assert_eq!(first, 0);
         for repeated in [c"/etc/maki/volumes/b.toml", c"/etc/maki/volumes/a.toml"] {
+            // SAFETY: both arguments are NUL-terminated string literals.
             let status = unsafe { config(c"config".as_ptr(), repeated.as_ptr()) };
             assert_eq!(status, -1, "a repeated config= was accepted: {repeated:?}");
         }
@@ -998,6 +1203,7 @@ mod tests {
 
     #[test]
     fn plugin_version_is_the_crate_version() {
+        // SAFETY: `version` points to a NUL-terminated `'static` literal.
         let version = unsafe { CStr::from_ptr(PLUGIN.version) };
         assert_eq!(version.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
     }
@@ -1015,13 +1221,17 @@ mod tests {
         static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         std::panic::set_hook(Box::new(|info| PANICS.lock().push(info.to_string())));
         let statuses = [
+            // SAFETY: `config` gets NUL-terminated string literals here.
             ("unknown parameter", unsafe {
                 config(c"volume".as_ptr(), c"example".as_ptr())
             }),
+            // SAFETY: as above.
             ("non-UTF-8 config path", unsafe {
                 config(c"config".as_ptr(), c"/tmp/\xff.toml".as_ptr())
             }),
+            // SAFETY: `config_complete` takes no arguments.
             ("missing config path", unsafe { config_complete() }),
+            // SAFETY: `config` gets NUL-terminated string literals here.
             ("repeated config path", unsafe {
                 // The first must be accepted (a refused first one fails
                 // the child as "not refused"); the second is the refusal.

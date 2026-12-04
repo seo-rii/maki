@@ -304,8 +304,6 @@ enum Route {
     /// A helper verb: print the `maki-attach` command with these arguments
     /// and exit 3.
     Helper(Vec<OsString>),
-    /// Misuse without a reason of its own: the usage, status 2.
-    Usage,
     /// Misuse with its reason, status 2.
     Misuse(String),
     /// Any other command, with `--timeout` and `--socket` removed.
@@ -343,10 +341,15 @@ fn route(mut args: Vec<OsString>) -> Route {
         }
     }
     // A command that does not take `--timeout` refuses it as misuse,
-    // whatever its value, rather than ignoring it.
+    // whatever its value, rather than ignoring it: the reason, then the
+    // usage.
     if args.iter().any(|arg| arg == "--timeout") && !command_word(&args).is_some_and(takes_timeout)
     {
-        return Route::Usage;
+        let commands: Vec<_> = CONTROL_COMMANDS.iter().map(|(name, _)| *name).collect();
+        return Route::Misuse(format!(
+            "--timeout applies only to the control commands ({})\n{USAGE}",
+            commands.join(", ")
+        ));
     }
     let timeout = match take_timeout(&mut args) {
         Ok(t) => t,
@@ -423,7 +426,6 @@ fn main() -> ExitCode {
     }
     let (args, socket, timeout) = match route(std::env::args_os().skip(1).collect()) {
         Route::Helper(args) => return privileged_helper(&args),
-        Route::Usage => return usage(),
         Route::Misuse(error) => return misuse(error),
         Route::Command {
             args,
@@ -1707,15 +1709,22 @@ mod route_tests {
         }
     }
 
-    /// A command without a control round trip refuses `--timeout` with the
-    /// usage wherever it stands and whatever its value.
+    /// A command without a control round trip refuses `--timeout` with its
+    /// reason and the usage wherever it stands and whatever its value.
     #[test]
     fn a_command_without_a_round_trip_refuses_timeout_in_every_position() {
         for words in OFFLINE {
             for at in 0..=words.len() {
                 for value in ["5", "0", "soon"] {
                     let line = with(words, at, "--timeout", value);
-                    assert_eq!(route(line), Route::Usage, "{words:?} {at} {value}");
+                    assert_eq!(
+                        route(line),
+                        Route::Misuse(format!(
+                            "--timeout applies only to the control commands \
+                             (status, metrics, checkpoint, drain, reload)\n{USAGE}"
+                        )),
+                        "{words:?} {at} {value}"
+                    );
                 }
             }
         }

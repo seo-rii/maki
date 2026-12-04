@@ -29,8 +29,12 @@ impl Startup {
     pub(super) fn run(&self, initialize: impl FnOnce() -> Result<(), String>) -> i32 {
         catch_unwind(AssertUnwindSafe(|| {
             let result = self.result.get_or_init(|| {
-                catch_unwind(AssertUnwindSafe(initialize))
-                    .unwrap_or_else(|_| Err("panic during startup".into()))
+                catch_unwind(AssertUnwindSafe(initialize)).unwrap_or_else(|payload| {
+                    Err(format!(
+                        "panic during startup: {}",
+                        crate::panic_report::caught(payload)
+                    ))
+                })
             });
             match result {
                 Ok(()) => 0,
@@ -281,10 +285,14 @@ fn listener(fd: i32) -> io::Result<Option<Listener>> {
     {
         return Ok(None);
     }
-    // SAFETY: a sockaddr_storage is large enough for every address family;
-    // inspect its family and returned length before the address itself.
+    // SAFETY: sockaddr_storage is plain integers and bytes, for which all
+    // zeroes is a valid value.
     let mut storage: libc::sockaddr_storage = unsafe { zeroed() };
     let mut address_len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: both output pointers refer to initialized storage of the
+    // length passed, and a sockaddr_storage is large enough for every
+    // address family; the family and the returned length are inspected
+    // before the address itself.
     if unsafe {
         libc::getsockname(
             fd,

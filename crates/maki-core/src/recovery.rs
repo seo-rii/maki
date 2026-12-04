@@ -40,12 +40,13 @@
 
 use std::sync::Arc;
 
-use maki_backing::{Backing, VolumeLock};
+use maki_backing::{Backing, BackingFile, VolumeLock};
 use maki_format::ab::AbStore;
 use maki_format::canary::KeyCanary;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::codec::strip_verify_crc;
 use maki_format::durable_proof::{DurableProof, DurableProofStore};
+use maki_format::geometry::Geometry;
 use maki_format::journal::{
     max_segment_file_size, DurableMark, JournalRecord, ScanOutcome, SegmentHeader,
     DURABLE_MARK_SIZE, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
@@ -60,18 +61,13 @@ use maki_format::FormatError;
 use crate::journal::{rewrite_verified_range_with_progress, SegmentInfo};
 use crate::store::SlotStore;
 
-#[path = "recovery_scan.rs"]
 mod scan;
 use scan::{range_is_zero, RecordHeader, SegmentScanner};
 
-#[path = "checkpoint_evidence.rs"]
 mod checkpoint_evidence;
 use checkpoint_evidence::{CheckpointEvidence, MAX_CHECKPOINT_UNITS};
 
-/// Observes completed, bounded recovery work, without claiming that a new
-/// checkpoint is durable. The callback is borrowed only during recovery and
-/// is never retained by the ready volume or its normal I/O path.
-pub type RecoveryProgress<'a> = dyn Fn() + Send + Sync + 'a;
+pub use crate::progress::RecoveryProgress;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
@@ -150,8 +146,9 @@ pub struct JournalScan {
     /// hold data.
     pub replay_written: std::collections::BTreeSet<u64>,
     pub repairs: Vec<JournalRepair>,
-    /// Fingerprints bind recovery's later rewrite to the exact bytes this
-    /// read-only scan accepted, with constant metadata per segment.
+    /// Fingerprints bind recovery's later rewrite and rereads ([`Rescan`])
+    /// to the exact bytes this read-only scan accepted, with constant
+    /// metadata per segment: one per entry of `segments`, in its order.
     verified_prefixes: Vec<VerifiedPrefix>,
     checkpoint_evidence: Option<CheckpointEvidence>,
 }
@@ -193,41 +190,150 @@ impl JournalScan {
                 {
                     continue;
                 }
-                let file = backing.open(&prefix.path, false)?;
-                let mut header = [0u8; SEGMENT_HEADER_SIZE];
-                file.read_at(0, &mut header)?;
-                let body_len = prefix.len - SEGMENT_HEADER_SIZE as u64;
-                let scan = SegmentScanner {
-                    file: file.as_ref(),
-                    header: &header,
-                    body_len,
-                    first_sequence: segment.base_sequence,
-                    durable_len: body_len,
-                    required_boundary: None,
-                    geometry: &superblock.geometry,
-                    // This pass needs only metadata from the accepted prefix.
-                    checkpoint_sequence: u64::MAX,
-                    name: &prefix.path,
+                Rescan::open(backing, superblock, segment, prefix)?.headers(
                     progress,
-                }
-                .scan_headers(|header| {
-                    evidence.observe(header);
-                    Ok(())
-                })?;
-                if !matches!(scan.outcome, ScanOutcome::Clean)
-                    || scan.valid_body_bytes != body_len
-                    || scan.record_count != segment.record_count
-                    || scan.header_fingerprint != prefix.header_fingerprint
-                {
-                    return Err(RecoveryError::Corrupt(format!(
-                        "{} changed during checkpoint verification",
-                        prefix.path
-                    )));
-                }
+                    |header| {
+                        evidence.observe(header);
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())
     }
+}
+
+/// A later pass's reread of a segment prefix the scan accepted
+/// ([`VerifiedPrefix`]). Checkpoint verification rereads record headers and
+/// attach replay rereads whole records; both prove the same way that they
+/// read what the scan accepted: the segment header still decodes to the
+/// segment the scan accepted, and the body scans clean to the same length
+/// and record count with the scan's fingerprint of what this pass reads (the
+/// header fingerprint, or the content fingerprint that covers every payload).
+struct Rescan<'a> {
+    file: Arc<dyn BackingFile>,
+    header: [u8; SEGMENT_HEADER_SIZE],
+    body_len: u64,
+    name: &'a str,
+    segment: &'a SegmentInfo,
+    prefix: &'a VerifiedPrefix,
+    geometry: &'a Geometry,
+}
+
+impl<'a> Rescan<'a> {
+    fn open(
+        backing: &Arc<dyn Backing>,
+        superblock: &'a Superblock,
+        segment: &'a SegmentInfo,
+        prefix: &'a VerifiedPrefix,
+    ) -> Result<Self, RecoveryError> {
+        let name = prefix.path.rsplit('/').next().unwrap_or(&prefix.path);
+        let file = backing.open(&prefix.path, false)?;
+        let mut header = [0u8; SEGMENT_HEADER_SIZE];
+        file.read_at(0, &mut header)?;
+        let decoded = SegmentHeader::decode(&header).map_err(|error| {
+            RecoveryError::Corrupt(format!(
+                "journal segment {name} changed after validation: {error}"
+            ))
+        })?;
+        if decoded.segment_index != segment.index
+            || decoded.base_sequence != segment.base_sequence
+            || decoded.volume_uuid != superblock.volume_uuid
+        {
+            return Err(changed_after_validation(name));
+        }
+        let body_len = prefix
+            .len
+            .checked_sub(SEGMENT_HEADER_SIZE as u64)
+            .ok_or_else(|| {
+                RecoveryError::Corrupt(format!("journal segment {name} is too short"))
+            })?;
+        Ok(Self {
+            file,
+            header,
+            body_len,
+            name,
+            segment,
+            prefix,
+            geometry: &superblock.geometry,
+        })
+    }
+
+    fn scanner<'s>(
+        &'s self,
+        checkpoint_sequence: u64,
+        progress: &'s RecoveryProgress<'s>,
+    ) -> SegmentScanner<'s> {
+        SegmentScanner {
+            file: self.file.as_ref(),
+            header: &self.header,
+            body_len: self.body_len,
+            first_sequence: self.segment.base_sequence,
+            // The whole prefix was accepted: nothing in it is a torn tail.
+            durable_len: self.body_len,
+            required_boundary: None,
+            geometry: self.geometry,
+            checkpoint_sequence,
+            name: self.name,
+            progress,
+        }
+    }
+
+    /// Reread the record headers only, for metadata.
+    fn headers(
+        self,
+        progress: &RecoveryProgress<'_>,
+        observe: impl FnMut(RecordHeader) -> Result<(), RecoveryError>,
+    ) -> Result<(), RecoveryError> {
+        // This pass needs only metadata, so it retains no payload.
+        let scan = self.scanner(u64::MAX, progress).scan_headers(observe)?;
+        self.unchanged(
+            &scan.outcome,
+            scan.valid_body_bytes,
+            scan.record_count,
+            scan.header_fingerprint == self.prefix.header_fingerprint,
+        )
+    }
+
+    /// Reread whole records, handing each one above `checkpoint_sequence` to
+    /// `accept`. `accept` sees records before the end of the segment proves
+    /// them unchanged, so a failure here leaves whatever it did with them.
+    fn records(
+        self,
+        checkpoint_sequence: u64,
+        progress: &RecoveryProgress<'_>,
+        accept: impl FnMut(JournalRecord) -> Result<(), RecoveryError>,
+    ) -> Result<(), RecoveryError> {
+        let scan = self.scanner(checkpoint_sequence, progress).scan(accept)?;
+        self.unchanged(
+            &scan.outcome,
+            scan.valid_body_bytes,
+            scan.record_count,
+            scan.fingerprint == self.prefix.fingerprint,
+        )
+    }
+
+    fn unchanged(
+        &self,
+        outcome: &ScanOutcome,
+        valid_body_bytes: u64,
+        record_count: u64,
+        same_fingerprint: bool,
+    ) -> Result<(), RecoveryError> {
+        if matches!(outcome, ScanOutcome::Clean)
+            && valid_body_bytes == self.body_len
+            && record_count == self.segment.record_count
+            && same_fingerprint
+        {
+            Ok(())
+        } else {
+            Err(changed_after_validation(self.name))
+        }
+    }
+}
+
+fn changed_after_validation(name: &str) -> RecoveryError {
+    RecoveryError::Corrupt(format!("journal segment {name} changed after validation"))
 }
 
 /// The public scan/recovery APIs expose every uncovered record. Volume attach
@@ -571,68 +677,34 @@ fn checkpoint_validated_replay(
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
 
-    for segment in &scan.segments {
-        let path = layout::journal_segment(segment.index);
-        let name = path.rsplit('/').next().unwrap_or(&path);
-        let file = backing.open(&path, false)?;
-        let mut header = [0u8; SEGMENT_HEADER_SIZE];
-        file.read_at(0, &mut header)?;
-        let decoded = SegmentHeader::decode(&header).map_err(|error| {
-            RecoveryError::Corrupt(format!(
-                "journal segment {name} changed after validation: {error}"
-            ))
-        })?;
-        if decoded.segment_index != segment.index
-            || decoded.base_sequence != segment.base_sequence
-            || decoded.volume_uuid != superblock.volume_uuid
-        {
-            return Err(RecoveryError::Corrupt(format!(
-                "journal segment {name} changed after validation"
-            )));
-        }
-        let body_len = segment
-            .size
-            .checked_sub(SEGMENT_HEADER_SIZE as u64)
-            .ok_or_else(|| {
-                RecoveryError::Corrupt(format!("journal segment {name} is too short"))
-            })?;
-        let replayed = SegmentScanner {
-            file: file.as_ref(),
-            header: &header,
-            body_len,
-            first_sequence: segment.base_sequence,
-            durable_len: body_len,
-            required_boundary: None,
-            geometry: &superblock.geometry,
-            checkpoint_sequence: checkpoint_state.checkpoint_sequence,
-            name,
+    // The scan pushed a verified prefix with every segment it accepted; a
+    // shorter list would end the zip early and skip acknowledged records.
+    debug_assert_eq!(scan.segments.len(), scan.verified_prefixes.len());
+    for (segment, prefix) in scan.segments.iter().zip(&scan.verified_prefixes) {
+        Rescan::open(backing, superblock, segment, prefix)?.records(
+            checkpoint_state.checkpoint_sequence,
             progress,
-        }
-        .scan(|record| {
-            let record_bytes = RECORD_HEADER_SIZE.saturating_add(record.payload.len());
-            if !batch.is_empty() && batch_bytes.saturating_add(record_bytes) > REPLAY_BATCH_BYTES {
-                apply_replay_batch(store, &mut batch, allow_discard, progress)?;
-                batch_bytes = 0;
-            }
-            batch_bytes = batch_bytes.saturating_add(record_bytes);
-            batch.push(record);
-            // Do not retain a full/oversized batch while the scanner allocates
-            // its next payload. A single permitted ciphertext can exceed the
-            // target, but is applied and dropped before the scan continues.
-            if batch_bytes >= REPLAY_BATCH_BYTES {
-                apply_replay_batch(store, &mut batch, allow_discard, progress)?;
-                batch_bytes = 0;
-            }
-            Ok(())
-        })?;
-        if replayed.record_count != segment.record_count
-            || replayed.valid_body_bytes != body_len
-            || !matches!(replayed.outcome, ScanOutcome::Clean)
-        {
-            return Err(RecoveryError::Corrupt(format!(
-                "journal segment {name} changed after validation"
-            )));
-        }
+            |record| {
+                let record_bytes = RECORD_HEADER_SIZE.saturating_add(record.payload.len());
+                if !batch.is_empty()
+                    && batch_bytes.saturating_add(record_bytes) > REPLAY_BATCH_BYTES
+                {
+                    apply_replay_batch(store, &mut batch, allow_discard, progress)?;
+                    batch_bytes = 0;
+                }
+                batch_bytes = batch_bytes.saturating_add(record_bytes);
+                batch.push(record);
+                // Do not retain a full/oversized batch while the scanner
+                // allocates its next payload. A single permitted ciphertext
+                // can exceed the target, but is applied and dropped before
+                // the scan continues.
+                if batch_bytes >= REPLAY_BATCH_BYTES {
+                    apply_replay_batch(store, &mut batch, allow_discard, progress)?;
+                    batch_bytes = 0;
+                }
+                Ok(())
+            },
+        )?;
     }
     apply_replay_batch(store, &mut batch, allow_discard, progress)?;
 
@@ -880,9 +952,23 @@ fn scan_journal_with_proof(
     let after_checkpoint = checkpoint_sequence.checked_add(1).ok_or_else(|| {
         RecoveryError::Corrupt("checkpoint sequence has no representable successor".into())
     })?;
-    // V2 never relies solely on this optional advisory lower bound.
-    let mark = load_durable_mark(backing)?;
     let required = proof.filter(|proof| proof.durable_sequence > checkpoint_sequence);
+    let context = SegmentContext {
+        backing,
+        superblock,
+        checkpoint_sequence,
+        after_checkpoint,
+        // Bounded by the largest size any configuration may use, so a
+        // segment written before `journal_segment_size` was lowered stays
+        // readable (R5-033); a library caller's larger size still counts.
+        max_file_size: max_segment_file_size(segment_size)
+            .max(maki_format::journal::max_journal_segment_file_size()),
+        proof,
+        required,
+        // V2 never relies solely on this optional advisory lower bound.
+        mark: load_durable_mark(backing)?,
+        progress,
+    };
     let mut required_seen = false;
     let mut checkpoint_evidence = proof
         .filter(|_| checkpoint_sequence != 0 && !matches!(&replay, ReplayRecords::ScanOnly(_)))
@@ -898,28 +984,143 @@ fn scan_journal_with_proof(
     names.sort();
     progress();
 
-    // Bounded by the largest size any configuration may use, so a segment
-    // written before `journal_segment_size` was lowered stays readable
-    // (R5-033); a library caller's larger size still counts.
-    let max_file_size = max_segment_file_size(segment_size)
-        .max(maki_format::journal::max_journal_segment_file_size());
     let mut segments: Vec<SegmentInfo> = Vec::new();
     let mut repairs: Vec<JournalRepair> = Vec::new();
-    let mut prev_last_seq: Option<u64> = None;
-    let mut max_seq: u64 = 0;
     let mut verified_prefixes = Vec::new();
 
     let count = names.len();
     for (pos, (index, name)) in names.into_iter().enumerate() {
         let is_last = pos + 1 == count;
+        let retain = replay.retain_payloads();
+        let verdict = context.segment(
+            index,
+            &name,
+            is_last,
+            segments.last(),
+            retain,
+            |header, payload| {
+                if let Some(evidence) = &mut checkpoint_evidence {
+                    evidence.observe(header);
+                }
+                if header.sequence > checkpoint_sequence {
+                    replay.push(header, payload);
+                }
+                Ok(())
+            },
+        )?;
+        let (info, prefix, truncated) = match verdict {
+            SegmentVerdict::Discard { path } => {
+                repairs.push(JournalRepair::Discard { path });
+                continue;
+            }
+            SegmentVerdict::Accepted {
+                info,
+                prefix,
+                truncated,
+            } => (info, prefix, truncated),
+        };
+        if required.is_some_and(|p| p.segment_index == index) {
+            required_seen = true;
+        }
+        if truncated {
+            repairs.push(JournalRepair::Truncate {
+                path: prefix.path.clone(),
+                len: info.size,
+            });
+        }
+        check_continuity(
+            &name,
+            segments.last(),
+            &info,
+            checkpoint_sequence,
+            after_checkpoint,
+        )?;
+        segments.push(info);
+        verified_prefixes.push(prefix);
+    }
+
+    if required.is_some() && !required_seen {
+        return Err(RecoveryError::Corrupt(
+            "required durable journal segment is missing; refusing to discard acknowledged history"
+                .into(),
+        ));
+    }
+    let durable_sequence = segments
+        .iter()
+        .map(SegmentInfo::last_sequence)
+        .fold(checkpoint_sequence, u64::max);
+    let next_segment_index = next_segment_index(&segments, context.mark, proof)?;
+    check_resumable(durable_sequence, next_segment_index, proof, &segments)?;
+
+    let (replay, replay_units, replay_written) = replay.into_parts();
+    Ok(JournalScan {
+        durable_sequence,
+        next_segment_index,
+        segments,
+        replay,
+        replay_units,
+        replay_written,
+        repairs,
+        verified_prefixes,
+        checkpoint_evidence,
+    })
+}
+
+/// What the scan judges every listed segment file by: the volume, the
+/// checkpoint, the size bound, and the durable evidence (the required proof
+/// and the advisory mark).
+struct SegmentContext<'a> {
+    backing: &'a Arc<dyn Backing>,
+    superblock: &'a Superblock,
+    checkpoint_sequence: u64,
+    after_checkpoint: u64,
+    max_file_size: u64,
+    proof: Option<&'a DurableProof>,
+    /// The proof, when it attests a record the checkpoint does not cover.
+    required: Option<&'a DurableProof>,
+    mark: Option<DurableMark>,
+    progress: &'a RecoveryProgress<'a>,
+}
+
+/// The scan's verdict on one listed segment file.
+enum SegmentVerdict {
+    /// An unfinished final segment: its creation never completed, so it
+    /// holds no acknowledged record.
+    Discard { path: String },
+    Accepted {
+        info: SegmentInfo,
+        prefix: VerifiedPrefix,
+        /// The final segment runs past its last complete record: a torn or
+        /// zero-filled tail, to be cut to `info.size`.
+        truncated: bool,
+    },
+}
+
+impl SegmentContext<'_> {
+    /// Classify one segment file and scan its body, handing every validated
+    /// record to `observe` (with its payload when `retain` asks for the
+    /// uncovered ones). `previous` is the segment accepted before this one,
+    /// if any: the first one must bridge from the checkpoint. Continuity with
+    /// `previous` is the caller's ([`check_continuity`]).
+    fn segment(
+        &self,
+        index: u64,
+        name: &str,
+        is_last: bool,
+        previous: Option<&SegmentInfo>,
+        retain: bool,
+        observe: impl FnMut(RecordHeader, Option<Vec<u8>>) -> Result<(), RecoveryError>,
+    ) -> Result<SegmentVerdict, RecoveryError> {
+        let (proof, mark, progress) = (self.proof, self.mark, self.progress);
         let path = format!("{}/{}", layout::JOURNAL_DIR, name);
-        let file = backing.open(&path, false)?;
+        let file = self.backing.open(&path, false)?;
         let len = file.len()?;
 
-        if len > max_file_size {
+        if len > self.max_file_size {
             return Err(RecoveryError::Corrupt(format!(
-                "journal segment {name}: size {len} exceeds maximum {max_file_size}, larger than \
-                 any journal segment a writer can produce"
+                "journal segment {name}: size {len} exceeds maximum {}, larger than any journal \
+                 segment a writer can produce",
+                self.max_file_size
             )));
         }
 
@@ -948,8 +1149,7 @@ fn scan_journal_with_proof(
         // fdatasync, so no record can have been acknowledged from it.
         if len < SEGMENT_HEADER_SIZE as u64 {
             if is_last && marked_durable.is_none() {
-                repairs.push(JournalRepair::Discard { path });
-                continue;
+                return Ok(SegmentVerdict::Discard { path });
             }
             return Err(RecoveryError::Corrupt(format!(
                 "journal segment {name}: truncated header in non-final or synced segment"
@@ -976,8 +1176,7 @@ fn scan_journal_with_proof(
                         && strip_verify_crc(&header_bytes, "journal segment header").is_err()
                         && above_durable_evidence(index, proof, mark);
                     if unwritten || torn_creation {
-                        repairs.push(JournalRepair::Discard { path });
-                        continue;
+                        return Ok(SegmentVerdict::Discard { path });
                     }
                 }
                 // Anything else with a full-sized header is damage,
@@ -988,7 +1187,7 @@ fn scan_journal_with_proof(
                 )));
             }
         };
-        if header.volume_uuid != superblock.volume_uuid {
+        if header.volume_uuid != self.superblock.volume_uuid {
             return Err(RecoveryError::Corrupt(format!(
                 "journal segment {name}: foreign volume uuid"
             )));
@@ -1011,10 +1210,10 @@ fn scan_journal_with_proof(
 
         // The oldest surviving segment must connect to the checkpoint
         // boundary; a later base means an uncheckpointed segment is gone.
-        if prev_last_seq.is_none() && header.base_sequence > after_checkpoint {
+        if previous.is_none() && header.base_sequence > self.after_checkpoint {
             return Err(RecoveryError::Corrupt(format!(
                 "journal segment {name}: base sequence {} does not bridge from checkpoint {}",
-                header.base_sequence, checkpoint_sequence
+                header.base_sequence, self.checkpoint_sequence
             )));
         }
 
@@ -1040,31 +1239,21 @@ fn scan_journal_with_proof(
             body_len,
             first_sequence: header.base_sequence,
             durable_len,
-            required_boundary: required.filter(|p| p.segment_index == index).map(|p| {
+            required_boundary: self.required.filter(|p| p.segment_index == index).map(|p| {
                 (
                     p.durable_sequence,
                     p.durable_size - SEGMENT_HEADER_SIZE as u64,
                 )
             }),
-            geometry: &superblock.geometry,
-            checkpoint_sequence,
-            name: &name,
+            geometry: &self.superblock.geometry,
+            checkpoint_sequence: self.checkpoint_sequence,
+            name,
             progress,
         }
-        .scan_observing(replay.retain_payloads(), |header, payload| {
-            if let Some(evidence) = &mut checkpoint_evidence {
-                evidence.observe(header);
-            }
-            if header.sequence > checkpoint_sequence {
-                replay.push(header, payload);
-            }
-            Ok(())
-        })?;
-        if required.is_some_and(|p| p.segment_index == index) {
-            required_seen = true;
-        }
+        .scan_observing(retain, observe)?;
 
         let mut size = len;
+        let mut truncated = false;
         match scanned.outcome {
             ScanOutcome::Clean => {
                 // A clean scan may still end in a zero-filled tail (a torn
@@ -1076,10 +1265,7 @@ fn scan_journal_with_proof(
                 // records so no sealed segment ever carries a zero tail.
                 if is_last && scanned.valid_body_bytes < body_len {
                     size = SEGMENT_HEADER_SIZE as u64 + scanned.valid_body_bytes;
-                    repairs.push(JournalRepair::Truncate {
-                        path: path.clone(),
-                        len: size,
-                    });
+                    truncated = true;
                 }
             }
             ScanOutcome::TornTail { at } => {
@@ -1090,10 +1276,7 @@ fn scan_journal_with_proof(
                 }
                 // discard/truncate partial tail (SPEC §27)
                 size = SEGMENT_HEADER_SIZE as u64 + at as u64;
-                repairs.push(JournalRepair::Truncate {
-                    path: path.clone(),
-                    len: size,
-                });
+                truncated = true;
             }
             ScanOutcome::Corrupt { at, reason } => {
                 return Err(RecoveryError::Corrupt(format!(
@@ -1104,74 +1287,84 @@ fn scan_journal_with_proof(
 
         // The exclusive end must fit as well as each record's sequence:
         // accepting a final record at MAX would leave no next writer value.
-        // Compute the end before subtracting one so even that intermediate
-        // addition cannot wrap in release builds.
-        let record_count = scanned.record_count;
-        let after_segment = header
+        // Compute the end before adding the segment, so that
+        // `SegmentInfo::last_sequence` and everything after it cannot wrap
+        // in release builds.
+        if header
             .base_sequence
-            .checked_add(record_count)
-            .ok_or_else(|| {
-                RecoveryError::Corrupt(format!(
-                    "journal segment {name}: sequence range has no representable successor"
-                ))
-            })?;
-        let last = after_segment.saturating_sub(1);
-
-        // Cross-segment sequence continuity. Segments fully covered by the
-        // checkpoint are deleted by it; a crash can lose some of those
-        // unlinks and not others, so a *covered* prefix may have holes.
-        // Only records above the checkpoint must be contiguous, and the
-        // first uncovered segment must bridge the checkpoint (checked
-        // below). Deleting files only skips sequences: a base at or below
-        // the previous segment's last record repeats them, which no writer
-        // or crash produces (a stale or foreign file under a canonical
-        // name), and is refused like any other discontinuity.
-        if let Some(prev) = prev_last_seq {
-            if header.base_sequence != prev + 1 {
-                let hole_is_covered = header.base_sequence > prev
-                    && prev <= checkpoint_sequence
-                    && header.base_sequence <= after_checkpoint;
-                if !hole_is_covered {
-                    return Err(RecoveryError::Corrupt(format!(
-                        "journal segment {name}: base sequence {} does not follow {}",
-                        header.base_sequence, prev
-                    )));
-                }
-            }
+            .checked_add(scanned.record_count)
+            .is_none()
+        {
+            return Err(RecoveryError::Corrupt(format!(
+                "journal segment {name}: sequence range has no representable successor"
+            )));
         }
-        prev_last_seq = Some(last);
-        max_seq = max_seq.max(last);
 
-        segments.push(SegmentInfo {
-            index,
-            base_sequence: header.base_sequence,
-            record_count,
-            size,
-        });
-        // This fingerprint is ephemeral, never written to the disk format.
-        // CRC32 over CRC-protected headers would have a constant residue
-        // and fail to bind their contents, so use a different hash here.
-        verified_prefixes.push(VerifiedPrefix {
-            path,
-            len: size,
-            fingerprint: scanned.fingerprint,
-            header_fingerprint: scanned.header_fingerprint,
-        });
+        Ok(SegmentVerdict::Accepted {
+            info: SegmentInfo {
+                index,
+                base_sequence: header.base_sequence,
+                record_count: scanned.record_count,
+                size,
+            },
+            // This fingerprint is ephemeral, never written to the disk
+            // format. CRC32 over CRC-protected headers would have a constant
+            // residue and fail to bind their contents, so use a different
+            // hash here.
+            prefix: VerifiedPrefix {
+                path,
+                len: size,
+                fingerprint: scanned.fingerprint,
+                header_fingerprint: scanned.header_fingerprint,
+            },
+            truncated,
+        })
     }
+}
 
-    if required.is_some() && !required_seen {
-        return Err(RecoveryError::Corrupt(
-            "required durable journal segment is missing; refusing to discard acknowledged history"
-                .into(),
-        ));
+/// Cross-segment sequence continuity. Segments fully covered by the
+/// checkpoint are deleted by it; a crash can lose some of those unlinks and
+/// not others, so a *covered* prefix may have holes. Only records above the
+/// checkpoint must be contiguous, and the first uncovered segment must bridge
+/// the checkpoint (checked by [`SegmentContext::segment`]). Deleting files
+/// only skips sequences: a base at or below the previous segment's last
+/// record repeats them, which no writer or crash produces (a stale or foreign
+/// file under a canonical name), and is refused like any other
+/// discontinuity.
+fn check_continuity(
+    name: &str,
+    previous: Option<&SegmentInfo>,
+    segment: &SegmentInfo,
+    checkpoint_sequence: u64,
+    after_checkpoint: u64,
+) -> Result<(), RecoveryError> {
+    let Some(prev) = previous.map(SegmentInfo::last_sequence) else {
+        return Ok(());
+    };
+    let base = segment.base_sequence;
+    if base != prev + 1 {
+        let hole_is_covered =
+            base > prev && prev <= checkpoint_sequence && base <= after_checkpoint;
+        if !hole_is_covered {
+            return Err(RecoveryError::Corrupt(format!(
+                "journal segment {name}: base sequence {base} does not follow {prev}"
+            )));
+        }
     }
-    let durable_sequence = checkpoint_sequence.max(max_seq);
-    // Segment indexes must never be reused: the durable mark is a plain,
-    // never-cleaned file naming the newest segment it saw, so a fresh
-    // segment under an old index would be judged against a stale mark
-    // (a checkpoint right after recovery can delete every segment, which
-    // used to restart numbering at zero). Continue above both the surviving
-    // segments and the mark.
+    Ok(())
+}
+
+/// Segment indexes must never be reused: the durable mark is a plain,
+/// never-cleaned file naming the newest segment it saw, so a fresh segment
+/// under an old index would be judged against a stale mark (a checkpoint
+/// right after recovery can delete every segment, which used to restart
+/// numbering at zero). Continue above both the surviving segments and the
+/// mark.
+fn next_segment_index(
+    segments: &[SegmentInfo],
+    mark: Option<DurableMark>,
+    proof: Option<&DurableProof>,
+) -> Result<u64, RecoveryError> {
     let highest_segment_index = segments
         .iter()
         .map(|s| s.index)
@@ -1182,11 +1375,25 @@ fn scan_journal_with_proof(
                 .map(|p| p.segment_index),
         )
         .max();
-    let next_segment_index = match highest_segment_index {
+    match highest_segment_index {
         Some(index) => index.checked_add(1).ok_or_else(|| {
             RecoveryError::Corrupt("journal segment index has no representable successor".into())
-        })?,
-        None => 0,
+        }),
+        None => Ok(0),
+    }
+}
+
+/// The read-only checks of the scanned journal as a whole that a resumed
+/// writer and the proof recovery publishes depend on. Read-only legacy
+/// inspection (no proof) keeps its historical classification.
+fn check_resumable(
+    durable_sequence: u64,
+    next_segment_index: u64,
+    proof: Option<&DurableProof>,
+    segments: &[SegmentInfo],
+) -> Result<(), RecoveryError> {
+    let Some(proof) = proof else {
+        return Ok(());
     };
     // A resumed writer opens a new segment for its first append and refuses
     // `u64::MAX` as a record sequence or a segment index
@@ -1196,23 +1403,19 @@ fn scan_journal_with_proof(
     // consumed one record or one segment at a time, so in practice only
     // damage gets there: refuse it rather than attach a volume nothing can
     // write. The advisory mark counts like a segment (S-03: numbering never
-    // falls back below it). Read-only legacy inspection keeps its historical
-    // classification.
-    if proof.is_some() {
-        if durable_sequence.checked_add(2).is_none() {
-            return Err(RecoveryError::Corrupt(format!(
-                "journal sequence space exhausted: durable sequence {durable_sequence} leaves no \
-                 sequence for another record"
-            )));
-        }
-        if next_segment_index == u64::MAX {
-            return Err(RecoveryError::Corrupt(format!(
-                "journal segment index space exhausted: segment index {} (of a surviving \
-                 segment, the durable proof or the durable mark) leaves no index for another \
-                 segment",
-                u64::MAX - 1
-            )));
-        }
+    // falls back below it).
+    if durable_sequence.checked_add(2).is_none() {
+        return Err(RecoveryError::Corrupt(format!(
+            "journal sequence space exhausted: durable sequence {durable_sequence} leaves no \
+             sequence for another record"
+        )));
+    }
+    if next_segment_index == u64::MAX {
+        return Err(RecoveryError::Corrupt(format!(
+            "journal segment index space exhausted: segment index {} (of a surviving segment, \
+             the durable proof or the durable mark) leaves no index for another segment",
+            u64::MAX - 1
+        )));
     }
 
     // Recovery publishes the accepted horizon as the new proof, whose record
@@ -1222,12 +1425,12 @@ fn scan_journal_with_proof(
     // newer records: segment indexes only grow and a proof names its own
     // record end, so no writer leaves one, and the deep check must refuse
     // what recovery refuses.
-    if let Some(proof) = proof.filter(|proof| durable_sequence > proof.durable_sequence) {
-        if let Some(end) = horizon_end(&segments, durable_sequence) {
+    if durable_sequence > proof.durable_sequence {
+        if let Some(end) = horizon_end(segments, durable_sequence) {
             if (end.index, end.size) <= (proof.segment_index, proof.durable_size) {
                 return Err(RecoveryError::Corrupt(format!(
-                    "durable proof for sequence {} names segment {} byte {}, at or beyond \
-                     the end of the newer journal records (segment {} byte {})",
+                    "durable proof for sequence {} names segment {} byte {}, at or beyond the \
+                     end of the newer journal records (segment {} byte {})",
                     proof.durable_sequence,
                     proof.segment_index,
                     proof.durable_size,
@@ -1237,19 +1440,7 @@ fn scan_journal_with_proof(
             }
         }
     }
-
-    let (replay, replay_units, replay_written) = replay.into_parts();
-    Ok(JournalScan {
-        durable_sequence,
-        next_segment_index,
-        segments,
-        replay,
-        replay_units,
-        replay_written,
-        repairs,
-        verified_prefixes,
-        checkpoint_evidence,
-    })
+    Ok(())
 }
 
 /// Whether segment `index` lies above every segment the durable evidence

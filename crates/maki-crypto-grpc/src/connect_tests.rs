@@ -24,6 +24,7 @@ use tonic::codegen::{http, BoxFuture, Service};
 use super::test_resolver::TestResolver;
 use super::{
     CryptoBatchRequest, CryptoBatchResponse, CryptoItem, GrpcCryptoProvider, GrpcProviderSpec,
+    GrpcTlsConfig, CONNECT_BOUND_RPC_TIMEOUTS,
 };
 use maki_crypto::{
     Capability, CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider,
@@ -206,7 +207,13 @@ impl Endpoint {
 /// A plaintext loopback provider whose endpoint host, `localhost`, resolves
 /// to `addresses`. The URL names no port, so each address keeps its own.
 fn provider(addresses: &[SocketAddr], timeout: Duration) -> GrpcCryptoProvider {
-    let spec = GrpcProviderSpec {
+    GrpcCryptoProvider::build_resolving(spec(timeout), None, TestResolver::fixed(addresses))
+        .unwrap()
+}
+
+/// The spec of [`provider`]: `http://localhost`, the given `timeout`.
+fn spec(timeout: Duration) -> GrpcProviderSpec {
+    GrpcProviderSpec {
         url: "http://localhost".into(),
         encrypt_path: "/crypto/Encrypt".into(),
         decrypt_path: "/crypto/Decrypt".into(),
@@ -225,8 +232,7 @@ fn provider(addresses: &[SocketAddr], timeout: Duration) -> GrpcCryptoProvider {
         },
         timeout,
         max_message_bytes: 1 << 20,
-    };
-    GrpcCryptoProvider::build_resolving(spec, None, TestResolver::fixed(addresses)).unwrap()
+    }
 }
 
 fn context() -> CryptoContext {
@@ -403,4 +409,52 @@ async fn with_a_short_timeout_the_other_family_starts_halfway_and_serves_the_cal
         accepted[0]
     );
     assert!(started.elapsed() < timeout, "{:?}", started.elapsed());
+}
+
+/// A peer that accepts the TCP connection and never answers the TLS
+/// handshake holds the connection attempt until its bound,
+/// `CONNECT_BOUND_RPC_TIMEOUTS` RPC timeouts. The attempt then reports that
+/// it timed out: the connection worker's timer ends it, never tonic's
+/// connect timeout, whose expiry would read as a failed connection.
+#[tokio::test(start_paused = true)]
+async fn a_connection_attempt_whose_tls_handshake_never_ends_reports_a_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let accepted = held.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            accepted.lock().unwrap().push(socket);
+        }
+    });
+    let mut spec = spec(TIMEOUT);
+    spec.url = "https://localhost".into();
+    let tls = GrpcTlsConfig {
+        ca_certificate_pem: Some(
+            rcgen::generate_simple_self_signed(vec!["localhost".into()])
+                .unwrap()
+                .cert
+                .pem()
+                .into_bytes(),
+        ),
+        client_identity: None,
+    };
+    let provider =
+        GrpcCryptoProvider::build_resolving(spec, Some(tls), TestResolver::fixed(&[address]))
+            .unwrap();
+    let exchange = provider.connections.exchange();
+    let mut channel = Box::pin(exchange.channel());
+    assert!(
+        run_for(&mut channel, QUIET).await.is_none(),
+        "the connection attempt ended before its bound"
+    );
+    assert_eq!(held.lock().unwrap().len(), 1, "the endpoint was not dialed");
+
+    tokio::time::advance(TIMEOUT * CONNECT_BOUND_RPC_TIMEOUTS).await;
+    let error = run_for(&mut channel, PATIENCE)
+        .await
+        .expect("the connection attempt outlived its bound")
+        .expect_err("a peer that never answers TLS gave a channel");
+    assert_eq!(error.to_string(), "retryable: grpc connection timed out");
+    server.abort();
 }

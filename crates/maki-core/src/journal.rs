@@ -890,7 +890,7 @@ pub(crate) fn rewrite_verified_range_with_progress(
     file: &dyn BackingFile,
     range: Range<u64>,
     expected_fingerprint: u64,
-    progress: &crate::recovery::RecoveryProgress<'_>,
+    progress: &crate::progress::RecoveryProgress<'_>,
 ) -> Result<(), CoreError> {
     let mut buffer = [0u8; 64 * 1024];
     let mut fingerprint = Fingerprint::new();

@@ -1006,14 +1006,17 @@ impl GrpcCryptoProvider {
         tcp.set_keepalive_retries(Some(KEEPALIVE_PROBES));
         tcp.set_connect_timeout(Some(spec.timeout));
         tcp.set_happy_eyeballs_timeout(Some(other_family_delay(spec.timeout)));
+        // The connection worker's timer bounds the first connection attempt
+        // (`ConnectionCache`) and must be the one that ends it, so that a
+        // stalled handshake reads "grpc connection timed out" whatever the
+        // timer wheel's rounding. tonic's own connect timeout, which also
+        // bounds the reconnects inside an established channel, is therefore
+        // one RPC timeout longer.
+        let connect_bound = spec.timeout.saturating_mul(CONNECT_BOUND_RPC_TIMEOUTS);
         let endpoint = endpoint
             .timeout(spec.timeout)
-            .connect_timeout(spec.timeout.saturating_mul(CONNECT_BOUND_RPC_TIMEOUTS));
-        let connections = ConnectionCache::new(
-            endpoint,
-            tcp,
-            spec.timeout.saturating_mul(CONNECT_BOUND_RPC_TIMEOUTS),
-        );
+            .connect_timeout(connect_bound.saturating_add(spec.timeout));
+        let connections = ConnectionCache::new(endpoint, tcp, connect_bound);
         let encrypt_path = grpc_request_path(&spec.url, &spec.encrypt_path)
             .map_err(|reason| fatal(format!("bad encrypt path: {reason}")))?;
         let decrypt_path = grpc_request_path(&spec.url, &spec.decrypt_path)

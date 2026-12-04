@@ -4,7 +4,7 @@
 //! volume.
 //!
 //! Recovery, attach replay and the deep check read every journal segment
-//! body with one streaming scanner (`recovery_scan.rs`), not with
+//! body with one streaming scanner (`recovery/scan.rs`), not with
 //! `maki_format::journal::scan_segment_bounded`: it reads each record's
 //! header, then its payload in chunks of up to 64 KiB, checks a valid record
 //! against the volume's geometry and against the record boundary the

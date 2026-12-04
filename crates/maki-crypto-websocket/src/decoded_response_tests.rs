@@ -183,7 +183,6 @@ fn assert_released_and_wiped(inspection: Inspection) {
 
 #[test]
 fn later_item_failure_wipes_previously_decoded_plaintext() {
-    let provider = provider();
     let first = b64(&[FILL; PAYLOAD_LEN]);
     for later in [
         json!({"unit": 99, "data": "AA=="}),
@@ -196,7 +195,7 @@ fn later_item_failure_wipes_previously_decoded_plaintext() {
         ]});
         let response = response::parse(&response.to_string(), 2).unwrap();
         let watch = Watch::start();
-        let result = provider.parse_response(&response, &[(1, &[]), (2, &[])]);
+        let result = response::decode(&response, &[(1, &[]), (2, &[])]);
         let inspection = watch.finish();
         assert!(matches!(result, Err(CryptoError::Contract(_))));
         assert_released_and_wiped(inspection);
@@ -205,7 +204,6 @@ fn later_item_failure_wipes_previously_decoded_plaintext() {
 
 #[test]
 fn invalid_base64_wipes_bytes_decoded_before_the_error() {
-    let provider = provider();
     let mut encoded = b64(&[FILL; PAYLOAD_LEN]).into_bytes();
     let invalid = encoded.len() - 12;
     encoded[invalid] = b'!';
@@ -220,7 +218,7 @@ fn invalid_base64_wipes_bytes_decoded_before_the_error() {
     let response = json!({"items": [{"unit": 1, "data": encoded}]});
     let response = response::parse(&response.to_string(), 1).unwrap();
     let watch = Watch::start();
-    let result = provider.parse_response(&response, &[(1, &[])]);
+    let result = response::decode(&response, &[(1, &[])]);
     let inspection = watch.finish();
     assert!(matches!(result, Err(CryptoError::Contract(_))));
     assert_released_and_wiped(inspection);
@@ -246,12 +244,11 @@ impl PayloadBytes for SecretBuffer {
 
 #[test]
 fn valid_standard_padding_preserves_exact_payload_bytes_and_lengths() {
-    let provider = provider();
     for len in [0, 1, 2, 3, 4, 63, 64, 255, 256, 257, 258] {
         let expected: Vec<u8> = (0..len).map(|index| index as u8).collect();
         let response = json!({"items": [{"unit": 1, "data": b64(&expected)}]});
         let response = response::parse(&response.to_string(), 1).unwrap();
-        let result = provider.parse_response(&response, &[(1, &[])]).unwrap();
+        let result = response::decode(&response, &[(1, &[])]).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].bytes(), expected, "decoded length {len}");
     }
@@ -259,7 +256,6 @@ fn valid_standard_padding_preserves_exact_payload_bytes_and_lengths() {
 
 #[test]
 fn invalid_standard_alphabet_padding_and_trailing_bits_still_fail() {
-    let provider = provider();
     for encoded in [
         "=", "====", "AA=", "A===", "AA==AA==", "AA====", "AA======", "YQ", "YWI", "YQ==\n",
         "YQ-_", "YR==", "YWJ=", "💥",
@@ -271,7 +267,7 @@ fn invalid_standard_alphabet_padding_and_trailing_bits_still_fail() {
         let response = response::parse(&response.to_string(), 1).unwrap();
         assert!(
             matches!(
-                provider.parse_response(&response, &[(1, &[])]),
+                response::decode(&response, &[(1, &[])]),
                 Err(CryptoError::Contract(_))
             ),
             "invalid STANDARD input was accepted: {encoded:?}"
@@ -281,14 +277,13 @@ fn invalid_standard_alphabet_padding_and_trailing_bits_still_fail() {
 
 #[test]
 fn items_beyond_the_kept_count_are_counted_and_refused() {
-    let provider = provider();
     let requested: [(u64, &[u8]); 2] = [(1, &[]), (2, &[])];
     let wire = r#"{"items":[{"unit":1,"data":"YQ=="},{"unit":2,"data":"Yg=="},{}]}"#;
     let response = response::parse(wire, 2).unwrap();
     let (length, kept) = response.get("items").unwrap().as_array().unwrap();
     assert_eq!((length, kept.len()), (3, 2));
     assert!(matches!(
-        provider.parse_response(&response, &requested),
+        response::decode(&response, &requested),
         Err(CryptoError::Contract(message)) if message == "response has 3 item(s), expected 2"
     ));
     // A frame parsed while no registered request had this request's item
@@ -296,12 +291,12 @@ fn items_beyond_the_kept_count_are_counted_and_refused() {
     let wire = r#"{"items":[{"unit":1,"data":"YQ=="},{"unit":2,"data":"Yg=="}]}"#;
     let response = response::parse(wire, 1).unwrap();
     assert!(matches!(
-        provider.parse_response(&response, &requested),
+        response::decode(&response, &requested),
         Err(CryptoError::Contract(message))
             if message == "response arrived before its request was sent"
     ));
     let response = response::parse(wire, 2).unwrap();
-    let output = provider.parse_response(&response, &requested).unwrap();
+    let output = response::decode(&response, &requested).unwrap();
     assert_eq!(output[0].expose(), b"a");
     assert_eq!(output[1].expose(), b"b");
 }

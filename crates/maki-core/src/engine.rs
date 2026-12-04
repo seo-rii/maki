@@ -26,31 +26,50 @@
 //!   other writes queue behind it, so the space its checkpoint frees is its
 //!   own. A failed reclaim puts the engine in a `Degraded` state that the
 //!   next successful checkpoint clears.
+//!
+//! This file holds attach and the data path. Its submodules hold what the
+//! data path calls into: `admission` (journal admission and the reclaim
+//! gate), `worker` (the checkpoint, the background worker and its
+//! scheduling decisions), `metrics` (request accounting and the status and
+//! metrics observations), `canary` (the key canary) and `unit_locks`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
-    RwLock,
+    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
 };
 
 use maki_backing::Backing;
 use maki_crypto::checked::CheckedProvider;
 use maki_crypto::selftest::provider_self_test;
 use maki_crypto::{
-    CiphertextUnit, Clock, CryptoContext, CryptoError, CryptoProvider, ErrorClass, PlaintextUnit,
-    SecretBuffer, SystemClock,
+    CiphertextUnit, Clock, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBuffer,
+    SystemClock,
 };
-use maki_format::canary::{canary_plaintext, key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::canary::CANARY_UNIT_INDEX;
 use maki_format::geometry::Geometry;
 use maki_format::FormatError;
 
 use crate::error::CoreError;
 use crate::recovery::RecoveryError;
 use crate::volume::{DiscardProbe, Volume, VolumeOptions};
+
+mod admission;
+mod canary;
+mod metrics;
+mod unit_locks;
+mod worker;
+
+pub use canary::verify_key_canary;
+pub use metrics::{EngineStats, LatencySnapshot, MonitoringSnapshot, ResourceUsage};
+
+use admission::{Admission, ReclaimTicket};
+use metrics::{AdmissionCounters, LatencyStats, RequestKind, VolumeSnapshot};
+use unit_locks::UnitLocks;
+use worker::{start_checkpoint_worker, CheckpointScheduler};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AttachError {
@@ -228,91 +247,6 @@ impl std::fmt::Debug for EngineOptions {
     }
 }
 
-struct UnitLocks {
-    locks: parking_lot::Mutex<HashMap<u64, Arc<AsyncMutex<()>>>>,
-    /// Table size above which the next idle-entry sweep runs.
-    sweep_threshold: AtomicUsize,
-    /// Sweeps performed (observability for the amortization test).
-    sweeps: AtomicU64,
-}
-
-impl UnitLocks {
-    fn new() -> Self {
-        Self {
-            locks: parking_lot::Mutex::new(HashMap::new()),
-            sweep_threshold: AtomicUsize::new(8192),
-            sweeps: AtomicU64::new(0),
-        }
-    }
-
-    /// Lock a unit range in ascending order.
-    ///
-    /// Idle entries are swept out amortized: a sweep runs only once the
-    /// table has doubled since the last one (never below 8192 entries), so
-    /// a workload that *holds* many locks (large requests on small units,
-    /// many parallel callbacks) does not pay a full-table scan per unit
-    /// (K-04).
-    ///
-    /// The table is locked once for the whole range: every unit's entry is
-    /// taken (and held, so no sweep removes it) before the first wait, and a
-    /// sweep that falls due part way through the range runs there.
-    async fn lock_range(&self, first: u64, last: u64) -> Vec<OwnedMutexGuard<()>> {
-        let mutexes: Vec<_> = {
-            let mut map = self.locks.lock();
-            (first..=last)
-                .map(|unit| {
-                    if map.len() > self.sweep_threshold.load(Ordering::Relaxed) {
-                        map.retain(|_, m| Arc::strong_count(m) > 1);
-                        self.sweeps.fetch_add(1, Ordering::Relaxed);
-                        self.sweep_threshold
-                            .store(map.len().saturating_mul(2).max(8192), Ordering::Relaxed);
-                    }
-                    map.entry(unit)
-                        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-                        .clone()
-                })
-                .collect()
-        };
-        let mut guards = Vec::with_capacity(mutexes.len());
-        for mutex in mutexes {
-            guards.push(mutex.lock_owned().await);
-        }
-        guards
-    }
-}
-
-#[cfg(test)]
-mod unit_lock_tests {
-    use super::*;
-
-    /// Holding many locks must not turn every further acquisition into a
-    /// full-table sweep: sweeps stay logarithmic in the table size.
-    #[tokio::test]
-    async fn sweeps_are_amortized_while_many_locks_are_held() {
-        let locks = UnitLocks::new();
-        let _held = locks.lock_range(0, 8_999).await;
-        let before = locks.sweeps.load(Ordering::Relaxed);
-        let _more = locks.lock_range(9_000, 13_095).await;
-        let sweeps = locks.sweeps.load(Ordering::Relaxed) - before;
-        assert!(sweeps <= 2, "{sweeps} sweeps for 4096 acquisitions");
-        // Released entries are eventually reclaimed.
-        drop(_more);
-        drop(_held);
-        let _again = locks.lock_range(50_000, 60_000).await;
-        assert!(locks.locks.lock().len() <= 10_001 + 8192);
-    }
-}
-
-/// How long statistics may reuse a free-space reading. Write admission
-/// always asks the backing again while holding the exclusive volume lock.
-const FREE_SPACE_CACHE_TTL: Duration = Duration::from_secs(1);
-
-/// Inline reclaims one write may run before ENOSPC. A write reclaims only
-/// while it holds the reclaim gate, so no other write appends between its
-/// journal sync and its retry, and one checkpoint covers every appended
-/// record; the bound only guarantees that the retry loop terminates.
-const MAX_RECLAIM_ROUNDS: usize = 4;
-
 struct EngineInner {
     volume: Arc<RwLock<Volume>>,
     backing: Arc<dyn Backing>,
@@ -337,10 +271,8 @@ struct EngineInner {
     cache_verify_on_hit: bool,
     policy: CheckpointPolicy,
     clock: Arc<dyn Clock>,
-    /// Wakes the checkpoint worker early (watermark crossed, shutdown).
-    checkpoint_notify: Arc<Notify>,
-    checkpoint_stop: AtomicBool,
-    checkpoint_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When the background worker checkpoints.
+    scheduler: CheckpointScheduler,
     /// Serializes snapshots through publication, including inline reclaim.
     checkpoint_gate: Arc<AsyncMutex<()>>,
     /// Inline-reclaim fairness (SPEC §26): a write over the journal or
@@ -360,19 +292,9 @@ struct EngineInner {
     state: parking_lot::Mutex<EngineState>,
     checkpoints_total: AtomicU64,
     checkpoint_failures_total: AtomicU64,
-    /// Write admission refused a write for free space since the worker's
-    /// last pass (BUG-106): the next pass checkpoints to give space back.
-    space_refused: AtomicBool,
     /// Writes and trims refused with ENOSPC, by cause, and the inline
     /// reclaims and reclaim-queue waits of admission (metrics only).
     refusals: AdmissionCounters,
-    last_checkpoint_at: parking_lot::Mutex<Duration>,
-    /// Clock time before which the worker does not retry after a failed
-    /// pass (BUG-101); `None` after a success.
-    checkpoint_retry_at: parking_lot::Mutex<Option<Duration>>,
-    /// A completed reclamation sweep left failed ranges. Its own backoff
-    /// must not postpone checkpoints needed by unrelated journal writes.
-    reclamation_retry_at: parking_lot::Mutex<Option<Duration>>,
     free_space_refresh: parking_lot::Mutex<()>,
     /// Published samples have their own memory-only locks: `free_space_refresh`
     /// may be held across a stalled statvfs, and `volume` across storage I/O.
@@ -414,100 +336,10 @@ struct EngineInner {
     journal_sync_latency: LatencyStats,
 }
 
-#[derive(Clone, Copy)]
-enum RequestKind {
-    Read,
-    Write,
-    Trim,
-    Flush,
-}
-
-enum RequestOutcome {
-    Success,
-    Error,
-    Cancelled,
-}
-
-/// Every started callback records one outcome and one complete latency,
-/// even if its future is dropped while waiting for admission or storage.
-struct RequestGuard<'a> {
-    inner: &'a EngineInner,
-    kind: RequestKind,
-    fua: bool,
-    started: Duration,
-    outcome: RequestOutcome,
-}
-
-impl Drop for RequestGuard<'_> {
-    fn drop(&mut self) {
-        let elapsed = self.inner.clock.now().saturating_sub(self.started);
-        self.inner.request_latency.record(elapsed);
-        match self.kind {
-            RequestKind::Read => &self.inner.read_request_latency,
-            RequestKind::Write => &self.inner.write_request_latency,
-            RequestKind::Trim => &self.inner.trim_request_latency,
-            RequestKind::Flush => &self.inner.flush_request_latency,
-        }
-        .record(elapsed);
-        if self.fua {
-            self.inner.fua_request_latency.record(elapsed);
-        }
-        let counter = match self.outcome {
-            RequestOutcome::Success => &self.inner.requests_success_total,
-            RequestOutcome::Error => &self.inner.requests_error_total,
-            RequestOutcome::Cancelled if std::thread::panicking() => {
-                &self.inner.requests_error_total
-            }
-            RequestOutcome::Cancelled => &self.inner.requests_cancelled_total,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        self.inner.active_requests.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// Sum, count and maximum of a latency series, in nanoseconds.
-#[derive(Default)]
-struct LatencyStats(parking_lot::Mutex<LatencyTotals>);
-
-#[derive(Default, Clone, Copy)]
-struct LatencyTotals {
-    nanos_sum: u128,
-    count: u64,
-    nanos_max: u64,
-}
-
-impl LatencyStats {
-    fn record(&self, elapsed: Duration) {
-        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        let mut totals = self.0.lock();
-        totals.nanos_sum += u128::from(nanos);
-        totals.count += 1;
-        totals.nanos_max = totals.nanos_max.max(nanos);
-    }
-
-    fn snapshot(&self) -> LatencySnapshot {
-        let totals = *self.0.lock();
-        LatencySnapshot {
-            seconds_sum: totals.nanos_sum as f64 / 1e9,
-            count: totals.count,
-            seconds_max: totals.nanos_max as f64 / 1e9,
-        }
-    }
-}
-
-/// A latency series as reported in [`EngineStats`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LatencySnapshot {
-    pub seconds_sum: f64,
-    pub count: u64,
-    pub seconds_max: f64,
-}
-
 impl Drop for EngineInner {
     fn drop(&mut self) {
         // Let a sleeping worker observe that the engine is gone.
-        self.checkpoint_stop.store(true, Ordering::SeqCst);
-        self.checkpoint_notify.notify_one();
+        self.scheduler.stop();
     }
 }
 
@@ -522,13 +354,6 @@ impl std::fmt::Debug for Engine {
             .field("size", &self.inner.geometry.max_virtual_size)
             .finish_non_exhaustive()
     }
-}
-
-fn enospc(msg: impl Into<String>) -> CoreError {
-    CoreError::Io(std::io::Error::new(
-        std::io::ErrorKind::StorageFull,
-        msg.into(),
-    ))
 }
 
 /// Encoded on-disk size of one journal record with `payload_len` bytes of
@@ -581,83 +406,6 @@ impl JournalBatch {
             .into_iter()
             .flatten()
             .chain(discards.into_iter().flatten())
-    }
-}
-
-/// One journal-admission pass of a request, under the volume write lock.
-enum Admission {
-    /// The request fits; [`Engine::journal_request`] returns it once the
-    /// records are appended.
-    Admit,
-    /// A write over a bound holds or awaits the reclaim gate (or, for a write
-    /// over a bound itself, anyone does): release the volume lock, wait for
-    /// the gate ([`ReclaimTicket::wait`]), then retry.
-    Queue,
-    /// Over the journal or overlay bound while holding the reclaim gate, and
-    /// the journal is synced: release the volume lock, checkpoint, retry.
-    Reclaim,
-}
-
-/// A write's place in the inline-reclaim queue
-/// ([`EngineInner::reclaim_gate`]). A write over a bound marks its ticket
-/// reclaiming under the volume write lock, so every later admission sees it.
-/// Dropping the ticket (the write appended, failed, or its task was dropped)
-/// releases the gate and then leaves the reclaimer count.
-struct ReclaimTicket {
-    inner: Arc<EngineInner>,
-    gate: Option<OwnedMutexGuard<()>>,
-    /// Counted in [`EngineInner::reclaimers`].
-    reclaiming: bool,
-}
-
-impl ReclaimTicket {
-    /// Join the queue; the caller holds the volume write lock.
-    fn join(inner: &Arc<EngineInner>) -> Self {
-        Self {
-            inner: inner.clone(),
-            gate: None,
-            reclaiming: false,
-        }
-    }
-
-    /// Count this write as one over a bound, so later writes queue behind
-    /// it; the caller holds the volume write lock.
-    fn mark_reclaiming(&mut self) {
-        if !self.reclaiming {
-            self.reclaiming = true;
-            self.inner.reclaimers.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn holds_gate(&self) -> bool {
-        self.gate.is_some()
-    }
-
-    /// Take the gate if it is free, without waiting. A free gate is never
-    /// taken past a queued waiter: the async mutex hands a released gate to
-    /// its oldest waiter directly.
-    fn try_enter(&mut self) -> bool {
-        if self.gate.is_none() {
-            self.gate = self.inner.reclaim_gate.clone().try_lock_owned().ok();
-        }
-        self.holds_gate()
-    }
-
-    /// Wait for the gate in FIFO order. Never called with the volume lock
-    /// held: the holder needs it to reclaim and append.
-    async fn wait(&mut self) {
-        if self.gate.is_none() {
-            self.gate = Some(self.inner.reclaim_gate.clone().lock_owned().await);
-        }
-    }
-}
-
-impl Drop for ReclaimTicket {
-    fn drop(&mut self) {
-        drop(self.gate.take());
-        if self.reclaiming {
-            self.inner.reclaimers.fetch_sub(1, Ordering::SeqCst);
-        }
     }
 }
 
@@ -831,7 +579,6 @@ impl Engine {
         let clock: Arc<dyn Clock> = options
             .clock
             .unwrap_or_else(|| Arc::new(SystemClock::new()));
-        let notify = Arc::new(Notify::new());
         let observed_volume = VolumeSnapshot::new(&volume, EngineState::Ready, clock.now());
         let inner = Arc::new(EngineInner {
             volume: Arc::new(RwLock::new(volume)),
@@ -864,20 +611,14 @@ impl Engine {
                 )
             }),
             policy: options.checkpoint,
-            last_checkpoint_at: parking_lot::Mutex::new(clock.now()),
-            checkpoint_retry_at: parking_lot::Mutex::new(None),
-            reclamation_retry_at: parking_lot::Mutex::new(None),
+            scheduler: CheckpointScheduler::new(clock.now()),
             clock,
-            checkpoint_notify: notify.clone(),
-            checkpoint_stop: AtomicBool::new(false),
-            checkpoint_worker: AsyncMutex::new(None),
             checkpoint_gate: Arc::new(AsyncMutex::new(())),
             reclaim_gate: Arc::new(AsyncMutex::new(())),
             reclaimers: AtomicUsize::new(0),
             state: parking_lot::Mutex::new(EngineState::Ready),
             checkpoints_total: AtomicU64::new(0),
             checkpoint_failures_total: AtomicU64::new(0),
-            space_refused: AtomicBool::new(false),
             refusals: AdmissionCounters::default(),
             free_space_refresh: parking_lot::Mutex::new(()),
             observed_free_space: parking_lot::Mutex::new(None),
@@ -900,8 +641,7 @@ impl Engine {
             fua_request_latency: LatencyStats::default(),
             journal_sync_latency: LatencyStats::default(),
         });
-        let worker = spawn_checkpoint_worker(Arc::downgrade(&inner), notify, inner.clock.clone());
-        *inner.checkpoint_worker.lock().await = Some(worker);
+        start_checkpoint_worker(&inner).await;
         Ok(Self { inner })
     }
 
@@ -910,19 +650,6 @@ impl Engine {
         let backing = self.inner.backing.clone();
         storage_task(move || backing.release_writer()).await??;
         Ok(())
-    }
-
-    /// Stop the background checkpoint worker and wait for any storage work it
-    /// already dispatched. Repeated and concurrent callers return only after
-    /// the same worker has exited.
-    pub async fn stop_checkpoint_worker(&self) {
-        self.inner.checkpoint_stop.store(true, Ordering::SeqCst);
-        self.inner.checkpoint_notify.notify_one();
-        let mut worker = self.inner.checkpoint_worker.lock().await;
-        if let Some(handle) = worker.as_mut() {
-            let _ = handle.await;
-            worker.take();
-        }
     }
 
     /// Split `count` items with `size_of(i)` bytes each into chunk ranges
@@ -1134,12 +861,7 @@ impl Engine {
 
     async fn read_secret_inner(&self, offset: u64, len: usize) -> Result<SecretBuffer, CoreError> {
         self.check_range(offset, len)?;
-        let admission = Arc::new(
-            self.inner
-                .admission
-                .acquire(self.admission_cost(offset, len))
-                .await?,
-        );
+        let admission = self.admit(self.admission_cost(offset, len)).await?;
         self.check_freshness(admission.clone()).await?;
         let unit_size = self.unit_size();
         let first = offset / unit_size;
@@ -1256,12 +978,7 @@ impl Engine {
 
     async fn write_inner(&self, offset: u64, data: &[u8], fua: bool) -> Result<(), CoreError> {
         self.check_range(offset, data.len())?;
-        let admission = Arc::new(
-            self.inner
-                .admission
-                .acquire(self.admission_cost(offset, data.len()))
-                .await?,
-        );
+        let admission = self.admit(self.admission_cost(offset, data.len())).await?;
         self.write_admitted(offset, WriteInput::Borrowed(data), fua, admission)
             .await
     }
@@ -1270,12 +987,7 @@ impl Engine {
     pub async fn write_zeroes(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Write, fua, async {
             self.check_range(offset, len)?;
-            let admission = Arc::new(
-                self.inner
-                    .admission
-                    .acquire(self.admission_cost(offset, len))
-                    .await?,
-            );
+            let admission = self.admit(self.admission_cost(offset, len)).await?;
             self.write_admitted(offset, WriteInput::Zeroes(len), fua, admission)
                 .await
         })
@@ -1440,7 +1152,7 @@ impl Engine {
             return if fua {
                 self.flush_inner(true).await
             } else {
-                let admission = Arc::new(self.inner.admission.acquire(0).await?);
+                let admission = self.admit(0).await?;
                 self.check_freshness(admission).await
             };
         }
@@ -1511,12 +1223,9 @@ impl Engine {
         let unit_size = self.unit_size();
         let bytes = usize::try_from((end - first) * unit_size)
             .map_err(|_| CoreError::Invalid("discard chunk exceeds the address space".into()))?;
-        let admission = Arc::new(
-            self.inner
-                .admission
-                .acquire(self.admission_cost(first * unit_size, bytes))
-                .await?,
-        );
+        let admission = self
+            .admit(self.admission_cost(first * unit_size, bytes))
+            .await?;
         self.check_freshness(admission.clone()).await?;
         let guards = Arc::new(self.inner.unit_locks.lock_range(first, end - 1).await);
         self.publish_batch(JournalBatch::discards(first, end), fua, admission, guards)
@@ -1532,19 +1241,19 @@ impl Engine {
     ) -> Result<(), CoreError> {
         // Own the orchestration as well as each storage operation. Inline
         // reclaim releases the volume lock while applying checkpoint data;
-        // cancelling the caller must not release its write/admission guards.
-        // The orchestration also owns the request's reclaim ticket: it leaves
-        // the queue when the task ends, however the caller is cancelled.
+        // cancelling the caller must not release its write/admission guards,
+        // which the task holds until it ends. The orchestration also owns the
+        // request's reclaim ticket: it leaves the queue when the task ends,
+        // however the caller is cancelled.
         let engine = self.clone();
         tokio::spawn(async move {
-            let (_admission, _guards) = (admission, guards);
             let mut ticket: Option<ReclaimTicket> = None;
             let mut reclaims = 0;
             loop {
                 let mut volume = engine.inner.write_volume().await?;
                 let io_engine = engine.clone();
-                let io_admission = _admission.clone();
-                let io_guards = _guards.clone();
+                let io_admission = admission.clone();
+                let io_guards = guards.clone();
                 let mut io_ticket = ticket.take();
                 let (outcome, next_batch, io_ticket) = storage_task(move || {
                     let (_admission, _guards) = (io_admission, io_guards);
@@ -1561,7 +1270,7 @@ impl Engine {
                             || io_engine.inner.overlay_above_watermark(&volume)
                             || volume.has_pending_reclamation())
                     {
-                        io_engine.inner.checkpoint_notify.notify_one();
+                        io_engine.inner.scheduler.wake();
                     }
                     (outcome, batch, io_ticket)
                 })
@@ -1726,167 +1435,6 @@ impl Engine {
             .any(|(_, class)| *class == DiscardProbe::Unreadable))
     }
 
-    /// Journal admission for one request (SPEC §30 "journal queue"; review
-    /// M-004): emergency free-space reserve and the hard journal limit with
-    /// inline reclaim. The pending-bytes barrier is enforced before each
-    /// record in `journal_request`, including inside a multi-unit request.
-    ///
-    /// The unsynced tail never includes a roll's segment header (a roll
-    /// syncs both the sealed segment and the new header immediately). The
-    /// hard limit bounds the on-disk *total*, which counts those headers,
-    /// so it is checked against the
-    /// exact append footprint (records + any new segment headers), recomputed
-    /// after reclaim because reclaim can change the active segment (R08).
-    ///
-    /// A request over the journal or overlay bound reclaims only while it
-    /// holds the reclaim gate, and every other write queues behind the gate
-    /// while a write over a bound holds or awaits it ([`Admission::Queue`]).
-    /// Without the gate, writers that took the volume lock between a reclaim
-    /// and its retry appended into the space it freed, and a write could
-    /// exhaust its rounds with ENOSPC although the bound was reclaimable
-    /// throughout. With it, nothing is appended between the holder's journal
-    /// sync and its retry, so the checkpoint in between covers every
-    /// appended record. Writes that only queued behind a reclaimer pass the
-    /// gate in turn; a new write within its bounds does not queue behind
-    /// them once no write over a bound remains.
-    ///
-    /// A request that still does not fit after its own reclaim is refused
-    /// only when nothing more can be reclaimed, i.e. a checkpoint covers
-    /// every appended record (`durable == appended` proves nothing, BUG-089).
-    /// Should a reclaim ever leave newer records, a further round is taken,
-    /// up to [`MAX_RECLAIM_ROUNDS`].
-    fn admit_journal(
-        &self,
-        volume: &mut Volume,
-        batch: &JournalBatch,
-        ticket: &mut Option<ReclaimTicket>,
-        reclaims: usize,
-    ) -> Result<Admission, CoreError> {
-        // Appending while another write reclaims (or waits to) would take the
-        // space its checkpoint frees: queue behind it instead.
-        if !ticket.as_ref().is_some_and(ReclaimTicket::holds_gate)
-            && self.inner.reclaimers.load(Ordering::SeqCst) > 0
-            && !self.enter_reclaim_gate(ticket, false)
-        {
-            return Ok(Admission::Queue);
-        }
-        let policy = &self.inner.policy;
-        let footprint = |volume: &Volume| {
-            volume.journal_append_footprint(batch.records().map(|(_, len)| record_len(len)))
-        };
-        if policy.emergency_reserve_bytes > 0 {
-            // A recent observation cannot authorize a new write: another
-            // filesystem user or an earlier operation may have consumed the
-            // space. This remains a threshold check, not a physical reservation.
-            let append_footprint = footprint(volume);
-            // Tombstones carry no payload and their checkpoint writes no slot
-            // data, so they need no checkpoint headroom: discard is how the
-            // workload gives space back and must work inside it (R5-011).
-            let headroom = if matches!(batch, JournalBatch::Discards(_)) {
-                0
-            } else {
-                policy.low_space_checkpoint_bytes
-            };
-            let refusals = &self.inner.refusals;
-            let reserved = policy
-                .emergency_reserve_bytes
-                .checked_add(headroom)
-                .ok_or_else(|| {
-                    refusals.reserve.fetch_add(1, Ordering::Relaxed);
-                    enospc(format!(
-                        "emergency reserve {} plus checkpoint headroom {} exceeds free-space accounting range",
-                        policy.emergency_reserve_bytes, policy.low_space_checkpoint_bytes
-                    ))
-                })?;
-            let required = reserved.checked_add(append_footprint).ok_or_else(|| {
-                refusals.reserve.fetch_add(1, Ordering::Relaxed);
-                enospc(format!(
-                    "reserves {reserved} plus journal append footprint {append_footprint} exceeds free-space accounting range"
-                ))
-            })?;
-            let free = match self.inner.fresh_free_bytes() {
-                Ok(Some(free)) => free,
-                unknown => {
-                    refusals.space_unknown.fetch_add(1, Ordering::Relaxed);
-                    let why = match unknown {
-                        Err(error) => format!("free-space query failed: {error}"),
-                        Ok(_) => "the backing reports no free-space reading".to_string(),
-                    };
-                    return Err(enospc(format!(
-                        "backing free space unavailable while emergency reserve is enabled: {why}"
-                    )));
-                }
-            };
-            if free < required {
-                refusals.reserve.fetch_add(1, Ordering::Relaxed);
-                // The refusal stays side-effect free, but a checkpoint may
-                // delete covered segments and punch pending trims: wake the
-                // worker instead of waiting for its interval, since its own
-                // low-space trigger sits below this requirement (BUG-106).
-                self.inner.space_refused.store(true, Ordering::SeqCst);
-                self.inner.checkpoint_notify.notify_one();
-                return Err(enospc(format!(
-                    "backing free space {free} below required {required} bytes (emergency reserve {} + checkpoint headroom {headroom} + journal append footprint {append_footprint})",
-                    policy.emergency_reserve_bytes
-                )));
-            }
-        }
-        let over_overlay = self.inner.would_exceed_overlay_limit(volume, batch);
-        let over_journal = volume
-            .journal_total_bytes()
-            .saturating_add(footprint(volume))
-            > policy.journal_max_bytes;
-        if !over_overlay && !over_journal {
-            return Ok(Admission::Admit);
-        }
-        // Counted before the gate is tried, under this volume lock: from here
-        // until this write has appended, every other write queues.
-        if !self.enter_reclaim_gate(ticket, true) {
-            return Ok(Admission::Queue);
-        }
-        let exhausted = reclaims > 0
-            && (reclaims >= MAX_RECLAIM_ROUNDS
-                || volume.checkpoint_sequence() >= volume.journal_appended_sequence());
-        if exhausted {
-            let refusals = &self.inner.refusals;
-            return Err(if over_overlay {
-                refusals.overlay_limit.fetch_add(1, Ordering::Relaxed);
-                enospc(format!(
-                    "overlay at its limit ({} bytes / {} units held, limits {} bytes / {} \
-                     units) and cannot be reclaimed",
-                    volume.overlay_bytes(),
-                    volume.overlay_len(),
-                    self.inner.max_overlay_bytes,
-                    self.inner.max_overlay_entries
-                ))
-            } else {
-                refusals.journal_limit.fetch_add(1, Ordering::Relaxed);
-                enospc(format!(
-                    "journal at hard limit {} bytes and cannot be reclaimed",
-                    policy.journal_max_bytes
-                ))
-            });
-        }
-        // Everything sealed becomes reclaimable once it is durable, and the
-        // overlay retires what a checkpoint applies. The caller drops volume
-        // before acquiring the checkpoint gate, then repeats admission
-        // against current space and footprint.
-        self.inner.sync_journal_unnoted(volume)?;
-        Ok(Admission::Reclaim)
-    }
-
-    /// Join the reclaim queue (once; `reclaiming` for a write over a bound)
-    /// and take its gate if that is possible without waiting; the caller
-    /// holds the volume write lock. `false`: another write holds or awaits
-    /// the gate, so this one must queue.
-    fn enter_reclaim_gate(&self, ticket: &mut Option<ReclaimTicket>, reclaiming: bool) -> bool {
-        let ticket = ticket.get_or_insert_with(|| ReclaimTicket::join(&self.inner));
-        if reclaiming {
-            ticket.mark_reclaiming();
-        }
-        ticket.try_enter()
-    }
-
     /// Hot-reconfigure the plaintext read cache (SPEC §20): apply an already
     /// validated size (0 disables) and TTL together; omitting either
     /// preserves its current value. Returns `false` when the engine runs
@@ -1931,176 +1479,6 @@ impl Engine {
             Ok(())
         })
         .await?
-    }
-
-    /// Observe only public callbacks. Internal batches, trim chunks and an
-    /// internal trim barrier share their caller's guard instead of counting
-    /// as extra requests. The guard is live before validation/admission.
-    async fn observe_request<T>(
-        &self,
-        kind: RequestKind,
-        fua: bool,
-        operation: impl std::future::Future<Output = Result<T, CoreError>>,
-    ) -> Result<T, CoreError> {
-        self.inner.active_requests.fetch_add(1, Ordering::Relaxed);
-        let mut request = RequestGuard {
-            inner: &self.inner,
-            kind,
-            fua,
-            started: self.inner.clock.now(),
-            outcome: RequestOutcome::Cancelled,
-        };
-        let result = match self.inner.check_running() {
-            Ok(()) => operation.await,
-            Err(stopped) => Err(stopped),
-        };
-        request.outcome = if result.is_ok() {
-            RequestOutcome::Success
-        } else {
-            RequestOutcome::Error
-        };
-        result
-    }
-
-    pub async fn checkpoint(&self) -> Result<u64, CoreError> {
-        self.inner.checkpoint(true).await
-    }
-
-    /// Journal/checkpoint/cache observability (metrics inputs, SPEC §40).
-    pub async fn stats(&self) -> EngineStats {
-        let cache = self
-            .inner
-            .cache
-            .as_ref()
-            .map(|c| c.stats())
-            .unwrap_or_default();
-        let backing_free_bytes = match self.inner.cached_free_bytes(FREE_SPACE_CACHE_TTL) {
-            Some(value) => value,
-            None => {
-                let inner = self.inner.clone();
-                storage_task(move || inner.backing_free_bytes(FREE_SPACE_CACHE_TTL))
-                    .await
-                    .unwrap_or(None)
-            }
-        };
-        let volume = self.inner.volume.read().await;
-        let snapshot = VolumeSnapshot::new(&volume, self.state(), self.inner.clock.now());
-        self.stats_from_snapshot(&snapshot, cache, backing_free_bytes)
-    }
-
-    /// Sample admission and storage occupancy without collecting latency histograms.
-    /// A busy volume supplies its most recent completed storage observation.
-    pub fn resource_usage(&self) -> ResourceUsage {
-        let (overlay_bytes, journal_pending_bytes) = match self.inner.volume.try_read() {
-            Ok(volume) => (volume.overlay_bytes(), volume.journal_pending_bytes()),
-            Err(_) => {
-                let volume = self.inner.observed_volume.lock();
-                (volume.overlay_bytes, volume.journal_pending_bytes)
-            }
-        };
-        self.resource_usage_from(overlay_bytes, journal_pending_bytes)
-    }
-
-    fn resource_usage_from(&self, overlay_bytes: u64, journal_pending_bytes: u64) -> ResourceUsage {
-        let admission = &self.inner.admission;
-        ResourceUsage {
-            active_callbacks: (admission.max_items() - admission.available_items()) as u64,
-            plaintext_bytes_in_flight: admission.max_bytes() - admission.available_bytes(),
-            overlay_bytes,
-            journal_pending_bytes,
-        }
-    }
-
-    /// Monitoring never acquires the storage lock or refreshes free space.
-    /// A busy volume uses its last completed observation, with age and busy
-    /// flags; cache contention is explicitly unavailable. The snapshot is
-    /// observational and cannot authorize writes, drain or workload startup.
-    pub fn monitoring_snapshot(&self) -> MonitoringSnapshot {
-        let now = self.inner.clock.now();
-        let (volume, volume_busy) = match self.inner.volume.try_read() {
-            Ok(volume) => (VolumeSnapshot::new(&volume, self.state(), now), false),
-            Err(_) => {
-                // The metadata is the last published observation, but the
-                // state needs no volume lock: a session, engine or worker
-                // that stopped meanwhile is reported now, with its reason.
-                let mut volume = self.inner.observed_volume.lock().clone();
-                volume.state = self.state();
-                (volume, true)
-            }
-        };
-        let cache = self
-            .inner
-            .cache
-            .as_ref()
-            .map(|cache| cache.try_stats())
-            .unwrap_or(Some(maki_cache::CacheStats::default()));
-        let free_space = *self.inner.observed_free_space.lock();
-        MonitoringSnapshot {
-            stats: self.stats_from_snapshot(
-                &volume,
-                cache.unwrap_or_default(),
-                free_space.and_then(|(bytes, _)| bytes),
-            ),
-            volume_busy,
-            volume_snapshot_age: now.saturating_sub(volume.at),
-            cache,
-            backing_space_age: free_space.map(|(_, at)| now.saturating_sub(at)),
-        }
-    }
-
-    fn stats_from_snapshot(
-        &self,
-        volume: &VolumeSnapshot,
-        cache: maki_cache::CacheStats,
-        backing_free_bytes: Option<u64>,
-    ) -> EngineStats {
-        let resources =
-            self.resource_usage_from(volume.overlay_bytes, volume.journal_pending_bytes);
-        let refusals = &self.inner.refusals;
-        EngineStats {
-            active_callbacks: resources.active_callbacks,
-            admission_slots: resources.active_callbacks,
-            active_requests: self.inner.active_requests.load(Ordering::Relaxed),
-            requests_success_total: self.inner.requests_success_total.load(Ordering::Relaxed),
-            requests_error_total: self.inner.requests_error_total.load(Ordering::Relaxed),
-            requests_cancelled_total: self.inner.requests_cancelled_total.load(Ordering::Relaxed),
-            plaintext_bytes_in_flight: resources.plaintext_bytes_in_flight,
-            flush_latency: self.inner.flush_latency.snapshot(),
-            fua_latency: self.inner.fua_latency.snapshot(),
-            request_latency: self.inner.request_latency.snapshot(),
-            read_request_latency: self.inner.read_request_latency.snapshot(),
-            write_request_latency: self.inner.write_request_latency.snapshot(),
-            trim_request_latency: self.inner.trim_request_latency.snapshot(),
-            flush_request_latency: self.inner.flush_request_latency.snapshot(),
-            fua_request_latency: self.inner.fua_request_latency.snapshot(),
-            journal_sync_latency: self.inner.journal_sync_latency.snapshot(),
-            durable_sequence: volume.durable_sequence,
-            appended_sequence: volume.appended_sequence,
-            checkpoint_sequence: volume.checkpoint_sequence,
-            checkpoint_lag_bytes: volume.checkpoint_lag_bytes,
-            journal_segments: volume.journal_segments,
-            journal_pending_bytes: resources.journal_pending_bytes,
-            journal_total_bytes: volume.journal_total_bytes,
-            journal_sync_failures_total: volume.journal_sync_failures_total,
-            journal_writeback_uncertain: volume.journal_writeback_uncertain,
-            overlay_units: volume.overlay_units,
-            overlay_bytes: resources.overlay_bytes,
-            cache_hits: cache.hits,
-            cache_misses: cache.misses,
-            cache_bytes: cache.bytes,
-            cache_entries: cache.entries,
-            backing_free_bytes,
-            checkpoints_total: self.inner.checkpoints_total.load(Ordering::Relaxed),
-            checkpoint_failures_total: self.inner.checkpoint_failures_total.load(Ordering::Relaxed),
-            backing_free_space_error: self.inner.free_space_error.lock().clone(),
-            write_refusals_reserve_total: refusals.reserve.load(Ordering::Relaxed),
-            write_refusals_space_unknown_total: refusals.space_unknown.load(Ordering::Relaxed),
-            write_refusals_journal_limit_total: refusals.journal_limit.load(Ordering::Relaxed),
-            write_refusals_overlay_limit_total: refusals.overlay_limit.load(Ordering::Relaxed),
-            inline_reclaims_total: refusals.inline_reclaims.load(Ordering::Relaxed),
-            reclaim_queue_waits_total: refusals.reclaim_queue_waits.load(Ordering::Relaxed),
-            state: volume.state.clone(),
-        }
     }
 }
 
@@ -2317,764 +1695,6 @@ impl EngineInner {
             other => other,
         }
     }
-
-    /// A caller may stop waiting, but the owner keeps the gate until data I/O
-    /// and metadata publication finish. New writes keep their live overlay
-    /// versions while the immutable checkpoint snapshot is applied.
-    async fn checkpoint(self: &Arc<Self>, force_reclamation: bool) -> Result<u64, CoreError> {
-        // Waiting callers own only their cancellable future. Create a durable
-        // owner only after admission, so aborting queued calls cannot leave
-        // an unbounded set of detached checkpoint owners behind the gate.
-        let checkpoint = self.checkpoint_gate.clone().lock_owned().await;
-        let inner = self.clone();
-        tokio::spawn(async move {
-            let _checkpoint = checkpoint;
-            let completed = async {
-                let mut volume = inner.write_volume().await?;
-                let prepared = storage_task(move || volume.prepare_checkpoint()).await??;
-                storage_task(move || prepared.execute()).await?
-            }
-            .await;
-            let mut volume = inner.write_volume().await?;
-            let publishing = inner.clone();
-            storage_task(move || {
-                let checkpoint_before = volume.checkpoint_sequence();
-                let retry_deferred = force_reclamation
-                    || publishing
-                        .reclamation_retry_at
-                        .lock()
-                        .is_none_or(|deadline| publishing.clock.now() >= deadline);
-                let outcome =
-                    completed.and_then(|plan| volume.finish_checkpoint(plan, retry_deferred));
-                // Publish the counters and state under the same lock as the
-                // new horizon, so a coherent stats snapshot includes both.
-                match &outcome {
-                    Ok(sequence) => {
-                        {
-                            // Foreground admission and the worker can both trigger a checkpoint.
-                            // Publish the retry deadline while this checkpoint still owns the gate.
-                            let mut retry_at = publishing.reclamation_retry_at.lock();
-                            if !volume.has_deferred_reclamation() {
-                                *retry_at = None;
-                            } else if retry_deferred {
-                                *retry_at =
-                                    Some(publishing.clock.now() + publishing.policy.interval);
-                            }
-                        }
-                        publishing.checkpoints_total.fetch_add(1, Ordering::Relaxed);
-                        // A no-op administrative checkpoint must not postpone
-                        // the worker's deadline for syncing volatile records.
-                        if *sequence > checkpoint_before {
-                            *publishing.last_checkpoint_at.lock() = publishing.clock.now();
-                        }
-                        *publishing.state.lock() = EngineState::Ready;
-                    }
-                    Err(e) => {
-                        publishing
-                            .checkpoint_failures_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        *publishing.state.lock() = EngineState::Degraded {
-                            reason: format!("checkpoint failed: {e}"),
-                        };
-                    }
-                }
-                publishing.note_journal(&volume);
-                outcome
-            })
-            .await?
-        })
-        .await
-        .map_err(|error| std::io::Error::other(format!("checkpoint task failed: {error}")))?
-    }
-
-    /// The journal has reached its watermark and a checkpoint could delete
-    /// some of it (SPEC §26). A checkpoint deletes covered sealed segments,
-    /// never the active one: counting a journal that is only its active
-    /// segment let a watermark at or below the segment size wake the worker
-    /// into a sync and a checkpoint on every write, reclaiming nothing.
-    fn journal_above_watermark(&self, volume: &Volume) -> bool {
-        volume.journal_total_bytes() >= self.policy.journal_high_watermark_bytes
-            && volume.journal_sealed_segment_count() > 0
-    }
-
-    fn would_exceed_overlay_limit(&self, volume: &Volume, batch: &JournalBatch) -> bool {
-        if self.max_overlay_entries == 0 && self.max_overlay_bytes == 0 {
-            return false;
-        }
-        let entries = volume.overlay_len() as u64;
-        let bytes = volume
-            .overlay_bytes()
-            .max(volume.overlay_latest_bytes().saturating_mul(2));
-        // A journal sync (including a segment roll within the batch) can
-        // promote each latest version to a second, durable charge.
-        let exceeds = |new_entries: u64, growth: u64| {
-            (self.max_overlay_entries > 0
-                && entries.saturating_add(new_entries) > self.max_overlay_entries)
-                || (self.max_overlay_bytes > 0
-                    && bytes.saturating_add(growth.saturating_mul(2)) > self.max_overlay_bytes)
-        };
-        // Skip overlay lookups while even a wholly new batch would fit.
-        let (records, payload) = batch
-            .records()
-            .fold((0, 0), |(n, sum), (_, len)| (n + 1, sum + len as u64));
-        if !exceeds(records, payload) {
-            return false;
-        }
-        let mut new_entries = 0;
-        let mut growth = 0;
-        for (unit, len) in batch.records() {
-            let previous = volume.overlay_ciphertext_len(unit);
-            new_entries += u64::from(previous.is_none());
-            // Never spend space from a later shrinking overwrite. Every
-            // prefix must fit even if an append fails partway through.
-            growth += len.saturating_sub(previous.unwrap_or(0)) as u64;
-        }
-        exceeds(new_entries, growth)
-    }
-
-    /// The overlay has crossed half of a configured bound (R4-005): the
-    /// worker should checkpoint before write admission has to do it inline.
-    fn overlay_above_watermark(&self, volume: &Volume) -> bool {
-        let by_bytes = self.max_overlay_bytes > 0
-            && volume
-                .overlay_bytes()
-                .max(volume.overlay_latest_bytes().saturating_mul(2))
-                >= self.max_overlay_bytes / 2;
-        let by_entries = self.max_overlay_entries > 0
-            && volume.overlay_len() as u64 >= self.max_overlay_entries / 2;
-        by_bytes || by_entries
-    }
-
-    /// One worker pass: checkpoint if the journal crossed its watermark,
-    /// the overlay crossed half its bound, the backing is low on space, or
-    /// the interval elapsed with work pending (unsynced records are synced
-    /// first so they can be applied; when that sync fails, the records that
-    /// are already durable are still checkpointed).
-    async fn worker_pass(self: &Arc<Self>) {
-        let PassSnapshot {
-            by_size,
-            by_overlay,
-            appended,
-            durable,
-            checkpointed,
-            covered_work,
-            cleanup,
-            reclaim,
-            deferred_reclaim,
-        } = {
-            let v = self.volume.read().await;
-            self.pass_snapshot(&v)
-        };
-        let retry_reclaim = deferred_reclaim
-            && self
-                .reclamation_retry_at
-                .lock()
-                .is_none_or(|retry_at| self.clock.now() >= retry_at);
-        // An advanced checkpoint horizon does not prove that journal
-        // cleanup finished. Physical-release failures have their own retry
-        // interval while the remaining healthy ranges progress immediately.
-        if appended <= checkpointed
-            && !covered_work
-            && !retry_reclaim
-            && !self.space_refused.load(Ordering::SeqCst)
-        {
-            return; // nothing to apply and no independent reclamation trigger
-        }
-        // After a failed pass, wait out the regular interval. Every write
-        // above the watermark wakes the worker, and rerunning a failing
-        // checkpoint under the exclusive lock on each wake-up hammered a
-        // degraded device and stalled foreground I/O (BUG-101). Writes that
-        // reach the hard bound still checkpoint inline.
-        if self
-            .checkpoint_retry_at
-            .lock()
-            .is_some_and(|retry_at| self.clock.now() < retry_at)
-        {
-            return;
-        }
-        let by_space = if !reclaim && self.policy.low_space_checkpoint_bytes > 0 {
-            let inner = self.clone();
-            storage_task(move || inner.backing_free_bytes(Duration::ZERO))
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|free| free < self.policy.low_space_checkpoint_bytes)
-        } else {
-            false
-        };
-        if self.checkpoint_stop.load(Ordering::SeqCst) {
-            return;
-        }
-        let elapsed = self
-            .clock
-            .now()
-            .saturating_sub(*self.last_checkpoint_at.lock());
-        let by_time = elapsed >= self.policy.interval;
-        let by_refusal = self.space_refused.swap(false, Ordering::SeqCst);
-        if !(by_size
-            || by_space
-            || by_time
-            || by_overlay
-            || cleanup
-            || reclaim
-            || retry_reclaim
-            || by_refusal)
-        {
-            return;
-        }
-        // A checkpoint applies only durable records: when the trigger is the
-        // journal watermark, low free space, the elapsed interval, the
-        // overlay bound or a refused write, sync first so the pass actually
-        // shrinks what it was woken for. Without it a volatile tail above
-        // the watermark made every write wake the worker into a checkpoint
-        // that applied nothing. This is the FLUSH barrier (durable proof
-        // included); it only makes acknowledged records durable sooner.
-        // Cleanup and reclamation passes act on covered state and need none.
-        let mut sync_failed = false;
-        if (by_size || by_space || by_time || by_overlay || by_refusal) && durable < appended {
-            let Ok(mut volume) = self.write_volume().await else {
-                return;
-            };
-            if self.checkpoint_stop.load(Ordering::SeqCst) {
-                return;
-            }
-            let inner = self.clone();
-            let flushed = storage_task(move || {
-                inner.sync_journal(&mut volume).map_err(|error| {
-                    // What a checkpoint can still do without the records
-                    // this sync was for, read under the same lock.
-                    let durable_work = volume.journal_durable_sequence()
-                        > volume.checkpoint_sequence()
-                        || has_covered_work(&volume);
-                    (error.to_string(), durable_work)
-                })
-            })
-            .await
-            .unwrap_or_else(|error| Err((error.to_string(), false)));
-            if let Err((e, durable_work)) = flushed {
-                tracing::warn!("checkpoint worker: journal sync failed: {e}");
-                // The sync is retried only after an interval (BUG-101). A
-                // failed sync does not advance the durable mark, so a
-                // checkpoint still applies only records that were durable
-                // before it, and deleting the sealed segments they cover
-                // needs no sync. Whatever started the pass, it still
-                // checkpoints what is durable: that applies those records,
-                // shrinks the overlay and gives journal and backing space
-                // back, so a journal whose syncs keep failing does not also
-                // stop every checkpoint. With nothing durable to apply or
-                // reclaim there is nothing to checkpoint until the retry.
-                self.defer_checkpoint_retry();
-                if !(durable_work || retry_reclaim) {
-                    return;
-                }
-                sync_failed = true;
-            }
-        }
-        if !self.checkpoint_stop.load(Ordering::SeqCst) {
-            // A refused write explicitly requests space. Consume that signal once,
-            // even if a previous punch is in backoff; ordinary writes keep its deadline.
-            match self.checkpoint(by_refusal).await {
-                Err(e) => {
-                    tracing::warn!("checkpoint worker: checkpoint failed: {e}");
-                    self.defer_checkpoint_retry();
-                }
-                Ok(_) => {
-                    // A checkpoint after a failed sync keeps that sync's
-                    // deferral: the next pass waits out the interval.
-                    if !sync_failed {
-                        *self.checkpoint_retry_at.lock() = None;
-                    }
-                    let volume = self.volume.read().await;
-                    if !sync_failed && volume.has_pending_reclamation() {
-                        // Continue this bounded sweep past failed ranges;
-                        // retry those only after finishing the sweep and
-                        // waiting out its independent interval.
-                        self.checkpoint_notify.notify_one();
-                    }
-                }
-            }
-        }
-    }
-
-    /// What a pass of the checkpoint worker reads of the volume, under one
-    /// read guard.
-    fn pass_snapshot(&self, volume: &Volume) -> PassSnapshot {
-        PassSnapshot {
-            by_size: self.journal_above_watermark(volume),
-            by_overlay: self.overlay_above_watermark(volume),
-            appended: volume.journal_appended_sequence(),
-            durable: volume.journal_durable_sequence(),
-            checkpointed: volume.checkpoint_sequence(),
-            covered_work: has_covered_work(volume),
-            cleanup: volume.has_pending_checkpoint_cleanup(),
-            reclaim: volume.has_pending_reclamation(),
-            deferred_reclaim: volume.has_deferred_reclamation(),
-        }
-    }
-
-    /// Postpone the worker's next attempt by the regular interval.
-    fn defer_checkpoint_retry(&self) {
-        *self.checkpoint_retry_at.lock() = Some(self.clock.now() + self.policy.interval);
-    }
-}
-
-/// The volume state one checkpoint-worker pass starts from
-/// ([`EngineInner::pass_snapshot`]).
-struct PassSnapshot {
-    /// The journal is above its watermark with a sealed segment to delete.
-    by_size: bool,
-    /// The overlay is above its watermark.
-    by_overlay: bool,
-    appended: u64,
-    durable: u64,
-    checkpointed: u64,
-    /// [`has_covered_work`].
-    covered_work: bool,
-    /// An earlier checkpoint's cleanup is unfinished.
-    cleanup: bool,
-    /// Reclamation is pending and not in backoff.
-    reclaim: bool,
-    /// Reclamation is pending but stalled until its retry interval.
-    deferred_reclaim: bool,
-}
-
-/// Work a checkpoint can do without applying a record newer than the
-/// checkpoint: delete covered journal segments, repair metadata, finish an
-/// earlier checkpoint's cleanup, release space pending reclamation. The
-/// worker's idle test and its fallback after a failed journal sync both
-/// start from it, each adding its own sequence comparison (appended records
-/// for the first, durable ones for the second), so a new kind of pending
-/// work belongs here.
-fn has_covered_work(volume: &Volume) -> bool {
-    volume.journal_covered_segment_count() > 0
-        || volume.has_pending_metadata_repairs()
-        || volume.has_pending_checkpoint_cleanup()
-        || volume.has_pending_reclamation()
-}
-
-/// The background checkpoint worker. Holds only a weak reference so it
-/// exits once the engine is dropped (the engine's drop wakes it). The
-/// returned task waits for the worker's own and latches a panic that ends
-/// it as a degraded engine (a panic under the volume write lock also stops
-/// the engine, BUG-125); a worker that stopped silently would leave the
-/// engine ready with no background checkpoints.
-fn spawn_checkpoint_worker(
-    weak: Weak<EngineInner>,
-    notify: Arc<Notify>,
-    clock: Arc<dyn Clock>,
-) -> tokio::task::JoinHandle<()> {
-    let supervisor = weak.clone();
-    let worker = spawn_checkpoint_loop(weak, notify, clock);
-    tokio::spawn(async move {
-        let Err(error) = worker.await else {
-            return;
-        };
-        if !error.is_panic() {
-            return;
-        }
-        let panic = error.into_panic();
-        let message = panic
-            .downcast_ref::<&str>()
-            .map(|message| message.to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "a payload that is not text".to_string());
-        match supervisor.upgrade() {
-            Some(inner) => inner.worker_panicked(&message),
-            None => tracing::error!("background checkpoint worker panicked: {message}"),
-        }
-    })
-}
-
-fn spawn_checkpoint_loop(
-    weak: Weak<EngineInner>,
-    notify: Arc<Notify>,
-    clock: Arc<dyn Clock>,
-) -> tokio::task::JoinHandle<()> {
-    let interval = weak
-        .upgrade()
-        .map(|i| i.policy.interval)
-        .unwrap_or(Duration::from_secs(30));
-    tokio::spawn(async move {
-        loop {
-            if weak
-                .upgrade()
-                .is_none_or(|inner| inner.checkpoint_stop.load(Ordering::SeqCst))
-            {
-                return;
-            }
-            // A write above a watermark can wake us during checkpoint backoff.
-            // Keep the original retry deadline when parking after that wake.
-            let remaining = weak
-                .upgrade()
-                .and_then(|inner| {
-                    // A failed checkpoint blocks all worker passes. Otherwise,
-                    // keep a deferred sweep's original deadline across write wakeups.
-                    for timer in [&inner.checkpoint_retry_at, &inner.reclamation_retry_at] {
-                        let mut retry = timer.lock();
-                        if let Some(deadline) = *retry {
-                            let delay = deadline.saturating_sub(clock.now());
-                            if delay.is_zero() {
-                                // An independent checkpoint may already have cleared
-                                // the work; consume the stale timer instead of spinning.
-                                *retry = None;
-                            }
-                            return Some(delay);
-                        }
-                    }
-                    None
-                })
-                .unwrap_or(interval);
-            let sleep = clock.sleep(remaining.min(interval));
-            tokio::select! {
-                _ = sleep => {}
-                _ = notify.notified() => {}
-            }
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            // A stopped engine has nothing safe to checkpoint (BUG-125).
-            if inner.checkpoint_stop.load(Ordering::SeqCst) || inner.failure.get().is_some() {
-                return;
-            }
-            inner.worker_pass().await;
-        }
-    })
-}
-
-/// Key-canary check (SPEC §12, review M-001).
-///
-/// All backing access runs on blocking workers, including legacy ciphertext
-/// probing and both metadata copies. The owned volume keeps its exclusive
-/// lock alive until any in-flight storage operation finishes on cancellation.
-///
-/// - Canary present: decrypt it and compare with the known plaintext; any
-///   mismatch or integrity failure refuses attach. Transport-class errors
-///   are surfaced as such rather than as a key mismatch.
-/// - Canary absent on a pristine volume: establish it now. The first attach
-///   binds the provider and key to the volume.
-/// - Canary absent on a volume with data (written before canaries existed):
-///   with an integrity-capable provider, decrypt one existing unit as the
-///   proof instead, then establish the canary; without integrity there is
-///   no proof, so attach is refused.
-pub async fn verify_key_canary(
-    volume: Arc<Volume>,
-    provider: &CheckedProvider,
-    context: &CryptoContext,
-    provider_has_integrity: bool,
-) -> Result<(), AttachError> {
-    let superblock = volume.superblock().clone();
-    let unit_size = superblock.geometry.crypto_unit_size as usize;
-    let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
-    let canary_ab = key_canary_store(&superblock.geometry);
-    let existing = storage_task({
-        let loading = volume.clone();
-        move || canary_ab.load::<KeyCanary>(loading.backing().as_ref())
-    })
-    .await??;
-
-    if let Some(canary) = existing {
-        if canary.volume_uuid != superblock.volume_uuid {
-            return Err(AttachError::KeyMismatch(
-                "canary belongs to a different volume".to_string(),
-            ));
-        }
-        // SPEC §27 fixes the index; only establishment below writes one.
-        if canary.unit_index != CANARY_UNIT_INDEX {
-            return Err(AttachError::KeyMismatch(format!(
-                "canary names unit index {:#x}, not the reserved unit index {CANARY_UNIT_INDEX:#x}",
-                canary.unit_index
-            )));
-        }
-        let plain = decrypt_probe(
-            provider,
-            context,
-            CiphertextUnit {
-                unit_index: canary.unit_index,
-                data: canary.ciphertext.clone(),
-            },
-        )
-        .await?;
-        if plain.expose() != expected.as_slice() {
-            return Err(AttachError::KeyMismatch(
-                "canary decrypted to unexpected plaintext (wrong key or provider)".to_string(),
-            ));
-        }
-        // A failed first publication can leave a valid canary only in the
-        // page cache. Verification proves the key, not durability: restore
-        // both copies and their dirents before accepting data that needs
-        // this canary to reopen after a power loss (BUG-085). Keep this
-        // after the identity/plaintext checks so a wrong key cannot publish.
-        persist_key_canary(volume, canary).await?;
-        return Ok(());
-    }
-
-    if !volume.is_pristine() {
-        if !provider_has_integrity {
-            return Err(AttachError::MissingCanary(
-                "the provider offers no integrity, so existing ciphertext cannot prove the key; \
-                 attach with the integrity-capable provider the volume was written with"
-                    .to_string(),
-            ));
-        }
-        let probing = volume.clone();
-        let Some((unit, data)) = storage_task(move || probing.first_ciphertext_unit()).await??
-        else {
-            return Err(AttachError::MissingCanary(
-                "volume has history but no readable ciphertext to probe".to_string(),
-            ));
-        };
-        // Authenticated decrypt of real data is the proof; the plaintext is
-        // discarded (dropped as a SecretBuffer).
-        let _ = decrypt_probe(
-            provider,
-            context,
-            CiphertextUnit {
-                unit_index: unit,
-                data,
-            },
-        )
-        .await?;
-    }
-
-    // Establish: encrypt the fixed plaintext at the reserved index and make
-    // both copies plus their dirents durable before the volume is exposed.
-    let cts = provider
-        .encrypt_batch(
-            context,
-            &[PlaintextUnit {
-                unit_index: CANARY_UNIT_INDEX,
-                data: SecretBuffer::from_slice(&expected),
-            }],
-        )
-        .await?;
-    let ct = cts.into_iter().next().ok_or_else(|| {
-        AttachError::Crypto(CryptoError::Contract(
-            "canary encrypt returned no item".to_string(),
-        ))
-    })?;
-    // Verify the freshly-written canary decrypts back to its known plaintext at
-    // the reserved index *before* publishing it. The self-test exercises unit
-    // indices 0..2, never this large reserved index, so a provider that
-    // mishandles it (or a wrong key routing) would otherwise persist an
-    // unverifiable canary that only surfaces as a key mismatch on the next
-    // attach (FUP-010). The daemon separately verifies every remote endpoint
-    // against this same persisted canary before it can serve volume I/O.
-    let decrypted = decrypt_probe(
-        provider,
-        context,
-        CiphertextUnit {
-            unit_index: CANARY_UNIT_INDEX,
-            data: ct.data.clone(),
-        },
-    )
-    .await?;
-    if decrypted.expose() != expected.as_slice() {
-        return Err(AttachError::KeyMismatch(
-            "the freshly written key canary did not decrypt back to its known plaintext at the \
-             reserved index; refusing to publish an unverifiable canary"
-                .to_string(),
-        ));
-    }
-    let record = KeyCanary {
-        generation: 0,
-        volume_uuid: superblock.volume_uuid,
-        unit_index: CANARY_UNIT_INDEX,
-        ciphertext: ct.data,
-    };
-    persist_key_canary(volume, record).await
-}
-
-/// Retain the volume lock with the blocking operation even if its async
-/// caller is cancelled during metadata publication.
-async fn persist_key_canary(volume: Arc<Volume>, mut record: KeyCanary) -> Result<(), AttachError> {
-    storage_task(move || {
-        let backing = volume.backing();
-        let ab = key_canary_store(&volume.superblock().geometry);
-        ab.store(backing.as_ref(), &mut record)?;
-        ab.store(backing.as_ref(), &mut record)?;
-        backing.sync_dir("")?;
-        Ok::<_, AttachError>(())
-    })
-    .await?
-}
-
-/// Decrypt one unit for verification, classifying failures: integrity,
-/// request, provider-fatal and contract errors mean the key/provider does
-/// not match; transport-class errors are reported as themselves.
-async fn decrypt_probe(
-    provider: &CheckedProvider,
-    context: &CryptoContext,
-    unit: CiphertextUnit,
-) -> Result<SecretBuffer, AttachError> {
-    match provider.decrypt_batch(context, &[unit]).await {
-        Ok(mut pts) => Ok(pts.remove(0).data),
-        Err(e)
-            if matches!(
-                e.class(),
-                ErrorClass::Retryable | ErrorClass::Throttled | ErrorClass::EndpointFatal
-            ) =>
-        {
-            Err(AttachError::Crypto(e))
-        }
-        Err(e) => Err(AttachError::KeyMismatch(e.to_string())),
-    }
-}
-
-/// Last coherent volume metadata observation. No backing operations occur
-/// while constructing or publishing it.
-#[derive(Clone)]
-struct VolumeSnapshot {
-    at: Duration,
-    state: EngineState,
-    durable_sequence: u64,
-    appended_sequence: u64,
-    checkpoint_sequence: u64,
-    checkpoint_lag_bytes: u64,
-    journal_segments: usize,
-    journal_pending_bytes: u64,
-    journal_total_bytes: u64,
-    journal_sync_failures_total: u64,
-    journal_writeback_uncertain: bool,
-    overlay_units: usize,
-    overlay_bytes: u64,
-}
-
-impl VolumeSnapshot {
-    fn new(volume: &Volume, state: EngineState, at: Duration) -> Self {
-        Self {
-            at,
-            state,
-            durable_sequence: volume.journal_durable_sequence(),
-            appended_sequence: volume.journal_appended_sequence(),
-            checkpoint_sequence: volume.checkpoint_sequence(),
-            checkpoint_lag_bytes: volume.checkpoint_lag_bytes(),
-            journal_segments: volume.journal_segment_count(),
-            journal_pending_bytes: volume.journal_pending_bytes(),
-            journal_total_bytes: volume.journal_total_bytes(),
-            journal_sync_failures_total: volume.journal_sync_failures(),
-            journal_writeback_uncertain: volume.journal_writeback_uncertain(),
-            overlay_units: volume.overlay_len(),
-            overlay_bytes: volume.overlay_bytes(),
-        }
-    }
-}
-
-/// Instantaneous occupancy used by the benchmark's resource sampler.
-#[derive(Debug, Clone, Copy)]
-pub struct ResourceUsage {
-    pub active_callbacks: u64,
-    pub plaintext_bytes_in_flight: u64,
-    pub overlay_bytes: u64,
-    pub journal_pending_bytes: u64,
-}
-
-/// An observation for status/metrics, which must remain usable during stalls.
-#[derive(Debug, Clone)]
-pub struct MonitoringSnapshot {
-    /// Volume fields use the observation described by `volume_busy` and
-    /// `volume_snapshot_age`; admission and latency counters are sampled now.
-    /// Use `cache` for cache fields: `stats` has placeholders if unavailable.
-    pub stats: EngineStats,
-    pub volume_busy: bool,
-    pub volume_snapshot_age: Duration,
-    /// `None` while a cache insertion, eviction or resize owns its lock.
-    pub cache: Option<maki_cache::CacheStats>,
-    /// `None` before a storage operation has completed a free-space query.
-    /// An available sample can still report unknown free bytes.
-    pub backing_space_age: Option<Duration>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct EngineStats {
-    /// Occupied admission slots, including extra parallel batches and
-    /// storage retaining its permit after callback cancellation (legacy
-    /// SPEC §40 `maki_active_callbacks`).
-    pub active_callbacks: u64,
-    /// Same resource count as `active_callbacks`, named explicitly.
-    pub admission_slots: u64,
-    /// Public callbacks still waiting or executing, before admission as
-    /// well as after it. Internal batches/chunks do not increment this.
-    pub active_requests: u64,
-    pub requests_success_total: u64,
-    pub requests_error_total: u64,
-    pub requests_cancelled_total: u64,
-    /// Plaintext bytes currently charged against the admission budget
-    /// (`maki_plaintext_bytes`).
-    pub plaintext_bytes_in_flight: u64,
-    /// Successful FLUSH barriers (`maki_flush_seconds`).
-    pub flush_latency: LatencySnapshot,
-    /// Successful FUA syncs (`maki_fua_seconds`).
-    pub fua_latency: LatencySnapshot,
-    /// Full callback latencies, including validation and resource waits;
-    /// successful, failed and cancelled callbacks all contribute.
-    pub request_latency: LatencySnapshot,
-    pub read_request_latency: LatencySnapshot,
-    pub write_request_latency: LatencySnapshot,
-    pub trim_request_latency: LatencySnapshot,
-    pub flush_request_latency: LatencySnapshot,
-    /// Complete write/trim callbacks submitted with FUA, regardless of
-    /// outcome. Separate from successful storage-only `fua_latency`.
-    pub fua_request_latency: LatencySnapshot,
-    /// Explicit journal FLUSH/FUA/admission barriers, including failures;
-    /// automatic segment-roll syncs are inside the broader request latency.
-    pub journal_sync_latency: LatencySnapshot,
-    pub durable_sequence: u64,
-    pub appended_sequence: u64,
-    pub checkpoint_sequence: u64,
-    /// Durable journal record bytes newer than the published checkpoint.
-    pub checkpoint_lag_bytes: u64,
-    pub journal_segments: usize,
-    /// Appended but not yet fdatasync'd bytes.
-    pub journal_pending_bytes: u64,
-    /// Every journal segment on disk.
-    pub journal_total_bytes: u64,
-    /// Journal barriers that failed since attach (F01), at any step: tail
-    /// truncation, rewrite, sync or proof publication.
-    pub journal_sync_failures_total: u64,
-    /// A failed journal barrier (or a torn tail that could not be truncated)
-    /// has not been followed by a successful barrier yet: FLUSH and FUA are
-    /// failing until it is.
-    pub journal_writeback_uncertain: bool,
-    pub overlay_units: usize,
-    pub overlay_bytes: u64,
-    pub cache_hits: u64,
-    pub cache_misses: u64,
-    pub cache_bytes: u64,
-    pub cache_entries: usize,
-    /// `None` when the backing cannot report free space.
-    pub backing_free_bytes: Option<u64>,
-    pub checkpoints_total: u64,
-    pub checkpoint_failures_total: u64,
-    /// The error of the last free-space query, `None` once a query answers.
-    pub backing_free_space_error: Option<String>,
-    /// Writes and trims refused with ENOSPC because free space does not
-    /// cover the emergency reserve, checkpoint headroom and append (or that
-    /// sum overflows).
-    pub write_refusals_reserve_total: u64,
-    /// ... because the emergency reserve is enabled and free space is
-    /// unknown (no reading, or a failed query).
-    pub write_refusals_space_unknown_total: u64,
-    /// ... because the journal hard limit cannot be reclaimed below.
-    pub write_refusals_journal_limit_total: u64,
-    /// ... because the overlay bound cannot be reclaimed below.
-    pub write_refusals_overlay_limit_total: u64,
-    /// Checkpoints a write or trim ran inline at the journal or overlay
-    /// bound before appending.
-    pub inline_reclaims_total: u64,
-    /// Times a write or trim waited behind another one's inline reclaim.
-    pub reclaim_queue_waits_total: u64,
-    pub state: EngineState,
-}
-
-/// Admission counters behind [`EngineStats`]'s refusal and reclaim totals.
-#[derive(Debug, Default)]
-struct AdmissionCounters {
-    reserve: AtomicU64,
-    space_unknown: AtomicU64,
-    journal_limit: AtomicU64,
-    overlay_limit: AtomicU64,
-    inline_reclaims: AtomicU64,
-    reclaim_queue_waits: AtomicU64,
 }
 
 /// Key a decryption's plaintexts by unit, checking the provider contract
@@ -3211,213 +1831,5 @@ mod collect_plaintexts_tests {
             vec![vec![pt(3)]],
             32
         )));
-    }
-}
-
-#[cfg(test)]
-mod latency_tests {
-    use super::*;
-    #[test]
-    fn concurrent_snapshots_describe_one_set_of_observations() {
-        let series = LatencyStats::default();
-        let start = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                start.wait();
-                for _ in 0..100_000 {
-                    series.record(Duration::from_millis(1));
-                }
-            });
-            start.wait();
-            loop {
-                let sample = series.snapshot();
-                assert_eq!((sample.seconds_sum * 1000.).round() as u64, sample.count);
-                if sample.count > 0 {
-                    assert_eq!(sample.seconds_max, 0.001);
-                }
-                if writer.is_finished() {
-                    break;
-                }
-            }
-            writer.join().unwrap();
-        });
-        assert_eq!(series.snapshot().count, 100_000);
-    }
-}
-
-#[cfg(test)]
-mod reclaim_gate_tests {
-    use super::*;
-    use maki_format::{init, superblock::Superblock};
-    use maki_test_support::{CrashableBacking, FakeCryptoProvider};
-
-    const UNIT: u64 = 1024;
-    /// Bounds a hang, not a timing assertion: every awaited step finishes
-    /// at once unless a write waits for a ticket the test holds.
-    const HANG: Duration = Duration::from_secs(10);
-
-    async fn engine(max_overlay_entries: u64) -> Engine {
-        let backing = Arc::new(CrashableBacking::new());
-        init::create_volume(
-            backing.as_ref(),
-            Superblock {
-                generation: 0,
-                volume_uuid: uuid::Uuid::from_u128(0x6A7E),
-                provider_type: "fake".into(),
-                crypto_compatibility_id: "test-profile-v1".into(),
-                key_identity: "k".into(),
-                geometry: Geometry::compute(
-                    512,
-                    UNIT as u32,
-                    512,
-                    UNIT as u32 + 8,
-                    64 * UNIT,
-                    8 * UNIT,
-                )
-                .unwrap(),
-                format_version: 1,
-                created_unix: 0,
-            },
-        )
-        .unwrap();
-        let engine = Engine::attach(
-            backing,
-            Arc::new(FakeCryptoProvider::new(UNIT as u32)),
-            EngineOptions {
-                limits: EngineLimits {
-                    max_active_callbacks: 64,
-                    max_plaintext_bytes: 1 << 20,
-                    max_request_bytes: 8 * UNIT,
-                    max_overlay_bytes: 0,
-                    max_overlay_entries,
-                },
-                checkpoint: CheckpointPolicy {
-                    emergency_reserve_bytes: 0,
-                    low_space_checkpoint_bytes: 0,
-                    interval: Duration::from_secs(3600),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        // Only inline reclaim may checkpoint.
-        engine.stop_checkpoint_worker().await;
-        engine
-    }
-
-    /// A ticket holding the gate, as a write has it between taking the gate
-    /// and appending; the gate's waiters count from here.
-    async fn hold_gate(engine: &Engine, reclaiming: bool) -> ReclaimTicket {
-        let _volume = engine.inner.write_volume().await.unwrap();
-        let mut ticket = ReclaimTicket::join(&engine.inner);
-        if reclaiming {
-            ticket.mark_reclaiming();
-        }
-        assert!(ticket.try_enter());
-        ticket
-    }
-
-    /// Wait until one more write than the holder waits for the gate: its
-    /// `lock_owned` future keeps a clone of the gate.
-    async fn until_a_write_waits_for_the_gate(engine: &Engine) {
-        tokio::time::timeout(HANG, async {
-            while Arc::strong_count(&engine.inner.reclaim_gate) < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("no write waited for the gate");
-    }
-
-    /// A write that only queued behind a reclaim (a follower) and now holds
-    /// the gate on its way to append reclaims nothing: a write within every
-    /// bound appends without waiting for it, so the queue does not sustain
-    /// itself among closed-loop writers after the reclaim ended.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_write_within_its_bounds_does_not_queue_behind_a_follower() {
-        let engine = engine(0).await;
-        let follower = hold_gate(&engine, false).await;
-        tokio::time::timeout(HANG, engine.write(0, &[7; UNIT as usize], false))
-            .await
-            .expect("a write within its bounds queued behind a follower")
-            .unwrap();
-        drop(follower);
-        assert_eq!(
-            engine.read(0, UNIT as usize).await.unwrap(),
-            vec![7; UNIT as usize]
-        );
-        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
-    }
-
-    /// The space a reclaim frees stays its own: while a write over a bound
-    /// holds the gate, every other write queues behind it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_write_queues_behind_a_reclaiming_write() {
-        let engine = engine(0).await;
-        let reclaimer = hold_gate(&engine, true).await;
-        let write = tokio::spawn({
-            let engine = engine.clone();
-            async move { engine.write(0, &[7; UNIT as usize], false).await }
-        });
-        until_a_write_waits_for_the_gate(&engine).await;
-        assert!(!write.is_finished(), "a write appended past a reclaim");
-        drop(reclaimer);
-        tokio::time::timeout(HANG, write)
-            .await
-            .expect("the queued write did not resume")
-            .unwrap()
-            .unwrap();
-        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
-    }
-
-    /// A write over a bound that finds the gate taken by a follower waits for
-    /// it as a reclaimer, so later writes queue behind it, and leaves the
-    /// count once it has reclaimed and appended.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_write_over_a_bound_waits_for_the_gate_as_a_reclaimer() {
-        let engine = engine(2).await;
-        engine
-            .write(0, &[1; 2 * UNIT as usize], false)
-            .await
-            .unwrap();
-        let follower = hold_gate(&engine, false).await;
-        let over = tokio::spawn({
-            let engine = engine.clone();
-            async move { engine.write(2 * UNIT, &[3; UNIT as usize], false).await }
-        });
-        until_a_write_waits_for_the_gate(&engine).await;
-        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 1);
-        let behind = tokio::spawn({
-            let engine = engine.clone();
-            async move { engine.write(0, &[2; UNIT as usize], false).await }
-        });
-        tokio::time::timeout(HANG, async {
-            while Arc::strong_count(&engine.inner.reclaim_gate) < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a write did not queue behind a waiting reclaimer");
-        assert!(!behind.is_finished() && !over.is_finished());
-        drop(follower);
-        for write in [over, behind] {
-            tokio::time::timeout(HANG, write)
-                .await
-                .expect("a queued write did not resume")
-                .unwrap()
-                .unwrap();
-        }
-        assert_eq!(engine.inner.reclaimers.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            engine.read(0, 3 * UNIT as usize).await.unwrap(),
-            [
-                vec![2; UNIT as usize],
-                vec![1; UNIT as usize],
-                vec![3; UNIT as usize]
-            ]
-            .concat()
-        );
     }
 }
