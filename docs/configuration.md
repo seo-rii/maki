@@ -255,9 +255,14 @@ schema parse errors report only `invalid TOML or configuration schema`, with
 line and column when available. Their Display and Debug output omit the source
 text, values, unknown field names and the parser's free-form message; inspect
 the configuration locally at the reported location to diagnose the problem.
-Semantic validation errors can name a known field or endpoint. Endpoint URLs
-are shown as `scheme://host[:port]` without userinfo, path or query; HTTP
-operation paths, credential names and credential templates are never shown.
+Semantic validation errors can name a known field or endpoint. An error about
+a credential reference, a header or metadata entry or an HTTP response mapping
+names the key or section it is in, such as `crypto.key`,
+`[crypto.http.encrypt.headers]`, `[crypto.grpc.tls] client_key` or
+`[crypto.http.decrypt.response]`. Endpoint URLs are shown as
+`scheme://host[:port]` without userinfo, path or query; HTTP operation paths,
+header and metadata names and values, credential names and credential
+templates are never shown.
 Beyond schema, geometry, and secret-literal checks validation rejects:
 
 - any zero count or byte limit under `[limits]`, `[crypto.batch]`,
@@ -267,9 +272,19 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   negative `retry_ratio`, a `minimum_probe_rate` outside `(0, 1000]/s` or whose reciprocal cannot
   be represented by `Duration`, an
   `initial_delay` above `max_delay`, an `open_initial` above `open_max`, batch
-  targets above their maxima, or a `crypto.batch.max_bytes` smaller than one
-  provider plaintext unit (`volume.crypto_unit_size +
-  crypto.random_prefix_bytes`);
+  targets above their maxima;
+- for a remote provider, a batch that its budgets cannot hold: a
+  `crypto.batch.max_bytes` smaller than one provider plaintext unit
+  (`volume.crypto_unit_size + crypto.random_prefix_bytes`), a
+  `limits.max_pending_crypto_items` below `crypto.batch.max_items`, a
+  `limits.max_pending_crypto_bytes` below `crypto.batch.max_bytes`, and a
+  `limits.max_ciphertext_bytes`, `max_crypto_inflight_bytes` or
+  `max_inflight_bytes_per_endpoint` below the largest ciphertext batch: its
+  units (at most `crypto.batch.max_items`, one for a `remote-http` mapping
+  without `items_path`, and no more than fit `crypto.batch.max_bytes`) times
+  `max_ciphertext_size`. A local provider is called directly, without the
+  batch scheduler or the endpoint dispatcher, so these settings do not apply
+  to it and its unit may exceed them;
 - a retry strategy other than `exponential-full-jitter`, a
   `capabilities.mode` other than `declared`, `availability_policy = "bounded-error"` without a
   positive `max_operation_time`, and a `security.memory_lock_mode` outside
@@ -332,6 +347,15 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   escapes), as HTTP/2 requires of the `:path` it is sent as. A `#` fragment
   (never sent), a space or other character that needs escaping, and `*` or
   a bare `?query` (no method) are refused. Errors never quote the path;
+- an HTTP operation `path` that the provider would not send as written
+  (validation and the provider apply one rule): it must start with `/` and
+  contain only the characters a gRPC path may, and none of its segments
+  before the query may be `.` or `..` (also spelled with `%2e`), which the
+  URL parser removes; a `'` in its query, which the parser sends as `%27`, is
+  refused too. A space, a tab, a `\` (which the parser reads as `/`) and any
+  other character that needs escaping are refused, `%XX` escapes are sent as
+  written, and a `#` fragment is accepted and not sent. Errors never quote
+  the path;
 - a declared `capabilities.context_binding` whose context does not reach
   the provider: each of `volume_id`, `compatibility_id` and `format_version`
   must be a source in the JSON `fields`, or in `item_fields` of a batch
@@ -558,6 +582,14 @@ Responses can be single-item or batched. For JSON responses, a configured
 index, relative to the whole single-item response or each batch element. Missing,
 wrong, or non-integer echoes are provider contract errors. Single-item mappings
 may omit this setting; batch mappings require it. Raw responses remain unchanged.
+Keys that the selected `type` or layout never reads are accepted with a
+warning that names the section and the keys, which `maki volume create` and
+`maki check` print and attach logs: `fields`, `items_path` or `item_fields`
+on a `type = "raw"` body, which sends the payload alone; `data_path`,
+`encoding`, `items_path` or `item_index_path` on a `type = "raw"` response,
+whose whole body is the payload (no unit echo is checked); and a response
+`items_path` when the body has none, since each request then carries one
+unit.
 The response-size limit includes the configured echo and JSON wrappers. Missing,
 duplicate, reordered, oversized, or partial batch responses are provider contract
 errors. Response bodies are read under a hard size limit.
@@ -1442,7 +1474,9 @@ item, so a request of eight items counts as eight),
 `limits.max_pending_crypto_bytes` bounds queued plaintext (encrypt lane) and
 `limits.max_ciphertext_bytes` bounds queued ciphertext (decrypt lane); a full
 queue applies backpressure. Local providers are called directly, since
-coalescing an in-process cipher only adds latency. `maki status` reports the
+coalescing an in-process cipher only adds latency: `[crypto.batch]`, the
+pending bounds and the in-flight limits apply to remote providers only, and
+validation holds only those to the batch. `maki status` reports the
 scheduler under `crypto`, and metrics expose `maki_crypto_pending_items`,
 `maki_crypto_pending_bytes` (both lanes; `maki_submission_queue_*` are their
 aliases), the decrypt lane's queued ciphertext as `maki_ciphertext_bytes`, and
@@ -1684,7 +1718,7 @@ described at the top of this guide.
 | `target_items` | integer | `64` | A batch is dispatched once it holds this many items; at most `max_items` |
 | `target_bytes` | byte size | `"256KiB"` | Or this many bytes; at most `max_bytes` |
 | `max_items` | integer | `128` | Items per provider call |
-| `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit |
+| `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit for a remote provider |
 | `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)); above 1 s draws a warning with a remote provider |
 
 ### `[crypto.retry]`

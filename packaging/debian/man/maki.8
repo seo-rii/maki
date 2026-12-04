@@ -79,6 +79,10 @@ A
 .B volume.device_block_size
 above 4096: the kernel NBD device is served only on a host whose page size is
 at least that size, and the setting is fixed at creation.
+It also names HTTP mapping keys that an operation's type or layout never
+reads, such as an
+.B item_index_path
+on a raw response, whose unit echo is then not checked.
 .PP
 .BR "volume inspect" " and " check
 first ask, on Linux, whether the user running them may write the backing

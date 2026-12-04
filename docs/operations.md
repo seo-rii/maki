@@ -278,6 +278,8 @@ too and attach logs, each naming its key: an HTTP provider `timeout` under
 transport `timeout` above 60 s, a remote provider's `crypto.batch.max_wait`
 above 1 s, and a `crypto.max_operation_time` that the `stall` policy does not
 apply ([configuration](configuration.md#crypto)).
+It also reports HTTP mapping keys that an operation never reads, such as an
+`item_index_path` on a raw response whose unit echo is then not checked.
 `maki-check <root>` reads no configuration and compares none. `maki volume
 inspect` reports what the volume stores and does not compare the geometry or crypto identity with the
 configuration; like the check, it stops on a protected backing whose

@@ -167,6 +167,14 @@ impl VolumeConfig {
             .saturating_add(encoded)
             .saturating_add(2);
         if let Some(index_path) = response.item_index_path.as_deref() {
+            // A batch element without data_path is the payload string
+            // itself, which has no field for the echo.
+            if response.data_path.is_none() {
+                return Err(invalid(
+                    "item_index_path requires data_path: the payload and the unit echo each \
+                     need a field of their own in every item",
+                ));
+            }
             // These must address separate leaves; otherwise a JSON element
             // cannot contain both a string payload and a numeric echo.
             if data_path.is_empty()
