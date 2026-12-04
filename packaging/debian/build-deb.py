@@ -157,6 +157,11 @@ def create_tree(package_root, args, epoch):
     staged = package_root.parent / "release"
     for source_name in RELEASE_FILES:
         install_file(args.release_dir / source_name, staged / source_name, 0o755)
+    if args.architecture in common.DEBIAN_32_BIT_ARCHITECTURES:
+        fail(
+            f"Debian architecture {args.architecture!r} is 32-bit: Maki builds only for "
+            "64-bit targets, whose off_t addresses volume files past 2 GiB"
+        )
     if args.architecture not in common.ELF_ARCHITECTURES:
         fail(
             f"unknown Debian architecture {args.architecture!r}: add its ELF machine "

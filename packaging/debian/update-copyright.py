@@ -12,8 +12,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("maki", "maki-attach", "maki-check", "maki-nbdkit")
 TARGETS = (
-    "x86_64-unknown-linux-gnu", "i686-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
-    "armv7-unknown-linux-gnueabihf", "arm-unknown-linux-gnueabi", "powerpc64le-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "powerpc64le-unknown-linux-gnu",
     "s390x-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu", "mips64el-unknown-linux-gnuabi64",
     "loongarch64-unknown-linux-gnu",
 )
