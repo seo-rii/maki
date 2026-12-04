@@ -344,7 +344,8 @@ environment string, which is then erased (the environment block itself is
 outside the daemon's control and is a development-only source).
 `maki_crypto::secret::unguarded_wraps()` counts buffers that were wrapped
 after the fact; `review_r4_guarded_buffers.rs` requires it to stay constant
-through encryption, decryption and key loading.
+through encryption, decryption, key loading and the attach self-test and
+conformance suite, which build their probe units in guarded buffers too.
 
 The cipher objects holding the expanded AES key schedules (`Aes256GcmSiv`,
 the XTS pair of `Aes256` instances) live in a `maki_crypto::SecretBox`: a heap
