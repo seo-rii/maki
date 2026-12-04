@@ -1121,8 +1121,8 @@ impl VolumeConfig {
     /// A `bounded-error` `max_operation_time` not longer than the active
     /// transport's `timeout` (twice it for a retry-safe WebSocket provider)
     /// with two or more endpoints: a call to an endpoint that never answers
-    /// is abandoned at the deadline before its transport fails it, so the
-    /// endpoint is never charged a failure or failed over from.
+    /// may still be in flight at the deadline. That call records no failure
+    /// and has no time left for failover.
     ///
     /// A remote transport `timeout` above [`LONG_TRANSPORT_TIMEOUT`], or a
     /// remote provider's `crypto.batch.max_wait` above [`LONG_BATCH_WAIT`]:
@@ -1300,10 +1300,9 @@ impl VolumeConfig {
             format!(
                 "[crypto] max_operation_time is {max:?}, not longer than {named} ({bound:?}): \
                  under availability_policy = \"bounded-error\" a call to an endpoint that never \
-                 answers is abandoned at the deadline before the transport fails it, so the \
-                 endpoint is charged no failure, its circuit breaker never opens and later \
-                 operations keep being sent to it instead of failing over to another endpoint; \
-                 set max_operation_time above {bound:?}"
+                 answers may still be in flight at the deadline. An abandoned call records no \
+                 circuit-breaker failure and leaves no time to try another endpoint. Set \
+                 max_operation_time above {bound:?}"
             )
         })
     }

@@ -280,7 +280,7 @@ transport `timeout` above 60 s, a remote provider's `crypto.batch.max_wait`
 above 1 s, a `crypto.max_operation_time` that the `stall` policy does not
 apply, and, with `bounded-error` and two or more endpoints, one not longer
 than the transport `timeout` (twice it for a `retry_safe` WebSocket provider),
-which never lets an endpoint that stops answering be failed over from
+which can leave an unanswered call no time to fail over
 ([configuration](configuration.md#crypto)).
 It also reports HTTP mapping keys that an operation never reads, such as an
 `item_index_path` on a raw response whose unit echo is then not checked.

@@ -177,10 +177,9 @@ fn deadline_warning(max: &str, bound: &str, timeout: &str) -> String {
     let bound = bound.parse::<MakiDuration>().unwrap().0;
     format!(
         "[crypto] max_operation_time is {max:?}, not longer than {timeout} ({bound:?}): under \
-         availability_policy = \"bounded-error\" a call to an endpoint that never answers is \
-         abandoned at the deadline before the transport fails it, so the endpoint is charged no \
-         failure, its circuit breaker never opens and later operations keep being sent to it \
-         instead of failing over to another endpoint; set max_operation_time above {bound:?}"
+         availability_policy = \"bounded-error\" a call to an endpoint that never answers may \
+         still be in flight at the deadline. An abandoned call records no circuit-breaker failure \
+         and leaves no time to try another endpoint. Set max_operation_time above {bound:?}"
     )
 }
 
@@ -210,7 +209,7 @@ fn two_endpoints(provider: &str, max: &str, timeout: &str, retry_safe: bool) -> 
 }
 
 #[test]
-fn a_deadline_that_never_lets_the_transport_fail_an_unanswered_call_is_reported() {
+fn a_deadline_that_can_interrupt_an_unanswered_call_is_reported() {
     for (provider, section) in [
         ("remote-http", "http"),
         ("remote-websocket", "websocket"),

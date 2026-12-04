@@ -877,9 +877,10 @@ answers into a circuit-breaker failure and a failover. So with two or more
 endpoints, set `max_operation_time` above the transport `timeout` (above twice
 it for a `retry_safe` WebSocket provider, whose call may be sent once more on
 a new connection with a timeout of its own), with room for the batch wait and
-the queueing the deadline also covers; at or below it, an endpoint that stops
-answering fails every operation sent to it at the deadline, its breaker stays
-closed and it keeps being chosen while a healthy peer sits idle. Such a
+the queueing the deadline also covers. A deadline between one and two WebSocket
+timeouts can allow the first attempt to time out, but can interrupt a call
+that resends after losing a reused connection. A call still waiting at the
+deadline leaves no time to try a healthy peer. Such a
 configuration is accepted with a warning that names both values. Under
 `stall`, the default, `max_operation_time` is not applied: provider calls are
 retried without a deadline, and a configuration that sets it draws a warning
@@ -1746,7 +1747,7 @@ described at the top of this guide.
 | `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
 | `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
 | `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |
-| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning. With `bounded-error` and two or more endpoints, not longer than the transport `timeout` (twice it for a `retry_safe` WebSocket provider) draws a warning: an endpoint that never answers is then never failed over from |
+| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning. With `bounded-error` and two or more endpoints, not longer than the transport `timeout` (twice it for a `retry_safe` WebSocket provider) draws a warning: the deadline can cut off a call before failover |
 | `key` | credential reference | unset | The local providers' key, required by them ([credentials](#credentials-and-secrets)); its `name` is fixed at creation |
 | `capabilities` | table | required | |
 | `http` | table | unset | Required by `remote-http` |
