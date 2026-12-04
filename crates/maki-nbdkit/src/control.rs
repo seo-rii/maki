@@ -240,6 +240,9 @@ impl ControlBackend for EngineControlBackend {
             "backing_free_space_error": stats.backing_free_space_error,
             "checkpoints_total": stats.checkpoints_total,
             "checkpoint_failures_total": stats.checkpoint_failures_total,
+            // Panics caught at the plugin's boundaries (engine calls, nbdkit
+            // callbacks): each failed one request or callback with EIO.
+            "panics_caught_total": crate::panic_report::caught_total(),
             "security": crate::security::posture_json(),
             "crypto": self.crypto_json(),
         })
@@ -334,6 +337,7 @@ impl ControlBackend for EngineControlBackend {
             "maki_crypto_batches_total": self.crypto_stats.as_ref().map(|s| s.batches_total()).unwrap_or(0),
             "maki_crypto_coalesced_batches_total": self.crypto_stats.as_ref().map(|s| s.coalesced_batches_total()).unwrap_or(0),
             "maki_secret_buffer_lock_failures_total": maki_crypto::secret::page_lock_failures(),
+            "maki_panics_caught_total": crate::panic_report::caught_total(),
         });
         if let (Some(into), Value::Object(from)) = (doc.as_object_mut(), spec) {
             into.extend(from);

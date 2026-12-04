@@ -82,6 +82,10 @@ Rules the test infrastructure imposes:
   (`drop` + `recover`, page cache survives) from a power loss (`crash*`), and
   start each process of the code under test on `backing.process()`, which a
   power loss kills.
+- A test that must hold back or fail a file operation wraps its backing in
+  `maki_test_support::intercept::InterceptBacking`, which forwards every
+  trait method, rather than a forwarding wrapper of its own, which silently
+  takes the trait defaults for the methods it does not forward.
 - Debug builds run `check_invariants()` after every mutation; a sanitizer
   panic is a real bug, not flakiness.
 
