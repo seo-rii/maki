@@ -108,7 +108,7 @@ fn response_value_strings_are_wiped_when_the_response_is_dropped() {
 }
 
 #[test]
-fn malformed_json_wipes_strings_and_keys_created_before_the_error() {
+fn malformed_json_wipes_strings_created_before_the_error() {
     let secret = "Q".repeat(SECRET_LEN);
     let wires = [
         (
@@ -119,8 +119,6 @@ fn malformed_json_wipes_strings_and_keys_created_before_the_error() {
             format!("{{\"items\":[{{\"data\":\"{secret}\"}},"),
             SECRET_LEN,
         ),
-        // The key is already owned when parsing its value fails.
-        ("{\"error\":".into(), "error".len()),
     ];
     for (wire, size) in wires {
         let watch = Watch::plain_sizes([size, 0]);
@@ -130,6 +128,43 @@ fn malformed_json_wipes_strings_and_keys_created_before_the_error() {
         assert_eq!(inspection.allocated, 1);
         assert_eq!(inspection.freed, 1);
         assert!(inspection.all_zero, "partial JSON survived: {inspection:?}");
+    }
+}
+
+/// The keys the response handling reads are protocol constants: they are
+/// matched where they lie in the guarded frame and never copied, neither into
+/// a complete tree nor before a malformed value fails the parse.
+#[test]
+fn read_keys_are_never_copied() {
+    let wires = [
+        (
+            r#"{"id":1,"error":{"class":"x","reason":"y"}}"#,
+            ["id", "reason"],
+        ),
+        (
+            r#"{"error":{"class":"x","reason":"y"}}"#,
+            ["error", "class"],
+        ),
+        (
+            r#"{"id":1,"items":[{"unit":0,"data":"AAAAAAAA"}]}"#,
+            ["unit", "items"],
+        ),
+        (
+            r#"{"id":1,"items":[{"unit":0,"data":"AAAAAAAA","data":"AAAAAAAA"}]}"#,
+            ["data", "items"],
+        ),
+        (r#"{"error":"#, ["error", "error"]),
+        (r#"{"id":1,"items":[{"unit":"#, ["unit", "items"]),
+    ];
+    for (wire, keys) in wires {
+        let watch = Watch::plain_sizes(keys.map(str::len));
+        let result = response::parse(wire, 1);
+        drop(result);
+        let inspection = watch.finish();
+        assert_eq!(
+            inspection.allocated, 0,
+            "a read key was copied from {wire}: {inspection:?}"
+        );
     }
 }
 

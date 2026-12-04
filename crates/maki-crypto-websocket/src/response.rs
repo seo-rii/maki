@@ -10,8 +10,6 @@
 //! copied. A frame therefore costs memory in proportion to what is read from
 //! it, not to its node count, which `max_frame_bytes` alone does not bound.
 
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
 use std::fmt;
 
 use maki_crypto::SecretBuffer;
@@ -26,7 +24,7 @@ impl Frame {
         self.0.expose()
     }
 
-    // The returned tree owns its strings and keys. Consuming the source owner
+    // The returned tree owns its strings. Consuming the source owner
     // releases it before routing, payload decoding or a parse error reaches
     // the caller, rather than retaining both representations in the reader.
     /// Keep at most `items` response items; later ones are only counted.
@@ -89,32 +87,6 @@ impl fmt::Debug for SecretString {
     }
 }
 
-impl Borrow<str> for SecretString {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl PartialEq for SecretString {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Eq for SecretString {}
-
-impl PartialOrd for SecretString {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SecretString {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-
 const ID: u8 = 1;
 const ERROR: u8 = 2;
 const CLASS: u8 = 4;
@@ -139,29 +111,47 @@ enum Shape {
 }
 
 impl Shape {
-    /// The shape of the member `key` of an object read as `self`, and the
-    /// probe-envelope field it is, or `None` when nothing reads that member.
-    fn member(self, key: &str) -> Option<(Self, u8)> {
-        match (self, key) {
-            (Self::Response { .. }, "id") => Some((Self::Number, ID)),
-            (Self::Response { .. }, "error") => Some((Self::Error, ERROR)),
-            (Self::Response { items }, "items") => Some((Self::Items(items), 0)),
-            (Self::Error, "class") => Some((Self::String, CLASS)),
-            (Self::Error, "reason") => Some((Self::String, REASON)),
-            (Self::Item, "unit") => Some((Self::Number, 0)),
-            (Self::Item, "data") => Some((Self::String, 0)),
+    /// The members the response handling reads in an object read as `self`,
+    /// by field index, or `None` when `self` is not an object.
+    fn fields(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Response { .. } => Some(&["id", "error", "items"]),
+            Self::Error => Some(&["class", "reason"]),
+            Self::Item => Some(&["unit", "data"]),
             _ => None,
         }
     }
 
-    fn is_object(self) -> bool {
-        matches!(self, Self::Response { .. } | Self::Error | Self::Item)
+    /// The field index of the member `key` of an object read as `self`, the
+    /// shape of its value and the probe-envelope field it is, or `None` when
+    /// nothing reads that member.
+    fn member(self, key: &str) -> Option<(usize, Self, u8)> {
+        match (self, key) {
+            (Self::Response { .. }, "id") => Some((0, Self::Number, ID)),
+            (Self::Response { .. }, "error") => Some((1, Self::Error, ERROR)),
+            (Self::Response { items }, "items") => Some((2, Self::Items(items), 0)),
+            (Self::Error, "class") => Some((0, Self::String, CLASS)),
+            (Self::Error, "reason") => Some((1, Self::String, REASON)),
+            (Self::Item, "unit") => Some((0, Self::Number, 0)),
+            (Self::Item, "data") => Some((1, Self::String, 0)),
+            _ => None,
+        }
     }
 }
 
+/// An object's read members, by field index. Their names are protocol
+/// constants, so keys are matched where they lie in the frame, never copied.
 pub(super) struct Object {
-    values: BTreeMap<SecretString, Value>,
+    names: &'static [&'static str],
+    values: Box<[Option<Value>]>,
     duplicate_probe_fields: u8,
+}
+
+impl Object {
+    fn get(&self, key: &str) -> Option<&Value> {
+        let index = self.names.iter().position(|name| *name == key)?;
+        self.values[index].as_ref()
+    }
 }
 
 /// The parts of a frame the response handling reads. Lookups of those parts
@@ -186,7 +176,7 @@ impl fmt::Debug for Value {
 impl Value {
     pub(super) fn get(&self, key: &str) -> Option<&Self> {
         match self {
-            Self::Object(object) => object.values.get(key),
+            Self::Object(object) => object.get(key),
             _ => None,
         }
     }
@@ -231,8 +221,8 @@ impl Value {
             return false;
         };
         error.duplicate_probe_fields & (CLASS | REASON) == 0
-            && error.values.get("class").and_then(Self::as_str).is_some()
-            && error.values.get("reason").and_then(Self::as_str).is_some()
+            && error.get("class").and_then(Self::as_str).is_some()
+            && error.get("reason").and_then(Self::as_str).is_some()
     }
 }
 
@@ -323,20 +313,19 @@ impl<'de> Visitor<'de> for Select {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        if !self.0.is_object() {
+        let Some(names) = self.0.fields() else {
             while map.next_entry::<Skip, Skip>()?.is_some() {}
             return Ok(Value::Skipped);
-        }
-        let mut values = BTreeMap::new();
+        };
+        let mut values: Box<[Option<Value>]> = names.iter().map(|_| None).collect();
         let mut duplicate_probe_fields = 0;
         while let Some(member) = map.next_key_seed(Member(self.0))? {
             match member {
-                Some((key, shape, field)) => {
-                    // The key is already guarded if its value is malformed.
+                Some((index, shape, field)) => {
                     let value = map.next_value_seed(Select(shape))?;
                     // Preserve serde_json::Value's last-value-wins lookups.
-                    // BTreeMap drops both overwritten values and unused keys.
-                    if values.insert(key, value).is_some() {
+                    // Replacing drops, and so erases, the overwritten value.
+                    if values[index].replace(value).is_some() {
                         duplicate_probe_fields |= field;
                     }
                 }
@@ -346,18 +335,20 @@ impl<'de> Visitor<'de> for Select {
             }
         }
         Ok(Value::Object(Object {
+            names,
             values,
             duplicate_probe_fields,
         }))
     }
 }
 
-/// An object key, kept with the shape of its value only when the response
-/// handling reads that member.
+/// An object key, resolved to its field index and the shape of its value
+/// only when the response handling reads that member. No key is kept: a read
+/// one is a protocol constant.
 struct Member(Shape);
 
 impl<'de> DeserializeSeed<'de> for Member {
-    type Value = Option<(SecretString, Shape, u8)>;
+    type Value = Option<(usize, Shape, u8)>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
@@ -365,25 +356,20 @@ impl<'de> DeserializeSeed<'de> for Member {
 }
 
 impl<'de> Visitor<'de> for Member {
-    type Value = Option<(SecretString, Shape, u8)>;
+    type Value = Option<(usize, Shape, u8)>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object key")
     }
 
     fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
-        Ok(self
-            .0
-            .member(key)
-            .map(|(shape, field)| (SecretString::from_str(key), shape, field)))
+        Ok(self.0.member(key))
     }
 
     fn visit_string<E: serde::de::Error>(self, key: String) -> Result<Self::Value, E> {
+        // Adopt the owned key either way, so it is erased once matched.
         let key = SecretString::from_string(key);
-        Ok(self
-            .0
-            .member(key.as_str())
-            .map(|(shape, field)| (key, shape, field)))
+        Ok(self.0.member(key.as_str()))
     }
 }
 
@@ -464,4 +450,38 @@ pub(super) fn deserialize_string<'de, D: Deserializer<'de>>(
 ) -> Result<Value, D::Error> {
     let shape = if kept { Shape::String } else { Shape::Number };
     Select(shape).deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::Shape;
+
+    const SHAPES: [Shape; 6] = [
+        Shape::Response { items: 1 },
+        Shape::Error,
+        Shape::Items(1),
+        Shape::Item,
+        Shape::Number,
+        Shape::String,
+    ];
+
+    /// `Shape::member` and `Shape::fields` both encode the field order: every
+    /// read member must resolve to its own position, and nothing else to any.
+    #[test]
+    fn member_indexes_match_the_field_order() {
+        let every_name: Vec<&str> = SHAPES
+            .iter()
+            .filter_map(|shape| shape.fields())
+            .flatten()
+            .copied()
+            .collect();
+        for shape in SHAPES {
+            let fields = shape.fields().unwrap_or(&[]);
+            for name in &every_name {
+                let index = shape.member(name).map(|(index, _, _)| index);
+                assert_eq!(index, fields.iter().position(|field| field == name));
+            }
+            assert_eq!(shape.member("unknown").map(|(index, _, _)| index), None);
+        }
+    }
 }
