@@ -1368,8 +1368,56 @@ fn dump_state(backing: &CrashableBacking, geometry: &Geometry, unit: u64) -> Str
     out.join("\n")
 }
 
-/// Returns whether the volume could still be attached after the damage.
-async fn damage_sweep(seed: u64, cycles: usize) -> bool {
+/// How much of the media-damage sweeps still checks anything. A seed whose
+/// damaged volume is refused checks nothing from that cycle on, and a unit
+/// that reads EIO checks only that it is not served, so a change that made
+/// recovery refuse many more of these volumes, or answer EIO for many more
+/// units, would leave the oracle green while it checked far less. The tests
+/// that run the committed seeds hold their sweep to floors below what it
+/// measured.
+#[derive(Clone, Copy, Debug, Default)]
+struct DamageCoverage {
+    /// Seeds whose volume attached after every cycle's damage.
+    survived: u64,
+    /// Cycles whose damaged volume attached and had every unit read back.
+    cycles: u64,
+    /// Of those, the cycles that damaged at least one file under `journal/`.
+    journal_cycles: u64,
+    /// Unit reads that returned content, each checked against the oracle.
+    values: u64,
+    /// Unit reads answered with EIO.
+    eio: u64,
+}
+
+impl DamageCoverage {
+    fn assert_at_least(&self, floor: DamageCoverage) {
+        assert!(
+            self.survived >= floor.survived
+                && self.cycles >= floor.cycles
+                && self.journal_cycles >= floor.journal_cycles
+                && self.values >= floor.values
+                && self.eio >= floor.eio,
+            "the media-damage sweep no longer covers what it is meant to: {self:?}; expected at \
+             least {floor:?}"
+        );
+    }
+}
+
+impl std::ops::AddAssign for DamageCoverage {
+    fn add_assign(&mut self, other: Self) {
+        self.survived += other.survived;
+        self.cycles += other.cycles;
+        self.journal_cycles += other.journal_cycles;
+        self.values += other.values;
+        self.eio += other.eio;
+    }
+}
+
+/// Power loss, then damage to one to three files, then attach and read
+/// every unit against the oracle, `cycles` times or until an attach is
+/// refused (which `survived` tells apart).
+async fn damage_sweep(seed: u64, cycles: usize) -> DamageCoverage {
+    let mut coverage = DamageCoverage::default();
     let mut rng = StdRng::seed_from_u64(seed ^ 0xDA3A);
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
     let geometry = superblock().geometry;
@@ -1447,7 +1495,7 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
 
         engine = match try_attach(&backing).await {
             Ok(engine) => engine,
-            Err(_refused) => return false,
+            Err(_refused) => return coverage,
         };
         let stats = engine.stats().await;
         assert!(
@@ -1459,25 +1507,26 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
         for unit in 0..DEVICE_UNITS {
             match engine.read(off(unit), UNIT as usize).await {
                 Ok(actual) => {
+                    // No exemption for journal damage: the required durable
+                    // proof names the exact end of the acknowledged records,
+                    // so damage inside them refuses attach instead of
+                    // reverting a FLUSH-acknowledged write, and damage to
+                    // the advisory mark, one proof copy or the unproven tail
+                    // must leave every unit an allowed value. (The S-04
+                    // revert this sweep once tolerated predates the proof.)
                     if let Err(violation) = model.crash_adopt(unit, &actual) {
-                        // Documented limitation (S-04): the durable mark is
-                        // a plain write and is usually lost in the crash, so
-                        // damage inside the final segment's synced records
-                        // is truncated as a torn tail and a FLUSH-acknowledged
-                        // write can revert to its previous durable value.
-                        // Only journal damage may explain a violation here.
-                        assert!(
-                            journal_damaged,
+                        panic!(
                             "seed {seed} cycle {cycle}: {violation}\nhistory:\n  {}\nstate:\n{}",
                             log.join("\n  "),
                             dump_state(&backing, &geometry, unit)
                         );
-                        model.crash_adopt_explained(unit, &actual);
                     }
+                    coverage.values += 1;
                 }
                 Err(CoreError::Corrupt(_)) | Err(CoreError::Io(_)) => {
                     // EIO: the unit is not adopted, so the oracle keeps
                     // every value it could hold for later cycles.
+                    coverage.eio += 1;
                 }
                 Err(e) => panic!(
                     "seed {seed} cycle {cycle}: unit {unit}: unexpected error class {e}\n{}",
@@ -1485,8 +1534,11 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
                 ),
             }
         }
+        coverage.cycles += 1;
+        coverage.journal_cycles += u64::from(journal_damaged);
     }
-    true
+    coverage.survived = 1;
+    coverage
 }
 
 #[tokio::test]
@@ -1495,16 +1547,19 @@ async fn media_damage_after_power_loss_never_yields_foreign_data() {
     // serialized against the failpoint-using tests, or a background
     // checkpoint of another test consumes an armed failure.
     let _serial = maki_test_support::failpoints::test_lock();
-    let mut attached = 0;
+    let mut coverage = DamageCoverage::default();
     for seed in 0..80u64 {
-        if damage_sweep(seed, 3).await {
-            attached += 1;
-        }
+        coverage += damage_sweep(seed, 3).await;
     }
-    assert!(
-        attached > 0,
-        "every damaged volume was refused; the sweep proves nothing"
-    );
+    // Measured: 60 of 80 seeds survived, 201 cycles read back (45 of them
+    // after journal damage), 9,373 unit reads checked and 275 EIO.
+    coverage.assert_at_least(DamageCoverage {
+        survived: 48,
+        cycles: 160,
+        journal_cycles: 36,
+        values: 7_500,
+        eio: 220,
+    });
 }
 
 #[tokio::test]
@@ -1514,9 +1569,19 @@ async fn phase_r3b_media_damage_gate_full() {
     // serialized against the failpoint-using tests, or a background
     // checkpoint of another test consumes an armed failure.
     let _serial = maki_test_support::failpoints::test_lock();
+    let mut coverage = DamageCoverage::default();
     for seed in 0..800u64 {
-        damage_sweep(seed, 4).await;
+        coverage += damage_sweep(seed, 4).await;
     }
+    // Measured: 566 of 800 seeds survived, 2,604 cycles read back (511 of
+    // them after journal damage), 121,771 unit reads checked and 3,221 EIO.
+    coverage.assert_at_least(DamageCoverage {
+        survived: 450,
+        cycles: 2_080,
+        journal_cycles: 400,
+        values: 97_000,
+        eio: 2_570,
+    });
 }
 
 /// Minimised from `media_damage_after_power_loss_never_yields_foreign_data`
