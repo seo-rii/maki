@@ -129,6 +129,47 @@ struct ControlServer {
     path: std::path::PathBuf,
 }
 
+/// Bind the volume's control socket and serve it on `runtime` (SPEC §7);
+/// a socket that cannot be bound fails attach.
+#[cfg(unix)]
+fn start_control_server(
+    runtime: &tokio::runtime::Runtime,
+    config: &maki_format::config::VolumeConfig,
+    engine: &Engine,
+    admission: &Arc<crate::drain::DrainGate>,
+    nbd_socket: Option<String>,
+    crypto_stats: Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
+    endpoints: Option<Arc<maki_crypto::endpoint::EndpointSet>>,
+) -> Result<ControlServer, AdapterError> {
+    let socket = daemon::control_socket_path(config);
+    let backend: Arc<dyn maki_control::server::ControlBackend> = Arc::new(
+        crate::control::EngineControlBackend::new(engine.clone(), config.volume.name.clone())
+            .with_admission(admission.clone())
+            .with_nbd_socket(nbd_socket)
+            .with_crypto_stats(crypto_stats)
+            .with_endpoints(endpoints),
+    );
+    let group = config.control.group.clone();
+    let listener = runtime
+        .block_on(async {
+            maki_control::uds::bind_control_socket(std::path::Path::new(&socket), group.as_deref())
+        })
+        .map_err(|e| AdapterError::new(EIO, format!("control socket {socket}: {e}")))?;
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let limits = maki_control::server::ControlLimits::default();
+    let task = runtime.spawn(async move {
+        if let Err(e) = maki_control::uds::serve_with_shutdown(listener, backend, limits, rx).await
+        {
+            tracing::error!("control socket server stopped: {e}");
+        }
+    });
+    Ok(ControlServer {
+        task,
+        shutdown,
+        path: std::path::PathBuf::from(socket),
+    })
+}
+
 pub struct NbdAdapter {
     runtime: tokio::runtime::Runtime,
     state: parking_lot::RwLock<Option<Arc<AdapterState>>>,
@@ -168,21 +209,28 @@ impl NbdAdapter {
     /// run recovery + self-test, start the control socket, return a serving
     /// adapter.
     pub fn open_config(path: &str) -> Result<Self, AdapterError> {
-        Self::open_config_inner(std::path::Path::new(path), false, None, None)
+        // Not started by nbdkit: no NBD listener of this process to check
+        // or to report.
+        Self::open_config_inner(std::path::Path::new(path), |_| Ok(None), None, None)
     }
 
+    /// [`Self::open_config`] inside nbdkit. `listener` checks nbdkit's
+    /// listener against the configured `nbd.socket` and answers the NBD
+    /// socket the control socket reports; it runs before the volume is
+    /// recovered, and a failure refuses the attach with EINVAL.
     #[cfg(target_os = "linux")]
     pub(crate) fn open_native_config(
         path: &std::path::Path,
+        listener: impl FnOnce(Option<&str>) -> std::io::Result<Option<String>>,
         recovery: Arc<maki_core::recovery::RecoveryProgress<'static>>,
         probing: Arc<daemon::ProbeProgress>,
     ) -> Result<Self, AdapterError> {
-        Self::open_config_inner(path, true, Some(recovery), Some(probing))
+        Self::open_config_inner(path, listener, Some(recovery), Some(probing))
     }
 
     fn open_config_inner(
         path: &std::path::Path,
-        native: bool,
+        listener: impl FnOnce(Option<&str>) -> std::io::Result<Option<String>>,
         recovery: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
         probing: Option<Arc<daemon::ProbeProgress>>,
     ) -> Result<Self, AdapterError> {
@@ -194,18 +242,8 @@ impl NbdAdapter {
             .map_err(|e| AdapterError::new(EINVAL, e.to_string()))?;
         // Validate the same parsed configuration used for recovery. A helper
         // must never be directed to a different socket after native READY.
-        #[cfg(target_os = "linux")]
-        let nbd_socket = if native {
-            crate::plugin::effective_nbd_socket(config.nbd.socket.as_deref())
-                .map_err(|e| AdapterError::new(EINVAL, e.to_string()))?
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let nbd_socket: Option<String> = {
-            let _ = native;
-            None
-        };
+        let nbd_socket = listener(config.nbd.socket.as_deref())
+            .map_err(|e| AdapterError::new(EINVAL, e.to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(config.nbd.threads as usize)
             .enable_all()
@@ -229,42 +267,15 @@ impl NbdAdapter {
 
         let admission = Arc::new(crate::drain::DrainGate::default());
         #[cfg(unix)]
-        let control = {
-            let socket = daemon::control_socket_path(&config);
-            let backend: Arc<dyn maki_control::server::ControlBackend> = Arc::new(
-                crate::control::EngineControlBackend::new(
-                    engine.clone(),
-                    config.volume.name.clone(),
-                )
-                .with_admission(admission.clone())
-                .with_nbd_socket(nbd_socket.clone())
-                .with_crypto_stats(crypto_stats.clone())
-                .with_endpoints(endpoints.clone()),
-            );
-            let group = config.control.group.clone();
-            let listener = runtime
-                .block_on(async {
-                    maki_control::uds::bind_control_socket(
-                        std::path::Path::new(&socket),
-                        group.as_deref(),
-                    )
-                })
-                .map_err(|e| AdapterError::new(EIO, format!("control socket {socket}: {e}")))?;
-            let (shutdown, rx) = tokio::sync::watch::channel(false);
-            let limits = maki_control::server::ControlLimits::default();
-            let task = runtime.spawn(async move {
-                if let Err(e) =
-                    maki_control::uds::serve_with_shutdown(listener, backend, limits, rx).await
-                {
-                    tracing::error!("control socket server stopped: {e}");
-                }
-            });
-            Some(ControlServer {
-                task,
-                shutdown,
-                path: std::path::PathBuf::from(socket),
-            })
-        };
+        let control = Some(start_control_server(
+            &runtime,
+            &config,
+            &engine,
+            &admission,
+            nbd_socket,
+            crypto_stats,
+            endpoints,
+        )?);
 
         Ok(Self {
             runtime,
@@ -358,24 +369,6 @@ impl NbdAdapter {
             .read()
             .as_ref()
             .is_some_and(|s| s.engine.can_trim())
-    }
-
-    /// WRITE_ZEROES is handled natively ([`Self::zero`]); nbdkit's
-    /// emulation would turn a long zero into one oversized `pwrite`.
-    pub fn can_write_zeroes(&self) -> bool {
-        true
-    }
-
-    pub fn can_multi_conn(&self) -> bool {
-        false
-    }
-
-    pub fn can_flush(&self) -> bool {
-        true
-    }
-
-    pub fn can_fua(&self) -> bool {
-        true
     }
 
     /// The advertised maximum request size: requests above it are served
@@ -734,5 +727,89 @@ mod tests {
             assert_eq!(mapped.message, error.to_string());
         }
         assert_eq!(AdapterError::new(ESHUTDOWN, "drained").cause, "adapter");
+    }
+
+    /// The native open hands `nbd.socket` to the listener check nbdkit's
+    /// plugin passes in, before it recovers the volume: a refusal fails the
+    /// open with EINVAL and its own text where recovery of a volume that
+    /// does not exist yet would fail otherwise, and the socket the check
+    /// answers is the one the control socket reports.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_native_listener_check_runs_before_recovery_and_names_the_nbd_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::short_dir::tempdir().unwrap();
+        let root = dir.path().join("volume");
+        let control = dir.path().join("control.sock");
+        let nbd = dir.path().join("nbd.sock");
+        let raw = format!(
+            r#"
+config_schema_version = 1
+[volume]
+name = "listener"
+max_virtual_size = "1MiB"
+device_block_size = 512
+crypto_unit_size = 4096
+shard_logical_size = "64KiB"
+[crypto]
+provider = "fake"
+crypto_compatibility_id = "test-profile-v1"
+[crypto.capabilities]
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4104
+[backing]
+root = {root:?}
+journal_emergency_reserve_bytes = "0B"
+[control]
+socket = {control:?}
+[nbd]
+socket = {nbd:?}
+[security]
+disable_core_dump = false
+madv_dontdump = false
+memory_lock_mode = "off"
+[cache]
+lock_memory = false
+"#
+        );
+        let path = dir.path().join("volume.toml");
+        std::fs::write(&path, &raw).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let open = |listener: &mut dyn FnMut(Option<&str>) -> std::io::Result<Option<String>>| {
+            NbdAdapter::open_native_config(&path, listener, Arc::new(|| {}), Arc::new(|| {}))
+        };
+
+        let mut seen = None;
+        let error = open(&mut |configured| {
+            seen = configured.map(str::to_owned);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the listener check refused",
+            ))
+        })
+        .err()
+        .expect("a refused listener fails the open");
+        assert_eq!(error.errno, EINVAL, "{}", error.message);
+        assert_eq!(error.message, "the listener check refused");
+        assert_eq!(seen.as_deref(), nbd.to_str());
+
+        daemon::create_volume_from_config_str(&raw).unwrap();
+        let adapter = open(&mut |configured| Ok(configured.map(str::to_owned))).unwrap();
+        let status = adapter.runtime.block_on(async {
+            use maki_control::protocol::{read_response, send_command, Request};
+            let stream = tokio::net::UnixStream::connect(&control).await.unwrap();
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            send_command(&mut wr, &Request::new("status"))
+                .await
+                .unwrap();
+            read_response(&mut rd).await.unwrap()
+        });
+        assert_eq!(
+            status["data"]["nbd_socket"],
+            nbd.to_str().unwrap(),
+            "{status}"
+        );
+        adapter.shutdown().unwrap();
     }
 }
