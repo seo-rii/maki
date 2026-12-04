@@ -9,7 +9,11 @@
 //! connector does, or halfway to the deadline if that is sooner, and the
 //! attempt that loses is dropped.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use futures_util::future::BoxFuture;
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 

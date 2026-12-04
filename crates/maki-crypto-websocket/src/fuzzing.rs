@@ -11,24 +11,22 @@
 //! reader keep that many items. The rest is the payload: a text message
 //! that is not UTF-8 never reaches the reader (tungstenite refuses it).
 //! The message goes through the connection reader's own `receive`, and a
-//! response through the provider's `parse_response`.
+//! response through the provider's `response::decode`.
 //!
 //! The frame parser keeps only what the response handling reads, and
 //! claims to accept exactly the documents serde_json accepts and to answer
 //! every read as the complete document does. The target holds it to that
 //! against `serde_json::Value`.
 
-use std::sync::OnceLock;
-use std::time::Duration;
-
 use base64::Engine as _;
-use maki_crypto::{BatchCapability, Capability, CryptoCapabilities, CryptoError};
+use maki_crypto::CryptoError;
 use serde_json::Value as Document;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Bytes, Message, Utf8Bytes};
 
-use crate::{receive, response, Received, WsCryptoProvider, WsProviderSpec};
+use crate::connection::{receive, Received};
+use crate::response;
 
 pub const TEXT: u8 = 0;
 pub const BINARY: u8 = 1;
@@ -41,34 +39,6 @@ pub const UNITS_SHIFT: u8 = 3;
 pub const LARGER: u8 = 0x20;
 /// The first unit of the request.
 pub const FIRST_UNIT: u64 = 20;
-
-fn provider() -> &'static WsCryptoProvider {
-    static PROVIDER: OnceLock<WsCryptoProvider> = OnceLock::new();
-    PROVIDER.get_or_init(|| {
-        WsCryptoProvider::new(WsProviderSpec {
-            url: "ws://127.0.0.1:1/crypto".into(),
-            capabilities: CryptoCapabilities {
-                provider_id: "remote-websocket-fuzz".into(),
-                crypto_compatibility_id: "fuzz-v1".into(),
-                supported_plaintext_sizes: vec![4096],
-                max_ciphertext_size: 4096 + 64,
-                stateless: true,
-                retry_safe: true,
-                batch: BatchCapability {
-                    supported: true,
-                    max_items: 8,
-                    max_bytes: 1 << 20,
-                },
-                integrity: Capability::Absent,
-                context_binding: Capability::Absent,
-                replay_protection: Capability::Absent,
-            },
-            timeout: Duration::from_secs(1),
-            max_frame_bytes: 1 << 20,
-            tls: None,
-        })
-    })
-}
 
 /// Feed the message in `data` to the reader, and a response to the
 /// provider, and return whether the provider accepted the response as the
@@ -152,7 +122,7 @@ pub fn message(data: &[u8]) -> bool {
     let requested: Vec<(u64, &[u8])> = (0..count as u64)
         .map(|i| (FIRST_UNIT + i, &[][..]))
         .collect();
-    let results = provider().parse_response(&value, &requested);
+    let results = response::decode(&value, &requested);
     // The attach self-test trusts a cryptographic refusal only from an
     // unambiguous envelope: the reader refuses any other.
     if matches!(
