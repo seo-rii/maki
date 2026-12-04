@@ -1,4 +1,7 @@
 //! R3-003: every ciphertext budget must accommodate a maximal allowed batch.
+//! The budgets size what a remote provider is sent, so the fixture is a
+//! remote one; a local provider is called directly and is not held to them
+//! (`review_local_provider_budgets.rs`).
 
 use maki_format::config::{parse_config, VolumeConfig};
 
@@ -10,12 +13,14 @@ config_schema_version = 1
 name = "test"
 max_virtual_size = "1GiB"
 [crypto]
-provider = "local-aes-gcm-siv"
+provider = "remote-websocket"
 crypto_compatibility_id = "v1"
-key = {{ source = "env", name = "test-key" }}
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = {ciphertext}
+[[crypto.websocket.endpoint]]
+name = "a"
+url = "wss://crypto.internal"
 [crypto.batch]
 target_items = 1
 target_bytes = "4096"

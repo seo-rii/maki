@@ -988,6 +988,12 @@ NBD driver does), so a longer read or write MUST be served in chunks of at
 most the maximum, each copied and submitted separately, with FUA on the last.
 The preferred size is a performance hint.
 
+The attach helper refuses a kernel device block size above the host's kernel
+page size, so a volume whose `device_block_size` exceeds it cannot be served
+through the kernel NBD device on that host. Validation accepts sizes up to
+64 KiB; `maki volume create`, `maki check` and attach warn about a
+`device_block_size` above 4096 bytes, the page size of most Linux hosts.
+
 Recommended:
 
 ```text
@@ -1235,6 +1241,15 @@ character outside RFC 3986 path and query characters or a malformed `%XX`
 escape, contains a `#` fragment (never sent), or exceeds the client's
 65534-byte URI limit; provider construction applies the same rule.
 
+HTTP operation paths are validated exactly as the provider sends them after
+joining them to the endpoint URL with the WHATWG URL parser: configuration
+validation MUST reject a `path` that does not start with `/`, contains a
+character outside RFC 3986 path and query characters or a malformed `%XX`
+escape, has a `.` or `..` segment (also spelled with `%2e`) before its query,
+which the parser removes, or has a `'` in its query, which the parser
+escapes; a `#` fragment is accepted and never sent. Provider construction
+applies the same rule.
+
 HTTP request mappings are validated exactly as the provider builds them:
 configuration validation MUST reject an unknown field source or payload
 encoding, an `encoding` on a non-payload source, a request pointer that does
@@ -1264,11 +1279,15 @@ trust store (the system CA bundle, or the files `SSL_CERT_FILE` and
 does not parse is skipped), the public roots compiled into the binary, and the
 configured `ca_file`. A configured CA bundle adds to the other roots and MUST
 NOT replace them; every certificate in it MUST parse, and a bundle without one
-MUST be refused. The compiled-in roots keep the set from ever being empty, so an
-endpoint that none of the roots vouches for fails at the TLS handshake as an
-endpoint failure, not at provider construction. No setting disables
-certificate or host-name verification. The remote witness (§21) is not a crypto
-transport: it trusts only its configured CA.
+MUST be refused. A CA bundle or certificate file that others may write MUST be
+refused, for the crypto transports and the remote witness alike: whoever can
+rewrite the trust root chooses the peer that is trusted, for a crypto transport
+the endpoint that receives plaintext. Any owner is allowed, and a file only its
+group may write is read with a warning. The compiled-in roots keep the set from
+ever being empty, so an endpoint that none of the roots vouches for fails at the
+TLS handshake as an endpoint failure, not at provider construction. No setting
+disables certificate or host-name verification. The remote witness (§21) is not
+a crypto transport: it trusts only its configured CA.
 
 Retry safety: a provider whose capabilities do not declare `retry_safe` is
 sent each request at most once. A configuration that leaves
@@ -1558,12 +1577,13 @@ batch sizing
 ```
 
 The current runtime reload supports only `cache.max_bytes` and `cache.ttl`,
-while `cache.mode = "read"`. It requires an integer byte count, accepts an
-optional positive TTL (omitting it keeps the current TTL), validates both
-before applying either, and refuses the change when the cache is disabled or
-the payload has any other field. Endpoint, credential, timeout, retry,
-circuit-breaker, semaphore, and batch reload requests explicitly report that
-the change was not applied; use the restart and self-test procedure above.
+while `cache.mode = "read"`. It takes an integer byte count between one crypto unit and the
+device size, a positive TTL, or both (omitting either keeps its current value;
+naming neither is refused), validates both before applying either, and refuses
+the change when the cache is disabled or the payload has any other field.
+Endpoint, credential, timeout, retry, circuit-breaker, semaphore, and batch
+reload requests explicitly report that the change was not applied; use the
+restart and self-test procedure above.
 
 ---
 
@@ -1752,7 +1772,10 @@ reclamation but MUST NOT weaken an accepted root's freshness guarantee.
 Older envelope-v1-only binaries reject v2. Current writable recovery MUST refuse
 v1 before changing recovery metadata; acquiring or creating the advisory lock
 may happen first. Read-only checks MAY inspect v1 with an explicit warning that
-its missing horizon cannot be reconstructed. No automatic in-place upgrade is
+its missing horizon cannot be reconstructed; a deep check of a v1 volume that
+finds no error MUST NOT report it `clean`, `recoverable` or `unproven`: its
+verdict is `legacy`, since every attach refuses it until it is migrated. No
+automatic in-place upgrade is
 provided: preserve the source and perform a verified data migration as described
 in [Durable recovery and migration](docs/durable-recovery.md).
 
@@ -2232,7 +2255,8 @@ when the lock file is missing. A read-only check proves less than the same
 read followed by recovery: what it reads may exist only in the page cache,
 and none of the rewrites, syncs and repairs above can be made. It MUST say
 so, MUST NOT report the volume `clean` or `recoverable` (its verdict is
-`unproven`, or `unrecoverable` when it finds damage), and MUST report the
+`unproven`, `legacy` for an envelope-v1 volume, or `unrecoverable` when it
+finds damage), and MUST report the
 records recovery would replay and the journal repairs it would make as
 warnings.
 
@@ -2502,6 +2526,13 @@ random(
 ```
 
 RPC semaphores MUST NOT remain acquired while a request is waiting in backoff.
+
+Retries go through the dispatcher, which spaces each by this backoff and
+charges it to the endpoint's retry budget (§32). The WebSocket transport
+resends on its own, at once, only a request of a retry-safe provider whose
+connection, opened by an earlier request, was lost under it, once, on a new
+connection; every other transport failure, a refused upgrade or a timeout
+included, is returned to the dispatcher.
 
 ---
 
@@ -2974,6 +3005,12 @@ series MUST include success, error and cancellation; every started request MUST
 record exactly one outcome. `maki_admission_slots` counts retained resource
 permits, including parallel batches and detached storage after cancellation;
 `maki_active_callbacks` remains its compatibility alias.
+`maki_submission_queue_items` and `maki_submission_queue_bytes` are aliases of
+`maki_crypto_pending_items` and `maki_crypto_pending_bytes`: the crypto batch
+scheduler is the submission queue, and its pending counts cover both lanes.
+`maki_ciphertext_bytes` counts the ciphertext queued in the decrypt lane, the
+quantity `limits.max_ciphertext_bytes` bounds; ciphertext held by the overlay
+is `maki_overlay_bytes`, bounded by `limits.max_overlay_bytes`.
 
 `maki_*_request_seconds` measures complete Engine call duration. These clocks
 exclude adapter work before Engine entry. `maki_journal_sync_seconds` measures

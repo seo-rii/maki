@@ -143,11 +143,17 @@ class DocumentedVolumes(unittest.TestCase):
 
 
 class FakeOpener:
-    def __init__(self, argv, stdout, stderr, holds=True, status=0):
+    def __init__(self, argv, stdout, stderr, holds=True, status=0, closed=None):
         self.argv = argv
         self.status = status
         if holds:
             stdout.write("  0.000s holding the device open; it shows backend 'maki-1'\n")
+        if holds and closed is not None:
+            # As the opener writes it just before it closes the device, with
+            # the time on CLOCK_MONOTONIC (the clock of the journal's
+            # timestamps and of the driver's).
+            stdout.write(f" 10.050s closing after holding it 10.0 s more at CLOCK_MONOTONIC "
+                         f"{closed:.6f} s; the device shows backend 'maki-1'\n")
         stdout.flush()
         self.returncode = None
 
@@ -204,6 +210,11 @@ class StopTogether(unittest.TestCase):
         # job's messages, the last ones this many looks late.
         self.journal_lag = {1: 0, 2: 0, 3: 0}
         self.job_result = "done"
+        # When each opener closes its device, on the clock the stop was
+        # requested at 100 s on: before its attach unit's stop ended at
+        # 100 + N * 10.2 s, as a cleanup that waited for the close ends.
+        self.closed_at = {f"/dev/nbd{index}": 100 + (index + 1) * 10.2 - 0.2
+                          for index in range(3)}
 
     def host(self, argv, **_):
         self.events.append(argv)
@@ -270,9 +281,9 @@ class StopTogether(unittest.TestCase):
             self.stop()
 
     def popen(self, argv, stdout, stderr, **opener):
-        self.events.append(["opener", argv[argv.index("--device") + 1],
-                            argv[argv.index("--hold") + 1]])
-        return FakeOpener(argv, stdout, stderr, **opener)
+        device = argv[argv.index("--device") + 1]
+        self.events.append(["opener", device, argv[argv.index("--hold") + 1]])
+        return FakeOpener(argv, stdout, stderr, **{"closed": self.closed_at.get(device), **opener})
 
     def stop(self, **opener):
         with mock.patch("sys.stdout", io.StringIO()) as output:
@@ -295,6 +306,10 @@ class StopTogether(unittest.TestCase):
         self.assertGreater(self.events.index(stops[0]), self.events.index(openers[-1]))
         self.assertEqual([volume["stop_seconds"] for volume in report["volumes"]],
                          [10.19, 20.38, 30.57])
+        # Each stop ended after its opener had closed the device.
+        self.assertEqual([volume["opener_closed"] for volume in report["volumes"]],
+                         [10.0, 20.2, 30.4])
+        self.assertTrue(report["passed"])
         self.assertEqual(json.loads((self.work / "stop-together.json").read_text()), report)
         self.assertRegex(printed, r"stop3\s+/dev/nbd2\s+0\.030 s\s+30\.600 s\s+30\.570 s\s+success")
         # Each opener was told to let go at the end.
@@ -331,6 +346,34 @@ class StopTogether(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, re.escape(message)):
                     self.stop(**opener)
                 self.assertTrue((self.work / "stop-together.json").exists())
+
+    def test_a_stop_that_ended_before_its_opener_closed_the_device_fails(self):
+        # The device shows the connection until its opener closes it, so a
+        # cleanup that waited for the connection to go cannot have ended
+        # before the close: one that retired the record at once would have,
+        # and still leaves nothing behind once the opener has closed.
+        self.closed_at["/dev/nbd1"] = 100 + 2 * 10.2 + 0.5
+        with self.assertRaises(RuntimeError) as raised:
+            self.stop()
+        self.assertEqual(str(raised.exception),
+                         "maki-attach@stop2.service stopped 20.400 s after the request, before "
+                         "the opener of /dev/nbd1 closed it at 20.900 s: its cleanup did not wait "
+                         "for the connection to go")
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertEqual([volume["opener_closed"] for volume in report["volumes"]],
+                         [10.0, 20.9, 30.4])
+
+    def test_an_opener_that_succeeded_without_its_close_time_fails(self):
+        # Without the time of the close the stop's end cannot be checked
+        # against it: that is no pass.
+        del self.closed_at["/dev/nbd2"]
+        with self.assertRaises(RuntimeError) as raised:
+            self.stop()
+        self.assertEqual(str(raised.exception),
+                         "the opener of /dev/nbd2 wrote no time at which it closed the device")
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertIsNone(report["volumes"][2]["opener_closed"])
 
     def test_report_is_saved_when_a_cleanup_probe_times_out(self):
         host = self.host

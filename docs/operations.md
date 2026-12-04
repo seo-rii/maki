@@ -136,8 +136,14 @@ writing it, so a creation it stopped there left an empty or partly written
 `superblock.a`, and damage to both copies of a used volume looks the same.
 `volume create` refuses such a root with both causes and never initializes it
 again, and the daemon, `check` and `volume inspect` report `no valid
-superblock`. Only if the volume was never attached, empty the root and create
-it again; otherwise restore the root from a backup.
+superblock`, followed by why each copy was rejected (`missing`, a wrong
+length, `bad magic`, `bad checksum`, or an intact checksum over contents
+this release refuses). Only if the volume was never attached, empty the root
+and create it again; otherwise restore the root from a backup. Copies whose
+checksum is intact but whose contents this release refuses (a geometry it no
+longer accepts) are not damage, and a backup holds the same bytes: `volume
+create` says so and refuses the root as well; open such a volume with the
+release that created it.
 A backing with a remote rollback witness is continued differently, without
 emptying its root: see
 [interrupted initial enrollment](rollback-protection.md#resume-interrupted-initial-enrollment).
@@ -155,6 +161,14 @@ parent is rejected before constructing the backing, with its path and the
 remain supported by `volume create`. On Linux, a root the user running them may not write, such
 as one on a read-only mount, is opened read-only, and what the check then
 reports means less ([checking a backing that cannot be written](#checking-a-backing-that-cannot-be-written)).
+
+The first line of the inspect output, `configured name`, is the
+configuration's volume name: the volume stores none, and inspect does not
+compare the configuration with the volume. The other lines come from the
+volume: `uuid`, `provider`, `compatibility`, `key identity` (the key name the
+volume was created with, quoted, or `none` for a volume a remote provider
+created), `crypto format`, `created` (UTC, then the stored Unix seconds), the
+geometry, `generation` and `metadata envelope`.
 
 The inspect output includes `maximum units`, `maximum shards`, `full slot span
 bytes`, `allocation map A/B bytes`, `discard map A/B bytes`, and `catalog A/B bytes`.
@@ -224,9 +238,10 @@ maki check /etc/maki/volumes/example.toml --deep
 ```
 
 Without `--deep` the check covers the superblock, required v2 proof records,
-shard catalog, allocation-map sizes, and file presence, including at least one
-checkpoint state file. `--deep` additionally
-verifies both checkpoint state copies, the key canary, and every journal
+shard catalog, allocation-map sizes, cataloged shard data-file sizes, and the
+checkpoint state: at least one copy must decode, and a copy that does not
+draws a warning. `--deep` additionally
+reads the selected checkpoint state, the key canary, and every journal
 segment as recovery would scan it, including the required horizon and its
 exact record end (or the legacy advisory-mark policy). It reports the repairs
 recovery would make and checks every allocated slot's stored structure and
@@ -259,8 +274,13 @@ canary), a credential that is unavailable or does not fit the provider, a
 provider that fails its self-test, endpoints that are unreachable or not
 interchangeable, and the memory and swap checks. A valid configuration that
 serves badly passes with a `warning:` line, which `maki volume create` prints
-too and attach logs: an HTTP provider `timeout` under 600 ms, named in the line
-([remote HTTP mapping](configuration.md#remote-http-mapping)).
+too and attach logs, each naming its key: an HTTP provider `timeout` under
+600 ms ([remote HTTP mapping](configuration.md#remote-http-mapping)), a remote
+transport `timeout` above 60 s, a remote provider's `crypto.batch.max_wait`
+above 1 s, and a `crypto.max_operation_time` that the `stall` policy does not
+apply ([configuration](configuration.md#crypto)).
+It also reports HTTP mapping keys that an operation never reads, such as an
+`item_index_path` on a raw response whose unit echo is then not checked.
 `maki-check <root>` reads no configuration and compares none. `maki volume
 inspect` reports what the volume stores and does not compare the geometry or crypto identity with the
 configuration; like the check, it stops on a protected backing whose
@@ -280,7 +300,7 @@ segments written before the setting was lowered stay readable. Its
 limit changes the verdict; a value outside 1 byte to 1 GiB, which would lift
 the bound, is refused as invalid usage (status 2).
 
-A deep check that runs to its end states one of three verdicts as an
+A deep check that runs to its end states one of four verdicts as an
 `info: deep check verdict:` line, printed before any `warning:` and `ERROR:`
 lines; the report ends with `check passed` or `check FAILED`. One that stops
 early prints no verdict line: when the root holds no superblock file, the
@@ -291,13 +311,14 @@ reading (an I/O error, or a remote witness whose record changed meanwhile)
 prints only an `error:` line on stderr. Both exit with status 1. The verdict
 describes the volume: a
 configuration mismatch (above) fails the check whatever the verdict says. A
-check of a backing root it may not write states a fourth, `unproven`, in place
+check of a backing root it may not write states a fifth, `unproven`, in place
 of `clean` and `recoverable` ([below](#checking-a-backing-that-cannot-be-written)).
 
 | `deep check verdict:` | Meaning | Operator action |
 |---|---|---|
 | `clean` | Every allocated slot reads back, and every unlisted slot is a hole or holds a valid header for its unit over ciphertext that matches the header's checksum; ordinary replay of the journal is all the next attach does | None |
 | `recoverable` | Some slot payloads are damaged, but each such unit has a validated journal record newer than the checkpoint, so recovery rewrites (or discards) the slot before the volume is exposed. The report lists them as `warning: slot: recoverable: …` and `check passed` | Attach normally; re-run the deep check afterwards and expect `clean` |
+| `legacy` | No error was found, but the volume is in the superblock envelope v1 of an earlier release (the report's `warning: legacy v1 volume:` line), which every attach of this build refuses, writable or not, however intact it reads. A read-only check states it too, in place of `unproven` | Migrate it as [durable recovery](durable-recovery.md) describes; do not attach it or edit its version bytes |
 | `unrecoverable` | A slot is damaged and no journal record can repair it (the unit reads EIO at runtime), or checkpoint, canary or journal metadata failed validation in a way attach refuses. These are `ERROR:` lines and `check FAILED` | Restore from backup or migrate the database; do not edit format bytes |
 
 A key canary with no valid copy is reported as `key canary: absent` or, when
@@ -359,7 +380,8 @@ writeback, or a process that stopped before its sync, leaves bytes there that
 the disk does not hold). Therefore:
 
 - the deep verdict is `unproven` where a writable check would say `clean` or
-  `recoverable`; an `ERROR:` still makes it `unrecoverable`;
+  `recoverable` (`legacy` for an envelope-v1 volume, as a writable check
+  says); an `ERROR:` still makes it `unrecoverable`;
 - records newer than the checkpoint, which recovery would replay, and the
   journal repairs it would make (a torn tail to truncate, an unfinished
   segment to discard) are `warning:` lines, not `info:` lines;
@@ -373,7 +395,7 @@ the disk does not hold). Therefore:
   was read, and the exit status is the same as for a writable check: zero
   with `unproven`, so a script that gates on the exit status alone does not
   learn that the volume is `clean` (nor does it from a writable
-  `recoverable`); read the verdict line.
+  `recoverable` or from `legacy`); read the verdict line.
 
 | `deep check verdict:` | Meaning | Operator action |
 |---|---|---|
@@ -629,10 +651,10 @@ Events that matter operationally:
 
 | Level | Event |
 |---|---|
-| `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary; `maki-attach` rollback halted (attach record kept) |
+| `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary (at most one line a second, counting the ones suppressed); `maki-attach` rollback halted (attach record kept) |
 | `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
-| `DEBUG` | free-space query failures, control session lifecycle |
+| `DEBUG` | free-space query failures after the first (the first failure after a query that answered is a `WARN` naming the error), control session lifecycle |
 
 `MAKI_LOG` selects the threshold with comma-separated
 `tracing_subscriber::EnvFilter` directives, for example `MAKI_LOG=warn` or
@@ -711,7 +733,14 @@ other file at the address (a regular file, a symlink, a directory) is refused
 and left untouched, so a mistyped `control.socket` cannot overwrite volume
 data. Concurrent publishers serialize the address check and publication. Clean
 detach removes only the socket inode owned by that listener, so an older
-daemon cannot remove a successor that reused its pathname.
+daemon cannot remove a successor that reused its pathname. Both steps take a
+`flock` on the socket's directory, which any process that can open that
+directory can hold. Each waits at most 5 s for it: an attach whose wait ends
+fails with "control socket directory ... is locked by another process", and a
+detach whose wait ends leaves the socket in place (logged as a warning) for
+the next attach to reclaim as a stale one. The packaged per-volume directory
+admits only the daemon user; a custom `control.socket` in a directory other
+users can read lets them cause these failures.
 
 The packaged `/run/maki-control` directory is `root:maki-admin` 0750; its
 per-volume children are `maki:maki` 0711. This lets administrators traverse
@@ -752,6 +781,13 @@ maki drain --socket /run/maki-control/example/control.sock
 maki reload --socket /run/maki-control/example/control.sock cache --max-bytes 268435456
 ```
 
+Each command prints the daemon's JSON answer on stdout. A request the daemon
+refuses (`"ok": false`) exits 1 and also prints `error: <command>: daemon
+refused: <reason>` on stderr, so a caller that discards stdout, or a journal
+that keeps only stderr, still has the reason. A command with no answer within
+its timeout exits 1 with `error: <command>: no response from <socket> ...`:
+the outcome is unknown, so read `status` before repeating it.
+
 `drain` permanently closes admission to reads, writes, flushes, checkpoints,
 and reloads for that attachment. It waits for already admitted callbacks,
 including writes still waiting for encryption, then flushes and checkpoints.
@@ -779,10 +815,15 @@ drain, its unload error is logged; the next attach performs recovery. Do not
 treat process cleanup or socket removal as proof that the failed barrier
 succeeded.
 
-`reload cache` needs the new size, between 1 byte and the device size; it is
-refused (not silently accepted) outside that range and on a daemon running
-with `cache.mode = "off"`. Optional `--ttl` uses the configuration duration
-syntax and must be positive; omitting it keeps the current TTL. The daemon
+`reload cache` takes a new size with `--max-bytes`, between one crypto unit
+(`volume.crypto_unit_size`) and the
+device size, a new TTL with `--ttl`, or both; omitting either keeps its
+current value. A size outside that range is refused (not silently
+accepted),
+also on a volume smaller than its configured `cache.max_bytes`, which startup
+accepts: change only the TTL there. Everything is refused on a daemon running with
+`cache.mode = "off"`. `--ttl` uses the configuration duration syntax and
+must be positive. The daemon
 validates the complete payload before applying size and TTL together. Invalid
 TTL and unknown fields leave both settings unchanged.
 
@@ -810,7 +851,8 @@ at attach, each probe request that ends, answered or failed, and each request
 of the cross-endpoint check that follows sends the same extension with
 `STATUS=Probing crypto endpoints`, under the same 30-second limit. Each such
 request ends within the transport's `timeout` (twice that over WebSocket,
-where a `retry_safe` provider makes a second attempt) and the probes
+where a `retry_safe` provider sends a request once more when the connection
+an earlier request opened is lost under it) and the probes
 make a bounded number of them, so an outage extends the deadline only while
 they run, and the deadline expires during them only when no request ends for
 about 150 seconds. Within a probe the longest such time is one request
@@ -855,7 +897,13 @@ Without `--config`, only a default path that does not exist selects the
 built-in defaults. A path the caller cannot examine, for example because
 `/etc/maki/attach` is closed to that user, is an error that names the path,
 for `--plan` too: a plan from the defaults would show another attachment than
-the configured one.
+the configured one. Detach, cleanup, recover, grow and verify refuse a
+configuration that names another attachment than the trusted record before
+they change anything, and the refusal names the settings that differ
+(`... does not match the trusted attach record; it differs in volume_uuid`),
+never their values; when no file was at the default path, a note says that
+the verb ran on the built-in defaults, which set no `volume_uuid` unless
+`--uuid` gives one.
 For attach, detach, recover, cleanup and grow, command-line flags override the
 NBD device, NBD socket, VG, LV, mountpoint, volume UUID and XFS UUID, and
 `--init-sentinel` (attach only) turns the sentinel option on, never off.
@@ -1416,10 +1464,15 @@ for it (other volumes' attach, detach and cleanup), and its commands, with the
 wait for the device after its disconnect, have 30 seconds once it holds the
 lock. If the record or the control group cannot be read, the group does not
 settle, a bound expires, or the rollback is refused, the hook logs the reason
-and the coordinator proceeds as it would have without it. An attach of another
-volume can hold the attach lock for up to its 180-second start timeout, longer
-than any lock wait these timeouts leave room for: contention of that length is
-one way into
+and the coordinator proceeds as it would have without it. Before all of this,
+each of the hook's two `systemctl` calls (the look at the start job and the
+request to queue the coordinator) runs as the helper's other commands do, in a
+clean environment and its own process group, and is ended after 10 seconds;
+the hook then logs the error with the end of what `systemctl` wrote to
+standard error, and a start job it could not look at queues nothing. An attach
+of another volume can hold the attach lock for up to its 180-second start
+timeout, longer than any lock wait these timeouts leave room for: contention of
+that length is one way into
 [the state below](#interrupted-activation-after-the-daemon-stopped).
 
 The planned stop's `cleanup` (`ExecStop`) runs under the same
@@ -1692,7 +1745,10 @@ units to become inactive, as in the [planned stop](#privileged-helper). Do not
 drain before the unmount: the target stop unmounts while the daemon still
 accepts I/O, and daemon shutdown performs the final drain. Upgrades
 are not blocked and no maintainer script starts, stops or restarts a service
-([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)).
+([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)),
+so every attached volume keeps running the plugin it started with until its
+`maki@` unit is restarted. `maki status` reports that build as `version`,
+which tells the volumes still running the earlier release from the others.
 On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
 in the same cases. `dnf remove maki` is always refused: rpm cannot stop a
 transaction from `%preun`, so the package is protected from dnf, which would
@@ -1759,7 +1815,8 @@ The read-cache size and TTL are runtime settings. Send the desired values
 through the control socket with `maki reload <config> cache --max-bytes N
 [--ttl DURATION]`; editing the configuration file alone does not apply them.
 Reducing the byte limit evicts entries immediately. The control command
-requires a positive limit; `cache.mode = "off"` remains an attach-time setting.
+requires a limit of at least one crypto unit, as attach validation does;
+`cache.mode = "off"` remains an attach-time setting.
 Changing TTL retains insertion times, so a shorter TTL can expire entries on
 their next lookup.
 
@@ -1771,8 +1828,11 @@ fields must not be interpreted as current readiness or zero counters; see
 [observation freshness and failure limits](observability.md).
 
 `maki metrics` carries every metric SPEC §40 names: request and byte admission
-(`maki_active_callbacks`, `maki_plaintext_bytes`), ciphertext held in memory,
-the crypto submission queue and inflight batches and bytes, per-endpoint
+(`maki_active_callbacks`, `maki_plaintext_bytes`), ciphertext queued for
+decryption (`maki_ciphertext_bytes`, which `limits.max_ciphertext_bytes`
+bounds; the overlay's ciphertext is `maki_overlay_bytes`), the crypto
+submission queue (`maki_submission_queue_*`, aliases of
+`maki_crypto_pending_*`) and inflight batches and bytes, per-endpoint
 inflight work, crypto latency (`_sum`/`_count`), retries, retry-budget tokens,
 circuit state (0 closed, 1 open, 2 half-open) and how often each circuit
 opened (`maki_circuit_opened_total`, which also counts a circuit that opened
@@ -1794,6 +1854,20 @@ unsuccessful outcomes; explicit journal-sync time is separate. See
 [metric boundaries](observability.md#request-counts-and-latency-boundaries).
 Do not add unit indexes, LBAs, request IDs, or other high-cardinality values as
 metric labels.
+
+Writes and trims that admission refuses with ENOSPC are counted by cause:
+`maki_write_refusals_reserve_total` (free space below the emergency reserve,
+checkpoint headroom and append), `maki_write_refusals_space_unknown_total`
+(the reserve is enabled and the backing has no reading or its query failed),
+`maki_write_refusals_journal_limit_total` and
+`maki_write_refusals_overlay_limit_total` (the journal hard limit or overlay
+bound still exceeded after an inline checkpoint). `maki_inline_reclaims_total`
+counts the checkpoints a write ran inline at the journal or overlay bound, and
+`maki_reclaim_queue_waits_total` the times a write waited behind another
+one's inline reclaim; both rising steadily mean the worker's watermarks are
+too high or its checkpoints too slow. A refusal below the reserve also wakes
+the worker, whose pass `maki_checkpoints_total` counts even when it has
+nothing to apply.
 
 `maki_checkpoint_lag_bytes` counts durable journal records newer than the
 published checkpoint, in bytes including record headers. Repeated writes to
@@ -1830,8 +1904,9 @@ calls.
   FUA that needed it, and every later barrier keeps failing until the journal has *rewritten* the
   unsynced records, verified them against what it accepted, and synced them
   (a bare retry of `fdatasync` succeeds on Linux without writing anything).
-  `maki status` shows `journal_writeback_uncertain: true` and counts
-  `journal_sync_failures_total` while this lasts; reads keep working. If the
+  `maki status` shows `journal_writeback_uncertain: true`, reports `state:
+  degraded`, and counts every failed barrier in `journal_sync_failures_total`
+  while this lasts; reads keep working. If the
   cached bytes no longer match what was accepted, no barrier can succeed:
   restart the daemon so recovery re-scans the journal and discards what was
   never acknowledged. After a restart, recovery rewrites and verifies every
@@ -1842,7 +1917,10 @@ calls.
   segment is truncated back to its last record before anything is appended
   or the segment is sealed, and the segment is sealed only once a sync
   covering that truncation has succeeded; while the truncation itself
-  fails, writes and barriers fail.
+  fails, writes and barriers fail, and `maki status` reports it like a failed sync
+  (`journal_writeback_uncertain: true`, `state: degraded`, each failed
+  barrier counted in `journal_sync_failures_total`) until a barrier
+  succeeds.
 - The NBD plugin advertises `nbd.minimum_io`, `preferred_io` and
   `maximum_io` through nbdkit's block-size negotiation. It refuses a
   misaligned or out-of-range request (EINVAL) before any plaintext is copied,
@@ -1882,7 +1960,10 @@ calls.
   segment-header footprint of the write, or when that write would exceed
   `backing.journal_max_bytes` even after an inline checkpoint. An unavailable
   or failed free-space query also fails closed while the emergency reserve is
-  enabled. A zero emergency reserve disables this admission check while the
+  enabled; the refusal says which (`the backing reports no free-space reading`,
+  or `free-space query failed:` with the query's error), and `maki status`
+  shows the last query's error as `backing_free_space_error` until a query
+  answers again. A zero emergency reserve disables this admission check while the
   checkpoint reserve still controls the worker. Admission
   refreshes the observation; that threshold check alone does not reserve
   storage. After admission, the Linux file backing uses `posix_fallocate` for
@@ -1931,6 +2012,12 @@ calls.
   daemon; recovery rebuilds the state from disk and keeps every write a FLUSH
   or FUA acknowledged. `maki drain` fails meanwhile, which is correct: it
   cannot prove durability through that state.
+- If the background checkpoint worker panics (a bug), background checkpoints
+  stop for the life of the daemon: writes are still served, and checkpoint
+  only inline when they reach the journal or overlay bound or when `maki
+  checkpoint` or `drain` asks. `maki status` reports `state: degraded` with a
+  reason starting `checkpoint worker panicked:`, and the log has an `ERROR`
+  line. Nothing clears it; restart the daemon to start a new worker.
 - When the session of a rollback-protected volume stops
   ([rollback protection](rollback-protection.md)), every later request fails
   with EIO. From the first request that finds the stop, `maki status`

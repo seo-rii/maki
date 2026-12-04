@@ -47,6 +47,11 @@ bare number (`4096`, never `"4KiB"`): `volume.device_block_size`,
 there is a schema error, reported with its line and column only.
 Durations use values such as `150us`, `50ms`, `5s`, or `2m` (minutes), always
 as a quoted string with a unit. Unlike byte sizes, a bare integer is rejected.
+No duration has an upper bound, so a slipped unit (`10m` for `10ms`)
+validates; a remote transport `timeout` above 60 s and a remote provider's
+`crypto.batch.max_wait` above 1 s are accepted with a warning that names the
+key and the value, which `maki volume create` and `maki check` print and attach
+logs.
 (The remote witness `timeout_ms` is not such a duration: it is an integer
 number of milliseconds.)
 Rates (`crypto.retry_budget.minimum_probe_rate`) are events per second,
@@ -128,7 +133,10 @@ as (the daemon user for the packaged service), and must not be accessible to
 group or others (0600 or 0400). A key owned by any other user is refused
 whatever its mode, because its owner can read or replace it. `ca_file` and
 `client_cert_file` are public and may have any owner, but must not contain a
-private key.
+private key and must not be writable by others: a CA bundle decides which
+witness is trusted, so one any local user may rewrite is refused (for example
+`has mode 0666: it is writable by others`). One only its group may write is
+read with a warning; make it `0644`.
 
 One deadline of `timeout_ms` (1–60000 ms) covers the entire endpoint attempt
 sequence. A stalled frontend receives a bounded share, leaving time for later
@@ -201,8 +209,13 @@ certificate/private-key PEM in `client_cert_file`; such a file is a secret file
 like a `file` credential: it is opened without following a symlink and, when it
 holds a private key, must be owned by root or by the user the process runs as
 and must not be readable by group or others (0600 or 0400).
-Every TLS file must be a regular file of at most 1 MiB; CA bundles and
-certificates paired with `client_key` may be symlinks. A CA bundle, or a
+Every TLS file must be a regular file of at most 1 MiB, not writable by
+others: a CA bundle decides which endpoints receive plaintext, so one that any
+local user may rewrite is refused at attach, whatever its owner (CA bundles
+and certificates may have any owner). A file only its group may write, as
+`umask 002` creates it, is read with a warning; make it `0644`. CA bundles and
+certificates paired with `client_key` may be symlinks; the file they name is
+checked. A CA bundle, or a
 WebSocket/gRPC `client_cert_file`, that contains a private key is refused at
 attach: those files are read as public material, so the key must come through
 `client_key`.
@@ -242,9 +255,19 @@ schema parse errors report only `invalid TOML or configuration schema`, with
 line and column when available. Their Display and Debug output omit the source
 text, values, unknown field names and the parser's free-form message; inspect
 the configuration locally at the reported location to diagnose the problem.
-Semantic validation errors can name a known field or endpoint. Endpoint URLs
-are shown as `scheme://host[:port]` without userinfo, path or query; HTTP
-operation paths, credential names and credential templates are never shown.
+A key missing inside a section is reported at that section's header. A
+missing required top-level item is named instead, since its location would be
+the start of the document: `missing required section [volume]` (likewise
+`[crypto]` and `[backing]`) or `missing required key config_schema_version`;
+an error the parser locates elsewhere is still reported at its location.
+Semantic validation errors can name a known field or endpoint. An error about
+a credential reference, a header or metadata entry or an HTTP response mapping
+names the key or section it is in, such as `crypto.key`,
+`[crypto.http.encrypt.headers]`, `[crypto.grpc.tls] client_key` or
+`[crypto.http.decrypt.response]`. Endpoint URLs are shown as
+`scheme://host[:port]` without userinfo, path or query; HTTP operation paths,
+header and metadata names and values, credential names and credential
+templates are never shown.
 Beyond schema, geometry, and secret-literal checks validation rejects:
 
 - any zero count or byte limit under `[limits]`, `[crypto.batch]`,
@@ -254,9 +277,19 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   negative `retry_ratio`, a `minimum_probe_rate` outside `(0, 1000]/s` or whose reciprocal cannot
   be represented by `Duration`, an
   `initial_delay` above `max_delay`, an `open_initial` above `open_max`, batch
-  targets above their maxima, or a `crypto.batch.max_bytes` smaller than one
-  provider plaintext unit (`volume.crypto_unit_size +
-  crypto.random_prefix_bytes`);
+  targets above their maxima;
+- for a remote provider, a batch that its budgets cannot hold: a
+  `crypto.batch.max_bytes` smaller than one provider plaintext unit
+  (`volume.crypto_unit_size + crypto.random_prefix_bytes`), a
+  `limits.max_pending_crypto_items` below `crypto.batch.max_items`, a
+  `limits.max_pending_crypto_bytes` below `crypto.batch.max_bytes`, and a
+  `limits.max_ciphertext_bytes`, `max_crypto_inflight_bytes` or
+  `max_inflight_bytes_per_endpoint` below the largest ciphertext batch: its
+  units (at most `crypto.batch.max_items`, one for a `remote-http` mapping
+  without `items_path`, and no more than fit `crypto.batch.max_bytes`) times
+  `max_ciphertext_size`. A local provider is called directly, without the
+  batch scheduler or the endpoint dispatcher, so these settings do not apply
+  to it and its unit may exceed them;
 - a retry strategy other than `exponential-full-jitter`, a
   `capabilities.mode` other than `declared`, `availability_policy = "bounded-error"` without a
   positive `max_operation_time`, and a `security.memory_lock_mode` outside
@@ -266,7 +299,8 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   silently reduced;
 - NBD I/O sizes that are not powers of two or not ordered
   `device_block_size <= minimum_io <= preferred_io <= maximum_io` (an unset
-  `nbd.preferred_io` is the crypto unit size, raised to `minimum_io`), an
+  `nbd.preferred_io` is the crypto unit size, raised to `minimum_io`, so a
+  crypto unit that is not a power of two needs an explicit `preferred_io`), an
   `nbd.device_block_size` that differs from the volume's, a `minimum_io`
   above 64 KiB, a configured or defaulted `preferred_io` above 32 MiB (nbdkit
   refuses a larger preferred block size, failing every client handshake), an
@@ -286,7 +320,9 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   names, or with a scheme the transport does not speak;
 - **plaintext transports to non-loopback hosts**: `http://`, `ws://`, and gRPC
   `http://` endpoints are accepted only for `localhost`, `127.0.0.0/8`, and
-  `::1`. Use `https://` or `wss://` for remote endpoints. An explicit TLS section
+  `::1`. Use `https://` or `wss://` for remote endpoints. The HTTP, WebSocket
+  and gRPC providers refuse such an endpoint themselves too, whatever builds
+  them. An explicit TLS section
   requires encrypted URLs for every endpoint in that transport, including
   loopback, so TLS options cannot be silently ignored;
 - HTTP batch layouts (`body.items_path`) whose response mapping lacks
@@ -316,6 +352,15 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   escapes), as HTTP/2 requires of the `:path` it is sent as. A `#` fragment
   (never sent), a space or other character that needs escaping, and `*` or
   a bare `?query` (no method) are refused. Errors never quote the path;
+- an HTTP operation `path` that the provider would not send as written
+  (validation and the provider apply one rule): it must start with `/` and
+  contain only the characters a gRPC path may, and none of its segments
+  before the query may be `.` or `..` (also spelled with `%2e`), which the
+  URL parser removes; a `'` in its query, which the parser sends as `%27`, is
+  refused too. A space, a tab, a `\` (which the parser reads as `/`) and any
+  other character that needs escaping are refused, `%XX` escapes are sent as
+  written, and a `#` fragment is accepted and not sent. Errors never quote
+  the path;
 - a declared `capabilities.context_binding` whose context does not reach
   the provider: each of `volume_id`, `compatibility_id` and `format_version`
   must be a source in the JSON `fields`, or in `item_fields` of a batch
@@ -542,6 +587,14 @@ Responses can be single-item or batched. For JSON responses, a configured
 index, relative to the whole single-item response or each batch element. Missing,
 wrong, or non-integer echoes are provider contract errors. Single-item mappings
 may omit this setting; batch mappings require it. Raw responses remain unchanged.
+Keys that the selected `type` or layout never reads are accepted with a
+warning that names the section and the keys, which `maki volume create` and
+`maki check` print and attach logs: `fields`, `items_path` or `item_fields`
+on a `type = "raw"` body, which sends the payload alone; `data_path`,
+`encoding`, `items_path` or `item_index_path` on a `type = "raw"` response,
+whose whole body is the payload (no unit echo is checked); and a response
+`items_path` when the body has none, since each request then carries one
+unit.
 The response-size limit includes the configured echo and JSON wrappers. Missing,
 duplicate, reordered, oversized, or partial batch responses are provider contract
 errors. Response bodies are read under a hard size limit.
@@ -660,7 +713,16 @@ already arrived. A timeout reported by the transport send queue can retire the
 generation; expiration of the request's overall attempt deadline while waiting
 to send follows the drain behavior above. Connection loss is retryable, while
 malformed frames are contract errors as described above. A provider with
-`retry_safe = false` returns errors without resending those requests. An
+`retry_safe = false` returns errors without resending those requests. A
+`retry_safe` provider sends a request once more on a new connection, at once,
+only when the connection it found open, which an earlier request opened, is
+lost under it: a peer may close an idle connection just as a request is
+written to it. That resend bypasses the dispatcher's backoff and the
+endpoint's retry budget, so it is kept to that case; every other failure, of
+a connection the request opened itself (a refused upgrade, 429 included, or a
+connection lost before it answered) or a timeout, goes back to the
+dispatcher, which retries it with backoff and charges the retry to the
+endpoint's budget. An
 individual request cancellation does not make its live siblings fail or
 require them to be resent.
 
@@ -729,6 +791,16 @@ and the upgrade then run on that connection, with the certificate verified for
 the URL's host, never for the address it resolved to; their failure is not
 retried at another address. No proxy is used.
 
+A connection attempt that fails ends its error with the cause where the
+operating system or the resolver reported one, as the HTTP transport does,
+as in "grpc connection failed: Connection refused (os error 111)" or
+"websocket connection failed before upgrade completed: failed to lookup
+address information: Name or service not known". A WebSocket peer that
+closes the connection during the upgrade reads "... the connection ended
+during the upgrade". The endpoint URL is never shown, and neither is any
+cause when the failure holds a TLS error, whose text can name what the
+peer's certificate presents.
+
 Providers that do not declare `retry_safe` are sent every request at most
 once (`crypto.capabilities.retry_safe` defaults to `false`; declare
 `retry_safe = true` only for a provider whose operations may be repeated
@@ -755,7 +827,9 @@ progress (one batch of items with its retries and failovers; a call sent as
 several RPC batches reports only the current one), with that error's class, or
 `operation deadline exceeded` when no endpoint failed that batch; either way
 it counts once in `maki_crypto_deadline_exceeded_total`. A shared RPC
-remains active while it still has a live caller.
+remains active while it still has a live caller. Under `stall`, the default,
+`max_operation_time` is not applied: provider calls are retried without a
+deadline, and a configuration that sets it draws a warning that says so.
 Endpoints that could not be cross-validated at attach
 (unreachable at the time) are quarantined and start serving only after the
 cross-endpoint check succeeds against a validated endpoint. Each endpoint, a
@@ -763,10 +837,8 @@ lone one included, is probed on its own at attach (three attempts, spaced by
 `retry.initial_delay`, for a `retry_safe` provider; one otherwise). The
 endpoints are probed at the same time, so endpoints that do not answer delay
 the attach by about one probe however many are listed: for a `retry_safe`
-provider three times `timeout` (six times over WebSocket, whose provider
-makes a second attempt of each request of a `retry_safe` provider) and the
-two delays, about 30 s over HTTP or gRPC and 60 s over WebSocket at the
-default 10 s. Each probe ends with the key canary check, which the
+provider three times `timeout` and the two delays, about 30 s at the default
+10 s. Each probe ends with the key canary check, which the
 endpoints take one at a time in configuration order: an endpoint that
 answers its self-test but fails its canary check with a transport failure
 keeps the endpoints after it waiting through its remaining attempts, so
@@ -1180,6 +1252,17 @@ engine request. A trim or zero request is chunked the same way (the Linux nbd
 driver sends much larger discards). `preferred_io` remains a performance
 hint.
 
+The kernel device takes its block size from the attach configuration's
+`device_block_size` (default 4096), which `maki-attach` refuses above the
+host's kernel page size (4096 bytes on x86-64 and most other Linux hosts). The
+kernel then aligns its requests to that block size only, and the adapter
+refuses every request not aligned to `minimum_io`, which is at least
+`volume.device_block_size`. A volume created with `volume.device_block_size`
+above the host's page size therefore cannot be served through the kernel
+device on that host, and the setting is fixed at creation: `maki volume
+create`, `maki check` and attach warn about a value above 4096. A userspace
+NBD client that honours the advertised minimum is not affected.
+
 This negotiation path was verified with the installed nbdkit header and a real
 rootless nbdkit/libnbd connection. Older clients can still connect, but requests
 outside the configured constraints fail cleanly.
@@ -1224,14 +1307,20 @@ The size and TTL are runtime settings:
 
 ```sh
 maki reload <config> cache --max-bytes 1048576 --ttl 1s
+maki reload <config> cache --ttl 1s
 ```
 
-Omitting `--ttl` preserves the current TTL. The control payload requires
-`max_bytes` and accepts an optional `ttl` string using the same duration syntax
-as this configuration. Both settings are validated before either changes;
-unknown fields, zero or invalid TTL, invalid size, and a disabled cache are
-refused. A new TTL applies to existing entries using their original insertion
-times; it does not refresh them.
+Omitting `--ttl` preserves the current TTL, and omitting `--max-bytes` preserves
+the current size; at least one is required. The control payload takes an integer
+`max_bytes`, a `ttl` string using the same duration syntax as this
+configuration, or both. Startup accepts a `cache.max_bytes` of at least one crypto unit, even one
+larger than the device (such a cache can at most hold every unit), but a reload
+refuses a size larger than the device: on a volume smaller than its configured
+cache, change only the TTL, or give a size no larger than the device. Both
+settings are validated before either changes; unknown fields, an empty payload,
+zero or invalid TTL, a size below `volume.crypto_unit_size` or
+above the device size, and a disabled cache are refused. A new TTL applies to
+existing entries using their original insertion times; it does not refresh them.
 
 ## Journal bounds
 
@@ -1249,7 +1338,9 @@ An inline reclaim keeps what it frees for the write that ran it. From the
 moment a write is refused for the journal or overlay bound until it has
 appended, it holds a reclaim gate, and every other write or discard queues
 behind it in arrival order instead of appending; reads, FLUSH and the
-background worker do not wait. Only admitted requests queue, so
+background worker do not wait. The writes that queued go on one at a time in
+that order once it has appended; a later write that is within both bounds does
+not queue behind them. Only admitted requests queue, so
 `limits.max_active_callbacks` bounds the queue. Nothing is appended between
 the reclaiming write's journal sync and its retry, so its checkpoint covers
 every appended record, and ENOSPC means that the request does not fit even
@@ -1288,13 +1379,14 @@ segment instead of on every write.
 The overlay bounds exist because `journal_max_bytes` is a *disk* budget: with
 a slow or failing checkpoint the overlay would otherwise grow toward the whole
 journal, and `limits.max_ciphertext_bytes` only governs the remote scheduler's
-queue, not this structure. `maki metrics` reports `maki_overlay_bytes` and
-`maki_overlay_units` (`maki status` does not); the byte figure is the logical
-charge (a shared version is counted twice), not process RSS, and the bound
-applies to that projection.
+queue (reported as `maki_ciphertext_bytes`), not this structure. `maki metrics`
+reports `maki_overlay_bytes` and `maki_overlay_units` (`maki status` does
+not); the byte figure is the logical charge (a shared version is counted
+twice), not process RSS, and the bound applies to that projection.
 
 Free space is read with `statvfs` on Unix hosts. When the emergency reserve is
-enabled, an unavailable or failed query fails write admission with ENOSPC;
+enabled, an unavailable or failed query fails write admission with ENOSPC,
+and the refusal says which of the two it was, with a failed query's error;
 `maki_backing_free_bytes` is null until a usable observation is available.
 
 When the emergency reserve is enabled, every write admission refreshes free
@@ -1363,6 +1455,11 @@ window, while time waiting for queue admission does not. A full lane can delay
 dispatch beyond that deadline; available capacity does not start a new window,
 but compatible requests that have already arrived then join the batch, up to
 the targets, instead of each becoming a provider call of its own.
+The daemon waits a window shorter than a millisecond, such as the default
+150 µs, on a dedicated timer thread. The kernel's timer slack (50 µs by
+default on Linux) and scheduling delays can postpone its wakeup. Tokio rounds every
+deadline up to a whole millisecond; a `max_wait` of a millisecond or more
+stays on tokio's timer and can end up to about a millisecond late.
 A request's items are never split and keep
 their order. Requests that touch the same unit are never coalesced: one
 provider call never carries a unit twice. A single request with a repeated unit
@@ -1382,9 +1479,13 @@ item, so a request of eight items counts as eight),
 `limits.max_pending_crypto_bytes` bounds queued plaintext (encrypt lane) and
 `limits.max_ciphertext_bytes` bounds queued ciphertext (decrypt lane); a full
 queue applies backpressure. Local providers are called directly, since
-coalescing an in-process cipher only adds latency. `maki status` reports the
+coalescing an in-process cipher only adds latency: `[crypto.batch]`, the
+pending bounds and the in-flight limits apply to remote providers only, and
+validation holds only those to the batch. `maki status` reports the
 scheduler under `crypto`, and metrics expose `maki_crypto_pending_items`,
-`maki_crypto_pending_bytes`, and batch counters.
+`maki_crypto_pending_bytes` (both lanes; `maki_submission_queue_*` are their
+aliases), the decrypt lane's queued ciphertext as `maki_ciphertext_bytes`, and
+batch counters.
 
 The engine splits a request into batches of at most the provider's
 `max_items` and runs them concurrently: the request's own admission covers
@@ -1563,7 +1664,7 @@ described at the top of this guide.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `config_schema_version` | integer | required | Must be `1` |
+| `config_schema_version` | integer | required | Must be `1`. Read before the rest of the document, so a configuration written for another schema version is refused as `unsupported config_schema_version <N>`, not at its first key this release does not know |
 | `volume` | table | required | |
 | `crypto` | table | required | |
 | `limits` | table | every key's default | |
@@ -1579,7 +1680,7 @@ described at the top of this guide.
 |---|---|---|---|
 | `name` | string | required | 1–64 ASCII letters, digits, `_` and `-`, not starting with `-` |
 | `max_virtual_size` | byte size | required | Size of the exported device; a positive multiple of `crypto_unit_size` and of `nbd.minimum_io`. Fixed at creation |
-| `device_block_size` | integer | `4096` | A power of two from 512 to 65536. Fixed at creation |
+| `device_block_size` | integer | `4096` | A power of two from 512 to 65536. Fixed at creation. Above 4096 a warning: the attach helper gives the kernel device at most the host's page size ([NBD request limits](#nbd-request-limits)) |
 | `crypto_unit_size` | integer | `4096` | Plaintext bytes encrypted as one unit; a multiple of `device_block_size`. Fixed at creation |
 | `shard_logical_size` | byte size | `"64GiB"` | Logical bytes per shard data file; a positive multiple of `crypto_unit_size`. Fixed at creation |
 
@@ -1591,7 +1692,7 @@ described at the top of this guide.
 | `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
 | `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
 | `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |
-| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error` |
+| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning |
 | `key` | credential reference | unset | The local providers' key, required by them ([credentials](#credentials-and-secrets)); its `name` is fixed at creation |
 | `capabilities` | table | required | |
 | `http` | table | unset | Required by `remote-http` |
@@ -1609,11 +1710,11 @@ described at the top of this guide.
 | `mode` | string | `"declared"` | Only `declared` is accepted ([capability declarations](#capability-declarations-and-checks)) |
 | `supported_plaintext_sizes` | array of integers | required | Must include `volume.crypto_unit_size + crypto.random_prefix_bytes` |
 | `max_ciphertext_size` | integer | required | The largest ciphertext the provider returns for one unit; at least the provider plaintext size (`volume.crypto_unit_size + crypto.random_prefix_bytes`), and 28 bytes more for `local-aes-gcm-siv`. Fixed at creation |
-| `stateless` | boolean | `true` | Reported with the provider's capabilities; nothing in this release depends on it |
+| `stateless` | boolean | `true` | Reported with the provider's capabilities; nothing in this release depends on it. `false` is accepted with a warning, which `maki volume create` and `maki check` print and attach logs: every endpoint is still treated as able to decrypt what any endpoint encrypted |
 | `retry_safe` | boolean | `false` | Whether a request that may have been sent can be sent again: by a retry, a failover or a WebSocket resend ([WebSocket and gRPC contracts](#websocket-and-grpc-contracts)) |
 | `integrity` | string | `"none"` | `none`, `contractual`, or the legacy `verified`, which counts as `contractual` |
 | `context_binding` | string | `"none"` | Same values; a declaration requires the context on the wire ([validation rules](#validation-rules)) |
-| `replay_protection` | string | `"none"` | Same values |
+| `replay_protection` | string | `"none"` | Same values. Reported with the provider's capabilities; nothing in this release depends on it |
 
 ### `[crypto.batch]`
 
@@ -1622,8 +1723,8 @@ described at the top of this guide.
 | `target_items` | integer | `64` | A batch is dispatched once it holds this many items; at most `max_items` |
 | `target_bytes` | byte size | `"256KiB"` | Or this many bytes; at most `max_bytes` |
 | `max_items` | integer | `128` | Items per provider call |
-| `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit |
-| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)) |
+| `max_bytes` | byte size | `"1MiB"` | Plaintext bytes per provider call; at least one provider plaintext unit for a remote provider |
+| `max_wait` | duration | `"150us"` | How long coalescing waits after the oldest request ([batching](#batching-and-pending-bounds)); above 1 s draws a warning with a remote provider |
 
 ### `[crypto.retry]`
 
@@ -1659,7 +1760,7 @@ described at the top of this guide.
 | `encrypt` | table | unset | Required by `remote-http`, as is `decrypt` ([remote HTTP mapping](#remote-http-mapping)) |
 | `decrypt` | table | unset | |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero; under 600 ms draws a warning |
+| `timeout` | duration | unset: 10 s | Not zero; under 600 ms or above 60 s draws a warning |
 | `max_response_bytes` | byte size | unset: 8 MiB | Must hold the response to a full batch |
 
 ### `[crypto.http.<operation>]`
@@ -1710,7 +1811,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `endpoint` | array of tables | `[]` | `remote-websocket` needs at least one |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens |
+| `timeout` | duration | unset: 10 s | Not zero; covers the connection a request opens; above 60 s draws a warning |
 | `max_frame_bytes` | byte size | unset: 8 MiB | Must hold a full batch |
 
 ### `[crypto.grpc]`
@@ -1719,7 +1820,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `endpoint` | array of tables | `[]` | `remote-grpc` needs at least one |
 | `tls` | table | unset | |
-| `timeout` | duration | unset: 10 s | Not zero |
+| `timeout` | duration | unset: 10 s | Not zero; above 60 s draws a warning |
 | `max_message_bytes` | byte size | unset: 4 MiB | Must hold a full batch |
 | `encrypt_path` | string | unset: `/maki.CryptoService/EncryptBatch` | Method path ([validation rules](#validation-rules)) |
 | `decrypt_path` | string | unset: `/maki.CryptoService/DecryptBatch` | |
@@ -1813,7 +1914,7 @@ None of the other limits may be `0`.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `mode` | string | `"off"` | `off` or `read` ([read cache](#read-cache)) |
-| `max_bytes` | byte size | `"256MiB"` | Changeable while attached |
+| `max_bytes` | byte size | `"256MiB"` | At least `volume.crypto_unit_size` when `mode = "read"`. Changeable while attached |
 | `ttl` | duration | `"30s"` | Changeable while attached |
 | `lock_memory` | boolean | `true` | Selects nothing; `true` is refused with `security.memory_lock_mode = "off"` |
 | `zeroize_on_evict` | boolean | `true` | Selects nothing: entries are always zeroized |

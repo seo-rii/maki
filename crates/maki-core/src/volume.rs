@@ -230,13 +230,14 @@ impl Volume {
         self.journal.pending_bytes()
     }
 
-    /// A journal sync failed and its bytes have not been rewritten and
-    /// synced since: no barrier can succeed until they are (F01).
+    /// A journal barrier failed (its sync, or the tail truncation or rewrite
+    /// before it) and no barrier has succeeded since: none can until the
+    /// journal is repaired and synced (F01).
     pub fn journal_writeback_uncertain(&self) -> bool {
         self.journal.writeback_uncertain()
     }
 
-    /// Journal segment syncs that failed since attach.
+    /// Journal barriers that failed since attach, at any step.
     pub fn journal_sync_failures(&self) -> u64 {
         self.journal.sync_failures()
     }
@@ -622,6 +623,17 @@ impl Volume {
     /// a known hole. Materialized shards still need their normal slot checks.
     pub(crate) fn is_unmaterialized(&self, unit: u64) -> bool {
         !self.store.has_shard_for_unit(unit) && self.overlay.get(unit).is_none()
+    }
+
+    /// [`Self::is_unmaterialized`] for every unit of `first..end`, which lie
+    /// in one shard: one shard lookup and one overlay range query.
+    pub(crate) fn is_unmaterialized_span(&self, first: u64, end: u64) -> bool {
+        debug_assert!(first < end);
+        debug_assert_eq!(
+            self.superblock.geometry.shard_of_unit(first).0,
+            self.superblock.geometry.shard_of_unit(end - 1).0
+        );
+        !self.store.has_shard_for_unit(first) && !self.overlay.holds_any(first..end)
     }
 
     /// Read one unit's ciphertext: overlay first, then slots.

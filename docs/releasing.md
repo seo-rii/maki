@@ -181,6 +181,16 @@ usual precedence when several are set:
 
 Independently of this command, `maki-nbdkit` does not compile with
 `panic = "abort"`, however that strategy is selected.
+The committed release profile sets `overflow-checks = true` for the
+workspace's own crates, so offset, sequence and length arithmetic that the
+debug suite would stop with a panic is not wrapped silently in a candidate
+either: it panics there too, and on an nbdkit callback's thread the panic
+boundary fails that request with EIO. Dependencies outside the workspace (the vendored
+crates included) keep their release default through
+`[profile.release.package."*"]`, the arithmetic their upstreams ship. The
+release gates build with the same profile, and maki-format's
+`review_release_overflow_checks.rs` holds the setting and, as a release gate,
+checks that the build panics on an overflow.
 The recorded environment overrides are diagnostic metadata;
 they are not a hermetic-build attestation. Review the recorded values and
 configuration paths before sharing the manifest. Checksums establish bundle consistency, not publisher

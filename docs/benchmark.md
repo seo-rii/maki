@@ -8,6 +8,16 @@ An existing volume must retain its stored geometry.
 This also applies to local and remote rollback-protected volumes: reuse opens
 the existing witness-backed format rather than starting enrollment again.
 Incomplete or invalid formats are rejected even with `--destroy-data`.
+A backing root that holds files of an earlier volume but no superblock is no
+volume to reuse: creation refuses it with its cause, as `maki volume create`
+does ("backing root is not empty: ... use an empty root"), with or without
+`--destroy-data`, and the benchmark exits 1.
+
+A run that fails still ends its writer session: it lets the requests already
+submitted end, waits for the background checkpoint and releases a remote
+writer, as a successful run does. A release that fails is reported after the
+run's own failure ("...; additionally the writer could not be released: ...");
+the remote writer can then stay claimed until `maki volume takeover`.
 
 The default remains one caller, sequential writes, one final FLUSH, then
 verified sequential reads, followed by a separate final verification sweep.
@@ -42,6 +52,7 @@ maki-benchmark --json --concurrency 32 --access random --read-percent 70 \
 | `--fua` | Every measured write requests FUA. |
 | `--flush-every N` | Drain each cohort of N measured operations, then FLUSH; requires N > 0. Phased reads do not issue FLUSH. The last cohort always has a final FLUSH. |
 | `--concurrent-flush-every N` | Also request a FLUSH after every N submitted measured operations, issued from a task of its own while the cohort's other requests keep running; requires N > 0. See [FLUSH among in-flight requests](#flush-among-in-flight-requests). |
+| `--` | Ends the options: every later argument is positional, so a configuration path that starts with `-` can be named. |
 
 I/O size must fit the device and configured maximum request size and be a
 multiple of its device block size. Before opening a volume, the benchmark checks
@@ -164,6 +175,14 @@ including barriers. Empty read/write classes have zero counts and finite zero
 latencies/throughput. `flush_us` is the last measured barrier latency; the
 `flush` histogram covers all measured barriers and excludes setup.
 
+`flush` and `concurrent_flush` keep the fields of `write` and `read`, with a
+meaning of their own. `elapsed_seconds` is the interval in which barriers are
+issued: the write phase of a phased run (its final FLUSH included, the same
+interval as `write`) and the complete measured workload of a mixed run. `iops`
+is the barrier count divided by that interval, the barrier rate, so it does not
+depend on how long a phased run's reads take. A FLUSH moves no payload:
+`mib_per_second` is always `0`.
+
 `workload` records access, phase/mixed mode, read ratio, working-set bytes,
 barrier spacing (`flush_every_operations` and
 `concurrent_flush_every_operations`, `null` when not selected) and seed. The additive `verification` section reports distinct
@@ -203,6 +222,15 @@ and sweeps the complete initialized working set.
   process lifetime RSS high-water mark, including attach, setup and the final
   sweep. Its `rss_source` identifies this source. Other platforms or unavailable proc
   data report both fields as `null`; they do not substitute a zero measurement.
+
+Text output is a summary of the JSON report. Besides the read and write
+throughput and latency, the verdicts and the verification counts, it names the
+provider, the seed, the read percentage (`none` in phased mode) and the
+barrier spacing (`final only` without `--flush-every`), the count and latency
+(mean, p99, maximum) of the measured barriers, and in mixed mode the setup's
+writes, FLUSHes and time. It leaves out the latency histograms beyond those
+quantiles, the sampled resource peaks and the oracle sizes; keep the `--json`
+report when a run must be compared or reproduced later.
 
 Compare runs with the same provider, geometry, working set, seed, cache, FUA and
 barrier policy. Host scheduling, the observer and backing storage affect real

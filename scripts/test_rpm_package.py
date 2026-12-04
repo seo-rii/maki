@@ -373,6 +373,26 @@ class RpmPackageTests(unittest.TestCase):
                 unit.write_text(changed)
                 self.assertIn("ExecStart", self.build_failure("changed-unit.rpm"))
 
+    def test_a_spec_without_exactly_one_removal_guard_line_is_refused(self):
+        # The builder puts the guard both packages share into %preun at
+        # that line; without it the package would install without one.
+        checkout = self.work / "checkout"
+        shutil.copytree(ROOT / "packaging", checkout / "packaging")
+        for name in ("CHANGELOG.md", "LICENSE"):
+            shutil.copyfile(ROOT / name, checkout / name)
+        self.builder = checkout / "packaging/rpm/build-rpm.py"
+        spec = checkout / "packaging/rpm/maki.spec"
+        original = spec.read_text()
+        line = "%{maki_removal_guard}\n"
+        self.assertEqual(original.count(line), 1)
+        self.assertIn("for record in /run/maki-attach/*.nbd; do",
+                      scriptlet(self.build("checkout.rpm"), "PREUN"))
+        for changed in (original.replace(line, ""), original.replace(line, line + line),
+                        original.replace(line, "    " + line)):
+            with self.subTest(changed=changed[changed.index("\n%preun"):][:400]):
+                spec.write_text(changed)
+                self.assertIn("maki_removal_guard", self.build_failure("changed-spec.rpm"))
+
     def test_files_are_root_owned_with_the_debian_modes(self):
         package = self.build()
         listing = query(package, "[%{FILENAMES}\t%{FILEMODES:octal}\t%{FILEUSERNAME}\t"
@@ -533,7 +553,8 @@ class RpmPackageTests(unittest.TestCase):
         self.assertIn("ELFv2", self.build_failure("elfv1.rpm", architecture="ppc64le"))
 
     def test_the_debian_builder_artifact_checks_apply(self):
-        # The checks are the Debian builder's; these cases show they are wired in.
+        # The checks are shared with the Debian builder (packaging/common.py);
+        # these cases show they are wired in.
         (self.release / "maki-check").write_bytes(b"#!/bin/sh\necho not a binary\n")
         self.assertIn("maki-check", self.build_failure("text.rpm"))
         self.write_release_files()

@@ -107,3 +107,65 @@ fn empty_query_and_fragment_components_do_not_change_the_operation_path() {
         "/gateway/encrypt?tenant=demo&mode=run",
     );
 }
+
+/// The provider applies configuration validation's path rule itself
+/// (`maki_format::config::check_http_operation_path`): a caller that skips
+/// validation cannot have `/v1/../admin` sent as `/admin`, a space escaped
+/// or a backslash read as `/`.
+#[test]
+fn the_provider_refuses_an_operation_path_the_url_parser_would_change() {
+    for path in [
+        "/v1/../admin/encrypt",
+        "/v1/./encrypt",
+        "/v1/%2e%2e/encrypt",
+        "/v1/en crypt",
+        "/v1\\\\encrypt",
+        "/v1/encrypt?name='a'",
+    ] {
+        let text = format!(
+            r#"
+config_schema_version = 1
+[volume]
+name = "audit-http-path"
+max_virtual_size = "1MiB"
+device_block_size = 512
+crypto_unit_size = 512
+shard_logical_size = "64KiB"
+[crypto]
+provider = "remote-http"
+crypto_compatibility_id = "audit-http-path-v1"
+[crypto.capabilities]
+supported_plaintext_sizes = [512]
+max_ciphertext_size = 512
+[[crypto.http.endpoint]]
+name = "a"
+url = "http://127.0.0.1:9/gateway"
+[crypto.http.encrypt]
+path = "{path}"
+[crypto.http.decrypt]
+path = "/decrypt"
+[backing]
+root = "/tmp/unused"
+"#
+        );
+        let config = maki_format::config::parse_config(&text).unwrap();
+        assert!(config.validate().is_err(), "{path:?}");
+        let error = maki_crypto_http::HttpCryptoProvider::from_config(
+            &config,
+            "http://127.0.0.1:9/gateway",
+            &maki_crypto_local::keysource::MapKeySource::new(),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{path:?} was accepted"));
+        let message = error.to_string();
+        assert!(message.contains("operation path"), "{path:?}: {message}");
+        assert!(!message.contains("v1"), "never quoted: {message}");
+    }
+    // The same composition with a path the parser keeps is accepted.
+    check(
+        "/gateway",
+        "/v1/en.crypt/..x",
+        false,
+        "/gateway/v1/en.crypt/..x",
+    );
+}

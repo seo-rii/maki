@@ -91,6 +91,11 @@ async fn cli_retains_size_only_reload_payload() {
     );
 }
 
+#[tokio::test]
+async fn cli_sends_a_ttl_only_reload_without_a_size() {
+    assert_eq!(reload(&["--ttl", "1s"]).await, json!({"ttl": "1s"}));
+}
+
 #[test]
 fn invalid_reload_options_are_rejected_before_loading_config() {
     for flags in [
@@ -99,6 +104,7 @@ fn invalid_reload_options_are_rejected_before_loading_config() {
         vec!["--max-bytes", "4096", "--ttl", "bogus"],
         vec!["--max-bytes", "4096", "--ttl", "1s", "--ttl", "2s"],
         vec!["--max-bytes", "4096", "--tt1", "1s"],
+        vec![],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_maki"))
             .args(["reload", "/nonexistent-cache-reload-config.toml", "cache"])

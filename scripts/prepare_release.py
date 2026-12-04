@@ -24,6 +24,7 @@ import tempfile
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+RELEASE_PACKAGES = ("maki", "maki-attach", "maki-check", "maki-nbdkit")
 # The committed Cargo.toml defines the release profile, including the unwind
 # panic strategy that the nbdkit plugin's panic boundary needs. Nightly and
 # Cargo-internal switches change what a stable toolchain compiles.
@@ -450,10 +451,9 @@ def prepare(output, package_format="deb"):
         }
         build_environment.update((key, value) for key, value in environment.items()
                                  if native_build_input(key, host))
-        command = [
-            "cargo", "build", "--release", "--locked", "--target", host,
-            "-p", "maki", "-p", "maki-attach", "-p", "maki-check", "-p", "maki-nbdkit",
-        ]
+        command = ["cargo", "build", "--release", "--locked", "--target", host]
+        for package in RELEASE_PACKAGES:
+            command.extend(["-p", package])
         print(f"Building candidate {version} ({package_format}) for {architecture} from {commit}", flush=True)
         subprocess.run(command, cwd=source, env=environment, check=True)
         package, package_fields, packaging_tool, package_environment = PACKAGE_BUILDERS[package_format](

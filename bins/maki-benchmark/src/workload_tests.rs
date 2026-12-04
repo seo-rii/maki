@@ -817,3 +817,126 @@ fn verification_checks_length_and_partial_pattern_blocks() {
         65
     ));
 }
+
+#[tokio::test]
+async fn a_failed_run_still_releases_the_writer_and_reports_both_failures() {
+    use maki_test_support::crash_backing::FaultOp;
+
+    let provider = Arc::new(AckWithoutDataProvider {
+        inner: FakeCryptoProvider::new(4096),
+        armed: AtomicBool::new(false),
+        discard_unit: None,
+        setup_ciphertexts: Mutex::new(HashMap::new()),
+        discarded: AtomicU64::new(0),
+    });
+    let backing = Arc::new(CrashableBacking::new());
+    let engine = attach_with_backing(provider.clone(), backing.clone()).await;
+    provider.armed.store(true, Ordering::Release);
+    let released = Arc::new(AtomicU64::new(0));
+    let attempts = released.clone();
+    backing.set_fault_hook(Some(Arc::new(move |op| {
+        matches!(op, FaultOp::ReleaseWriter).then(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            std::io::Error::other("witness unavailable")
+        })
+    })));
+    let mut options = options();
+    options.ops = 32;
+    options.read_percent = Some(70);
+    let error = run(engine, &options, 32 * 4096)
+        .await
+        .err()
+        .expect("discarded measured writes passed the benchmark");
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+    // The run's own failure comes first and is kept whole.
+    assert!(
+        error.starts_with("final verification failed at offset 0"),
+        "{error}"
+    );
+    assert!(
+        error.contains("the writer could not be released: witness unavailable"),
+        "{error}"
+    );
+}
+
+/// Unit 0's encryption fails at once; unit 1's waits for that failure, then
+/// takes many polls to end and records that it did.
+struct FailFirstProvider {
+    inner: FakeCryptoProvider,
+    armed: AtomicBool,
+    failed: tokio::sync::Notify,
+    slow_finished: AtomicBool,
+}
+
+#[async_trait]
+impl CryptoProvider for FailFirstProvider {
+    async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
+        self.inner.capabilities().await
+    }
+
+    async fn encrypt_batch(
+        &self,
+        context: &CryptoContext,
+        items: &[PlaintextUnit],
+    ) -> Result<Vec<CiphertextUnit>, CryptoError> {
+        if self.armed.load(Ordering::Acquire) {
+            if items.iter().any(|item| item.unit_index == 0) {
+                self.failed.notify_one();
+                return Err(CryptoError::NonRetryableRequest("refused".into()));
+            }
+            self.failed.notified().await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            let encrypted = self.inner.encrypt_batch(context, items).await;
+            self.slow_finished.store(true, Ordering::Release);
+            return encrypted;
+        }
+        self.inner.encrypt_batch(context, items).await
+    }
+
+    async fn decrypt_batch(
+        &self,
+        context: &CryptoContext,
+        items: &[CiphertextUnit],
+    ) -> Result<Vec<PlaintextUnit>, CryptoError> {
+        self.inner.decrypt_batch(context, items).await
+    }
+}
+
+#[tokio::test]
+async fn a_failed_run_releases_the_writer_only_after_its_requests_end() {
+    use maki_test_support::crash_backing::FaultOp;
+
+    let provider = Arc::new(FailFirstProvider {
+        inner: FakeCryptoProvider::new(4096),
+        armed: AtomicBool::new(false),
+        failed: tokio::sync::Notify::new(),
+        slow_finished: AtomicBool::new(false),
+    });
+    let backing = Arc::new(CrashableBacking::new());
+    let engine = attach_with_backing(provider.clone(), backing.clone()).await;
+    provider.armed.store(true, Ordering::Release);
+    // What the in-flight write had done when the writer was released.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (observed, slow) = (seen.clone(), provider.clone());
+    backing.set_fault_hook(Some(Arc::new(move |op| {
+        if matches!(op, FaultOp::ReleaseWriter) {
+            observed
+                .lock()
+                .unwrap()
+                .push(slow.slow_finished.load(Ordering::Acquire));
+        }
+        None
+    })));
+    let mut options = options();
+    options.ops = 2;
+    options.concurrency = 2;
+    let error = run(engine, &options, 2 * 4096)
+        .await
+        .err()
+        .expect("a refused write passed the benchmark");
+    assert!(error.starts_with("write at offset 0 failed"), "{error}");
+    assert!(!error.contains("released"), "{error}");
+    assert_eq!(*seen.lock().unwrap(), [true]);
+}

@@ -136,7 +136,8 @@ impl AttachConfig {
                 // The state reader treats each direct <volume>.nbd entry as a record.
                 if part.parent() == Some(state.as_path()) {
                     reserved |= part.file_name().is_some_and(|name| {
-                        name == "attach.lock" || name.as_encoded_bytes().ends_with(b".nbd")
+                        name == crate::plan::ATTACH_LOCK_FILE
+                            || name.as_encoded_bytes().ends_with(b".nbd")
                     });
                 }
             },
@@ -585,8 +586,19 @@ pub fn check_device_block_size(name: &str, value: u32) -> Result<(), ConfigError
     Ok(())
 }
 
-/// The longest backend identifier of a connection outside any attachment.
+/// The longest backend identifier the helper sends: a connection outside
+/// any attachment may use all of it, an attach record's identifier takes 41
+/// bytes.
 pub const MAX_RAW_IDENTIFIER_BYTES: usize = 255;
+
+/// Whether `identifier` can be a kernel backend identifier the helper
+/// sends: 1 to [`MAX_RAW_IDENTIFIER_BYTES`] printable ASCII characters, no
+/// space among them.
+pub fn printable_identifier(identifier: &str) -> bool {
+    !identifier.is_empty()
+        && identifier.len() <= MAX_RAW_IDENTIFIER_BYTES
+        && identifier.bytes().all(|byte| byte.is_ascii_graphic())
+}
 
 /// A backend identifier for a connection made outside any attachment
 /// (`maki-attach nbd-connect`, which provisioning and the qualification
@@ -596,9 +608,7 @@ pub const MAX_RAW_IDENTIFIER_BYTES: usize = 255;
 /// attachment.
 pub fn check_raw_identifier(identifier: &str) -> Result<(), ConfigError> {
     check_argument("--identifier", identifier)?;
-    if identifier.len() > MAX_RAW_IDENTIFIER_BYTES
-        || !identifier.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    if !printable_identifier(identifier) {
         return Err(ConfigError::Invalid(format!(
             "--identifier must be 1 to {MAX_RAW_IDENTIFIER_BYTES} printable ASCII characters \
              without spaces"

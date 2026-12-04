@@ -4,12 +4,12 @@
 
 use std::io::ErrorKind;
 
-use maki_backing::Backing;
+use maki_backing::{Backing, BackingFile};
 
-use crate::ab::{AbRecord, AbStore};
+use crate::ab::{read_copy, AbRecord, AbStore};
 use crate::allocation::AllocationMap;
 use crate::catalog::ShardCatalog;
-use crate::checkpoint::{CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
+use crate::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use crate::durable_proof::DurableProofStore;
 use crate::error::FormatError;
 use crate::layout;
@@ -22,6 +22,52 @@ pub struct CheckReport {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     pub info: Vec<String>,
+    /// What the next attach will do with the volume, set by a deep check
+    /// that ran to its end (`None` for the fast check and for a deep check
+    /// that stopped early). The deep check also states it as the
+    /// `deep check verdict: <word>` line of `info`, which is what the
+    /// commands print.
+    pub deep_verdict: Option<DeepVerdict>,
+}
+
+/// The deep check's one word for an operator (docs/operations.md, "Check a
+/// volume"); [`Display`](std::fmt::Display) prints that word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepVerdict {
+    /// Every allocated slot reads back; ordinary journal replay is all the
+    /// next attach does.
+    Clean,
+    /// Slot damage that a validated journal record newer than the
+    /// checkpoint repairs at the next attach.
+    Recoverable,
+    /// A check through a backing that only reads found nothing that attach
+    /// refuses, but none of what it read is shown to be on disk.
+    Unproven,
+    /// The volume is in the legacy superblock envelope v1: this build
+    /// attaches it only after an explicit migration
+    /// (docs/durable-recovery.md), whatever the rest of the check found.
+    Legacy,
+    /// Damage or metadata failure that nothing on the volume repairs: the
+    /// report holds errors.
+    Unrecoverable,
+}
+
+impl DeepVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeepVerdict::Clean => "clean",
+            DeepVerdict::Recoverable => "recoverable",
+            DeepVerdict::Unproven => "unproven",
+            DeepVerdict::Legacy => "legacy",
+            DeepVerdict::Unrecoverable => "unrecoverable",
+        }
+    }
+}
+
+impl std::fmt::Display for DeepVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl CheckReport {
@@ -115,12 +161,20 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         superblock.volume_uuid, superblock.generation, superblock.geometry.slot_size
     ));
 
-    // Recovery requires at least one checkpoint state file. The deep check
-    // handles decoding and comparing its contents.
+    // Recovery loads the newest valid checkpoint state copy and refuses to
+    // attach without one, so each copy is decoded here as `AbStore::load`
+    // reads it (32 bytes at most). The deep check reports the selected
+    // checkpoint sequence and compares it with the journal.
     let mut has_checkpoint_file = false;
+    let mut valid_checkpoint_copies = 0;
     for path in [CHECKPOINT_STATE_A, CHECKPOINT_STATE_B] {
         match backing.open(path, false) {
-            Ok(_) => has_checkpoint_file = true,
+            Ok(file) => {
+                has_checkpoint_file = true;
+                if checkpoint_copy_is_valid(file.as_ref())? {
+                    valid_checkpoint_copies += 1;
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) if matches!(e.kind(), ErrorKind::IsADirectory | ErrorKind::InvalidInput) => {
                 report
@@ -134,6 +188,16 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         report
             .errors
             .push("no checkpoint state file is present".into());
+    } else if valid_checkpoint_copies == 0 {
+        report.errors.push(
+            "no valid checkpoint state copy: no checkpoint state file decodes, and attach \
+             refuses the volume"
+                .into(),
+        );
+    } else if valid_checkpoint_copies == 1 {
+        report
+            .warnings
+            .push("checkpoint state: one copy is invalid (A/B fallback in use)".into());
     }
 
     // Valid sizes follow from the geometry; longer copies are never read
@@ -327,6 +391,14 @@ fn check_allocation_map(
         _ => return Ok(true),
     }
     Ok(false)
+}
+
+/// Whether one checkpoint state copy decodes, read as `AbStore::load` reads
+/// it: an empty, over-long or torn copy is invalid; any other read failure
+/// is an I/O error, which leaves the check inconclusive.
+fn checkpoint_copy_is_valid(file: &dyn BackingFile) -> Result<bool, FormatError> {
+    Ok(read_copy(file, CheckpointState::MAX_ENCODED_LEN)?
+        .is_some_and(|bytes| CheckpointState::decode(&bytes).is_ok()))
 }
 
 /// Recovery opens each cataloged or adoptable shard as a data file.

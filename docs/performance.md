@@ -34,7 +34,10 @@ operation or mismatch exits unsuccessfully without a success report. Generation
 tracking uses eight bytes per I/O slot with a 64 MiB budget; workloads above
 that bound are rejected before backing creation (see [the benchmark guide](benchmark.md)).
 
-Both text and JSON report throughput, IOPS and request latency. JSON schema
+Both text and JSON report throughput, IOPS and request latency. The text form
+is a summary that also names the provider, seed, read ratio and barrier
+spacing; only `--json` prints the complete report
+([reading the report](benchmark.md#reading-the-report)). JSON schema
 version 1 records provider type, operation count, I/O size, selected concurrency,
 FUA selection, the actual read-verification status and count, and the final
 FLUSH time. A mixed run with no reads reports verification as skipped; see the

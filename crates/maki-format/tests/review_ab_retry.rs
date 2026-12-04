@@ -14,7 +14,7 @@ use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
 use maki_format::durable_proof::DurableProof;
 use maki_format::geometry::Geometry;
-use maki_format::superblock::Superblock;
+use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
 use rand::{rngs::StdRng, SeedableRng};
@@ -88,15 +88,18 @@ fn retry_preserves_the_durable_copy_for_every_metadata_type() {
             restart,
         );
         failed_retry_retains_durable_copy(
-            Superblock {
-                generation: 0,
-                volume_uuid: Uuid::from_u128(1),
-                provider_type: "fake".into(),
-                crypto_compatibility_id: "test-profile-v1".into(),
-                key_identity: "k".into(),
-                geometry: Geometry::compute(512, 512, 512, 540, 512 * 1024, 512 * 64).unwrap(),
-                format_version: 1,
-                created_unix: 0,
+            VolumeSuperblock {
+                superblock: Superblock {
+                    generation: 0,
+                    volume_uuid: Uuid::from_u128(1),
+                    provider_type: "fake".into(),
+                    crypto_compatibility_id: "test-profile-v1".into(),
+                    key_identity: "k".into(),
+                    geometry: Geometry::compute(512, 512, 512, 540, 512 * 1024, 512 * 64).unwrap(),
+                    format_version: 1,
+                    created_unix: 0,
+                },
+                metadata_version: SUPERBLOCK_VERSION_V2,
             },
             restart,
         );
@@ -185,15 +188,18 @@ fn torn_retry_after_restart_keeps_an_acknowledged_copy_of_every_metadata_type() 
             sides,
         ));
         lost.extend(torn_retry_after_restart_loses(
-            Superblock {
-                generation: 0,
-                volume_uuid: Uuid::from_u128(1),
-                provider_type: "fake".into(),
-                crypto_compatibility_id: "test-profile-v1".into(),
-                key_identity: "k".into(),
-                geometry: Geometry::compute(512, 512, 512, 540, 512 * 1024, 512 * 64).unwrap(),
-                format_version: 1,
-                created_unix: 0,
+            VolumeSuperblock {
+                superblock: Superblock {
+                    generation: 0,
+                    volume_uuid: Uuid::from_u128(1),
+                    provider_type: "fake".into(),
+                    crypto_compatibility_id: "test-profile-v1".into(),
+                    key_identity: "k".into(),
+                    geometry: Geometry::compute(512, 512, 512, 540, 512 * 1024, 512 * 64).unwrap(),
+                    format_version: 1,
+                    created_unix: 0,
+                },
+                metadata_version: SUPERBLOCK_VERSION_V2,
             },
             sides,
         ));

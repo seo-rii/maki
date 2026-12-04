@@ -660,6 +660,20 @@ fn rpc_chunk_len(sizes: impl Iterator<Item = usize>, max_items: usize, mut bytes
     count
 }
 
+/// Await `future`, or `None` once a poll of it panicked. The future is
+/// never polled again after a panic and is dropped with this call.
+async fn unless_panicked<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(move |cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Ready(output)) => std::task::Poll::Ready(Some(output)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(_) => std::task::Poll::Ready(None),
+        }
+    })
+    .await
+}
+
 const DEADLINE_MESSAGE: &str = "operation deadline exceeded";
 
 pub(crate) fn deadline_error() -> CryptoError {
@@ -1375,18 +1389,30 @@ impl EndpointSet {
         endpoint.inflight.fetch_add(1, Ordering::SeqCst);
         let _inflight = InflightGuard(&endpoint.inflight);
         let started = self.clock.now();
-        let result = match request {
-            Request::Encrypt(items) => endpoint
-                .provider
-                .encrypt_batch(context, items)
-                .await
-                .map(Response::Encrypted),
-            Request::Decrypt(items) => endpoint
-                .provider
-                .decrypt_batch(context, items)
-                .await
-                .map(Response::Decrypted),
+        let call = async {
+            match request {
+                Request::Encrypt(items) => endpoint
+                    .provider
+                    .encrypt_batch(context, items)
+                    .await
+                    .map(Response::Encrypted),
+                Request::Decrypt(items) => endpoint
+                    .provider
+                    .decrypt_batch(context, items)
+                    .await
+                    .map(Response::Decrypted),
+            }
         };
+        // A panic of this endpoint's call is this endpoint's failure: it
+        // charges the breaker and a retry-safe request fails over, rather
+        // than unwinding out of the dispatch with the permit dropped without
+        // a verdict. The call may have reached the provider, so the error is
+        // not marked unsent; it carries no panic payload.
+        let result = unless_panicked(call).await.unwrap_or_else(|| {
+            Err(CryptoError::Retryable(
+                "crypto endpoint call panicked".to_string(),
+            ))
+        });
         // A peer may support sizes that are outside the common contract.
         // Validate that contract in the same attempt as the transport and
         // per-peer checks, so an invalid Ok response charges its breaker and

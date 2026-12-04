@@ -77,17 +77,6 @@ def helper_closure(*packages):
     return names
 
 
-def release_package_sets():
-    """The `-p` lists of the release workflow's builds of the helper."""
-    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
-    sets = []
-    for line in workflow.splitlines():
-        packages = re.findall(r"-p\s+(\S+)", line)
-        if "cargo build" in line and HELPER in packages:
-            sets.append(packages)
-    return sets
-
-
 def workspace_members():
     metadata = json.loads(subprocess.check_output([
         "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
@@ -137,12 +126,11 @@ class HelperClosureContract(unittest.TestCase):
     def test_built_beside_the_released_packages_too(self):
         # The release builds the helper together with the daemon and the
         # plugin, whose features reach the dependencies they share with it.
-        members = workspace_members()
-        sets = release_package_sets()
-        self.assertTrue(sets, "no build of maki-attach in release.yml")
-        for packages in sets:
-            self.assertTrue(set(packages) - {HELPER}, packages)
-            self.assert_clean(helper_closure(*packages), members)
+        from scripts.prepare_release import RELEASE_PACKAGES
+
+        self.assertIn(HELPER, RELEASE_PACKAGES)
+        self.assertTrue(set(RELEASE_PACKAGES) - {HELPER}, RELEASE_PACKAGES)
+        self.assert_clean(helper_closure(*RELEASE_PACKAGES), workspace_members())
 
 
 def features_of(package):

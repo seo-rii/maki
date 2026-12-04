@@ -22,9 +22,9 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
 use async_trait::async_trait;
 use base64::Engine as _;
+use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
 use maki_crypto::{
@@ -151,9 +151,8 @@ fn append_owned_response_chunk(
     }
 }
 
-/// Wipe every string in a JSON document in place. Payload encodings are
-/// reversible, so an encoded payload is plaintext; the document is wiped
-/// as soon as it has been serialized (request) or read (response).
+/// Wipe every string in a JSON document in place, including object keys.
+/// Encoded payloads can be reversible, so treat them as plaintext.
 pub fn zeroize_json(value: &mut Value) {
     match value {
         Value::String(s) => s.zeroize(),
@@ -565,7 +564,10 @@ impl std::fmt::Debug for HttpCryptoProvider {
 /// following a symlink, and if it does hold a `PRIVATE KEY` block it must
 /// be owned by root or the process's user and not be readable by group or
 /// others. Certificates and CA bundles may be symlinks (`/etc/ssl/certs`,
-/// certbot's `live/`).
+/// certbot's `live/`) and have any owner, but a CA bundle decides which
+/// endpoints receive plaintext, as the volume configuration naming it does:
+/// no TLS file may be writable by others, and one its group may write is
+/// read with a warning. The checks describe the descriptor that is read.
 pub fn read_tls_file(
     section: &str,
     what: &str,
@@ -632,6 +634,26 @@ pub fn read_tls_file(
                 "holds a private key and has mode {mode:04o}: it is readable by the group or \
                  by others; make it 0600 or 0400, or move the key to client_key (SPEC 9)"
             )));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A POSIX ACL that grants write access shows in the group bits,
+        // which then hold the ACL mask.
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o002 != 0 {
+            return Err(fail(format!(
+                "has mode {mode:04o}: it is writable by others, who could replace what this \
+                 transport trusts or presents; make it 0644"
+            )));
+        }
+        if mode & 0o020 != 0 {
+            tracing::warn!(
+                "[crypto.{section}.tls] {what} {path:?} has mode {mode:04o}: it is writable by \
+                 its group, whose members could replace what this transport trusts or \
+                 presents; make it 0644"
+            );
         }
     }
     Ok(std::mem::take(&mut *bytes))
@@ -1008,6 +1030,11 @@ fn request_target(
     Ok((method, url))
 }
 
+/// A cleartext HTTP endpoint must be loopback.
+fn is_loopback_host(host: &str) -> bool {
+    maki_format::config::is_loopback_host(maki_crypto::remote::unbracketed_host(host))
+}
+
 impl HttpCryptoProvider {
     pub fn new(spec: HttpProviderSpec) -> Result<Self, CryptoError> {
         Self::with_client(spec, std::convert::identity)
@@ -1061,9 +1088,23 @@ impl HttpCryptoProvider {
                     "header {name:?} has an invalid HTTP header value (control character?)"
                 )));
             }
+            // The rule of configuration validation: a path the URL parser
+            // would change (a dot segment, a space, a backslash) is refused
+            // rather than sent elsewhere. Never quote it.
+            maki_format::config::check_http_operation_path(&op.path)
+                .map_err(|reason| fatal(format!("HTTP operation path {reason}")))?;
             let (_, url) = request_target(&spec.base_url, op)?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));
+            }
+            // Block plaintext never crosses the network in clear, whoever
+            // built this provider: configuration validation refuses such an
+            // endpoint too, as the gRPC provider does itself.
+            let loopback = url.host_str().is_some_and(is_loopback_host);
+            if url.scheme() == "http" && !loopback {
+                return Err(fatal(
+                    "plaintext http:// endpoints are permitted only on loopback",
+                ));
             }
         }
         // Never follow redirects: reqwest would replay the body (plaintext

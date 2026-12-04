@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use super::command::{capture, finish_by, step_deadline, Policy};
+use super::command::{capture, finish_by, state_parent_and_group, step_deadline, Policy};
 
 /// Fixture directories are named by pid + wall clock; the clock can repeat
 /// within one process (coarse ticks), so a per-process sequence keeps them
@@ -175,6 +175,119 @@ fn ordinary_exit_status_and_captured_output_are_preserved() {
     fixture.assert_reaped("parent");
 }
 
+/// A command that merely exits non-zero leaves nothing to end but its
+/// unreaped leader, so its failure is returned without waiting out the
+/// termination grace: waiting it cost every failing step a second, mostly
+/// under the attach lock (cleanup's `vgchange` on a dead daemon among them).
+#[test]
+fn a_command_that_exits_non_zero_is_not_held_for_the_termination_grace() {
+    let patient = Policy {
+        timeout: Duration::from_secs(5),
+        terminate_grace: Duration::from_secs(3),
+        ..policy()
+    };
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    let output = capture(&mut fixture.command("failure"), patient).unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    fixture.assert_reaped("parent");
+    let started = Instant::now();
+    let output = capture(&mut fixture_failure(), patient).unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A member of a failed command's group that is still running keeps its
+/// grace after SIGTERM, and only for as long as it runs: one that takes a
+/// moment to end on SIGTERM ends on its own, and the result follows as soon
+/// as it has, not when the whole grace has passed.
+#[test]
+fn a_running_group_member_keeps_its_grace_and_no_more() {
+    let patient = Policy {
+        timeout: Duration::from_secs(5),
+        terminate_grace: Duration::from_secs(3),
+        ..policy()
+    };
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    let output = capture(&mut fixture.command("graceful-descendant"), patient).unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(
+        fixture.0.join("graceful").exists(),
+        "the descendant was killed before its SIGTERM handler finished"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    fixture.assert_reaped("parent");
+    fixture.assert_reaped("descendant");
+}
+
+/// A member of the group that has ended on SIGTERM but that its parent, a
+/// process outside the group, has not reaped yet still counts: the group is
+/// gone only once it is reaped, and the cleanup checks that the group is
+/// gone after reaping the leader. Going on at the first look that found no
+/// running member turned the command's own failure into a failed cleanup.
+#[test]
+fn an_ended_member_its_parent_has_not_reaped_yet_still_holds_the_group() {
+    let patient = Policy {
+        timeout: Duration::from_secs(5),
+        terminate_grace: Duration::from_secs(4),
+        ..policy()
+    };
+    let fixture = Fixture::new();
+    let started = Instant::now();
+    let output = capture(&mut fixture.command("late-reaper"), patient)
+        .expect("the command's own failure is reported");
+    assert_eq!(output.status.code(), Some(7));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    fixture.assert_reaped("parent");
+    fixture.assert_reaped("descendant");
+}
+
+/// A process's group is read from its `/proc` status line, whose command
+/// name can hold parentheses and spaces of its own.
+#[test]
+fn a_process_group_is_read_after_the_last_parenthesis_of_the_name() {
+    assert_eq!(
+        state_parent_and_group(b"4242 (a) b (c)) Z 1 77 77 0 -1 4194560 0\n"),
+        Some((b'Z', 1, 77))
+    );
+    assert_eq!(
+        state_parent_and_group(b"7 (sh) S 1 7 7 0"),
+        Some((b'S', 1, 7))
+    );
+    for unreadable in [
+        &b"7 sh S 1 7"[..],
+        b"7 (sh) S 1",
+        b"7 (sh) SS 1 7",
+        b"7 (sh) S 1 x",
+        b"7 (sh) S x 7",
+    ] {
+        assert_eq!(state_parent_and_group(unreadable), None);
+    }
+    let own = std::fs::read("/proc/self/stat").unwrap();
+    assert_eq!(
+        state_parent_and_group(&own).map(|(_, parent, group)| (parent, group)),
+        Some(unsafe { (libc::getppid(), libc::getpgrp()) })
+    );
+}
+
 /// A caller can hand the helper an ignored SIGCHLD through exec (a wrapper
 /// that ignores it and runs `maki-attach` directly, through sudo or through
 /// bash). The kernel then reaps every exited command itself, so waiting for
@@ -249,6 +362,80 @@ fn child_fixture() {
             assert!(output.status.success());
             let output = capture(&mut fixture_failure(), patient).unwrap();
             assert_eq!(output.status.code(), Some(3));
+        }
+        "graceful-descendant" => {
+            // A member of the group that outlives the leader and ends on
+            // SIGTERM only after a moment: its handler runs another process.
+            let mut descendant = Command::new("/bin/sh");
+            descendant
+                .args([
+                    "-c",
+                    "trap 'sleep 0.2; : > \"$MAKI_COMMAND_FIXTURE_DIR/graceful\"; exit 0' TERM; \
+                     : > \"$MAKI_COMMAND_FIXTURE_DIR/ready\"; \
+                     while :; do sleep 0.05; done",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[allow(clippy::zombie_processes)]
+            let child = descendant.spawn().unwrap();
+            std::fs::write(directory.join("descendant"), child.id().to_string()).unwrap();
+            // Only once its handler is installed does SIGTERM test the grace.
+            let waited = Instant::now();
+            while !directory.join("ready").exists() {
+                assert!(waited.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::process::exit(7);
+        }
+        "late-reaper" => {
+            // A reaper in a group of its own starts a member of this group
+            // that ends at once on SIGTERM, and reaps it only a second later.
+            let mut reaper = Command::new(std::env::current_exe().unwrap());
+            reaper
+                .args([
+                    "--exact",
+                    "exec::command_tests::child_fixture",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("MAKI_COMMAND_SCENARIO", "reaper")
+                .env("MAKI_COMMAND_GROUP", std::process::id().to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            #[allow(clippy::zombie_processes)]
+            let _reaper = reaper.spawn().unwrap();
+            let waited = Instant::now();
+            while !directory.join("ready").exists() {
+                assert!(waited.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::process::exit(7);
+        }
+        "reaper" => {
+            let group: i32 = std::env::var("MAKI_COMMAND_GROUP")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // The reaper overwrote "parent"; the leader is the one to check.
+            std::fs::write(directory.join("parent"), group.to_string()).unwrap();
+            let mut member = Command::new("/bin/sh");
+            member
+                .args([
+                    "-c",
+                    "trap 'exit 0' TERM; : > \"$MAKI_COMMAND_FIXTURE_DIR/ready\"; \
+                     while :; do sleep 0.05; done",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(group);
+            let mut member = member.spawn().unwrap();
+            std::fs::write(directory.join("descendant"), member.id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            member.wait().unwrap();
         }
         "failure" => {
             println!("fixture stdout");
@@ -336,4 +523,55 @@ fn lvm_is_told_not_to_warn_about_a_descriptor_the_helper_inherited() {
         "",
         "the LVM preflight refuses a report with anything on standard error"
     );
+}
+
+/// A caller outside the executor (the failed-start hook's `systemctl`
+/// calls) runs its commands as the executor runs its own: in the clean
+/// environment, within the limit it names and with bounded output, and a
+/// refusal carries the end of what the command wrote to stderr.
+#[test]
+fn a_bounded_command_runs_as_the_executors_own_commands_do() {
+    let environment =
+        super::run_bounded("environment", "env", &[], Duration::from_secs(15)).unwrap();
+    let mut names: Vec<_> = String::from_utf8(environment)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["LC_ALL", "LVM_SUPPRESS_FD_WARNINGS", "PATH"]);
+
+    let refusal = super::run_bounded(
+        "refusal",
+        "sh",
+        &["-c", "echo 'Unit is masked.' >&2; exit 1"],
+        Duration::from_secs(15),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&refusal, super::ExecError::StepFailed { step, status: Some(1), detail }
+            if step == "refusal" && detail == "Unit is masked."),
+        "{refusal}"
+    );
+
+    let flood = super::run_bounded(
+        "flood",
+        "sh",
+        &["-c", "head -c 1000000 /dev/zero"],
+        Duration::from_secs(15),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&flood, super::ExecError::Io(error) if error.kind() == io::ErrorKind::InvalidData),
+        "{flood}"
+    );
+
+    let started = Instant::now();
+    let stalled =
+        super::run_bounded("stalled", "sleep", &["30"], Duration::from_millis(150)).unwrap_err();
+    assert!(
+        matches!(&stalled, super::ExecError::Io(error) if error.kind() == io::ErrorKind::TimedOut),
+        "{stalled}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
 }

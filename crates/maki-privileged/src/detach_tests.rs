@@ -424,3 +424,46 @@ fn an_attribute_that_stays_missing_fails_the_observation_with_its_path() {
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(error.to_string().contains("nbd3p1/partition"), "{error}");
 }
+
+/// One reading of an LVM device-mapper uuid for every caller: the VG and LV
+/// UUIDs (32 alphanumerics each, as [`mapper_uuid`] writes them) and the
+/// optional suffix of a layer below the LV.
+#[test]
+fn an_lvm_mapping_uuid_is_read_in_one_form() {
+    let vg = "aaaaaabbbbccccddddeeeeffffgggggg";
+    let lv = "hhhhhhiiiijjjjkkkkllllmmmmnnnnnn";
+    let whole = format!("LVM-{vg}{lv}");
+    let parsed = lvm_dm_uuid(&whole).unwrap();
+    assert_eq!((parsed.vg, parsed.lv, parsed.suffix), (vg, lv, None));
+    assert_eq!(
+        lvm_dm_uuid(&mapper_uuid(
+            "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg",
+            "hhhhhh-iiii-jjjj-kkkk-llll-mmmm-nnnnnn"
+        )),
+        Some(parsed)
+    );
+    for suffix in ["tdata", "real", "cow", "t_x"] {
+        let layer = format!("LVM-{vg}{lv}-{suffix}");
+        let parsed = lvm_dm_uuid(&layer).unwrap();
+        assert_eq!(
+            (parsed.vg, parsed.lv, parsed.suffix),
+            (vg, lv, Some(suffix))
+        );
+    }
+    for other in [
+        String::new(),
+        "LVM-".into(),
+        format!("LVM-{vg}"),
+        format!("LVM-{vg}{}", &lv[..31]),
+        format!("LVM-{vg}{lv}x"),
+        format!("LVM-{vg}{lv}-"),
+        format!("LVM-{vg}{lv}-t-data"),
+        format!("LVM-{vg}{lv}-t data"),
+        format!("LVM-{}{lv}", vg.replace('a', "-")),
+        format!("lvm-{vg}{lv}"),
+        format!("CRYPT-LUKS2-{vg}{lv}"),
+        format!("LVM-{vg}{}é", &lv[..30]),
+    ] {
+        assert_eq!(lvm_dm_uuid(&other), None, "{other}");
+    }
+}

@@ -95,6 +95,27 @@ fn with(section: &str) -> String {
     format!("{}\n{section}\n", base())
 }
 
+/// [`with`] on a batched layout of [`base`]: `base` sends one unit per
+/// request, so its ciphertext budgets need to hold one unit only.
+fn batched(section: &str) -> String {
+    let mut raw = base();
+    for (op, data) in [("encrypt", "/ct"), ("decrypt", "/pt")] {
+        let response = format!("[crypto.http.{op}.response]\ndata_path = \"{data}\"\n");
+        assert!(raw.contains(&response));
+        raw = raw.replace(
+            &response,
+            &format!(
+                "[crypto.http.{op}.body]\nitems_path = \"/items\"\n\
+                 [crypto.http.{op}.body.item_fields]\n\"/data\" = {{ source = \"payload\" }}\n\
+                 \"/unit\" = {{ source = \"unit_index\" }}\n\
+                 [crypto.http.{op}.response]\nitems_path = \"/items\"\n\
+                 item_index_path = \"/unit\"\ndata_path = \"{data}\"\n"
+            ),
+        );
+    }
+    format!("{raw}\n{section}\n")
+}
+
 // ---------- shipped configurations ----------
 
 #[test]
@@ -705,7 +726,7 @@ fn audit_20260907_pending_capacity_must_cover_a_full_batch() {
     ));
     assert!(msg.contains("max_pending_crypto_bytes"), "{msg}");
     // Smaller decrypt-lane pending budget than a full batch.
-    let msg = err(&with(
+    let msg = err(&batched(
         "[limits]\nmax_ciphertext_bytes = \"512KiB\"\nmax_plaintext_bytes = \"256KiB\"\n\
          [crypto.batch]\nmax_bytes = \"1MiB\"\n",
     ));
@@ -723,12 +744,12 @@ fn audit_20260907_pending_capacity_must_cover_a_full_batch() {
 /// rather than bounded.
 #[test]
 fn followup_inflight_byte_budgets_must_cover_a_full_batch() {
-    let msg = err(&with(
+    let msg = err(&batched(
         "[limits]\nmax_crypto_inflight_bytes = \"512KiB\"\n\
          [crypto.batch]\nmax_bytes = \"1MiB\"\n",
     ));
     assert!(msg.contains("max_crypto_inflight_bytes"), "{msg}");
-    let msg = err(&with(
+    let msg = err(&batched(
         "[limits]\nmax_inflight_bytes_per_endpoint = \"512KiB\"\n\
          [crypto.batch]\nmax_bytes = \"1MiB\"\n",
     ));
@@ -1202,5 +1223,106 @@ fn websocket_endpoint_requires_an_encodable_handshake_path() {
             "{message}"
         );
         ok(&make("team%20a"));
+    }
+}
+
+/// serde reports a missing field without a location, and the TOML layer
+/// then points at the table being read: for a top-level section or key that
+/// is the document root, line 1, column 1, whatever is written there. The
+/// error names the missing item instead, from the schema, never the input.
+#[test]
+fn a_missing_top_level_section_or_key_is_named() {
+    let document = "# volume configuration\nconfig_schema_version = 1\n";
+    for (item, missing) in [
+        ("config_schema_version", "key config_schema_version"),
+        ("volume", "section [volume]"),
+        ("crypto", "section [crypto]"),
+        ("backing", "section [backing]"),
+    ] {
+        let raw = base();
+        let start = raw
+            .find(&format!("\n[{item}]\n"))
+            .unwrap_or_else(|| raw.find(&format!("\n{item} =")).unwrap());
+        // Up to the next top-level section, keeping its sub-tables only
+        // where they belong to the removed one.
+        let rest = &raw[start + 1..];
+        let end = rest
+            .match_indices("\n[")
+            .map(|(at, _)| at)
+            .find(|&at| {
+                let header = &rest[at + 1..];
+                !header.starts_with(&format!("[{item}."))
+                    && !header.starts_with(&format!("[[{item}."))
+            })
+            .map_or(raw.len(), |at| start + 1 + at);
+        let without = format!("{}{}", &raw[..start], &raw[end..]);
+        assert_eq!(
+            err(&without),
+            format!("config parse error: missing required {missing}"),
+            "{without}"
+        );
+    }
+    // An error the parser locates elsewhere keeps its location.
+    let raw = base().replace("[backing]\nroot = \"/x\"\n", "");
+    let unknown = format!("{raw}[backing]\nroot = \"/x\"\nunknown = 1\n")
+        .replace("[volume]\nname = \"t\"\nmax_virtual_size = \"1GiB\"\n", "");
+    let line = unknown
+        .lines()
+        .position(|line| line == "unknown = 1")
+        .unwrap()
+        + 1;
+    assert_eq!(
+        err(&unknown),
+        format!(
+            "config parse error: invalid TOML or configuration schema at line {line}, column 1"
+        )
+    );
+    // A document that is not even TOML still reports where it breaks.
+    assert!(err(&format!("{document}[volume\n"))
+        .starts_with("config parse error: invalid TOML or configuration schema at line 3"));
+}
+
+/// Inside a section the location is the section's header, which names the
+/// table to look at.
+#[test]
+fn a_missing_key_inside_a_section_points_at_its_header() {
+    let raw = base().replace("name = \"t\"\n", "");
+    let line = raw.lines().position(|line| line == "[volume]").unwrap() + 1;
+    assert_eq!(
+        err(&raw),
+        format!(
+            "config parse error: invalid TOML or configuration schema at line {line}, column 1"
+        )
+    );
+}
+
+/// `crypto.capabilities.stateless` is carried with the capabilities but
+/// nothing reads it: a provider declared stateful is retried, failed over and
+/// decrypted after a restart exactly like a stateless one. Declaring it is
+/// accepted with a warning that says so.
+#[test]
+fn a_stateful_capability_declaration_draws_a_warning() {
+    let stateful = base().replace(
+        "max_ciphertext_size = 4384\n",
+        "max_ciphertext_size = 4384\nstateless = false\n",
+    );
+    let config = parse(&stateful);
+    config.validate().unwrap();
+    let warnings = config.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("[crypto.capabilities] stateless = false has no effect"),
+        "{warnings:?}"
+    );
+    assert!(!warnings[0].contains('\n'), "{warnings:?}");
+
+    for raw in [
+        base(),
+        base().replace(
+            "max_ciphertext_size = 4384\n",
+            "max_ciphertext_size = 4384\nstateless = true\n",
+        ),
+    ] {
+        assert!(parse(&raw).warnings().is_empty());
     }
 }

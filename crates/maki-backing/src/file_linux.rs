@@ -538,33 +538,59 @@ impl Directory {
 
     fn open_file(&self, path: &str, create: bool, read_only: bool) -> io::Result<File> {
         let (parent, child) = self.parent(path)?;
+        // O_NONBLOCK lets a FIFO planted under the name be opened and then
+        // refused below as not a regular file. Without it an O_RDONLY open
+        // (read-only views, shared locks) waits for a writer forever. It
+        // changes nothing for the regular files accepted here.
         let access = if read_only {
             libc::O_RDONLY
         } else {
             libc::O_RDWR
         } | libc::O_NONBLOCK;
-        let file = if create {
-            create_or_open(&parent, &child, access)?
-        } else {
-            open_at(&parent, &child, access)?
-        };
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "backing entry is not a regular file",
-            ));
+        // An inode with no name was removed, or replaced by a rename, after
+        // the open: the name is gone or names another file, which the next
+        // open finds (a name that is gone fails that open with `NotFound`).
+        // One more look is enough for one race. An inode that has lost its
+        // name again by then cannot tell a removal from another replacement,
+        // so the open fails, never as a second link and never as `NotFound`,
+        // which callers take for a name that does not exist.
+        for _ in 0..2 {
+            let file = if create {
+                create_or_open(&parent, &child, access)?
+            } else {
+                open_at(&parent, &child, access)?
+            };
+            #[cfg(test)]
+            AFTER_OPEN.with(|hook| {
+                if let Some(race) = hook.borrow_mut().as_mut() {
+                    race();
+                }
+            });
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "backing entry is not a regular file",
+                ));
+            }
+            // O_NOFOLLOW does not reject hardlinks. Inspect the opened inode,
+            // including existing files opened with O_CREAT and volume locks.
+            // This cannot prevent another link from being added after the
+            // check.
+            match metadata.nlink() {
+                0 => continue,
+                1 => return Ok(file),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "backing entry must have exactly one hard link",
+                    ))
+                }
+            }
         }
-        // O_NOFOLLOW does not reject hardlinks. Inspect the opened inode,
-        // including existing files opened with O_CREAT and volume locks.
-        // This cannot prevent another link from being added after the check.
-        if metadata.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "backing entry must have exactly one hard link",
-            ));
-        }
-        Ok(file)
+        Err(io::Error::other(
+            "backing entry was removed or replaced again while it was opened",
+        ))
     }
 
     /// A lock file opened read-only, created first only if it is missing.
@@ -581,6 +607,17 @@ impl Directory {
 #[cfg(test)]
 #[path = "root_directory_tests.rs"]
 mod root_directory_tests;
+
+#[cfg(test)]
+thread_local! {
+    /// What a test runs between an open and the inspection of what it opened.
+    static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[path = "open_race_tests.rs"]
+mod open_race_tests;
 
 #[cfg(test)]
 #[path = "creation_owner_tests.rs"]
@@ -613,6 +650,15 @@ fn entry_exists(parent: &File, child: &CStr) -> io::Result<bool> {
         ));
     }
     Ok(true)
+}
+
+/// Refuse to act on a final-component symlink. `unlinkat` and `renameat`
+/// never follow one, so without this check `remove` and `rename` would
+/// remove, move or replace the link itself; the backing refuses it as it
+/// does everywhere else (and as other platforms do in `resolve`). A
+/// missing entry is left to the operation that follows.
+fn refuse_symlink(parent: &File, child: &CStr) -> io::Result<()> {
+    entry_exists(parent, child).map(drop)
 }
 
 struct DirectoryStream(*mut libc::DIR);
@@ -1131,7 +1177,7 @@ impl Backing for FileBacking {
     fn remove(&self, path: &str) -> io::Result<()> {
         self.writable()?;
         let (parent, child) = self.directory.parent(path)?;
-        entry_exists(&parent, &child)?;
+        refuse_symlink(&parent, &child)?;
         // SAFETY: unlinkat removes the named entry, never follows a final link.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), child.as_ptr(), 0) } != 0 {
             return Err(io::Error::last_os_error());
@@ -1143,8 +1189,8 @@ impl Backing for FileBacking {
         self.writable()?;
         let (source, from) = self.directory.parent(from)?;
         let (target, to) = self.directory.parent(to)?;
-        entry_exists(&source, &from)?;
-        entry_exists(&target, &to)?;
+        refuse_symlink(&source, &from)?;
+        refuse_symlink(&target, &to)?;
         // SAFETY: pinned parents and valid names. renameat never follows a final
         // symlink; a concurrent link replacement can move only the link itself.
         if unsafe {

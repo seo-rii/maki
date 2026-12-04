@@ -146,6 +146,13 @@ fn timeout(ms: u64) -> io::Result<Duration> {
     Ok(Duration::from_millis(ms))
 }
 
+/// Name the file an error is about: a configuration names up to six paths,
+/// and a bare "No such file or directory" does not say which one is wrong.
+/// The kind is kept. Paths are the operator's own input, not secrets.
+fn about_file<'a>(what: &'static str, path: &'a Path) -> impl FnOnce(io::Error) -> io::Error + 'a {
+    move |error| io::Error::new(error.kind(), format!("{what} {path:?}: {error}"))
+}
+
 fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -154,7 +161,25 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | if private { libc::O_NOFOLLOW } else { 0 });
     }
-    let mut file = options.open(path)?;
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        // O_NOFOLLOW answers a final symlink with ELOOP, whose text
+        // ("Too many levels of symbolic links") reads as a loop. A real loop
+        // in a directory above it answers ELOOP too, and keeps that text.
+        #[cfg(unix)]
+        Err(error)
+            if private
+                && error.raw_os_error() == Some(libc::ELOOP)
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+        {
+            return Err(io::Error::new(
+                error.kind(),
+                "is a symbolic link, which is not followed for a private key: name the file itself",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_TLS_FILE_BYTES as u64 {
         return Err(invalid(
@@ -164,7 +189,11 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
     // A private key is a secret file. Its owner can read and rewrite it
     // whatever its mode, so it must belong to root or to the user this
     // process runs as. Both checks describe the opened descriptor.
-    // Certificates and CA bundles are public and may have any owner.
+    // Certificates and CA bundles are public and may have any owner, but a
+    // CA bundle decides which peer is trusted and a certificate which
+    // identity is presented: one that others may write is refused, one its
+    // group may write is read with a warning (the volume configuration's
+    // rule for the same reason).
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -185,6 +214,29 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
                 io::ErrorKind::PermissionDenied,
                 "TLS key must not be accessible to group or others",
             ));
+        }
+    }
+    #[cfg(unix)]
+    if !private {
+        use std::os::unix::fs::PermissionsExt;
+        // A POSIX ACL that grants write access shows in the group bits,
+        // which then hold the ACL mask.
+        let mode = metadata.permissions().mode() & 0o7777;
+        if mode & 0o002 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "TLS certificate file has mode {mode:04o}: it is writable by others, who \
+                     could replace the trusted CA or the presented certificate; make it 0644"
+                ),
+            ));
+        }
+        if mode & 0o020 != 0 {
+            tracing::warn!(
+                "TLS certificate file {} has mode {mode:04o}: it is writable by its group, whose \
+                 members could replace the trusted CA or the presented certificate; make it 0644",
+                path.display()
+            );
         }
     }
     // The buffer owns its wipe duty before the first file byte is copied.
@@ -221,8 +273,11 @@ fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
 
 fn roots(path: &Path) -> io::Result<rustls::RootCertStore> {
     let mut store = rustls::RootCertStore::empty();
-    for cert in certificates(path)? {
-        store.add(cert).map_err(tls_error)?;
+    for cert in certificates(path).map_err(about_file("TLS CA bundle", path))? {
+        store
+            .add(cert)
+            .map_err(tls_error)
+            .map_err(about_file("TLS CA bundle", path))?;
     }
     Ok(store)
 }
@@ -284,8 +339,8 @@ fn signing_key(path: &Path) -> io::Result<Arc<dyn rustls::sign::SigningKey>> {
 
 fn identity(files: &TlsFiles) -> io::Result<Arc<rustls::sign::SingleCertAndKey>> {
     let certified = rustls::sign::CertifiedKey::new(
-        certificates(&files.cert_file)?,
-        signing_key(&files.key_file)?,
+        certificates(&files.cert_file).map_err(about_file("TLS certificate", &files.cert_file))?,
+        signing_key(&files.key_file).map_err(about_file("TLS private key", &files.key_file))?,
     );
     certified.keys_match().map_err(tls_error)?;
     Ok(Arc::new(rustls::sign::SingleCertAndKey::from(certified)))
@@ -298,7 +353,9 @@ pub fn certificate_fingerprint(der: &[u8]) -> String {
 
 /// Compute the allow-list identity from the first certificate in a PEM file.
 pub fn certificate_file_fingerprint(path: &Path) -> io::Result<String> {
-    Ok(certificate_fingerprint(&certificates(path)?[0]))
+    Ok(certificate_fingerprint(
+        &certificates(path).map_err(about_file("certificate", path))?[0],
+    ))
 }
 
 /// A client's TLS configuration and the verifier it was built with.
@@ -1048,6 +1105,14 @@ impl Server {
     /// `PermissionDenied`, a final answer. Closing the connection instead
     /// looks to the client like an outage: failover would try the next
     /// frontend and a remote session would keep running.
+    ///
+    /// For the same reason an envelope this server refuses (another wire
+    /// version, an unknown field) is answered as invalid, or denied without a
+    /// role, when it still names its request id (see [`refused_envelope_id`]):
+    /// a client of this version reports `InvalidInput` or `PermissionDenied`,
+    /// both final, and one of another version receives an answer in a
+    /// version it does not read. A frame that names no id cannot be answered
+    /// and closes the connection.
     fn respond<R: Serialize>(
         &self,
         mut tls: ServerStream,
@@ -1061,31 +1126,44 @@ impl Server {
             error
         };
         let frame = read_frame(&mut tls).map_err(failed)?;
-        let request = parse_request(&frame).map_err(failed)?;
-        remaining(deadline).map_err(failed)?;
-        let operation = request.request.get().as_bytes();
-        let outcome = match role {
-            Some(role) => handler(role, operation),
-            None => Err(unlisted()),
-        };
-        let (response, error) = match outcome {
-            Ok(response) => (Some(response), None),
-            Err(error) => {
-                log_refusal(&tls, role, operation, &error);
-                (None, Some(wire_error(&error)))
+        let (id, response, error, result) = match parse_request(&frame) {
+            Ok(request) => {
+                remaining(deadline).map_err(failed)?;
+                let operation = request.request.get().as_bytes();
+                let outcome = match role {
+                    Some(role) => handler(role, operation),
+                    None => Err(unlisted()),
+                };
+                let result = role.map(|_| ()).ok_or_else(unlisted);
+                match outcome {
+                    Ok(response) => (request.id, Some(response), None, result),
+                    Err(error) => {
+                        log_refusal(&tls, role, operation, &error);
+                        (request.id, None, Some(wire_error(&error)), result)
+                    }
+                }
+            }
+            Err(refused) => {
+                let Some(id) = refused_envelope_id(&frame) else {
+                    return Err(failed(refused));
+                };
+                let refused = if role.is_some() { refused } else { unlisted() };
+                log_refusal(&tls, role, b"", &refused);
+                let error = wire_error(&refused);
+                (id, None, Some(error), Err(refused))
             }
         };
         remaining(deadline).map_err(failed)?;
         let bytes = serialize_frame(&WireResponse {
             version: WIRE_VERSION,
-            id: request.id,
+            id,
             response,
             error,
         })
         .map_err(|_| corrupt("witness response serialization failed"))
         .map_err(failed)?;
         write_frame(&mut tls, bytes.expose()).map_err(failed)?;
-        role.map(|_| ()).ok_or_else(unlisted)
+        result
     }
 
     /// Log a connection that ended without its answer, at most once per
@@ -1251,6 +1329,20 @@ fn parse_request(frame: &SecretBuffer) -> io::Result<IncomingRequest<'_>> {
         return Err(corrupt("unsupported witness wire version"));
     }
     Ok(request)
+}
+
+/// The request id of a frame whose envelope [`parse_request`] refused, read
+/// leniently (any version, unknown fields ignored), so that the refusal can
+/// be answered bound to it. Only the id is kept; nothing else of the frame
+/// is copied out of it.
+fn refused_envelope_id(frame: &SecretBuffer) -> Option<Uuid> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        id: Uuid,
+    }
+    serde_json::from_slice::<Envelope>(frame.expose())
+        .ok()
+        .map(|envelope| envelope.id)
 }
 
 /// Log why a request was refused, before the answer is sent. The error is

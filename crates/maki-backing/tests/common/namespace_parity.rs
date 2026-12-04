@@ -1,9 +1,9 @@
 //! Namespace operations and the outcome Linux `FileBacking` gives each of
-//! them. Every in-memory backing runs the same table: `MemBacking` in
-//! `review_mem_backing_parity.rs`, `CrashableBacking` in maki-test-support's
-//! `review_test_doubles.rs`. A namespace looser than POSIX lets code that
-//! opens a file in a directory it never created, or unlinks a directory as
-//! a file, pass in memory and fail on a real volume.
+//! them. Every other backing runs the same table: `MemBacking` and
+//! `RollbackBacking` in `review_mem_backing_parity.rs`, `CrashableBacking` in
+//! maki-test-support's `review_test_doubles.rs`. A namespace looser than
+//! POSIX lets code that opens a file in a directory it never created, or
+//! unlinks a directory as a file, pass in memory and fail on a real volume.
 
 use std::io;
 

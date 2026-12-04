@@ -974,6 +974,106 @@ mod tests {
         assert!(backing.exists("real").unwrap());
     }
 
+    /// A symlink planted under a name the backing removes or renames (a
+    /// staged `anchor.next`, an A/B side) is refused, as source and as
+    /// target, and neither the link nor what it names changes. `exists`
+    /// refuses it too instead of answering for the link or its target.
+    /// Plain `unlinkat`/`renameat` would act on the link itself, so on
+    /// Linux only the explicit refusal stops them.
+    #[cfg(unix)]
+    #[test]
+    fn exists_remove_and_rename_refuse_a_symlink_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim"), b"data").unwrap();
+        let root = dir.path().join("root");
+        let backing = FileBacking::new(&root).unwrap();
+        backing.open("real", true).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dirlink")).unwrap();
+
+        let refused = |operation: &str, result: io::Result<()>| {
+            let error = result.expect_err(operation);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{operation}");
+        };
+        refused("exists", backing.exists("link").map(drop));
+        refused("remove", backing.remove("link"));
+        refused("rename from", backing.rename("link", "moved"));
+        refused("rename over", backing.rename("real", "link"));
+        refused("remove dirlink", backing.remove("dirlink"));
+        assert!(backing.sync_dir("dirlink").is_err());
+        assert!(backing.try_lock_shared_existing("link").is_err());
+        assert!(backing.directory_owner("dirlink").is_err());
+
+        let target = fs::read_link(root.join("link")).unwrap();
+        assert_eq!(target, outside.join("victim"));
+        assert_eq!(fs::read_link(root.join("dirlink")).unwrap(), outside);
+        assert!(!root.join("moved").exists());
+        assert!(backing.exists("real").unwrap());
+        assert_eq!(fs::read(outside.join("victim")).unwrap(), b"data");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    /// A FIFO planted under a name the backing opens is refused at once,
+    /// also through the read-only opens (`FileBacking::read_only`, both
+    /// shared locks), which open `O_RDONLY`: without `O_NONBLOCK` such an
+    /// open waits for a writer, and `maki check` or a restore would hang.
+    /// Each call runs on a thread of its own so that a regression fails
+    /// here instead of hanging the suite.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_entry_is_refused_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        drop(FileBacking::new(&root).unwrap());
+        let fifo = std::ffi::CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        type Call = fn(&Path) -> io::Result<()>;
+        let calls: [(&str, Call); 5] = [
+            ("read-only open", |root| {
+                FileBacking::read_only(root)?.open("fifo", false).map(drop)
+            }),
+            ("read-only shared lock of an existing file", |root| {
+                FileBacking::read_only(root)?
+                    .try_lock_shared_existing("fifo")
+                    .map(drop)
+            }),
+            ("read-only shared lock", |root| {
+                FileBacking::read_only(root)?
+                    .try_lock_shared("fifo")
+                    .map(drop)
+            }),
+            ("writable open", |root| {
+                FileBacking::new(root)?.open("fifo", false).map(drop)
+            }),
+            ("exclusive lock", |root| {
+                FileBacking::new(root)?.try_lock("fifo").map(drop)
+            }),
+        ];
+        for (operation, call) in calls {
+            let (sender, receiver) = mpsc::channel();
+            let path = root.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(call(&path).map_err(|error| error.kind()));
+            });
+            let answer = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{operation} of a FIFO did not return"));
+            assert_eq!(
+                answer,
+                Err(io::ErrorKind::InvalidInput),
+                "{operation} of a FIFO"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn free_bytes_reports_space_on_a_real_filesystem() {

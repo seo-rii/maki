@@ -1,0 +1,81 @@
+//! Offset, sequence and length arithmetic in the codecs, the journal, the
+//! store and the engine must not wrap silently in the packaged build while
+//! the default (debug) suite panics on the same overflow. The workspace's
+//! release profile therefore keeps integer overflow checks on for its own
+//! crates; a checked overflow in the nbdkit plugin becomes EIO for that
+//! request at the callback's panic boundary instead of a wrapped offset.
+//! Third-party dependencies keep the release arithmetic their upstreams ship.
+
+use std::panic;
+use std::path::Path;
+
+/// The `[section]` headers of the workspace manifest, each with its
+/// `key = value` lines, trimmed (a Windows checkout has CRLF line ends).
+fn workspace_profile_sections() -> Vec<(String, Vec<String>)> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).expect("the workspace manifest is readable");
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            sections.push((header.trim().to_string(), Vec::new()));
+        } else if let Some((_, lines)) = sections.last_mut() {
+            lines.push(line.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    sections
+        .into_iter()
+        .filter(|(header, _)| header.starts_with("profile."))
+        .collect()
+}
+
+#[test]
+fn the_release_profile_checks_integer_overflow_in_workspace_crates() {
+    let sections = workspace_profile_sections();
+    let release = sections
+        .iter()
+        .find(|(header, _)| header == "profile.release")
+        .expect("the workspace manifest defines [profile.release]");
+    assert!(
+        release
+            .1
+            .iter()
+            .any(|line| line == "overflow-checks = true"),
+        "[profile.release] must set overflow-checks = true: {:?}",
+        release.1
+    );
+    // Only the wildcard, which Cargo applies to packages outside the
+    // workspace, may turn the checks off again; an override naming a
+    // workspace crate, or another profile the release gates build with
+    // (`bench` inherits from `release`), must not.
+    for (header, lines) in &sections {
+        if lines.iter().any(|line| line == "overflow-checks = false") {
+            assert_eq!(
+                header, "profile.release.package.\"*\"",
+                "[{header}] turns overflow checks off for workspace code"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "release gate: the build under test panics on integer overflow"]
+fn this_build_panics_on_integer_overflow() {
+    // `black_box` keeps the operands opaque, so the addition is compiled
+    // with whatever overflow behaviour this build's profile selects.
+    let sum = panic::catch_unwind(|| std::hint::black_box(u64::MAX) + std::hint::black_box(1u64));
+    assert!(
+        sum.is_err(),
+        "u64::MAX + 1 wrapped to {:?}: overflow checks are off in this build",
+        sum.ok()
+    );
+    let difference =
+        panic::catch_unwind(|| std::hint::black_box(0usize) - std::hint::black_box(1usize));
+    assert!(
+        difference.is_err(),
+        "0usize - 1 wrapped to {:?}: overflow checks are off in this build",
+        difference.ok()
+    );
+}

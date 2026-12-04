@@ -26,10 +26,12 @@ use std::sync::Arc;
 use maki_backing::Backing;
 use maki_format::ab::AbStore;
 use maki_format::canary::{key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
-use maki_format::checker::CheckReport;
+use maki_format::checker::{CheckReport, DeepVerdict};
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::layout;
-use maki_format::superblock::load_volume_superblock_with_fallback;
+use maki_format::superblock::{
+    load_volume_superblock_with_fallback, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
+};
 use maki_format::FormatError;
 
 use crate::error::CoreError;
@@ -114,7 +116,8 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
 
     let superblock = &envelope.superblock;
 
-    // Checkpoint state: both copies inspected, at least one required.
+    // Checkpoint state: both copies inspected, at least one required. The
+    // fast check above already warned about a copy that does not decode.
     let ck_ab = AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B);
     match ck_ab.side_generations::<CheckpointState>(backing.as_ref()) {
         Ok((a, b)) => {
@@ -123,11 +126,6 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                 describe_side(a),
                 describe_side(b)
             ));
-            if a.is_none() && b.is_some() || b.is_none() && a.is_some() {
-                report.warnings.push(
-                    "checkpoint state: one copy is invalid (A/B fallback in use)".to_string(),
-                );
-            }
         }
         Err(FormatError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => report.errors.push(format!("checkpoint state: {e}")),
@@ -396,20 +394,30 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     // volume. `clean` needs no repair beyond ordinary replay; `recoverable`
     // has damage that a validated journal record repairs; `unrecoverable`
     // has damage (or metadata failure) nothing on this volume can repair.
-    // Through a read-only backing no attach follows and nothing read is
-    // shown to be on disk: `unproven` is all the check can say without an
-    // error, whatever its warnings list.
+    // A volume in the legacy envelope v1 is refused by every attach of
+    // this build until it has been migrated, however intact it reads (the
+    // fast check's warning says so): `legacy`, writable or not. Through a
+    // read-only backing no attach follows and nothing read is shown to be
+    // on disk: `unproven` is all the check can say without an error,
+    // whatever its warnings list.
+    let legacy = !matches!(
+        envelope.metadata_version,
+        SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
+    );
     let verdict = if !report.errors.is_empty() {
-        "unrecoverable"
+        DeepVerdict::Unrecoverable
+    } else if legacy {
+        DeepVerdict::Legacy
     } else if read_only {
-        "unproven"
+        DeepVerdict::Unproven
     } else if recoverable > 0 {
-        "recoverable"
+        DeepVerdict::Recoverable
     } else {
-        "clean"
+        DeepVerdict::Clean
     };
     backing.check_freshness()?;
     report.info.push(format!("deep check verdict: {verdict}"));
+    report.deep_verdict = Some(verdict);
 
     Ok(report)
 }
