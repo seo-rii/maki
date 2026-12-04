@@ -79,7 +79,7 @@ maps the original findings to corrections and their remaining scope.
 ## Runtime cache settings
 
 An enabled read cache accepts byte-limit and TTL updates through the control
-socket and `maki reload <config> cache --max-bytes N [--ttl DURATION]`.
+socket and `maki reload <config> cache --max-bytes SIZE [--ttl DURATION]`.
 Omitting TTL preserves it. Invalid fields leave both settings unchanged;
 cache mode and payload verification still require a restart.
 See [cache reload](operations.md#growth-and-cache-reload).
