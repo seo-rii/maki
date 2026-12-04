@@ -10,9 +10,13 @@
 //! An input of [`message`] is one message. Its first byte selects the message's type (its
 //! low three bits: text, binary, ping, pong, close, and text again for the
 //! other three), how many units the request it may answer carries (bits
-//! 3-4: one to four, units 20 upwards) and whether a request of two more
-//! items is registered on the connection as well (bit 5), which makes the
-//! reader keep that many items. The rest is the payload: a text message
+//! 3-4: one to four, units 20 upwards) and how many items the reader keeps:
+//! as many, two more where a request of two more items is registered on
+//! the connection as well (bit 5), or fewer where the message arrived
+//! before the request was registered, while only a smaller request or none
+//! was (bit 6: one fewer, with bit 7 two fewer, none below none). The
+//! provider must refuse a response the reader kept fewer items of than the
+//! request has. The rest is the payload: a text message
 //! that is not UTF-8 never reaches the reader (tungstenite refuses it).
 //! The message goes through the connection reader's own `receive`, and a
 //! response through the provider's `response::decode`.
@@ -41,6 +45,13 @@ pub const CLOSE: u8 = 4;
 pub const UNITS_SHIFT: u8 = 3;
 /// A request of two more items is registered as well.
 pub const LARGER: u8 = 0x20;
+/// The reader keeps fewer items than the request carries: one fewer, or
+/// two with [`TWO_FEWER`], and none at all for a request of no more (the
+/// reader of a connection with no request registered). Overrides
+/// [`LARGER`].
+pub const KEPT_FEWER: u8 = 0x40;
+/// With [`KEPT_FEWER`], the reader keeps two items fewer.
+pub const TWO_FEWER: u8 = 0x80;
 /// The first unit of the request.
 pub const FIRST_UNIT: u64 = 20;
 
@@ -59,7 +70,11 @@ pub fn message(data: &[u8], reads_raw_value: fn(&[u8]) -> bool) -> bool {
         kind => kind,
     };
     let count = 1 + usize::from((selector >> UNITS_SHIFT) & 3);
-    let items = count + if selector & LARGER != 0 { 2 } else { 0 };
+    let items = if selector & KEPT_FEWER != 0 {
+        count.saturating_sub(if selector & TWO_FEWER != 0 { 2 } else { 1 })
+    } else {
+        count + if selector & LARGER != 0 { 2 } else { 0 }
+    };
     let bytes = Bytes::copy_from_slice(payload);
     let text = std::str::from_utf8(payload).ok();
     let message = match kind {
@@ -140,9 +155,30 @@ pub fn message(data: &[u8], reads_raw_value: fn(&[u8]) -> bool) -> bool {
             "a refusal delivered from an ambiguous envelope"
         );
     }
+    // A frame the reader parsed before this request was registered cannot
+    // be its answer, whatever items it holds.
+    assert!(
+        items >= count || results.is_err(),
+        "a response accepted from {items} kept item(s) for a request of {count}"
+    );
     let Some(reference) = reference else {
         return results.is_ok();
     };
+    // Refused for that reason: the error member is read first, and the
+    // item count before the kept items.
+    if items < count
+        && reference.get("error").is_none()
+        && reference["items"].as_array().map(Vec::len) == Some(count)
+    {
+        assert!(
+            matches!(
+                &results,
+                Err(CryptoError::Contract(message))
+                    if message == "response arrived before its request was sent"
+            ),
+            "a response of {count} item(s) of which the reader kept {items}: {results:?}"
+        );
+    }
     match &results {
         Ok(results) => {
             assert!(
@@ -292,6 +328,21 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
     add(
         "refused-fewer-items",
         input(text(3), response(&[20, 21]).as_bytes()),
+    );
+    // The reader kept fewer items than this request has: the frame was
+    // parsed while only a smaller request, or none, was registered, so it
+    // arrived before this request was sent.
+    add(
+        "refused-response-before-its-request-was-sent",
+        input(text(3) | KEPT_FEWER, three.as_bytes()),
+    );
+    add(
+        "refused-response-two-items-before-its-request-was-sent",
+        input(text(3) | KEPT_FEWER | TWO_FEWER, three.as_bytes()),
+    );
+    add(
+        "refused-response-while-no-request-is-registered",
+        input(text(1) | KEPT_FEWER, response(&[20]).as_bytes()),
     );
     add("refused-more-items", input(text(2), three.as_bytes()));
     add(

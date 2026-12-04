@@ -51,7 +51,9 @@ async fn server(reply: Reply) -> (String, Arc<AtomicUsize>) {
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
                 while let Some(Ok(message)) = ws.next().await {
-                    let Ok(text) = message.into_text() else {
+                    // Only a text frame is a request: the client's pong to
+                    // the server's ping (and a close) is not.
+                    let Message::Text(text) = message else {
                         continue;
                     };
                     let request: Value = serde_json::from_str(&text).unwrap();
