@@ -269,6 +269,15 @@ jobs:
           cargo test --manifest-path vendor/bytes/Cargo.toml --target-dir target --locked --features serde
           cargo test --manifest-path vendor/hyper/Cargo.toml --target-dir target --locked --features client,server,http1,http2 --lib
           cargo test --manifest-path vendor/tungstenite/Cargo.toml --target-dir target --locked
+      # The Python tooling's lint (ruff.toml): pyflakes' checks and
+      # pycodestyle's error classes. pip takes ruff by exact version and only
+      # as a wheel whose hash scripts/lint-requirements.txt lists.
+      - name: Python lint (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          python3 -m pip install --require-hashes --only-binary :all: --no-deps \
+            -r scripts/lint-requirements.txt
+          python3 -m ruff check --no-cache
       # The script suites run through run_python_tests.py, which fails a run
       # in which a test skips unless --allow-skip names it: unittest itself
       # passes a suite whose tools are missing as `OK (skipped=N)`. The tests
@@ -445,8 +454,14 @@ jobs:
       # failing test binary must not hide the others.
       - name: helper, attach and plugin suites
         run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast -p maki-privileged -p maki-attach -p maki-nbdkit
+      # The RPM tests skip where one of rpm's tools is missing, and the
+      # runner fails such a skip; EL9 has no dpkg-deb, so only the
+      # comparison with the Debian package, which the pr job runs, may skip.
       - name: RPM package contract
-        run: python3 -B -m unittest scripts.test_rpm_package -v
+        run: |
+          python3 -B scripts/run_python_tests.py \
+            --allow-skip scripts.test_rpm_package.SameFilesAsTheDebianPackage \
+            scripts.test_rpm_package -v
       - name: install and remove the RPM
         run: |
           set -euo pipefail

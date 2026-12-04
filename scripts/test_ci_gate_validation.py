@@ -35,6 +35,9 @@ ETCD_CFG = '#[cfg(all(unix, feature = "etcd-qualification"))]'
 DAEMON = ROOT / "crates" / "maki-nbdkit" / "src" / "daemon.rs"
 PLUGIN_STEP = "nbdkit plugin build (cdylib + plugin_init symbol)"
 BYTECODE_STEP = "Python suites leave no bytecode in the checkout (Linux)"
+LINT_STEP = "Python lint (Linux)"
+LINT_CONFIG = ROOT / "ruff.toml"
+LINT_REQUIREMENTS = ROOT / "scripts" / "lint-requirements.txt"
 FAKE_STEP = 'release build refuses provider = "fake"'
 KERNEL_RUNNER_STEP = "attach lifecycle through the privileged runner"
 QUICKSTART_STEP = "documented quick start on the installed package"
@@ -371,6 +374,46 @@ class PythonSuites(unittest.TestCase):
             self.assertIn("campaign_io.cpython-311.opt-1.pyc", result.stderr)
 
 
+class PythonLint(unittest.TestCase):
+    """The script and packaging tooling is linted on every change: ruff with
+    pyflakes' checks and pycodestyle's error classes, installed from PyPI by
+    exact version and wheel hash."""
+
+    def test_the_configuration_selects_the_error_classes_for_the_oldest_python(self):
+        config = [line for line in LINT_CONFIG.read_text().splitlines()
+                  if line.strip() and not line.lstrip().startswith("#")]
+        # EL9's Python 3.9 runs the RPM builder and its suite (the rhel9
+        # job); vendor/ holds upstream sources, which are not ours to lint.
+        self.assertEqual(config, ['target-version = "py39"',
+                                  'extend-exclude = ["vendor"]',
+                                  "[lint]",
+                                  'select = ["E4", "E7", "E9", "F"]'])
+
+    def test_the_linter_is_installed_by_exact_version_and_wheel_hash(self):
+        text = LINT_REQUIREMENTS.read_text().replace("\\\n", " ")
+        requirements = [line.split() for line in text.splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(len(requirements), 1, requirements)
+        requirement, *hashes = requirements[0]
+        self.assertRegex(requirement, r"^ruff==\d+\.\d+\.\d+$")
+        self.assertGreater(len(hashes), 0)
+        self.assertEqual(len(set(hashes)), len(hashes))
+        for value in hashes:
+            self.assertRegex(value, r"^--hash=sha256:[0-9a-f]{64}$")
+
+    def test_the_pull_request_job_lints_on_linux(self):
+        # Hashes are required, so pip refuses a wheel the file does not
+        # name, and only wheels are taken: no build runs on the runner.
+        self.assertEqual(step_script(LINT_STEP),
+                         "python3 -m pip install --require-hashes --only-binary :all: --no-deps \\\n"
+                         "  -r scripts/lint-requirements.txt\n"
+                         "python3 -m ruff check --no-cache\n")
+        job = PythonSuites.pull_request_job(self)
+        self.assertLess(job.index("uses: actions/setup-python@"), job.index(f"- name: {LINT_STEP}\n"))
+        self.assertIn(f"      - name: {LINT_STEP}\n"
+                      "        if: ${{ !cancelled() && runner.os == 'Linux' }}\n", job)
+
+
 @unittest.skipUnless(os.name == "posix", "the nightly steps run in bash on Linux runners")
 class NightlyArtifactGates(unittest.TestCase):
     def setUp(self):
@@ -618,8 +661,15 @@ class RhelUserspaceJob(unittest.TestCase):
         self.assertIn("run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast "
                       "-p maki-privileged -p maki-attach -p maki-nbdkit\n",
                       self.step("helper, attach and plugin suites"))
-        self.assertIn("run: python3 -B -m unittest scripts.test_rpm_package -v\n",
+        # The RPM tests skip where a tool is missing; here the runner fails
+        # such a skip. Only the comparison with the Debian package may skip:
+        # EL9 has no dpkg-deb, and the pr job compares the two.
+        self.assertIn("run: |\n"
+                      "          python3 -B scripts/run_python_tests.py \\\n"
+                      "            --allow-skip scripts.test_rpm_package.SameFilesAsTheDebianPackage \\\n"
+                      "            scripts.test_rpm_package -v\n",
                       self.step("RPM package contract"))
+        self.assertIsNone(re.search(r"-m\s+unittest", self.job))
 
     def test_the_built_rpm_is_installed_checked_and_refuses_removal_under_a_record(self):
         script = self.step("install and remove the RPM")
@@ -1086,6 +1136,7 @@ STEP_CONDITIONS = {
         ("parser erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
         ("TLS erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
         ("transport framing erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
+        (LINT_STEP, NOT_CANCELLED_LINUX),
         ("fault campaign oracles (Linux)", NOT_CANCELLED_LINUX),
         ("Debian package contract (Linux)", NOT_CANCELLED_LINUX),
         ("RPM package contract (Linux)", NOT_CANCELLED_LINUX),

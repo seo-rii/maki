@@ -15,7 +15,13 @@ python3 -B scripts/run_cargo_tests.py --workspace --locked
 cargo test --workspace --release --locked -- --ignored   # extended release gates
 python3 -B -m unittest scripts.test_docs_links -v         # link checker regressions
 python3 -B scripts/check_docs_links.py                    # documentation links
+python3 -m ruff check                                     # Python lint (ruff.toml)
 ```
+
+The Python lint takes the ruff that `scripts/lint-requirements.txt` pins
+(`python3 -m pip install --require-hashes --only-binary :all: --no-deps -r
+scripts/lint-requirements.txt`, in a virtual environment); the Linux `pr`
+job runs it.
 
 CI uses Rust 1.94.0 as its reproducible baseline on Linux and Windows. A
 separate job checks the latest stable compiler on both platforms, with strict
