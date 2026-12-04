@@ -7,7 +7,9 @@
 #[path = "support/short_dir.rs"]
 mod short_dir;
 
-use maki_format::config::{is_loopback_host, parse_config, parse_endpoint_url, VolumeConfig};
+use maki_format::config::{
+    is_loopback_host, parse_config, parse_endpoint_url, MemoryLockMode, VolumeConfig,
+};
 
 const SAMPLE: &str = include_str!("../../../packaging/examples/postgres-prod.toml");
 const FULL: &str = include_str!("data/full_config.toml");
@@ -604,6 +606,33 @@ fn memory_hardening_rejections_are_one_line() {
     // Parse failures go through the same printers.
     assert!(err("config_schema_version = 1\n[volume\n")
         .starts_with("config parse error: invalid TOML or configuration schema at line 2"));
+}
+
+/// The daemon reads the memory lock mode through one typed accessor, so a
+/// value validation would refuse is refused there too, by the same message,
+/// instead of falling through to "no page locking".
+#[test]
+fn memory_lock_mode_is_read_as_a_closed_set() {
+    let mut cfg = parse_config(&with("[security]\nmemory_lock_mode = \"all\"")).unwrap();
+    for (text, mode) in [
+        ("secure-buffers", MemoryLockMode::SecureBuffers),
+        ("all", MemoryLockMode::All),
+        ("off", MemoryLockMode::Off),
+    ] {
+        cfg.security.memory_lock_mode = text.to_string();
+        assert_eq!(cfg.security.lock_mode().unwrap(), mode);
+        assert_eq!(mode.as_str(), text);
+    }
+    for text in ["maybe", "", "Off", "secure_buffers"] {
+        cfg.security.memory_lock_mode = text.to_string();
+        assert_eq!(
+            cfg.security.lock_mode().unwrap_err().to_string(),
+            format!(
+                "config invalid: security.memory_lock_mode {text:?} must be \
+                 secure-buffers|all|off (SPEC 36)"
+            )
+        );
+    }
 }
 
 #[test]

@@ -184,6 +184,31 @@ fn posture_is_recorded_and_reported() {
     }
 }
 
+/// `apply` is public and does not validate: a memory lock mode outside the
+/// closed set must refuse, before anything is applied, rather than fall
+/// through to "no page locking".
+#[test]
+fn an_unknown_memory_lock_mode_refuses_apply() {
+    let _serial = serial();
+    let mut cfg = parse_and_validate(&config(
+        "disable_core_dump = true\nmemory_lock_mode = \"secure-buffers\"\nrequire_secure_swap_policy = false",
+        "",
+    ))
+    .unwrap();
+    cfg.security.memory_lock_mode = "maybe".to_string();
+    maki_crypto::secret::set_page_locking(true);
+    let err = apply(&cfg).unwrap_err();
+    let locking = maki_crypto::secret::page_locking_enabled();
+    maki_crypto::secret::set_page_locking(false);
+    assert_eq!(
+        err.to_string(),
+        "config invalid: security.memory_lock_mode \"maybe\" must be \
+         secure-buffers|all|off (SPEC 36)"
+    );
+    assert!(posture().is_none());
+    assert!(locking, "a refused apply must not turn page locking off");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_disables_core_dumps_for_real() {

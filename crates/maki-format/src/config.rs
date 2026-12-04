@@ -944,6 +944,45 @@ pub struct SecuritySection {
     pub memory_budget: Option<MemoryBudgetSection>,
 }
 
+/// `security.memory_lock_mode` as the closed set the daemon acts on (SPEC 36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLockMode {
+    /// Every `SecretBuffer` is `mlock`ed for its lifetime.
+    SecureBuffers,
+    /// The whole process is locked (`mlockall`).
+    All,
+    /// Nothing is locked.
+    Off,
+}
+
+impl MemoryLockMode {
+    /// The configuration spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryLockMode::SecureBuffers => "secure-buffers",
+            MemoryLockMode::All => "all",
+            MemoryLockMode::Off => "off",
+        }
+    }
+}
+
+impl SecuritySection {
+    /// The memory lock mode, or the validation error for a value outside
+    /// the closed set. Every reader goes through this, so a caller that
+    /// skipped [`VolumeConfig::validate`] is refused here instead of
+    /// falling through to "no page locking".
+    pub fn lock_mode(&self) -> Result<MemoryLockMode, ConfigError> {
+        match self.memory_lock_mode.as_str() {
+            "secure-buffers" => Ok(MemoryLockMode::SecureBuffers),
+            "all" => Ok(MemoryLockMode::All),
+            "off" => Ok(MemoryLockMode::Off),
+            lock => Err(invalid(format!(
+                "security.memory_lock_mode {lock:?} must be secure-buffers|all|off (SPEC 36)"
+            ))),
+        }
+    }
+}
+
 /// Explicit measured deployment limits; omitted by default, with no guessed ceiling.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3027,19 +3066,14 @@ impl VolumeConfig {
 
     /// `[security]`, and the cache's memory locking that depends on it.
     fn validate_security(&self) -> Result<(), ConfigError> {
-        let lock = self.security.memory_lock_mode.as_str();
-        if !["secure-buffers", "all", "off"].contains(&lock) {
-            return Err(invalid(format!(
-                "security.memory_lock_mode {lock:?} must be secure-buffers|all|off (SPEC 36)"
-            )));
-        }
+        let lock = self.security.lock_mode()?;
         if self.security.madv_dontdump && !self.security.disable_core_dump {
             return Err(invalid(
                 "security.madv_dontdump is honoured through disable_core_dump (a non-dumpable \
                  process writes no core); enable disable_core_dump or set madv_dontdump = false",
             ));
         }
-        if self.cache.lock_memory && lock == "off" {
+        if self.cache.lock_memory && lock == MemoryLockMode::Off {
             return Err(invalid(
                 "cache.lock_memory requires security.memory_lock_mode = secure-buffers or all \
                  (cache plaintext lives in secret buffers)",
@@ -3054,9 +3088,9 @@ impl VolumeConfig {
                     "security.memory_budget requires 0 < startup_headroom_bytes < max_bytes",
                 ));
             }
-            if (lock == "off" && budget.required_memlock_bytes.0 != 0)
-                || (lock != "off" && budget.required_memlock_bytes.0 == 0)
-                || (lock == "all" && budget.required_memlock_bytes < budget.max_bytes)
+            if (lock == MemoryLockMode::Off && budget.required_memlock_bytes.0 != 0)
+                || (lock != MemoryLockMode::Off && budget.required_memlock_bytes.0 == 0)
+                || (lock == MemoryLockMode::All && budget.required_memlock_bytes < budget.max_bytes)
             {
                 return Err(invalid("security.memory_budget.required_memlock_bytes must be zero for off, positive for secure-buffers, and at least max_bytes for all"));
             }
