@@ -1779,3 +1779,39 @@ fn enrollment_requires_evidence_of_an_existing_key_to_report_a_conflict() {
         worker.join().unwrap();
     }
 }
+
+/// The frontend's handler stops the backend work at the connection's
+/// deadline, which began when the connection was accepted, rather than at
+/// a budget of its own: an answer produced after that deadline is never
+/// sent, and the worker was held for the whole etcd budget (up to 60 s) for
+/// a client that had already given up and would replay.
+#[test]
+fn the_frontend_handler_ends_backend_work_at_the_connection_deadline() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    let (member, requests, worker) =
+        member(&credentials, vec![vec![Reply::Answer(range(&initial, 1))]]);
+    let store = EtcdStore::open(members(&credentials, &[member.local_addr().unwrap()])).unwrap();
+    assert_eq!(kinds(&requests, 1), ["range"]);
+    worker.join().unwrap();
+    let handler = maki_witness::etcd::record_handler(store);
+    let claim = serde_json::to_vec(&claim()).unwrap();
+
+    // A deadline that has passed: nothing is sent to etcd.
+    let error = handler(Role::Writer, &claim, std::time::Instant::now()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_not_contacted(&member, "the member after the connection deadline");
+
+    // A member that never answers: the call ends at the connection's
+    // deadline, well before the store's own 10 s.
+    member.set_nonblocking(false).unwrap();
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(300);
+    let error = handler(Role::Writer, &claim, deadline).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the handler worked {elapsed:?} past a 300 ms connection deadline"
+    );
+}
