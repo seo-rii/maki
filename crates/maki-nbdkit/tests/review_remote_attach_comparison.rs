@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex};
 use maki_backing::remote_witness::{Action, Phase, Record, Request, StateStore};
 use maki_core::engine::AttachError;
 use maki_nbdkit::daemon::{
-    attach_from_config, build_provider_with_endpoints, create_volume_from_config_str,
-    parse_and_validate, DaemonError,
+    attach_from_config, build_backing_to_read, build_provider_with_endpoints,
+    create_volume_from_config_str, parse_and_validate, DaemonError,
 };
 use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions, TlsFiles};
 
@@ -83,6 +83,9 @@ struct Authority {
     state: Arc<Mutex<StateStore>>,
     actions: Arc<Mutex<Vec<&'static str>>>,
     release_fault: Arc<Mutex<Option<ReleaseFault>>>,
+    /// `Some(n)`: once an `activate` was sent, let `n` inspections through
+    /// and answer the next one as a witness that timed out, once.
+    inspect_fault: Arc<Mutex<Option<usize>>>,
     _witness: tempfile::TempDir,
     tls: tempfile::TempDir,
     root: tempfile::TempDir,
@@ -125,14 +128,33 @@ impl Authority {
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let release_fault = Arc::new(Mutex::new(None));
+        let inspect_fault = Arc::new(Mutex::new(None::<usize>));
         let worker = std::thread::spawn({
-            let release_fault = release_fault.clone();
+            let (release_fault, inspect_fault) = (release_fault.clone(), inspect_fault.clone());
             let (state, actions, stop) = (state.clone(), actions.clone(), stop.clone());
             move || {
                 let handler = move |role, value: &[u8], _| {
                     let request: Request =
                         serde_json::from_slice(value).map_err(std::io::Error::other)?;
-                    actions.lock().unwrap().push(action_name(&request.action));
+                    let activated = {
+                        let mut actions = actions.lock().unwrap();
+                        actions.push(action_name(&request.action));
+                        actions.contains(&"activate")
+                    };
+                    if request.action == Action::Inspect && activated {
+                        let mut fault = inspect_fault.lock().unwrap();
+                        match *fault {
+                            Some(0) => {
+                                *fault = None;
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "witness inspection timed out",
+                                ));
+                            }
+                            Some(passed) => *fault = Some(passed - 1),
+                            None => {}
+                        }
+                    }
                     let fault = if request.action == Action::Release {
                         *release_fault.lock().unwrap()
                     } else {
@@ -162,6 +184,7 @@ impl Authority {
             state,
             actions,
             release_fault,
+            inspect_fault,
             _witness: witness,
             tls,
             root,
@@ -565,4 +588,90 @@ async fn a_creation_fails_when_the_release_of_its_writer_is_not_confirmed() {
             _ => assert!(attached.is_err(), "an occupied authority was claimed"),
         }
     }
+}
+
+/// A remote `volume create` that stops after the authority's first
+/// activation (here one inspection that times out while the volume is
+/// initialized inside the backing; a kill or a power loss leaves the same)
+/// leaves an authority with a current generation that holds no volume.
+/// Neither `volume create` nor `resume-enrollment` continues it. Attach
+/// claimed a writer, copied the generation into a namespace of its own and
+/// then failed recovery with a bare "no valid superblock"; the read-only
+/// commands said the same. Each now says that the creation did not complete
+/// and what the way out is, and attach says so before it claims a writer:
+/// the authority is sent its one inspection, and the root is unchanged.
+#[tokio::test]
+async fn a_creation_stopped_after_activation_is_named_before_a_writer_is_claimed() {
+    let mut stopped = 0;
+    // Whether a creation cut earlier had committed its superblock already.
+    let mut committed = false;
+    // The creation sends about 130 inspections after its activation, the
+    // last nine or so after its superblock: cut at every fifth one.
+    for passed in (0..).step_by(5) {
+        let authority = Authority::new();
+        let raw = authority.config(("", ""));
+        *authority.inspect_fault.lock().unwrap() = Some(passed);
+        let created = create_volume_from_config_str(&raw);
+        if authority.inspect_fault.lock().unwrap().is_some() {
+            // The creation sends fewer inspections: every point was cut.
+            created.unwrap();
+            break;
+        }
+        let record = authority.record();
+        if created.is_ok() || record.current.is_none() {
+            continue;
+        }
+        assert_eq!(record.phase, Phase::Released, "after {passed}: {record:?}");
+        stopped += 1;
+        let config = parse_and_validate(&raw).unwrap();
+        let tree = authority.tree();
+        authority.take_actions();
+        let error = match attach_from_config(&config).await {
+            // The command failed after the superblock, the volume's commit
+            // point: the volume exists, and so it does for every later cut.
+            Ok(engine) => {
+                drop(engine);
+                committed = true;
+                continue;
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(!committed, "after {passed}: a later cut holds no volume");
+        for expected in [
+            "no valid superblock",
+            "creation did not complete",
+            "initialize a new authority",
+        ] {
+            assert!(error.contains(expected), "after {passed}: {error}");
+        }
+        assert_eq!(
+            authority.take_actions(),
+            ["inspect"],
+            "after {passed}: the authority was sent more than the open's inspection"
+        );
+        assert_eq!(authority.record(), record, "after {passed}");
+        assert_eq!(authority.tree(), tree, "after {passed}: the root changed");
+        let error = build_backing_to_read(&config).err().unwrap().to_string();
+        assert!(
+            error.contains("creation did not complete"),
+            "after {passed}: {error}"
+        );
+        // Also under a configuration that names another capacity: there is
+        // no volume whose capacity it could contradict.
+        let other =
+            parse_and_validate(&authority.config((r#"capacity="16MiB""#, r#"capacity="32MiB""#)))
+                .unwrap();
+        let error = match attach_from_config(&other).await {
+            Ok(_) => panic!("attach accepted a volume that was never created"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("creation did not complete"),
+            "after {passed}: {error}"
+        );
+        assert_eq!(authority.record(), record, "after {passed}");
+        assert_eq!(authority.tree(), tree, "after {passed}: the root changed");
+    }
+    assert!(stopped > 0, "no creation stopped after its activation");
+    assert!(committed, "no creation stopped after its superblock");
 }
