@@ -20,6 +20,7 @@ that summary, and the dated reports it cites live under
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 python3 -B scripts/run_cargo_tests.py --workspace --locked
 cargo test --workspace --release --locked -- --ignored
 python3 -m ruff check
@@ -41,6 +42,11 @@ fuzzes, and the tests' dev-dependencies turn on `failpoints` and
 `fake-provider`, so with `--workspace` every crate is compiled with all three,
 and a warning that only the shipped code raises (an item that only a fuzzing
 module uses) never shows.
+
+`cargo doc` reports a broken intra-doc link, a link from public
+documentation to a private item and an unclosed HTML tag only as warnings,
+and exits 0; `RUSTDOCFLAGS="-D warnings"` makes them errors, as the Linux
+baseline job does. Name a private item in a code span, not a link.
 
 CI checks formatting on Linux only: on Windows `cargo fmt --all` hands every
 target's root file to a single rustfmt command line, which the workspace has

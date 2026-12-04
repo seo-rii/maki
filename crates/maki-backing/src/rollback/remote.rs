@@ -992,7 +992,7 @@ impl RollbackBacking {
     /// once the generation that inspection names authenticates in the root
     /// (its manifest, exactly, and the arena's size). It runs only when the
     /// authority is released: otherwise the claim is refused anyway, as it
-    /// was. The view it is given ([`ReadOnlyRollbackBacking::before_claim`])
+    /// was. The view it is given (`ReadOnlyRollbackBacking::before_claim`)
     /// reads only what `check` reads, every page authenticated against that
     /// manifest, and changes nothing. No writer runs in the root meanwhile,
     /// and the claim carries the inspected record, so an authority that

@@ -170,6 +170,13 @@ jobs:
       - name: shipped feature set clippy (release)
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings
+      # rustdoc reports a broken or private intra-doc link and an unclosed
+      # HTML tag only as warnings, and `cargo doc` exits 0 on them.
+      - name: documentation builds without warnings (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
       - name: native NBD test tools (Linux)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |

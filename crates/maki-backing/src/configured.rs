@@ -65,7 +65,7 @@ impl ConfiguredDirectory {
     }
 
     /// The directory at `path` as the refusals name it: "the backing root
-    /// <path> (`backing.root`)", or "the snapshot directory <path>".
+    /// `<path>` (`backing.root`)", or "the snapshot directory `<path>`".
     pub fn named(&self, path: &Path) -> String {
         match self.key {
             Some(key) => format!("the {} {} (`{key}`)", self.what, path.display()),
