@@ -412,11 +412,12 @@ The convenience `from_slice`/`from_str` functions drop their parser before
 returning. A caller that keeps a `Deserializer` alive retains its latest
 scratch until reuse or Drop; a visitor can borrow that scratch during parsing.
 
-TLS plaintext queues erase consumed bytes immediately and wipe their complete
-allocations, in one pass, when replaced or dropped. The queue of encoded
-records waiting for the transport holds only what is written to the socket as
-it is (encrypted records, and the handshake messages sent before encryption),
-so it erases nothing. Deframer compaction erases obsolete tails;
+TLS plaintext queues erase consumed bytes immediately and wipe a chunk’s full
+allocation in one pass when they release it. The outbound record queue keeps
+encoded bytes as they will be written to the socket. These include encrypted
+records and cleartext TLS control records such as ClientHello, alerts sent
+before encryption starts, and ChangeCipherSpec. The queue releases those
+encoded bytes without wiping them. Deframer compaction erases obsolete tails;
 growth and shrink copy into a replacement and erase the retired allocation.
 Encryption staging and owned record payloads retain guards through errors and
 unwinding. Inbound borrowed payloads erase data on decryption errors, and
