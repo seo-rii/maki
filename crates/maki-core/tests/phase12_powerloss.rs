@@ -195,7 +195,7 @@ async fn spec54_c_exhibits_both_outcomes() {
 #[tokio::test]
 #[ignore = "phase gate: 500+ power-loss cycles per scenario"]
 async fn phase12_gate_full() {
-    for seed in 0..500u64 {
+    for seed in maki_test_support::seeds::gate(500) {
         critical_sequence(seed).await;
         fua_sequence(seed).await;
     }

@@ -431,8 +431,11 @@ async fn phase4_differential_smoke() {
 #[tokio::test]
 #[ignore = "phase gate: 100,000+ randomized ops"]
 async fn phase4_gate_full() {
-    for seed in 0..50u64 {
+    let seeds = maki_test_support::seeds::gate(50);
+    let long = seeds.start() + 999;
+    for seed in seeds {
         differential_run(seed, 2000).await;
     }
-    differential_run(999, 10_000).await;
+    eprintln!("seed {long}: the long run");
+    differential_run(long, 10_000).await;
 }

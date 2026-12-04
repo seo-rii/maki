@@ -627,7 +627,7 @@ The scheduled `nightly-gates` job runs:
 | `phase11_gate_dbsim_full` | 500 database-simulation runs |
 | `phase12_gate_full` | 500 barrier and 500 FUA power-loss simulations |
 | `phase_r3b_durability_gate_full` | Randomized workload → power loss or restart → oracle, with random sync failures. The seeds take turns between a journal segment of three records, one of sixteen and the default one, and the gate asserts a minimum of automatic rolls and of workloads that end with more than three unsynced journal records. Measured without faults (9,000 workloads): 40,249 rolls, 1,443 power losses and 631 restarts with such a tail, the longest 50 records; with sync failures (3,600): 2,738 rolls, 885 and 349, the longest 70. Then 400 seeds under checkpoint bounds the workloads reach (2,400 workloads, half with sync failures): 1,216 inline reclaims and 3,569 worker checkpoints, no workload ending with more than six unsynced records; and 600 seeds that kill the process inside a request (3,600 workloads, a third with sync failures, odd seeds under the tight bounds): 1,061 kills in a write, 126 in a FLUSH and 267 in a checkpoint |
-| `phase_r3b_concurrent_gate_full` | Concurrent partial-unit writers under the same crash/restart oracle, with the same turns and assertions. Measured (1,800 workloads): 29,147 rolls, 377 power losses and 134 restarts with more than three unsynced records, the longest 43; the tails vary from run to run. Then 150 seeds under the tight checkpoint bounds (600 workloads): 1,517 inline reclaims and 6,097 worker checkpoints |
+| `phase_r3b_concurrent_gate_full` | Concurrent partial-unit writers under the same crash/restart oracle, with the same turns and assertions. The FLUSHes and checkpoints race the writers over the whole cycle, and the gate asserts a minimum of them that completed while a writer ran, also late in a cycle. Measured (1,800 workloads): 29,147 rolls, 364 power losses and 141 restarts with more than three unsynced records, the longest 35; the tails vary from run to run; 5,222 racing barriers, 1,901 of them late, 558 of those checkpoints. Then 150 seeds under the tight checkpoint bounds (600 workloads): 1,479 inline reclaims and 6,026 worker checkpoints; 1,805 racing barriers, 646 late, 196 late checkpoints |
 | `write_path_cut_gate_full` | The scripted write path of `review_write_path_cuts.rs` on v2 and v3, killed before each of its backing operations (306 and 409) in turn, then a restart followed by a power loss, a power loss that loses everything unsynced, and six torn power losses |
 | `phase_r3b_media_damage_gate_full` | 800 seeds of four cycles: power loss, then damage to one to three of the volume's files (superblock, shard catalog and allocation-map copies, shard data, checkpoint state, journal segments, the durable mark and proof), then every unit read against the oracle, with no exemption for journal damage; a refused attach ends a seed. The gate asserts a minimum of surviving seeds, cycles read back (also after journal damage) and unit reads that return content or EIO. Measured: 566 seeds survived, 2,604 cycles (511 after journal damage), 121,771 reads checked and 3,221 EIO |
 | `trim_power_loss_gate_full` | 400 seeds of writes and unit-aligned trims on a discard (v3) volume → power loss or restart → oracle, half of them with sync failures, with the same turns between journal segments and the same assertions. Measured (4,000 workloads): 7,253 rolls, 910 power losses and 379 restarts with more than three unsynced records, the longest 49 |
@@ -650,8 +650,8 @@ power loss or at the restart. Measured on the committed seeds:
 | Sequential, sync failures | 320 | 247 | 88 | 29 | 38 |
 | Sequential, plaintext cache | 240 | 1,014 | 39 | 15 | 21 |
 | Sequential, plaintext cache, sync failures | 160 | 110 | 51 | 11 | 38 |
-| Concurrent writers | 72 | 1,173 | 12 to 15 | 2 to 10 | 19 to 28 |
-| Concurrent writers, plaintext cache | 36 | 571 | 8 to 10 | 0 or 1 | 16 to 22 |
+| Concurrent writers | 72 | 1,173 | 12 to 16 | 3 to 6 | 12 to 28 |
+| Concurrent writers, plaintext cache | 36 | 571 | 7 to 11 | 0 to 3 | 11 to 17 |
 | Writes and trims | 144 | 472 | 27 | 16 | 21 |
 | Writes and trims, sync failures | 144 | 73 to 92 | 32 to 37 | 12 to 15 | 41 |
 
@@ -685,8 +685,30 @@ repeats from its seed like the sync-fault sweep
 | Sweep | Workloads | Measured |
 |---|---|---|
 | Sequential, tight bounds, half with sync failures | 240 | 66 to 117 inline reclaims, 346 to 394 worker checkpoints, the longest tail 6 records |
-| Concurrent writers, tight bounds | 48 | 44 to 123 inline reclaims, 474 to 539 worker checkpoints, the longest tail 5 or 6 records |
+| Concurrent writers, tight bounds | 48 | 36 to 98 inline reclaims, 488 to 545 worker checkpoints, the longest tail 6 records |
 | Sequential, killed inside requests, tight bounds on odd seeds | 320 | 110 or 111 kills in a write, 9 to 12 in a FLUSH, 29 to 31 in a checkpoint, 3 or 4 elsewhere |
+
+The concurrent sweep's FLUSHes and checkpoints race its writers over the
+whole cycle: each waits for a drawn number of further acknowledged writes
+(up to 24) after the one before it, and none begins once every writer is
+done, so a cycle whose barriers would reach past its last write keeps the
+tail after the last one that ran. The sweeps assert a minimum of barriers
+that completed while a writer was still running, of those that began after
+32 acknowledged writes of the cycle, and of the checkpoints among the latter:
+
+| Sweep | Racing barriers | Late | Late checkpoints |
+|---|---|---|---|
+| Concurrent writers | 210 to 224 | 72 to 90 | 25 to 30 |
+| Concurrent writers, plaintext cache | 93 to 106 | 31 to 37 | 10 to 18 |
+| Concurrent writers, tight bounds | 129 to 149 | 46 to 60 | 19 to 23 |
+
+The writers run on a multi-thread runtime, so a concurrent sweep's seed does
+not replay the interleaving that failed. Its failure report holds the seed's
+history instead: every acknowledged write (writer, offset, length, stamp,
+FUA) in the order the main task received it, every barrier with the writes
+acknowledged before it began and the writers still running when it ended,
+each cycle's end with its unsynced tail, and for a unit that failed the
+oracle the same on-disk state the media-damage sweep prints.
 
 After a power loss, or with injected sync failures, the sweeps accept any
 value the oracle allows. After a plain restart with no injected fault, the
@@ -714,6 +736,27 @@ name two packages share (`review_interrupted_volume_create`) builds both.
 every binary after it. Locally,
 `cargo test --workspace --release --locked -- --ignored` still runs every
 ignored test, at the cost of linking every test binary.
+
+The randomized gates of `maki-core` (`phase3_gate_full`, `phase4_gate_full`,
+`phase11_gate_dbsim_full`, `phase12_gate_full`, the three
+`phase_r3b_*_gate_full` gates and `trim_power_loss_gate_full`) take their
+seeds from `maki_test_support::seeds::gate`: a fixed number of seeds from
+`MAKI_SWEEP_SEED_BASE`, 0 when it is unset, which is what every run but a
+scheduled one uses and what the coverage floors were measured on. A
+scheduled run sets the base to its run number times a million, more than any
+gate's count, so each night's seeds are new and no two nights overlap. The
+floors are not scaled: a gate runs as many seeds from any base, and every
+gate cleared its floors from bases of 5,000,000 and 12,000,000 (the
+concurrent gate, from 5,000,000, with 29,692 rolls, 350 and 151 long tails and 5,186 racing barriers, 1,821 of
+them late). A value that is not a decimal seed fails the gate. A failing gate prints the base
+(`MAKI_SWEEP_SEED_BASE=…: seeds …`) and the seed it was running
+(`seed … failed`), also when the panic is an `unwrap` whose message does not
+name it; a sequential seed replays from the base set to it:
+
+```bash
+MAKI_SWEEP_SEED_BASE=5000123 cargo test -p maki-core --release --locked \
+  --test review_r3b_durability phase_r3b_durability_gate_full -- --ignored
+```
 
 Gates that need operator-provided infrastructure refuse to skip, so they are
 compiled only with an opt-in feature and are not part of that `-- --ignored`

@@ -15,7 +15,9 @@
 //! - [`clock::ManualClock`] — manually advanced `Clock`,
 //! - [`sched::DeterministicScheduler`] — seeded single-thread interleaving
 //!   executor,
-//! - [`failpoints`] — named failpoints injected at persistence boundaries.
+//! - [`failpoints`] — named failpoints injected at persistence boundaries,
+//! - [`seeds`] — the seeds a randomized release gate runs
+//!   (`MAKI_SWEEP_SEED_BASE`).
 
 pub mod clock;
 pub mod crash_backing;
@@ -26,6 +28,7 @@ pub mod intercept;
 pub mod model;
 pub mod oracle;
 pub mod sched;
+pub mod seeds;
 
 pub use clock::ManualClock;
 pub use crash_backing::CrashableBacking;

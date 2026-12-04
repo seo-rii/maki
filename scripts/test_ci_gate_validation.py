@@ -171,6 +171,25 @@ class ReleaseGateContract(unittest.TestCase):
                               "--workspace", "--release", "--locked", "--no-fail-fast",
                               "--test")], [])
 
+    def test_a_scheduled_run_moves_the_randomized_gates_to_seeds_of_its_own(self):
+        # Fixed seed ranges re-ran the same sequential schedules every night.
+        # A scheduled run sets a base a million seeds past the last run's;
+        # every other run (dispatch, integration pull request) keeps the
+        # committed seeds the coverage floors were measured on.
+        step = dict(steps(jobs()["nightly-gates"]))[GATE_STEP]
+        self.assertIn(
+            "        env:\n          MAKI_SWEEP_SEED_BASE: ${{ github.event_name == 'schedule'"
+            " && format('{0}000000', github.run_number) || '0' }}\n", step)
+        # A gate that reads the base must run fewer seeds than the stride, or
+        # two nights' ranges overlap.
+        gates = sorted((ROOT / "crates").glob("*/tests/*.rs"))
+        counts = []
+        for path in gates:
+            for count in re.findall(r"seeds::gate\(([\d_]+)\)", path.read_text(encoding="utf-8")):
+                counts.append((path.name, int(count.replace("_", ""))))
+        self.assertGreaterEqual(len(counts), 14, counts)
+        self.assertLess(max(count for _, count in counts), 1_000_000, counts)
+
     def test_the_gate_target_discovery_sees_every_form_of_ignore(self):
         for text, ignored in (
             ("#[test]\n#[ignore]\nfn gate() {}\n", True),

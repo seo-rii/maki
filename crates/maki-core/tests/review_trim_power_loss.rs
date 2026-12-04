@@ -460,7 +460,7 @@ async fn writes_and_trims_with_sync_failures_never_show_foreign_data() {
 async fn trim_power_loss_gate_full() {
     let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = Journal::default();
-    for seed in 0..400 {
+    for seed in maki_test_support::seeds::gate(400) {
         journal += sweep(seed, 10, if seed % 2 == 0 { 0 } else { 120 }).await;
     }
     // Measured: 7253 rolls, 910 power losses and 379 restarts with a long

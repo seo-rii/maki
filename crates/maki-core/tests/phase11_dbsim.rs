@@ -475,7 +475,7 @@ async fn phase11_gate_dbsim_smoke() {
 #[tokio::test]
 #[ignore = "phase gate: extended DB-sim crash qualification"]
 async fn phase11_gate_dbsim_full() {
-    for seed in 0..500u64 {
+    for seed in maki_test_support::seeds::gate(500) {
         db_qualification_run(seed, 40).await;
     }
 }
