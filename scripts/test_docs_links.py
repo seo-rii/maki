@@ -147,7 +147,8 @@ class DocumentationLinks(unittest.TestCase):
         self.write("docs/start.md", "[example](../examples/data) [anchor](../examples/guide.md#known)\n")
         self.write("examples/data", "data")
         self.write("examples/guide.md", "# Known\n[missing](absent.md)\n")
-        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "fixture")
         expected = ["examples/guide.md:2: absent.md"]
         self.assertEqual(broken_links(self.root), expected)
         git("sparse-checkout", "set", "docs")
@@ -167,7 +168,7 @@ class DocumentationLinks(unittest.TestCase):
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "add", "--all"], check=True)
         subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "fixture"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
         expected = ["vendor/hyper/README.md:1: alias", "vendor/hyper/README.md:1: escape/missing"]
         self.assertEqual(broken_links(self.root), expected)
         subprocess.run([*git, "sparse-checkout", "set", "docs"], check=True)
@@ -177,7 +178,7 @@ class DocumentationLinks(unittest.TestCase):
         self.write("docs/index.md", "[component](../modules/component) [directory](../modules/component/)\n")
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "fixture"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
         oid = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{oid},modules/component"], check=True)
         self.assertEqual(broken_links(self.root), ["docs/index.md:1: ../modules/component",
@@ -413,7 +414,7 @@ class DocumentationLinks(unittest.TestCase):
         git = ["git", "-C", self.root]
         subprocess.run([*git, "add", "manual"], check=True)
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "tracked directory alias"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "tracked directory alias"], check=True)
         with tempfile.TemporaryDirectory() as temp:
             clone = Path(temp) / "clone"
             subprocess.run(["git", "clone", "--quiet", self.root, clone], check=True)
@@ -539,7 +540,7 @@ class DocumentationLinks(unittest.TestCase):
         (self.root / "component").mkdir()
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "fixture commit"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture commit"], check=True)
         oid = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{oid},component"], check=True)
         self.assertEqual(broken_links(self.root), [])
@@ -556,7 +557,7 @@ class DocumentationLinks(unittest.TestCase):
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "add", "--all"], check=True)
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "fixture links"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture links"], check=True)
         with tempfile.TemporaryDirectory() as directory:
             clone = Path(directory) / "clone"
             subprocess.run(["git", "clone", "--quiet", str(self.root), str(clone)], check=True)
