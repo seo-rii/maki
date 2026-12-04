@@ -889,6 +889,7 @@ jobs:
           --test phase5_flow
           --test review_ab_torn_reuse
           --test review_interrupted_volume_create
+          --test review_rollback_power_loss
           --test review_release_overflow_checks
           --test rollback_write_cost
           --test review_endpoint_probes
