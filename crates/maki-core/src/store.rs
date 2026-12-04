@@ -66,6 +66,9 @@ use maki_format::superblock::{load_volume_superblock, VolumeSuperblock, SUPERBLO
 use crate::error::CoreError;
 use crate::fp;
 
+/// The result of [`SlotStore::read_slot`], the tests' whole-slot read.
+/// The volume reads a slot as a header and then, only when it needs the
+/// payload, its ciphertext (`scan_slot_header` and `read_ciphertext`).
 pub enum SlotRead {
     /// Unwritten: reads as zeros.
     Zero,
@@ -583,6 +586,11 @@ impl SlotStore {
     /// shard's allocation metadata (SPEC §27 "validate allocation metadata").
     /// Data files the catalog copy does not list are adopted (see module
     /// docs); a missing allocation map for such a shard is an empty one.
+    ///
+    /// The tests' entry point: it loads the superblock itself. Recovery and
+    /// the deep check open the store through `open_from_superblock` with
+    /// the superblock they have already selected (recovery also passes its
+    /// progress callback).
     pub fn open(backing: Arc<dyn Backing>, geometry: Geometry) -> Result<Self, CoreError> {
         Self::open_with_progress(backing, geometry, &|| {})
     }
@@ -1326,11 +1334,6 @@ impl SlotStore {
         })
     }
 
-    /// Lowest allocated unit, if any slot has ever been checkpointed.
-    pub fn first_allocated_unit(&self) -> Option<u64> {
-        self.allocated_units().next()
-    }
-
     fn ensure_shard(&mut self, shard_idx: u64) -> Result<(), CoreError> {
         if self.shards.contains_key(&shard_idx) {
             if !self.shards[&shard_idx].map_stored || self.catalog_dirty {
@@ -2054,6 +2057,11 @@ impl SlotStore {
 
     /// SPEC §22 read classification: header, then the payload verified
     /// against the header's CRC.
+    ///
+    /// For tests only. The volume's reads go through `scan_slot_header`,
+    /// which reuses one observed shard length, and read the payload with
+    /// `read_ciphertext` only when the version needs it; both share this
+    /// function's header and payload checks.
     pub fn read_slot(&self, unit: u64) -> Result<SlotRead, CoreError> {
         let Some(header) = self.slot_header(unit)? else {
             return Ok(SlotRead::Zero);

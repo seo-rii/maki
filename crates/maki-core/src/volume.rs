@@ -218,6 +218,50 @@ impl Volume {
         self.overlay.publish_after_barrier(unit, sequence, payload);
     }
 
+    /// Append one record and publish it to the overlay; with `fua`, make it
+    /// durable and verify that before returning (SPEC §24). The record is
+    /// in the journal once the append succeeds, so it is published before
+    /// the FUA sync: a later barrier (or recovery) would surface it anyway,
+    /// and a sync failure must never leave the live view behind the on-disk
+    /// journal. `what` prefixes the verification error.
+    fn append_published(
+        &mut self,
+        unit: u64,
+        payload: Vec<u8>,
+        fua: bool,
+        what: &str,
+    ) -> Result<u64, CoreError> {
+        // Promotes before the publication below (M-002).
+        let sequence = self.append_record(unit, &payload)?;
+        self.publish_record(unit, sequence, payload);
+        self.overlay.promote(self.journal.durable_sequence());
+        if fua {
+            self.verify_fua(sequence, what)?;
+        }
+        Ok(sequence)
+    }
+
+    /// Sync the journal, then promote the overlay to whatever durable
+    /// boundary the journal now reports, whether the sync succeeded or not,
+    /// and return the sync's result.
+    fn sync_and_promote(&mut self) -> Result<u64, CoreError> {
+        let sync = self.journal.sync();
+        self.overlay.promote(self.journal.durable_sequence());
+        sync
+    }
+
+    /// The FUA barrier of a request whose record is `sequence`: sync and
+    /// refuse unless the durable boundary now covers the record.
+    fn verify_fua(&mut self, sequence: u64, what: &str) -> Result<(), CoreError> {
+        let durable = self.sync_and_promote()?;
+        if durable < sequence {
+            return Err(CoreError::Durability(format!(
+                "{what}FUA verify failed: durable {durable} < sequence {sequence}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn journal_durable_sequence(&self) -> u64 {
         self.journal.durable_sequence()
     }
@@ -466,27 +510,10 @@ impl Volume {
         // for slot data: an admitted record always has physical completion
         // space even if another filesystem user consumes every free byte.
         self.store.reserve_slot(unit)?;
-        // Promotes before the publication below (M-002).
-        let sequence = self.append_record(unit, &ciphertext)?;
-        // The record is in the journal now, so it must be visible: a later
-        // barrier (or recovery) would surface it anyway. Publish before the
-        // FUA sync so a sync failure never leaves the live view behind the
-        // on-disk journal.
         // Chargeable overlay storage is the ciphertext length. Do not retain
         // extra capacity a provider may have reserved for temporary work.
         let data = ciphertext.into_owned().into_boxed_slice().into_vec();
-        self.publish_record(unit, sequence, data);
-        self.overlay.promote(self.journal.durable_sequence());
-        if fua {
-            let sync = self.journal.sync();
-            self.overlay.promote(self.journal.durable_sequence());
-            let durable = sync?;
-            if durable < sequence {
-                return Err(CoreError::Durability(format!(
-                    "FUA verify failed: durable {durable} < sequence {sequence}"
-                )));
-            }
-        }
+        let sequence = self.append_published(unit, data, fua, "")?;
         self.sanitize();
         Ok(sequence)
     }
@@ -528,13 +555,7 @@ impl Volume {
             if version.ciphertext.is_empty() {
                 let sequence = version.sequence;
                 if fua {
-                    let durable = self.journal.sync()?;
-                    self.overlay.promote(durable);
-                    if durable < sequence {
-                        return Err(CoreError::Durability(format!(
-                            "discard FUA verify failed: durable {durable} < sequence {sequence}"
-                        )));
-                    }
+                    self.verify_fua(sequence, "discard ")?;
                 }
                 self.sanitize();
                 return Ok(sequence);
@@ -560,19 +581,7 @@ impl Volume {
         if self.journal.next_sequence() == u64::MAX {
             return Err(CoreError::Corrupt("journal sequence exhausted".into()));
         }
-        let sequence = self.append_record(unit, &[])?;
-        self.publish_record(unit, sequence, Vec::new());
-        self.overlay.promote(self.journal.durable_sequence());
-        if fua {
-            let sync = self.journal.sync();
-            self.overlay.promote(self.journal.durable_sequence());
-            let durable = sync?;
-            if durable < sequence {
-                return Err(CoreError::Durability(format!(
-                    "discard FUA verify failed: durable {durable} < sequence {sequence}"
-                )));
-            }
-        }
+        let sequence = self.append_published(unit, Vec::new(), fua, "discard ")?;
         self.sanitize();
         Ok(sequence)
     }
@@ -603,8 +612,7 @@ impl Volume {
     /// FLUSH barrier (SPEC §25): everything appended becomes durable.
     pub fn flush(&mut self) -> Result<(), CoreError> {
         self.check_freshness()?;
-        let durable = self.journal.sync()?;
-        self.overlay.promote(durable);
+        self.sync_and_promote()?;
         self.sanitize();
         Ok(())
     }
@@ -658,6 +666,24 @@ impl Volume {
             header.write_sequence,
             self.store.read_ciphertext(&header)?,
         )))
+    }
+
+    /// Delete the journal segments the checkpoint at `checkpoint` covers
+    /// and, while a cleanup is pending (always, once a checkpoint has just
+    /// been published), sync the journal directory and only then retire the
+    /// overlay versions the checkpoint covers. A failure keeps the cleanup
+    /// pending for the next checkpoint.
+    fn finish_journal_cleanup(&mut self, checkpoint: u64) -> Result<(), CoreError> {
+        self.journal.delete_covered(checkpoint)?;
+        if self.checkpoint_cleanup_pending {
+            fp("checkpoint.dirsync")?;
+            self.backing.sync_dir(layout::JOURNAL_DIR)?;
+            // A published checkpoint can leave covered versions behind
+            // only while its journal cleanup is pending.
+            self.overlay.retire(checkpoint);
+            self.checkpoint_cleanup_pending = false;
+        }
+        Ok(())
     }
 
     fn retry_reclamation(&mut self, retry_deferred: bool) {
@@ -763,15 +789,7 @@ impl Volume {
             if self.journal_covered_segment_count() > 0 {
                 self.checkpoint_cleanup_pending = true;
             }
-            self.journal.delete_covered(base_checkpoint)?;
-            if self.checkpoint_cleanup_pending {
-                fp("checkpoint.dirsync")?;
-                self.backing.sync_dir(layout::JOURNAL_DIR)?;
-                // A published checkpoint can leave covered versions behind
-                // only while its journal cleanup is pending.
-                self.overlay.retire(base_checkpoint);
-                self.checkpoint_cleanup_pending = false;
-            }
+            self.finish_journal_cleanup(base_checkpoint)?;
             // Physical reclamation is a space hint (R5-008): a window that
             // cannot be punched (ENOSPC splitting an extent, EIO) is logged
             // and retried by a later checkpoint, never failed here, or
@@ -832,14 +850,8 @@ impl Volume {
                 reclamation_failed = true;
             }
         }
-        // 5. delete completed journal segments
-        self.journal.delete_covered(horizon)?;
-        // 6. fsync journal directory
-        fp("checkpoint.dirsync")?;
-        self.backing.sync_dir(layout::JOURNAL_DIR)?;
-        self.checkpoint_cleanup_pending = false;
-
-        self.overlay.retire(horizon);
+        // 5. delete completed journal segments, 6. fsync journal directory
+        self.finish_journal_cleanup(horizon)?;
         // Not straight after a failed punch (the same units would fail
         // again). A scan failure is remembered for the next sweep while
         // other ranges continue; deferred sweeps use the worker's backoff.
