@@ -1,8 +1,11 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
+use authority::inspect;
 use maki_backing::remote_witness::{Action, Record, Request, Role, Rpc, StateStore};
 use maki_backing::{Backing, FileBacking, RollbackBacking};
 use std::io;
@@ -70,15 +73,6 @@ impl Fixture {
         self.writer.lose.store(0, Ordering::SeqCst);
         inspect(self.writer.as_ref())
     }
-}
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
 }
 fn names(f: &Fixture) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(f.root.path())

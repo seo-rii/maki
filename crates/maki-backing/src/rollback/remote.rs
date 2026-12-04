@@ -3,7 +3,8 @@
 //! any page of the root the next session copies.
 use super::*;
 use crate::remote_witness::{
-    namespace, Action, Descriptor, Phase, Record, Request, Rpc, SessionAuthorization,
+    is_final_answer, namespace, stops_remote_session, Action, Descriptor, Phase, Record, Request,
+    Rpc, SessionAuthorization,
 };
 use crate::witness::Anchor;
 
@@ -49,8 +50,10 @@ impl Witness {
     /// local socket error, an unavailable quorum) only refuses this
     /// operation; the next check
     /// either matches again or observes the change (BUG-103). A mismatch,
-    /// an invalid or denied answer stops the session for good. The kinds
-    /// match the ones the failover client treats as final.
+    /// an invalid or denied answer stops the session for good: the final
+    /// answers, which neither the failover client nor a transaction
+    /// retries, and a missing authority, which only an in-process store
+    /// reports ([`stops_remote_session`]).
     pub(super) fn stops_session(&self, error: &io::Error) -> bool {
         match self {
             Self::Local(witness) => witness.is_poisoned(),
@@ -101,19 +104,6 @@ impl Witness {
             }
         }
     }
-}
-
-/// Whether a failed remote freshness check stops a session for good
-/// ([`Witness::stops_session`]): a mismatch, an invalid or denied answer.
-pub(super) fn stops_remote_session(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::InvalidData
-            | io::ErrorKind::InvalidInput
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::WouldBlock
-            | io::ErrorKind::NotFound
-    )
 }
 
 pub(super) struct RemoteSession {
@@ -201,17 +191,7 @@ fn transact_with_id(
     };
     let record = match rpc.call(&request) {
         Ok(record) => record,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            return Err(error)
-        }
+        Err(error) if is_final_answer(&error) => return Err(error),
         // Retry only this exact operation. A response may have been lost after
         // the independent authority durably committed it.
         Err(_) => rpc.call(&request)?,
@@ -366,16 +346,25 @@ fn open_root(
                 error
             }
         })?;
-        let mut bytes = vec![0; REMOTE_MAGIC.len()];
-        if marker.len()? != bytes.len() as u64 {
-            return Err(invalid("not a remote rollback backing"));
-        }
-        marker.read_at(0, &mut bytes)?;
-        if bytes != REMOTE_MAGIC {
+        if !is_remote_marker(marker.as_ref())? {
             return Err(invalid("not a remote rollback backing"));
         }
     }
     Ok(disk)
+}
+
+/// Whether the root's format marker, which must exist, is a remote root's.
+pub(super) fn holds_remote_marker(disk: &dyn Backing) -> io::Result<bool> {
+    is_remote_marker(disk.open(MARKER, false)?.as_ref())
+}
+
+fn is_remote_marker(marker: &dyn BackingFile) -> io::Result<bool> {
+    let mut bytes = vec![0; REMOTE_MAGIC.len()];
+    if marker.len()? != bytes.len() as u64 {
+        return Ok(false);
+    }
+    marker.read_at(0, &mut bytes)?;
+    Ok(bytes == REMOTE_MAGIC)
 }
 
 /// Refuse a root in which a creation has published anything. What may be
@@ -845,71 +834,29 @@ pub(super) fn no_witnessed_manifest() -> io::Error {
     invalid("no exact remote witnessed manifest")
 }
 
+/// The manifest `descriptor` names in the namespace `disk`, and its bytes,
+/// once the arena has the size the manifest's capacity gives it.
 pub(super) fn load_generation(
     disk: &dyn Backing,
     descriptor: &Descriptor,
 ) -> io::Result<(Manifest, Vec<u8>)> {
-    let mut storage_error = None;
-    for name in MANIFESTS {
-        let candidate = (|| {
-            let file = disk.open(name, false)?;
-            let mut header = [0; 8];
-            file.read_at(0, &mut header)?;
-            let len = u64::from_le_bytes(header);
-            // The length is unauthenticated. A canonical manifest fits its
-            // slot, so refuse one the file cannot hold before allocating.
-            if len == 0
-                || len > manifest_bound(MAX_CAPACITY) - 8
-                || len > file.len()?.saturating_sub(8)
-            {
-                return Err(invalid("invalid remote manifest length"));
-            }
-            let mut bytes = vec![0; len as usize];
-            file.read_at(8, &mut bytes)?;
-            if digest(b"maki.rollback.manifest.v1\0", &bytes) != descriptor.anchor.root {
-                return Err(invalid("remote root mismatch"));
-            }
-            let (manifest, canonical) = parse_manifest(&bytes).map_err(|refusal| {
-                invalid(match refusal {
-                    ManifestRefusal::Encoding => "invalid remote manifest encoding",
-                    ManifestRefusal::Content => "invalid remote manifest content",
-                    ManifestRefusal::Size => "invalid remote manifest size",
-                })
-            })?;
-            if canonical != bytes
-                || manifest.identity != descriptor.anchor.identity
-                || manifest.generation != descriptor.anchor.generation
-                || file.len()? != manifest_bound(manifest.capacity)
-            {
-                return Err(invalid(
-                    "invalid remote manifest identity or canonical bytes",
-                ));
-            }
-            let arena = disk.open(ARENA, false)?;
-            if arena.len()? != manifest.capacity * 2 {
-                return Err(invalid("remote arena length mismatch"));
-            }
-            Ok((manifest, bytes))
-        })();
-        match candidate {
-            Ok(value) => return Ok(value),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::InvalidData
-                ) => {}
-            Err(error) => {
-                // Try the redundant copy, but do not report unreadable storage
-                // as proven corruption when no exact candidate can be read.
-                if storage_error.is_none() {
-                    storage_error = Some(error);
-                }
-            }
+    let (_, manifest, bytes) =
+        super::find_manifest(disk, &descriptor.anchor, no_witnessed_manifest)?;
+    // Either slot can hold only the manifest the anchor's root names, so the
+    // arena is checked once, for the manifest found. A missing arena is
+    // `InvalidData` like one of another size: the namespace does not hold
+    // the current generation.
+    let arena = disk.open(ARENA, false).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            invalid("remote arena is missing")
+        } else {
+            error
         }
+    })?;
+    if arena.len()? != manifest.capacity * 2 {
+        return Err(invalid("remote arena length mismatch"));
     }
-    Err(storage_error.unwrap_or_else(no_witnessed_manifest))
+    Ok((manifest, bytes))
 }
 
 /// Copy `manifest`'s pages from the `source` arena, each authenticated

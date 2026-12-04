@@ -12,38 +12,22 @@
 //! and is named as what it is. Opening never creates the root.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
+
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use maki_backing::remote_witness::{Action, Descriptor, Record, Request, Role, Rpc, StateStore};
-use maki_backing::{MemBacking, ReadOnlyRollbackBacking, RollbackBacking};
+use authority::{inspect, StoreRpc};
+use maki_backing::remote_witness::{Descriptor, Role};
+use maki_backing::{ReadOnlyRollbackBacking, RollbackBacking};
 
 const ROOT_KEY: &str = "backing.root";
 
-struct Admin(Mutex<StateStore>);
-
-impl Rpc for Admin {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.0.lock().unwrap().handle(Role::Admin, request)
-    }
-}
-
-fn authority() -> Arc<Admin> {
-    Arc::new(Admin(Mutex::new(
-        StateStore::create_backing(Arc::new(MemBacking::new()), [0x5A; 16]).unwrap(),
-    )))
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
+fn authority() -> Arc<StoreRpc> {
+    StoreRpc::in_memory([0x5A; 16], Role::Admin)
 }
 
 /// What each remote open of an existing volume answers for `root`, by name.
@@ -222,7 +206,7 @@ fn a_backing_root_this_user_may_not_reach_is_not_reported_missing() {
 /// A volume enrolled at its authority, and a snapshot of it.
 struct Volume {
     root: tempfile::TempDir,
-    rpc: Arc<Admin>,
+    rpc: Arc<StoreRpc>,
     source: Descriptor,
 }
 

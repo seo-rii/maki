@@ -10,6 +10,8 @@
 //! without it these tests print why they are skipped (as in CI).
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
@@ -23,7 +25,8 @@ use std::path::Path;
 
 use std::sync::{Arc, Mutex};
 
-use maki_backing::remote_witness::{Action, Record, Request, Role, Rpc, StateStore};
+use authority::StoreRpc;
+use maki_backing::remote_witness::{Action, Request, Role, Rpc, StateStore};
 use maki_backing::witness::FileWitness;
 use maki_backing::{Backing, FileBacking, RollbackBacking};
 
@@ -420,18 +423,6 @@ fn root_create_never_publishes_a_temporary_record_another_user_left_in_the_witne
     drop(FileWitness::open(dir.path()).unwrap());
 }
 
-/// The authority in process, answering for one role.
-struct LocalRpc {
-    store: Arc<Mutex<StateStore>>,
-    role: Role,
-}
-
-impl Rpc for LocalRpc {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.store.lock().unwrap().handle(self.role, request)
-    }
-}
-
 #[test]
 fn root_takeover_and_reopen_create_the_writer_namespace_for_the_daemon() {
     if skip_unless_root("root_takeover_and_reopen_create_the_writer_namespace_for_the_daemon") {
@@ -442,14 +433,8 @@ fn root_takeover_and_reopen_create_the_writer_namespace_for_the_daemon() {
     let store = Arc::new(Mutex::new(
         StateStore::create(state.path(), [1; 16]).unwrap(),
     ));
-    let writer = Arc::new(LocalRpc {
-        store: store.clone(),
-        role: Role::Writer,
-    });
-    let admin = Arc::new(LocalRpc {
-        store,
-        role: Role::Admin,
-    });
+    let writer = StoreRpc::new(store.clone(), Role::Writer);
+    let admin = StoreRpc::new(store, Role::Admin);
     let old = RollbackBacking::create_remote(root.path(), writer.clone(), 8 * 4096).unwrap();
     let file = old.open("payload", true).unwrap();
     file.write_at(0, b"daemon").unwrap();
