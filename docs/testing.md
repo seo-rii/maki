@@ -643,10 +643,24 @@ keeps every journal record the page cache still holds. That pins today's
 behaviour; it is not a SPEC §12 guarantee, which covers only data a FLUSH or
 FUA acknowledged.
 
-The job runs `cargo test --workspace --release --locked --no-fail-fast -- --ignored`
-without a name filter, so every ignored test runs, including any new gate; the
-`maki-privileged` subprocess fixture is a no-op there. `--no-fail-fast` keeps
-one failing gate binary from hiding the result of every binary after it.
+The job runs `cargo test --workspace --release --locked --no-fail-fast`
+with a `--test` option for each test binary that holds an ignored test, then
+`-- --ignored` without a name filter, so every ignored test of those binaries
+runs. Linking the workspace's other test binaries again in release (there are
+about 500, one per file under `tests/`) took most of the job and ran nothing.
+`scripts/test_ci_gate_validation.py`, which every pull request runs, finds
+the `#[ignore]` attributes (plain or under `cfg_attr`) in every workspace
+member and fails until each test binary that holds one is listed in the step,
+so a new gate cannot be dropped silently: add its file to the list. An
+ignored test outside `tests/` fails it too unless the check names it as a
+fixture; the one there now is the `maki-privileged` subprocess fixture, which
+the release gates no longer run. A listed binary that no longer exists fails
+cargo. `--workspace` keeps the features unified as in the default suite; a
+name two packages share (`review_interrupted_volume_create`) builds both.
+`--no-fail-fast` keeps one failing gate binary from hiding the result of
+every binary after it. Locally,
+`cargo test --workspace --release --locked -- --ignored` still runs every
+ignored test, at the cost of linking every test binary.
 
 Gates that need operator-provided infrastructure refuse to skip, so they are
 compiled only with an opt-in feature and are not part of that `-- --ignored`
