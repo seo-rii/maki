@@ -901,10 +901,18 @@ def workflow_jobs():
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", section))
 
 
+def workflow_values(body, indent, key):
+    """Scalar values at this mapping depth, including quoted YAML keys."""
+    margin = ' ' * indent
+    return re.findall(rf"""(?m)^{margin}(?:{key}|'{key}'|"{key}")[ \t]*:[ \t]*(.*)$""", body)
+
+
 def step_condition(body):
-    """A step's `if:` expression, or None."""
-    match = re.search(r"(?m)^        if: (.+)$", body)
-    return match.group(1) if match else None
+    """A step's condition, or None."""
+    conditions = workflow_values(body, 8, "if")
+    if len(conditions) > 1:
+        raise ValueError("duplicate step condition")
+    return conditions[0] if conditions else None
 
 
 class RunLimits(unittest.TestCase):
@@ -1128,18 +1136,15 @@ class StepConditions(unittest.TestCase):
                 # Every step starts with its name or its action, or the
                 # table could not tell it from the step before it.
                 self.assertEqual(len(re.findall(r"(?m)^      - ", code)), len(listed))
-                for name, step in listed:
-                    self.assertLessEqual(len(re.findall(r"(?m)^ +if:", step)), 1, name)
-                    self.assertNotRegex(step, r"(?m)^        if: *[|>]", name)
                 self.assertEqual([(name, step_condition(step)) for name, step in listed],
                                  STEP_CONDITIONS[job])
 
     def test_only_the_opt_in_jobs_have_a_condition_and_only_the_named_jobs_wait(self):
         for job, body in workflow_jobs().items():
             with self.subTest(job=job):
-                conditions = re.findall(r"(?m)^    if:", body)
+                conditions = workflow_values(body, 4, "if")
                 self.assertEqual(len(conditions), int(job in OPT_IN_JOBS))
-                self.assertEqual(re.findall(r"(?m)^    needs: *(.*)$", body),
+                self.assertEqual(workflow_values(body, 4, "needs"),
                                  [JOB_NEEDS[job]] if job in JOB_NEEDS else [])
 
     def test_no_job_or_step_continues_on_an_error(self):
