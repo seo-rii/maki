@@ -1257,13 +1257,13 @@ impl Backing for CrashableBacking {
 /// operation it performs on the machines it spans and judges what is left.
 ///
 /// A sweep counts the operations of an undisturbed run
-/// ([`count_operations`]), then, for each cut, runs the command on fresh
+/// ([`sweep::count_operations`]), then, for each cut, runs the command on fresh
 /// machines (with tearing, the command on [`CrashableBacking::process`]
-/// views) while [`fail_operations`] fails the operations the cut selects:
-/// every one from the cut on for a process death ([`process_died`], or
-/// [`no_space`] for a process that gives up on ENOSPC), the cut alone for
-/// one failed operation. It then clears the hooks ([`heal`]) and, for a
-/// power loss, ends the machines with [`power_loss`]. A change to how the
+/// views) while [`sweep::fail_operations`] fails the operations the cut selects:
+/// every one from the cut on for a process death ([`sweep::process_died`], or
+/// [`sweep::no_space`] for a process that gives up on ENOSPC), the cut alone for
+/// one failed operation. It then clears the hooks ([`sweep::heal`]) and, for a
+/// power loss, ends the machines with [`sweep::power_loss`]. A change to how the
 /// model counts or ends a run belongs here, not in each sweep.
 pub mod sweep {
     use std::io;
