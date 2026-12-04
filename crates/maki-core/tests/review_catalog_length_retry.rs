@@ -12,11 +12,10 @@ use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::{
     ab::AbStore, catalog::ShardCatalog, geometry::Geometry, init, layout, superblock::Superblock,
 };
-use maki_test_support::{crash_backing::FaultOp, failpoints, CrashableBacking};
+use maki_test_support::{crash_backing::FaultOp, CrashableBacking};
 use uuid::Uuid;
 
 fn recover_after_catalog_failures(discard: bool, restart_after_shrink: bool) {
-    let _lock = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     let superblock = Superblock {
         generation: 0,

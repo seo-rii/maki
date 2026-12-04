@@ -55,6 +55,13 @@ pub struct Volume {
     journal: JournalWriter,
     store: SlotStore,
     overlay: Overlay,
+    /// Set while a [`PreparedCheckpoint`] of this volume exists. Its slot
+    /// writes run without the volume lock and nothing undoes them, so a
+    /// second plan prepared meanwhile could publish a newer version of a
+    /// unit whose older bytes the first plan then writes over in place.
+    /// The engine's checkpoint gate keeps plans apart; this flag makes
+    /// `prepare_checkpoint` refuse an overlap instead of relying on it.
+    checkpoint_plan: Arc<std::sync::atomic::AtomicBool>,
     /// Framed bytes appended above the published checkpoint, including pending records.
     uncheckpointed_record_bytes: u64,
     ck_ab: AbStore,
@@ -81,6 +88,7 @@ pub struct Volume {
 /// under the volume lock. Its fields are private so only `Volume` can finish
 /// a plan it prepared.
 pub(crate) struct PreparedCheckpoint {
+    outstanding: OutstandingPlan,
     base_checkpoint: u64,
     horizon: u64,
     durable_record_bytes: u64,
@@ -90,6 +98,16 @@ pub(crate) struct PreparedCheckpoint {
 }
 
 pub(crate) struct CompletedCheckpoint(PreparedCheckpoint);
+
+/// Marks its volume's checkpoint plan outstanding until the plan is
+/// dropped: finished, refused, failed in `execute` or abandoned alike.
+struct OutstandingPlan(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for OutstandingPlan {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 impl PreparedCheckpoint {
     /// Write and sync only immutable slot data. Allocation metadata,
@@ -165,6 +183,7 @@ impl Volume {
             journal,
             store,
             overlay: Overlay::new(),
+            checkpoint_plan: Arc::default(),
             uncheckpointed_record_bytes: 0,
             ck_ab: AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B),
             ck_state: checkpoint_state,
@@ -788,8 +807,18 @@ impl Volume {
 
     /// Capture a fixed durable horizon and immutable slot-I/O targets. The
     /// caller may execute the returned plan without holding the volume lock;
-    /// publication is deferred until `finish_checkpoint`.
+    /// publication is deferred until `finish_checkpoint`. Refused while an
+    /// earlier plan still exists: its slot writes may still be running.
     pub(crate) fn prepare_checkpoint(&mut self) -> Result<PreparedCheckpoint, CoreError> {
+        if self
+            .checkpoint_plan
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(CoreError::Durability(
+                "a checkpoint plan is still outstanding; plans must not overlap".into(),
+            ));
+        }
+        let outstanding = OutstandingPlan(self.checkpoint_plan.clone());
         let durable = self.journal.durable_sequence();
         // Never rely on callers having promoted after the last boundary
         // move: the checkpointable set is derived here, from the journal's
@@ -815,6 +844,7 @@ impl Volume {
                     (!allow_discard || !version.ciphertext.is_empty()).then_some(*unit)
                 }))?;
         Ok(PreparedCheckpoint {
+            outstanding,
             base_checkpoint,
             horizon: durable.max(base_checkpoint),
             durable_record_bytes: self.checkpoint_lag_bytes(),
@@ -824,9 +854,11 @@ impl Volume {
         })
     }
 
-    /// Publish a completed fixed-horizon slot plan. The checkpoint gate in
-    /// the engine ensures plans do not overlap; the base check also refuses
-    /// accidental stale-plan publication by another in-crate caller.
+    /// Publish a completed fixed-horizon slot plan. Plans never overlap:
+    /// `prepare_checkpoint` refuses while one exists, and the engine's
+    /// checkpoint gate serializes its callers. The base check refuses a
+    /// stale plan's publication only; it cannot undo slot writes already
+    /// made, which is why overlapping plans are refused up front.
     pub(crate) fn finish_checkpoint(
         &mut self,
         completed: CompletedCheckpoint,
@@ -837,6 +869,7 @@ impl Volume {
         // Recheck under the volume lock before publishing any metadata.
         completed.0.slots.validate_reservation_barriers()?;
         let PreparedCheckpoint {
+            outstanding: _outstanding,
             base_checkpoint,
             horizon,
             durable_record_bytes,
@@ -1421,6 +1454,44 @@ mod reservation_barrier_tests {
         let recovered = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
         assert_eq!(recovered.checkpoint_sequence(), tombstone);
         assert!(recovered.read_ct(0).unwrap().is_none());
+    }
+
+    /// A plan writes its slots in place without the volume lock, and
+    /// nothing undoes them when its publication is refused as stale. A
+    /// second checkpoint run meanwhile could publish a newer version of a
+    /// unit and retire it from the overlay, and the first plan's older
+    /// bytes would then land on that slot and be served. The volume refuses
+    /// a second plan while one exists, finished, failed or dropped alike.
+    #[test]
+    fn a_checkpoint_is_refused_while_another_plan_is_outstanding() {
+        let (backing, mut volume) = reservation_block(false);
+        let older = volume.write_ct(0, &[0x51; 520], true).unwrap();
+        let first = volume.prepare_checkpoint().unwrap();
+        let newer = volume.write_ct(0, &[0x52; 520], true).unwrap();
+        assert!(volume.prepare_checkpoint().is_err());
+        let error = volume.checkpoint().unwrap_err();
+        assert!(error.to_string().contains("outstanding"), "{error}");
+        assert_eq!(volume.checkpoint_sequence(), 0);
+
+        let completed = first.execute().unwrap();
+        assert_eq!(volume.finish_checkpoint(completed, true).unwrap(), older);
+        assert_eq!(volume.checkpoint().unwrap(), newer);
+
+        // A plan dropped unfinished (its execute failed) lets the next run.
+        let later = volume.write_ct(1, &[0x53; 520], true).unwrap();
+        drop(volume.prepare_checkpoint().unwrap());
+        assert_eq!(volume.checkpoint().unwrap(), later);
+        drop(volume);
+        backing.crash_all_lost();
+        let recovered = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        assert_eq!(
+            recovered.read_ct(0).unwrap().unwrap(),
+            (newer, vec![0x52; 520])
+        );
+        assert_eq!(
+            recovered.read_ct(1).unwrap().unwrap(),
+            (later, vec![0x53; 520])
+        );
     }
 }
 

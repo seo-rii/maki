@@ -33,10 +33,10 @@ use maki_core::engine::{
     CheckpointPolicy, Engine, EngineLimits, EngineOptions, EngineState, EngineStats,
 };
 use maki_core::volume::VolumeOptions;
-use maki_crypto::{clock::SleepFuture, Clock};
+use maki_crypto::Clock;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{CrashableBacking, FakeCryptoProvider, ManualClock};
+use maki_test_support::{CrashableBacking, FakeCryptoProvider, ObservedClock};
 
 const UNIT: u64 = 1024;
 const INTERVAL: Duration = Duration::from_secs(30);
@@ -49,40 +49,6 @@ const SMALL_SEGMENT: u64 = 4096;
 /// Every record gets its own segment: each write rolls, which seals and syncs
 /// the record before it, so only the newest record is volatile.
 const ONE_RECORD_SEGMENT: u64 = UNIT;
-
-/// A manual clock that counts sleeps: the worker creates one at the top of
-/// every loop iteration, so a new sleep means its previous pass finished.
-struct ObservedClock {
-    inner: ManualClock,
-    sleeps: AtomicUsize,
-}
-
-impl Clock for ObservedClock {
-    fn now(&self) -> Duration {
-        self.inner.now()
-    }
-
-    fn sleep(&self, duration: Duration) -> SleepFuture {
-        let sleep = self.inner.sleep(duration);
-        self.sleeps.fetch_add(1, Ordering::SeqCst);
-        sleep
-    }
-}
-
-impl ObservedClock {
-    /// Wait until the worker has finished a pass and parked again.
-    async fn parked(&self, minimum_sleeps: usize) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while self.sleeps.load(Ordering::SeqCst) < minimum_sleeps
-                || self.inner.sleeper_count() != 1
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the checkpoint worker must finish its pass and park");
-    }
-}
 
 async fn engine(
     backing: &Arc<CrashableBacking>,
@@ -149,10 +115,7 @@ async fn engine_with_limits(
 }
 
 fn clock() -> Arc<ObservedClock> {
-    Arc::new(ObservedClock {
-        inner: ManualClock::new(),
-        sleeps: AtomicUsize::new(0),
-    })
+    Arc::new(ObservedClock::new())
 }
 
 /// Fail every journal segment fdatasync from now on, counting the attempts.
@@ -254,7 +217,7 @@ async fn watermark_checkpoint_applies_a_volatile_tail() {
     // the newest record, which only the pass's own sync makes durable.
     let mut unit = 1u64;
     for write in 0..20u64 {
-        let sleeps = clock.sleeps.load(Ordering::SeqCst);
+        let sleeps = clock.sleeps();
         engine
             .write(unit * UNIT, &[0x44; UNIT as usize], false)
             .await
@@ -304,7 +267,7 @@ async fn low_space_checkpoint_applies_a_volatile_tail() {
     // restarts the interval, so the pass that the sleep ends is not an
     // interval pass: only low free space triggers it.
     engine.write(0, &[0x51; UNIT as usize], true).await.unwrap();
-    clock.inner.advance(Duration::from_secs(20));
+    clock.advance(Duration::from_secs(20));
     assert_eq!(engine.checkpoint().await.unwrap(), 1);
     engine
         .write(UNIT, &[0x52; UNIT as usize], false)
@@ -312,8 +275,8 @@ async fn low_space_checkpoint_applies_a_volatile_tail() {
         .unwrap();
     backing.set_free_bytes(Some(RESERVE / 2));
 
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.advance(Duration::from_secs(11));
+    let sleeps = clock.sleeps();
+    clock.advance(Duration::from_secs(11));
     clock.parked(sleeps + 1).await;
     let stats = engine.stats().await;
     assert!(
@@ -372,7 +335,7 @@ async fn watermark_pass_reclaims_durable_segments_while_journal_sync_fails() {
     // active segment and crosses the watermark, which wakes the worker (the
     // journal is not sampled here: the pass may already have shrunk it).
     let attempts = fail_journal_syncs(&backing);
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
+    let sleeps = clock.sleeps();
     write(&engine, 7, false).await;
     clock.parked(sleeps + 1).await;
 
@@ -411,7 +374,7 @@ async fn low_space_pass_reclaims_durable_segments_while_journal_sync_fails() {
     // restarts the interval, so the pass that the sleep ends is not an
     // interval pass: only low free space triggers it.
     write(&engine, 0, true).await;
-    clock.inner.advance(Duration::from_secs(20));
+    clock.advance(Duration::from_secs(20));
     assert_eq!(engine.checkpoint().await.unwrap(), 1);
     // Six volatile writes: two rolls seal and sync two full segments.
     for unit in 1..7 {
@@ -433,8 +396,8 @@ async fn low_space_pass_reclaims_durable_segments_while_journal_sync_fails() {
     let attempts = fail_journal_syncs(&backing);
     write(&engine, 7, false).await;
     backing.set_free_bytes(Some(RESERVE / 2));
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.advance(Duration::from_secs(11));
+    let sleeps = clock.sleeps();
+    clock.advance(Duration::from_secs(11));
     clock.parked(sleeps + 1).await;
 
     let stats = engine.stats().await;
@@ -446,7 +409,7 @@ async fn low_space_pass_reclaims_durable_segments_while_journal_sync_fails() {
     // no checkpoint until then.
     let tried = attempts.load(Ordering::SeqCst);
     let checkpoints = stats.checkpoints_total;
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
+    let sleeps = clock.sleeps();
     let refused = engine
         .write(8 * UNIT, &[9; UNIT as usize], false)
         .await
@@ -460,8 +423,8 @@ async fn low_space_pass_reclaims_durable_segments_while_journal_sync_fails() {
     assert_eq!(engine.stats().await.checkpoints_total, checkpoints);
 
     // After the interval the worker tries the sync again.
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.advance(INTERVAL + Duration::from_secs(1));
+    let sleeps = clock.sleeps();
+    clock.advance(INTERVAL + Duration::from_secs(1));
     clock.parked(sleeps + 1).await;
     assert!(
         attempts.load(Ordering::SeqCst) > tried,
@@ -513,8 +476,8 @@ async fn interval_pass_reclaims_durable_segments_while_journal_sync_fails() {
     // the interval elapses: only the interval starts this pass.
     let attempts = fail_journal_syncs(&backing);
     write(&engine, 7, false).await;
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.advance(INTERVAL);
+    let sleeps = clock.sleeps();
+    clock.advance(INTERVAL);
     clock.parked(sleeps + 1).await;
 
     let stats = engine.stats().await;
@@ -524,8 +487,8 @@ async fn interval_pass_reclaims_durable_segments_while_journal_sync_fails() {
     // The next interval retries the sync once. Nothing more is durable, so
     // that pass has nothing to checkpoint and runs no empty checkpoint.
     let tried = attempts.load(Ordering::SeqCst);
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.advance(INTERVAL);
+    let sleeps = clock.sleeps();
+    clock.advance(INTERVAL);
     clock.parked(sleeps + 1).await;
     let later = engine.stats().await;
     assert!(
@@ -563,7 +526,7 @@ async fn overlay_pass_reclaims_durable_records_while_journal_sync_fails() {
     // No journal sync succeeds from now on. The eighth unit reaches the
     // overlay watermark and wakes the worker; the clock never moves.
     let attempts = fail_journal_syncs(&backing);
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
+    let sleeps = clock.sleeps();
     write(&engine, 7, false).await;
     clock.parked(sleeps + 1).await;
 
@@ -603,7 +566,7 @@ async fn refusal_pass_reclaims_durable_segments_while_journal_sync_fails() {
     let attempts = fail_journal_syncs(&backing);
     write(&engine, 7, false).await;
     backing.set_free_bytes(Some(RESERVE / 2));
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
+    let sleeps = clock.sleeps();
     let refused = engine
         .write(8 * UNIT, &[9; UNIT as usize], false)
         .await
@@ -621,7 +584,7 @@ async fn refusal_pass_reclaims_durable_segments_while_journal_sync_fails() {
     // Another refusal within the interval does not retry the failed sync
     // (BUG-101).
     let tried = attempts.load(Ordering::SeqCst);
-    let sleeps = clock.sleeps.load(Ordering::SeqCst);
+    let sleeps = clock.sleeps();
     engine
         .write(8 * UNIT, &[9; UNIT as usize], false)
         .await
@@ -687,7 +650,7 @@ async fn interval_publishes_an_adopted_catalog_without_journal_work() {
     .unwrap();
     clock.parked(1).await;
     assert!(!cataloged());
-    clock.inner.advance(interval);
+    clock.advance(interval);
     clock.parked(2).await;
     assert!(
         cataloged(),

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions, EngineState};
 use maki_core::volume::{Volume, VolumeOptions};
-use maki_crypto::{clock::SleepFuture, Clock};
+use maki_crypto::Clock;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::failpoints::{self, FailpointAction};
-use maki_test_support::{CrashableBacking, FakeCryptoProvider, ManualClock};
+use maki_test_support::{CrashableBacking, FakeCryptoProvider, ObservedClock};
 
 fn block() -> Superblock {
     Superblock {
@@ -29,44 +29,13 @@ fn block() -> Superblock {
     }
 }
 
-struct ObservedClock {
-    inner: ManualClock,
-    sleeps: AtomicUsize,
-}
-
-impl Clock for ObservedClock {
-    fn now(&self) -> Duration {
-        self.inner.now()
-    }
-    fn sleep(&self, duration: Duration) -> SleepFuture {
-        let result = self.inner.sleep(duration);
-        self.sleeps.fetch_add(1, Ordering::SeqCst);
-        result
-    }
-}
-
-async fn parked(clock: &ObservedClock, minimum_sleeps: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while clock.sleeps.load(Ordering::SeqCst) < minimum_sleeps
-            || clock.inner.sleeper_count() != 1
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("worker must complete a pass and park");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]
 async fn idle_worker_retries_a_late_directory_sync_failure() {
     let _serial = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     init::create_volume(backing.as_ref(), block()).unwrap();
-    let clock = Arc::new(ObservedClock {
-        inner: ManualClock::new(),
-        sleeps: AtomicUsize::new(0),
-    });
+    let clock = Arc::new(ObservedClock::new());
     let engine = Engine::attach(
         backing.process(),
         Arc::new(FakeCryptoProvider::new(1024)),
@@ -84,7 +53,7 @@ async fn idle_worker_retries_a_late_directory_sync_failure() {
     )
     .await
     .unwrap();
-    parked(&clock, 1).await;
+    clock.parked(1).await;
     engine.write(0, &[0x62; 1024], true).await.unwrap();
     let attempts = Arc::new(AtomicUsize::new(0));
     let counted = attempts.clone();
@@ -95,9 +64,9 @@ async fn idle_worker_retries_a_late_directory_sync_failure() {
             Some(io::Error::other("temporary journal directory sync failure"))
         })),
     );
-    let before = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.set(Duration::from_secs(30));
-    parked(&clock, before + 1).await;
+    let before = clock.sleeps();
+    clock.set(Duration::from_secs(30));
+    clock.parked(before + 1).await;
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(matches!(engine.state(), EngineState::Degraded { .. }));
     // The checkpoint horizon has already advanced and no new write arrives.
@@ -106,15 +75,15 @@ async fn idle_worker_retries_a_late_directory_sync_failure() {
         tokio::task::yield_now().await;
     }
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    let before = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.set(Duration::from_secs(60));
-    parked(&clock, before + 1).await;
+    let before = clock.sleeps();
+    clock.set(Duration::from_secs(60));
+    clock.parked(before + 1).await;
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert!(matches!(engine.state(), EngineState::Degraded { .. }));
     drop(fault);
-    let before = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.set(Duration::from_secs(90));
-    parked(&clock, before + 1).await;
+    let before = clock.sleeps();
+    clock.set(Duration::from_secs(90));
+    clock.parked(before + 1).await;
     assert_eq!(engine.state(), EngineState::Ready);
     assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0x62; 1024]);
     engine.stop_checkpoint_worker().await;

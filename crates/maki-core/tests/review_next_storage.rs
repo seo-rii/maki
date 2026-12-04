@@ -27,7 +27,7 @@ use maki_format::checkpoint::{CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 use uuid::Uuid;
 
 const CT: usize = 540;
@@ -62,7 +62,6 @@ fn is_checkpoint_state(path: &str) -> bool {
 
 #[test]
 fn journal_reclaim_never_outruns_checkpoint_state_durability() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     let mut volume = new_volume(&backing);
 

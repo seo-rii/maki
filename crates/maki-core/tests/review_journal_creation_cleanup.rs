@@ -10,7 +10,7 @@ use maki_backing::{Backing, BackingFile, VolumeLock};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::journal::{DurableMark, SegmentHeader, SEGMENT_HEADER_SIZE};
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 #[derive(Default)]
 struct Faults {
@@ -200,7 +200,6 @@ fn crash_recover(backing: &Arc<CreationBacking>, volume: Volume, successor: bool
 
 #[test]
 fn first_segment_partial_creation_cleanup_survives_power_loss_after_flush() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let (backing, mut volume) = fixture(false, discard);
         fail_creation(&backing, &mut volume, false);
@@ -213,7 +212,6 @@ fn first_segment_partial_creation_cleanup_survives_power_loss_after_flush() {
 
 #[test]
 fn successor_partial_creation_cleanup_preserves_prior_fua_records() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let (backing, mut volume) = fixture(true, discard);
         fail_creation(&backing, &mut volume, true);
@@ -225,7 +223,6 @@ fn successor_partial_creation_cleanup_preserves_prior_fua_records() {
 
 #[test]
 fn failed_cleanup_remove_blocks_flush_until_removal_and_directory_sync_succeed() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         backing.faults.remove.store(true, Ordering::SeqCst);
@@ -251,7 +248,6 @@ fn failed_cleanup_remove_blocks_flush_until_removal_and_directory_sync_succeed()
 
 #[test]
 fn failed_cleanup_directory_sync_is_retried_even_when_the_file_is_already_absent() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         backing.faults.dirsync.store(true, Ordering::SeqCst);
@@ -277,7 +273,6 @@ fn failed_cleanup_directory_sync_is_retried_even_when_the_file_is_already_absent
 
 #[test]
 fn cleanup_remove_failure_blocks_fua_retry_without_consuming_a_sequence() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         backing.faults.remove.store(true, Ordering::SeqCst);
@@ -295,7 +290,6 @@ fn cleanup_remove_failure_blocks_fua_retry_without_consuming_a_sequence() {
 
 #[test]
 fn cleanup_directory_sync_failure_blocks_fua_index_reuse() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         backing.faults.dirsync.store(true, Ordering::SeqCst);
@@ -317,7 +311,6 @@ fn cleanup_directory_sync_failure_blocks_fua_index_reuse() {
 
 #[test]
 fn successful_write_retry_recreates_the_failed_index_and_survives_restart_then_crash() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         for discard in [false, true] {
             let (backing, mut volume) = fixture(successor, discard);
@@ -335,7 +328,6 @@ fn successful_write_retry_recreates_the_failed_index_and_survives_restart_then_c
 
 #[test]
 fn cleanup_then_process_restart_does_not_need_to_recover_the_failed_creation() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         fail_creation(&backing, &mut volume, successor);
@@ -377,7 +369,6 @@ fn leave_damaged_creation(
 /// or whole and damaged, which its bytes cannot tell apart.
 #[test]
 fn an_unremoved_damaged_header_only_creation_is_discarded_after_power_loss() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         drop(leave_damaged_creation(&backing, &mut volume, successor));
@@ -394,7 +385,6 @@ fn an_unremoved_damaged_header_only_creation_is_discarded_after_power_loss() {
 /// durable mark names (as after a creation that completed).
 #[test]
 fn an_unremoved_invalid_header_still_fails_closed_after_power_loss() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         for marked in [false, true] {
             let (backing, mut volume) = fixture(successor, false);
@@ -429,7 +419,6 @@ fn an_unremoved_invalid_header_still_fails_closed_after_power_loss() {
 
 #[test]
 fn an_explicit_cleanup_directory_sync_is_a_recovery_control() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         fail_creation(&backing, &mut volume, successor);
@@ -441,7 +430,6 @@ fn an_explicit_cleanup_directory_sync_is_a_recovery_control() {
 
 #[test]
 fn checkpoint_retries_failed_creation_cleanup_before_acknowledging_reclamation() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         let (backing, mut volume) = fixture(successor, false);
         backing.faults.remove.store(true, Ordering::SeqCst);
@@ -460,7 +448,6 @@ fn checkpoint_retries_failed_creation_cleanup_before_acknowledging_reclamation()
 
 #[test]
 fn restart_after_unsynced_unlink_reestablishes_cleanup_before_flush_or_checkpoint() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         for checkpoint in [false, true] {
             let (backing, mut volume) = fixture(successor, false);

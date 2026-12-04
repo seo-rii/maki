@@ -11,10 +11,10 @@ use std::time::Duration;
 use maki_backing::Backing;
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions, EngineState};
 use maki_core::volume::{Volume, VolumeOptions};
-use maki_crypto::{clock::SleepFuture, Clock};
+use maki_crypto::Clock;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{CrashableBacking, FakeCryptoProvider, ManualClock};
+use maki_test_support::{CrashableBacking, FakeCryptoProvider, ObservedClock};
 
 fn initialized_backing(geometry: &Geometry) -> Arc<CrashableBacking> {
     let backing = Arc::new(CrashableBacking::new());
@@ -118,34 +118,6 @@ fn failed_window_does_not_block_later_windows_in_the_same_shard() {
     assert!(!slot_has_bytes(&backing, &geometry, 1));
 }
 
-struct ObservedClock {
-    inner: ManualClock,
-    sleeps: AtomicUsize,
-}
-
-impl Clock for ObservedClock {
-    fn now(&self) -> Duration {
-        self.inner.now()
-    }
-    fn sleep(&self, duration: Duration) -> SleepFuture {
-        let sleep = self.inner.sleep(duration);
-        self.sleeps.fetch_add(1, Ordering::SeqCst);
-        sleep
-    }
-}
-
-async fn parked(clock: &ObservedClock, minimum_sleeps: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while clock.sleeps.load(Ordering::SeqCst) < minimum_sleeps
-            || clock.inner.sleeper_count() != 1
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("worker must finish the bounded sweep and park");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() {
     let geometry = Geometry::compute(512, 1024, 512, 1032, 16384, 8192).unwrap();
@@ -187,10 +159,7 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
             },
         )
     })));
-    let clock = Arc::new(ObservedClock {
-        inner: ManualClock::new(),
-        sleeps: AtomicUsize::new(0),
-    });
+    let clock = Arc::new(ObservedClock::new());
     let engine = Engine::attach(
         backing.clone(),
         Arc::new(FakeCryptoProvider::new(1024)),
@@ -212,11 +181,11 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
     )
     .await
     .unwrap();
-    parked(&clock, 1).await;
+    clock.parked(1).await;
     for (seconds, expected_attempts) in [(30, 1), (60, 2)] {
-        let before = clock.sleeps.load(Ordering::SeqCst);
-        clock.inner.set(Duration::from_secs(seconds));
-        parked(&clock, before + 2).await; // one bounded pass per shard
+        let before = clock.sleeps();
+        clock.set(Duration::from_secs(seconds));
+        clock.parked(before + 2).await; // one bounded pass per shard
         assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         assert!(slot_has_bytes(&backing, &geometry, 1));
         assert!(!slot_has_bytes(&backing, &geometry, 9));
@@ -224,10 +193,10 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
         // Force ordinary watermark checkpoints, including one just before the
         // retry deadline. Leave the worker idle until the exact deadline below.
         for offset in [1, 29] {
-            let before_write = clock.sleeps.load(Ordering::SeqCst);
-            clock.inner.set(Duration::from_secs(seconds + offset));
+            let before_write = clock.sleeps();
+            clock.set(Duration::from_secs(seconds + offset));
             engine.write(10 * 1024, &[0x44; 1024], true).await.unwrap();
-            parked(&clock, before_write + 1).await;
+            clock.parked(before_write + 1).await;
             assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         }
         for _ in 0..200 {
@@ -240,9 +209,9 @@ async fn idle_worker_backs_off_failed_sweeps_then_recovers_without_new_writes() 
         );
     }
     backing.set_fault_hook(None);
-    let before = clock.sleeps.load(Ordering::SeqCst);
-    clock.inner.set(Duration::from_secs(90));
-    parked(&clock, before + 2).await;
+    let before = clock.sleeps();
+    clock.set(Duration::from_secs(90));
+    clock.parked(before + 2).await;
     assert!(!slot_has_bytes(&backing, &geometry, 1));
     assert!(!slot_has_bytes(&backing, &geometry, 9));
     for unit in [1, 9] {

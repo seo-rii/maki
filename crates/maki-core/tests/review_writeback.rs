@@ -31,7 +31,6 @@ use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::failpoints;
 use maki_test_support::CrashableBacking;
 
 const UNIT: u32 = 512;
@@ -112,7 +111,6 @@ fn fail_segment_syncs(backing: &CrashableBacking, n: usize) -> Arc<AtomicUsize> 
 /// FLUSH covered bytes that never reached the disk.
 #[test]
 fn flush_after_a_failed_sync_rewrites_lost_records_before_acknowledging() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), false).unwrap();
@@ -143,7 +141,6 @@ fn flush_after_a_failed_sync_rewrites_lost_records_before_acknowledging() {
 /// FUA record lies entirely in the second.
 #[test]
 fn fua_after_a_failed_sync_covers_every_pending_record() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let options = VolumeOptions {
         journal_segment_size: 2 * SEGMENT,
@@ -186,7 +183,6 @@ fn fua_after_a_failed_sync_covers_every_pending_record() {
 /// with lost bytes and the next power loss refuses the whole volume.
 #[test]
 fn seal_after_a_failed_sync_rewrites_before_opening_a_successor() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     for i in 1..=RECORDS_PER_SEGMENT as u8 {
@@ -211,7 +207,6 @@ fn seal_after_a_failed_sync_rewrites_before_opening_a_successor() {
 /// stay visible (they are in the journal and the overlay).
 #[test]
 fn barriers_keep_failing_until_the_rewrite_persists() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), false).unwrap();
@@ -259,7 +254,6 @@ fn stop_after_the_durable_mark_sync(backing: &CrashableBacking) -> Arc<AtomicBoo
 /// and a FLUSH after it must keep it across another power loss.
 #[test]
 fn recovery_rewrites_page_cache_bytes_it_accepts_after_a_failed_writeback() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), false).unwrap();
@@ -320,7 +314,6 @@ fn tear_last_record_of_first_segment(backing: &CrashableBacking, keep: usize) ->
 
 #[test]
 fn partial_append_failure_leaves_no_garbage_for_the_next_seal() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     for i in 1..RECORDS_PER_SEGMENT as u8 {
@@ -352,7 +345,6 @@ fn partial_append_failure_leaves_no_garbage_for_the_next_seal() {
 /// record is a torn tail and the earlier records survive.
 #[test]
 fn crash_right_after_a_partial_append_is_a_torn_tail() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     for i in 1..RECORDS_PER_SEGMENT as u8 {
@@ -374,7 +366,6 @@ fn crash_right_after_a_partial_append_is_a_torn_tail() {
 /// resumes.
 #[test]
 fn appends_are_refused_while_the_torn_tail_cannot_be_normalized() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     for i in 1..RECORDS_PER_SEGMENT as u8 {

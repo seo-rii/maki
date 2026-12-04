@@ -41,7 +41,7 @@ use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking, ReferenceBlockModel};
+use maki_test_support::{CrashableBacking, ReferenceBlockModel};
 
 const UNIT: u32 = 512;
 const CT_LEN: usize = 540;
@@ -181,8 +181,6 @@ fn lose_power(backing: &CrashableBacking, loss: PowerLoss) {
 
 #[test]
 fn power_loss_anywhere_in_a_recovery_that_adopted_lost_writeback_keeps_the_volume() {
-    let _guard = failpoints::test_lock();
-
     // Premise: the lost records exist only in the page cache, a plain
     // fdatasync (all recovery would do without the rewrite) does not persist
     // them, and an uninterrupted recovery adopts them.

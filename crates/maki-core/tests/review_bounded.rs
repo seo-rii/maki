@@ -129,7 +129,6 @@ async fn sustained_writes_keep_journal_and_overlay_within_hard_limits() {
     let p = policy();
     let engine = engine(&backing, p.clone(), None).await;
 
-    let mut max_journal = 0u64;
     let mut max_overlay = 0u64;
     for i in 0..600u64 {
         let unit = i % 64;
@@ -138,7 +137,6 @@ async fn sustained_writes_keep_journal_and_overlay_within_hard_limits() {
             .await
             .unwrap_or_else(|e| panic!("write {i} failed: {e}"));
         let s = engine.stats().await;
-        max_journal = max_journal.max(s.journal_total_bytes);
         max_overlay = max_overlay.max(s.overlay_bytes);
         // Strict hard bound (R08): admission charges the exact append
         // footprint, including any new segment header, before appending, so
@@ -167,7 +165,6 @@ async fn sustained_writes_keep_journal_and_overlay_within_hard_limits() {
             data(expect)
         );
     }
-    let _ = max_journal;
 }
 
 /// A request whose journal footprint exceeds the hard limit on its own is

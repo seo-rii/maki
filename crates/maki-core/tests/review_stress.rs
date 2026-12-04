@@ -652,7 +652,6 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
 
     // Fault window: the failpoint fails its next three hits, after the
     // primer (if any) has sent the engine down the path that reaches it.
-    let mut failures = 0u32;
     let (target, fired) = fail_counting(name, 3);
     let (primer_guard, primed) = match primer {
         Primer::None => (None, Arc::new(AtomicUsize::new(0))),
@@ -680,14 +679,14 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
     {
         for _ in 0..60 {
             round += 1;
-            if !sweep_write(name, &engine, &mut rng, 0..UNITS, round, &mut model).await {
-                failures += 1;
-            }
+            // A write or flush may fail here or not, depending on where the
+            // failpoint sits; the model keeps each outcome, and `fired`
+            // below proves the window reached the failpoint.
+            sweep_write(name, &engine, &mut rng, 0..UNITS, round, &mut model).await;
             if round.is_multiple_of(10) {
                 match engine.flush().await {
                     Ok(()) => model.flush(),
                     Err(e) => {
-                        failures += 1;
                         assert!(matches!(e, CoreError::Io(_)), "{name}: flush error {e}");
                     }
                 }
@@ -740,7 +739,6 @@ async fn sweep_one(name: &str, primer: Primer, seed: u64) {
         stats.checkpoint_sequence <= stats.durable_sequence,
         "{name}: {stats:?}"
     );
-    let _ = failures;
 
     // Live view: the newest acknowledged write, or a failed write newer
     // than it.

@@ -286,11 +286,14 @@ Checkpointing captures a fixed durable horizon and shared overlay versions under
 the volume lock, then releases that lock while writing and synchronizing slot
 data. The live overlay remains readable, and new journal writes can proceed,
 including writes to the same unit or a new shard. A separate checkpoint gate
-serializes this whole sequence. Publication reacquires the volume lock, updates
-the current allocation metadata, fsyncs the data directory before clearing any
-dirty flag, commits the captured checkpoint horizon, and only then deletes
-covered journal segments (one already gone counts as deleted) and retires
-overlay versions through that horizon.
+serializes this whole sequence, and the volume itself refuses to prepare a
+second plan while one exists: a plan's slot writes are not undone when its
+publication is refused, so an overlapping plan could write an older version
+over a slot a newer checkpoint had published. Publication reacquires the
+volume lock, updates the current allocation metadata, fsyncs the data directory
+before clearing any dirty flag, commits the captured checkpoint horizon, and
+only then deletes covered journal segments (one already gone counts as deleted)
+and retires overlay versions through that horizon.
 Newer versions remain pending for a later checkpoint. A checkpoint that fails
 part-way retains the journal and incomplete steps needed for retry.
 

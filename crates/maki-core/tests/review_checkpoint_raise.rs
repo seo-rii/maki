@@ -20,10 +20,6 @@
 //! v2 and v3, slot damage that replay repairs, and a discard whose journal
 //! segment was pruned while an older segment survived.
 
-// Tests that run an engine hold the process-global failpoint lock for their
-// whole body, across awaits.
-#![allow(clippy::await_holding_lock)]
-
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,7 +43,7 @@ use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::fake_provider::FakeCryptoProvider;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 const SEGMENT: u64 = 4096;
 const UUID: u128 = 0x5eb1_c0ae;
@@ -476,7 +472,6 @@ fn honest_states_with_covered_records_are_accepted() {
 /// every covered record.
 #[test]
 fn crash_at_every_checkpoint_step_is_accepted() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         for power_loss in [false, true] {
             let v = if discard { 3 } else { 2 };
@@ -627,7 +622,6 @@ const ENGINE_POWER_LOSS_SEEDS: u64 = 24;
 /// covered records in its journal, then the same after a power loss.
 #[tokio::test]
 async fn engine_writes_zeroes_and_trims_are_accepted() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         for seed in 0..=ENGINE_POWER_LOSS_SEEDS {
             // The engine binds its own key canary.

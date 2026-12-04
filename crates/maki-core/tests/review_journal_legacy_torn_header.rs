@@ -28,7 +28,7 @@ use maki_backing::Backing;
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::journal::{DurableMark, SegmentHeader, DURABLE_MARK_SIZE, SEGMENT_HEADER_SIZE};
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 const CT: usize = 1024;
 /// Three 1056-byte records fit a 4096-byte segment; the fourth append rolls.
@@ -198,7 +198,6 @@ enum Stop {
 
 #[test]
 fn legacy_torn_header_only_final_segment_is_discarded() {
-    let _serial = failpoints::test_lock();
     for stop in [Stop::Restart, Stop::PowerLoss] {
         for acknowledged in [0, PER_SEGMENT] {
             for restart_first in [false, true] {
@@ -255,7 +254,6 @@ fn legacy_torn_header_only_final_segment_is_discarded() {
 /// creation, preallocation and torn header write were still volatile.
 #[test]
 fn legacy_torn_header_survives_random_power_loss() {
-    let _serial = failpoints::test_lock();
     let mut refused = Vec::new();
     for acknowledged in [0, PER_SEGMENT] {
         for torn in [Torn::Prefix(20), Torn::Prefix(32), Torn::Damaged] {
@@ -315,7 +313,6 @@ fn read_mark(backing: &Arc<CrashableBacking>) -> Option<DurableMark> {
 /// byte past its header.
 #[test]
 fn a_damaged_header_on_a_segment_the_proof_names_still_fails_closed() {
-    let _serial = failpoints::test_lock();
     for stop in [Stop::Restart, Stop::PowerLoss] {
         for header_only in [false, true] {
             let case = format!("{stop:?} header_only={header_only}");
@@ -353,7 +350,6 @@ fn a_damaged_header_on_a_segment_the_proof_names_still_fails_closed() {
 /// acknowledged): a damaged header there is durable damage.
 #[test]
 fn a_damaged_header_on_a_segment_with_unacknowledged_records_still_fails_closed() {
-    let _serial = failpoints::test_lock();
     let backing = backing(false);
     let mut volume = recover(&backing).unwrap();
     for unit in 0..PER_SEGMENT {
@@ -377,7 +373,6 @@ fn a_damaged_header_on_a_segment_with_unacknowledged_records_still_fails_closed(
 /// Damage to its header is durable damage.
 #[test]
 fn a_damaged_header_only_segment_the_mark_names_still_fails_closed() {
-    let _serial = failpoints::test_lock();
     let backing = backing(false);
     let mut volume = recover(&backing).unwrap();
     for unit in 0..PER_SEGMENT {
@@ -418,7 +413,6 @@ fn a_damaged_header_only_segment_the_mark_names_still_fails_closed() {
 /// above it.
 #[test]
 fn a_torn_header_only_segment_below_the_proof_still_fails_closed() {
-    let _serial = failpoints::test_lock();
     let backing = backing(false);
     let mut volume = recover(&backing).unwrap();
     for unit in 0..2 * PER_SEGMENT {
@@ -448,7 +442,6 @@ fn a_torn_header_only_segment_below_the_proof_still_fails_closed() {
 /// once its creation completed, and creations always take an index above it.
 #[test]
 fn a_torn_header_only_segment_below_the_mark_still_fails_closed() {
-    let _serial = failpoints::test_lock();
     let backing = backing(false);
     let legacy = leave_legacy_segment(&backing, PER_SEGMENT, false, Torn::Prefix(32), true);
     let mark = backing.open(layout::JOURNAL_DURABLE_MARK, true).unwrap();
@@ -468,7 +461,6 @@ fn a_torn_header_only_segment_below_the_mark_still_fails_closed() {
 /// Only the final segment can be an unfinished creation.
 #[test]
 fn a_torn_header_only_segment_that_is_not_final_still_fails_closed() {
-    let _serial = failpoints::test_lock();
     let backing = backing(false);
     let legacy = leave_legacy_segment(&backing, PER_SEGMENT, false, Torn::Prefix(32), true);
     let next = layout::journal_segment(2);
@@ -485,7 +477,6 @@ fn a_torn_header_only_segment_that_is_not_final_still_fails_closed() {
 /// not decode (here: another format version) is not a torn write.
 #[test]
 fn an_intact_header_that_does_not_decode_is_not_an_unfinished_creation() {
-    let _serial = failpoints::test_lock();
     let backing = backing(false);
     let mut volume = recover(&backing).unwrap();
     for unit in 0..PER_SEGMENT {

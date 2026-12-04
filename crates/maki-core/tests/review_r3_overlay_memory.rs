@@ -15,7 +15,7 @@ use maki_format::geometry::Geometry;
 use maki_format::init;
 use maki_format::superblock::Superblock;
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 use uuid::Uuid;
 
 const PAYLOAD: usize = 64 * 1024;
@@ -128,7 +128,6 @@ fn durable_promotion_does_not_duplicate_ciphertext_allocations() {
 
 #[test]
 fn checkpoint_snapshot_does_not_duplicate_all_durable_ciphertext() {
-    let _guard = failpoints::test_lock();
     let directory = tempfile::tempdir().unwrap();
     let backing: Arc<dyn Backing> = Arc::new(FileBacking::new(directory.path()).unwrap());
     init::create_volume(backing.as_ref(), superblock()).unwrap();
@@ -192,7 +191,6 @@ fn public_owned_snapshot_and_logical_accounting_remain_independent() {
 
 #[test]
 fn checkpoint_retry_preserves_old_durable_or_newly_flushed_overwrite() {
-    let _guard = failpoints::test_lock();
     for flush_overwrite in [false, true] {
         let backing = Arc::new(CrashableBacking::new());
         init::create_volume(backing.as_ref(), superblock()).unwrap();

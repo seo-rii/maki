@@ -12,7 +12,7 @@ use maki_format::allocation::AllocationMap;
 use maki_format::journal::{RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE};
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 use rand::{rngs::StdRng, SeedableRng};
 
 fn options() -> VolumeOptions {
@@ -60,7 +60,6 @@ fn count_slot_writes(backing: &CrashableBacking) -> Arc<Mutex<Vec<u64>>> {
 
 #[test]
 fn one_batch_writes_only_each_units_last_sequence() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let (backing, mut volume) = fixture(discard);
         for sequence in 1..=24 {
@@ -88,7 +87,6 @@ fn one_batch_writes_only_each_units_last_sequence() {
 
 #[test]
 fn discard_last_skips_slot_write_and_write_last_preserves_data() {
-    let _guard = failpoints::test_lock();
     let (backing, mut volume) = fixture(true);
     // Unit 0: write -> discard -> write -> discard. Unit 1 finishes with a
     // write after a discard. Both allocation and tombstone history matter.
@@ -132,7 +130,6 @@ fn discard_last_skips_slot_write_and_write_last_preserves_data() {
 
 #[test]
 fn repeated_unit_across_one_mib_boundary_is_applied_once_per_batch() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let (backing, mut volume) = fixture(discard);
         // 300 * (4096 payload + 32 header) crosses 1 MiB but fits one segment.
@@ -159,7 +156,6 @@ fn repeated_unit_across_one_mib_boundary_is_applied_once_per_batch() {
 
 #[test]
 fn discard_and_write_across_batch_boundary_preserve_the_latest_operation() {
-    let _guard = failpoints::test_lock();
     for discard_last in [false, true] {
         let (backing, mut volume) = fixture(true);
         // 254 large records leave 64 bytes in the first 1 MiB batch. The
@@ -192,7 +188,6 @@ fn discard_and_write_across_batch_boundary_preserve_the_latest_operation() {
 
 #[test]
 fn superseded_record_corruption_is_still_rejected_before_slot_application() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let (backing, mut volume) = fixture(discard);
         volume.write_ct(0, &[1; 540], false).unwrap();
@@ -222,7 +217,6 @@ enum ReplayFault {
 
 #[test]
 fn failed_latest_replay_remains_recoverable_after_restart_or_power_loss() {
-    let _guard = failpoints::test_lock();
     for fault in [
         ReplayFault::SlotWrite,
         ReplayFault::SlotPayloadWrite,

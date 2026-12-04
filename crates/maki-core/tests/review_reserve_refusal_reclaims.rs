@@ -16,11 +16,11 @@ use maki_backing::{Backing, BackingFile, VolumeLock};
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
 use maki_core::volume::VolumeOptions;
 use maki_core::CoreError;
-use maki_crypto::{clock::SleepFuture, Clock};
+use maki_crypto::Clock;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::fake_provider::FakeCryptoProvider;
-use maki_test_support::{CrashableBacking, ManualClock};
+use maki_test_support::{CrashableBacking, ManualClock, ObservedClock};
 
 const UNIT: u32 = 1024;
 const RESERVE: u64 = 1 << 20;
@@ -168,33 +168,6 @@ async fn a_reserve_refusal_wakes_a_reclaiming_checkpoint() {
     assert_eq!(clock.now(), Duration::ZERO);
 }
 
-struct ObservedClock {
-    inner: ManualClock,
-    sleeps: AtomicUsize,
-}
-
-impl Clock for ObservedClock {
-    fn now(&self) -> Duration {
-        self.inner.now()
-    }
-
-    fn sleep(&self, duration: Duration) -> SleepFuture {
-        let sleep = self.inner.sleep(duration);
-        self.sleeps.fetch_add(1, Ordering::SeqCst);
-        sleep
-    }
-}
-
-async fn parked(clock: &ObservedClock, sleeps: usize) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while clock.sleeps.load(Ordering::SeqCst) < sleeps || clock.inner.sleeper_count() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("checkpoint worker did not finish its pass and park");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reserve_refusal_retries_stalled_reclamation_without_journal_work() {
     let backing = Arc::new(SpaceBacking {
@@ -217,10 +190,7 @@ async fn a_reserve_refusal_retries_stalled_reclamation_without_journal_work() {
         },
     )
     .unwrap();
-    let clock = Arc::new(ObservedClock {
-        inner: ManualClock::new(),
-        sleeps: AtomicUsize::new(0),
-    });
+    let clock = Arc::new(ObservedClock::new());
     let options = || EngineOptions {
         checkpoint: CheckpointPolicy {
             journal_high_watermark_bytes: u64::MAX,
@@ -247,11 +217,11 @@ async fn a_reserve_refusal_retries_stalled_reclamation_without_journal_work() {
 
     // Recovery checkpoints the discard and deletes its journal, but retains
     // the physical slot and a reclamation cursor for an idle checkpoint.
-    let before = clock.sleeps.load(Ordering::SeqCst);
+    let before = clock.sleeps();
     let engine = Engine::attach(backing.clone(), provider, options())
         .await
         .unwrap();
-    parked(&clock, before + 1).await;
+    clock.parked(before + 1).await;
     let stats = engine.stats().await;
     assert_eq!(stats.appended_sequence, stats.checkpoint_sequence);
     assert_eq!(
@@ -296,13 +266,13 @@ async fn a_reserve_refusal_retries_stalled_reclamation_without_journal_work() {
     // No journal record is appended by the refusal. It must still trigger
     // one retry of the stalled cursor, and a failing hint must not spin.
     backing.free.store(RESERVE + HEADROOM, Ordering::SeqCst);
-    let before = clock.sleeps.load(Ordering::SeqCst);
+    let before = clock.sleeps();
     assert_storage_full(
         engine
             .write(UNIT as u64, &[0x42; UNIT as usize], true)
             .await,
     );
-    parked(&clock, before + 1).await;
+    clock.parked(before + 1).await;
     assert_eq!(
         attempts.load(Ordering::SeqCst),
         2,
@@ -321,13 +291,13 @@ async fn a_reserve_refusal_retries_stalled_reclamation_without_journal_work() {
     // Once the device recovers, another refusal wakes the retained cursor.
     // Neither the clock nor any new checkpointable work advances.
     failing.store(false, Ordering::SeqCst);
-    let before = clock.sleeps.load(Ordering::SeqCst);
+    let before = clock.sleeps();
     assert_storage_full(
         engine
             .write(UNIT as u64, &[0x43; UNIT as usize], true)
             .await,
     );
-    parked(&clock, before + 1).await;
+    clock.parked(before + 1).await;
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert!(raw_slot().iter().all(|byte| *byte == 0));
     assert_eq!(clock.now(), Duration::ZERO);
