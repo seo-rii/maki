@@ -68,31 +68,18 @@ pub async fn check_key_canary(
     .await??;
 
     if let Some(canary) = existing {
-        if canary.volume_uuid != superblock.volume_uuid {
-            return Err(AttachError::KeyMismatch(
-                "canary belongs to a different volume".to_string(),
-            ));
-        }
-        // SPEC §27 fixes the index; only establishment below writes one.
-        if canary.unit_index != CANARY_UNIT_INDEX {
-            return Err(AttachError::KeyMismatch(format!(
-                "canary names unit index {:#x}, not the reserved unit index {CANARY_UNIT_INDEX:#x}",
-                canary.unit_index
-            )));
-        }
-        let plain = decrypt_probe(
-            provider,
-            context,
-            CiphertextUnit {
-                unit_index: canary.unit_index,
-                data: canary.ciphertext.clone(),
-            },
-        )
-        .await?;
-        if plain.expose() != expected.as_slice() {
-            return Err(AttachError::KeyMismatch(
-                "canary decrypted to unexpected plaintext (wrong key or provider)".to_string(),
-            ));
+        match decrypt_key_canary(provider, context, unit_size, &canary).await {
+            KeyCanaryDecrypt::Matches => {}
+            KeyCanaryDecrypt::Foreign(reason) => return Err(AttachError::KeyMismatch(reason)),
+            KeyCanaryDecrypt::WrongPlaintext => {
+                return Err(AttachError::KeyMismatch(
+                    "canary decrypted to unexpected plaintext (wrong key or provider)".to_string(),
+                ))
+            }
+            KeyCanaryDecrypt::Unauthenticated(error) | KeyCanaryDecrypt::Refused(error) => {
+                return Err(AttachError::KeyMismatch(error.to_string()))
+            }
+            KeyCanaryDecrypt::Failed(error) => return Err(AttachError::Crypto(error)),
         }
         // A failed first publication can leave a valid canary only in the
         // page cache. Verification proves the key, not durability: restore
@@ -194,9 +181,86 @@ async fn persist_key_canary(volume: Arc<Volume>, mut record: KeyCanary) -> Resul
     .await?
 }
 
-/// Decrypt one unit for verification, classifying failures: integrity,
-/// request, provider-fatal and contract errors mean the key/provider does
-/// not match; transport-class errors are reported as themselves.
+/// What decrypting a volume's key canary through one provider showed
+/// ([`decrypt_key_canary`]). Each caller maps it to its own errors: the
+/// attach check refuses the attach on every outcome but a transport
+/// failure, and the daemon's endpoint validator excludes an endpoint only
+/// on the outcomes that prove another key.
+#[derive(Debug)]
+pub enum KeyCanaryDecrypt {
+    /// The provider decrypted the canary to the volume's known plaintext.
+    Matches,
+    /// The record names another volume or a unit index other than the
+    /// reserved one (SPEC §27): it is not this volume's canary, so it
+    /// proves nothing about the provider, which was not asked.
+    Foreign(String),
+    /// The provider decrypted the canary to another plaintext: another key
+    /// (or provider) without integrity.
+    WrongPlaintext,
+    /// The provider refused to authenticate the canary (`Integrity`): with
+    /// a record the volume's key authenticated, another key.
+    Unauthenticated(CryptoError),
+    /// Any other refusal that is not a failed exchange: a request, provider
+    /// or context refusal, or a contract violation `CheckedProvider` found.
+    Refused(CryptoError),
+    /// A transport-class failure (retryable, throttled, endpoint-fatal):
+    /// the exchange failed, and the key is not known.
+    Failed(CryptoError),
+}
+
+/// Decrypt the volume's key `canary` through `provider` under the volume's
+/// `context` (whose UUID is the volume's) and say what that showed: the one
+/// place that decides what a canary decrypt proves, for the attach check
+/// and for the daemon's revalidation of an endpoint. The record's identity
+/// is checked before anything is sent.
+pub async fn decrypt_key_canary(
+    provider: &CheckedProvider,
+    context: &CryptoContext,
+    unit_size: usize,
+    canary: &KeyCanary,
+) -> KeyCanaryDecrypt {
+    if canary.volume_uuid != context.volume_uuid {
+        return KeyCanaryDecrypt::Foreign("canary belongs to a different volume".to_string());
+    }
+    // SPEC §27 fixes the index; only establishment writes one.
+    if canary.unit_index != CANARY_UNIT_INDEX {
+        return KeyCanaryDecrypt::Foreign(format!(
+            "canary names unit index {:#x}, not the reserved unit index {CANARY_UNIT_INDEX:#x}",
+            canary.unit_index
+        ));
+    }
+    let unit = CiphertextUnit {
+        unit_index: canary.unit_index,
+        data: canary.ciphertext.clone(),
+    };
+    match provider.decrypt_batch(context, &[unit]).await {
+        Ok(mut plain) => {
+            if plain.remove(0).data.expose()
+                == canary_plaintext(&context.volume_uuid, unit_size).as_slice()
+            {
+                KeyCanaryDecrypt::Matches
+            } else {
+                KeyCanaryDecrypt::WrongPlaintext
+            }
+        }
+        Err(error) if is_transport_failure(&error) => KeyCanaryDecrypt::Failed(error),
+        Err(error @ CryptoError::Integrity(_)) => KeyCanaryDecrypt::Unauthenticated(error),
+        Err(error) => KeyCanaryDecrypt::Refused(error),
+    }
+}
+
+/// A failure that shows only a failed exchange, not the provider's answer.
+fn is_transport_failure(error: &CryptoError) -> bool {
+    matches!(
+        error.class(),
+        ErrorClass::Retryable | ErrorClass::Throttled | ErrorClass::EndpointFatal
+    )
+}
+
+/// Decrypt one unit for verification, classifying failures as
+/// [`decrypt_key_canary`] does: integrity, request, provider-fatal and
+/// contract errors mean the key/provider does not match; transport-class
+/// errors are reported as themselves.
 async fn decrypt_probe(
     provider: &CheckedProvider,
     context: &CryptoContext,
@@ -204,14 +268,7 @@ async fn decrypt_probe(
 ) -> Result<SecretBuffer, AttachError> {
     match provider.decrypt_batch(context, &[unit]).await {
         Ok(mut pts) => Ok(pts.remove(0).data),
-        Err(e)
-            if matches!(
-                e.class(),
-                ErrorClass::Retryable | ErrorClass::Throttled | ErrorClass::EndpointFatal
-            ) =>
-        {
-            Err(AttachError::Crypto(e))
-        }
+        Err(e) if is_transport_failure(&e) => Err(AttachError::Crypto(e)),
         Err(e) => Err(AttachError::KeyMismatch(e.to_string())),
     }
 }
