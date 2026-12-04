@@ -250,6 +250,7 @@ pub fn classify_zram_backing(
 mod linux {
     use super::*;
 
+    use maki_format::config::MemoryLockMode;
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -454,7 +455,10 @@ mod linux {
         )
     }
 
-    pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
+    pub fn apply(
+        config: &VolumeConfig,
+        lock_mode: MemoryLockMode,
+    ) -> Result<SecurityPosture, DaemonError> {
         let security = &config.security;
         let mut core_dump_disabled = false;
         if security.disable_core_dump {
@@ -487,8 +491,8 @@ mod linux {
 
         let mut process_locked = false;
         let mut secret_buffers_locked = false;
-        match security.memory_lock_mode.as_str() {
-            "all" => {
+        match lock_mode {
+            MemoryLockMode::All => {
                 // SAFETY: mlockall with constant flags.
                 if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
                     return Err(DaemonError::Refused(format!(
@@ -501,11 +505,11 @@ mod linux {
                 // Everything is locked already; no per-buffer syscalls needed.
                 maki_crypto::secret::set_page_locking(false);
             }
-            "secure-buffers" => {
+            MemoryLockMode::SecureBuffers => {
                 maki_crypto::secret::set_page_locking(true);
                 secret_buffers_locked = true;
             }
-            _ => maki_crypto::secret::set_page_locking(false),
+            MemoryLockMode::Off => maki_crypto::secret::set_page_locking(false),
         }
 
         let swap_policy = if security.require_secure_swap_policy {
@@ -543,7 +547,7 @@ mod linux {
         Ok(SecurityPosture {
             platform: "linux",
             core_dump_disabled,
-            memory_lock_mode: security.memory_lock_mode.clone(),
+            memory_lock_mode: lock_mode.as_str().to_string(),
             secret_buffers_locked,
             process_locked,
             swap_policy,
@@ -557,9 +561,12 @@ mod linux {
 /// enforced.
 pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
     *posture_slot().lock() = None;
+    // Read before anything is applied: `apply` is public and does not
+    // validate, and a mode outside the closed set refuses here.
+    let lock_mode = config.security.lock_mode()?;
     let memory_budget = memory::verify(config)?;
     #[cfg(target_os = "linux")]
-    let mut posture = linux::apply(config)?;
+    let mut posture = linux::apply(config, lock_mode)?;
     #[cfg(not(target_os = "linux"))]
     let mut posture = {
         tracing::warn!(
@@ -570,7 +577,7 @@ pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
         SecurityPosture {
             platform: "unsupported-platform",
             core_dump_disabled: false,
-            memory_lock_mode: config.security.memory_lock_mode.clone(),
+            memory_lock_mode: lock_mode.as_str().to_string(),
             secret_buffers_locked: false,
             process_locked: false,
             swap_policy: "not enforced (platform)".to_string(),
