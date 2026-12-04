@@ -250,22 +250,11 @@ impl JournalWriter {
     /// Sealed segments whose every record is at or below
     /// `checkpoint_sequence` (deletable).
     pub fn covered_segment_count(&self, checkpoint_sequence: u64) -> usize {
-        let covered = |segment: &SegmentInfo| segment.last_sequence() <= checkpoint_sequence;
-        // Recovery permits discontinuities among checkpoint-covered survivors.
-        // At or above that checkpoint they form a covered prefix, followed by
-        // contiguous newer segments. A historical query can split the survivors.
-        if checkpoint_sequence < self.holes_allowed_below {
-            return self
-                .sealed
-                .iter()
-                .filter(|segment| covered(segment))
-                .count();
-        }
-        if self.sealed.first().is_some_and(covered) {
-            self.sealed.partition_point(covered)
-        } else {
-            0
-        }
+        // The rule `delete_covered` deletes by.
+        self.sealed
+            .iter()
+            .filter(|segment| segment.last_sequence() <= checkpoint_sequence)
+            .count()
     }
 
     /// Bytes appended but not yet durable (admission control input).
@@ -669,11 +658,11 @@ impl JournalWriter {
     /// Make all appended records durable (FLUSH barrier / FUA tail).
     pub fn sync(&mut self) -> Result<u64, CoreError> {
         self.cleanup_failed_creation()?;
-        self.sync_active()?;
         // Every sealed segment was synced before it was sealed (a failed
         // seal keeps the segment active), so the active segment is the only
-        // possible holder of pending records.
-        self.durable_sequence = self.appended_sequence;
+        // possible holder of pending records: its sync advances
+        // `durable_sequence`, and with nothing pending the two are equal.
+        self.sync_active()?;
         self.sanitize();
         Ok(self.durable_sequence)
     }

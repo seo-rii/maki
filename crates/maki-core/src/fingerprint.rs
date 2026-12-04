@@ -18,16 +18,22 @@ use std::hash::Hasher;
 const BLOCK: usize = 256;
 
 #[derive(Clone)]
-pub(crate) struct Fingerprint {
-    hasher: DefaultHasher,
+pub(crate) struct Fingerprint<H = DefaultHasher> {
+    hasher: H,
     pending: [u8; BLOCK],
     pending_len: usize,
 }
 
 impl Fingerprint {
     pub(crate) fn new() -> Self {
+        Self::with_hasher(DefaultHasher::new())
+    }
+}
+
+impl<H: Hasher + Clone> Fingerprint<H> {
+    fn with_hasher(hasher: H) -> Self {
         Self {
-            hasher: DefaultHasher::new(),
+            hasher,
             pending: [0; BLOCK],
             pending_len: 0,
         }
@@ -153,5 +159,42 @@ mod tests {
             fingerprint.finish(),
             in_pieces(&bytes[..300], std::iter::once(usize::MAX))
         );
+    }
+
+    /// A hasher that, unlike std's SipHash today, does not merge adjacent
+    /// `write` calls: each call's length is part of the hash.
+    #[derive(Clone, Default)]
+    struct Unmerged(Vec<u8>);
+
+    impl Hasher for Unmerged {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0
+                .extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            self.0.extend_from_slice(bytes);
+        }
+        fn finish(&self) -> u64 {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            hasher.write(&self.0);
+            hasher.finish()
+        }
+    }
+
+    /// The agreement holds for a hasher whose value depends on its `write`
+    /// boundaries, which the `Hasher` trait allows: the fingerprint makes
+    /// the same hasher calls however the bytes were split.
+    #[test]
+    fn the_fingerprint_does_not_rely_on_the_hasher_merging_writes() {
+        let bytes: Vec<u8> = (0..5_000u32).map(|i| (i * 17 % 253) as u8).collect();
+        let unmerged = |chunk: usize| {
+            let mut fingerprint = Fingerprint::with_hasher(Unmerged::default());
+            for piece in bytes.chunks(chunk) {
+                fingerprint.update(piece);
+            }
+            fingerprint.finish()
+        };
+        let whole = unmerged(bytes.len());
+        for chunk in [1, 7, 32, 48, BLOCK - 1, BLOCK, BLOCK + 1, 1_000] {
+            assert_eq!(unmerged(chunk), whole, "chunks of {chunk}");
+        }
     }
 }

@@ -118,6 +118,14 @@ struct AdapterState {
     block_sizes: (u32, u32, u32),
 }
 
+impl AdapterState {
+    /// The advertised maximum request size: requests above it are served
+    /// in chunks of at most this many bytes.
+    fn maximum(&self) -> usize {
+        self.block_sizes.2 as usize
+    }
+}
+
 /// The running control-socket server (Unix only).
 #[cfg(unix)]
 struct ControlServer {
@@ -315,6 +323,17 @@ impl NbdAdapter {
         op: impl FnOnce(Engine) -> BoxCoreFuture<'a, T>,
     ) -> Result<T, AdapterError> {
         let state = self.state()?;
+        self.run_on(&state, op)
+    }
+
+    /// [`Self::run`] on a state the caller already holds: a callback that
+    /// runs several engine operations looks the state up once. It cannot be
+    /// released meanwhile, since `shutdown` drains admitted callbacks first.
+    fn run_on<'a, T>(
+        &self,
+        state: &AdapterState,
+        op: impl FnOnce(Engine) -> BoxCoreFuture<'a, T>,
+    ) -> Result<T, AdapterError> {
         let engine = state.engine.clone();
         let outcome =
             std::panic::catch_unwind(AssertUnwindSafe(|| self.runtime.block_on(op(engine))));
@@ -378,20 +397,17 @@ impl NbdAdapter {
         true
     }
 
-    /// The advertised maximum request size: requests above it are served
-    /// in chunks of at most this many bytes.
-    fn maximum(&self) -> Result<usize, AdapterError> {
-        Ok(self.state()?.block_sizes.2 as usize)
-    }
-
     /// Alignment and bounds. Negotiation is advisory and the Linux NBD
     /// client ignores the maximum block size (6.12 sends up to
     /// `max_sectors_kb`), so a longer request is not refused: reads and
     /// writes are split into chunks of at most `maximum_io`, each admitted
     /// before plaintext is copied, which keeps the engine's per-request bound
     /// (R5-038). A trim carries no payload at all (R5-010).
-    fn validate_extent(&self, offset: u64, length: usize) -> Result<(), AdapterError> {
-        let state = self.state()?;
+    fn validate_extent(
+        state: &AdapterState,
+        offset: u64,
+        length: usize,
+    ) -> Result<(), AdapterError> {
         let (minimum, _, _) = state.block_sizes;
         if length == 0
             || !(length as u64).is_multiple_of(minimum as u64)
@@ -413,15 +429,17 @@ impl NbdAdapter {
             .admission
             .enter()
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
-        self.validate_extent(offset, buf.len())?;
-        let maximum = self.maximum()?;
+        let state = self.state()?;
+        Self::validate_extent(&state, offset, buf.len())?;
+        let maximum = state.maximum();
         for (index, chunk) in buf.chunks_mut(maximum).enumerate() {
             let at = offset + (index * maximum) as u64;
             let len = chunk.len();
             // Plaintext stays in zeroizing buffers until it is copied into
             // the caller's (nbdkit's) buffer (SPEC §36).
-            let data =
-                self.run(move |engine| Box::pin(async move { engine.read_secret(at, len).await }))?;
+            let data = self.run_on(&state, move |engine| {
+                Box::pin(async move { engine.read_secret(at, len).await })
+            })?;
             chunk.copy_from_slice(data.expose());
         }
         Ok(())
@@ -432,8 +450,9 @@ impl NbdAdapter {
             .admission
             .enter()
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
-        self.validate_extent(offset, data.len())?;
-        let maximum = self.maximum()?;
+        let state = self.state()?;
+        Self::validate_extent(&state, offset, data.len())?;
+        let maximum = state.maximum();
         let chunks = data.len().div_ceil(maximum);
         for (index, chunk) in data.chunks(maximum).enumerate() {
             let at = offset + (index * maximum) as u64;
@@ -441,7 +460,9 @@ impl NbdAdapter {
             let last = fua && index + 1 == chunks;
             // block_on completes before nbdkit reclaims its borrowed buffer.
             // The engine performs its first plaintext copy only after admission.
-            self.run(move |engine| Box::pin(async move { engine.write(at, chunk, last).await }))?;
+            self.run_on(&state, move |engine| {
+                Box::pin(async move { engine.write(at, chunk, last).await })
+            })?;
         }
         Ok(())
     }
@@ -459,8 +480,11 @@ impl NbdAdapter {
             .admission
             .enter()
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
-        self.validate_extent(offset, len)?;
-        self.run(move |engine| Box::pin(async move { engine.trim(offset, len, fua).await }))
+        let state = self.state()?;
+        Self::validate_extent(&state, offset, len)?;
+        self.run_on(&state, move |engine| {
+            Box::pin(async move { engine.trim(offset, len, fua).await })
+        })
     }
 
     /// WRITE_ZEROES. Like a trim it carries no payload, so it may be longer
@@ -480,9 +504,9 @@ impl NbdAdapter {
             .admission
             .enter()
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
-        self.validate_extent(offset, len)?;
         let state = self.state()?;
-        let maximum = u64::from(state.block_sizes.2);
+        Self::validate_extent(&state, offset, len)?;
+        let maximum = state.maximum() as u64;
         let end = offset + len as u64;
         let (trim_start, trim_end) = if may_trim && state.engine.can_trim() {
             let unit = u64::from(state.engine.geometry().crypto_unit_size);
@@ -491,22 +515,23 @@ impl NbdAdapter {
             (end, end)
         };
         if trim_start >= trim_end {
-            return self.write_zeros(offset, end, maximum, fua);
+            return self.write_zeros(&state, offset, end, maximum, fua);
         }
-        self.write_zeros(offset, trim_start, maximum, false)?;
+        self.write_zeros(&state, offset, trim_start, maximum, false)?;
         let tail_fua = fua && trim_end < end;
         let trim_len = usize::try_from(trim_end - trim_start)
             .map_err(|_| AdapterError::new(EINVAL, "zero request exceeds the address space"))?;
-        self.run(move |engine| {
+        self.run_on(&state, move |engine| {
             Box::pin(async move { engine.trim(trim_start, trim_len, fua && !tail_fua).await })
         })?;
-        self.write_zeros(trim_end, end, maximum, tail_fua)
+        self.write_zeros(&state, trim_end, end, maximum, tail_fua)
     }
 
     /// Write zeros over `start..end` in requests of at most `maximum` bytes;
     /// FUA on the last one.
     fn write_zeros(
         &self,
+        state: &AdapterState,
         start: u64,
         end: u64,
         maximum: u64,
@@ -516,7 +541,7 @@ impl NbdAdapter {
         while at < end {
             let count = (end - at).min(maximum) as usize;
             let last = at + count as u64 == end;
-            self.run(move |engine| {
+            self.run_on(state, move |engine| {
                 Box::pin(async move { engine.write_zeroes(at, count, fua && last).await })
             })?;
             at += count as u64;
