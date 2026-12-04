@@ -24,7 +24,7 @@ fn original_frame_is_erased_before_the_owned_response_tree_is_returned() {
             "{{\"id\":7,\"id\":8,\"error\":{{\"class\":\"integrity\",\"reason\":\"{secret}\"}}}}"
         ),
     ] {
-        let frame = response::own_message(Message::Text(wire.into())).unwrap();
+        let frame = response::own_message(Message::Text(wire.into()));
         let watch = Watch::initialized(frame.expose());
         let value = frame.parse(1).unwrap();
         let inspection = watch.finish();
@@ -48,7 +48,7 @@ fn original_frame_is_erased_before_the_owned_response_tree_is_returned() {
 #[test]
 fn original_frame_is_erased_before_a_json_error_is_returned() {
     let wire = format!("{{\"unknown\":\"{}\",\"broken\":", "Q".repeat(SECRET_LEN));
-    let frame = response::own_message(Message::Text(wire.into())).unwrap();
+    let frame = response::own_message(Message::Text(wire.into()));
     let watch = Watch::initialized(frame.expose());
     let result = frame.parse(1);
     let inspection = watch.finish();
@@ -68,7 +68,7 @@ fn original_frame_copy_is_erased_while_a_shared_source_survives_parsing() {
     let secret = "Q".repeat(SECRET_LEN);
     let wire = json!({"id": 7, "items": [{"unit": 0, "data": secret}]}).to_string();
     let source = tokio_tungstenite::tungstenite::Bytes::from(wire.clone());
-    let frame = response::own_message(Message::Binary(source.clone())).unwrap();
+    let frame = response::own_message(Message::Binary(source.clone()));
     let watch = Watch::initialized(frame.expose());
     let value = frame.parse(1).unwrap();
     let inspection = watch.finish();
@@ -168,7 +168,7 @@ fn unread_strings_and_keys_are_never_copied() {
 #[test]
 fn provider_owned_incoming_frame_is_wiped_on_drop() {
     let text = tokio_tungstenite::tungstenite::Utf8Bytes::from("Q".repeat(SECRET_LEN));
-    let frame = response::own_message(Message::Text(text)).unwrap();
+    let frame = response::own_message(Message::Text(text));
     let watch = Watch::initialized(frame.expose());
     drop(frame);
     let inspection = watch.finish();
@@ -180,10 +180,15 @@ fn provider_owned_incoming_frame_is_wiped_on_drop() {
 }
 
 #[test]
-fn invalid_utf8_payload_is_wiped_before_it_is_discarded() {
+fn invalid_utf8_payload_is_wiped_when_its_parse_refuses_it() {
+    // Taking ownership does not scan the payload: only a text frame is
+    // parsed, and tungstenite has validated its UTF-8 already. A frame that
+    // is not UTF-8 all the same is refused by the parse, never a panic.
     let bytes = tokio_tungstenite::tungstenite::Bytes::from(vec![0xff; SECRET_LEN]);
     let watch = Watch::initialized(&bytes);
-    assert!(response::own_message(Message::Binary(bytes)).is_none());
+    let frame = response::own_message(Message::Binary(bytes));
+    assert_eq!(frame.expose(), &[0xff; SECRET_LEN][..]);
+    assert!(frame.parse(1).is_err());
     let inspection = watch.finish();
     assert_eq!(inspection.freed, 1);
     assert!(
@@ -196,14 +201,14 @@ fn invalid_utf8_payload_is_wiped_before_it_is_discarded() {
 fn unique_payload_is_adopted_without_a_copy() {
     let bytes = tokio_tungstenite::tungstenite::Bytes::from(vec![b'Q'; SECRET_LEN]);
     let address = bytes.as_ptr();
-    let frame = response::own_message(Message::Binary(bytes)).unwrap();
+    let frame = response::own_message(Message::Binary(bytes));
     assert_eq!(frame.expose().as_ptr(), address);
 }
 
 #[test]
 fn shared_payload_is_copied_and_only_the_owned_copy_is_wiped() {
     let source = tokio_tungstenite::tungstenite::Bytes::from(vec![b'Q'; SECRET_LEN]);
-    let frame = response::own_message(Message::Binary(source.clone())).unwrap();
+    let frame = response::own_message(Message::Binary(source.clone()));
     assert_ne!(frame.expose().as_ptr(), source.as_ptr());
     assert_eq!(frame.expose(), source.as_ref());
     let watch = Watch::initialized(frame.expose());
@@ -230,14 +235,17 @@ fn all_message_payload_kinds_preserve_text_conversion_behavior() {
         Message::Close(None),
     ] {
         let expected = message.clone().into_text().unwrap();
-        let frame = response::own_message(message).unwrap();
+        let frame = response::own_message(message);
         assert_eq!(frame.expose(), expected.as_bytes());
     }
     for message in [
+        Message::Binary(vec![0xff].into()),
         Message::Ping(vec![0xff].into()),
         Message::Pong(vec![0xff].into()),
     ] {
-        assert!(response::own_message(message).is_none());
+        let expected = message.clone().into_data();
+        let frame = response::own_message(message);
+        assert_eq!(frame.expose(), expected.as_ref());
     }
 }
 
@@ -404,7 +412,7 @@ fn adopting_a_unique_slice_wipes_its_original_initialized_capacity() {
     let watch = Watch::initialized(&bytes);
     let slice = bytes.slice(23..SECRET_LEN - 29);
     drop(bytes);
-    let frame = response::own_message(Message::Binary(slice)).unwrap();
+    let frame = response::own_message(Message::Binary(slice));
     assert_eq!(frame.expose().as_ptr(), address);
     assert_eq!(frame.expose().len(), SECRET_LEN - 23 - 29);
     assert!(frame.expose().iter().all(|byte| *byte == b'Q'));

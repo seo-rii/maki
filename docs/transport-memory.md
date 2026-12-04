@@ -134,8 +134,12 @@ Request serialization borrows input units and streams base64 and JSON directly
 into fixed `SecretBuffer` storage. It does not create the former intermediate
 request JSON tree or owned base64 strings. A counting pass uses the same
 serializer to enforce the frame limit, checked arithmetic and addressable
-buffer capacity before allocating the output. A second pass cannot grow the
-buffer; partial errors erase anything already written.
+buffer capacity before allocating the output. It writes each payload as an
+empty string and adds the payload's base64 length by checked arithmetic, which
+is exact because the base64 alphabet needs no JSON escaping, so the payloads
+are encoded once per attempt, not twice. A second pass cannot grow the
+buffer and refuses a length other than the counted one; partial errors erase
+anything already written.
 
 The encoded allocation remains owned through the WebSocket message queue and
 `Bytes`/`Message` clones. Its last owner erases the buffer before releasing its
@@ -183,13 +187,16 @@ in the [readiness review](qualification/historical-reviews/production-readiness-
 
 ## WebSocket incoming responses
 
-The reader takes ownership of the received message payload before validating
-UTF-8. When `Bytes` proves the allocation unique, it transfers that allocation
-into `SecretBuffer`; otherwise it copies into an already guarded buffer without
-modifying the shared source. Invalid UTF-8 therefore also drops the owned
-guard. Frames rejected inside tungstenite before reaching the reader remain
-outside the provider guard; their library-owned backing is separately erased
-by the framing patches described below.
+The reader takes ownership of every received message payload, whatever its
+kind, before deciding by that kind. When `Bytes` proves the allocation unique,
+it transfers that allocation into `SecretBuffer`; otherwise it copies into an
+already guarded buffer without modifying the shared source. A refused binary
+frame therefore also drops the owned guard. Taking ownership does not scan the
+bytes: only text frames are parsed, tungstenite has validated their UTF-8, and
+the parser's own check refuses, never panics on, a payload that is not.
+Frames rejected inside tungstenite before reaching the reader remain outside
+the provider guard; their library-owned backing is separately erased by the
+framing patches described below.
 The frame parser consumes this guard and releases the original frame before
 returning the fully owned response tree or a syntax error. Routing, probe
 envelope validation and payload decoding therefore retain the tree without
