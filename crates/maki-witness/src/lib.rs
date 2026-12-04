@@ -1215,6 +1215,8 @@ impl Server {
     /// both final, and one of another version receives an answer in a
     /// version it does not read. A frame that names no id cannot be answered
     /// and closes the connection.
+    ///
+    /// The answer is [`answer_request`]'s, which the fuzz harness calls too.
     fn respond<R: Serialize>(
         &self,
         mut tls: ServerStream,
@@ -1228,44 +1230,12 @@ impl Server {
             error
         };
         let frame = read_frame(&mut tls).map_err(failed)?;
-        let (id, response, error, result) = match parse_request(&frame) {
-            Ok(request) => {
-                remaining(deadline).map_err(failed)?;
-                let operation = request.request.get().as_bytes();
-                let outcome = match role {
-                    Some(role) => handler(role, operation, deadline),
-                    None => Err(unlisted()),
-                };
-                let result = role.map(|_| ()).ok_or_else(unlisted);
-                match outcome {
-                    Ok(response) => (request.id, Some(response), None, result),
-                    Err(error) => {
-                        log_refusal(&tls, role, operation, &error);
-                        (request.id, None, Some(wire_error(&error)), result)
-                    }
-                }
-            }
-            Err(refused) => {
-                let Some(id) = refused_envelope_id(&frame) else {
-                    return Err(failed(refused));
-                };
-                let refused = if role.is_some() { refused } else { unlisted() };
-                log_refusal(&tls, role, b"", &refused);
-                let error = wire_error(&refused);
-                (id, None, Some(error), Err(refused))
-            }
-        };
-        remaining(deadline).map_err(failed)?;
-        let bytes = serialize_frame(&WireResponse {
-            version: WIRE_VERSION,
-            id,
-            response,
-            error,
+        let answered = answer_request(&frame, role, deadline, handler, |operation, error| {
+            log_refusal(&tls, role, operation, error)
         })
-        .map_err(|_| corrupt("witness response serialization failed"))
         .map_err(failed)?;
-        write_frame(&mut tls, bytes.expose()).map_err(failed)?;
-        result
+        write_frame(&mut tls, answered.frame.expose()).map_err(failed)?;
+        answered.result()
     }
 
     /// Log a connection that ended without its answer, at most once per
@@ -1419,6 +1389,79 @@ impl Server {
     ) -> io::Result<ConnectionPermit> {
         self.workers.reserve_until(deadline, &ticket.cancelled)
     }
+}
+
+/// A server's answer to one request frame (see [`answer_request`]).
+struct Answered<R> {
+    /// The answer as it is written to the connection.
+    frame: SecretBuffer,
+    /// What the handler returned, or the refusal answered in its place.
+    outcome: io::Result<R>,
+    /// Whether the handler was called: the request was read and the
+    /// certificate has a role.
+    handled: bool,
+}
+
+impl<R> Answered<R> {
+    /// What [`Server::respond`] returns: success once the handler was
+    /// called, whatever it answered, and otherwise the refusal.
+    fn result(self) -> io::Result<()> {
+        match self.outcome {
+            Ok(_) => Ok(()),
+            Err(_) if self.handled => Ok(()),
+            Err(refused) => Err(refused),
+        }
+    }
+}
+
+/// Answer the request `frame` holds, as [`Server::respond`] does, apart
+/// from the connection that carries it: `role` is what the client's
+/// certificate maps to, `refused` logs a refusal (the request's operation
+/// and the error). An error means the frame is not answered: it names no
+/// request id, or `deadline` passed before the handler was called or before
+/// its answer was serialized.
+fn answer_request<R: Serialize>(
+    frame: &SecretBuffer,
+    role: Option<Role>,
+    deadline: Instant,
+    handler: &Handler<R>,
+    refused: impl FnOnce(&[u8], &io::Error),
+) -> io::Result<Answered<R>> {
+    let (id, outcome, handled) = match parse_request(frame) {
+        Ok(request) => {
+            remaining(deadline)?;
+            let operation = request.request.get().as_bytes();
+            let outcome = match role {
+                Some(role) => handler(role, operation, deadline),
+                None => Err(unlisted()),
+            };
+            if let Err(error) = &outcome {
+                refused(operation, error);
+            }
+            (request.id, outcome, role.is_some())
+        }
+        Err(error) => {
+            let Some(id) = refused_envelope_id(frame) else {
+                return Err(error);
+            };
+            let error = if role.is_some() { error } else { unlisted() };
+            refused(b"", &error);
+            (id, Err(error), false)
+        }
+    };
+    remaining(deadline)?;
+    let frame = serialize_frame(&WireResponse {
+        version: WIRE_VERSION,
+        id,
+        response: outcome.as_ref().ok(),
+        error: outcome.as_ref().err().map(wire_error),
+    })
+    .map_err(|_| corrupt("witness response serialization failed"))?;
+    Ok(Answered {
+        frame,
+        outcome,
+        handled,
+    })
 }
 
 /// The server's reading of a request frame: the envelope, which must be of

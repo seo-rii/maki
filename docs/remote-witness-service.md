@@ -458,7 +458,13 @@ all mutation retries preserve their exact operation and session authorization.
 If the preferred frontend fails, the remaining frontends share the original
 overall deadline and a successful alternate becomes the next preferred address.
 Authentication failures, malformed records and predecessor conflicts remain
-terminal: the client returns them without trying another frontend. A
+terminal: the client returns them without trying another frontend. That
+includes the client's own refusal of a frontend's server certificate (one its
+CA bundle does not trust, or one that does not name `server_name`): the
+handshake fails on the client's side, which reports `InvalidData`, so one
+frontend with a wrong or untrusted certificate stops failover, and a running
+remote session stops at its next freshness check, as the frontend's etcd
+client stops at a backend certificate it rejects. A
 stalled former first address therefore consumes time once during
 failover rather than on every later successful call. A local socket error, such
 as the EPERM Linux returns from `connect()` when a firewall drops the
