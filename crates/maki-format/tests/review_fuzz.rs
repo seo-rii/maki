@@ -15,12 +15,15 @@ use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
 use maki_format::config::{parse_config, parse_endpoint_url};
+use maki_format::durable_proof::DurableProof;
 use maki_format::geometry::Geometry;
 use maki_format::journal::{
     encode_record, scan_segment_bounded, DurableMark, JournalRecord, ScanOutcome, SegmentHeader,
 };
 use maki_format::slot::SlotHeader;
-use maki_format::superblock::Superblock;
+use maki_format::superblock::{
+    Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
+};
 
 const ITERATIONS: usize = 3000;
 
@@ -68,7 +71,7 @@ fn geometry() -> Geometry {
     Geometry::compute(4096, 4096, 512, 4384, 1 << 30, 64 << 20).unwrap()
 }
 
-fn superblock() -> Vec<u8> {
+fn superblock_model() -> Superblock {
     Superblock {
         generation: 3,
         volume_uuid: Uuid::from_u128(0xF00D),
@@ -78,6 +81,29 @@ fn superblock() -> Vec<u8> {
         geometry: geometry(),
         format_version: 1,
         created_unix: 1_700_000_000,
+    }
+}
+
+fn superblock() -> Vec<u8> {
+    superblock_model().encode()
+}
+
+/// The same volume in a later metadata envelope.
+fn volume_superblock(metadata_version: u32) -> Vec<u8> {
+    VolumeSuperblock {
+        superblock: superblock_model(),
+        metadata_version,
+    }
+    .encode()
+}
+
+fn durable_proof() -> Vec<u8> {
+    DurableProof {
+        generation: 9,
+        volume_uuid: Uuid::from_u128(0xF00D),
+        durable_sequence: 3,
+        segment_index: 2,
+        durable_size: 48 + 64 * 3,
     }
     .encode()
 }
@@ -168,6 +194,19 @@ fn decoders() -> Vec<(&'static str, Vec<u8>, Decoder)> {
         ("checkpoint state", checkpoint_state(), |b| {
             <CheckpointState as AbRecord>::decode(b).is_ok()
         }),
+        ("durable proof", durable_proof(), |b| {
+            DurableProof::decode(b).is_ok()
+        }),
+        (
+            "superblock, metadata version 2",
+            volume_superblock(SUPERBLOCK_VERSION_V2),
+            |b| VolumeSuperblock::decode(b).is_ok(),
+        ),
+        (
+            "superblock, metadata version 3",
+            volume_superblock(SUPERBLOCK_VERSION_V3),
+            |b| VolumeSuperblock::decode(b).is_ok(),
+        ),
     ]
 }
 
@@ -223,19 +262,18 @@ fn journal_scanner_never_panics_and_never_accepts_a_corrupt_durable_prefix() {
     for _ in 0..ITERATIONS {
         let count = rng.random_range(0..6u64);
         let mut body = Vec::new();
-        let mut lengths = Vec::new();
+        let mut originals = Vec::new();
         for seq in 0..count {
             let payload: Vec<u8> = (0..rng.random_range(0..300))
                 .map(|_| rng.random())
                 .collect();
-            let rec = encode_record(&JournalRecord {
+            let record = JournalRecord {
                 sequence: 10 + seq,
                 unit_index: seq * 3,
                 payload,
-            })
-            .unwrap();
-            lengths.push(rec.len());
-            body.extend(rec);
+            };
+            body.extend(encode_record(&record).unwrap());
+            originals.push(record);
         }
         let durable_len = if rng.random_bool(0.5) {
             rng.random_range(0..=body.len() + 8)
@@ -244,9 +282,13 @@ fn journal_scanner_never_panics_and_never_accepts_a_corrupt_durable_prefix() {
         };
         let bad = mutate(&mut rng, &body);
         let (records, outcome) = scan_segment_bounded(&bad, 10, durable_len);
-        // Whatever the outcome, records are a contiguous prefix in order.
-        for (i, r) in records.iter().enumerate() {
+        // Whatever the outcome, records are a contiguous prefix in order,
+        // and each one is the record that was written, whole: a mutation
+        // can cut the list short, never change what a returned record holds.
+        assert!(records.len() <= originals.len(), "invented a record");
+        for (i, (r, original)) in records.iter().zip(&originals).enumerate() {
             assert_eq!(r.sequence, 10 + i as u64);
+            assert_eq!(r, original, "record {i} changed by a mutated scan");
         }
         if let ScanOutcome::TornTail { at } = outcome {
             assert!(at <= bad.len());
@@ -255,9 +297,9 @@ fn journal_scanner_never_panics_and_never_accepts_a_corrupt_durable_prefix() {
                 "torn tail inside durable prefix"
             );
         }
-        // The unmodified body scans clean and yields every record.
+        // The unmodified body scans clean and yields every record as written.
         let (all, clean) = scan_segment_bounded(&body, 10, body.len());
-        assert_eq!(all.len(), count as usize);
+        assert_eq!(all, originals);
         assert_eq!(clean, ScanOutcome::Clean);
     }
 }
