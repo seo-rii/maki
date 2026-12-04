@@ -74,10 +74,29 @@ use maki_backing::path::validate;
 use maki_backing::{Backing, BackingFile, VolumeLock};
 
 /// Operation descriptor passed to the fault hook.
+///
+/// Every operation that changes a file or the namespace reaches the hook
+/// before it changes anything, so a hook that fails every operation from the
+/// n-th on models a process killed there. Reads, lengths, listings and
+/// existence checks do not. A `punch_hole` reaches it as the [`WriteAt`] of
+/// zeros it is in this model (over the part of the range below the end of
+/// the file), so a hook that fails a file's writes fails its discards too.
+///
+/// [`WriteAt`]: FaultOp::WriteAt
 #[derive(Debug)]
 pub enum FaultOp<'a> {
     ReleaseWriter,
     Open {
+        path: &'a str,
+        create: bool,
+    },
+    /// One directory a `create_dir_all` creates, a level at a time, as
+    /// `mkdir` creates them; a directory that exists already is none.
+    CreateDir {
+        path: &'a str,
+    },
+    /// A `try_lock`; `create` when it creates the lock file.
+    Lock {
         path: &'a str,
         create: bool,
     },
@@ -1099,7 +1118,10 @@ impl Backing for CrashableBacking {
             if inner.volatile(&cur).is_some() {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, cur));
             }
-            inner.dirs.entry(cur.clone()).or_insert(false);
+            if !inner.dirs.contains_key(&cur) {
+                inner.io.check(&FaultOp::CreateDir { path: &cur })?;
+                inner.dirs.insert(cur.clone(), false);
+            }
         }
         Ok(())
     }
@@ -1188,6 +1210,8 @@ impl Backing for CrashableBacking {
     fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
         validate(path, false)?;
         let mut inner = self.live("try_lock", path)?;
+        let create = inner.volatile(path).is_none();
+        inner.io.check(&FaultOp::Lock { path, create })?;
         inner.require_file_name(path)?;
         let inode = inner.open_or_create_inode(path);
         if !inner.locks.insert(inode) {

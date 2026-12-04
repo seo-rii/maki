@@ -140,7 +140,10 @@ fn observe_mutations(backing: &CrashableBacking) -> Arc<Mutex<Vec<String>>> {
     let mutations = Arc::new(Mutex::new(Vec::new()));
     let observed = mutations.clone();
     backing.set_fault_hook(Some(Arc::new(move |op| {
-        if !matches!(op, FaultOp::Open { create: false, .. }) {
+        if !matches!(
+            op,
+            FaultOp::Open { create: false, .. } | FaultOp::Lock { create: false, .. }
+        ) {
             observed.lock().unwrap().push(format!("{op:?}"));
         }
         None

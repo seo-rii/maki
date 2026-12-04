@@ -251,6 +251,7 @@ fn missing_acknowledged_segment_cannot_disappear_from_recovery() {
         if !matches!(
             op,
             maki_test_support::crash_backing::FaultOp::Open { create: false, .. }
+                | maki_test_support::crash_backing::FaultOp::Lock { create: false, .. }
         ) {
             count.fetch_add(1, Ordering::SeqCst);
         }
@@ -304,7 +305,10 @@ fn legacy_writable_recovery_is_refused_before_metadata_changes() {
     let mutations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = mutations.clone();
     backing.set_fault_hook(Some(Arc::new(move |op| {
-        if !matches!(op, FaultOp::Open { create: false, .. }) {
+        if !matches!(
+            op,
+            FaultOp::Open { create: false, .. } | FaultOp::Lock { create: false, .. }
+        ) {
             count.fetch_add(1, Ordering::SeqCst);
         }
         None

@@ -580,3 +580,192 @@ fn crash_model_names_a_held_lock_file() {
     assert!(text.contains("remote.lock"), "{text}");
     assert!(!text.contains("VOLUME_ALREADY_ATTACHED"), "{text}");
 }
+
+// ---------- CrashableBacking: every namespace change reaches the hook ----------
+
+/// The operations the crash model's fault hook is shown, as text.
+fn observe_operations(backing: &CrashableBacking) -> Arc<Mutex<Vec<String>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = seen.clone();
+    backing.set_fault_hook(Some(Arc::new(
+        move |op: &maki_test_support::crash_backing::FaultOp| {
+            observed.lock().unwrap().push(format!("{op:?}"));
+            None
+        },
+    )));
+    seen
+}
+
+/// A sweep that kills a process at its n-th backing operation fails every
+/// operation from there on. Creating a directory and taking a lock (which
+/// creates a missing lock file) went past the hook, so such a sweep never
+/// stopped before either and a "dead" process still created both. Each
+/// directory a call creates is one operation, as `mkdir` is one system call
+/// per level; a directory that exists already is none.
+#[test]
+fn directory_creation_and_locks_reach_the_fault_hook() {
+    let backing = CrashableBacking::new();
+    let seen = observe_operations(&backing);
+    backing.create_dir_all("a/b").unwrap();
+    backing.create_dir_all("a/b").unwrap();
+    backing.create_dir_all("a/b/c").unwrap();
+    let lock = backing.try_lock("a/volume.lock").unwrap();
+    drop(lock);
+    drop(backing.try_lock("a/volume.lock").unwrap());
+    backing.set_fault_hook(None);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            r#"CreateDir { path: "a" }"#,
+            r#"CreateDir { path: "a/b" }"#,
+            r#"CreateDir { path: "a/b/c" }"#,
+            r#"Lock { path: "a/volume.lock", create: true }"#,
+            r#"Lock { path: "a/volume.lock", create: false }"#,
+        ]
+    );
+}
+
+/// A directory creation or a lock the hook fails changes nothing from the
+/// failed step on: the levels created before it stay, the failed one and
+/// those below it do not exist, and a failed lock neither creates its file
+/// nor holds the lock.
+#[test]
+fn a_failed_directory_creation_or_lock_changes_nothing() {
+    use maki_test_support::crash_backing::FaultOp;
+
+    let backing = CrashableBacking::new();
+    backing.set_fault_hook(Some(Arc::new(|op: &FaultOp| match op {
+        FaultOp::CreateDir { path: "a/b" } | FaultOp::Lock { .. } => {
+            Some(std::io::Error::other("process killed"))
+        }
+        _ => None,
+    })));
+    let error = backing.create_dir_all("a/b/c").unwrap_err();
+    assert_eq!(error.to_string(), "process killed");
+    let error = backing.try_lock("a/volume.lock").err().unwrap();
+    assert_eq!(error.to_string(), "process killed");
+    backing.set_fault_hook(None);
+    assert!(backing.exists("a").unwrap());
+    assert!(!backing.exists("a/b").unwrap());
+    assert_eq!(backing.list("a").unwrap(), Vec::<String>::new());
+    assert!(!backing.exists("a/volume.lock").unwrap());
+    drop(backing.try_lock("a/volume.lock").unwrap());
+}
+
+// ---------- FakeCryptoProvider: ciphertext of varying length ----------
+
+/// Room the variable-length tests give the fake above its 8-byte framing.
+const PADDING: u32 = 256;
+
+fn varying(seed: u64) -> FakeCryptoProvider {
+    FakeCryptoProvider::new(UNIT)
+        .with_overhead(8 + PADDING)
+        .with_variable_ciphertext(seed)
+}
+
+/// Production accepts any ciphertext length up to the provider's maximum
+/// and records it per slot and per journal record, but the fake always
+/// returned the maximum, so no sweep stored a unit whose ciphertext length
+/// changed. With variable ciphertext the fake returns lengths across the
+/// whole range its overhead allows, chosen by the seed, the unit and its
+/// content (the same write is the same length again), and decrypts them.
+#[test]
+fn a_variable_length_fake_returns_and_decrypts_many_lengths() {
+    let provider = varying(7);
+    let caps = block_on(provider.capabilities()).unwrap();
+    assert_eq!(caps.max_ciphertext_size, UNIT + 8 + PADDING);
+    let items: Vec<PlaintextUnit> = (0..64u64)
+        .map(|unit_index| PlaintextUnit {
+            unit_index: unit_index % 8,
+            data: SecretBuffer::from_vec(vec![unit_index as u8; UNIT as usize]),
+        })
+        .collect();
+    let ciphertexts = block_on(provider.encrypt_batch(&context(), &items)).unwrap();
+    let lengths: std::collections::BTreeSet<usize> =
+        ciphertexts.iter().map(|unit| unit.data.len()).collect();
+    assert!(lengths.len() > 16, "the lengths hardly vary: {lengths:?}");
+    assert!(
+        *lengths.first().unwrap() >= (UNIT + 8) as usize
+            && *lengths.last().unwrap() <= (UNIT + 8 + PADDING) as usize,
+        "a length is out of range: {lengths:?}"
+    );
+    let again = block_on(provider.encrypt_batch(&context(), &items)).unwrap();
+    assert!(
+        again
+            .iter()
+            .zip(&ciphertexts)
+            .all(|(a, b)| a.data == b.data),
+        "the same write must give the same ciphertext"
+    );
+    let other = block_on(varying(8).encrypt_batch(&context(), &items)).unwrap();
+    assert!(
+        other
+            .iter()
+            .zip(&ciphertexts)
+            .any(|(a, b)| a.data.len() != b.data.len()),
+        "another seed must choose other lengths"
+    );
+    let plaintexts = block_on(provider.decrypt_batch(&context(), &ciphertexts)).unwrap();
+    for (item, plaintext) in items.iter().zip(&plaintexts) {
+        assert_eq!(plaintext.unit_index, item.unit_index);
+        assert_eq!(plaintext.data.expose(), item.data.expose());
+    }
+}
+
+/// The authenticated fake binds the length to the content: a ciphertext
+/// handed back cut short or with bytes added, as an engine that stored or
+/// read the wrong length would, is refused, not decrypted from its prefix.
+/// Without integrity any length in the range decrypts, and none outside it.
+#[test]
+fn a_variable_length_fake_refuses_a_ciphertext_of_another_length() {
+    let provider = varying(7);
+    let original = block_on(provider.encrypt_batch(&context(), &plaintexts(1)))
+        .unwrap()
+        .remove(0);
+    let mut shorter = original.data.clone();
+    shorter.pop();
+    let mut longer = original.data.clone();
+    longer.push(0);
+    for (what, data) in [("shorter", shorter), ("longer", longer)] {
+        let result = block_on(provider.decrypt_batch(
+            &context(),
+            &[CiphertextUnit {
+                unit_index: 0,
+                data,
+            }],
+        ));
+        assert!(
+            matches!(result, Err(CryptoError::Integrity(_))),
+            "a {what} ciphertext was not refused: {:?}",
+            result.map(|units| units.len())
+        );
+    }
+
+    let unauthenticated = varying(7).with_integrity_check(false);
+    for size in [UNIT + 8, UNIT + 8 + PADDING / 2, UNIT + 8 + PADDING] {
+        let data = vec![0xA5; size as usize];
+        let plaintext = block_on(unauthenticated.decrypt_batch(
+            &context(),
+            &[CiphertextUnit {
+                unit_index: 0,
+                data,
+            }],
+        ))
+        .unwrap_or_else(|error| panic!("a {size}-byte ciphertext was refused: {error}"));
+        assert_eq!(plaintext[0].data.len(), UNIT as usize);
+    }
+    for size in [UNIT + 7, UNIT + 9 + PADDING] {
+        let data = vec![0xA5; size as usize];
+        let result = block_on(unauthenticated.decrypt_batch(
+            &context(),
+            &[CiphertextUnit {
+                unit_index: 0,
+                data,
+            }],
+        ));
+        assert!(
+            matches!(result, Err(CryptoError::Integrity(_))),
+            "a {size}-byte ciphertext was not refused"
+        );
+    }
+}

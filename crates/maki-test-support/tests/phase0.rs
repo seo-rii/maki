@@ -4,8 +4,16 @@
 //! measured against. They exercise the executable specification itself:
 //! ReferenceBlockModel, CrashableBacking, FakeCryptoProvider, ManualClock,
 //! DeterministicScheduler.
+//!
+//! Two of SPEC §42's acceptance criteria are properties of the product, not
+//! of the model, and are tested on it: "same-unit writes serialize" by
+//! `concurrent_same_unit_writes_serialize_without_tearing` (maki-core
+//! `tests/phase4.rs`, the engine's per-unit locks) and "retry sleeps do not
+//! retain scarce permits" by `permits_are_released_during_backoff`
+//! (maki-crypto `tests/phase5_flow.rs`, the endpoint set's semaphore and
+//! retry backoff on a `ManualClock`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +27,7 @@ use maki_test_support::crash_backing::CrashableBacking;
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::model::ReferenceBlockModel;
 use maki_test_support::oracle::{run_random_sequence, SequenceConfig};
-use maki_test_support::sched::{yield_now, DeterministicScheduler};
+use maki_test_support::sched::DeterministicScheduler;
 use maki_test_support::ManualClock;
 
 const UNIT: usize = 512;
@@ -188,56 +196,6 @@ fn partial_record_torn_write_is_detectable() {
     assert_ne!(crc32fast::hash(&tail), crc, "torn payload must fail CRC");
 }
 
-/// SPEC §42 "same-unit concurrent write": with a per-unit critical section,
-/// two concurrent writers never overlap and the final value is one of theirs,
-/// under randomized deterministic interleavings.
-#[test]
-fn same_unit_concurrent_writes_serialize() {
-    for seed in 0..100u64 {
-        let mut sched = DeterministicScheduler::new(seed);
-        let busy = Rc::new(Cell::new(false));
-        let value = Rc::new(Cell::new(0u32));
-        let overlaps = Rc::new(Cell::new(0u32));
-
-        for writer in 1..=2u32 {
-            let busy = busy.clone();
-            let value = value.clone();
-            let overlaps = overlaps.clone();
-            sched.spawn(async move {
-                // spin-acquire the unit lock
-                loop {
-                    if !busy.get() {
-                        busy.set(true);
-                        break;
-                    }
-                    yield_now().await;
-                }
-                if value.get() != 0 && !busy.get() {
-                    overlaps.set(overlaps.get() + 1);
-                }
-                // critical section with interleaving opportunities
-                let before = value.get();
-                yield_now().await;
-                yield_now().await;
-                if value.get() != before {
-                    overlaps.set(overlaps.get() + 1);
-                }
-                value.set(writer);
-                yield_now().await;
-                busy.set(false);
-            });
-        }
-        sched.run();
-        assert_eq!(
-            overlaps.get(),
-            0,
-            "critical section overlapped, seed {seed}"
-        );
-        let v = value.get();
-        assert!(v == 1 || v == 2, "final value must be one writer's");
-    }
-}
-
 /// SPEC §42 "allocation mismatch": data synced into a file whose directory
 /// entry was never synced is lost after crash — the exact hazard the
 /// allocation-map/catalog protocol must handle.
@@ -270,73 +228,6 @@ fn unsynced_file_creation_is_lost_after_crash() {
     let mut buf = vec![0u8; 10];
     f.read_at(0, &mut buf).unwrap();
     assert_eq!(&buf, b"ciphertext");
-}
-
-/// SPEC §42 "retry semaphore release": a permit is dropped before backoff
-/// sleep, so a second requester proceeds while the first waits (ManualClock
-/// controls time; nothing wakes until `advance`).
-#[test]
-fn retry_backoff_releases_semaphore() {
-    let clock = Arc::new(ManualClock::new());
-    let mut sched = DeterministicScheduler::new(42);
-    let permits = Rc::new(Cell::new(1u32));
-    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
-
-    {
-        let permits = permits.clone();
-        let events = events.clone();
-        let clock = clock.clone();
-        sched.spawn(async move {
-            // t1: acquire, fail RPC, RELEASE PERMIT, then back off.
-            assert!(permits.get() > 0);
-            permits.set(permits.get() - 1);
-            events.borrow_mut().push("t1-acquired");
-            yield_now().await;
-            permits.set(permits.get() + 1); // release BEFORE backoff
-            events.borrow_mut().push("t1-released");
-            clock.sleep(Duration::from_millis(100)).await;
-            events.borrow_mut().push("t1-woke");
-        });
-    }
-    {
-        let permits = permits.clone();
-        let events = events.clone();
-        sched.spawn(async move {
-            // t2: waits for a permit; must get one while t1 is in backoff.
-            loop {
-                if permits.get() > 0 {
-                    permits.set(permits.get() - 1);
-                    break;
-                }
-                yield_now().await;
-            }
-            events.borrow_mut().push("t2-acquired");
-            permits.set(permits.get() + 1);
-        });
-    }
-    {
-        let clock = clock.clone();
-        let events = events.clone();
-        sched.spawn(async move {
-            // driver: only release time once t2 has its permit.
-            loop {
-                if events.borrow().contains(&"t2-acquired") {
-                    break;
-                }
-                yield_now().await;
-            }
-            clock.advance(Duration::from_millis(150));
-        });
-    }
-    sched.run();
-
-    let events = events.borrow();
-    let pos = |e: &str| events.iter().position(|x| *x == e).unwrap();
-    assert!(pos("t1-released") < pos("t2-acquired"));
-    assert!(
-        pos("t2-acquired") < pos("t1-woke"),
-        "t2 must acquire while t1 is parked in backoff: {events:?}"
-    );
 }
 
 /// ManualClock: sleeps complete only when time is advanced.
