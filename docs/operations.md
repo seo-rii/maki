@@ -581,8 +581,11 @@ garbage without an error.
 After verifying an existing canary, attach rewrites and syncs both copies and
 the backing directory before accepting I/O. A readable copy may have survived
 only in the page cache after an earlier sync failure. This adds metadata I/O
-on attach; a failed sync refuses attach and can be retried after correcting
-the backing error. A wrong key is rejected before either copy is rewritten.
+on attach, once per attach: with several endpoints, the endpoints after the
+first one whose check succeeds, and the engine's own check, verify the copies
+that check made durable without rewriting them. A failed sync refuses attach
+and can be retried after correcting the backing error. A wrong key is rejected
+before either copy is rewritten.
 
 Consequences for operations:
 

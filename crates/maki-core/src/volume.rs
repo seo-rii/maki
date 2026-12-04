@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use maki_backing::{Backing, VolumeLock};
 use maki_format::ab::AbStore;
+use maki_format::canary::KeyCanary;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::journal::RECORD_HEADER_SIZE;
 use maki_format::layout;
@@ -61,6 +62,12 @@ pub struct Volume {
     /// Checkpoint state can be durable before journal deletion/fsync and
     /// overlay retirement finish. Keep retry work after its horizon advances.
     checkpoint_cleanup_pending: bool,
+    /// The key canary this volume's attach made durable, both copies and
+    /// their directory, once a check has restored or established it: a
+    /// later check that loads this exact record (several endpoints, then
+    /// the engine) has nothing left to restore. Only the canary check
+    /// reads or sets it, under this volume's exclusive lock.
+    key_canary_durable: parking_lot::Mutex<Option<KeyCanary>>,
 }
 
 /// A fixed checkpoint horizon whose slot destinations have been captured
@@ -155,6 +162,7 @@ impl Volume {
             ck_ab: AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B),
             ck_state: checkpoint_state,
             checkpoint_cleanup_pending: false,
+            key_canary_durable: parking_lot::Mutex::new(None),
         };
         // Replayed records are durable already; the overlay learns the
         // boundary once, after all of them are published.
@@ -164,6 +172,18 @@ impl Volume {
         volume.overlay.promote(durable_sequence);
         volume.sanitize();
         Ok(volume)
+    }
+
+    /// Whether `canary` is the record a canary check of this volume has
+    /// already made durable ([`Self::note_key_canary_durable`]).
+    pub(crate) fn key_canary_is_durable(&self, canary: &KeyCanary) -> bool {
+        self.key_canary_durable.lock().as_ref() == Some(canary)
+    }
+
+    /// Remember `canary`, whose copies and directory entries were just
+    /// stored and synced.
+    pub(crate) fn note_key_canary_durable(&self, canary: KeyCanary) {
+        *self.key_canary_durable.lock() = Some(canary);
     }
 
     pub fn backing(&self) -> &Arc<dyn Backing> {
@@ -590,8 +610,14 @@ impl Volume {
     /// release hint. A volatile overlay tombstone must not expose the older
     /// durable write's reservation to reclamation. Header errors still take
     /// the normal tombstone path so damaged units can be retired (R5-012).
+    ///
+    /// The probe does not check freshness itself: an overlay version or an
+    /// absent shard involves no backing operation, and a check per unit is
+    /// a witness round trip per unit on a remote rollback backing. The
+    /// caller checks under the same exclusive lock, before it classifies
+    /// and, when the classification leaves nothing to journal, again before
+    /// the trim is answered ([`Self::discard_ct`], the engine's batch).
     pub(crate) fn reclaim_unwritten(&mut self, unit: u64) -> Result<DiscardProbe, CoreError> {
-        self.check_freshness()?;
         if let Some(version) = self.overlay.get(unit) {
             return Ok(if version.ciphertext.is_empty() {
                 DiscardProbe::Unwritten
@@ -1480,12 +1506,20 @@ mod volume_tests {
         // The engine's initial guard may pass before a request waits for its
         // unit locks. The zero-only publication path must check again even
         // when an overlay tombstone lets it skip all storage and journaling.
+        // The probe itself is pure (its callers check once per batch, the
+        // engine's in `review_trim_probe_cost.rs`); `discard_ct` checks.
         backing.revoked.store(true, Ordering::SeqCst);
         assert!(volume.check_freshness().is_err());
-        let error = volume
-            .reclaim_unwritten(0)
-            .expect_err("a revoked session must not accept a zero-only TRIM");
-        assert!(error.to_string().contains("test writer revoked"));
+        assert_eq!(
+            volume.reclaim_unwritten(0).unwrap(),
+            DiscardProbe::Unwritten
+        );
+        for unit in [0, 1] {
+            let error = volume
+                .discard_ct(unit, false)
+                .expect_err("a revoked session must not accept a zero-only TRIM");
+            assert!(error.to_string().contains("test writer revoked"));
+        }
     }
 }
 

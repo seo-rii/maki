@@ -6,9 +6,12 @@
 //! a unit lock and a pass through the exclusive volume lock. And a trim
 //! whose journal admission had to wait or reclaim read every unit's slot
 //! header again on each further pass, although the unit locks it holds keep
-//! each unit's class from changing in between.
+//! each unit's class from changing in between. Nor does a trim of holes in
+//! a shard that has a data file check freshness once per unit: it checks
+//! before it classifies the chunk and, when nothing is left to journal,
+//! again before it is answered.
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +38,10 @@ struct Counts {
     freshness: AtomicU64,
     /// Reads at the start of each of shard 0's slots, by unit.
     header_reads: [AtomicU64; UNITS_PER_SHARD as usize],
+    /// One more than the unit of shard 0 whose slot-header read revokes
+    /// the session; 0 for none.
+    revoke_at_header: AtomicU64,
+    revoked: AtomicBool,
 }
 
 struct CountingFile {
@@ -56,6 +63,9 @@ impl BackingFile for CountingFile {
                 .get((offset / slot_size()) as usize)
             {
                 reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.counts.revoke_at_header.load(Ordering::SeqCst) == offset / slot_size() + 1 {
+                self.counts.revoked.store(true, Ordering::SeqCst);
             }
         }
         self.inner.read_at(offset, buf)
@@ -83,6 +93,12 @@ impl BackingFile for CountingFile {
 impl Backing for Counting {
     fn check_freshness(&self) -> io::Result<()> {
         self.counts.freshness.fetch_add(1, Ordering::SeqCst);
+        if self.counts.revoked.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "test writer revoked",
+            ));
+        }
         Ok(())
     }
     fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
@@ -146,10 +162,7 @@ async fn fixture(limits: EngineLimits) -> (Arc<Counting>, Engine) {
                 interval: Duration::from_secs(3600),
                 ..Default::default()
             },
-            limits: EngineLimits {
-                max_request_bytes: 4096,
-                ..limits
-            },
+            limits,
             ..Default::default()
         },
     )
@@ -165,7 +178,11 @@ async fn fixture(limits: EngineLimits) -> (Arc<Counting>, Engine) {
 /// in shards it skipped.
 #[tokio::test]
 async fn a_trim_skips_unmaterialized_shards_in_one_step() {
-    let (backing, engine) = fixture(EngineLimits::default()).await;
+    let (backing, engine) = fixture(EngineLimits {
+        max_request_bytes: 4096,
+        ..Default::default()
+    })
+    .await;
     let written = 3 * UNITS_PER_SHARD + 2;
     engine
         .write(written * UNIT, &[0x31; UNIT as usize], true)
@@ -177,8 +194,8 @@ async fn a_trim_skips_unmaterialized_shards_in_one_step() {
     backing.counts.freshness.store(0, Ordering::SeqCst);
     engine.trim(0, SIZE as usize, false).await.unwrap();
     let checks = backing.counts.freshness.load(Ordering::SeqCst);
-    // The materialized shard alone costs a chunk check and one probe per
-    // unit; every other shard is skipped under one shared check.
+    // The materialized shard alone costs a few checks per chunk; every
+    // other shard is skipped under one shared check.
     assert!(
         checks <= 2 * UNITS_PER_SHARD + 4,
         "{checks} freshness checks for a trim of one materialized shard"
@@ -222,6 +239,7 @@ async fn a_trim_skips_unmaterialized_shards_in_one_step() {
 async fn a_trim_that_reclaims_reads_each_slot_header_once() {
     let (backing, engine) = fixture(EngineLimits {
         max_overlay_entries: 4,
+        max_request_bytes: 4096,
         ..Default::default()
     })
     .await;
@@ -256,4 +274,72 @@ async fn a_trim_that_reclaims_reads_each_slot_header_once() {
         engine.read(UNITS_PER_SHARD * UNIT, 2048).await.unwrap(),
         vec![0x41; 2048]
     );
+}
+
+/// A shard with a data file whose other units are holes: the 7 units of one
+/// trim chunk are probed under a constant number of freshness checks, not
+/// one each (a witness round trip on a remote rollback backing).
+#[tokio::test]
+async fn a_trim_of_holes_in_a_stored_shard_checks_freshness_per_chunk() {
+    let (backing, engine) = fixture(EngineLimits {
+        max_request_bytes: UNITS_PER_SHARD * UNIT,
+        ..Default::default()
+    })
+    .await;
+    let written = UNITS_PER_SHARD - 1;
+    engine
+        .write(written * UNIT, &[0x31; UNIT as usize], true)
+        .await
+        .unwrap();
+    engine.checkpoint().await.unwrap();
+
+    for _ in 0..2 {
+        let before = engine.stats().await.appended_sequence;
+        backing.counts.freshness.store(0, Ordering::SeqCst);
+        engine
+            .trim(0, (written * UNIT) as usize, false)
+            .await
+            .unwrap();
+        let checks = backing.counts.freshness.load(Ordering::SeqCst);
+        assert!(
+            checks <= 3,
+            "{checks} freshness checks for one chunk of {written} holes"
+        );
+        assert_eq!(engine.stats().await.appended_sequence, before);
+    }
+    assert_eq!(
+        engine.read(written * UNIT, UNIT as usize).await.unwrap(),
+        vec![0x31; UNIT as usize]
+    );
+}
+
+/// A session revoked while the trim reads its units' slot headers is not
+/// answered as trimmed, although every unit turns out to be a hole and
+/// nothing is journaled: the freshness check that follows the probes
+/// refuses it.
+#[tokio::test]
+async fn a_session_revoked_during_the_probes_refuses_a_trim_of_holes() {
+    let (backing, engine) = fixture(EngineLimits {
+        max_request_bytes: UNITS_PER_SHARD * UNIT,
+        ..Default::default()
+    })
+    .await;
+    let written = UNITS_PER_SHARD - 1;
+    engine
+        .write(written * UNIT, &[0x31; UNIT as usize], true)
+        .await
+        .unwrap();
+    engine.checkpoint().await.unwrap();
+
+    // Revoked at the read of the last hole's header.
+    backing
+        .counts
+        .revoke_at_header
+        .store(written, Ordering::SeqCst);
+    let error = engine
+        .trim(0, (written * UNIT) as usize, false)
+        .await
+        .expect_err("a revoked session must not acknowledge a trim");
+    assert!(error.to_string().contains("test writer revoked"), "{error}");
+    assert!(backing.counts.revoked.load(Ordering::SeqCst));
 }
