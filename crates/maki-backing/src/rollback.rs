@@ -1136,16 +1136,21 @@ fn write_manifest(disk: &dyn Backing, slot: usize, bytes: &[u8]) -> io::Result<(
 
 impl State {
     fn check(&mut self) -> io::Result<()> {
-        if self.poisoned {
-            return Err(invalid(
-                "rollback session stopped; reopen against the independent witness",
-            ));
-        }
+        self.refuse_if_stopped()?;
         if let Err(error) = self.witness.verify_current() {
             if self.witness.stops_session(&error) {
                 self.stop(&error);
             }
             return Err(error);
+        }
+        Ok(())
+    }
+
+    fn refuse_if_stopped(&self) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid(
+                "rollback session stopped; reopen against the independent witness",
+            ));
         }
         Ok(())
     }
@@ -1232,8 +1237,16 @@ impl State {
         Ok(())
     }
 
+    /// Publish `candidate` as the next manifest generation.
+    ///
+    /// Every caller runs under the state lock of an operation that has just
+    /// passed [`State::check`], and the advance that ends the commit proves
+    /// freshness again (a compare-and-swap on the remote record, a fresh
+    /// anchor comparison locally), so the witness is not asked again here:
+    /// remotely that was one more Inspect round trip per FLUSH. A session
+    /// stopped by an earlier commit of the same operation still refuses.
     fn commit(&mut self, mut candidate: Manifest) -> io::Result<()> {
-        self.check()?;
+        self.refuse_if_stopped()?;
         candidate.next_id = self.next_id;
         candidate.generation = self
             .witness
