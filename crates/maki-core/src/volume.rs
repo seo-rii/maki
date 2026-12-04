@@ -725,10 +725,17 @@ impl Volume {
         self.overlay.promote(durable);
         let base_checkpoint = self.ck_state.checkpoint_sequence;
         let allow_discard = self.supports_discard();
+        // Versions at or below the published checkpoint linger only while
+        // its journal cleanup is pending. The plan that published it wrote
+        // their slots and metadata, and recovery replays nothing at or
+        // below it, so their slots are the only copy: never rewrite them in
+        // place. They are retired with the cleanup this plan finishes.
         let items = if durable <= base_checkpoint {
             Vec::new()
         } else {
-            self.overlay.collect_durable_shared(durable)
+            let mut items = self.overlay.collect_durable_shared(durable);
+            items.retain(|(_, version)| version.sequence > base_checkpoint);
+            items
         };
         let slots =
             self.store
@@ -1265,6 +1272,80 @@ mod reservation_barrier_tests {
         backing.crash_all_lost();
         let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
         assert_eq!(recovered.read_ct(0).unwrap().unwrap().1, vec![0x86; 512]);
+    }
+
+    fn reservation_block(discard: bool) -> (Arc<CrashableBacking>, Volume) {
+        let backing = Arc::new(CrashableBacking::new());
+        let superblock = Superblock {
+            generation: 0,
+            volume_uuid: uuid::Uuid::from_u128(0xf0903),
+            provider_type: "fake".into(),
+            crypto_compatibility_id: "reservation-empty-plan".into(),
+            key_identity: "key".into(),
+            geometry: Geometry::compute(512, 512, 512, 520, 4096, 4096).unwrap(),
+            format_version: 1,
+            created_unix: 0,
+        };
+        if discard {
+            init::create_volume_with_discard(backing.as_ref(), superblock).unwrap();
+        } else {
+            init::create_volume(backing.as_ref(), superblock).unwrap();
+        }
+        let volume = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        (backing, volume)
+    }
+
+    /// A first-touch reservation of unit 1 whose shard sync fails, as a
+    /// foreground write queued behind the checkpoint's prepare runs it.
+    fn fail_a_reservation(backing: &CrashableBacking, volume: &mut Volume) {
+        backing.set_fault_hook(Some(Arc::new(|op| match op {
+            FaultOp::SyncData { path } if path.ends_with(".dat") => {
+                Some(io::Error::other("reservation sync failed"))
+            }
+            _ => None,
+        })));
+        assert!(volume.write_ct(1, &[0x97; 520], false).is_err());
+        backing.set_fault_hook(None);
+    }
+
+    #[test]
+    fn an_idle_plan_is_not_failed_by_an_unrelated_reservation_sync_failure() {
+        let (backing, mut volume) = reservation_block(false);
+        volume.write_ct(0, &[0x86; 520], true).unwrap();
+        assert_eq!(volume.checkpoint().unwrap(), 1);
+        let prepared = volume.prepare_checkpoint().unwrap();
+        fail_a_reservation(&backing, &mut volume);
+        let completed = prepared
+            .execute()
+            .expect("an idle plan wrote no slot a failed sync could lose");
+        assert_eq!(volume.finish_checkpoint(completed, true).unwrap(), 1);
+        drop(volume);
+        backing.crash_all_lost();
+        let recovered = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        assert_eq!(recovered.read_ct(0).unwrap().unwrap().1, vec![0x86; 520]);
+    }
+
+    #[test]
+    fn a_tombstone_only_plan_is_not_failed_by_an_unrelated_reservation_sync_failure() {
+        let (backing, mut volume) = reservation_block(true);
+        volume.write_ct(0, &[0x86; 520], true).unwrap();
+        assert_eq!(volume.checkpoint().unwrap(), 1);
+        let tombstone = volume.discard_ct(0, true).unwrap();
+        let prepared = volume.prepare_checkpoint().unwrap();
+        fail_a_reservation(&backing, &mut volume);
+        let completed = prepared
+            .execute()
+            .expect("a tombstone-only plan wrote no slot a failed sync could lose");
+        assert_eq!(
+            volume.finish_checkpoint(completed, true).unwrap(),
+            tombstone
+        );
+        assert_eq!(volume.checkpoint_sequence(), tombstone);
+        drop(volume);
+        backing.crash_all_lost();
+        let recovered = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        assert_eq!(recovered.checkpoint_sequence(), tombstone);
+        assert!(recovered.read_ct(0).unwrap().is_none());
     }
 }
 

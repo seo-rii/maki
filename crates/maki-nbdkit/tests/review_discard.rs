@@ -181,8 +181,10 @@ fn native_nbd_negotiates_and_executes_trim() {
             .env("MAKI_DISCARD_NATIVE_CHILD", "1")
             .output()
             .unwrap();
+        // libtest exits 0 also when the filter matches no test.
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
             "native NBD child failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

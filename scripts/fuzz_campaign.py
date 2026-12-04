@@ -66,8 +66,9 @@ MAX_LEN = {
     "nbd_handshake": 70000,
     # The reader takes up to eight datagrams of up to 16 KiB each.
     "nbd_netlink": 140000,
-    # The remote witness state is at most 64 KiB long.
-    "backing_records": 70000,
+    # A rollback manifest lists at most 4096 files, and one more takes
+    # about 171,000 bytes; the remote witness state is at most 64 KiB long.
+    "backing_records": 180000,
     # A frame carries at most 64 KiB.
     "witness_rpc": 70000,
     # etcd's answer is at most 256 KiB long, the witness state in it at

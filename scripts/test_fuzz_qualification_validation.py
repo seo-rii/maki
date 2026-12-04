@@ -54,6 +54,11 @@ def rust_const(path, name):
     return eval(expression, {"__builtins__": {}})
 
 
+def manifest_entries():
+    """How many entries, and how many files, a rollback manifest may list."""
+    return rust_const("crates/maki-backing/src/rollback.rs", "MAX_ENTRIES")
+
+
 # A stand-in for a libFuzzer binary. Each invocation takes the next mode of
 # FAKE_MODES (by the order of the invocations), appends its arguments and
 # ASAN_OPTIONS to FAKE_CALLS, and prints what libFuzzer prints.
@@ -363,8 +368,14 @@ class MaxLen(unittest.TestCase):
             "nbd_netlink": 1 + rust_const("crates/maki-privileged/src/nbd_kernel/netlink.rs",
                                           "MAX_DATAGRAMS")
             * (3 + rust_const("crates/maki-privileged/src/nbd_kernel/netlink.rs", "MAX_DATAGRAM")),
-            "backing_records": 1 + rust_const("crates/maki-backing/src/remote_witness.rs",
-                                              "MAX_BYTES") + 1,
+            # A remote witness state one byte beyond its limit, and the
+            # shortest manifest with one file more than a manifest may
+            # list: each node holds its three fields (none has a default)
+            # under a key of its own.
+            "backing_records": max(
+                1 + rust_const("crates/maki-backing/src/remote_witness.rs", "MAX_BYTES") + 1,
+                1 + sum(len(str(key)) + len('"":{"len":0,"pages":{},"reserved":[]},')
+                        for key in range(manifest_entries() + 1))),
             # The selector, the frame's length and one byte beyond the limit.
             "witness_rpc": 1 + 4 + rust_const("crates/maki-witness/src/lib.rs",
                                               "MAX_FRAME_BYTES") + 1,
@@ -397,6 +408,41 @@ class MaxLen(unittest.TestCase):
         for target in set(targets()) - set(bounds):
             with self.subTest(target=target):
                 self.assertEqual(module.max_len(target), 4096)
+
+    def test_seeds_reach_both_sides_of_the_manifests_count_limit(self):
+        # A manifest lists at most MAX_ENTRIES entries and as many files.
+        limit = manifest_entries()
+        self.assertIn("pub const MANIFEST: u8 = 3;",
+                      (ROOT / "crates/maki-backing/src/fuzzing.rs").read_text())
+        directory = SEEDS / "backing_records"
+        for name, field, count in (("valid-manifest-entries-at-the-limit", "entries", limit),
+                                   ("refused-manifest-entries-beyond-the-limit", "entries",
+                                    limit + 1),
+                                   ("refused-manifest-files-beyond-the-limit", "files",
+                                    limit + 1)):
+            with self.subTest(seed=name):
+                seed = (directory / name).read_bytes()
+                self.assertEqual((seed[0] & 0x0f) % 6, 3, "a manifest's selector")
+                manifest = json.loads(seed[1:])
+                self.assertEqual(len(manifest[field]), count)
+                self.assertLessEqual(len(manifest["entries" if field == "files" else "files"]),
+                                     limit)
+
+    def test_seeds_reach_the_accepted_side_of_the_frame_and_datagram_limits(self):
+        # The refused side has seeds of its own: a frame header beyond the
+        # limit and a datagram longer than the buffer.
+        frame = rust_const("crates/maki-witness/src/lib.rs", "MAX_FRAME_BYTES")
+        seed = (SEEDS / "witness_rpc" / "valid-client-frame-at-the-limit").read_bytes()
+        self.assertEqual(seed[0] & 1, 0, "the client's selector")
+        self.assertEqual(int.from_bytes(seed[1:5], "big"), frame)
+        self.assertEqual(len(seed), 1 + 4 + frame)
+        datagram = rust_const("crates/maki-privileged/src/nbd_kernel/netlink.rs", "MAX_DATAGRAM")
+        seed = (SEEDS / "nbd_netlink" / "valid-lookup-datagram-at-the-buffer").read_bytes()
+        # The lookup, then one datagram from the kernel that fills the
+        # buffer.
+        self.assertEqual(seed[:2], b"\x00\x00")
+        self.assertEqual(int.from_bytes(seed[2:4], "little"), datagram)
+        self.assertEqual(len(seed), 1 + 3 + datagram)
 
     def test_seeds_reach_both_sides_of_etcds_size_limits(self):
         # A run starts from its seeds and keeps a longer input only if it

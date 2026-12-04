@@ -275,6 +275,46 @@ fn invalid_standard_alphabet_padding_and_trailing_bits_still_fail() {
     }
 }
 
+/// The base64 crate's error text names the offending symbol and its offset
+/// ("Invalid symbol 45, offset 4."), and the payload of a decrypt response
+/// is the unit's plaintext: a refusal carries a fixed message per cause
+/// instead, so no payload symbol or position reaches the logs.
+#[test]
+fn a_base64_decode_failure_names_its_cause_without_the_payload() {
+    let cases = [
+        // base64url symbols: `-` is 45 at offset 4, `_` is 95 at offset 9.
+        (
+            "AAAA-AAAA_A=",
+            "bad base64: a symbol outside the base64 alphabet, or misplaced padding",
+        ),
+        // `B` (66) leaves non-zero bits after the last decoded byte.
+        (
+            "AAB=",
+            "bad base64: non-zero trailing bits in the last base64 symbol",
+        ),
+        // Padding (61) where a symbol must be.
+        (
+            "A=AA",
+            "bad base64: a symbol outside the base64 alphabet, or misplaced padding",
+        ),
+    ];
+    for (encoded, expected) in cases {
+        let response = json!({"items": [{"unit": 1, "data": encoded}]});
+        let response = response::parse(&response.to_string(), 1).unwrap();
+        let message = match response::decode(&response, &[(1, &[])]) {
+            Err(CryptoError::Contract(message)) => message,
+            other => panic!("{encoded:?}: {other:?}"),
+        };
+        assert_eq!(message, expected, "{encoded:?}");
+        for leak in ["offset", "45", "95", "66", "61", "symbol 4", "4."] {
+            assert!(
+                !message.contains(leak),
+                "{encoded:?} names a payload byte or position: {message}"
+            );
+        }
+    }
+}
+
 #[test]
 fn items_beyond_the_kept_count_are_counted_and_refused() {
     let requested: [(u64, &[u8]); 2] = [(1, &[]), (2, &[])];

@@ -91,6 +91,24 @@ async fn cli_retains_size_only_reload_payload() {
     );
 }
 
+/// `cache.max_bytes` is written with a unit (`max_bytes = "256MiB"`), so the
+/// runtime option takes the same byte-size syntax and sends the byte count.
+#[tokio::test]
+async fn cli_takes_the_configuration_byte_size_syntax() {
+    for (size, bytes) in [
+        ("256MiB", 268_435_456u64),
+        ("4KiB", 4096),
+        ("4096B", 4096),
+        ("1GiB", 1 << 30),
+    ] {
+        assert_eq!(
+            reload(&["--max-bytes", size]).await,
+            json!({"max_bytes": bytes}),
+            "{size}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cli_sends_a_ttl_only_reload_without_a_size() {
     assert_eq!(reload(&["--ttl", "1s"]).await, json!({"ttl": "1s"}));
@@ -104,6 +122,10 @@ fn invalid_reload_options_are_rejected_before_loading_config() {
         vec!["--max-bytes", "4096", "--ttl", "bogus"],
         vec!["--max-bytes", "4096", "--ttl", "1s", "--ttl", "2s"],
         vec!["--max-bytes", "4096", "--tt1", "1s"],
+        vec!["--max-bytes", "256MB"],
+        vec!["--max-bytes", "MiB"],
+        vec!["--max-bytes", "-1"],
+        vec!["--max-bytes", "16777216TiB"],
         vec![],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_maki"))

@@ -69,11 +69,6 @@ impl System for GrowthSystem {
                     std::fs::write(self.root.join("dm-0/slaves/nbd3p2"), "").unwrap();
                     std::fs::write(self.root.join("nbd3p2/holders/dm-0"), "").unwrap();
                 }
-                if std::mem::take(&mut self.fail_after_extension) {
-                    return Err(identity_error(
-                        "extension completed before injected command failure",
-                    ));
-                }
             }
             PlannedStep::XfsGrowfs { .. } => {}
             _ => return Err(identity_error("unexpected growth step")),
@@ -108,14 +103,25 @@ impl System for GrowthSystem {
     fn lv_size(&self, _: &str, _: &str) -> Result<u64, ExecError> {
         Ok(self.size)
     }
-    /// The fixture's `lvextend` is the step; the scoped command's arguments
-    /// are `review_lvm_device_scope.rs`'s subject.
+    /// The fixture's `lvextend` is the step and gives the LV its size; the
+    /// `lvchange --refresh` that follows it reloads nothing more, and is
+    /// where `fail_after_extension` reports the completed change as failed.
+    /// The scoped commands' arguments are `review_lvm_device_scope.rs`'s
+    /// subject.
     fn run_scoped_lvm(
         &mut self,
         step: &PlannedStep,
         command: std::process::Command,
     ) -> Result<(), ExecError> {
-        drop(command);
+        if command.get_program() == "lvchange" {
+            self.steps.push("lvchange-refresh");
+            if std::mem::take(&mut self.fail_after_extension) {
+                return Err(identity_error(
+                    "extension completed before injected command failure",
+                ));
+            }
+            return Ok(());
+        }
         self.run_step(step, None)
     }
 }
@@ -250,7 +256,7 @@ fn already_sized_partition_lv_does_not_bypass_the_growth_topology_gate() {
 fn whole_device_pv_growth_reaches_xfs_and_preserves_the_proof() {
     let (_fixture, state, plan, record, mut system) = setup(false);
     execute_with(&plan, Some(&state), &mut system).unwrap();
-    assert_eq!(system.steps, ["lvextend", "xfs-growfs"]);
+    assert_eq!(system.steps, ["lvextend", "lvchange-refresh", "xfs-growfs"]);
     assert_eq!(system.size, 2 << 30);
     assert_eq!(state.read(&record.volume).unwrap(), Some(record.clone()));
     recover::observe_complete(&record, system.mounts().as_bytes(), &system.root).unwrap();

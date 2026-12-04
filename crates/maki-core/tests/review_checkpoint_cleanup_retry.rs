@@ -179,3 +179,65 @@ fn deleted_segments_do_not_hide_a_failed_journal_directory_barrier() {
         );
     }
 }
+
+/// Versions a published checkpoint already wrote to their slots linger in
+/// the overlay while its journal cleanup is pending. The next checkpoint
+/// with something new to apply must write only the new versions: the
+/// lingering ones' slots are the only copy recovery uses (their records
+/// are below the stored checkpoint), and rewriting them in place repeats
+/// the whole earlier checkpoint's I/O on every retry.
+#[test]
+fn a_checkpoint_after_a_failed_cleanup_rewrites_no_published_slot() {
+    let _serial = failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    init::create_volume(backing.as_ref(), block()).unwrap();
+    let options = VolumeOptions {
+        journal_segment_size: 4096,
+    };
+    let mut volume = Volume::recover(backing.process(), options.clone()).unwrap();
+    for unit in 0..8 {
+        volume
+            .write_ct(unit, &[unit as u8 + 1; 1032], true)
+            .unwrap();
+    }
+    let fault = failpoints::fail_n_times(
+        "checkpoint.dirsync",
+        1,
+        io::ErrorKind::Other,
+        "journal directory temporarily unavailable",
+    );
+    assert!(volume.checkpoint().is_err());
+    drop(fault);
+    let published = volume.checkpoint_sequence();
+    assert_eq!(published, volume.journal_appended_sequence());
+    assert_eq!(volume.overlay_len(), 8);
+    let newer = volume.write_ct(8, &[0x99; 1032], true).unwrap();
+
+    let slot_writes = Arc::new(AtomicUsize::new(0));
+    let counted = slot_writes.clone();
+    backing.set_fault_hook(Some(Arc::new(move |operation| {
+        if matches!(operation, FaultOp::WriteAt { path, .. } if path.ends_with(".dat")) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    })));
+    assert_eq!(volume.checkpoint().unwrap(), newer);
+    backing.set_fault_hook(None);
+    assert_eq!(
+        slot_writes.load(Ordering::SeqCst),
+        2,
+        "only the new version's slot (header and ciphertext) is written"
+    );
+    assert_eq!(volume.overlay_len(), 0);
+
+    drop(volume);
+    backing.crash_all_lost();
+    let recovered = Volume::recover(backing.process(), options).unwrap();
+    for unit in 0..8 {
+        assert_eq!(
+            recovered.read_ct(unit).unwrap().unwrap().1,
+            vec![unit as u8 + 1; 1032]
+        );
+    }
+    assert_eq!(recovered.read_ct(8).unwrap().unwrap().1, vec![0x99; 1032]);
+}

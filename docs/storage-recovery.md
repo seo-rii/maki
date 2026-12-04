@@ -114,9 +114,15 @@ A bounded read-only LVM `fullreport` must agree with that inventory and show
 the complete configured VG, including every PV and the configured LV. Foreign,
 missing, partial, duplicate, or ambiguous membership refuses activation.
 Overlapping PV regions are also refused, including a whole-device PV mixed
-with child PV partitions. The helper repeats the observations before invoking
-`vgchange` with an explicit candidate device list, the discovered VG UUID, and
-complete activation mode.
+with child PV partitions. A discovered VG UUID that a device-mapper device
+already on the host carries is refused too, whatever that device is named:
+LVM finds an LV's mapping by its device-mapper UUID
+(`LVM-<VG UUID><LV UUID>`), not by its name, and would take such a mapping
+over, while `--devices` hides only the other VG's metadata. Without
+`[lvm_identity]` pins nothing else ties the UUIDs to this volume: the daemon
+and its crypto provider choose every byte the NBD device serves. The helper
+repeats the observations before invoking `vgchange` with an explicit
+candidate device list, the discovered VG UUID, and complete activation mode.
 After activation it compares kernel mapping UUIDs with the discovered VG/LV
 identifiers, then captures the existing topology proof. Plan mode prints these
 conditional checks; it does not discover or certify live identities.

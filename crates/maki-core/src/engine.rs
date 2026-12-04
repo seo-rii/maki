@@ -63,7 +63,7 @@ mod metrics;
 mod unit_locks;
 mod worker;
 
-pub use canary::verify_key_canary;
+pub use canary::{check_key_canary, verify_key_canary, KeyCanaryCheck};
 pub use metrics::{EngineStats, LatencySnapshot, MonitoringSnapshot, ResourceUsage};
 
 use admission::{Admission, ReclaimTicket};

@@ -125,8 +125,18 @@ mod tests {
             command.env(super::LOG_ENV, filter);
         }
         let output = command.output().unwrap();
-        assert!(output.status.success(), "child test binary failed");
+        assert_ran(&output);
         String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    /// The child ran `child_emits_events` and it passed: libtest exits 0 also
+    /// when the filter matches no test.
+    fn assert_ran(output: &std::process::Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "child test binary failed or ran no test: {stdout}"
+        );
     }
 
     #[test]
@@ -167,7 +177,8 @@ mod tests {
     fn events_nobody_reads_are_dropped_without_a_panic() {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let status = Command::new(std::env::current_exe().unwrap())
+        // Only stderr is the dead stream: libtest reports on stdout.
+        let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "logging::tests::child_emits_events",
@@ -177,11 +188,10 @@ mod tests {
             .env(CHILD_ENV, "1")
             .env_remove(super::LOG_ENV)
             .env("RUST_BACKTRACE", "0")
-            .stdout(std::process::Stdio::null())
             .stderr(writer)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "the child failed on its first event");
+        assert_ran(&output);
     }
 
     #[test]

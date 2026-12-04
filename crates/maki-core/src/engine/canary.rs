@@ -34,6 +34,29 @@ pub async fn verify_key_canary(
     context: &CryptoContext,
     provider_has_integrity: bool,
 ) -> Result<(), AttachError> {
+    check_key_canary(volume, provider, context, provider_has_integrity)
+        .await
+        .map(|_| ())
+}
+
+/// What [`check_key_canary`] did with the volume's key canary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCanaryCheck {
+    /// The volume had a canary, and the provider decrypted it.
+    Verified,
+    /// The volume had none: the provider's key was bound to it now.
+    Established,
+}
+
+/// [`verify_key_canary`], which also says whether the canary was verified
+/// or established by this call: an attach that checks several endpoints in
+/// turn names the one whose key it bound when a later one disagrees.
+pub async fn check_key_canary(
+    volume: Arc<Volume>,
+    provider: &CheckedProvider,
+    context: &CryptoContext,
+    provider_has_integrity: bool,
+) -> Result<KeyCanaryCheck, AttachError> {
     let superblock = volume.superblock().clone();
     let unit_size = superblock.geometry.crypto_unit_size as usize;
     let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
@@ -77,7 +100,7 @@ pub async fn verify_key_canary(
         // this canary to reopen after a power loss (BUG-085). Keep this
         // after the identity/plaintext checks so a wrong key cannot publish.
         persist_key_canary(volume, canary).await?;
-        return Ok(());
+        return Ok(KeyCanaryCheck::Verified);
     }
 
     if !volume.is_pristine() {
@@ -153,7 +176,8 @@ pub async fn verify_key_canary(
         unit_index: CANARY_UNIT_INDEX,
         ciphertext: ct.data,
     };
-    persist_key_canary(volume, record).await
+    persist_key_canary(volume, record).await?;
+    Ok(KeyCanaryCheck::Established)
 }
 
 /// Retain the volume lock with the blocking operation even if its async

@@ -261,8 +261,23 @@ If inspection shows a current descriptor after an uncertain activation, use
 the ordinary exact-current takeover/recovery procedure and preserve its
 manifest. Enrollment recovery never clears it. If inner volume initialization
 itself stopped after outer activation, this command does not automatically
-complete or reset that initialized backing; inspect its existing volume
-evidence before choosing an explicit recovery procedure.
+complete or reset that initialized backing, and neither does `maki volume
+create`, which refuses an authority with a current descriptor. A kill, a
+power loss or a single witness request that fails while the volume is
+initialized gets there: each backing operation of the initialization asks
+the authority again, and one inspection that times out fails the command.
+When the authority's current generation, authenticated against its
+descriptor, holds nothing but what a creation writes before its superblock
+(the rule of [local creation](#local-configuration-and-creation)), the
+daemon, `maki check` and `maki volume inspect` refuse it with `no valid
+superblock: this volume's creation did not complete`, and attach says so
+before it claims a writer. A volume that was ever attached holds a
+superblock copy and is never reported so. Nothing was acknowledged; to start
+over, initialize a new authority with a new storage identity (set it as
+`storage_identity` where the configuration names one), empty the backing
+root and run `maki volume create` again. For any other current generation
+without a superblock, inspect its existing volume evidence before choosing
+an explicit recovery procedure.
 
 ## Local configuration and creation
 
@@ -642,8 +657,15 @@ witnesses, conflicting writers, file/directory durability separation, stale open
 handles, full-capacity recovery, FUA, concurrent checkpoint/write, v3 discard and
 rewrite, cached/overlay read checks, and failed arena/manifest/witness commits.
 Witness fault injection covers temporary write, sync, rename and directory sync.
-These are local functional and injected-failure results, not physical power-cut
-or production deployment evidence.
+In the executable crash model, which hosts the backing and the witness on two
+simulated machines, a volume workload (FUA and plain writes, FLUSH,
+checkpoints, discards and the checkpoints that reclaim them) is cut before
+each backing operation of either machine and ended as a restart or a simulated
+power loss with torn writes, and several power-loss and restart cycles run on
+one pair; each time the pair must open against its witness and recover every
+acknowledged write (`review_rollback_power_loss.rs`).
+These are local functional, injected-failure and simulated power-loss results,
+not physical power-cut or production deployment evidence.
 
 A deleted file's reservation is released once its namespace deletion is
 durable and its final handle closed: reclamation commits the pruned manifest

@@ -41,19 +41,21 @@ MANUAL_PAGES = ("maki", "maki-attach", "maki-check")
 # (e_machine, ELF class, byte order). The builders refuse an artifact that
 # does not match the requested architecture (R4-007: an x86-64 file used
 # to become a "valid" arm64 package). The RPM builder maps its architecture
-# names to these.
+# names to these. Only 64-bit architectures: a 32-bit glibc target's off_t
+# cannot address a volume file past 2 GiB, and the crates refuse to compile
+# for one (maki-backing and maki-privileged).
 ELF_ARCHITECTURES = {
     "amd64": (0x3E, 64, "little"),
     "arm64": (0xB7, 64, "little"),
-    "i386": (0x03, 32, "little"),
-    "armhf": (0x28, 32, "little"),
-    "armel": (0x28, 32, "little"),
     "ppc64el": (0x15, 64, "little"),
     "s390x": (0x16, 64, "big"),
     "riscv64": (0xF3, 64, "little"),
     "mips64el": (0x08, 64, "little"),
     "loong64": (0x102, 64, "little"),
 }
+# Debian's 32-bit release architectures, refused with that reason rather
+# than as unknown.
+DEBIAN_32_BIT_ARCHITECTURES = ("i386", "armhf", "armel")
 ELF_MACHINE_NAMES = {
     0x03: "x86 (i386)",
     0x08: "MIPS",
@@ -73,8 +75,6 @@ DF_1_PIE = 0x08000000
 EF_PPC64_ABI = 0x3
 EF_RISCV_FLOAT_ABI_MASK, EF_RISCV_FLOAT_ABI_DOUBLE = 0x6, 0x4
 EF_LARCH_ABI_MODIFIER_MASK, EF_LARCH_ABI_DOUBLE_FLOAT = 0x7, 0x3
-EF_ARM_EABIMASK, EF_ARM_EABI_VER5 = 0xFF000000, 0x05000000
-EF_ARM_ABI_FLOAT_SOFT, EF_ARM_ABI_FLOAT_HARD = 0x200, 0x400
 
 # Removal refuses while any volume is attached (R4-003, R5-015): the helper
 # the lifecycle needs for cleanup is part of the package, so removing it
@@ -286,20 +286,6 @@ def validate_release_files(release_dir, architecture, label):
             fail(f"{source_name} must use the double-float LP64D ABI for {label}")
         if architecture == "ppc64el" and e_flags & EF_PPC64_ABI not in (0, 2):
             fail(f"{source_name} must be ABI-neutral or use ELFv2 for {label}")
-        if architecture in ("armel", "armhf"):
-            # Both Debian ports use ARM EABI5, but their floating-point
-            # procedure-call standards differ despite identical ELF identity.
-            if e_flags & EF_ARM_EABIMASK != EF_ARM_EABI_VER5:
-                fail(f"{source_name} must use ARM EABI version 5 for {label}")
-            float_flags = e_flags & (EF_ARM_ABI_FLOAT_SOFT | EF_ARM_ABI_FLOAT_HARD)
-            if float_flags == EF_ARM_ABI_FLOAT_SOFT | EF_ARM_ABI_FLOAT_HARD:
-                fail(f"{source_name} has conflicting ARM float ABI flags")
-            # AAELF32 specifies the base (soft-float) PCS when both flags are clear.
-            hard_float = bool(float_flags & EF_ARM_ABI_FLOAT_HARD)
-            if hard_float != (architecture == "armhf"):
-                actual_abi = "hard-float" if hard_float else "soft-float"
-                fail(f"{source_name} uses the ARM {actual_abi} ABI but the "
-                     f"package architecture is {label}")
         entry_point, interpreter, pie = inspect_loader(path, file_class, file_endian, architecture)
         if source_name in SHARED_OBJECTS:
             if e_type != ET_DYN:

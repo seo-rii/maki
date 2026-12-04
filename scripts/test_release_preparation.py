@@ -43,6 +43,8 @@ class ReleasePreparationTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("config", "user.name", "Release fixture")
+        # A developer's commit.gpgSign must not sign (or prompt for) fixture commits.
+        self.git("config", "commit.gpgsign", "false")
         self.git("add", ".")
         self.git("commit", "-qm", "test: candidate source fixture")
         self.commit = self.git("rev-parse", "HEAD")
