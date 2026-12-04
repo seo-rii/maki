@@ -17,7 +17,7 @@ use maki_format::journal::{
     JournalRecord, RecordHeader, ScanOutcome, DURABLE_MARK_SIZE, MAX_PAYLOAD, RECORD_HEADER_SIZE,
     SEGMENT_HEADER_SIZE,
 };
-use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock};
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
@@ -614,7 +614,7 @@ fn followup_superblock_store_raw_generation_probe_is_also_bounded() {
     };
     let mut current = VolumeSuperblock {
         superblock: sb(),
-        metadata_version: SUPERBLOCK_VERSION_V2,
+        metadata_envelope: MetadataEnvelope::V2,
     };
     AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B)
         .store(&spy, &mut current)

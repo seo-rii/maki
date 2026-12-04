@@ -8,10 +8,7 @@ use crate::checkpoint::CheckpointState;
 use crate::durable_proof::DurableProofStore;
 use crate::error::FormatError;
 use crate::layout;
-use crate::superblock::{
-    load_volume_superblock, Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2,
-    SUPERBLOCK_VERSION_V3,
-};
+use crate::superblock::{load_volume_superblock, MetadataEnvelope, Superblock, VolumeSuperblock};
 
 /// Why [`create_in_rollback_backing`] failed.
 #[derive(Debug, thiserror::Error)]
@@ -226,7 +223,7 @@ pub fn create_volume(
     backing: &dyn Backing,
     superblock: Superblock,
 ) -> Result<Superblock, FormatError> {
-    create_volume_with_metadata_version(backing, superblock, SUPERBLOCK_VERSION_V2)
+    create_volume_with_envelope(backing, superblock, MetadataEnvelope::V2)
 }
 
 /// Create a new volume whose v3 envelope opts into per-shard discard metadata.
@@ -234,18 +231,18 @@ pub fn create_volume_with_discard(
     backing: &dyn Backing,
     superblock: Superblock,
 ) -> Result<Superblock, FormatError> {
-    create_volume_with_metadata_version(backing, superblock, SUPERBLOCK_VERSION_V3)
+    create_volume_with_envelope(backing, superblock, MetadataEnvelope::V3)
 }
 
-fn create_volume_with_metadata_version(
+fn create_volume_with_envelope(
     backing: &dyn Backing,
     mut superblock: Superblock,
-    metadata_version: u32,
+    metadata_envelope: MetadataEnvelope,
 ) -> Result<Superblock, FormatError> {
     // Library callers can supply a model directly, including its derived
     // geometry. Check the exact envelope with the reader before touching the
     // backing, so every successful initialization yields a readable volume.
-    Superblock::decode(&superblock.encode_metadata_version(metadata_version)?)?;
+    Superblock::decode(&superblock.encode_envelope(metadata_envelope)?)?;
     // The reader accepts every shard count the catalog can hold, so an
     // existing volume still opens; a new one must fit its open shards
     // within the descriptor limit.
@@ -400,7 +397,7 @@ fn create_volume_with_metadata_version(
     let sb_ab = AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B);
     let mut envelope = VolumeSuperblock {
         superblock,
-        metadata_version,
+        metadata_envelope,
     };
     {
         use crate::ab::AbRecord;

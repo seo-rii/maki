@@ -14,7 +14,7 @@ use maki_format::catalog::ShardCatalog;
 use maki_format::checkpoint::CheckpointState;
 use maki_format::durable_proof::DurableProof;
 use maki_format::geometry::Geometry;
-use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
 use rand::{rngs::StdRng, SeedableRng};
@@ -99,7 +99,7 @@ fn retry_preserves_the_durable_copy_for_every_metadata_type() {
                     format_version: 1,
                     created_unix: 0,
                 },
-                metadata_version: SUPERBLOCK_VERSION_V2,
+                metadata_envelope: MetadataEnvelope::V2,
             },
             restart,
         );
@@ -199,7 +199,7 @@ fn torn_retry_after_restart_keeps_an_acknowledged_copy_of_every_metadata_type() 
                     format_version: 1,
                     created_unix: 0,
                 },
-                metadata_version: SUPERBLOCK_VERSION_V2,
+                metadata_envelope: MetadataEnvelope::V2,
             },
             sides,
         ));

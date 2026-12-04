@@ -1253,6 +1253,108 @@ impl Backing for CrashableBacking {
     }
 }
 
+/// The steps of a crash sweep, which ends one command before each backing
+/// operation it performs on the machines it spans and judges what is left.
+///
+/// A sweep counts the operations of an undisturbed run
+/// ([`sweep::count_operations`]), then, for each cut, runs the command on fresh
+/// machines (with tearing, the command on [`CrashableBacking::process`]
+/// views) while [`sweep::fail_operations`] fails the operations the cut selects:
+/// every one from the cut on for a process death ([`sweep::process_died`], or
+/// [`sweep::no_space`] for a process that gives up on ENOSPC), the cut alone for
+/// one failed operation. It then clears the hooks ([`sweep::heal`]) and, for a
+/// power loss, ends the machines with [`sweep::power_loss`]. A change to how the
+/// model counts or ends a run belongs here, not in each sweep.
+pub mod sweep {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    use super::CrashableBacking;
+
+    /// How many backing operations `run` performs on `machines`, counted
+    /// together in the order they reach any of them. No hook is left
+    /// installed.
+    pub fn count_operations(machines: &[&CrashableBacking], run: impl FnOnce()) -> usize {
+        let count = Arc::new(AtomicUsize::new(0));
+        for machine in machines {
+            let seen = count.clone();
+            machine.set_fault_hook(Some(Arc::new(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                None
+            })));
+        }
+        run();
+        heal(machines);
+        count.load(Ordering::SeqCst)
+    }
+
+    /// Fail, with `error()`, every backing operation of `machines` whose
+    /// index `fails` selects, counted together from 0 as in
+    /// [`count_operations`].
+    pub fn fail_operations(
+        machines: &[&CrashableBacking],
+        fails: impl Fn(usize) -> bool + Send + Sync + 'static,
+        error: fn() -> io::Error,
+    ) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let fails = Arc::new(fails);
+        for machine in machines {
+            let (count, fails) = (count.clone(), fails.clone());
+            machine.set_fault_hook(Some(Arc::new(move |_| {
+                fails(count.fetch_add(1, Ordering::SeqCst)).then(error)
+            })));
+        }
+    }
+
+    /// The process dies before operation `cut`: it and every later one fail.
+    pub fn die_at(machines: &[&CrashableBacking], cut: usize) {
+        fail_operations(machines, move |index| index >= cut, process_died);
+    }
+
+    /// Remove the hooks of `machines`.
+    pub fn heal(machines: &[&CrashableBacking]) {
+        for machine in machines {
+            machine.set_fault_hook(None);
+        }
+    }
+
+    /// The error of an operation the process did not live to perform.
+    pub fn process_died() -> io::Error {
+        io::Error::other("process died")
+    }
+
+    /// ENOSPC, as the kernel reports it.
+    pub fn no_space() -> io::Error {
+        // ENOSPC is 28 on Linux and the BSDs, macOS included.
+        if cfg!(unix) {
+            io::Error::from_raw_os_error(28)
+        } else {
+            io::Error::new(io::ErrorKind::StorageFull, "injected: no space left")
+        }
+    }
+
+    /// One power loss of all `machines`. Seed 0 loses every volatile
+    /// operation of each ([`CrashableBacking::crash_all_lost`]); any other
+    /// seed keeps any subset of them, torn on a machine with tearing, from
+    /// one generator seeded with `seed` that the machines use in turn.
+    pub fn power_loss(machines: &[&CrashableBacking], seed: u64) {
+        if seed == 0 {
+            for machine in machines {
+                machine.crash_all_lost();
+            }
+        } else {
+            let mut rng = StdRng::seed_from_u64(seed);
+            for machine in machines {
+                machine.crash(&mut rng);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,7 +1495,7 @@ mod tests {
         file.write_at(16, &[2; 16]).unwrap();
         drop(file);
         let address = durable_address(&backing, "f");
-        backing.crash(&mut rand_chacha::ChaCha8Rng::seed_from_u64(7));
+        backing.crash(&mut rand::rngs::StdRng::seed_from_u64(7));
         assert_eq!(durable_address(&backing, "f"), address);
 
         let file = backing.open("f", false).unwrap();

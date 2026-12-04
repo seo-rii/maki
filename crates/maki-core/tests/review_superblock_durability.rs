@@ -15,7 +15,7 @@
 //! copy a later recovery needs; read-only inspection must not write at all.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rand::rngs::StdRng;
@@ -30,7 +30,7 @@ use maki_format::geometry::Geometry;
 use maki_format::init;
 use maki_format::layout;
 use maki_format::superblock::{load_volume_superblock, Superblock, VolumeSuperblock};
-use maki_test_support::crash_backing::FaultOp;
+use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::CrashableBacking;
 
 const CT: usize = 544;
@@ -68,23 +68,12 @@ fn recover(backing: &Arc<CrashableBacking>) -> Result<Volume, String> {
 
 /// The process dies at operation `cut`: it and every later operation fail.
 fn die_at(backing: &CrashableBacking, cut: usize) {
-    let seen = Arc::new(AtomicUsize::new(0));
-    backing.set_fault_hook(Some(Arc::new(move |_op: &FaultOp<'_>| {
-        (seen.fetch_add(1, Ordering::SeqCst) >= cut).then(|| io::Error::other("process died"))
-    })));
+    sweep::die_at(&[backing], cut);
 }
 
 /// The number of backing operations `run` performs.
 fn operations(backing: &CrashableBacking, run: impl FnOnce()) -> usize {
-    let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
-    backing.set_fault_hook(Some(Arc::new(move |_op: &FaultOp<'_>| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        None
-    })));
-    run();
-    backing.set_fault_hook(None);
-    seen.load(Ordering::SeqCst)
+    sweep::count_operations(&[backing], run)
 }
 
 /// Fail (writeback EIO) the first operation `fails` selects; CrashableBacking

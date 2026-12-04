@@ -9,9 +9,8 @@
 //! model ends each step before each of its backing operations as a process
 //! death, as a power loss and as a single failed operation.
 use super::*;
-use crate::rollback::review_restore::crash_backing::{CrashableBacking, FaultOp};
-use rand::{rngs::StdRng, SeedableRng};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::rollback::review_restore::crash_backing::{sweep, CrashableBacking, FaultOp};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ID: [u8; 16] = [7; 16];
 
@@ -21,24 +20,12 @@ fn machine() -> CrashableBacking {
 
 /// Fail the backing operations whose index `fails` selects, as ENOSPC.
 fn inject(machine: &CrashableBacking, fails: impl Fn(usize) -> bool + Send + Sync + 'static) {
-    let count = AtomicUsize::new(0);
-    machine.set_fault_hook(Some(Arc::new(move |_| {
-        fails(count.fetch_add(1, Ordering::SeqCst))
-            .then(|| io::Error::from_raw_os_error(libc::ENOSPC))
-    })));
+    sweep::fail_operations(&[machine], fails, sweep::no_space);
 }
 
 /// How many backing operations `run` performs undisturbed.
 fn operations(machine: &CrashableBacking, run: impl FnOnce()) -> usize {
-    let count = Arc::new(AtomicUsize::new(0));
-    let seen = count.clone();
-    machine.set_fault_hook(Some(Arc::new(move |_| {
-        seen.fetch_add(1, Ordering::SeqCst);
-        None
-    })));
-    run();
-    machine.set_fault_hook(None);
-    count.load(Ordering::SeqCst)
+    sweep::count_operations(&[machine], run)
 }
 
 /// `maki-witness init`, in its own process.
@@ -77,11 +64,7 @@ fn claim(store: &mut StateStore) -> Request {
 fn power_loss(machine: &CrashableBacking, seed: u64) {
     // Seed 0 loses everything volatile; the others keep any subset of it,
     // with torn writes.
-    if seed == 0 {
-        machine.crash_all_lost();
-    } else {
-        machine.crash(&mut StdRng::seed_from_u64(seed));
-    }
+    sweep::power_loss(&[machine], seed);
 }
 
 fn serves_the_initial_record(machine: &CrashableBacking, context: &str) {

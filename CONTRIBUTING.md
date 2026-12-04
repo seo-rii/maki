@@ -81,7 +81,11 @@ Rules the test infrastructure imposes:
 - Crash tests use `CrashableBacking::with_tearing`, distinguish a restart
   (`drop` + `recover`, page cache survives) from a power loss (`crash*`), and
   start each process of the code under test on `backing.process()`, which a
-  power loss kills.
+  power loss kills. A sweep that ends a command before each of its backing
+  operations counts, cuts and ends it with the helpers of
+  `maki_test_support::crash_backing::sweep` (maki-backing's own tests reach
+  them through the file they include by path) rather than with hooks of its
+  own.
 - A test that must hold back or fail a file operation wraps its backing in
   `maki_test_support::intercept::InterceptBacking`, which forwards every
   trait method, rather than a forwarding wrapper of its own, which silently

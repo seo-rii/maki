@@ -13,10 +13,6 @@
 //! does, so only they show that each prerequisite is durable before the
 //! superblock *exists*, not merely before the next root sync.
 
-use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-
 use maki_backing::Backing;
 use maki_format::ab::AbStore;
 use maki_format::catalog::ShardCatalog;
@@ -26,8 +22,7 @@ use maki_format::geometry::Geometry;
 use maki_format::init::{create_volume, create_volume_with_discard};
 use maki_format::layout;
 use maki_format::superblock::{load_volume_superblock, Superblock};
-use maki_test_support::crash_backing::{CrashableBacking, FaultOp};
-use rand::{rngs::StdRng, SeedableRng};
+use maki_test_support::crash_backing::{sweep, CrashableBacking};
 
 fn superblock() -> Superblock {
     Superblock {
@@ -51,28 +46,15 @@ fn create(backing: &dyn Backing, discard: bool) -> Result<Superblock, String> {
     result.map_err(|error| error.to_string())
 }
 
-/// The process dies at operation `cut`: it and every later operation fail.
-fn die_at(backing: &CrashableBacking, cut: usize) {
-    let seen = Arc::new(AtomicUsize::new(0));
-    backing.set_fault_hook(Some(Arc::new(move |_op: &FaultOp<'_>| {
-        (seen.fetch_add(1, Ordering::SeqCst) >= cut).then(|| io::Error::other("process died"))
-    })));
-}
-
 fn machine() -> CrashableBacking {
     CrashableBacking::new().with_tearing(512)
 }
 
 fn operations_in_a_clean_create(discard: bool) -> usize {
     let backing = machine();
-    let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
-    backing.set_fault_hook(Some(Arc::new(move |_op: &FaultOp<'_>| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        None
-    })));
-    create(backing.process().as_ref(), discard).unwrap();
-    seen.load(Ordering::SeqCst)
+    sweep::count_operations(&[&backing], || {
+        create(backing.process().as_ref(), discard).unwrap();
+    })
 }
 
 /// Everything attach requires of an initialized volume.
@@ -117,14 +99,12 @@ fn a_crash_during_creation_never_publishes_a_superblock_without_its_volume() {
         for cut in 0..=total {
             for ending in endings() {
                 let backing = machine();
-                die_at(&backing, cut);
+                sweep::die_at(&[&backing], cut);
                 let created = create(backing.process().as_ref(), discard);
                 assert_eq!(created.is_ok(), cut == total, "cut {cut}: {created:?}");
-                backing.set_fault_hook(None);
-                match ending {
-                    None => {}
-                    Some(0) => backing.crash_all_lost(),
-                    Some(seed) => backing.crash(&mut StdRng::seed_from_u64(seed)),
+                sweep::heal(&[&backing]);
+                if let Some(seed) = ending {
+                    sweep::power_loss(&[&backing], seed);
                 }
 
                 let view = backing.process();

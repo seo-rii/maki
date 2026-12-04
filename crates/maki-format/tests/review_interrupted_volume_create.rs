@@ -21,8 +21,6 @@
 #![cfg(target_os = "linux")]
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 use maki_backing::{Backing, RollbackBacking};
 use maki_format::checker::check_volume;
@@ -30,8 +28,8 @@ use maki_format::geometry::Geometry;
 use maki_format::init::{create_in_rollback_backing, RollbackCreateError};
 use maki_format::layout;
 use maki_format::superblock::{load_volume_superblock, Superblock};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::CrashableBacking;
-use rand::{rngs::StdRng, SeedableRng};
 
 const PAGE: u64 = 4096;
 const CAPACITY: u64 = 64 * PAGE;
@@ -62,23 +60,18 @@ fn machines() -> Machines {
 }
 
 impl Machines {
+    fn both(&self) -> [&CrashableBacking; 2] {
+        [&self.root, &self.witness]
+    }
+
     /// Fail the backing operations of either machine whose index `fails`
     /// selects, as ENOSPC.
     fn inject(&self, fails: impl Fn(usize) -> bool + Send + Sync + 'static) {
-        let count = Arc::new(AtomicUsize::new(0));
-        let fails = Arc::new(fails);
-        for machine in [&self.root, &self.witness] {
-            let (count, fails) = (count.clone(), fails.clone());
-            machine.set_fault_hook(Some(Arc::new(move |_| {
-                fails(count.fetch_add(1, Ordering::SeqCst))
-                    .then(|| io::Error::new(io::ErrorKind::StorageFull, "injected"))
-            })));
-        }
+        sweep::fail_operations(&self.both(), fails, sweep::no_space);
     }
 
     fn heal(&self) {
-        self.root.set_fault_hook(None);
-        self.witness.set_fault_hook(None);
+        sweep::heal(&self.both());
     }
 
     /// `maki volume create`, in its own process, for `capacity`.
@@ -120,14 +113,7 @@ impl Machines {
     }
 
     fn power_loss(&self, seed: u64) {
-        if seed == 0 {
-            self.root.crash_all_lost();
-            self.witness.crash_all_lost();
-        } else {
-            let mut rng = StdRng::seed_from_u64(seed);
-            self.root.crash(&mut rng);
-            self.witness.crash(&mut rng);
-        }
+        sweep::power_loss(&self.both(), seed);
     }
 
     fn lists(&self) -> (Vec<String>, Vec<String>) {
@@ -141,16 +127,9 @@ impl Machines {
 /// How many backing operations an undisturbed command performs.
 fn operations() -> usize {
     let machines = machines();
-    let count = Arc::new(AtomicUsize::new(0));
-    for machine in [&machines.root, &machines.witness] {
-        let seen = count.clone();
-        machine.set_fault_hook(Some(Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            None
-        })));
-    }
-    machines.create().unwrap();
-    count.load(Ordering::SeqCst)
+    sweep::count_operations(&machines.both(), || {
+        machines.create().unwrap();
+    })
 }
 
 /// An acknowledged write, as the first attach makes one.
@@ -308,16 +287,9 @@ fn a_creation_whose_operation_failed_can_be_run_again() {
 
 /// How many backing operations the continuation of `stopped` performs.
 fn continuation_operations(stopped: &Machines) -> usize {
-    let count = Arc::new(AtomicUsize::new(0));
-    for machine in [&stopped.root, &stopped.witness] {
-        let seen = count.clone();
-        machine.set_fault_hook(Some(Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            None
-        })));
-    }
-    stopped.create().unwrap();
-    count.load(Ordering::SeqCst)
+    sweep::count_operations(&stopped.both(), || {
+        stopped.create().unwrap();
+    })
 }
 
 /// A continued creation is itself interrupted, at every operation: the
@@ -406,16 +378,7 @@ fn an_acknowledged_volume_is_never_created_over_whatever_cuts_its_commits() {
         let machines = machines();
         machines.create().unwrap();
         let (volume, _) = machines.volume().unwrap();
-        let count = Arc::new(AtomicUsize::new(0));
-        for machine in [&machines.root, &machines.witness] {
-            let seen = count.clone();
-            machine.set_fault_hook(Some(Arc::new(move |_| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                None
-            })));
-        }
-        commit(&volume);
-        count.load(Ordering::SeqCst)
+        sweep::count_operations(&machines.both(), || commit(&volume))
     };
     for cut in 0..=later {
         for seed in [None, Some(0), Some(cut as u64 + 1)] {

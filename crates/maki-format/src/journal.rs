@@ -21,7 +21,7 @@
 //! This module provides the record and segment codecs, the record header
 //! decoder both scanners share ([`RecordHeader`]), the durable mark and,
 //! behind the `reference-scanner` feature, an in-memory scanner used by
-//! tests, fuzzing and differential checks: [`scan_segment_bounded`]
+//! tests, fuzzing and differential checks: `scan_segment_bounded`
 //! classifies against a known durable prefix. Recovery does not use it. It
 //! streams segments through its own scanner (`maki-core`'s
 //! `recovery::scan`), takes the durable prefix from the durable proof and

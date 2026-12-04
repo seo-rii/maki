@@ -34,10 +34,7 @@ use maki_format::journal::{
     ScanOutcome, SegmentHeader, DURABLE_MARK_SIZE, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
 };
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
-use maki_format::superblock::{
-    Superblock, VolumeSuperblock, SUPERBLOCK_SIZE, SUPERBLOCK_VERSION, SUPERBLOCK_VERSION_V2,
-    SUPERBLOCK_VERSION_V3,
-};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock, SUPERBLOCK_SIZE};
 
 /// Compare an encoded record with its hand-assembled `layout` (the image
 /// without the trailing CRC-32) and with its frozen value.
@@ -390,14 +387,14 @@ fn superblock_envelope_v2_and_v3_golden_vectors_frozen() {
     let model = superblock();
     assert_eq!(model.geometry.slot_size, 6144);
 
-    for (metadata_version, envelope, frozen) in [
+    for (metadata_envelope, envelope, frozen) in [
         (
-            SUPERBLOCK_VERSION_V2,
+            MetadataEnvelope::V2,
             2,
             include!("golden/superblock_v2.crc"),
         ),
         (
-            SUPERBLOCK_VERSION_V3,
+            MetadataEnvelope::V3,
             3,
             include!("golden/superblock_v3.crc"),
         ),
@@ -405,7 +402,7 @@ fn superblock_envelope_v2_and_v3_golden_vectors_frozen() {
         let what = format!("superblock envelope v{envelope}");
         let volume = VolumeSuperblock {
             superblock: model.clone(),
-            metadata_version,
+            metadata_envelope,
         };
         let layout = superblock_layout(envelope);
         let bytes = volume.encode();
@@ -423,7 +420,7 @@ fn superblock_envelope_v2_and_v3_golden_vectors_frozen() {
     let v1 = model.encode();
     assert_eq!(v1[..SUPERBLOCK_SIZE - 4], superblock_layout(1));
     let volume = VolumeSuperblock::decode(&v1).unwrap();
-    assert_eq!(volume.metadata_version, SUPERBLOCK_VERSION);
+    assert_eq!(volume.metadata_envelope, MetadataEnvelope::LegacyV1);
     assert_eq!(volume.superblock, model);
 }
 

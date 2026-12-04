@@ -61,7 +61,7 @@ use maki_format::catalog::ShardCatalog;
 use maki_format::geometry::Geometry;
 use maki_format::layout;
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
-use maki_format::superblock::{load_volume_superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V3};
+use maki_format::superblock::{load_volume_superblock, VolumeSuperblock};
 
 use crate::error::CoreError;
 use crate::fp;
@@ -615,7 +615,7 @@ impl SlotStore {
         progress: &crate::progress::RecoveryProgress<'_>,
     ) -> Result<Self, CoreError> {
         let geometry = envelope.superblock.geometry.clone();
-        let discard_enabled = envelope.metadata_version == SUPERBLOCK_VERSION_V3;
+        let discard_enabled = envelope.metadata_envelope.has_discard_maps();
         let catalog_ab = catalog_store(&geometry);
         let mut catalog = catalog_ab
             .load::<ShardCatalog>(backing.as_ref())?

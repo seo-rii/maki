@@ -6,9 +6,7 @@
 //! creation after each of their backing operations as a process death, as
 //! a power loss of both, and as a single failed operation.
 use super::*;
-use crate::rollback::review_restore::crash_backing::CrashableBacking;
-use rand::{rngs::StdRng, SeedableRng};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::rollback::review_restore::crash_backing::{sweep, CrashableBacking};
 
 const CAPACITY: u64 = 16 * PAGE;
 
@@ -25,23 +23,18 @@ fn machines() -> Machines {
 }
 
 impl Machines {
+    fn both(&self) -> [&CrashableBacking; 2] {
+        [&self.root, &self.witness]
+    }
+
     /// Fail the backing operations of either machine whose index `fails`
     /// selects, as ENOSPC.
     fn inject(&self, fails: impl Fn(usize) -> bool + Send + Sync + 'static) {
-        let count = Arc::new(AtomicUsize::new(0));
-        let fails = Arc::new(fails);
-        for machine in [&self.root, &self.witness] {
-            let (count, fails) = (count.clone(), fails.clone());
-            machine.set_fault_hook(Some(Arc::new(move |_| {
-                fails(count.fetch_add(1, Ordering::SeqCst))
-                    .then(|| io::Error::from_raw_os_error(libc::ENOSPC))
-            })));
-        }
+        sweep::fail_operations(&self.both(), fails, sweep::no_space);
     }
 
     fn heal(&self) {
-        self.root.set_fault_hook(None);
-        self.witness.set_fault_hook(None);
+        sweep::heal(&self.both());
     }
 
     /// `volume create`, in its own process.
@@ -55,30 +48,14 @@ impl Machines {
     }
 
     fn power_loss(&self, seed: u64) {
-        if seed == 0 {
-            self.root.crash_all_lost();
-            self.witness.crash_all_lost();
-        } else {
-            let mut rng = StdRng::seed_from_u64(seed);
-            self.root.crash(&mut rng);
-            self.witness.crash(&mut rng);
-        }
+        sweep::power_loss(&self.both(), seed);
     }
 }
 
 /// How many backing operations an undisturbed creation performs.
 fn operations() -> usize {
     let machines = machines();
-    let count = Arc::new(AtomicUsize::new(0));
-    for machine in [&machines.root, &machines.witness] {
-        let seen = count.clone();
-        machine.set_fault_hook(Some(Arc::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-            None
-        })));
-    }
-    drop(machines.create().unwrap());
-    count.load(Ordering::SeqCst)
+    sweep::count_operations(&machines.both(), || drop(machines.create().unwrap()))
 }
 
 /// The witness anchor as `open` reads it, without taking the witness lock.

@@ -18,9 +18,7 @@ use crate::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B}
 use crate::durable_proof::DurableProofStore;
 use crate::error::FormatError;
 use crate::layout;
-use crate::superblock::{
-    load_volume_superblock_with_fallback, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
-};
+use crate::superblock::load_volume_superblock_with_fallback;
 
 #[derive(Debug, Default)]
 pub struct CheckReport {
@@ -144,10 +142,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         ));
     }
     let superblock = envelope.superblock;
-    if matches!(
-        envelope.metadata_version,
-        SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-    ) {
+    if envelope.metadata_envelope.requires_durable_proof() {
         match DurableProofStore::load(backing, superblock.volume_uuid) {
             Ok(proof) => report.info.push(format!(
                 "required durable proof: sequence {}",
@@ -256,7 +251,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             true,
             &mut report,
         )?;
-        if envelope.metadata_version == SUPERBLOCK_VERSION_V3 {
+        if envelope.metadata_envelope.has_discard_maps() {
             check_discard_map(backing, shard, geometry.units_per_shard(), &mut report)?;
         }
 
@@ -314,7 +309,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             }
             let allocation_ok =
                 check_allocation_map(backing, idx, geometry.units_per_shard(), false, &mut report)?;
-            let discard_ok = envelope.metadata_version != SUPERBLOCK_VERSION_V3
+            let discard_ok = !envelope.metadata_envelope.has_discard_maps()
                 || check_discard_map(backing, idx, geometry.units_per_shard(), &mut report)?;
             format!(
                 "shard data file {name} (index {idx}) is not in the catalog; {}",

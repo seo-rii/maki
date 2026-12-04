@@ -7,7 +7,7 @@
 //! backing operations as a process death, as a power loss and as a single
 //! failed operation.
 use super::*;
-use crate::rollback::review_restore::crash_backing::CrashableBacking;
+use crate::rollback::review_restore::crash_backing::{sweep, CrashableBacking};
 use rand::{rngs::StdRng, SeedableRng};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,11 +17,7 @@ fn machine() -> CrashableBacking {
 
 /// Fail the backing operations whose index `fails` selects, as ENOSPC.
 fn inject(machine: &CrashableBacking, fails: impl Fn(usize) -> bool + Send + Sync + 'static) {
-    let count = AtomicUsize::new(0);
-    machine.set_fault_hook(Some(Arc::new(move |_| {
-        fails(count.fetch_add(1, Ordering::SeqCst))
-            .then(|| io::Error::from_raw_os_error(libc::ENOSPC))
-    })));
+    sweep::fail_operations(&[machine], fails, sweep::no_space);
 }
 
 /// One creation attempt in its own process, as far as the marker: both root
@@ -40,14 +36,7 @@ fn operations() -> usize {
 
 fn operations_of(attempt: fn(&CrashableBacking) -> io::Result<()>) -> usize {
     let machine = machine();
-    let count = Arc::new(AtomicUsize::new(0));
-    let seen = count.clone();
-    machine.set_fault_hook(Some(Arc::new(move |_| {
-        seen.fetch_add(1, Ordering::SeqCst);
-        None
-    })));
-    attempt(&machine).unwrap();
-    count.load(Ordering::SeqCst)
+    sweep::count_operations(&[&machine], || attempt(&machine).unwrap())
 }
 
 /// Whether enrollment recovery accepts the root's marker.
@@ -125,11 +114,7 @@ fn a_creation_cut_by_a_power_loss_at_any_operation_can_be_continued() {
             machine.set_fault_hook(None);
             // Seed 0 loses everything volatile; the others keep any subset
             // of it, with torn writes.
-            if seed == 0 {
-                machine.crash_all_lost();
-            } else {
-                machine.crash(&mut StdRng::seed_from_u64(seed));
-            }
+            sweep::power_loss(&[&machine], seed);
             complete(
                 &machine,
                 &format!("power loss before operation {cut}, seed {seed}"),
@@ -256,11 +241,7 @@ fn a_creation_cut_by_a_power_loss_at_any_operation_of_its_binding_can_be_continu
             inject(&machine, move |index| index >= cut);
             let _ = attempt_binding(&machine);
             machine.set_fault_hook(None);
-            if seed == 0 {
-                machine.crash_all_lost();
-            } else {
-                machine.crash(&mut StdRng::seed_from_u64(seed));
-            }
+            sweep::power_loss(&[&machine], seed);
             complete_binding(
                 &machine,
                 &format!("power loss before operation {cut}, seed {seed}"),
@@ -577,14 +558,7 @@ fn a_binding_left_without_a_marker_is_continued_by_creation_from_any_cut() {
 
         let operations = {
             let machine = binding_without_marker(name, true);
-            let count = Arc::new(AtomicUsize::new(0));
-            let seen = count.clone();
-            machine.set_fault_hook(Some(Arc::new(move |_| {
-                seen.fetch_add(1, Ordering::SeqCst);
-                None
-            })));
-            attempt_binding(&machine).unwrap();
-            count.load(Ordering::SeqCst)
+            sweep::count_operations(&[&machine], || attempt_binding(&machine).unwrap())
         };
         for cut in 0..=operations {
             // Killed, then nothing, everything or any part of what was not

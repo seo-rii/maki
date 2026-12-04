@@ -4,7 +4,7 @@ use maki_backing::{Backing, MemBacking};
 use maki_backing::{BackingFile, VolumeLock};
 use maki_format::ab::AbStore;
 use maki_format::geometry::Geometry;
-use maki_format::superblock::{load_volume_superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2};
+use maki_format::superblock::{load_volume_superblock, MetadataEnvelope, VolumeSuperblock};
 use maki_format::superblock::{Superblock, SUPERBLOCK_SIZE};
 use maki_format::{layout, FormatError};
 use std::io;
@@ -45,14 +45,44 @@ fn manually_encoded_v2_envelope_preserves_the_superblock_model() {
     );
 }
 
+/// Golden vector: the v1 superblock encoding is frozen. If this test fails,
+/// you broke on-disk compatibility.
 #[test]
 fn legacy_superblock_encoding_remains_the_frozen_v1_vector() {
     let bytes = superblock().encode();
     assert_eq!(bytes.len(), SUPERBLOCK_SIZE);
     assert_eq!(&bytes[..8], b"MAKISB01");
     assert_eq!(&bytes[8..12], &1u32.to_le_bytes());
+    // The CRC of the image without its trailing self-CRC: crc32(data ‖
+    // crc32_le(data)) is the same residue for any data, so hashing the
+    // whole self-checksummed image would freeze nothing.
     let frozen_crc: u32 = include!("golden/superblock_v1.crc");
     assert_eq!(crc32fast::hash(&bytes[..SUPERBLOCK_SIZE - 4]), frozen_crc);
+}
+
+/// Each stored number this binary supports names one envelope and back, and
+/// the policies follow the envelope: v2 and v3 require the durable proof,
+/// only v3 keeps discard maps. Any other number is no envelope at all.
+#[test]
+fn envelope_numbers_and_policies() {
+    for (version, envelope, durable_proof, discard_maps) in [
+        (1, MetadataEnvelope::LegacyV1, false, false),
+        (2, MetadataEnvelope::V2, true, false),
+        (3, MetadataEnvelope::V3, true, true),
+    ] {
+        assert_eq!(MetadataEnvelope::from_version(version), Some(envelope));
+        assert_eq!(envelope.version(), version);
+        assert_eq!(envelope.to_string(), version.to_string());
+        assert_eq!(
+            envelope.requires_durable_proof(),
+            durable_proof,
+            "{envelope:?}"
+        );
+        assert_eq!(envelope.has_discard_maps(), discard_maps, "{envelope:?}");
+    }
+    for version in [0, 4, 12, u32::MAX] {
+        assert_eq!(MetadataEnvelope::from_version(version), None);
+    }
 }
 
 fn write_copy(backing: &dyn Backing, path: &str, value: &Superblock, version: u32) {
@@ -159,7 +189,7 @@ fn ab_store_refuses_unreadable_superblocks_before_updating_either_copy() {
     let store = AbStore::new(layout::SUPERBLOCK_A, layout::SUPERBLOCK_B);
     let mut good = VolumeSuperblock {
         superblock: superblock(),
-        metadata_version: SUPERBLOCK_VERSION_V2,
+        metadata_envelope: MetadataEnvelope::V2,
     };
     store.store(&backing, &mut good).unwrap();
     let generation = good.superblock.generation;
@@ -169,10 +199,6 @@ fn ab_store_refuses_unreadable_superblocks_before_updating_either_copy() {
     assert_eq!(bad.superblock.generation, generation);
     bad = good.clone();
     bad.superblock.format_version = 8;
-    assert!(store.store(&backing, &mut bad).is_err());
-    assert_eq!(bad.superblock.generation, generation);
-    bad = good.clone();
-    bad.metadata_version = 12;
     assert!(store.store(&backing, &mut bad).is_err());
     assert_eq!(bad.superblock.generation, generation);
     assert_eq!(
@@ -185,11 +211,11 @@ fn ab_store_refuses_unreadable_superblocks_before_updating_either_copy() {
 
 #[test]
 fn explicit_envelopes_roundtrip_through_ab_storage_without_changing_crypto_context() {
-    for metadata_version in [1, SUPERBLOCK_VERSION_V2] {
+    for metadata_envelope in [MetadataEnvelope::LegacyV1, MetadataEnvelope::V2] {
         let backing = MemBacking::new();
         let mut record = VolumeSuperblock {
             superblock: superblock(),
-            metadata_version,
+            metadata_envelope,
         };
         let v1 = record.superblock.encode();
         let encoded = record.encode();
@@ -232,7 +258,7 @@ fn old_v1_reader_gate_rejects_the_new_envelope() {
     assert_eq!(legacy_v1_decoder(&value.encode()).unwrap(), value);
     let bytes = VolumeSuperblock {
         superblock: value,
-        metadata_version: SUPERBLOCK_VERSION_V2,
+        metadata_envelope: MetadataEnvelope::V2,
     }
     .encode();
     assert!(matches!(
@@ -251,7 +277,7 @@ fn valid_highest_generation_wins_and_identical_ties_are_allowed() {
         value.generation = gb;
         write_copy(&backing, layout::SUPERBLOCK_B, &value, 2);
         let loaded = load_volume_superblock(&backing).unwrap();
-        assert_eq!(loaded.metadata_version, 2);
+        assert_eq!(loaded.metadata_envelope, MetadataEnvelope::V2);
         assert_eq!(loaded.superblock.generation, ga.max(gb));
     }
 }
@@ -298,7 +324,10 @@ fn torn_copies_can_fall_back_but_are_never_repaired_by_loading() {
                 file.set_len(bytes.len() as u64).unwrap();
                 file.write_at(0, &bytes).unwrap();
                 assert_eq!(
-                    load_volume_superblock(&backing).unwrap().metadata_version,
+                    load_volume_superblock(&backing)
+                        .unwrap()
+                        .metadata_envelope
+                        .version(),
                     version
                 );
                 let mut after = vec![0; bytes.len()];
@@ -433,8 +462,8 @@ fn hard_open_length_and_read_errors_are_not_invalid_copies() {
             assert_eq!(
                 load_volume_superblock(&faulty(side, fault))
                     .unwrap()
-                    .metadata_version,
-                2
+                    .metadata_envelope,
+                MetadataEnvelope::V2
             );
         }
     }
@@ -453,8 +482,8 @@ fn wrong_sized_superblock_reads_are_bounded_to_the_version_header() {
         ] {
             let backing = faulty(side, Fault::ReportLength(length));
             assert_eq!(
-                load_volume_superblock(&backing).unwrap().metadata_version,
-                2
+                load_volume_superblock(&backing).unwrap().metadata_envelope,
+                MetadataEnvelope::V2
             );
             assert_eq!(
                 backing.reads.load(Ordering::SeqCst),
@@ -480,8 +509,8 @@ fn future_size_header_read_errors_preserve_io_classification() {
                 Fault::ReportLengthRead(length, io::ErrorKind::UnexpectedEof),
             );
             assert_eq!(
-                load_volume_superblock(&backing).unwrap().metadata_version,
-                2
+                load_volume_superblock(&backing).unwrap().metadata_envelope,
+                MetadataEnvelope::V2
             );
             assert_eq!(backing.reads.load(Ordering::SeqCst), 12);
         }
