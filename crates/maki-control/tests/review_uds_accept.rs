@@ -1,7 +1,8 @@
 //! O-04, in its own binary: the test lowers the process-wide descriptor
-//! limit, which must not race the other control-socket tests.
+//! limit, which must not race the other control-socket tests. Linux only,
+//! like its one test: it counts descriptors in `/proc/self/fd`.
 
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 #[path = "support/short_dir.rs"]
 mod short_dir;
