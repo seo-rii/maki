@@ -4,12 +4,14 @@
 //! engine (inline and background checkpoints firing constantly) while a
 //! chaos task injects provider faults, then crashes the backing and
 //! recovers. Reads must never return a torn unit or a stamp that was never
-//! issued. Each writer keeps a `ReferenceBlockModel` of its own units: once
-//! the writers are quiescent the live view, and after the crash recovery,
-//! must obey it, so recovery returns every FUA/flush-acknowledged stamp or a
-//! newer acknowledged one. A failed write may show in the live view only
-//! while no newer write to its unit is acknowledged, and after a crash only
-//! while no newer write is durable.
+//! issued, nor zeros or an older stamp once a newer write to the unit was
+//! acknowledged before the read began. Each writer keeps a
+//! `ReferenceBlockModel` of its own units: once the writers are quiescent
+//! the live view, and after the crash recovery, must obey it, so recovery
+//! returns every FUA/flush-acknowledged stamp or a newer acknowledged one.
+//! A failed write may show in the live view only while no newer write to
+//! its unit is acknowledged, and after a crash only while no newer write is
+//! durable.
 //!
 //! Suite 2 sweeps the persistence failpoints through the *engine*
 //! (admission, background worker, degraded state) instead of the bare
@@ -160,6 +162,13 @@ fn tolerated(e: &CoreError) -> bool {
 /// writers: while a write is in flight a read may show it or not.
 type Issued = Arc<Mutex<BTreeMap<u64, BTreeSet<u16>>>>;
 
+/// The newest acknowledged stamp of each unit. A unit has one writer, whose
+/// stamps share its nibble and grow with its rounds, so a later write has
+/// the larger stamp; a read that begins after an acknowledgement must
+/// return that stamp or a later one (a failed write may have applied, but
+/// only ever with a newer stamp), never zeros or an older one.
+type Acked = Arc<Mutex<BTreeMap<u64, u16>>>;
+
 /// A unit's content, checked not to be torn.
 async fn read_raw(engine: &Engine, unit: u64) -> Result<Vec<u8>, CoreError> {
     let buf = engine.read(unit * UNIT as u64, UNIT as usize).await?;
@@ -195,6 +204,7 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     let fake = provider();
     let engine = attach(&backing, fake.clone()).await;
     let issued: Issued = Arc::new(Mutex::new(BTreeMap::new()));
+    let acked: Acked = Arc::new(Mutex::new(BTreeMap::new()));
 
     let stop = Arc::new(AtomicBool::new(false));
     let chaos = {
@@ -224,6 +234,7 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     for w in 0..WRITERS {
         let engine = engine.clone();
         let issued = issued.clone();
+        let acked = acked.clone();
         writers.push(tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(0xA0 + w);
             let base = w * UNITS_PER_WRITER;
@@ -243,7 +254,13 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
                 let data = stamp_bytes(s, n as usize);
                 let result = engine.write(unit * UNIT as u64, &data, fua).await;
                 match &result {
-                    Ok(()) => ok += 1,
+                    Ok(()) => {
+                        ok += 1;
+                        let mut acked = acked.lock().unwrap();
+                        for u in unit..unit + n {
+                            acked.insert(u, s);
+                        }
+                    }
                     Err(e) => {
                         assert!(tolerated(e), "writer {w}: unexpected error {e}");
                         failed += 1;
@@ -280,13 +297,19 @@ async fn concurrent_engine_stress_with_faults_checkpoints_and_crash() {
     for r in 0..2u64 {
         let engine = engine.clone();
         let issued = issued.clone();
+        let acked = acked.clone();
         let done = writers_done.clone();
         readers.push(tokio::spawn(async move {
             let mut rng = StdRng::seed_from_u64(0xB0 + r);
             let mut reads = 0u32;
             while !done.load(Ordering::SeqCst) {
                 let unit = rng.random_range(0..UNITS);
+                let acked_before = acked.lock().unwrap().get(&unit).copied();
                 match read_unit(&engine, unit).await {
+                    Ok(s) if acked_before.is_some_and(|a| s < a) => panic!(
+                        "unit {unit}: read {s:#06x} after {:#06x} was acknowledged",
+                        acked_before.unwrap()
+                    ),
                     Ok(0) => {}
                     Ok(s) => {
                         let issued = issued
