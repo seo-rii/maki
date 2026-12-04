@@ -70,7 +70,10 @@ pub async fn read_buffered_line<R: AsyncBufRead + Unpin>(
 }
 
 /// Read one frame from an arbitrary stream without consuming the next
-/// frame's bytes. Persistent sessions should use [`read_buffered_line`].
+/// frame's bytes. To stop exactly at the newline it reads one byte per read
+/// call (N payload bytes and the newline cost N + 1 reads), so it suits a
+/// single exchange on an otherwise unread stream; persistent sessions and
+/// clients should keep a buffered reader and use [`read_buffered_line`].
 pub async fn read_line<R: AsyncRead + Unpin>(rd: &mut R) -> Result<Vec<u8>, ProtocolError> {
     read_buffered_line(&mut BufReader::with_capacity(1, rd)).await
 }
@@ -116,6 +119,9 @@ pub(crate) fn serialize_line(value: &impl Serialize) -> Result<Vec<u8>, Protocol
     }
 }
 
+/// Read one response frame without consuming the next frame's bytes. Like
+/// [`read_line`], it reads one byte per read call; a client that keeps its
+/// connection should use [`read_buffered_response`] on a buffered reader.
 pub async fn read_response<R: AsyncRead + Unpin>(rd: &mut R) -> Result<Value, ProtocolError> {
     let line = read_line(rd).await?;
     Ok(serde_json::from_slice(&line)?)
