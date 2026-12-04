@@ -156,7 +156,14 @@ cgroup-v2 group of the test process's own in one mounted hierarchy, which the
 runner VMs give every process. In a container's namespace root, or on a v1 or
 hybrid hierarchy, it checks that admission refuses that view, says it skipped
 the comparison and passes, unless that is set; the container jobs leave it
-unset. Native startup uses disposable files and Unix sockets; it
+unset. The workspace build unifies maki-nbdkit's dev-dependency feature
+`fake-provider` into the `maki` binary, so the test that `maki volume
+resume-enrollment` refuses a provider the build cannot construct
+(`remote_admin.rs`) says it skipped there and passes. The Linux `pr` job
+therefore runs `cargo test --locked -p maki --test remote_admin` once more,
+which builds `maki` with the feature set a release has, with
+`MAKI_TEST_REQUIRE_RELEASE_FEATURES=1`, which fails that test instead of
+skipping it. Native startup uses disposable files and Unix sockets; it
 does not attach a kernel NBD device or mount a filesystem. On developer hosts
 without nbdkit, native cases explicitly report that they were skipped; such a
 run is not native execution evidence.
