@@ -805,6 +805,207 @@ impl Drop for PendingIdentityPem {
     }
 }
 
+// ------------------------------------------- specification from configuration
+
+/// One operation's specification from its validated `[crypto.http.<op>]`
+/// section: resolved headers (credentials loaded through `keys`), request
+/// body and response mappings, method, path and query.
+fn op_spec(
+    operation: &str,
+    op_cfg: &maki_format::config::HttpOpConfig,
+    keys: &dyn maki_crypto_local::keysource::KeySource,
+) -> Result<OpSpec, CryptoError> {
+    // Resolved first and owned by `PendingHeaders`, so a later mapping
+    // error erases them.
+    let mut headers = resolve_headers(op_cfg, keys)?;
+    let body = body_spec(operation, op_cfg)?;
+    let response = response_spec(op_cfg)?;
+    Ok(OpSpec {
+        method: op_cfg.method.to_ascii_uppercase(),
+        path: op_cfg.path.clone(),
+        headers: headers.take(),
+        query: op_cfg
+            .query
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        body,
+        response,
+    })
+}
+
+/// Every configured header of an operation with its value resolved. A
+/// value that is not a valid HTTP header value is refused by name only:
+/// never echo a value that may be a credential.
+fn resolve_headers(
+    op_cfg: &maki_format::config::HttpOpConfig,
+    keys: &dyn maki_crypto_local::keysource::KeySource,
+) -> Result<PendingHeaders, CryptoError> {
+    let mut headers = PendingHeaders::default();
+    for (name, value) in &op_cfg.headers {
+        let mut resolved = resolve_header_value(value, keys)?;
+        if !is_valid_http_header_value(&resolved) {
+            return Err(fatal(format!(
+                "header {name:?} resolves to an invalid HTTP header value \
+                 (control character?)"
+            )));
+        }
+        headers
+            .0
+            .push((name.clone(), std::mem::take(&mut *resolved)));
+    }
+    Ok(headers)
+}
+
+/// A header value: a literal as written, or a credential loaded through
+/// `keys`, trimmed and substituted for each `{}` of its `format` template.
+fn resolve_header_value(
+    value: &maki_format::config::HeaderValue,
+    keys: &dyn maki_crypto_local::keysource::KeySource,
+) -> Result<Zeroizing<String>, CryptoError> {
+    use maki_format::config::HeaderValue;
+    let cred = match value {
+        HeaderValue::Literal(v) => return Ok(Zeroizing::new(v.clone())),
+        HeaderValue::Credential(cred) => cred,
+    };
+    let secret = keys.load_text(&cred.name)?;
+    let text = std::str::from_utf8(secret.expose())
+        .map_err(|_| fatal("credential is not valid UTF-8"))?
+        .trim();
+    let length = match &cred.format {
+        Some(template) => {
+            let replacements = template.matches("{}").count();
+            replacements
+                .checked_mul(text.len())
+                .and_then(|bytes| bytes.checked_add(template.len() - replacements * 2))
+                .ok_or_else(|| fatal("formatted credential is too large"))?
+        }
+        None => text.len(),
+    };
+    // Own erasure before copying any credential bytes. Reserve the final
+    // size so appending a suffix or another placeholder cannot release an
+    // earlier allocation containing the secret.
+    let mut resolved = Zeroizing::new(String::new());
+    resolved
+        .try_reserve_exact(length)
+        .map_err(|_| fatal("formatted credential is too large"))?;
+    match &cred.format {
+        Some(template) => {
+            for (index, part) in template.split("{}").enumerate() {
+                if index != 0 {
+                    resolved.push_str(text);
+                }
+                resolved.push_str(part);
+            }
+        }
+        None => resolved.push_str(text),
+    }
+    Ok(resolved)
+}
+
+/// The request body of an operation: raw, or the JSON mapping parsed by
+/// the parser validation uses, so sources, encodings and pointers are
+/// refused here exactly as there.
+fn body_spec(
+    operation: &str,
+    op_cfg: &maki_format::config::HttpOpConfig,
+) -> Result<BodySpec, CryptoError> {
+    let body_cfg = match &op_cfg.body {
+        Some(body_cfg) if body_cfg.body_type != "raw" => body_cfg,
+        _ => return Ok(BodySpec::Raw),
+    };
+    let mapping = body_cfg
+        .request_mapping(operation)
+        .map_err(|e| fatal(e.to_string()))?;
+    let convert = |fields: Vec<(String, HttpFieldSource)>| {
+        fields
+            .into_iter()
+            .map(|(pointer, source)| (pointer, FieldSource::from(source)))
+            .collect()
+    };
+    Ok(BodySpec::Json {
+        fields: convert(mapping.fields),
+        items_path: mapping.items_path,
+        item_fields: convert(mapping.item_fields),
+    })
+}
+
+/// The response mapping of an operation: a raw body, or JSON with the
+/// configured paths and payload encoding (base64 by default).
+fn response_spec(op_cfg: &maki_format::config::HttpOpConfig) -> Result<RespSpec, CryptoError> {
+    Ok(
+        match op_cfg
+            .response
+            .as_ref()
+            .filter(|r| r.response_type != "raw")
+        {
+            None => RespSpec {
+                kind: RespKind::Raw,
+                data_path: None,
+                encoding: PayloadEncoding::Base64,
+                items_path: None,
+                item_index_path: None,
+            },
+            Some(r) => RespSpec {
+                kind: RespKind::Json,
+                data_path: r.data_path.clone(),
+                encoding: PayloadEncoding::parse(r.encoding.as_deref().unwrap_or("base64"))?,
+                items_path: r.items_path.clone(),
+                item_index_path: r.item_index_path.clone(),
+            },
+        },
+    )
+}
+
+/// The TLS material of `[crypto.http.tls]`: every file that cannot be read
+/// and every unsupported setting refuses the provider (see `from_config`).
+fn tls_spec(
+    tls: &maki_format::config::TlsConfig,
+    keys: &dyn maki_crypto_local::keysource::KeySource,
+) -> Result<TlsSpec, CryptoError> {
+    if let Some(name) = &tls.server_name {
+        return Err(fatal(format!(
+            "[crypto.http.tls] server_name {name:?} is not supported; \
+             put the certificate's name in the endpoint url"
+        )));
+    }
+    let ca_pem = match &tls.ca_file {
+        Some(path) => Some(read_tls_file("http", "ca_file", path, false)?),
+        None => None,
+    };
+    let identity_pem = match &tls.client_cert_file {
+        Some(path) => {
+            // Without client_key the file is a combined identity PEM and
+            // holds the private key itself.
+            let combined = tls.client_key.is_none();
+            let mut pem =
+                PendingIdentityPem(read_tls_file("http", "client_cert_file", path, combined)?);
+            if let Some(key) = &tls.client_key {
+                // Private key from its credential source, appended to the
+                // certificate PEM for the client identity.
+                let secret = keys.load_text(&key.name)?;
+                if !pem.0.ends_with(b"\n") {
+                    pem.0.push(b'\n');
+                }
+                pem.0.extend_from_slice(secret.expose());
+            }
+            Some(pem.take())
+        }
+        None => {
+            if tls.client_key.is_some() {
+                return Err(fatal(
+                    "[crypto.http.tls] client_key requires client_cert_file",
+                ));
+            }
+            None
+        }
+    };
+    Ok(TlsSpec {
+        ca_pem,
+        identity_pem,
+    })
+}
+
 /// Classify a transport error (SPEC §31), marking one raised before any
 /// byte of the request was written as not sent.
 fn classify_transport(e: reqwest::Error) -> CryptoError {
@@ -1459,8 +1660,6 @@ impl HttpCryptoProvider {
         endpoint_url: &str,
         keys: &dyn maki_crypto_local::keysource::KeySource,
     ) -> Result<Self, CryptoError> {
-        use maki_format::config::HeaderValue;
-
         let http = config
             .crypto
             .http
@@ -1479,121 +1678,8 @@ impl HttpCryptoProvider {
                 .map_err(|e| fatal(e.to_string()))?;
         }
 
-        let build_op = |operation: &str,
-                        op_cfg: &maki_format::config::HttpOpConfig|
-         -> Result<OpSpec, CryptoError> {
-            let mut headers = PendingHeaders::default();
-            for (name, value) in &op_cfg.headers {
-                let mut resolved = match value {
-                    HeaderValue::Literal(v) => Zeroizing::new(v.clone()),
-                    HeaderValue::Credential(cred) => {
-                        let secret = keys.load_text(&cred.name)?;
-                        let text = std::str::from_utf8(secret.expose())
-                            .map_err(|_| fatal("credential is not valid UTF-8"))?
-                            .trim();
-                        let length = match &cred.format {
-                            Some(template) => {
-                                let replacements = template.matches("{}").count();
-                                replacements
-                                    .checked_mul(text.len())
-                                    .and_then(|bytes| {
-                                        bytes.checked_add(template.len() - replacements * 2)
-                                    })
-                                    .ok_or_else(|| fatal("formatted credential is too large"))?
-                            }
-                            None => text.len(),
-                        };
-                        // Own erasure before copying any credential bytes. Reserve
-                        // the final size so appending a suffix or another placeholder
-                        // cannot release an earlier allocation containing the secret.
-                        let mut resolved = Zeroizing::new(String::new());
-                        resolved
-                            .try_reserve_exact(length)
-                            .map_err(|_| fatal("formatted credential is too large"))?;
-                        match &cred.format {
-                            Some(template) => {
-                                for (index, part) in template.split("{}").enumerate() {
-                                    if index != 0 {
-                                        resolved.push_str(text);
-                                    }
-                                    resolved.push_str(part);
-                                }
-                            }
-                            None => resolved.push_str(text),
-                        }
-                        resolved
-                    }
-                };
-                // Likewise an invalid value; never echo a value that may be
-                // a credential.
-                if !is_valid_http_header_value(&resolved) {
-                    return Err(fatal(format!(
-                        "header {name:?} resolves to an invalid HTTP header value \
-                         (control character?)"
-                    )));
-                }
-                headers
-                    .0
-                    .push((name.clone(), std::mem::take(&mut *resolved)));
-            }
-            let body = match &op_cfg.body {
-                None => BodySpec::Raw,
-                Some(body_cfg) if body_cfg.body_type == "raw" => BodySpec::Raw,
-                Some(body_cfg) => {
-                    // The parser validation uses: sources, encodings and
-                    // pointers are refused here exactly as there.
-                    let mapping = body_cfg
-                        .request_mapping(operation)
-                        .map_err(|e| fatal(e.to_string()))?;
-                    let convert = |fields: Vec<(String, HttpFieldSource)>| {
-                        fields
-                            .into_iter()
-                            .map(|(pointer, source)| (pointer, FieldSource::from(source)))
-                            .collect()
-                    };
-                    BodySpec::Json {
-                        fields: convert(mapping.fields),
-                        items_path: mapping.items_path,
-                        item_fields: convert(mapping.item_fields),
-                    }
-                }
-            };
-            let response = match op_cfg
-                .response
-                .as_ref()
-                .filter(|r| r.response_type != "raw")
-            {
-                None => RespSpec {
-                    kind: RespKind::Raw,
-                    data_path: None,
-                    encoding: PayloadEncoding::Base64,
-                    items_path: None,
-                    item_index_path: None,
-                },
-                Some(r) => RespSpec {
-                    kind: RespKind::Json,
-                    data_path: r.data_path.clone(),
-                    encoding: PayloadEncoding::parse(r.encoding.as_deref().unwrap_or("base64"))?,
-                    items_path: r.items_path.clone(),
-                    item_index_path: r.item_index_path.clone(),
-                },
-            };
-            Ok(OpSpec {
-                method: op_cfg.method.to_ascii_uppercase(),
-                path: op_cfg.path.clone(),
-                headers: headers.take(),
-                query: op_cfg
-                    .query
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                body,
-                response,
-            })
-        };
-
-        let encrypt = build_op("encrypt", encrypt_cfg)?;
-        let decrypt = build_op("decrypt", decrypt_cfg)?;
+        let encrypt = op_spec("encrypt", encrypt_cfg, keys)?;
+        let decrypt = op_spec("decrypt", decrypt_cfg, keys)?;
 
         let caps_cfg = &config.crypto.capabilities;
         let capability = |s: &str| match s {
@@ -1621,56 +1707,11 @@ impl HttpCryptoProvider {
         // TLS material is fail-closed (review M-015): an unreadable CA or
         // client certificate refuses attach instead of silently falling
         // back to default trust or no client identity.
-        let tls = match http.tls.as_ref() {
-            None => None,
-            Some(t) => {
-                if let Some(name) = &t.server_name {
-                    return Err(fatal(format!(
-                        "[crypto.http.tls] server_name {name:?} is not supported; \
-                         put the certificate's name in the endpoint url"
-                    )));
-                }
-                let ca_pem = match &t.ca_file {
-                    Some(path) => Some(read_tls_file("http", "ca_file", path, false)?),
-                    None => None,
-                };
-                let identity_pem = match &t.client_cert_file {
-                    Some(path) => {
-                        // Without client_key the file is a combined identity
-                        // PEM and holds the private key itself.
-                        let combined = t.client_key.is_none();
-                        let mut pem = PendingIdentityPem(read_tls_file(
-                            "http",
-                            "client_cert_file",
-                            path,
-                            combined,
-                        )?);
-                        if let Some(key) = &t.client_key {
-                            // Private key from its credential source, appended
-                            // to the certificate PEM for the client identity.
-                            let secret = keys.load_text(&key.name)?;
-                            if !pem.0.ends_with(b"\n") {
-                                pem.0.push(b'\n');
-                            }
-                            pem.0.extend_from_slice(secret.expose());
-                        }
-                        Some(pem.take())
-                    }
-                    None => {
-                        if t.client_key.is_some() {
-                            return Err(fatal(
-                                "[crypto.http.tls] client_key requires client_cert_file",
-                            ));
-                        }
-                        None
-                    }
-                };
-                Some(TlsSpec {
-                    ca_pem,
-                    identity_pem,
-                })
-            }
-        };
+        let tls = http
+            .tls
+            .as_ref()
+            .map(|tls| tls_spec(tls, keys))
+            .transpose()?;
 
         Self::new(HttpProviderSpec {
             base_url: endpoint_url.to_string(),
