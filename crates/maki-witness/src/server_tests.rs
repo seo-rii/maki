@@ -557,22 +557,21 @@ fn a_throttle_lets_one_line_through_per_interval_and_counts_the_rest() {
 #[test]
 fn the_handler_receives_the_connection_deadline() {
     let fixture = Fixture::new();
-    let timeout = fixture.server.timeout;
-    let seen = Arc::new(Mutex::new(None));
-    let record = seen.clone();
-    let handler: Arc<Handler> = Arc::new(move |_, _, deadline| {
-        *record.lock().unwrap() = Some((Instant::now(), deadline));
-        Ok(serde_json::Value::from("answer"))
-    });
-    let started = Instant::now();
-    let (answer, _) = serve_inline(fixture, 1, handler, |client| {
-        client.call::<_, serde_json::Value>(&inspect_request())
-    });
-    answer.unwrap();
-    let (called, deadline) = seen.lock().unwrap().take().expect("handler was called");
-    // Accepted after the client started and before the handler ran.
-    assert!(deadline >= started + timeout);
-    assert!(deadline <= called + timeout);
+    let client = fixture.client.clone();
+    let caller =
+        std::thread::spawn(move || client.call::<_, serde_json::Value>(&inspect_request()));
+    let (socket, _) = fixture.listener.accept().unwrap();
+    // A connection with only part of its budget left after admission.
+    // Giving the handler a fresh full timeout would produce a different Instant.
+    let deadline = Instant::now() + fixture.server.timeout / 2;
+    fixture
+        .server
+        .handle_until(socket, deadline, &move |_, _, passed| {
+            assert_eq!(passed, deadline);
+            Ok(serde_json::Value::from("answer"))
+        })
+        .unwrap();
+    assert_eq!(caller.join().unwrap().unwrap(), "answer");
 }
 
 /// The local authority waits for its state lock without a deadline (a

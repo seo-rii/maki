@@ -366,7 +366,7 @@ A standalone client configuration selects one frontend:
 ```toml
 address = "192.0.2.10:9443"
 server_name = "witness.example.net"
-timeout_ms = 5000
+timeout_ms = 7000
 
 [tls]
 ca_file = "/etc/maki-witness/server-ca.pem"
@@ -436,7 +436,7 @@ capacity = "128MiB"
 addresses = ["192.0.2.10:9443", "192.0.2.11:9443", "192.0.2.12:9443"]
 storage_identity = "01234567-89ab-cdef-0123-456789abcdef"
 server_name = "witness.example.net"
-timeout_ms = 5000
+timeout_ms = 7000
 ca_file = "/etc/maki/witness/server-ca.pem"
 client_cert_file = "/etc/maki/witness/writer.cert.pem"
 client_key_file = "/etc/maki/witness/writer.key.pem"
@@ -810,8 +810,9 @@ local filesystem operation cannot be forcibly cancelled by the socket
 deadline, but workers remain bounded and clients time out. Order the
 timeouts so that each layer finishes before the one that waits for it: the
 etcd timeout below the server's, which leaves the rest for admission, TLS and
-the wait for a worker, and a client's `timeout_ms` no lower than the
-server's, since the client's deadline starts before it connects.
+the wait for a worker. Give the client additional time to connect and
+receive the reply (7000 ms in the examples, with a 5000 ms server
+timeout). Failover attempts share the client's remaining budget.
 
 TLS/protocol failures are logged without request payloads or peer-provided
 error text (see [Server log](#server-log)).
