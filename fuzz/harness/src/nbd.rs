@@ -397,9 +397,14 @@ pub fn helper_reports(data: &[u8]) -> bool {
 /// proof and observations, LVM preflight's candidates and mapping check,
 /// the displaced-record check and the connection attributes
 /// (`maki_privileged::exec::fuzzing::sysfs`, which describes the input).
-/// An input is accepted when the reader accepts what it observed.
+/// Each input's tree is built in a directory of its own
+/// ([`crate::sysfs_trees`]); an empty input, which selects no reader, makes
+/// none. An input is accepted when the reader accepts what it observed.
 pub fn helper_sysfs(data: &[u8]) -> bool {
-    maki_privileged::exec::fuzzing::sysfs(data)
+    if data.is_empty() {
+        return false;
+    }
+    crate::sysfs_trees::in_tree(|tree| maki_privileged::exec::fuzzing::sysfs(data, tree))
 }
 
 /// The committed seeds of `helper_reports`.

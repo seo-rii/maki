@@ -813,8 +813,9 @@ own below the temporary directory (`maki-fuzz-sysfs-trees-<pid>-…`), on
 which the process holds an exclusive `flock` while it runs, and removes the
 tree when the reader is done with it: when the reader's frame unwinds (the
 replay) and, under libFuzzer, whose panic hook aborts the process on a
-failed assertion, in a panic hook of the target's own that runs first. A
-normal exit (libFuzzer's at its time limit) removes the directory. A
+failed assertion, in a panic hook of the harness's own that runs first
+(`fuzz/harness/src/sysfs_trees.rs`). A normal exit (libFuzzer's at its time
+limit) removes the directory. A
 process that ends otherwise (libFuzzer ends one at a timeout or the memory
 limit with `_exit`; an abort; a kill) leaves its directory, with at most
 the tree of the input it was reading, and the next process that builds a
