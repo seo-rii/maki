@@ -1,5 +1,10 @@
-//! Shard catalog (SPEC §22): the durable set of shards that exist.
-//! A shard absent from the catalog reads as unwritten zeros.
+//! Shard catalog (SPEC §22): the durable set of shards a commit has
+//! published. It is an accelerator, not the authority: the loaded copy can
+//! be an older generation that does not list the newest shard, so at open a
+//! shard it does not name is adopted from its data file or found by its
+//! allocation map (a map that lists a slot without a data file refuses
+//! attach). A shard it does not name that has neither a data file nor a map
+//! that lists a slot is unwritten and reads as zeros.
 
 use std::collections::BTreeSet;
 
