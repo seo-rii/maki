@@ -1111,6 +1111,7 @@ name = "maki-fuzz-harness"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "libc",
  "maki-backing",
  "maki-core",
  "maki-crypto-grpc",
@@ -1119,6 +1120,8 @@ dependencies = [
  "maki-format",
  "maki-privileged",
  "maki-witness",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
