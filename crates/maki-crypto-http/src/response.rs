@@ -180,10 +180,79 @@ impl Value {
     }
 }
 
-/// Parse one value, keeping what `self.0` selects.
-struct Select<'s>(&'s Selection);
+/// Guarded string storage that values and keys replaced by a later
+/// occurrence of their member gave back during one parse, erased, by
+/// capacity.
+///
+/// A response can repeat a selected member as often as `max_response_bytes`
+/// allows, and only the last occurrence counts. Every fresh guarded
+/// allocation is a page lock (an `mlock`, and usually a `munlock` at
+/// release, under one process-wide lock), so a kept string or key is
+/// written into a spare allocation that holds it before a new one is made.
+/// A new allocation is made only for a string longer than every spare one,
+/// so the allocations of one parse stay few, and each still comes from a
+/// distinct string of the body: together they never exceed it. Dropping the
+/// pool, after the parse or on its error, releases them.
+#[derive(Default)]
+struct Spare(BTreeMap<usize, Vec<SecretBuffer>>);
 
-impl<'de> DeserializeSeed<'de> for Select<'_> {
+impl Spare {
+    /// `value` in guarded storage: the smallest spare allocation that holds
+    /// it, or a new one.
+    fn string(&mut self, value: &str) -> SecretString {
+        if value.is_empty() {
+            return SecretString::from_str(value);
+        }
+        let Some((&capacity, buffers)) = self.0.range_mut(value.len()..).next() else {
+            return SecretString::from_str(value);
+        };
+        let mut buffer = buffers.pop().expect("the pool keeps no empty list");
+        if buffers.is_empty() {
+            self.0.remove(&capacity);
+        }
+        buffer
+            .try_extend_from_slice(value.as_bytes())
+            .expect("the capacity was checked");
+        SecretString(buffer)
+    }
+
+    /// Take back a replaced string or key, erased at once.
+    fn keep(&mut self, SecretString(mut buffer): SecretString) {
+        buffer.truncate(0);
+        if buffer.capacity() != 0 {
+            self.0.entry(buffer.capacity()).or_default().push(buffer);
+        }
+    }
+
+    /// Take back the guarded strings and keys of a replaced value.
+    fn recycle(&mut self, value: Value) {
+        match value {
+            Value::String(string) => self.keep(string),
+            Value::Array(_, values) => {
+                for (_, value) in values {
+                    self.recycle(value);
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    self.keep(key);
+                    self.recycle(value);
+                }
+            }
+            Value::Skipped | Value::Number(_) => {}
+        }
+    }
+}
+
+/// Parse one value, keeping what `selection` selects. Kept strings and keys
+/// are written into the parse's spare storage where it holds them (see
+/// [`Spare`]).
+struct Select<'s, 'p> {
+    selection: &'s Selection,
+    spare: &'p mut Spare,
+}
+
+impl<'de> DeserializeSeed<'de> for Select<'_, '_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
@@ -191,7 +260,7 @@ impl<'de> DeserializeSeed<'de> for Select<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for Select<'_> {
+impl<'de> Visitor<'de> for Select<'_, '_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -207,7 +276,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
-        Ok(if self.0.number {
+        Ok(if self.selection.number {
             Value::Number(value.into())
         } else {
             Value::Skipped
@@ -215,7 +284,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
-        Ok(if self.0.number {
+        Ok(if self.selection.number {
             Value::Number(value.into())
         } else {
             Value::Skipped
@@ -223,7 +292,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
-        Ok(if self.0.number {
+        Ok(if self.selection.number {
             serde_json::Number::from_f64(value).map_or(Value::Skipped, Value::Number)
         } else {
             Value::Skipped
@@ -231,8 +300,8 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
-        Ok(if self.0.string {
-            Value::String(SecretString::from_str(value))
+        Ok(if self.selection.string {
+            Value::String(self.spare.string(value))
         } else {
             Value::Skipped
         })
@@ -241,7 +310,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Value, E> {
         // Adopt the owned string either way, so an unselected one is erased.
         let value = SecretString(SecretBuffer::from_vec(value.into_bytes()));
-        Ok(if self.0.string {
+        Ok(if self.selection.string {
             Value::String(value)
         } else {
             Value::Skipped
@@ -249,7 +318,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
-        let selection = self.0;
+        let selection = self.selection;
         let indices: Vec<(usize, &Selection)> = selection
             .tokens
             .iter()
@@ -270,10 +339,16 @@ impl<'de> Visitor<'de> for Select<'_> {
                     .map(|(_, child)| *child),
             };
             match child {
-                Some(child) => match sequence.next_element_seed(Select(child))? {
-                    Some(value) => kept.push((length, value)),
-                    None => break,
-                },
+                Some(child) => {
+                    let seed = Select {
+                        selection: child,
+                        spare: &mut *self.spare,
+                    };
+                    match sequence.next_element_seed(seed)? {
+                        Some(value) => kept.push((length, value)),
+                        None => break,
+                    }
+                }
                 None => {
                     if sequence.next_element::<Skip>()?.is_none() {
                         break;
@@ -286,7 +361,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let selection = self.0;
+        let selection = self.selection;
         if selection.tokens.is_empty() {
             while map.next_entry::<Skip, Skip>()?.is_some() {}
             return Ok(Value::Skipped);
@@ -294,12 +369,27 @@ impl<'de> Visitor<'de> for Select<'_> {
         let mut values = BTreeMap::new();
         while let Some(member) = map.next_key_seed(Member(&selection.tokens))? {
             match member {
-                Some((key, child)) => {
-                    // The key is already guarded if its value is malformed.
-                    let value = map.next_value_seed(Select(child))?;
-                    // Match serde_json's last-value-wins semantics. Replaced
-                    // values and unused duplicate keys wipe on drop too.
-                    values.insert(key, value);
+                // Match serde_json's last-value-wins semantics. A repeated
+                // key is matched where it is, never copied again; the value
+                // it replaces gives its erased strings back.
+                Some((token, child)) => {
+                    let seed = Select {
+                        selection: child,
+                        spare: &mut *self.spare,
+                    };
+                    match values.get_mut(token) {
+                        Some(slot) => {
+                            seed.spare.recycle(std::mem::replace(slot, Value::Skipped));
+                            *slot = map.next_value_seed(seed)?;
+                        }
+                        None => {
+                            // The key is already guarded if its value is
+                            // malformed.
+                            let key = seed.spare.string(token);
+                            let value = map.next_value_seed(seed)?;
+                            values.insert(key, value);
+                        }
+                    }
                 }
                 None => {
                     map.next_value::<Skip>()?;
@@ -310,12 +400,13 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 }
 
-/// An object key, kept with the selection for its value only when a
-/// configured pointer names it.
+/// An object key, resolved to the configured token that names it and the
+/// selection for its value only when a configured pointer names it. Nothing
+/// is copied: a selected key equals its token.
 struct Member<'s>(&'s BTreeMap<String, Selection>);
 
 impl<'de, 's> DeserializeSeed<'de> for Member<'s> {
-    type Value = Option<(SecretString, &'s Selection)>;
+    type Value = Option<(&'s str, &'s Selection)>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
@@ -323,7 +414,7 @@ impl<'de, 's> DeserializeSeed<'de> for Member<'s> {
 }
 
 impl<'de, 's> Visitor<'de> for Member<'s> {
-    type Value = Option<(SecretString, &'s Selection)>;
+    type Value = Option<(&'s str, &'s Selection)>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object key")
@@ -332,13 +423,14 @@ impl<'de, 's> Visitor<'de> for Member<'s> {
     fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
         Ok(self
             .0
-            .get(key)
-            .map(|child| (SecretString::from_str(key), child)))
+            .get_key_value(key)
+            .map(|(token, child)| (token.as_str(), child)))
     }
 
     fn visit_string<E: serde::de::Error>(self, key: String) -> Result<Self::Value, E> {
+        // Adopt the owned key either way, so it is erased once matched.
         let key = SecretString(SecretBuffer::from_vec(key.into_bytes()));
-        Ok(self.0.get(key.as_str()).map(|child| (key, child)))
+        self.visit_str(key.as_str())
     }
 }
 
@@ -404,10 +496,19 @@ pub(super) fn parse(bytes: &[u8], selection: &Selection) -> serde_json::Result<V
     // Preserve serde_json's syntax, number, UTF-8, trailing-input and
     // recursion-limit checks (serde_json::from_slice with a seed).
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let value = Select(selection).deserialize(&mut deserializer)?;
+    let value = Select {
+        selection,
+        spare: &mut Spare::default(),
+    }
+    .deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
 }
+
+/// Held by every unit test that switches the process-global page locking,
+/// so none switches it off while another counts or checks its locks.
+#[cfg(test)]
+pub(super) static PAGE_LOCKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // The existing page-lock test owns the process-global locking setting and
 // calls this while it is enabled, avoiding competing tests toggling it.
@@ -559,6 +660,132 @@ mod tests {
             .map(|(i, element)| (*i, element.pointer("/x/0").and_then(Value::as_u64)))
             .collect();
         assert_eq!(echoes, [(0, Some(7)), (1, Some(8))]);
+    }
+
+    /// Parse `wire` with page locking on, and return the value and the
+    /// page locks the parse attempted.
+    fn parse_counting_page_locks(wire: &str, selection: &Selection) -> (Value, u64) {
+        use maki_crypto::secret::{page_lock_attempts, page_locking_enabled, set_page_locking};
+
+        let _guard = PAGE_LOCKING.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = page_locking_enabled();
+        set_page_locking(true);
+        let before = page_lock_attempts();
+        let value = parse(wire.as_bytes(), selection);
+        let attempts = page_lock_attempts() - before;
+        set_page_locking(previous);
+        (value.unwrap(), attempts)
+    }
+
+    /// A batch mapping's selection: each result's unit and data, and the
+    /// error class.
+    fn batch_selection() -> Selection {
+        let mut element = Selection::default();
+        element.number("/unit");
+        element.string("/data");
+        let mut selection = Selection::default();
+        selection.elements("/items", 2, element);
+        selection.string("/error/class");
+        selection
+    }
+
+    /// A response can repeat a selected member as often as
+    /// `max_response_bytes` allows; only the last occurrence counts. Each
+    /// fresh guarded string or key is a page lock (an `mlock`, and a
+    /// `munlock` at release, under one process-wide lock), so a later
+    /// occurrence reuses the strings and keys that replaced values gave
+    /// back.
+    #[test]
+    fn repeated_selected_members_reuse_their_guarded_strings() {
+        const REPEATS: usize = 20_000;
+        // A few locks for the first occurrence's keys and strings; the
+        // margin absorbs other tests' buffers created meanwhile, far below
+        // one per repeat.
+        let bound = REPEATS as u64 / 10;
+        let selection = batch_selection();
+
+        let wire = format!(
+            r#"{{"items":[{{"unit":7,"data":"QUJDRA=="{},"data":"Qg=="}}]}}"#,
+            r#","data":"QQ==""#.repeat(REPEATS)
+        );
+        let (value, attempts) = parse_counting_page_locks(&wire, &selection);
+        assert!(attempts < bound, "{attempts} page locks for repeated data");
+        assert_eq!(
+            value.pointer("/items/0/data").and_then(Value::as_str),
+            Some("Qg==")
+        );
+
+        let wire = format!(
+            r#"{{{}"items":[{{"unit":7,"data":"Qg=="}}]}}"#,
+            r#""items":[{"unit":7,"data":"QUJDRA=="}],"#.repeat(REPEATS)
+        );
+        let (value, attempts) = parse_counting_page_locks(&wire, &selection);
+        assert!(attempts < bound, "{attempts} page locks for repeated items");
+        assert_eq!(
+            value.pointer("/items/0/data").and_then(Value::as_str),
+            Some("Qg==")
+        );
+        assert_eq!(
+            value.pointer("/items/0/unit").and_then(Value::as_u64),
+            Some(7)
+        );
+
+        let wire = format!(
+            r#"{{{}"error":{{"class":"integrity"}}}}"#,
+            r#""error":{"class":"retryable"},"#.repeat(REPEATS)
+        );
+        let (value, attempts) = parse_counting_page_locks(&wire, &selection);
+        assert!(
+            attempts < bound,
+            "{attempts} page locks for repeated errors"
+        );
+        assert_eq!(
+            value.pointer("/error/class").and_then(Value::as_str),
+            Some("integrity")
+        );
+
+        // An occurrence that keeps no string in between (another type)
+        // must not cost the next one a new allocation either.
+        let wire = format!(
+            r#"{{{}"items":[{{"unit":7{},"data":"Qg=="}}]}}"#,
+            r#""error":{"class":"retryable"},"error":0,"#.repeat(REPEATS / 2)
+                + &r#""items":[{"unit":7,"data":"QUJDRA=="}],"items":[0],"#.repeat(REPEATS / 2),
+            r#","data":"QQ==","data":0"#.repeat(REPEATS)
+        );
+        let (value, attempts) = parse_counting_page_locks(&wire, &selection);
+        assert!(
+            attempts < bound,
+            "{attempts} page locks for alternating members"
+        );
+        assert!(value.pointer("/error/class").is_none());
+        assert_eq!(
+            value.pointer("/items/0/data").and_then(Value::as_str),
+            Some("Qg==")
+        );
+    }
+
+    /// A later occurrence replaces the whole value: members and elements
+    /// only an earlier occurrence had are gone, and a shorter string keeps
+    /// no byte of the one it replaces.
+    #[test]
+    fn reused_strings_keep_only_the_last_occurrence() {
+        let wire = br#"{"error":{"class":"longer"},"error":{"other":1},
+            "items":[{"unit":1,"data":"QUJDRA=="},{"unit":2,"data":"QQ=="}],
+            "items":[{"data":"Qg=="}]}"#;
+        let complete: serde_json::Value = serde_json::from_slice(wire).unwrap();
+        let value = parse(wire, &batch_selection()).unwrap();
+        for pointer in ["/error/class", "/items/0/data", "/items/1/data"] {
+            assert_eq!(
+                value.pointer(pointer).and_then(Value::as_str),
+                complete
+                    .pointer(pointer)
+                    .and_then(serde_json::Value::as_str),
+                "{pointer}"
+            );
+        }
+        assert!(value.pointer("/items/0/unit").is_none());
+        let (length, kept) = value.pointer("/items").unwrap().as_array().unwrap();
+        assert_eq!((length, kept.len()), (1, 1));
     }
 
     #[test]

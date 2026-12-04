@@ -96,8 +96,15 @@ the guarded wire body. A body of many small values therefore cannot multiply
 its size in memory: kept strings never exceed the body, and the structure adds
 a fixed amount per configured pointer and requested batch element. Dropping an
 incomplete object or array after a syntax error erases its completed kept
-strings and keys; duplicate values and discarded duplicate keys are erased as
-they are replaced. The tree also owns cleanup after success, response-contract
+strings and keys; duplicate values are erased as they are replaced. A
+repeated key is matched against its configured pointer token and never copied
+again. Each new guarded allocation is a page lock, so a replaced value gives
+its erased strings and keys back to the parse, and a later kept string or key
+is written into one of those that holds it: a body that repeats a selected
+member as often as `max_response_bytes` allows, with or without other values
+in between, costs no lock per repeat. A new allocation is made only for a
+string longer than every one given back, and each still comes from a distinct
+string of the body. The tree also owns cleanup after success, response-contract
 errors and unwinding, rather than relying on a wipe after parsing completes.
 JSON pointer lookup along the configured pointers, duplicate last-value-wins
 behavior, number validation and recursion limits are unchanged.
@@ -232,7 +239,11 @@ keeps its read members in fixed fields (an owned key handed over by a
 deserializer is still adopted and erased at once). Dropping malformed partial
 trees, overwritten duplicate values, stale responses or responses to
 cancelled receivers erases these owners. Debug output is
-redacted. Ordinary object lookups still select the last duplicate value.
+redacted. Ordinary object lookups still select the last duplicate value; an
+overwritten value gives its erased strings back to the parse, and a later
+kept string is written into one of those that holds it, so a frame that
+repeats a read member, with or without other values in between, costs no new
+page lock per repeat.
 Negative self-test errors retain their stricter known field uniqueness and
 type checks without a second parse or remote strings in type-error messages.
 JSON syntax, recursion and frame limits are unchanged.
@@ -266,8 +277,11 @@ grew the heap by 84 MB).
 The provider uses private protobuf items backed by `SecretBuffer` that erase
 their full data capacity on Drop, `Message::clear`, and replacement of the
 singular bytes field. The
-replacement path erases the old allocation before validating or reserving
-space for new data, and copies directly from the decoder input. Each child
+replacement path erases the old value before validating or reserving space
+for new data, and copies directly from the decoder input. A replacement that
+fits is written into the same allocation, so a field repeated as often as the
+message limit allows costs no new page lock per repeat; a larger one replaces
+the allocation, whose drop erases all of it, and a malformed one releases it. Each child
 owns this protection even when decoding fails before it joins its parent.
 
 Request size rejection, response count/unit rejection, and cancellation also
