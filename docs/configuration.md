@@ -569,6 +569,20 @@ so they may carry only `volume_id`, `compatibility_id` and `format_version`
 would describe no item), and the array of `item_fields` objects at
 `items_path`.
 
+Every token of a request pointer names an object member, numeric ones
+included: the request is built from objects, and the only array in it is the
+batch array at `items_path`, one `item_fields` object per item. A request
+field `/requests/0/data` is therefore sent as
+`{"requests": {"0": {"data": ...}}}`, not as an array holding one object, and
+`/-` names a member called `-`. This differs from response pointers, where a
+numeric token selects an array element (`/results/0/data` reads the first
+element of `results`). A vendor API that takes its items as an array of
+objects is mapped as a batch: `items_path = "/requests"`, `item_fields`
+mapping `/data` to the `payload` and `/unit` to the `unit_index`, and the
+response's `items_path` and `item_index_path` (the server must echo each unit
+index). Each call then sends an array of those objects, which holds one object
+when the call carries a single unit.
+
 JSON requests default to `Content-Type: application/json`. An explicitly
 configured `Content-Type` overrides that default, including vendor media types;
 header-name matching is case-insensitive. This applies to single-item and batch
