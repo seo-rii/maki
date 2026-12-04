@@ -16,6 +16,11 @@
 //! topology hands those readers. `websocket_frames` reads the WebSocket
 //! provider's connection bytes with the vendored tungstenite that
 //! production links: before it, no fuzzer reached its frame reader.
+//!
+//! `fuzz/corpus-min/<target>/`, where a fuzz qualification's merged corpus
+//! was kept (`scripts/fuzz_campaign.py keep`), holds the inputs that
+//! campaign found; they are replayed here too, so the coverage it reached
+//! is revisited by every later revision.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -63,6 +68,10 @@ fn fuzz_dir() -> PathBuf {
 
 fn seed_dir() -> PathBuf {
     fuzz_dir().join("seeds")
+}
+
+fn kept_dir() -> PathBuf {
+    fuzz_dir().join("corpus-min")
 }
 
 /// `(name, path)` of every `[[bin]]` in `fuzz/Cargo.toml`.
@@ -291,5 +300,34 @@ fn the_committed_seeds_are_what_the_generator_writes() {
             found.len(),
             seed.bytes.len()
         );
+    }
+}
+
+/// The corpus kept from a fuzz qualification: inputs libFuzzer found and
+/// its merge kept, named by their SHA-1, so no name says what the target
+/// must do with them; each must only not break a rule its target checks.
+/// A target may have none yet, but no directory may name another target.
+#[test]
+fn every_kept_campaign_input_replays_through_its_target() {
+    let Ok(directories) = std::fs::read_dir(kept_dir()) else {
+        return;
+    };
+    for directory in directories {
+        let directory = directory.unwrap();
+        let name = directory.file_name().into_string().unwrap();
+        let target = TARGETS
+            .iter()
+            .find(|target| target.name == name)
+            .unwrap_or_else(|| panic!("fuzz/corpus-min/{name} is the corpus of no fuzz target"));
+        let Some(entry) = target.entry else {
+            continue;
+        };
+        for input in std::fs::read_dir(directory.path()).unwrap() {
+            let path = input.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            if std::panic::catch_unwind(|| entry(&bytes)).is_err() {
+                panic!("{} broke a rule of its target", path.display());
+            }
+        }
     }
 }

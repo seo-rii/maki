@@ -954,7 +954,8 @@ jobs:
     # release gates run, never on the pull-request path; every change still
     # replays the committed seeds through each target's entry function on the
     # baseline toolchain (fuzz/harness/tests/review_fuzz_corpus.rs). Each
-    # target starts from fuzz/seeds/<target> and runs for 30 seconds; what a
+    # target starts from fuzz/seeds/<target> and its kept corpus
+    # (fuzz/corpus-min/<target>, where one was kept) and runs for 30 seconds; what a
     # run finds stays in fuzz/corpus, which is not committed, and a crash's
     # input is uploaded. The 24 CPU-hour qualification of SPEC §56 is the
     # fuzz-qualification workflow, dispatched by hand.
@@ -981,7 +982,9 @@ jobs:
         run: |
           cp Cargo.lock fuzz/Cargo.lock
           cargo fuzz build
-      # Each target's -max_len is the qualification's
+      # Each target runs from its seeds and from the corpus the last fuzz
+      # qualification kept (fuzz/corpus-min/<target>, where one was kept);
+      # both are only read. Each target's -max_len is the qualification's
       # (scripts/fuzz_campaign.py): beyond every bound its readers check on
       # a longer input (a superblock frame, the 64 KiB limits, etcd's
       # 256 KiB answer), and at least its longest seed, which libFuzzer
@@ -996,7 +999,11 @@ jobs:
           for target in $targets; do
             max_len="$(python3 -B scripts/fuzz_campaign.py max-len "$target")"
             mkdir -p "fuzz/corpus/$target"
-            cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+            kept=()
+            if [ -d "fuzz/corpus-min/$target" ]; then
+              kept=("fuzz/corpus-min/$target")
+            fi
+            cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" "${kept[@]}" -- \
               -max_total_time=30 -max_len="$max_len" -timeout=25 -rss_limit_mb=2048
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

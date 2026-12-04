@@ -88,7 +88,7 @@ which runs only when dispatched by hand ([Fuzz qualification](#fuzz-qualificatio
 | Extended | Scheduled run | Ubuntu, Rust 1.94.0 | Ignored model, crash, HA, database, and power-loss gates block |
 | etcd qualification | Scheduled run | Ubuntu, Rust 1.94.0, digest-pinned etcd v3.6.5 | Real three-member etcd quorum and witness frontend gate blocks |
 | Big-endian seeds | Pull requests and pushes | Ubuntu, Rust 1.94.0, `s390x-unknown-linux-gnu` under `qemu-user` | The replay of every committed [fuzz seed](#fuzzing), cross-built for s390x and run under user-mode emulation, blocks |
-| Fuzzing | Scheduled run | Ubuntu, pinned nightly `nightly-2026-11-24`, `cargo-fuzz` 0.13.2 | Every [fuzz target](#fuzzing) runs for 30 seconds from its committed seeds under libFuzzer and AddressSanitizer; a crash blocks |
+| Fuzzing | Scheduled run | Ubuntu, pinned nightly `nightly-2026-11-24`, `cargo-fuzz` 0.13.2 | Every [fuzz target](#fuzzing) runs for 30 seconds from its committed seeds and the corpus kept from a [fuzz qualification](#fuzz-qualification) under libFuzzer and AddressSanitizer; a crash blocks |
 | Fuzz qualification | Manual dispatch of `fuzz-qualification.yml` | Ubuntu hosted runners (4 vCPUs), the fuzzing tier's nightly and `cargo-fuzz` | Every [fuzz target](#fuzz-qualification), or a chosen list, for a given number of CPU-hours (24 by default) over several jobs; the summary fails unless every target qualified |
 
 Both platform matrices set `fail-fast: false`, so a Linux failure cannot
@@ -856,12 +856,22 @@ an s390x machine or kernel. After changing an encoding, write them again:
 MAKI_FUZZ_WRITE_SEEDS=1 cargo test -p maki-fuzz-harness --test review_fuzz_corpus
 ```
 
+Beside the generator's seeds, `fuzz/corpus-min/<target>/` holds the corpus
+kept from a [fuzz qualification](#fuzz-qualification): the inputs its merge
+kept, named by their SHA-1 and kept byte-exact by `.gitattributes`, which a
+campaign's 24 CPU-hours per target found and a 30-second run does not find
+again. A target may have none yet; no directory may name another target.
+The same test replays every kept input through its target, which must only
+not break a rule it checks (no name says what it must do with the input),
+and `scripts/test_fuzz_qualification_validation.py` checks that each is no
+longer than its target's `-max_len` and is named by its SHA-1.
+
 The `fuzz` job runs where `nightly-gates` runs: it installs the pinned nightly
 and `cargo-fuzz`, copies the workspace's `Cargo.lock` to `fuzz/Cargo.lock`
 (which is not committed) so the fuzzed code is built with the versions the
 workspace pins, and runs every target `cargo fuzz list` names for 30 seconds
-from its seeds, with the target's `-max_len` (below); a list that cannot be
-read or is empty fails the job. Its
+from its seeds and its kept corpus where it has one, with the target's
+`-max_len` (below); a list that cannot be read or is empty fails the job. Its
 token may only read the repository. `fuzz/Cargo.toml` patches the vendored
 `serde_json`, `bytes`, `hyper`, `rustls` and `tungstenite` as the workspace
 does, so every target links the copies production builds, and pins
@@ -871,7 +881,7 @@ read by every JSON target, and the vendored `tungstenite`, with the
 `bytes` buffer it reads into, by `websocket_frames`, but no target reaches
 the vendored `hyper`'s HTTP/1 reader or `rustls`'s deframer ([What no
 target reads](#what-no-target-reads)). New inputs stay in `fuzz/corpus/<target>`, which is not
-committed either; a crash fails the job and its input is uploaded as
+committed either (the seeds and the kept corpus are only read); a crash fails the job and its input is uploaded as
 `fuzz-artifacts`. The same, locally:
 
 ```bash
@@ -975,8 +985,9 @@ it, in five jobs:
    and keeps the planned targets' binaries with their SHA-256 digests and
    the toolchain's versions.
 3. Each `fuzz` job checks the build's digests and runs one shard: 4
-   processes of the target's binary on one corpus, from the target's seeds,
-   with the target's `-max_len`, `-timeout=25`, `-rss_limit_mb=2048` and
+   processes of the target's binary on one corpus, from the target's seeds
+   and its kept corpus where it has one (`fuzz/corpus-min/<target>`,
+   [Fuzzing](#fuzzing)), with the target's `-max_len`, `-timeout=25`, `-rss_limit_mb=2048` and
    `-print_final_stats=1`, `ASAN_OPTIONS` as `cargo fuzz run` sets it and a
    temporary directory of the shard's own on `/dev/shm`. `helper_sysfs`
    builds a tree for every input: in a run on the host this guide was
@@ -1017,8 +1028,8 @@ it, in five jobs:
    The record (`fuzz-stats-*`) and the failing inputs (`fuzz-crashes-*`)
    are also kept on their own, for 90 days.
 4. `merge` unpacks the archive of each shard the plan has, from the
-   directory its artifact was downloaded to, merges the target's seeds and
-   those corpora with `-merge=1` and runs the merged corpus once
+   directory its artifact was downloaded to, merges the target's seeds, its
+   kept corpus and those corpora with `-merge=1` and runs the merged corpus once
    (`-runs=0`), whose `INITED` line gives the edges and features it
    covers. A planned shard whose archive did not arrive, does not unpack
    (it is cut short, or holds anything but files and directories below
@@ -1048,6 +1059,37 @@ it, in five jobs:
    the inputs a process or the merge stopped on, and the verdict; with the
    revision, the run, the toolchain and the runners. It fails unless every
    target qualified.
+
+What a campaign found outlives its artifacts only once it is committed.
+After a campaign in which a target qualified, download that target's
+merged corpus and keep it:
+
+```bash
+gh run download <run> -n fuzz-corpus-<target> -D /tmp/fuzz-corpus-<target>
+python3 -B scripts/fuzz_campaign.py keep --archive /tmp/fuzz-corpus-<target>/merged.tar \
+  --target <target>
+```
+
+A merge job before the archives (run 45983119347 among them) uploaded the
+`merged` directory itself, which `gh run download` writes as it was; pack it
+as the merge job now does first:
+
+```bash
+gh run download <run> -n fuzz-corpus-<target> -D /tmp/fuzz-corpus-<target>/merged
+tar -C /tmp/fuzz-corpus-<target> -cf /tmp/fuzz-corpus-<target>/merged.tar merged
+```
+
+`keep` takes only a merge whose own record (`merged/coverage.json`) names
+the target, lists no failure and counts the inputs and bytes the archive
+holds, and only files directly below
+`merged/corpus/`, none longer than the target's `-max_len`. It replaces
+`fuzz/corpus-min/<target>/` with those inputs, named by their SHA-1, less
+those equal to one of the target's seeds; as the merge read the kept corpus
+too, every kept input that still added coverage is among them. The
+scheduled `fuzz` job, every later campaign and the default suite then read
+it ([Fuzzing](#fuzzing)). A `fuzz-corpus-*` artifact expires after 90 days:
+those of the 2026-11-27 campaigns (runs 45983119347 and 46062600943) on
+2027-02-25, and no campaign's corpus has been kept yet.
 
 A target qualifies when every planned shard reported, every round of
 every process exited 0 and was neither stopped at its deadline nor
@@ -1393,7 +1435,7 @@ Disk power-loss campaign.
 | Crash/recovery cycles | 10,000+ | Partial | 10,000 in-process seeded runs plus native FLUSH/FUA SIGKILL regressions; not 10,000 OS process crashes |
 | Endpoint failure cycles | 10,000+ | Pass in simulation | Deterministic dispatcher cycles with no failed requests or permit leaks |
 | Circuit-breaker cycles | 10,000+ | Pass in simulation | Complete open, half-open, close, and failed-probe reopen cycles |
-| Parser fuzzing | 24 CPU-hours per target | Pass at two revisions (`32efe0b` for eleven targets, `945596b` for five) | `review_fuzz.rs` (exhaustive single-bit-flip sweep of every on-disk decoder, ~30,000 seeded mutations, config and URL fuzz) and `review_fuzz_transport.rs` (random provider responses through the HTTP parse path); seventeen coverage-guided `cargo-fuzz` targets in `fuzz/`: `format_decoders`, `format_records`, `journal_scan`, `config_parse`, `endpoint_url`, `probe_parsers`, the root helper's `nbd_handshake`, `nbd_netlink`, `helper_reports` and `helper_sysfs`, `maki-backing`'s `backing_records`, the witness's `witness_rpc` and `witness_etcd`, and the remote providers' `http_response`, `websocket_response`, `websocket_frames` and `grpc_response`; [What no target reads](#what-no-target-reads) lists the readers outside them. Their committed seeds are replayed by the default suite, and the scheduled `fuzz` job runs each target for 30 seconds from them ([Fuzzing](#fuzzing)). Until 2026-11-27 only short runs had been made, all with libFuzzer and AddressSanitizer, each on one core, and none crashed. On 2026-11-24, from an empty corpus: `format_decoders` 5 minutes (36M inputs), `format_records` 10 minutes (47M), `journal_scan` 5 minutes (14M) and `config_parse` 30 minutes (1.9M). Every decoder checks a CRC-32 before it reads a field, and from an empty corpus `format_decoders` reached almost no image that passes one (256 covered edges); `format_records` repairs the checksum first and requires an accepted record to survive a round trip (712 edges). On 2026-11-25, from the committed seeds: `nbd_netlink`, `backing_records` and `nbd_handshake` 12 minutes each (37M, 29M and 1.3M inputs; 357, 4,318 and 333 edges), and 150 seconds each of `format_decoders` (34M, 378 edges), `format_records` (16M, 948), `journal_scan` (32M, 169), `config_parse` (3.0M, 4,291), `endpoint_url` (1.6M, 2,312) and `probe_parsers` (2.1M, 1,024). On 2026-11-26, from the committed seeds, 4 minutes each on a shared host: `witness_rpc` (1.4M inputs, 5,133 edges), `witness_etcd` (8.2M, 2,627), `http_response` (3.8M, 3,480), `websocket_response` (8.2M, 2,302), `grpc_response` (5.3M, 2,056), `helper_reports` (8.5M, 3,750) and `helper_sysfs` (0.18M, 3,465; each input builds and removes a directory tree). On 2026-11-27 the [fuzz qualification](#fuzz-qualification) workflow's first dispatch (run 45978498661 at `c2c46c7`, 0.1 CPU-hours requested per target) ran each target as one shard of 4 processes on a hosted runner: 0.14 to 0.17 CPU-hours charged per target and from 0.98M (`nbd_handshake`) to 141M (`format_decoders`) executions, with no input that a process stopped on, and its summary found every target qualified for that request. The first 24 CPU-hour-per-target campaign, dispatched on 2026-11-27 (run 45983119347 at `32efe0b`), ran each target as two shards of 4 processes on hosted runners. Eleven targets qualified in it: `format_decoders`, `format_records`, `journal_scan`, `config_parse`, `endpoint_url`, `probe_parsers`, `nbd_netlink`, `backing_records`, `witness_rpc`, `websocket_response` and `helper_sysfs`. Each was charged 24.10 to 24.15 CPU-hours, from about 93 million (`helper_sysfs`) to 17.7 billion (`format_decoders`) executions, with no input that a process stopped on, and each merge, which predates the checks the merge now makes, merged both shards' corpora, took one attempt and wrote no input (read from its kept record and log). The other five did not qualify. Every process of `nbd_handshake` ran out of memory, and the target was charged 15.18 CPU-hours, because its entry function started a thread for every input, under which an AddressSanitizer build grows; it no longer does (`review_fuzz_entry_threads.rs`), and the summary did not qualify it. The summary did call `witness_etcd`, `http_response`, `grpc_response` and `helper_reports` qualified, but their shard corpora (143,835 to 405,750 inputs in each target's first shard) were never uploaded, so their merges held only their seeds, and that verdict was wrong; shards now upload archives, and a merge needs every planned shard's corpus. The second campaign, dispatched on `main` at `945596b` for those five (run 46062600943), qualified each of them with the merge checks above: 24.11 or 24.12 CPU-hours, from about 306 million (`witness_etcd`) to 897 million (`helper_reports`) executions, no input that a process stopped on, and merged corpora of 67 (`nbd_handshake`), 3,454, 10,113, 8,648 and 4,560 inputs. Every target of those campaigns has thus been charged 24 CPU-hours in one campaign without a failure, which is what SPEC §56 asks of parser fuzzing; `websocket_frames`, added on 2026-12-04, was in neither, and no campaign has fuzzed it yet. The merges of the eleven predate the merge checks and were checked by hand after the run: each took one attempt, wrote no input and merged two sources, and each source's input count equals its shard record's (bytes were not compared, since those merge records hold none per source); the five's merges were checked by the summary itself, inputs and bytes. The [remediation log](review-remediation.md#not-closed-in-the-tenth-round) lists the counts. By SPEC §55 a campaign qualifies only the revision it ran on: these two qualify the eleven at `32efe0b` and the five at `945596b`, and no later revision, the release's included, until a campaign runs on it. The `journal_scan` of those campaigns fuzzed `maki-format`'s slice scanner, which recovery does not run; the target now runs recovery's streaming scanner, which no campaign has fuzzed yet |
+| Parser fuzzing | 24 CPU-hours per target | Pass at two revisions (`32efe0b` for eleven targets, `945596b` for five) | `review_fuzz.rs` (exhaustive single-bit-flip sweep of every on-disk decoder, ~30,000 seeded mutations, config and URL fuzz) and `review_fuzz_transport.rs` (random provider responses through the HTTP parse path); seventeen coverage-guided `cargo-fuzz` targets in `fuzz/`: `format_decoders`, `format_records`, `journal_scan`, `config_parse`, `endpoint_url`, `probe_parsers`, the root helper's `nbd_handshake`, `nbd_netlink`, `helper_reports` and `helper_sysfs`, `maki-backing`'s `backing_records`, the witness's `witness_rpc` and `witness_etcd`, and the remote providers' `http_response`, `websocket_response`, `websocket_frames` and `grpc_response`; [What no target reads](#what-no-target-reads) lists the readers outside them. Their committed seeds, and the corpus kept from a campaign (none kept yet), are replayed by the default suite, and the scheduled `fuzz` job runs each target for 30 seconds from them ([Fuzzing](#fuzzing)). Until 2026-11-27 only short runs had been made, all with libFuzzer and AddressSanitizer, each on one core, and none crashed. On 2026-11-24, from an empty corpus: `format_decoders` 5 minutes (36M inputs), `format_records` 10 minutes (47M), `journal_scan` 5 minutes (14M) and `config_parse` 30 minutes (1.9M). Every decoder checks a CRC-32 before it reads a field, and from an empty corpus `format_decoders` reached almost no image that passes one (256 covered edges); `format_records` repairs the checksum first and requires an accepted record to survive a round trip (712 edges). On 2026-11-25, from the committed seeds: `nbd_netlink`, `backing_records` and `nbd_handshake` 12 minutes each (37M, 29M and 1.3M inputs; 357, 4,318 and 333 edges), and 150 seconds each of `format_decoders` (34M, 378 edges), `format_records` (16M, 948), `journal_scan` (32M, 169), `config_parse` (3.0M, 4,291), `endpoint_url` (1.6M, 2,312) and `probe_parsers` (2.1M, 1,024). On 2026-11-26, from the committed seeds, 4 minutes each on a shared host: `witness_rpc` (1.4M inputs, 5,133 edges), `witness_etcd` (8.2M, 2,627), `http_response` (3.8M, 3,480), `websocket_response` (8.2M, 2,302), `grpc_response` (5.3M, 2,056), `helper_reports` (8.5M, 3,750) and `helper_sysfs` (0.18M, 3,465; each input builds and removes a directory tree). On 2026-11-27 the [fuzz qualification](#fuzz-qualification) workflow's first dispatch (run 45978498661 at `c2c46c7`, 0.1 CPU-hours requested per target) ran each target as one shard of 4 processes on a hosted runner: 0.14 to 0.17 CPU-hours charged per target and from 0.98M (`nbd_handshake`) to 141M (`format_decoders`) executions, with no input that a process stopped on, and its summary found every target qualified for that request. The first 24 CPU-hour-per-target campaign, dispatched on 2026-11-27 (run 45983119347 at `32efe0b`), ran each target as two shards of 4 processes on hosted runners. Eleven targets qualified in it: `format_decoders`, `format_records`, `journal_scan`, `config_parse`, `endpoint_url`, `probe_parsers`, `nbd_netlink`, `backing_records`, `witness_rpc`, `websocket_response` and `helper_sysfs`. Each was charged 24.10 to 24.15 CPU-hours, from about 93 million (`helper_sysfs`) to 17.7 billion (`format_decoders`) executions, with no input that a process stopped on, and each merge, which predates the checks the merge now makes, merged both shards' corpora, took one attempt and wrote no input (read from its kept record and log). The other five did not qualify. Every process of `nbd_handshake` ran out of memory, and the target was charged 15.18 CPU-hours, because its entry function started a thread for every input, under which an AddressSanitizer build grows; it no longer does (`review_fuzz_entry_threads.rs`), and the summary did not qualify it. The summary did call `witness_etcd`, `http_response`, `grpc_response` and `helper_reports` qualified, but their shard corpora (143,835 to 405,750 inputs in each target's first shard) were never uploaded, so their merges held only their seeds, and that verdict was wrong; shards now upload archives, and a merge needs every planned shard's corpus. The second campaign, dispatched on `main` at `945596b` for those five (run 46062600943), qualified each of them with the merge checks above: 24.11 or 24.12 CPU-hours, from about 306 million (`witness_etcd`) to 897 million (`helper_reports`) executions, no input that a process stopped on, and merged corpora of 67 (`nbd_handshake`), 3,454, 10,113, 8,648 and 4,560 inputs. Every target of those campaigns has thus been charged 24 CPU-hours in one campaign without a failure, which is what SPEC §56 asks of parser fuzzing; `websocket_frames`, added on 2026-12-04, was in neither, and no campaign has fuzzed it yet. The merges of the eleven predate the merge checks and were checked by hand after the run: each took one attempt, wrote no input and merged two sources, and each source's input count equals its shard record's (bytes were not compared, since those merge records hold none per source); the five's merges were checked by the summary itself, inputs and bytes. The [remediation log](review-remediation.md#not-closed-in-the-tenth-round) lists the counts. By SPEC §55 a campaign qualifies only the revision it ran on: these two qualify the eleven at `32efe0b` and the five at `945596b`, and no later revision, the release's included, until a campaign runs on it. The `journal_scan` of those campaigns fuzzed `maki-format`'s slice scanner, which recovery does not run; the target now runs recovery's streaming scanner, which no campaign has fuzzed yet |
 | Userspace nbdkit/libnbd/fio | Functional smoke | Pass on Debian 12/KVM | ABI probe, byte-identical copy, and CRC32C fio verification |
 | Kernel NBD, LVM, XFS, and fio | Functional smoke and repeated server crash | Pass on Debian 12 GCE | `448c0b2` ran two automatic nbdkit SIGKILL recoveries and one open-target cleanup failure/retry through `/dev/nbd15` and pinned single-PV/LV storage |
 | Packaged systemd lifecycle | Functional ordering and failure gates | Pass for scoped Debian 12 and 13 GCE profiles | Debian 12's installed templates recreated the daemon, attachment, workload and Docker container, withheld restart on open-LV cleanup failure, and recovered on retry; Debian 13 passed the PostgreSQL 17 crash and packaged LVM stop/start scenario |
