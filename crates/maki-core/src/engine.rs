@@ -823,14 +823,10 @@ impl Engine {
             AttachError::Config("canary verification retained the recovered volume".into())
         })?;
 
-        let (batch_max_items, batch_max_bytes) = if caps.batch.supported {
-            (
-                caps.batch.max_items.max(1) as usize,
-                caps.batch.max_bytes.max(1),
-            )
-        } else {
-            (1, u64::MAX)
-        };
+        // Without batching every call carries one item, which the item
+        // limit alone enforces: the byte limit never splits a single item.
+        let batch_max_items = caps.batch.effective_max_items().max(1) as usize;
+        let batch_max_bytes = caps.batch.max_bytes.max(1);
 
         let clock: Arc<dyn Clock> = options
             .clock
