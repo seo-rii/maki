@@ -1,13 +1,18 @@
 """Dependency changes must not silently remove the plaintext-erasure patches."""
 
+import contextlib
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from scripts.check_vendor_erasure import check, resolve
+from scripts.check_vendor_erasure import check, main, resolve
 
 
 class VendorErasureContract(unittest.TestCase):
@@ -184,6 +189,55 @@ class VendorErasureContract(unittest.TestCase):
             "files": {"test-ca/certificate.der": {"sha256": "0" * 64}}
         }))
         self.assertTrue(check(self.root, self.metadata))
+
+    # CI gates on the command's exit status, which only a failure can prove.
+    def run_main(self, metadata, *args):
+        resolved = []
+
+        def fake_resolve(root):
+            resolved.append(root)
+            return metadata
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (mock.patch("scripts.check_vendor_erasure.resolve", fake_resolve),
+              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+            status = main(*args)
+        return status, resolved, stdout.getvalue(), stderr.getvalue()
+
+    def test_the_command_exits_zero_on_a_clean_tree(self):
+        status, resolved, stdout, stderr = self.run_main(self.metadata, self.root)
+        self.assertEqual((status, resolved, stderr), (0, [self.root], ""))
+        self.assertIn("verified", stdout)
+
+    def test_the_command_exits_one_on_a_contract_failure_and_names_it(self):
+        self.features("hyper").append("ffi")
+        status, _, stdout, stderr = self.run_main(self.metadata, self.root)
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("hyper: unreviewed resolved features: ffi\n", stderr)
+
+    def test_the_command_exits_one_when_dependencies_do_not_resolve(self):
+        status, _, stdout, stderr = self.run_main(None, self.root)
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("Cannot resolve the locked dependencies", stderr)
+
+    def test_the_command_checks_the_repository_by_default(self):
+        status, resolved, _, _ = self.run_main(None)
+        self.assertEqual((status, resolved), (1, [Path(__file__).resolve().parents[1]]))
+
+    @unittest.skipUnless(os.name == "posix", "a shell script stands in for cargo")
+    def test_the_command_reports_a_failure_in_its_exit_status(self):
+        # As CI runs it, with a cargo that cannot resolve: the exit status is
+        # main's, not the interpreter's.
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "cargo").write_text("#!/bin/sh\nexit 101\n")
+        (bin_dir / "cargo").chmod(0o755)
+        script = Path(__file__).resolve().parent / "check_vendor_erasure.py"
+        result = subprocess.run(
+            [sys.executable, "-B", str(script)], capture_output=True, text=True, check=False,
+            env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Cannot resolve the locked dependencies", result.stderr)
 
 
 class WorkspaceFeatureResolution(unittest.TestCase):
