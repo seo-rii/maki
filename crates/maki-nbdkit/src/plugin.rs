@@ -39,6 +39,8 @@ macro_rules! diagnostic {
     }};
 }
 
+// `startup.rs` uses `diagnostic!`, and a `macro_rules!` macro is in scope
+// only below its definition: this declaration must stay after the macro.
 #[path = "startup.rs"]
 mod startup;
 

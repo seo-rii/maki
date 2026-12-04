@@ -1,13 +1,28 @@
 //! `maki-nbdkit` — the nbdkit plugin (SPEC §48).
 //!
-//! Three layers:
+//! Modules:
 //! - [`adapter`]: cross-platform blocking facade over the async engine —
-//!   the exact surface the C shim calls; fully tested on any OS.
+//!   the data-path surface the C shim calls (reads, writes, flush, trim,
+//!   zero, size, limits); fully tested on any OS. The shim answers the
+//!   fixed capability callbacks (`can_write`, `can_flush`, `can_zero`,
+//!   `can_fast_zero`, `can_fua`, `is_rotational`) itself and asks the
+//!   adapter only for `can_trim`.
 //! - [`daemon`]: config-driven assembly (backing + provider + engine).
 //! - [`config_file`]: the checked reader every volume-configuration loader
 //!   uses (SPEC §8).
+//! - [`control`]: the engine-backed control backend (status, metrics,
+//!   checkpoint, drain, hot reloads) behind the control socket (SPEC §7).
+//! - [`security`]: process hardening from the `[security]` section,
+//!   applied before the volume is attached (SPEC §36–§37).
+//! - `drain`: the shared admission gate of NBD callbacks and administrative
+//!   verbs, and the acknowledged drain that closes it.
+//! - `failure_log`: the per-key rate limit of the plugin's and the adapter's
+//!   diagnostic lines.
+//! - `panic_strategy`: refuses to compile unless panics unwind, which the
+//!   panic boundaries rely on.
 //! - `plugin` (Linux only): the `nbdkit_plugin` C ABI shim exporting
-//!   `plugin_init`.
+//!   `plugin_init`. Its `plugin::startup` (`src/startup.rs`) holds the
+//!   one-shot startup latch and systemd readiness notification.
 
 // Diagnostics go through `tracing` and the plugin's `diagnostic!`: the
 // `print!` family panics when the write fails (a closed pipe, a full disk),
