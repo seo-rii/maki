@@ -2,7 +2,7 @@
 //! checked against the format crate's scanner.
 //!
 //! Recovery, attach replay and the deep check read every segment body with
-//! `maki-core`'s streaming scanner (`recovery_scan.rs`, reached through
+//! `maki-core`'s streaming scanner (`recovery/scan.rs`, reached through
 //! `maki_core::fuzzing`). It reads a record's header and then its payload
 //! in chunks of [`SCANNER_READ_CHUNK`] bytes, checks a valid record against
 //! the volume's geometry and against the record boundary the durable proof
@@ -30,7 +30,7 @@ use maki_format::journal::{
 pub const INPUT_HEADER: usize = 18;
 
 /// The streaming scanner's read size (`READ_CHUNK` in `maki-core`'s
-/// `recovery_scan.rs`): a payload longer than this is read in more than one
+/// `recovery/scan.rs`): a payload longer than this is read in more than one
 /// piece, so `scripts/fuzz_campaign.py` gives the target a `-max_len` above
 /// [`INPUT_HEADER`] plus one record of `SCANNER_READ_CHUNK + 1` bytes.
 pub const SCANNER_READ_CHUNK: usize = 64 * 1024;
