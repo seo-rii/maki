@@ -107,6 +107,14 @@ pub(crate) fn read_fixed_copy<const N: usize>(
 /// before it is even decoded (MAKI-026).
 const MAX_RECORD_SIZE: u64 = 1 << 30;
 
+/// A record kept as two copies by [`AbStore`].
+///
+/// Every encoding must start `magic[8] version[4] generation[8]` and end with
+/// a CRC-32 of everything before it: the store ranks both copies by that raw
+/// generation before it knows whether they decode (a foreign or newer-version
+/// copy must not outrank the new one), and recovery's generation-headroom
+/// check reads it the same way (`AbStore::raw_generations`). `store` refuses
+/// an encoding whose header does not carry the generation it stores.
 pub trait AbRecord: Sized {
     /// The largest a valid encoding of this record can be. A copy longer than
     /// this is rejected as invalid *before* it is read into memory, bounding
@@ -450,6 +458,18 @@ impl AbStore {
                 bytes.len(),
                 self.bound::<T>()
             )));
+        }
+        // Both sides are ranked by their raw generation before anyone knows
+        // whether they decode, here and in recovery's headroom check
+        // (`raw_generations`). A record type that encodes its generation
+        // anywhere else would round-trip and still be ranked by the wrong
+        // field, so its copy is refused before anything is written.
+        if raw_generation(&bytes) != Some(next) {
+            return Err(FormatError::Invalid(
+                "A/B record does not encode its generation in the A/B header \
+                 (magic[8] version[4] generation[8], trailing CRC-32)"
+                    .to_string(),
+            ));
         }
 
         if let Some((preserved, bytes)) = preserved {

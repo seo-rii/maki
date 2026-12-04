@@ -651,7 +651,7 @@ Events that matter operationally:
 
 | Level | Event |
 |---|---|
-| `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary (at most one line a second, counting the ones suppressed); `maki-attach` rollback halted (attach record kept) |
+| `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary (at most one line a second, counting the ones suppressed) or at an nbdkit callback boundary (naming the callback), each with the panic's message and counted in `maki_panics_caught_total`; `maki-attach` rollback halted (attach record kept) |
 | `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
 | `DEBUG` | free-space query failures after the first (the first failure after a query that answered is a `WARN` naming the error), control session lifecycle |
@@ -1998,8 +1998,9 @@ calls.
   daemon does not answer within 60 s (600 s for `checkpoint` and `drain`); pass
   `--timeout <seconds>` to wait longer. A timeout means the daemon is stalled
   or busy, not that the command was rejected. Commands without a control
-  round trip (`volume`, `check`) refuse `--timeout` with the usage and exit
-  status 2.
+  round trip (`volume`, `check`) refuse `--timeout` with exit status 2,
+  printing `error: --timeout applies only to the control commands (...)`
+  and the usage.
 - While the journal cannot be synced (see the writeback item above) `maki
   status` reports `state: degraded` with the reason, and `maki_volume_state`
   is 2, until a barrier succeeds; a successful checkpoint alone does not clear

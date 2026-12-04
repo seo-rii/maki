@@ -212,7 +212,9 @@ async fn matching_real_volume_keys_keep_failover_reads_intact() {
     let raw = config(&root, &[a.url(), b.url()]);
     let config = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    let (engine, _, endpoints) = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
+    let maki_nbdkit::daemon::Attached {
+        engine, endpoints, ..
+    } = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
         .await
         .unwrap();
     assert!(endpoints
@@ -295,7 +297,9 @@ async fn recovered_quarantined_endpoint_must_match_the_canary() {
     let raw = config(&root, &[a.url(), b.url()]);
     let config = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    let (engine, _, endpoints) = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
+    let maki_nbdkit::daemon::Attached {
+        engine, endpoints, ..
+    } = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
         .await
         .unwrap();
     let endpoints = endpoints.unwrap();
@@ -343,7 +347,9 @@ async fn recovered_quarantined_endpoint_whose_canary_is_refused_is_rejected() {
         assert!(raw.contains("integrity = \"contractual\""));
         let config = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
         maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-        let (engine, _, endpoints) = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
+        let maki_nbdkit::daemon::Attached {
+            engine, endpoints, ..
+        } = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
             .await
             .unwrap();
         let endpoints = endpoints.unwrap();
@@ -420,7 +426,9 @@ async fn a_failed_canary_exchange_defers_a_recovered_endpoint_until_it_validates
     );
     let config = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    let (engine, _, endpoints) = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
+    let maki_nbdkit::daemon::Attached {
+        engine, endpoints, ..
+    } = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
         .await
         .unwrap();
     let endpoints = endpoints.unwrap();
@@ -554,7 +562,9 @@ async fn a_generic_refusal_defers_a_recovered_endpoint_until_it_validates() {
         let raw = authenticated(config(&root, &[a.url(), b.url()]));
         let config = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
         maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-        let (engine, _, endpoints) = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
+        let maki_nbdkit::daemon::Attached {
+            engine, endpoints, ..
+        } = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
             .await
             .unwrap();
         let endpoints = endpoints.unwrap();
@@ -673,7 +683,9 @@ async fn bounded_error_retries_a_transient_failure_while_time_remains() {
         .replace(r#"max_delay = "20ms""#, r#"max_delay = "1100ms""#);
     let config = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    let (engine, _, endpoints) = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
+    let maki_nbdkit::daemon::Attached {
+        engine, endpoints, ..
+    } = maki_nbdkit::daemon::attach_from_config_with_stats(&config)
         .await
         .unwrap();
     fail_once.store(true, Ordering::SeqCst);

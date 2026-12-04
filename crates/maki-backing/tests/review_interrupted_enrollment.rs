@@ -19,6 +19,8 @@
 //! refused by a zero file-size limit.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
 #[path = "support/private_dir.rs"]
 mod private_dir;
 #[path = "support/seccomp.rs"]
@@ -29,6 +31,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use authority::inspect;
 use maki_backing::remote_witness::{
     namespace, Action, CanonicalState, Phase, Record, Request, Role, Rpc, SessionAuthorization,
     StateStore,
@@ -61,16 +64,6 @@ fn authority() -> (Arc<dyn Rpc>, Arc<dyn Rpc>) {
         Arc::new(RoleRpc(authority.clone(), Role::Writer)),
         Arc::new(RoleRpc(authority, Role::Admin)),
     )
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        operation_id: [0; 16],
-        expected: None,
-        action: Action::Inspect,
-        authorization: None,
-    })
-    .unwrap()
 }
 
 fn entries(root: &Path) -> Vec<String> {
@@ -123,48 +116,6 @@ const FAILED: i32 = 3;
 /// Exit status of a step that could not arrange its interruption.
 const UNAVAILABLE: i32 = 77;
 
-/// Kill this process at its first positional file write. False where
-/// seccomp filters are unavailable.
-fn die_at_the_first_file_write() -> bool {
-    let statement = |code: u32, k: u32, jt: u8, jf: u8| libc::sock_filter {
-        code: code as u16,
-        jt,
-        jf,
-        k,
-    };
-    let filter = [
-        // seccomp_data.nr
-        statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
-        statement(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            libc::SYS_pwrite64 as u32,
-            0,
-            1,
-        ),
-        statement(
-            libc::BPF_RET | libc::BPF_K,
-            libc::SECCOMP_RET_KILL_PROCESS,
-            0,
-            0,
-        ),
-        statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
-    ];
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr() as *mut libc::sock_filter,
-    };
-    // SAFETY: both calls affect only this thread, which runs the command;
-    // the program outlives them.
-    unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-            && libc::prctl(
-                libc::PR_SET_SECCOMP,
-                libc::SECCOMP_MODE_FILTER,
-                &program as *const libc::sock_fprog,
-            ) == 0
-    }
-}
-
 /// Make every write that would grow a file fail (EFBIG), as on a full
 /// disk: a zero file-size limit for this process, with the signal that
 /// accompanies it ignored. Pipes, such as the test's output, are unaffected.
@@ -184,7 +135,8 @@ fn refuse_file_writes() -> bool {
 fn step(step: &str, path: &Path) -> ! {
     let (command, interruption) = step.split_once(' ').unwrap();
     let arranged = match interruption {
-        "killed" => die_at_the_first_file_write(),
+        // Killed at its first positional file write.
+        "killed" => seccomp::on(libc::SYS_pwrite64, None, seccomp::KILLS),
         "refused" => refuse_file_writes(),
         // The binding is the first 64-byte write of a creation (the marker
         // is 27 bytes).

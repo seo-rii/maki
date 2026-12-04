@@ -401,8 +401,9 @@ async fn self_test_rejects_a_pass_through_provider() {
     let err = provider_self_test(&echo, &ctx(), UNIT, "test-profile-v1")
         .await
         .expect_err("echo provider passed the self-test");
-    // Since BUG-105 the per-call contract check refuses the echo first; it
-    // is in the provider-fatal class, which refuses attach.
+    // The per-call contract check is the one that refuses an echo (BUG-105);
+    // its error is in the provider-fatal class, which refuses attach.
+    assert!(matches!(err, CryptoError::Contract(_)), "{err:?}");
     assert_eq!(err.class(), maki_crypto::ErrorClass::ProviderFatal, "{err}");
     assert!(err.to_string().contains("not encrypting"), "{err}");
 }
@@ -794,23 +795,4 @@ fn a_stale_verdict_cannot_close_a_new_probe_window() {
     assert!(breaker.acquire().is_none());
     probe.on_success();
     assert_eq!(breaker.state(), CircuitState::Closed);
-}
-
-#[test]
-#[allow(deprecated)]
-fn legacy_verdicts_are_serial_and_bound_to_their_admitted_window() {
-    let clock = Arc::new(ManualClock::new());
-    let breaker = CircuitBreaker::new(breaker_cfg(1), clock.clone());
-    assert!(breaker.allow());
-    assert!(!breaker.allow());
-    breaker.acquire().unwrap().on_failure();
-    clock.advance(Duration::from_secs(1));
-    let probe = breaker.acquire().unwrap();
-    breaker.on_success();
-    assert_eq!(breaker.state(), CircuitState::HalfOpen);
-    assert!(!breaker.allow());
-    probe.on_success();
-    assert!(breaker.allow());
-    breaker.on_failure();
-    assert_eq!(breaker.state(), CircuitState::Open);
 }

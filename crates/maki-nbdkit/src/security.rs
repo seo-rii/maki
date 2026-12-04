@@ -108,31 +108,50 @@ fn swap_fields(line: &str) -> impl Iterator<Item = &str> {
     line.split([' ', '\t']).filter(|field| !field.is_empty())
 }
 
-fn decode_swap_filename(name: &str) -> Option<String> {
-    if !name.starts_with('/') || name.contains('\0') {
-        return None;
-    }
-    let bytes = name.as_bytes();
+/// Why [`unescape_kernel_path`] refused a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelEscapeError {
+    /// A backslash without three bytes after it.
+    Truncated,
+    /// A backslash sequence the kernel does not write.
+    Unknown,
+}
+
+/// Decode a path the kernel wrote into `/proc/swaps` or a mountinfo field
+/// into its exact bytes. Both escape exactly space (`\040`), tab (`\011`),
+/// newline (`\012`) and backslash (`\134`), so any other backslash sequence
+/// is a malformed table. Decoded once, so a literal "\\040" stays literal.
+fn unescape_kernel_path(bytes: &[u8]) -> Result<Vec<u8>, KernelEscapeError> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut offset = 0;
     while offset < bytes.len() {
         if bytes[offset] == b'\\' {
-            // seq_file_path escapes exactly space, tab, newline and
-            // backslash. Decode once so a literal "\\040" stays literal.
-            decoded.push(match bytes.get(offset + 1..offset + 4)? {
-                b"040" => b' ',
-                b"011" => b'\t',
-                b"012" => b'\n',
-                b"134" => b'\\',
-                _ => return None,
-            });
+            decoded.push(
+                match bytes
+                    .get(offset + 1..offset + 4)
+                    .ok_or(KernelEscapeError::Truncated)?
+                {
+                    b"040" => b' ',
+                    b"011" => b'\t',
+                    b"012" => b'\n',
+                    b"134" => b'\\',
+                    _ => return Err(KernelEscapeError::Unknown),
+                },
+            );
             offset += 4;
         } else {
             decoded.push(bytes[offset]);
             offset += 1;
         }
     }
-    String::from_utf8(decoded).ok()
+    Ok(decoded)
+}
+
+fn decode_swap_filename(name: &str) -> Option<String> {
+    if !name.starts_with('/') || name.contains('\0') {
+        return None;
+    }
+    String::from_utf8(unescape_kernel_path(name.as_bytes()).ok()?).ok()
 }
 
 /// Parse `/proc/swaps`. The file always starts with a `Filename` header
@@ -186,17 +205,39 @@ pub fn parse_proc_swaps(text: &str) -> Result<Vec<SwapEntry>, String> {
     Ok(entries)
 }
 
-/// Swap entries `classify` does not prove RAM-only or encrypted. An
-/// unparseable file is an error.
+/// What `/proc/swaps` lists, classified for the secure-swap policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwapInventory {
+    /// How many swap areas are in use.
+    pub areas: usize,
+    /// The areas `classify` does not prove RAM-only or encrypted, by name.
+    pub unsafe_names: Vec<String>,
+}
+
+/// Parse `/proc/swaps` and classify every area, as the secure-swap policy
+/// does at attach. An unparseable file is an error, never "no swap".
+pub fn swap_inventory(
+    proc_swaps: &str,
+    classify: impl Fn(&str) -> SwapSafety,
+) -> Result<SwapInventory, String> {
+    let entries = parse_proc_swaps(proc_swaps)?;
+    Ok(SwapInventory {
+        areas: entries.len(),
+        unsafe_names: entries
+            .into_iter()
+            .filter(|entry| classify(&entry.name) == SwapSafety::Unsafe)
+            .map(|entry| entry.name)
+            .collect(),
+    })
+}
+
+/// Swap entries `classify` does not prove RAM-only or encrypted (the
+/// policy's [`swap_inventory`]). An unparseable file is an error.
 pub fn unsafe_swaps(
     proc_swaps: &str,
     classify: impl Fn(&str) -> SwapSafety,
 ) -> Result<Vec<String>, String> {
-    Ok(parse_proc_swaps(proc_swaps)?
-        .into_iter()
-        .filter(|entry| classify(&entry.name) == SwapSafety::Unsafe)
-        .map(|entry| entry.name)
-        .collect())
+    swap_inventory(proc_swaps, classify).map(|inventory| inventory.unsafe_names)
 }
 
 /// The index of a `/dev/zramN` device — exactly that path, so a swap file
@@ -458,9 +499,14 @@ mod linux {
         let security = &config.security;
         let mut core_dump_disabled = false;
         if security.disable_core_dump {
-            // SAFETY: plain prctl/setrlimit calls with constant arguments.
+            // glibc's variadic `prctl` reads each argument after the option
+            // as an `unsigned long`; an `int` would leave its upper half
+            // unspecified on LP64.
+            let zero: libc::c_ulong = 0;
+            // SAFETY: plain prctl/setrlimit calls with constant arguments of
+            // the types the kernel reads; `limit` outlives the call.
             unsafe {
-                if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                if libc::prctl(libc::PR_SET_DUMPABLE, zero, zero, zero, zero) != 0 {
                     return Err(DaemonError::Refused(format!(
                         "security.disable_core_dump: PR_SET_DUMPABLE failed: {}",
                         std::io::Error::last_os_error()
@@ -476,7 +522,7 @@ mod linux {
                         std::io::Error::last_os_error()
                     )));
                 }
-                if libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                if libc::prctl(libc::PR_GET_DUMPABLE, zero, zero, zero, zero) != 0 {
                     return Err(DaemonError::Refused(
                         "security.disable_core_dump: process is still dumpable".to_string(),
                     ));
@@ -518,20 +564,17 @@ mod linux {
                      the swap layout is unknown, refusing to assume it is safe"
                 ))
             })?;
-            let entries = parse_proc_swaps(&text).map_err(|e| {
+            let inventory = swap_inventory(&text, classify_swap).map_err(|e| {
                 DaemonError::Refused(format!(
                     "security.require_secure_swap_policy: {e}; refusing to assume it is safe"
                 ))
             })?;
-            let unsafe_entries: Vec<String> = entries
-                .iter()
-                .filter(|entry| classify_swap(&entry.name) == SwapSafety::Unsafe)
-                .map(|entry| entry.name.clone())
-                .collect();
-            if !unsafe_entries.is_empty() {
-                return Err(DaemonError::Refused(unsafe_swap_refusal(&unsafe_entries)));
+            if !inventory.unsafe_names.is_empty() {
+                return Err(DaemonError::Refused(unsafe_swap_refusal(
+                    &inventory.unsafe_names,
+                )));
             }
-            if entries.is_empty() {
+            if inventory.areas == 0 {
                 "enforced: no swap".to_string()
             } else {
                 "enforced: RAM-only zram or independently backed encrypted swap only".to_string()
@@ -618,6 +661,56 @@ mod tests {
         assert!(
             unsafe_swaps("", |_| SwapSafety::Unsafe).is_err(),
             "an empty file is not the /proc/swaps format"
+        );
+    }
+
+    /// The policy refuses by the unsafe names and words its posture by
+    /// whether any swap is in use, from one classification of the file.
+    #[test]
+    fn the_swap_inventory_counts_every_area_and_names_the_unsafe_ones() {
+        let swaps = "Filename\tType\tSize\tUsed\tPriority
+/dev/zram0 partition 8388604 0 100
+/swap\\040file file 1048572 0 -3
+";
+        let classify = |name: &str| match name {
+            "/dev/zram0" => SwapSafety::RamOnly,
+            _ => SwapSafety::Unsafe,
+        };
+        assert_eq!(
+            swap_inventory(swaps, classify).unwrap(),
+            SwapInventory {
+                areas: 2,
+                unsafe_names: vec!["/swap file".to_string()],
+            }
+        );
+        assert_eq!(
+            swap_inventory("Filename Type Size Used Priority\n", classify).unwrap(),
+            SwapInventory {
+                areas: 0,
+                unsafe_names: Vec::new(),
+            }
+        );
+    }
+
+    /// `/proc/swaps` and mountinfo share one decoder of the kernel's four
+    /// escapes, which refuses every other backslash sequence.
+    #[test]
+    fn kernel_path_escapes_decode_once_and_refuse_anything_else() {
+        assert_eq!(
+            unescape_kernel_path(br"/a\040b\011c\012d\134e\134040").unwrap(),
+            b"/a b\tc\nd\\e\\040".to_vec()
+        );
+        assert_eq!(
+            unescape_kernel_path(br"/a\04"),
+            Err(KernelEscapeError::Truncated)
+        );
+        assert_eq!(
+            unescape_kernel_path(br"/a\777"),
+            Err(KernelEscapeError::Unknown)
+        );
+        assert_eq!(
+            unescape_kernel_path(br"/a\000"),
+            Err(KernelEscapeError::Unknown)
         );
     }
 

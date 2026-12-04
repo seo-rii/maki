@@ -62,6 +62,7 @@ not invent a free-space observation.
 | `maki_admission_slots` | Retained admission permits, including extra parallel batches and storage that continues after its caller is cancelled |
 | `maki_active_callbacks` | Compatibility alias of `maki_admission_slots`; it is not the number of public requests |
 | `maki_requests_success_total`, `maki_requests_error_total`, `maki_requests_cancelled_total` | Exactly one completed outcome per started Engine call; unwinding counts as an error |
+| `maki_panics_caught_total` | Panics the plugin caught at its boundaries (an engine call of an NBD request, an nbdkit callback) since the daemon started; each failed its request or callback with EIO and is logged at `ERROR` with the panic's message (engine-call panics at most one line a second, counting the ones suppressed). Also `panics_caught_total` in `maki status`. Any increase is a bug to report |
 | `maki_request_seconds` | All public Engine calls from first poll through return or cancellation, including validation, provider, admission, unit/volume locks and blocking-pool waits |
 | `maki_read_request_seconds`, `maki_write_request_seconds`, `maki_trim_request_seconds`, `maki_flush_request_seconds` | The same complete interval split by operation |
 | `maki_fua_request_seconds` | Complete write/trim calls submitted with FUA, including unsuccessful outcomes |
@@ -158,7 +159,12 @@ corrupt slot. With `memory_lock_mode = "secure-buffers"`, a secret buffer
 that could not be page-locked is logged as a `WARN` at the first failure and
 each time the count doubles; the count is
 `security.secret_buffer_lock_failures` in `maki status` and
-`maki_secret_buffer_lock_failures_total` in `maki metrics`. A connection
+`maki_secret_buffer_lock_failures_total` in `maki metrics`. A panic caught
+at an NBD request's engine call or at an nbdkit callback is an `ERROR` line
+with the panic's message (and the callback's name); the request or callback
+fails with EIO, and the panic is counted in `maki_panics_caught_total` (see
+the table above). A panic during startup fails it with `startup failed:
+panic during startup: <message>`. A connection
 that the plugin refuses because the volume was never opened is logged too,
 with the reason (startup failed, or startup never ran because the nbdkit is
 older than 1.22 and has no `.after_fork`). Payload bytes are never

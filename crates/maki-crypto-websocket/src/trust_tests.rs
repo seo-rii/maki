@@ -4,7 +4,8 @@
 
 use rustls::pki_types::{pem::PemObject as _, CertificateDer, TrustAnchor};
 
-use super::{trusted_roots, WsTlsOptions};
+use super::tls::trusted_roots;
+use super::WsTlsOptions;
 use maki_crypto::tls_trust::COMPILED_IN_ROOTS;
 
 fn anchor(pem: &[u8]) -> TrustAnchor<'static> {

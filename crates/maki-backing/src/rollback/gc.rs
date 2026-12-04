@@ -3,43 +3,20 @@
 use std::collections::BTreeSet;
 use std::io;
 
+use super::remote::inspect;
 use crate::file::GcRemoval;
-use crate::remote_witness::{namespace, Action, Record, Request, Rpc};
+use crate::remote_witness::{namespace, Rpc};
 use crate::{Backing, FileBacking, VolumeLock};
 
 pub(super) const TOMBSTONE: &str = ".remote-gc-";
 /// Held exclusively by every operation that changes a remote root.
 pub(super) const OPERATION_LOCK: &str = "remote.operation.lock";
-const MAGIC: &[u8] = b"MAKI-REMOTE-WITNESS-COW-V2\n";
 const REPORT_DETAIL_LIMIT: usize = 4096;
 
+/// The fence of a namespace's name, read as the authority's records read
+/// it; `None` for any other name.
 pub(super) fn namespace_fence(name: &str) -> Option<u64> {
-    let bytes = name.as_bytes();
-    if bytes.len() != 56
-        || !bytes.starts_with(b"remote-")
-        || bytes[23] != b'-'
-        || !bytes[7..23]
-            .iter()
-            .chain(&bytes[24..])
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        || bytes[24..].iter().all(|b| *b == b'0')
-    {
-        return None;
-    }
-    u64::from_str_radix(&name[7..23], 16)
-        .ok()
-        .filter(|fence| *fence != 0)
-}
-
-fn inspect(rpc: &dyn Rpc) -> io::Result<Record> {
-    let record = rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })?;
-    record.validate()?;
-    Ok(record)
+    crate::remote_witness::namespace_fence(name).ok()
 }
 
 /// Totals across all pages, including names omitted from the report details.
@@ -196,16 +173,7 @@ impl<'a> OperationGuard<'a> {
         rpc: &dyn Rpc,
         only: Option<&BTreeSet<String>>,
     ) -> io::Result<GcReport> {
-        let marker = self.disk.open(super::MARKER, false)?;
-        let mut bytes = [0; MAGIC.len()];
-        if marker.len()? != bytes.len() as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GC requires remote rollback backing",
-            ));
-        }
-        marker.read_at(0, &mut bytes)?;
-        if bytes != MAGIC {
+        if !super::remote::holds_remote_marker(self.disk)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "GC requires remote rollback backing",
@@ -270,11 +238,15 @@ impl<'a> OperationGuard<'a> {
                         continue;
                     }
                 };
+                // The root's own files. The staged marker and binding are
+                // not among them: a creation or its resume consumes both
+                // before the first activation, so one beside an activated
+                // root was put there by hand and is reported as unknown.
                 if [
                     super::MARKER,
-                    "remote.enroll.lock",
-                    "remote.operation.lock",
-                    "remote.enrollment",
+                    super::ENROLL_LOCK,
+                    OPERATION_LOCK,
+                    super::enrollment::FILE,
                 ]
                 .contains(&entry.as_str())
                 {

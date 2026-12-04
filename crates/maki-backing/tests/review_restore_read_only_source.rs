@@ -13,35 +13,21 @@
 //! without them those cases are skipped with the reason printed.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
+
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use authority::{inspect, StoreRpc};
 use maki_backing::remote_gc::OperationGuard;
-use maki_backing::remote_witness::{Action, Descriptor, Record, Request, Role, Rpc, StateStore};
-use maki_backing::{Backing, FileBacking, MemBacking, RollbackBacking};
-
-struct Admin(Mutex<StateStore>);
-
-impl Rpc for Admin {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.0.lock().unwrap().handle(Role::Admin, request)
-    }
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
-}
+use maki_backing::remote_witness::{Descriptor, Role};
+use maki_backing::{Backing, FileBacking, RollbackBacking};
 
 fn write(backing: &RollbackBacking, data: &[u8]) {
     let file = backing.open("payload", true).unwrap();
@@ -62,15 +48,13 @@ struct Fixture {
     root: tempfile::TempDir,
     snapshot: tempfile::TempDir,
     source: Descriptor,
-    rpc: Arc<Admin>,
+    rpc: Arc<StoreRpc>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let rpc = Arc::new(Admin(Mutex::new(
-            StateStore::create_backing(Arc::new(MemBacking::new()), [0x5A; 16]).unwrap(),
-        )));
+        let rpc = StoreRpc::in_memory([0x5A; 16], Role::Admin);
         let backing = RollbackBacking::create_remote(root.path(), rpc.clone(), 4096).unwrap();
         write(&backing, b"snapshot");
         let snapshot = tempfile::tempdir().unwrap();

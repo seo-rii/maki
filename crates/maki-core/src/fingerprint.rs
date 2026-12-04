@@ -52,11 +52,10 @@ impl<H: Hasher + Clone> Fingerprint<H> {
             self.hasher.write(&self.pending);
             self.pending_len = 0;
         }
-        let mut blocks = bytes.chunks_exact(BLOCK);
-        for block in &mut blocks {
+        let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+        for block in blocks {
             self.hasher.write(block);
         }
-        let rest = blocks.remainder();
         self.pending[..rest.len()].copy_from_slice(rest);
         self.pending_len = rest.len();
     }

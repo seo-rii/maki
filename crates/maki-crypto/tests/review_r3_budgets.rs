@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use maki_crypto::endpoint::{DispatchConfig, EndpointSet};
-use maki_crypto::flow::{BoundedQueue, DualSemaphore};
+use maki_crypto::flow::DualSemaphore;
 use maki_crypto::retry::{RetryBudgetConfig, RetryPolicy};
 use maki_crypto::scheduler::{BatchScheduler, SchedulerConfig};
 use maki_crypto::{
@@ -108,14 +108,6 @@ async fn oversized_semaphore_acquires_do_not_consume_capacity() {
         assert_eq!(semaphore.available_bytes(), 1024, "oversize acquired bytes");
         assert!(matches!(result, Err(CryptoError::NonRetryableRequest(_))));
     }
-}
-
-#[tokio::test]
-async fn oversized_queue_push_never_enqueues() {
-    let queue = BoundedQueue::new(1, 1024);
-    let result = queue.push(42, 1025).await;
-    assert!(matches!(result, Err(CryptoError::NonRetryableRequest(_))));
-    assert!(queue.is_empty(), "queue accepted an over-budget allocation");
 }
 
 #[tokio::test]

@@ -231,7 +231,7 @@ fn ciphertext_and_sequence_reads_reject_out_of_range_units() {
 }
 
 #[test]
-fn first_allocated_unit_ignores_unused_tail_of_last_shard() {
+fn allocated_units_ignore_unused_tail_of_last_shard() {
     let (backing, geometry, mut store, _dir) = store(false, 6);
     store.reserve_slot(5).unwrap();
     drop(store);
@@ -246,10 +246,9 @@ fn first_allocated_unit_ignores_unused_tail_of_last_shard() {
     }
 
     let mut store = SlotStore::open(backing, geometry).unwrap();
-    assert_eq!(store.first_allocated_unit(), None);
     assert_eq!(store.allocated_units().next(), None);
     store.mark_allocated(5).unwrap();
-    assert_eq!(store.first_allocated_unit(), Some(5));
+    assert_eq!(store.allocated_units().next(), Some(5));
 }
 
 #[test]

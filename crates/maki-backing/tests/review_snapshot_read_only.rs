@@ -12,33 +12,19 @@
 //! returned. The authority and the live root are left as they were.
 #![cfg(target_os = "linux")]
 
+#[path = "support/authority.rs"]
+mod authority;
+
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use authority::{inspect, StoreRpc};
 use maki_backing::remote_witness::{
-    Action, Phase, Record, Request, Role, Rpc, SessionAuthorization, StateStore,
+    Action, Phase, Record, Request, Role, Rpc, SessionAuthorization,
 };
-use maki_backing::{Backing, MemBacking, ReadOnlyRollbackBacking, RollbackBacking};
-
-struct Admin(Mutex<StateStore>);
-
-impl Rpc for Admin {
-    fn call(&self, request: &Request) -> io::Result<Record> {
-        self.0.lock().unwrap().handle(Role::Admin, request)
-    }
-}
-
-fn inspect(rpc: &dyn Rpc) -> Record {
-    rpc.call(&Request {
-        authorization: None,
-        operation_id: *uuid::Uuid::new_v4().as_bytes(),
-        expected: None,
-        action: Action::Inspect,
-    })
-    .unwrap()
-}
+use maki_backing::{Backing, ReadOnlyRollbackBacking, RollbackBacking};
 
 fn write(backing: &RollbackBacking, data: &[u8]) {
     let file = backing.open("payload", true).unwrap();
@@ -82,15 +68,13 @@ fn tree(root: &Path) -> BTreeSet<(String, u64)> {
 /// A detached volume that holds `payload`.
 struct Volume {
     root: tempfile::TempDir,
-    rpc: Arc<Admin>,
+    rpc: Arc<StoreRpc>,
 }
 
 impl Volume {
     fn new(payload: &[u8]) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let rpc = Arc::new(Admin(Mutex::new(
-            StateStore::create_backing(Arc::new(MemBacking::new()), [0x5A; 16]).unwrap(),
-        )));
+        let rpc = StoreRpc::in_memory([0x5A; 16], Role::Admin);
         let backing = RollbackBacking::create_remote(root.path(), rpc.clone(), 4096).unwrap();
         write(&backing, payload);
         drop(backing);
@@ -190,7 +174,7 @@ fn a_snapshot_refuses_a_claimed_authority_and_creates_nothing() {
 /// An authority that claims a writer on its `at`-th inspection, before it
 /// answers it.
 struct Racing {
-    inner: Arc<Admin>,
+    inner: Arc<StoreRpc>,
     inspections: Mutex<u32>,
     at: u32,
 }

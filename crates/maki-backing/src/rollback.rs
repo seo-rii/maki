@@ -648,6 +648,23 @@ fn open_marker(
 /// canonical encoding of a valid manifest of the anchor's identity and
 /// generation, and the slot has the size of the manifest's capacity.
 fn select_manifest(disk: &dyn Backing, anchor: &Anchor) -> io::Result<(usize, Manifest)> {
+    let (slot, manifest, _) = find_manifest(disk, anchor, || {
+        invalid("no exact witnessed manifest: backing may be rolled back or incomplete")
+    })?;
+    Ok((slot, manifest))
+}
+
+/// [`select_manifest`] with the manifest's bytes, for a local or a remote
+/// root. A slot that is missing, short or holds anything else is passed
+/// over. When neither slot holds the manifest, the error is the first
+/// storage failure met (a readable exact copy could still have recovered
+/// the backing, so unreadable storage is not reported as a proven
+/// rollback), or else `none()`, which must be `InvalidData`.
+fn find_manifest(
+    disk: &dyn Backing,
+    anchor: &Anchor,
+    none: impl FnOnce() -> io::Error,
+) -> io::Result<(usize, Manifest, Vec<u8>)> {
     let mut storage_error = None;
     for (slot, name) in MANIFESTS.iter().enumerate() {
         let candidate = (|| {
@@ -683,10 +700,10 @@ fn select_manifest(disk: &dyn Backing, anchor: &Anchor) -> io::Result<(usize, Ma
             {
                 return Err(invalid("noncanonical or foreign rollback manifest"));
             }
-            Ok(manifest)
+            Ok((manifest, bytes))
         })();
         match candidate {
-            Ok(manifest) => return Ok((slot, manifest)),
+            Ok((manifest, bytes)) => return Ok((slot, manifest, bytes)),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -695,18 +712,13 @@ fn select_manifest(disk: &dyn Backing, anchor: &Anchor) -> io::Result<(usize, Ma
                         | io::ErrorKind::InvalidData
                 ) => {}
             Err(error) => {
-                // A readable exact copy can still recover the backing.
-                // If neither candidate can be authenticated, preserve
-                // inability to read storage instead of claiming rollback.
                 if storage_error.is_none() {
                     storage_error = Some(error);
                 }
             }
         }
     }
-    Err(storage_error.unwrap_or_else(|| {
-        invalid("no exact witnessed manifest: backing may be rolled back or incomplete")
-    }))
+    Err(storage_error.unwrap_or_else(none))
 }
 
 /// Open the arena of `disk`, which must have the size `manifest`'s
@@ -1138,16 +1150,21 @@ fn write_manifest(disk: &dyn Backing, slot: usize, bytes: &[u8]) -> io::Result<(
 
 impl State {
     fn check(&mut self) -> io::Result<()> {
-        if self.poisoned {
-            return Err(invalid(
-                "rollback session stopped; reopen against the independent witness",
-            ));
-        }
+        self.refuse_if_stopped()?;
         if let Err(error) = self.witness.verify_current() {
             if self.witness.stops_session(&error) {
                 self.stop(&error);
             }
             return Err(error);
+        }
+        Ok(())
+    }
+
+    fn refuse_if_stopped(&self) -> io::Result<()> {
+        if self.poisoned {
+            return Err(invalid(
+                "rollback session stopped; reopen against the independent witness",
+            ));
         }
         Ok(())
     }
@@ -1234,8 +1251,16 @@ impl State {
         Ok(())
     }
 
+    /// Publish `candidate` as the next manifest generation.
+    ///
+    /// Every caller runs under the state lock of an operation that has just
+    /// passed [`State::check`], and the advance that ends the commit proves
+    /// freshness again (a compare-and-swap on the remote record, a fresh
+    /// anchor comparison locally), so the witness is not asked again here:
+    /// remotely that was one more Inspect round trip per FLUSH. A session
+    /// stopped by an earlier commit of the same operation still refuses.
     fn commit(&mut self, mut candidate: Manifest) -> io::Result<()> {
-        self.check()?;
+        self.refuse_if_stopped()?;
         candidate.next_id = self.next_id;
         candidate.generation = self
             .witness
@@ -1365,26 +1390,11 @@ impl State {
     }
 
     fn read_page(&mut self, page: &PageRef, bytes: &mut [u8]) -> io::Result<()> {
-        if let Err(error) = self.arena.read_at(page.slot * PAGE, bytes) {
-            // No mutation or uncertain commit happened here. An ordinary
-            // I/O failure refuses this operation; the next one checks the
-            // witness and authenticates the page again. Missing, short or
-            // invalid referenced evidence still stops every handle, even
-            // if the original bytes are later restored.
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-            ) {
-                self.stop(&format_args!("arena page read failed: {error}"));
-            }
-            return Err(error);
-        }
-        if page_digest(&self.committed.identity, bytes) != page.hash {
-            let error = invalid("rollback arena page authentication failed");
-            self.stop(&error);
-            return Err(error);
-        }
-        Ok(())
+        let arena = self.arena.clone();
+        let identity = self.committed.identity;
+        read_committed_page(arena.as_ref(), &identity, page, bytes, |cause| {
+            self.stop(cause)
+        })
     }
 
     /// A slot neither the committed manifest nor the working view uses.
@@ -1430,6 +1440,84 @@ impl State {
     }
 }
 
+/// Read the committed `page` of `arena` into `bytes` and authenticate it
+/// against `identity`, for a writer's or a read-only view. No mutation or
+/// uncertain commit happens here: an ordinary I/O failure refuses only this
+/// operation, and the next one checks the witness and authenticates the
+/// page again. Missing, short or invalid referenced evidence, and a page
+/// that does not authenticate, are passed to `stop` first: they stop every
+/// handle, even if the original bytes are later restored.
+fn read_committed_page(
+    arena: &dyn BackingFile,
+    identity: &[u8; 16],
+    page: &PageRef,
+    bytes: &mut [u8],
+    stop: impl FnOnce(&dyn std::fmt::Display),
+) -> io::Result<()> {
+    if let Err(error) = arena.read_at(page.slot * PAGE, bytes) {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+        ) {
+            stop(&format_args!("arena page read failed: {error}"));
+        }
+        return Err(error);
+    }
+    if page_digest(identity, bytes) != page.hash {
+        let error = invalid("rollback arena page authentication failed");
+        stop(&error);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Read `buf` at `offset` of a file of `len` bytes, for a writer's or a
+/// read-only view. `find` returns the file's first committed page among the
+/// page indexes it is given, with its index, and `read` reads and
+/// authenticates a page; where no page is committed the file reads as
+/// zeros. Each page is authenticated into private scratch before any of its
+/// bytes is exposed, and a hole-only read never allocates the scratch.
+fn read_file<S>(
+    source: &mut S,
+    len: u64,
+    offset: u64,
+    buf: &mut [u8],
+    find: impl Fn(&S, std::ops::RangeInclusive<u64>) -> Option<(u64, PageRef)>,
+    mut read: impl FnMut(&mut S, &PageRef, &mut [u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .ok_or_else(|| input("read overflow"))?;
+    if end > len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "read beyond rollback file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut at = offset;
+    while at < end {
+        let dest = (at - offset) as usize;
+        let Some((index, page)) = find(source, at / PAGE..=(end - 1) / PAGE) else {
+            buf[dest..].fill(0);
+            break;
+        };
+        let page_start = index * PAGE;
+        if at < page_start {
+            buf[dest..(page_start - offset) as usize].fill(0);
+            at = page_start;
+        }
+        bytes.resize(PAGE as usize, 0);
+        read(source, &page, &mut bytes)?;
+        let count = (PAGE - at % PAGE).min(end - at) as usize;
+        let start = (at % PAGE) as usize;
+        let dest = (at - offset) as usize;
+        buf[dest..dest + count].copy_from_slice(&bytes[start..start + count]);
+        at += count as u64;
+    }
+    Ok(())
+}
+
 struct CowFile {
     state: Arc<Mutex<State>>,
     id: u64,
@@ -1455,44 +1543,17 @@ impl BackingFile for CowFile {
             return Ok(());
         }
         let len = state.files.get(&self.id).ok_or_else(missing)?.len;
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or_else(|| input("read overflow"))?;
-        if end > len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "read beyond rollback file",
-            ));
-        }
-        // Authenticate into private scratch before exposing any bytes from
-        // this page. A hole-only read never needs to allocate it.
-        let mut bytes = Vec::new();
-        let mut at = offset;
-        while at < end {
-            let dest = (at - offset) as usize;
-            let Some((&index, page)) = state.files[&self.id]
-                .pages
-                .range(at / PAGE..=(end - 1) / PAGE)
-                .next()
-            else {
-                buf[dest..].fill(0);
-                break;
-            };
-            let page = page.clone();
-            let page_start = index * PAGE;
-            if at < page_start {
-                buf[dest..(page_start - offset) as usize].fill(0);
-                at = page_start;
-            }
-            bytes.resize(PAGE as usize, 0);
-            state.read_page(&page, &mut bytes)?;
-            let count = (PAGE - at % PAGE).min(end - at) as usize;
-            let start = (at % PAGE) as usize;
-            let dest = (at - offset) as usize;
-            buf[dest..dest + count].copy_from_slice(&bytes[start..start + count]);
-            at += count as u64;
-        }
-        Ok(())
+        read_file(
+            &mut *state,
+            len,
+            offset,
+            buf,
+            |state, pages| {
+                let (&index, page) = state.files[&self.id].pages.range(pages).next()?;
+                Some((index, page.clone()))
+            },
+            State::read_page,
+        )
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut state = self.state.lock();
@@ -1832,12 +1893,6 @@ pub(crate) mod fuzzing {
 
     pub(crate) fn unpublished_slot(disk: &dyn Backing, index: usize) -> io::Result<bool> {
         super::unpublished_slot(disk, index)
-    }
-
-    /// The fence of a remote namespace's name, as GC reads a root's
-    /// entries.
-    pub(crate) fn namespace_fence(name: &str) -> Option<u64> {
-        super::gc::namespace_fence(name)
     }
 
     /// The manifest a creation writes (generation 0, nothing in it), and
