@@ -27,6 +27,7 @@
 
 use crate::remote_witness::{self, CanonicalState};
 use crate::rollback::fuzzing::{self as rollback, enrollment};
+use crate::rollback::gc::TOMBSTONE;
 use crate::witness::{self, Anchor};
 use crate::{Backing, MemBacking};
 
@@ -438,7 +439,7 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
     );
     add(
         "refused-namespace-tombstone",
-        input(NAMESPACE, format!(".remote-gc-{name}").as_bytes()),
+        input(NAMESPACE, format!("{TOMBSTONE}{name}").as_bytes()),
     );
     seeds
 }

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use maki_backing::remote_witness::{Action, CanonicalState, Record, Request, Role};
+use maki_backing::remote_witness::{
+    is_final_answer, Action, CanonicalState, Record, Request, Role,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -86,11 +88,11 @@ struct Snapshot {
     revision: i64,
 }
 
-fn invalid(message: &'static str) -> io::Error {
+fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn corrupt(message: &'static str) -> io::Error {
+fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
@@ -102,7 +104,7 @@ fn network(error: reqwest::Error) -> io::Error {
         .take(32)
         .any(|cause| cause.is::<rustls::Error>())
     {
-        return corrupt("etcd TLS authentication or protocol failed");
+        return invalid_data("etcd TLS authentication or protocol failed");
     }
     if error.is_timeout() {
         io::Error::new(io::ErrorKind::TimedOut, "etcd quorum RPC deadline expired")
@@ -138,25 +140,25 @@ fn transaction_budget(left: Duration, attempts_left: usize) -> Duration {
     left / attempts_left.clamp(1, 2) as u32
 }
 
+/// Whether a request that failed on one endpoint is asked of the next: every
+/// failure but a final answer ([`is_final_answer`], which a refused TLS
+/// handshake is too, see [`network`]).
 fn retryable(error: &io::Error) -> bool {
-    !matches!(
-        error.kind(),
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
-    )
+    !is_final_answer(error)
 }
 
 fn decimal(value: &Value) -> io::Result<u64> {
     let text = value
         .as_str()
-        .ok_or_else(|| corrupt("invalid etcd integer encoding"))?;
+        .ok_or_else(|| invalid_data("invalid etcd integer encoding"))?;
     if text.is_empty()
         || (text.len() > 1 && text.starts_with('0'))
         || !text.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(corrupt("invalid etcd integer encoding"));
+        return Err(invalid_data("invalid etcd integer encoding"));
     }
     text.parse()
-        .map_err(|_| corrupt("etcd integer outside range"))
+        .map_err(|_| invalid_data("etcd integer outside range"))
 }
 
 fn encoded(bytes: &[u8]) -> String {
@@ -167,12 +169,12 @@ impl EtcdStore {
     fn configured(options: EtcdOptions) -> io::Result<Self> {
         let timeout = crate::timeout(options.timeout_ms)?;
         if options.cluster_id == 0 || options.storage_identity.is_nil() {
-            return Err(invalid(
+            return Err(invalid_input(
                 "etcd cluster and storage identity pins are required",
             ));
         }
         if !(1..=MAX_ENDPOINTS).contains(&options.endpoints.len()) {
-            return Err(invalid("etcd needs one to eight distinct endpoints"));
+            return Err(invalid_input("etcd needs one to eight distinct endpoints"));
         }
         if options.key.len() > 1024
             || !options.key.starts_with("/maki/witness/")
@@ -183,7 +185,7 @@ impl EtcdStore {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
         {
-            return Err(invalid(
+            return Err(invalid_input(
                 "etcd witness key must be a bounded /maki/witness/ path",
             ));
         }
@@ -206,15 +208,15 @@ impl EtcdStore {
         let mut endpoints = Vec::with_capacity(options.endpoints.len());
         for endpoint in options.endpoints {
             if endpoint.address.port() == 0 || !addresses.insert(endpoint.address) {
-                return Err(invalid(
+                return Err(invalid_input(
                     "etcd endpoints must have distinct nonzero socket addresses",
                 ));
             }
             let name = rustls::pki_types::ServerName::try_from(endpoint.server_name.clone())
-                .map_err(|_| invalid("invalid etcd certificate server name"))?;
+                .map_err(|_| invalid_input("invalid etcd certificate server name"))?;
             if let rustls::pki_types::ServerName::IpAddress(ip) = name {
                 if std::net::IpAddr::from(ip) != endpoint.address.ip() {
-                    return Err(invalid(
+                    return Err(invalid_input(
                         "etcd IP certificate identity must match its pinned socket IP",
                     ));
                 }
@@ -225,7 +227,7 @@ impl EtcdStore {
                 endpoint.server_name.clone()
             };
             let base = reqwest::Url::parse(&format!("https://{host}:{}/", endpoint.address.port()))
-                .map_err(|_| invalid("invalid etcd endpoint URL"))?;
+                .map_err(|_| invalid_input("invalid etcd endpoint URL"))?;
             let client = reqwest::blocking::Client::builder()
                 .use_preconfigured_tls(tls.clone())
                 .http1_only()
@@ -239,7 +241,7 @@ impl EtcdStore {
                 .connect_timeout(timeout)
                 .timeout(timeout)
                 .build()
-                .map_err(|_| invalid("invalid etcd TLS client configuration"))?;
+                .map_err(|_| invalid_input("invalid etcd TLS client configuration"))?;
             endpoints.push(Endpoint { client, base });
         }
         Ok(Self {
@@ -264,7 +266,7 @@ impl EtcdStore {
         identity: [u8; 16],
     ) -> io::Result<(Self, Record)> {
         if identity != *options.storage_identity.as_bytes() {
-            return Err(invalid(
+            return Err(invalid_input(
                 "initialization identity differs from configured pin",
             ));
         }
@@ -286,9 +288,9 @@ impl EtcdStore {
         // The preceding Range authenticated the cluster on this exact endpoint.
         let response = store.post(endpoint, "/v3/kv/txn", &body, remaining(deadline)?)?;
         if let Transaction::Compared(range) = transaction(&response)? {
-            store
-                .snapshot(range)?
-                .ok_or_else(|| corrupt("etcd enrollment comparison returned no existing state"))?;
+            store.snapshot(range)?.ok_or_else(|| {
+                invalid_data("etcd enrollment comparison returned no existing state")
+            })?;
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "etcd witness initialization comparison failed",
@@ -390,15 +392,15 @@ impl EtcdStore {
                 "etcd RPC budget exhausted",
             ));
         }
-        let bytes = serde_json::to_vec(body).map_err(|_| invalid("invalid etcd request"))?;
+        let bytes = serde_json::to_vec(body).map_err(|_| invalid_input("invalid etcd request"))?;
         if bytes.len() > MAX_JSON_BYTES {
-            return Err(invalid("etcd request exceeds size limit"));
+            return Err(invalid_input("etcd request exceeds size limit"));
         }
         let endpoint = &self.endpoints[endpoint];
         let url = endpoint
             .base
             .join(path)
-            .map_err(|_| invalid("invalid etcd request path"))?;
+            .map_err(|_| invalid_input("invalid etcd request path"))?;
         let response = endpoint
             .client
             .post(url)
@@ -413,8 +415,8 @@ impl EtcdStore {
                     io::ErrorKind::PermissionDenied,
                     "etcd backend authentication denied",
                 ),
-                400 => invalid("etcd backend rejected request"),
-                300..=399 => corrupt("etcd redirects are forbidden"),
+                400 => invalid_input("etcd backend rejected request"),
+                300..=399 => invalid_data("etcd redirects are forbidden"),
                 _ => io::Error::other("etcd backend unavailable"),
             });
         }
@@ -422,7 +424,7 @@ impl EtcdStore {
             .content_length()
             .is_some_and(|len| len > MAX_JSON_BYTES as u64)
         {
-            return Err(corrupt("etcd response exceeds size limit"));
+            return Err(invalid_data("etcd response exceeds size limit"));
         }
         let mut bytes = Vec::new();
         response
@@ -463,12 +465,12 @@ impl EtcdStore {
 /// from the pinned cluster.
 fn answer(bytes: &[u8], cluster_id: u64) -> io::Result<Value> {
     if bytes.len() > MAX_JSON_BYTES {
-        return Err(corrupt("etcd response exceeds size limit"));
+        return Err(invalid_data("etcd response exceeds size limit"));
     }
     let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| corrupt("invalid etcd response JSON"))?;
+        serde_json::from_slice(bytes).map_err(|_| invalid_data("invalid etcd response JSON"))?;
     if decimal(&value["header"]["cluster_id"])? != cluster_id {
-        return Err(corrupt(
+        return Err(invalid_data(
             "etcd response differs from pinned cluster identity",
         ));
     }
@@ -497,8 +499,8 @@ fn transaction(response: &Value) -> io::Result<Transaction<'_>> {
             .filter(|responses| responses.len() == 1)
             .and_then(|responses| responses[0].get("response_range"))
             .map(Transaction::Compared)
-            .ok_or_else(|| corrupt("etcd comparison returned no exact predecessor")),
-        None => Err(corrupt("invalid etcd transaction response")),
+            .ok_or_else(|| invalid_data("etcd comparison returned no exact predecessor")),
+        None => Err(invalid_data("invalid etcd transaction response")),
     }
 }
 
@@ -507,7 +509,7 @@ fn transaction(response: &Value) -> io::Result<Transaction<'_>> {
 /// commit whose answer was lost), and a conflict otherwise.
 fn compared(observed: Option<Snapshot>, role: Role, request: &Request) -> io::Result<Record> {
     let observed =
-        observed.ok_or_else(|| corrupt("etcd witness key vanished during comparison"))?;
+        observed.ok_or_else(|| invalid_data("etcd witness key vanished during comparison"))?;
     let replay = observed.state.apply(role, request)?;
     if replay.encode()? == observed.bytes {
         return Ok(replay.record().clone());
@@ -525,14 +527,14 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
         .get("more")
         .is_some_and(|more| more.as_bool() != Some(false))
     {
-        return Err(corrupt("etcd exact key read was truncated"));
+        return Err(invalid_data("etcd exact key read was truncated"));
     }
     let count = response.get("count").map(decimal).transpose()?.unwrap_or(0);
     let entries = response
         .get("kvs")
         .map(|kvs| {
             kvs.as_array()
-                .ok_or_else(|| corrupt("invalid etcd range entries"))
+                .ok_or_else(|| invalid_data("invalid etcd range entries"))
         })
         .transpose()?;
     if count == 0 && entries.is_none_or(Vec::is_empty) {
@@ -541,39 +543,41 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
     let entry = entries
         .filter(|entries| count == 1 && entries.len() == 1)
         .map(|entries| &entries[0])
-        .ok_or_else(|| corrupt("invalid etcd exact key response"))?;
+        .ok_or_else(|| invalid_data("invalid etcd exact key response"))?;
     if entry.get("key").and_then(Value::as_str) != Some(key) {
-        return Err(corrupt(
+        return Err(invalid_data(
             "etcd response key differs from configured authority",
         ));
     }
     if entry.get("lease").map(decimal).transpose()?.unwrap_or(0) != 0 {
-        return Err(corrupt(
+        return Err(invalid_data(
             "etcd witness authority must never have an expiring lease",
         ));
     }
     let value = entry
         .get("value")
         .and_then(Value::as_str)
-        .ok_or_else(|| corrupt("etcd witness value is absent"))?;
+        .ok_or_else(|| invalid_data("etcd witness value is absent"))?;
     if value.len() > MAX_STATE_BYTES.div_ceil(3) * 4 {
-        return Err(corrupt("etcd witness value exceeds size limit"));
+        return Err(invalid_data("etcd witness value exceeds size limit"));
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(value)
-        .map_err(|_| corrupt("invalid etcd witness base64"))?;
+        .map_err(|_| invalid_data("invalid etcd witness base64"))?;
     // STANDARD rejects noncanonical padding and nonzero trailing bits.
     if bytes.len() > MAX_STATE_BYTES {
-        return Err(corrupt("invalid or oversized etcd witness encoding"));
+        return Err(invalid_data("invalid or oversized etcd witness encoding"));
     }
     let revision = decimal(&entry["mod_revision"])?;
     let revision = i64::try_from(revision)
         .ok()
         .filter(|revision| *revision > 0)
-        .ok_or_else(|| corrupt("invalid etcd authority modification revision"))?;
+        .ok_or_else(|| invalid_data("invalid etcd authority modification revision"))?;
     let state = CanonicalState::decode(&bytes)?;
     if state.record().identity != *identity {
-        return Err(corrupt("etcd value differs from pinned storage identity"));
+        return Err(invalid_data(
+            "etcd value differs from pinned storage identity",
+        ));
     }
     Ok(Some(Snapshot {
         state,
@@ -586,7 +590,7 @@ pub fn state_handler(store: EtcdStore) -> Arc<Handler> {
     let handler = record_handler(store);
     Arc::new(move |role, bytes, deadline| {
         serde_json::to_value(handler(role, bytes, deadline)?)
-            .map_err(|_| corrupt("invalid witness state"))
+            .map_err(|_| invalid_data("invalid witness state"))
     })
 }
 

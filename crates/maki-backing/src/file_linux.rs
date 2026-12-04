@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use super::{Backing, BackingFile, FileBacking, FileLock, GcRemoval, RealFile, VolumeLock};
 use crate::path::validate;
+use crate::rollback::gc::TOMBSTONE;
+use crate::rollback::{ARENA, LOCK, MANIFESTS};
 
 pub(super) struct Directory(File);
 
@@ -938,14 +940,7 @@ impl Directory {
         let mut files = Vec::new();
         let mut lock = None;
         for entry in &entries {
-            if ![
-                "rollback.arena",
-                "rollback.manifest.0",
-                "rollback.manifest.1",
-                "rollback.lock",
-            ]
-            .contains(&entry.as_str())
-            {
+            if ![ARENA, MANIFESTS[0], MANIFESTS[1], LOCK].contains(&entry.as_str()) {
                 return unrecognized();
             }
             let entry_name = name(OsStr::new(entry))?;
@@ -963,7 +958,7 @@ impl Directory {
             {
                 return unrecognized();
             }
-            if entry == "rollback.lock" {
+            if entry == LOCK {
                 match file.try_lock() {
                     // `FileLock` unlocks on every return, here and in the
                     // caller.
@@ -1022,7 +1017,7 @@ impl Directory {
             ));
         }
         let original_name = name(OsStr::new(original))?;
-        let retired_name = name(OsStr::new(&format!(".remote-gc-{original}")))?;
+        let retired_name = name(OsStr::new(&format!("{TOMBSTONE}{original}")))?;
         let (current_name, counterpart) = if retired {
             (&retired_name, &original_name)
         } else {
@@ -1108,17 +1103,18 @@ impl Directory {
             return Ok(unfinished(true, "syncing the tombstone directory", error));
         }
         if let Some(FileLock { file }) = &lock {
-            if file.metadata()?.nlink() != 1 || !same_entry(&directory, c"rollback.lock", file)? {
+            let lock_name = name(OsStr::new(LOCK))?;
+            if file.metadata()?.nlink() != 1 || !same_entry(&directory, &lock_name, file)? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "GC retired lock changed",
                 ));
             }
             // Keep the acquired lock descriptor alive through rmdir + fsync.
-            if unsafe { libc::unlinkat(directory.as_raw_fd(), c"rollback.lock".as_ptr(), 0) } != 0 {
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), lock_name.as_ptr(), 0) } != 0 {
                 return Ok(unfinished(
                     true,
-                    "unlinking rollback.lock",
+                    format_args!("unlinking {LOCK}"),
                     io::Error::last_os_error(),
                 ));
             }
@@ -1229,12 +1225,7 @@ impl Backing for FileBacking {
 
     fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
         self.writable()?;
-        let file = self.directory.open_file(path, true, false)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Box::new(FileLock { file })),
-            Err(std::fs::TryLockError::WouldBlock) => Err(crate::lock_held(path)),
-            Err(std::fs::TryLockError::Error(error)) => Err(error),
-        }
+        super::lock_exclusive(self.directory.open_file(path, true, false)?, path)
     }
 
     fn is_read_only(&self) -> bool {

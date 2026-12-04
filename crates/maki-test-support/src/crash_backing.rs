@@ -70,7 +70,7 @@ use std::sync::Arc;
 use parking_lot::{Mutex, MutexGuard};
 use rand::Rng;
 
-use maki_backing::path::validate;
+use maki_backing::path::{self, parent, validate};
 use maki_backing::{Backing, BackingFile, VolumeLock};
 
 /// Operation descriptor passed to the fault hook.
@@ -306,20 +306,11 @@ impl Inner {
     }
 
     fn require_dir(&self, dir: &str) -> io::Result<()> {
-        let mut prefix = String::new();
-        for part in dir.split('/').filter(|part| !part.is_empty()) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            if self.volatile(&prefix).is_some() {
-                return Err(io::Error::new(io::ErrorKind::NotADirectory, prefix));
-            }
-            if !self.dirs.contains_key(&prefix) {
-                return Err(io::Error::new(io::ErrorKind::NotFound, prefix));
-            }
-        }
-        Ok(())
+        path::require_dir(
+            dir,
+            |path| self.volatile(path).is_some(),
+            |path| self.dirs.contains_key(path),
+        )
     }
 
     fn open_or_create_inode(&mut self, path: &str) -> InodeId {
@@ -338,14 +329,11 @@ impl Inner {
     /// directory name cannot be opened, locked, renamed over or unlinked as
     /// a file (EISDIR, as Linux `FileBacking` reports).
     fn require_file_name(&self, path: &str) -> io::Result<()> {
-        self.require_dir(parent(path))?;
-        if self.dirs.contains_key(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                path.to_string(),
-            ));
-        }
-        Ok(())
+        path::require_file_name(
+            path,
+            |path| self.volatile(path).is_some(),
+            |path| self.dirs.contains_key(path),
+        )
     }
 
     /// Persist only the selected operations and their dependency closure.
@@ -408,10 +396,6 @@ impl Inner {
         self.inodes.retain(|id, _| live.binary_search(id).is_ok());
         live
     }
-}
-
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
 /// Pages a dirty write touched.

@@ -597,6 +597,16 @@ struct FileLock {
 
 impl VolumeLock for FileLock {}
 
+/// Lock the opened lock `file`, named `path` in the backing, exclusively
+/// without waiting; a held lock is `WouldBlock` naming it.
+fn lock_exclusive(file: File, path: &str) -> io::Result<Box<dyn VolumeLock>> {
+    match file.try_lock() {
+        Ok(()) => Ok(Box::new(FileLock { file })),
+        Err(std::fs::TryLockError::WouldBlock) => Err(crate::lock_held(path)),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Lock the opened lock `file` shared without waiting.
 fn lock_shared(file: File) -> io::Result<Box<dyn VolumeLock>> {
     match file.try_lock_shared() {
@@ -689,11 +699,7 @@ impl Backing for FileBacking {
             .create(true)
             .truncate(false)
             .open(&p)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Box::new(FileLock { file })),
-            Err(std::fs::TryLockError::WouldBlock) => Err(crate::lock_held(path)),
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
-        }
+        lock_exclusive(file, path)
     }
 
     fn is_read_only(&self) -> bool {
