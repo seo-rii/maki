@@ -649,7 +649,7 @@ pub(super) fn prepare(record: &BoundDeviceRecord) -> Result<VerifiedLvm, ExecErr
             stderr_excerpt(&output.stderr)
         )));
     }
-    Ok(validate(
+    let verified = validate(
         &output.stdout,
         devices,
         labels,
@@ -657,7 +657,9 @@ pub(super) fn prepare(record: &BoundDeviceRecord) -> Result<VerifiedLvm, ExecErr
         &record.attachment.lv_name,
         record.attachment.lvm_identity.as_ref(),
         |path| number(Path::new(path)),
-    )?)
+    )?;
+    ensure_vg_unmapped(&verified, Path::new("/sys/class/block"))?;
+    Ok(verified)
 }
 
 fn ensure_inactive(record: &BoundDeviceRecord) -> io::Result<()> {
@@ -670,6 +672,51 @@ fn ensure_inactive(record: &BoundDeviceRecord) -> io::Result<()> {
         return Err(invalid(
             "LVM preflight found an existing mount, mapping, or holder",
         ));
+    }
+    Ok(())
+}
+
+/// Refuses when any device-mapper device on the host already belongs to the
+/// verified VG UUID, under whatever name.
+///
+/// The VG and LV UUIDs come from metadata the NBD device serves, which the
+/// daemon or its crypto provider chooses, and nothing else proves them
+/// unless administrator pins are configured. LVM finds an LV's mapping by
+/// its device-mapper uuid, `LVM-<VG UUID><LV UUID>[-suffix]` without dashes
+/// (and still by that uuid without the `LVM-` prefix it once lacked), not by
+/// its name, and makes the node it finds the LV's: `--devices` hides another
+/// VG with the same UUID from LVM's scan, not from that lookup. Activating
+/// metadata that names a host VG's UUID would reload that VG's mappings onto
+/// the NBD device. A VG this attach is about to activate has no mapping on
+/// the host yet; [`ensure_inactive`] has already refused one under its name.
+fn ensure_vg_unmapped(verified: &VerifiedLvm, sysfs: &Path) -> io::Result<()> {
+    crate::sysfs::walk(|| ensure_vg_unmapped_once(verified, sysfs))
+}
+
+fn ensure_vg_unmapped_once(verified: &VerifiedLvm, sysfs: &Path) -> io::Result<()> {
+    let bare = verified.vg_uuid.replace('-', "");
+    for entry in crate::sysfs::list(sysfs)? {
+        let entry = entry?;
+        let node = entry.file_name();
+        let Some(node) = node.to_str().filter(|node| node.starts_with("dm-")) else {
+            continue;
+        };
+        let uuid = crate::sysfs::read(&entry.path().join("dm/uuid"))?;
+        let uuid = uuid.trim();
+        if uuid.strip_prefix("LVM-").unwrap_or(uuid).starts_with(&bare) {
+            let name = crate::sysfs::read(&entry.path().join("dm/name"))?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the LVM metadata on the NBD device names VG UUID {}, which {node} ({}), a \
+                     device-mapper device already on this host, belongs to; activating it would \
+                     take that mapping over. Refusing to activate: the volume's LVM metadata must \
+                     carry a VG UUID of its own (pin it under [lvm_identity])",
+                    verified.vg_uuid,
+                    name.trim()
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -708,6 +755,7 @@ pub(super) fn activate(
         ));
     }
     ensure_inactive(record)?;
+    ensure_vg_unmapped(verified, Path::new("/sys/class/block"))?;
     verify_connection(record, &LinuxSystem)?;
     *attempted = true;
     let output = command::capture(&mut activation_command(verified), command::Policy::STEP)?;

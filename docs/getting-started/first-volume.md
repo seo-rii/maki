@@ -340,8 +340,10 @@ The VG is created with LVM's autoactivation property off
 (`--setautoactivation n`, an option as old as `--devices`: LVM 2.03.12), as
 a precaution. `maki-attach` activates the VG itself, by its UUID and on the
 device it verified, and refuses an attach that finds a mapping of the VG
-already active, so nothing else should activate it. LVM's event activation,
-on by default in Debian 12 and RHEL 9 (`event_activation = 1`), runs
+already active (a device-mapper device named for the VG, or one whose
+device-mapper UUID carries the VG's UUID, `LVM-<VG UUID>...`, whatever its
+name), so nothing else should activate it. LVM's event activation, on by
+default in Debian 12 and RHEL 9 (`event_activation = 1`), runs
 `vgchange -aay` from a udev rule when a PV appears. For a device that is not
 a device-mapper, MD or loop device, that rule acts only on the device's
 `add` event, and a kernel NBD device that already exists gets `change`
