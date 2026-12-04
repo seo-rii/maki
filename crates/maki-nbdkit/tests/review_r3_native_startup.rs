@@ -294,6 +294,14 @@ fn invalid_configuration_exits_without_ready_or_a_client() {
     let (notify, notify_path) = fixture.notify();
     let mut server = Server::start(&fixture, Some(&notify_path));
     server.wait_failure_without_ready(&notify);
+    // The refusal must be the configuration's: a plugin that fails to load
+    // or an nbdkit that rejects its arguments also exits before READY.
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("maki-nbdkit: startup failed")
+            && diagnostics.contains("config parse error"),
+        "{diagnostics}"
+    );
     assert!(!fixture.control.exists());
 }
 
@@ -308,6 +316,13 @@ fn failed_recovery_exits_without_ready_or_a_client() {
     let (notify, notify_path) = fixture.notify();
     let mut server = Server::start(&fixture, Some(&notify_path));
     server.wait_failure_without_ready(&notify);
+    // The refusal must be recovery's, not any earlier failure to start.
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("maki-nbdkit: startup failed")
+            && diagnostics.contains("no valid superblock"),
+        "{diagnostics}"
+    );
     assert!(!fixture.control.exists());
 }
 
