@@ -192,13 +192,57 @@ fn deep_check_requires_checkpoint_state() {
         file.sync_data().unwrap();
     }
 
-    assert!(fast(&backing).ok());
+    // Attach refuses such a volume ("no valid checkpoint state copy"), so
+    // the fast check fails it too: both files are present, neither decodes.
+    let report = fast(&backing);
+    assert!(
+        errors(&report).contains("no valid checkpoint state copy"),
+        "{}",
+        errors(&report)
+    );
     let report = deep(&backing);
     assert!(
         errors(&report).contains("checkpoint state"),
         "{}",
         errors(&report)
     );
+}
+
+#[test]
+fn the_fast_check_warns_once_about_one_invalid_checkpoint_state_copy() {
+    let _guard = failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    let mut vol = new_volume(&backing);
+    vol.write_ct(0, &ct(1), true).unwrap();
+    vol.checkpoint().unwrap();
+    drop(vol);
+    // A copy with a damaged magic fails its decoding, a copy of the wrong
+    // length is invalid without being read: either leaves one valid copy.
+    for damage in [&[0xff][..], &[0u8; 7][..]] {
+        let file = backing
+            .open(maki_format::checkpoint::CHECKPOINT_STATE_A, false)
+            .unwrap();
+        if damage.len() > 1 {
+            file.set_len(damage.len() as u64).unwrap();
+        }
+        file.write_at(0, damage).unwrap();
+        file.sync_data().unwrap();
+
+        let fallback = |report: &CheckReport| {
+            report
+                .warnings
+                .iter()
+                .filter(|line| line.contains("checkpoint state: one copy is invalid"))
+                .count()
+        };
+        let report = fast(&backing);
+        assert!(report.ok(), "{}", errors(&report));
+        assert_eq!(fallback(&report), 1, "{:?}", report.warnings);
+        // The deep check runs the fast check first and does not repeat it.
+        let report = deep(&backing);
+        assert!(report.ok(), "{}", errors(&report));
+        assert_eq!(fallback(&report), 1, "{:?}", report.warnings);
+    }
 }
 
 #[test]
