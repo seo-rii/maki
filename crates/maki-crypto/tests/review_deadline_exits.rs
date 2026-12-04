@@ -985,7 +985,9 @@ fn nested(peer: Arc<FakeCryptoProvider>, clock: &Arc<ManualClock>) -> (Arc<Endpo
 /// The inner set ends its own operation at its 10 ms budget with its
 /// endpoint's error; the outer set receives that as the inner peer's
 /// failure, fails over, and its own deadline then cuts the failover off.
-#[tokio::test]
+/// Pause Tokio time so the checked peer's outer timeout cannot expire on
+/// wall time while the test advances the dispatcher's manual clock.
+#[tokio::test(start_paused = true)]
 async fn a_nested_set_and_its_outer_set_count_their_own_operations() {
     let clock = Arc::new(ManualClock::new());
     let failing_peer = failing(UNIT);
@@ -1015,7 +1017,7 @@ async fn a_nested_set_and_its_outer_set_count_their_own_operations() {
 
 /// Neither a peer's own expiry nor its deadline-shaped error is the
 /// scheduler caller's deadline: the caller's budget has 90 ms left.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_nested_peer_deadline_is_not_a_scheduler_callers_deadline() {
     for retry_safe in [true, false] {
         let clock = Arc::new(ManualClock::new());
