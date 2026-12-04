@@ -76,8 +76,11 @@ tracing-subscriber = "0.3"
 # overflow panics (on an nbdkit callback, EIO at the plugin's panic
 # boundary) instead of wrapping an offset or length. Dependencies keep
 # their upstream release default (docs/releasing.md).
+# The packages ship the release binaries byte for byte, unstripped, so the
+# profile emits line tables only: enough for symbolised backtraces with file
+# and line, without the full debug info that made each package about 95 MB.
 [profile.release]
-debug = true
+debug = "line-tables-only"
 overflow-checks = true
 
 [profile.release.package."*"]

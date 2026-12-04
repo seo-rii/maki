@@ -124,7 +124,11 @@ a staged file it does not list and a listed file that is not staged.
 
 The release binaries are packaged byte for byte: the spec turns off
 stripping, the debuginfo split, build-id links and the other post-install
-processing that would change them.
+processing that would change them, so there is no `-debuginfo` package. The
+committed release profile emits line tables only
+(`debug = "line-tables-only"`), as for the Debian package: backtraces are
+symbolised with file and line, and the package does not carry the full debug
+info that made it about 95 MB.
 
 ## Scriptlets and removal
 
