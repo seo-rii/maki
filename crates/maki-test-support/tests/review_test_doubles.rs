@@ -710,6 +710,16 @@ fn a_variable_length_fake_returns_and_decrypts_many_lengths() {
         assert_eq!(plaintext.unit_index, item.unit_index);
         assert_eq!(plaintext.data.expose(), item.data.expose());
     }
+
+    let mut padded = ciphertexts
+        .into_iter()
+        .find(|unit| unit.data.len() > (8 + UNIT) as usize)
+        .unwrap();
+    *padded.data.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        block_on(provider.decrypt_batch(&context(), &[padded])),
+        Err(CryptoError::Integrity(_))
+    ));
 }
 
 /// The authenticated fake binds the length to the content: a ciphertext
