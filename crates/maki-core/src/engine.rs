@@ -1512,7 +1512,10 @@ impl EngineInner {
     /// Query the backing and publish the sample (a failed query publishes
     /// "unknown"); the caller holds `free_space_refresh`. The first failure
     /// after a query that answered is a warning: at the default level it is
-    /// the only place the cause of the refusals that follow is logged.
+    /// the only place the cause of the refusals that follow is logged. A
+    /// backing whose session stopped refuses the query for that reason,
+    /// which it logged once at WARN and the engine reports as its degraded
+    /// state, so that failure is logged at DEBUG alone.
     fn query_free_bytes(&self) -> Result<Option<u64>, String> {
         let result = self.backing.free_bytes().map_err(|e| e.to_string());
         {
@@ -1520,7 +1523,7 @@ impl EngineInner {
             match &result {
                 Ok(_) => *last_error = None,
                 Err(error) => {
-                    if last_error.is_none() {
+                    if last_error.is_none() && self.backing.session_stopped().is_none() {
                         tracing::warn!("backing free-space query failed: {error}");
                     } else {
                         tracing::debug!("backing free-space query failed: {error}");

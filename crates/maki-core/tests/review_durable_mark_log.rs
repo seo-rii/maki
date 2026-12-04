@@ -17,6 +17,11 @@ use maki_test_support::CrashableBacking;
 
 const CT: usize = 1024;
 
+// Each scenario reaches the same tracing callsites. Let the scoped
+// subscriber register and finish capturing before another scenario changes
+// subscriber interest or emits the first event at one of those sites.
+static SCENARIO: Mutex<()> = Mutex::new(());
+
 fn backing() -> Arc<CrashableBacking> {
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     init::create_volume(
@@ -84,6 +89,7 @@ fn fail_mark(backing: &CrashableBacking, open: bool, failing: Arc<AtomicBool>) {
 }
 
 fn check(open: bool) {
+    let _scenario = SCENARIO.lock().unwrap();
     let backing = backing();
     let mut volume = Volume::recover(
         backing.process() as Arc<dyn Backing>,
@@ -137,6 +143,7 @@ fn a_failing_mark_open_is_logged_once_per_episode() {
 /// (Recovery itself treats I/O on the mark as fatal, so the writer is the
 /// only place this contract holds.)
 fn barriers_survive(open: bool) {
+    let _scenario = SCENARIO.lock().unwrap();
     let backing = backing();
     let mut volume = Volume::recover(
         backing.process() as Arc<dyn Backing>,
