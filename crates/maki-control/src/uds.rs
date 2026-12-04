@@ -338,11 +338,19 @@ use crate::protocol::ProtocolError;
 
 /// Serve connections on a bound socket until the future is dropped, with
 /// the default [`ControlLimits`].
+///
+/// Stopping by dropping the future aborts live sessions without awaiting
+/// them, so an `Engine` a session holds may outlive the stop. The daemon
+/// uses [`serve_with_shutdown`], which drains them (BUG-015); this and
+/// [`serve_with_limits`] remain for callers, tests among them, that need no
+/// such guarantee.
 pub async fn serve(listener: ControlListener, backend: Arc<dyn ControlBackend>) -> io::Result<()> {
     serve_with_limits(listener, backend, ControlLimits::default()).await
 }
 
-/// Serve connections on a bound socket until the future is dropped.
+/// Serve connections on a bound socket until the future is dropped. See
+/// [`serve`] for what stopping this way leaves; the daemon uses
+/// [`serve_with_shutdown`].
 pub async fn serve_with_limits(
     listener: ControlListener,
     backend: Arc<dyn ControlBackend>,
@@ -515,16 +523,6 @@ impl AcceptFailures {
         self.suppressed = 0;
         (streak > 0).then_some(streak)
     }
-}
-
-/// Bind with restrictive permissions and serve forever.
-pub async fn serve_uds(
-    path: &Path,
-    backend: Arc<dyn ControlBackend>,
-    group: Option<&str>,
-) -> io::Result<()> {
-    let listener = bind_control_socket(path, group)?;
-    serve(listener, backend).await
 }
 
 #[cfg(test)]
