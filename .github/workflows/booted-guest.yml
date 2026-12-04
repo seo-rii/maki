@@ -1,0 +1,161 @@
+# One booted guest of ci.yml's debian12-guest and el9-guest jobs, the only
+# callers, with the package that job's debian12-package or el9-package built
+# from the same commit (docs/testing.md, "Automated CI"): the guest's
+# cloud image, pinned by name and digest, booted under QEMU with KVM on the
+# runner and set up by cloud-init (scripts/booted-host-validation.py). It is
+# a KVM virtual machine on GitHub's hardware, not a bare-metal host. Each
+# suite gets a fresh guest. guides: the guide's install steps, the quick
+# start and the first-volume bootstrap, written by documented_quickstart.py,
+# run as root with the package. runner: the privileged runner's lifecycle
+# (--kill-daemon) on /dev/nbd15, with the binaries taken from that package.
+# Every step of the guest runs scripts/booted-host-guest.py under a time
+# limit. On EL9 the SELinux record follows either suite: getenforce, every
+# AVC since boot (one that names Maki or an NBD device fails), the domain
+# maki@'s nbdkit ran in and the installed files' labels.
+
+name: booted guest
+
+on:
+  workflow_call:
+    inputs:
+      guest:
+        description: >-
+          The guest scripts/booted-host-validation.py boots, debian12 or el9;
+          its package is the artifact <guest>-package.
+        required: true
+        type: string
+
+# As in ci.yml: the token may only read the repository, and no checkout keeps
+# it in the workspace's git configuration.
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    runs-on: ubuntu-latest
+    # Above the sum of the step limits, so that a hung step fails by its own
+    # limit and the logs are still collected.
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [guides, runner]
+    defaults:
+      run:
+        shell: bash
+    # ci.yml's workflow-level env (the MAKI_TEST_REQUIRE_* switches) does not
+    # reach a called workflow; nothing here runs the tests that read it.
+    env:
+      GUEST: ${{ inputs.guest }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: runner host
+        timeout-minutes: 2
+        run: |
+          uname -a
+          cat /etc/os-release
+          nproc
+          free -m
+          df -h / "$RUNNER_TEMP"
+          ls -l /dev/kvm
+      # GitHub's Linux runners have /dev/kvm, open only to the kvm group.
+      - name: enable KVM
+        timeout-minutes: 2
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-maki-ci-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          ls -l /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+      - name: QEMU and seed tools
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils genisoimage \
+            openssh-client
+          qemu-system-x86_64 --version
+          qemu-img --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 5
+        with:
+          name: ${{ inputs.guest }}-package
+          path: ${{ runner.temp }}/package
+      # The image, cached under its pinned name and digest: fetch checks a
+      # restored image's digest as it checks a download, and the cache is
+      # saved right after a miss, also when a later step fails.
+      - name: image cache key
+        id: image
+        timeout-minutes: 1
+        run: python3 -B scripts/booted-host-validation.py image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: image-cache
+        timeout-minutes: 10
+        with:
+          key: ${{ steps.image.outputs.key }}
+          path: ${{ runner.temp }}/images
+      - name: guest image
+        timeout-minutes: 15
+        run: python3 -B scripts/booted-host-validation.py fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        with:
+          key: ${{ steps.image.outputs.key }}
+          path: ${{ runner.temp }}/images
+      - name: guest payload
+        timeout-minutes: 5
+        run: python3 -B scripts/booted-host-validation.py payload --guest "$GUEST" --suite "$SUITE" --package "$RUNNER_TEMP/package" --output "$RUNNER_TEMP/payload"
+      # The boot's deadline, an SSH probe that overruns it, cloud-init's wait
+      # given up 90 s after its limit, then the copy: within the step's limit.
+      - name: boot the guest
+        timeout-minutes: 20
+        run: |
+          python3 -B scripts/booted-host-validation.py boot --guest "$GUEST" --images "$RUNNER_TEMP/images" --work "$RUNNER_TEMP/guest" --timeout 600
+          python3 -B scripts/booted-host-validation.py copy-in --work "$RUNNER_TEMP/guest" --timeout 300 "$RUNNER_TEMP/payload"
+      - name: guest facts
+        timeout-minutes: 5
+        run: python3 -B scripts/booted-host-validation.py run --work "$RUNNER_TEMP/guest" --timeout 180 --root -- python3 -B /var/tmp/maki-ci/booted-host-guest.py facts --guest "$GUEST"
+      - name: guest package manager
+        timeout-minutes: 10
+        run: python3 -B scripts/booted-host-validation.py run --work "$RUNNER_TEMP/guest" --timeout 480 --root -- python3 -B /var/tmp/maki-ci/booted-host-guest.py prepare --guest "$GUEST"
+      - name: installation guide and quick start
+        if: matrix.suite == 'guides'
+        timeout-minutes: 40
+        run: python3 -B scripts/booted-host-validation.py run --work "$RUNNER_TEMP/guest" --timeout 2220 --root -- python3 -B /var/tmp/maki-ci/booted-host-guest.py guides --guest "$GUEST"
+      - name: privileged runner lifecycle
+        if: matrix.suite == 'runner'
+        timeout-minutes: 50
+        run: python3 -B scripts/booted-host-validation.py run --work "$RUNNER_TEMP/guest" --timeout 2820 --root -- python3 -B /var/tmp/maki-ci/booted-host-guest.py runner --guest "$GUEST"
+      # On EL9 only, also after a failed suite: a denial may be why it failed.
+      - name: SELinux
+        if: ${{ !cancelled() && inputs.guest == 'el9' }}
+        timeout-minutes: 5
+        run: python3 -B scripts/booted-host-validation.py run --work "$RUNNER_TEMP/guest" --timeout 180 --root -- python3 -B /var/tmp/maki-ci/booted-host-guest.py selinux --guest "$GUEST" --suite "$SUITE"
+      - name: guest versions
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: python3 -B scripts/booted-host-validation.py run --work "$RUNNER_TEMP/guest" --timeout 180 --root -- python3 -B /var/tmp/maki-ci/booted-host-guest.py versions --guest "$GUEST"
+      # The results, the program and its output (not the package), the
+      # runner's run directory (not its snapshot or builds), the journal,
+      # on EL9 the audit log, and the guest's console. Neither key
+      # (/etc/maki/secrets, the runner's work tree), no backing, no SSH key
+      # and no seed is collected.
+      - name: collect guest logs
+        if: always()
+        timeout-minutes: 15
+        run: python3 -B scripts/booted-host-validation.py finish --work "$RUNNER_TEMP/guest" --output "$RUNNER_TEMP/guest-logs"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        timeout-minutes: 10
+        with:
+          name: ${{ inputs.guest }}-guest-${{ matrix.suite }}-logs
+          path: ${{ runner.temp }}/guest-logs
+          if-no-files-found: ignore
+          retention-days: 7

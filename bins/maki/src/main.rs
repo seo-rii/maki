@@ -267,6 +267,22 @@ fn command_word(args: &[OsString]) -> Option<&str> {
     None
 }
 
+/// Whether a `--socket` stands among the global options before the command
+/// word (the word [`command_word`] finds).
+fn socket_before_command_word(args: &[OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--socket" {
+            return true;
+        }
+        if arg != "--timeout" {
+            return false;
+        }
+        args.next();
+    }
+    false
+}
+
 /// Remove `--socket <path>` from the arguments, if present.
 fn take_socket(args: &mut Vec<OsString>) -> Result<Option<PathBuf>, String> {
     let Some(i) = args.iter().position(|a| a == "--socket") else {
@@ -279,6 +295,84 @@ fn take_socket(args: &mut Vec<OsString>) -> Result<Option<PathBuf>, String> {
         .ok_or_else(|| "--socket needs the control socket path".to_string())?;
     args.drain(i..i + 2);
     Ok(Some(value.into()))
+}
+
+/// What the global options make of a command line, before any operand is
+/// read.
+#[derive(Debug, PartialEq)]
+enum Route {
+    /// A helper verb: print the `maki-attach` command with these arguments
+    /// and exit 3.
+    Helper(Vec<OsString>),
+    /// Misuse without a reason of its own: the usage, status 2.
+    Usage,
+    /// Misuse with its reason, status 2.
+    Misuse(String),
+    /// Any other command, with `--timeout` and `--socket` removed.
+    Command {
+        args: Vec<OsString>,
+        socket: Option<PathBuf>,
+        timeout: Option<Duration>,
+    },
+}
+
+/// Take the global options `--timeout <seconds>` and `--socket <path>` off
+/// the command line. Pure: nothing is read or contacted, so every
+/// combination of command, option, position and repetition is pinned by the
+/// unit tests below.
+fn route(mut args: Vec<OsString>) -> Route {
+    // Helper options belong to the helper, including its NBD --socket
+    // override. Preserve them before interpreting any control options.
+    if starts_with_helper_verb(&args) {
+        return Route::Helper(args);
+    }
+    // A `--socket` before a helper verb is this command's control socket
+    // option, not the helper's NBD socket: moving it after the verb or
+    // dropping it would change which socket the helper is told to use. It is
+    // refused before anything after the verb is read, so the helper's own
+    // options there (its NBD `--socket`, its `--timeout`) never decide the
+    // answer.
+    if let Some(verb) = command_word(&args).filter(|word| HELPER_COMMANDS.contains(word)) {
+        if socket_before_command_word(&args) {
+            let commands: Vec<_> = CONTROL_COMMANDS.iter().map(|(name, _)| *name).collect();
+            return Route::Misuse(format!(
+                "--socket before {verb} is the control socket option, which only the control \
+                 commands take ({}); give the helper's NBD socket after the verb",
+                commands.join(", ")
+            ));
+        }
+    }
+    // A command that does not take `--timeout` refuses it as misuse,
+    // whatever its value, rather than ignoring it.
+    if args.iter().any(|arg| arg == "--timeout") && !command_word(&args).is_some_and(takes_timeout)
+    {
+        return Route::Usage;
+    }
+    let timeout = match take_timeout(&mut args) {
+        Ok(t) => t,
+        Err(e) => return Route::Misuse(e),
+    };
+    // A leading --timeout can expose a helper verb. Route it before
+    // interpreting the helper's NBD socket as a control socket; a
+    // `--timeout` after the verb is the helper's own.
+    if starts_with_helper_verb(&args) {
+        return Route::Helper(args);
+    }
+    if args.iter().any(|arg| arg == "--timeout") {
+        return Route::Misuse("duplicate option: --timeout".into());
+    }
+    let socket = match take_socket(&mut args) {
+        Ok(socket) => socket,
+        Err(e) => return Route::Misuse(e),
+    };
+    if args.iter().any(|arg| arg == "--socket") {
+        return Route::Misuse("duplicate option: --socket".into());
+    }
+    Route::Command {
+        args,
+        socket,
+        timeout,
+    }
 }
 
 /// Where a control command connects (BUG-108). The volume configuration
@@ -327,30 +421,15 @@ fn main() -> ExitCode {
     if let Err(e) = maki_backing::raise_open_file_limit() {
         diagnostic!("warning: cannot raise the open-file soft limit: {e}");
     }
-    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
-    // Helper options belong to the helper, including its NBD --socket
-    // override. Preserve them before interpreting any control options.
-    if starts_with_helper_verb(&args) {
-        return privileged_helper(&args);
-    }
-    // A command that does not take `--timeout` refuses it as misuse,
-    // whatever its value, rather than ignoring it.
-    if args.iter().any(|arg| arg == "--timeout") && !command_word(&args).is_some_and(takes_timeout)
-    {
-        return usage();
-    }
-    let timeout = match take_timeout(&mut args) {
-        Ok(t) => t,
-        Err(e) => return misuse(e),
-    };
-    // A leading --timeout can expose a helper verb. Route it before
-    // interpreting the helper's NBD socket as a control socket.
-    if starts_with_helper_verb(&args) {
-        return privileged_helper(&args);
-    }
-    let socket = match take_socket(&mut args) {
-        Ok(socket) => socket,
-        Err(e) => return misuse(e),
+    let (args, socket, timeout) = match route(std::env::args_os().skip(1).collect()) {
+        Route::Helper(args) => return privileged_helper(&args),
+        Route::Usage => return usage(),
+        Route::Misuse(error) => return misuse(error),
+        Route::Command {
+            args,
+            socket,
+            timeout,
+        } => (args, socket, timeout),
     };
     let Operands {
         words,
@@ -1501,6 +1580,273 @@ client_key_file = "/nonexistent/key"
             );
             let reading = Reading::start(&cfg);
             assert_eq!(reading.0.is_some(), holds, "{protection}");
+        }
+    }
+}
+
+/// The global options over every command, position and repetition. The
+/// spawn tests under `tests/` keep the end-to-end exit statuses of a
+/// handful of these; this table is what a change of the pass order in
+/// `route` has to keep.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    const CONFIG: &str = "/etc/maki/volume.toml";
+    const SOCKET: &str = "/run/maki-control/volume/control.sock";
+    const OTHER: &str = "/run/maki-control/other/control.sock";
+
+    fn args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    /// `words` with `option` and its value inserted at `at`.
+    fn with(words: &[&str], at: usize, option: &str, value: &str) -> Vec<OsString> {
+        insert(args(words), at, option, value)
+    }
+
+    /// `line` with `option` and its value inserted at `at`.
+    fn insert(mut line: Vec<OsString>, at: usize, option: &str, value: &str) -> Vec<OsString> {
+        line.splice(at..at, [OsString::from(option), OsString::from(value)]);
+        line
+    }
+
+    fn command(words: &[&str], socket: Option<&str>, timeout: Option<u64>) -> Route {
+        Route::Command {
+            args: args(words),
+            socket: socket.map(PathBuf::from),
+            timeout: timeout.map(Duration::from_secs),
+        }
+    }
+
+    /// The control commands with a configuration, and the same with
+    /// `--socket` in its place.
+    fn control_lines() -> Vec<(Vec<&'static str>, Vec<&'static str>)> {
+        vec![
+            (vec!["status", CONFIG], vec!["status"]),
+            (vec!["metrics", CONFIG], vec!["metrics"]),
+            (vec!["checkpoint", CONFIG], vec!["checkpoint"]),
+            (vec!["drain", CONFIG], vec!["drain"]),
+            (vec!["reload", CONFIG, "limits"], vec!["reload", "limits"]),
+            (
+                vec!["reload", CONFIG, "cache", "--max-bytes", "4096"],
+                vec!["reload", "cache", "--max-bytes", "4096"],
+            ),
+        ]
+    }
+
+    /// The commands without a control round trip.
+    const OFFLINE: [&[&str]; 6] = [
+        &["check", CONFIG],
+        &["check", CONFIG, "--deep"],
+        &["volume", "inspect", CONFIG],
+        &["volume", "create", CONFIG, "--discard"],
+        &["--help"],
+        &["no-such-command"],
+    ];
+
+    const HELPERS: [&[&str]; 3] = [
+        &["attach", "example"],
+        &["detach", "--volume", "example"],
+        &["grow", "--volume", "example", "--size-bytes", "8589934592"],
+    ];
+
+    #[test]
+    fn a_line_without_global_options_is_passed_on_whole() {
+        for (configured, _) in control_lines() {
+            assert_eq!(route(args(&configured)), command(&configured, None, None));
+        }
+        for words in OFFLINE {
+            assert_eq!(route(args(words)), command(words, None, None));
+        }
+        for words in HELPERS {
+            assert_eq!(route(args(words)), Route::Helper(args(words)));
+        }
+        assert_eq!(route(Vec::new()), command(&[], None, None));
+    }
+
+    /// A control command takes `--timeout` anywhere on its line. (A second
+    /// option is inserted anywhere except between the first and its value.)
+    #[test]
+    fn a_control_command_takes_timeout_in_every_position() {
+        for (configured, by_socket) in control_lines() {
+            for at in 0..=configured.len() {
+                let line = with(&configured, at, "--timeout", "5");
+                assert_eq!(route(line), command(&configured, None, Some(5)), "{at}");
+            }
+            for at in 0..=by_socket.len() {
+                for socket_at in (0..=by_socket.len() + 2).filter(|&p| p != at + 1) {
+                    let line = insert(
+                        with(&by_socket, at, "--timeout", "5"),
+                        socket_at,
+                        "--socket",
+                        SOCKET,
+                    );
+                    assert_eq!(
+                        route(line.clone()),
+                        command(&by_socket, Some(SOCKET), Some(5)),
+                        "{line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `--socket` is taken anywhere on any line that does not start with a
+    /// helper verb; whether the command takes it is decided after the
+    /// operands are read (`control_by_socket`).
+    #[test]
+    fn socket_is_taken_in_every_position_of_a_line_without_a_helper_verb() {
+        let mut lines: Vec<Vec<&str>> = control_lines().into_iter().map(|(_, s)| s).collect();
+        lines.extend(OFFLINE.iter().map(|words| words.to_vec()));
+        for words in lines {
+            for at in 0..=words.len() {
+                let line = with(&words, at, "--socket", SOCKET);
+                assert_eq!(
+                    route(line),
+                    command(&words, Some(SOCKET), None),
+                    "{words:?} {at}"
+                );
+            }
+        }
+    }
+
+    /// A command without a control round trip refuses `--timeout` with the
+    /// usage wherever it stands and whatever its value.
+    #[test]
+    fn a_command_without_a_round_trip_refuses_timeout_in_every_position() {
+        for words in OFFLINE {
+            for at in 0..=words.len() {
+                for value in ["5", "0", "soon"] {
+                    let line = with(words, at, "--timeout", value);
+                    assert_eq!(route(line), Route::Usage, "{words:?} {at} {value}");
+                }
+            }
+        }
+    }
+
+    /// The helper verbs keep every option after the verb, the helper's own
+    /// `--timeout` and NBD `--socket` included; a leading `--timeout` is
+    /// dropped from the printed command and a leading `--socket` refused.
+    #[test]
+    fn a_helper_verb_keeps_its_own_options_and_refuses_a_leading_socket() {
+        for words in HELPERS {
+            for at in 1..=words.len() {
+                for (option, value) in [("--timeout", "helper-owned"), ("--socket", SOCKET)] {
+                    let line = with(words, at, option, value);
+                    assert_eq!(route(line.clone()), Route::Helper(line));
+                }
+            }
+            assert_eq!(
+                route(with(words, 0, "--timeout", "5")),
+                Route::Helper(args(words))
+            );
+            let both = insert(with(words, 1, "--timeout", "x"), 0, "--timeout", "5");
+            assert_eq!(route(both), Route::Helper(with(words, 1, "--timeout", "x")));
+            let verb = words[0];
+            let leading = with(words, 0, "--socket", SOCKET);
+            let own = words.len() + 2;
+            for line in [
+                leading.clone(),
+                insert(leading.clone(), 0, "--timeout", "5"),
+                insert(with(words, 0, "--timeout", "5"), 0, "--socket", SOCKET),
+                insert(leading.clone(), 0, "--socket", OTHER),
+                // The helper's own options after the verb do not change the
+                // answer, a malformed or repeated one included.
+                insert(leading.clone(), own, "--socket", OTHER),
+                insert(leading.clone(), own, "--timeout", "helper-owned"),
+                insert(
+                    insert(leading.clone(), 0, "--timeout", "5"),
+                    own + 2,
+                    "--timeout",
+                    "helper-owned",
+                ),
+            ] {
+                let Route::Misuse(error) = route(line.clone()) else {
+                    panic!("{line:?} was not refused");
+                };
+                assert!(
+                    error.starts_with(&format!("--socket before {verb} is the control socket")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("helper's NBD socket after the verb"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// A repeated `--timeout` or `--socket` is refused by name in every
+    /// pair of positions, before a helper verb too.
+    #[test]
+    fn a_repeated_global_option_is_refused_by_name() {
+        let refused = |option: &str| Route::Misuse(format!("duplicate option: {option}"));
+        for (configured, by_socket) in control_lines() {
+            for first in 0..=configured.len() {
+                for second in (0..=configured.len() + 2).filter(|&p| p != first + 1) {
+                    let line = insert(
+                        with(&configured, first, "--timeout", "1"),
+                        second,
+                        "--timeout",
+                        "2",
+                    );
+                    assert_eq!(route(line.clone()), refused("--timeout"), "{line:?}");
+                }
+            }
+            for first in 0..=by_socket.len() {
+                for second in (0..=by_socket.len() + 2).filter(|&p| p != first + 1) {
+                    let line = insert(
+                        with(&by_socket, first, "--socket", SOCKET),
+                        second,
+                        "--socket",
+                        OTHER,
+                    );
+                    assert_eq!(route(line.clone()), refused("--socket"), "{line:?}");
+                }
+            }
+        }
+        for words in HELPERS {
+            let line = insert(with(words, 0, "--timeout", "1"), 0, "--timeout", "2");
+            assert_eq!(route(line), refused("--timeout"));
+        }
+    }
+
+    /// A missing or malformed value is refused with its reason, not taken
+    /// for the next word.
+    #[test]
+    fn a_global_option_without_its_value_is_refused_with_the_reason() {
+        for (line, expected) in [
+            (
+                vec!["status", CONFIG, "--timeout"],
+                "--timeout needs a value in seconds",
+            ),
+            (
+                vec!["status", CONFIG, "--timeout", "0"],
+                "--timeout: \"0\" is not a positive number of seconds",
+            ),
+            (
+                vec!["--timeout", "-5", "drain", CONFIG],
+                "--timeout: \"-5\" is not a positive number of seconds",
+            ),
+            (
+                vec!["status", "--socket"],
+                "--socket needs the control socket path",
+            ),
+            (
+                vec!["status", "--socket", ""],
+                "--socket needs the control socket path",
+            ),
+            (
+                vec!["status", "--socket", "--timeout", "5"],
+                "--socket needs the control socket path",
+            ),
+        ] {
+            assert_eq!(
+                route(args(&line)),
+                Route::Misuse(expected.into()),
+                "{line:?}"
+            );
         }
     }
 }

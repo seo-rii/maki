@@ -163,10 +163,18 @@ fn derived_compatibility_id_must_fit_the_superblock() {
 
 #[test]
 fn batch_max_bytes_must_hold_one_expanded_provider_unit() {
-    let raw = config(Some(32), "vendor-v1", &[544], 544).replace(
-        "[crypto.capabilities]",
-        "[crypto.batch]\nmax_bytes = 543\ntarget_bytes = 543\n[crypto.capabilities]",
-    );
+    // `[crypto.batch]` sizes what a remote provider is sent; the fake and
+    // the local providers are called directly and are not held to it.
+    let raw = config(Some(32), "vendor-v1", &[544], 544)
+        .replace("provider = \"fake\"", "provider = \"remote-websocket\"")
+        .replace(
+            "[backing]",
+            "[[crypto.websocket.endpoint]]\nname = \"a\"\nurl = \"wss://crypto.internal\"\n[backing]",
+        )
+        .replace(
+            "[crypto.capabilities]",
+            "[crypto.batch]\nmax_bytes = 543\ntarget_bytes = 543\n[crypto.capabilities]",
+        );
     let err = validation_error(&raw);
 
     assert!(err.contains("crypto.batch.max_bytes") && err.contains("544"));

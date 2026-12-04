@@ -1241,6 +1241,15 @@ character outside RFC 3986 path and query characters or a malformed `%XX`
 escape, contains a `#` fragment (never sent), or exceeds the client's
 65534-byte URI limit; provider construction applies the same rule.
 
+HTTP operation paths are validated exactly as the provider sends them after
+joining them to the endpoint URL with the WHATWG URL parser: configuration
+validation MUST reject a `path` that does not start with `/`, contains a
+character outside RFC 3986 path and query characters or a malformed `%XX`
+escape, has a `.` or `..` segment (also spelled with `%2e`) before its query,
+which the parser removes, or has a `'` in its query, which the parser
+escapes; a `#` fragment is accepted and never sent. Provider construction
+applies the same rule.
+
 HTTP request mappings are validated exactly as the provider builds them:
 configuration validation MUST reject an unknown field source or payload
 encoding, an `encoding` on a non-payload source, a request pointer that does

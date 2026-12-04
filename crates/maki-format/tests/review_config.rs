@@ -95,6 +95,27 @@ fn with(section: &str) -> String {
     format!("{}\n{section}\n", base())
 }
 
+/// [`with`] on a batched layout of [`base`]: `base` sends one unit per
+/// request, so its ciphertext budgets need to hold one unit only.
+fn batched(section: &str) -> String {
+    let mut raw = base();
+    for (op, data) in [("encrypt", "/ct"), ("decrypt", "/pt")] {
+        let response = format!("[crypto.http.{op}.response]\ndata_path = \"{data}\"\n");
+        assert!(raw.contains(&response));
+        raw = raw.replace(
+            &response,
+            &format!(
+                "[crypto.http.{op}.body]\nitems_path = \"/items\"\n\
+                 [crypto.http.{op}.body.item_fields]\n\"/data\" = {{ source = \"payload\" }}\n\
+                 \"/unit\" = {{ source = \"unit_index\" }}\n\
+                 [crypto.http.{op}.response]\nitems_path = \"/items\"\n\
+                 item_index_path = \"/unit\"\ndata_path = \"{data}\"\n"
+            ),
+        );
+    }
+    format!("{raw}\n{section}\n")
+}
+
 // ---------- shipped configurations ----------
 
 #[test]
@@ -705,7 +726,7 @@ fn audit_20260907_pending_capacity_must_cover_a_full_batch() {
     ));
     assert!(msg.contains("max_pending_crypto_bytes"), "{msg}");
     // Smaller decrypt-lane pending budget than a full batch.
-    let msg = err(&with(
+    let msg = err(&batched(
         "[limits]\nmax_ciphertext_bytes = \"512KiB\"\nmax_plaintext_bytes = \"256KiB\"\n\
          [crypto.batch]\nmax_bytes = \"1MiB\"\n",
     ));
@@ -723,12 +744,12 @@ fn audit_20260907_pending_capacity_must_cover_a_full_batch() {
 /// rather than bounded.
 #[test]
 fn followup_inflight_byte_budgets_must_cover_a_full_batch() {
-    let msg = err(&with(
+    let msg = err(&batched(
         "[limits]\nmax_crypto_inflight_bytes = \"512KiB\"\n\
          [crypto.batch]\nmax_bytes = \"1MiB\"\n",
     ));
     assert!(msg.contains("max_crypto_inflight_bytes"), "{msg}");
-    let msg = err(&with(
+    let msg = err(&batched(
         "[limits]\nmax_inflight_bytes_per_endpoint = \"512KiB\"\n\
          [crypto.batch]\nmax_bytes = \"1MiB\"\n",
     ));

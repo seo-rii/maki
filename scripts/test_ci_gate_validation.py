@@ -41,6 +41,9 @@ QUICKSTART_STEP = "documented quick start on the installed package"
 STOPPED_STEP = "documented quick start stopped once and continued from its record"
 TOGETHER_STEP = "several volumes stopping together on the installed package"
 RUNNER = ROOT / "scripts" / "privileged-linux-validation.sh"
+# What the kernel-lifecycle job requires after each quick start and the stop
+# together: nothing of the named volumes' attachments left.
+LEFTOVER_CHECK = "scripts/no-attachment-left.sh"
 # What `maki volume create` prints for provider = "fake" without the feature.
 FAKE_REFUSAL = ('error: config invalid: provider "fake" is not compiled into this build '
                 "(feature `fake-provider`); it is a test-only, non-cryptographic provider")
@@ -129,7 +132,7 @@ class ReleaseGateContract(unittest.TestCase):
         pr = jobs()["pr"]
         self.assertIn("nbdkit-plugin-dev", pr)
         self.assertIn("test -f /usr/include/nbdkit-plugin.h\n", pr)
-        self.assertIn("run: python scripts/run_cargo_tests.py --workspace --locked\n", pr)
+        self.assertIn("run: python scripts/run_cargo_tests.py --workspace --locked --no-fail-fast\n", pr)
         self.assertNotRegex(pr, r"(?m)^    if:")
         self.assertRegex(WORKFLOW.read_text(), r'(?m)^  MAKI_TEST_REQUIRE_NBD_HEADERS: "1"$')
         self.assertIn("--test review_abi", jobs()["rhel9"])
@@ -680,6 +683,129 @@ class CgroupLeafRequirement(unittest.TestCase):
         self.assertIn(f'const REQUIRE_CGROUP_V2_LEAF: &str = "{self.VARIABLE}";', source)
 
 
+def install_leftover_check(root):
+    """scripts/no-attachment-left.sh in the checkout `root`, looking for attach
+    records below root/run/maki-attach and NBD devices below root/sys/block."""
+    script = (ROOT / LEFTOVER_CHECK).read_text()
+    for path in ("/run/maki-attach/", "/sys/block/"):
+        assert path in script, path
+        script = script.replace(path, f"{root}{path}")
+    check = root / LEFTOVER_CHECK
+    check.parent.mkdir(parents=True, exist_ok=True)
+    check.write_text(script)
+    check.chmod(0o700)
+    (root / "run/maki-attach").mkdir(parents=True, exist_ok=True)
+    (root / "sys/block").mkdir(parents=True, exist_ok=True)
+    return check
+
+
+LEFTOVER_STUB = r"""#!@PYTHON@
+import json
+import os
+from pathlib import Path
+import sys
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+root = Path(os.environ["FIXTURE"])
+with (root / "calls.jsonl").open("a") as calls:
+    calls.write(json.dumps([name, *args]) + "\n")
+if name == "sudo":
+    if os.environ.get("SUDO_FAILS"):
+        sys.exit(1)
+    assert args[:3] == ["test", "!", "-e"] and len(args) == 4, args
+    sys.exit(1 if Path(args[3]).exists() else 0)
+elif name == "findmnt":
+    assert len(args) == 1, args
+    status = int(os.environ.get("FINDMNT_STATUS", "1"))
+    if status == 0:
+        print(f"TARGET SOURCE\n{args[0]} /dev/mapper/vg-lv")
+    sys.exit(status)
+elif name == "systemctl":
+    assert args[:3] == ["show", "-P", "ActiveState"] and len(args) == 4, args
+    if args[3] == os.environ.get("SYSTEMCTL_FAILS_FOR"):
+        sys.exit(1)
+    print(json.loads(os.environ.get("ACTIVE_STATES", "{}")).get(args[3], "inactive"))
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the check runs in bash on Linux runners")
+class LeftoverCheck(unittest.TestCase):
+    """scripts/no-attachment-left.sh: the one check the kernel-lifecycle job
+    runs after each quick start and the stop together."""
+
+    def check(self, *volumes, devices=None, records=(), **environment):
+        directory = tempfile.TemporaryDirectory(prefix="maki-ci-leftover-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        check = install_leftover_check(root)
+        binary = root / "bin"
+        binary.mkdir()
+        stub = binary / "stub"
+        stub.write_text(LEFTOVER_STUB.replace("@PYTHON@", sys.executable))
+        stub.chmod(0o700)
+        for name in ("sudo", "findmnt", "systemctl"):
+            (binary / name).symlink_to(stub)
+        for device, backend in (devices or {"nbd0": "", "nbd15": ""}).items():
+            (root / "sys/block" / device).mkdir()
+            (root / "sys/block" / device / "backend").write_text(backend)
+        for volume in records:
+            (root / f"run/maki-attach/{volume}.nbd").write_text("{}")
+        env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"], FIXTURE=str(root),
+                   **environment)
+        result = subprocess.run([str(check), *volumes], cwd=root, env=env, capture_output=True,
+                                text=True, timeout=30)
+        log = root / "calls.jsonl"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return result, calls, root
+
+    def test_a_clean_host_passes_and_every_volume_is_looked_at(self):
+        result, calls, root = self.check("stop1", "stop2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        expected = []
+        for volume in ("stop1", "stop2"):
+            expected += [["sudo", "test", "!", "-e", str(root / f"run/maki-attach/{volume}.nbd")],
+                         ["findmnt", f"/srv/{volume}"]]
+            expected += [["systemctl", "show", "-P", "ActiveState", unit] for unit in (
+                f"maki@{volume}.service", f"maki-attach@{volume}.service",
+                f"maki-recover@{volume}.service", f"maki-workload@{volume}.target")]
+        self.assertEqual(calls, expected)
+        # Also on a host without NBD devices.
+        result, _, _ = self.check("demo", devices={})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_call_without_volumes_is_refused(self):
+        result, calls, _ = self.check()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_everything_left_is_named_and_fails_the_check(self):
+        cases = [
+            ({"records": ("stop2",)}, "stop2: its attach record"),
+            ({"SUDO_FAILS": "1"}, "stop1: its attach record"),
+            ({"FINDMNT_STATUS": "0"}, "stop1: /srv/stop1 is still mounted"),
+            ({"FINDMNT_STATUS": "32"}, "stop1: could not check whether /srv/stop1 is mounted"),
+            ({"ACTIVE_STATES": json.dumps({"maki-recover@stop2.service": "failed"})},
+             "stop2: maki-recover@stop2.service is failed, not inactive"),
+            ({"ACTIVE_STATES": json.dumps({"maki-workload@stop1.target": ""})},
+             "stop1: maki-workload@stop1.target is in no state, not inactive"),
+            ({"SYSTEMCTL_FAILS_FOR": "maki@stop2.service"},
+             "stop2: could not read the state of maki@stop2.service"),
+            # Any device's connection, not only the volume's.
+            ({"devices": {"nbd0": "", "nbd3": "maki-other\n"}},
+             "/backend shows a connection: maki-other"),
+        ]
+        for arguments, message in cases:
+            with self.subTest(left=arguments):
+                result, calls, _ = self.check("stop1", "stop2", **arguments)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                # A finding does not end the look at the other volumes.
+                self.assertIn(["findmnt", "/srv/stop2"], calls)
+                self.assertIn(["systemctl", "show", "-P", "ActiveState", "maki-workload@stop2.target"],
+                              calls)
+
+
 def workflow_jobs():
     """Each job's body by name, from the `jobs:` section only (the triggers
     under `on:` are indented like jobs)."""
@@ -727,6 +853,8 @@ class RunLimits(unittest.TestCase):
         self.assertGreater(len(found), 10)
         for job, body in found.items():
             with self.subTest(job=job):
+                if "    uses: ./.github/workflows/booted-guest.yml" in body:
+                    body = guest_workflow_job()
                 limit = re.findall(r"(?m)^    timeout-minutes: (\d+)$", body)
                 self.assertEqual(len(limit), 1)
                 # GitHub ends a job at 360 minutes anyway.
@@ -954,7 +1082,15 @@ class KernelLifecycleJob(unittest.TestCase):
                                       "--volumes", "3", "--hold", "10", workdir])
         self.assertIn("the stop-together driver's output",
                       (Path(workdir) / "stop-together.log").read_text())
-        for failure in ({"TOGETHER_STATUS": "1"}, {"MOUNTED": "1"}, {"ACTIVE_STATE": "failed"}):
+        # Each volume is checked, and so is every device's connection.
+        checks = [call for call in calls if call[0] in ("findmnt", "systemctl")
+                  or call[2:3] == ["test"]]
+        self.assertEqual([call[-1] for call in checks if call[0] == "findmnt"],
+                         ["/srv/stop1", "/srv/stop2", "/srv/stop3"])
+        self.assertEqual([call[-1] for call in checks if call[2:3] == ["test"]],
+                         [str(root / f"run/maki-attach/stop{n}.nbd") for n in (1, 2, 3)])
+        for failure in ({"TOGETHER_STATUS": "1"}, {"MOUNTED": "1"}, {"ACTIVE_STATE": "failed"},
+                        {"BACKEND": "1"}, {"RECORD": "stop2"}):
             with self.subTest(failure=failure):
                 result, _, _ = self.run_quickstart_step(step=TOGETHER_STEP, **failure)
                 self.assertNotEqual(result.returncode, 0)
@@ -972,21 +1108,23 @@ class KernelLifecycleJob(unittest.TestCase):
             (binary / name).symlink_to(stub)
         (root / "run/maki-attach").mkdir(parents=True)
         (root / "sys/block/nbd0").mkdir(parents=True)
-        if environment.pop("RECORD", None):
-            (root / "run/maki-attach/demo.nbd").write_text("{}")
+        record = environment.pop("RECORD", None)
+        if record:
+            (root / f"run/maki-attach/{'demo' if record == '1' else record}.nbd").write_text("{}")
         if environment.pop("BACKEND", None):
             (root / "sys/block/nbd0/backend").write_text("maki-demo\n")
         if step != QUICKSTART_STEP:
             # What the quick start's step leaves for the later ones.
             (root / "temp/quickstart").mkdir(parents=True)
             (root / "temp/quickstart/maki.deb").write_text("package\n")
+        # The step's check of what is left, in the checkout the step runs in,
+        # looking at the fixture's records and devices.
+        install_leftover_check(root)
         script = step_script(step)
-        for old in ("/run/maki-attach/", "/sys/block/"):
-            if step != TOGETHER_STEP or old == "/run/maki-attach/":
-                self.assertIn(old, script)
-            script = script.replace(old, f"{root}{old}")
+        self.assertIn(f'"$GITHUB_WORKSPACE/{LEFTOVER_CHECK}" ', script)
         env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
-                   FIXTURE=str(root), RUNNER_TEMP=str(root / "temp"), **environment)
+                   FIXTURE=str(root), RUNNER_TEMP=str(root / "temp"), GITHUB_WORKSPACE=str(root),
+                   **environment)
         # A `run` step under `defaults: run: shell: bash`.
         result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
                                 cwd=root, env=env, capture_output=True, text=True, timeout=60)
@@ -1119,6 +1257,10 @@ BOOTED_GUESTS = {
     "el9": ("el9-package", "el9-guest", "quay.io/centos/centos:stream9", "maki.rpm",
             "packaging/rpm/build-rpm.py"),
 }
+# The workflow both guest jobs call, and its one job.
+GUEST_WORKFLOW = ROOT / ".github" / "workflows" / "booted-guest.yml"
+GUEST_CALL = "./.github/workflows/booted-guest.yml"
+GUEST_WORKFLOW_JOB = "booted-guest.yml: guest"
 BOOTED_DRIVER = "python3 -B scripts/booted-host-validation.py"
 BOOTED_GUEST_STEPS = [
     "actions/checkout", "runner host", "enable KVM", "QEMU and seed tools",
@@ -1127,6 +1269,14 @@ BOOTED_GUEST_STEPS = [
     "guest package manager", "installation guide and quick start", "privileged runner lifecycle",
     "guest versions", "collect guest logs", "actions/upload-artifact",
 ]
+
+
+def guest_workflow_job():
+    """The body of booted-guest.yml's one job, `guest`."""
+    found = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
+                            GUEST_WORKFLOW.read_text().split("\njobs:\n", 1)[1]))
+    assert list(found) == ["guest"], list(found)
+    return found["guest"]
 
 
 def guest_phase(phase, timeout, *extra):
@@ -1149,13 +1299,16 @@ class BootedHostJobs(unittest.TestCase):
     """A booted Debian 12 and a booted EL9 guest per suite, on every change:
     the guides' install steps, the quick start and the first-volume bootstrap
     with the package from the commit, and the privileged runner's lifecycle
-    with that package's binaries; on EL9 with SELinux enforcing."""
+    with that package's binaries; on EL9 with SELinux enforcing. Both guest
+    jobs call one workflow, booted-guest.yml, so their steps cannot drift."""
 
     def setUp(self):
         self.jobs = jobs()
         for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
             self.assertIn(package, self.jobs, f"ci.yml has no {package} job")
             self.assertIn(guest_job, self.jobs, f"ci.yml has no {guest_job} job")
+        self.guest = guest_workflow_job()
+        self.jobs[GUEST_WORKFLOW_JOB] = self.guest
 
     def steps_of(self, job):
         return steps(self.jobs[job])
@@ -1172,40 +1325,58 @@ class BootedHostJobs(unittest.TestCase):
         self.assertIsNotNone(match, f"{job}'s {name!r} runs one command")
         return match.group(1)
 
+    def test_each_guest_job_calls_the_guest_workflow_after_its_own_package(self):
+        for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
+            with self.subTest(guest=guest):
+                # The guest job waits for its own package only: one
+                # distribution's failure does not hide the other's verdict.
+                code = "".join(line for line in self.jobs[guest_job].splitlines(keepends=True)
+                               if not line.lstrip().startswith("#"))
+                self.assertEqual(code.strip(), f"needs: {package}\n    uses: {GUEST_CALL}\n"
+                                               f"    with:\n      guest: {guest}")
+                # The workflow downloads the artifact <guest>-package.
+                self.assertEqual(package, f"{guest}-package")
+        workflow = GUEST_WORKFLOW.read_text()
+        # Called only, with the guest as its one input.
+        self.assertIn("\non:\n  workflow_call:\n    inputs:\n      guest:\n", workflow)
+        triggers = workflow[workflow.index("\non:\n"):workflow.index("\npermissions:\n")]
+        self.assertEqual(re.findall(r"(?m)^  (\S+):", triggers), ["workflow_call"])
+        self.assertEqual(re.findall(r"(?m)^      (\S+):", triggers), ["guest"])
+        self.assertIn("        required: true\n        type: string\n", triggers)
+
     def test_every_job_runs_on_every_change_with_a_time_limit_and_bash(self):
         for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            for job in (package, guest_job):
+            for job in (package, guest_job, GUEST_WORKFLOW_JOB):
                 with self.subTest(job=job):
                     body = self.jobs[job]
-                    self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + body)
-                    self.assertRegex(body, r"(?m)^    timeout-minutes: \d+$")
                     self.assertNotRegex(body, r"(?m)^    (?:if|continue-on-error):")
                     self.assertNotIn("continue-on-error", body)
+                    if job == guest_job:
+                        continue
+                    self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + body)
+                    self.assertRegex(body, r"(?m)^    timeout-minutes: \d+$")
                     self.assertRegex(body, r"(?m)^    defaults:\n      run:\n        shell: bash\n")
-            # The guest job waits for its own package only: one distribution's
-            # failure does not hide the other's verdict.
             self.assertNotRegex(self.jobs[package], r"(?m)^    needs:")
-            self.assertIn(f"\n    needs: {package}\n", "\n" + self.jobs[guest_job])
 
     def test_every_step_has_a_time_limit_and_the_job_outlasts_them(self):
         # A hung step fails by its own limit, so the steps after it, the log
         # collection above all, still run within the job's.
-        for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            for job in (package, guest_job):
-                total = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", self.jobs[job]).group(1))
-                limits = {}
-                for name, body in self.steps_of(job):
-                    with self.subTest(job=job, step=name):
-                        found = re.findall(r"(?m)^        timeout-minutes: (\d+)$", body)
-                        self.assertEqual(len(found), 1, body)
-                        limits[name] = int(found[0])
-                running = sum(limits.values())
-                if job == guest_job:
-                    # One of the two suite steps runs in each of the job's guests.
-                    running -= min(limits["installation guide and quick start"],
-                                   limits["privileged runner lifecycle"])
-                with self.subTest(job=job):
-                    self.assertLess(running, total)
+        packages = [package for package, *_rest in BOOTED_GUESTS.values()]
+        for job in (*packages, GUEST_WORKFLOW_JOB):
+            total = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", self.jobs[job]).group(1))
+            limits = {}
+            for name, body in self.steps_of(job):
+                with self.subTest(job=job, step=name):
+                    found = re.findall(r"(?m)^        timeout-minutes: (\d+)$", body)
+                    self.assertEqual(len(found), 1, body)
+                    limits[name] = int(found[0])
+            running = sum(limits.values())
+            if job == GUEST_WORKFLOW_JOB:
+                # One of the two suite steps runs in each of the job's guests.
+                running -= min(limits["installation guide and quick start"],
+                               limits["privileged runner lifecycle"])
+            with self.subTest(job=job):
+                self.assertLess(running, total)
 
     def test_each_package_is_built_from_the_commit_on_its_own_distribution(self):
         baseline = [name for name, _ in steps(self.jobs["pr"]) if name.startswith("dtolnay/")][:1]
@@ -1238,137 +1409,126 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertEqual(names[-1], "actions/upload-artifact")
 
     def test_each_suite_gets_a_fresh_guest_on_a_runner_vm(self):
-        for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                body = self.jobs[guest_job]
-                # QEMU runs on the runner VM itself, not in a container.
-                self.assertNotIn("container:", body)
-                self.assertRegex(body, r"(?m)^    strategy:\n      fail-fast: false\n      matrix:\n"
-                                       r"        suite: \[guides, runner\]\n")
-                self.assertRegex(body, rf"(?m)^    env:\n      GUEST: {guest}\n"
-                                       r"      SUITE: \$\{\{ matrix\.suite \}\}\n")
+        # QEMU runs on the runner VM itself, not in a container.
+        self.assertNotIn("container:", self.guest)
+        self.assertRegex(self.guest, r"(?m)^    strategy:\n      fail-fast: false\n      matrix:\n"
+                                     r"        suite: \[guides, runner\]\n")
+        self.assertRegex(self.guest, r"(?m)^    env:\n      GUEST: \$\{\{ inputs\.guest \}\}\n"
+                                     r"      SUITE: \$\{\{ matrix\.suite \}\}\n")
 
     def test_the_guest_steps_run_in_order(self):
-        for guest, (_package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                expected = list(BOOTED_GUEST_STEPS)
-                if guest == "el9":
-                    expected.insert(expected.index("guest versions"), "SELinux")
-                self.assertEqual([name for name, _ in self.steps_of(guest_job)], expected)
+        expected = list(BOOTED_GUEST_STEPS)
+        expected.insert(expected.index("guest versions"), "SELinux")
+        self.assertEqual([name for name, _ in self.steps_of(GUEST_WORKFLOW_JOB)], expected)
 
     def test_kvm_is_opened_to_the_runner_user_and_required(self):
-        for guest, (_package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                kvm = self.step(guest_job, "enable KVM")
-                self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
-                self.assertIn("sudo udevadm trigger --name-match=kvm", kvm)
-                for check in ("test -r /dev/kvm", "test -w /dev/kvm"):
-                    self.assertIn(check, kvm)
-                tools = self.step(guest_job, "QEMU and seed tools")
-                for tool in ("qemu-system-x86", "qemu-utils", "genisoimage", "openssh-client"):
-                    self.assertIn(tool, tools)
-                boot = self.step(guest_job, "boot the guest")
-                # KVM is the driver's default; TCG is for a local trial only.
-                self.assertNotIn("--accel", boot)
-                self.assertIn(f'{BOOTED_DRIVER} boot --guest "$GUEST" --images "$RUNNER_TEMP/images" '
-                              '--work "$RUNNER_TEMP/guest"', boot)
-                self.assertIn(f'{BOOTED_DRIVER} copy-in --work "$RUNNER_TEMP/guest" --timeout ', boot)
-                self.assertIn(' "$RUNNER_TEMP/payload"\n', boot)
+        kvm = self.step(GUEST_WORKFLOW_JOB, "enable KVM")
+        self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
+        self.assertIn("sudo udevadm trigger --name-match=kvm", kvm)
+        for check in ("test -r /dev/kvm", "test -w /dev/kvm"):
+            self.assertIn(check, kvm)
+        tools = self.step(GUEST_WORKFLOW_JOB, "QEMU and seed tools")
+        for tool in ("qemu-system-x86", "qemu-utils", "genisoimage", "openssh-client"):
+            self.assertIn(tool, tools)
+        boot = self.step(GUEST_WORKFLOW_JOB, "boot the guest")
+        # KVM is the driver's default; TCG is for a local trial only.
+        self.assertNotIn("--accel", boot)
+        self.assertIn(f'{BOOTED_DRIVER} boot --guest "$GUEST" --images "$RUNNER_TEMP/images" '
+                      '--work "$RUNNER_TEMP/guest"', boot)
+        self.assertIn(f'{BOOTED_DRIVER} copy-in --work "$RUNNER_TEMP/guest" --timeout ', boot)
+        self.assertIn(' "$RUNNER_TEMP/payload"\n', boot)
 
     def test_the_boot_and_the_copy_end_within_the_boot_steps_limit(self):
-        for guest, (_package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                body = self.step(guest_job, "boot the guest")
-                minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", body).group(1))
-                boot = int(re.search(r" boot --guest .*--timeout (\d+)\n", body).group(1))
-                copy = int(re.search(r" copy-in --work \S+ --timeout (\d+) ", body).group(1))
-                # The boot's deadline, a probe that overruns it, cloud-init's
-                # wait given up after its margin, then the copy, and a minute
-                # for the keys, the seed and QEMU's start.
-                self.assertLess(boot + BOOTED_PROBE_OVERRUN + BOOTED_CONNECTION_MARGIN + copy + 60,
-                                minutes * 60)
+        body = self.step(GUEST_WORKFLOW_JOB, "boot the guest")
+        minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", body).group(1))
+        boot = int(re.search(r" boot --guest .*--timeout (\d+)\n", body).group(1))
+        copy = int(re.search(r" copy-in --work \S+ --timeout (\d+) ", body).group(1))
+        # The boot's deadline, a probe that overruns it, cloud-init's wait
+        # given up after its margin, then the copy, and a minute for the
+        # keys, the seed and QEMU's start.
+        self.assertLess(boot + BOOTED_PROBE_OVERRUN + BOOTED_CONNECTION_MARGIN + copy + 60,
+                        minutes * 60)
 
     def test_the_image_is_cached_by_its_pin_and_verified_after_a_hit(self):
-        for guest, (_package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                names = [name for name, _ in self.steps_of(guest_job)]
-                key = self.step(guest_job, "image cache key")
-                self.assertIn("        id: image\n", key)
-                self.assertEqual(self.run_line(guest_job, "image cache key"),
-                                 f'{BOOTED_DRIVER} image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"')
-                restore = self.step(guest_job, "actions/cache/restore")
-                save = self.step(guest_job, "actions/cache/save")
-                for body in (restore, save):
-                    self.assertIn("          key: ${{ steps.image.outputs.key }}\n", body)
-                    self.assertIn("          path: ${{ runner.temp }}/images\n", body)
-                    # Only the pinned image: never an older pin's.
-                    self.assertNotIn("restore-keys", body)
-                self.assertIn("        id: image-cache\n", restore)
-                self.assertIn("        if: steps.image-cache.outputs.cache-hit != 'true'\n", save)
-                # fetch checks a restored image's digest as it checks a download.
-                self.assertLess(names.index("image cache key"), names.index("actions/cache/restore"))
-                self.assertLess(names.index("actions/cache/restore"), names.index("guest image"))
-                self.assertLess(names.index("guest image"), names.index("actions/cache/save"))
+        job = GUEST_WORKFLOW_JOB
+        names = [name for name, _ in self.steps_of(job)]
+        key = self.step(job, "image cache key")
+        self.assertIn("        id: image\n", key)
+        self.assertEqual(self.run_line(job, "image cache key"),
+                         f'{BOOTED_DRIVER} image-key --guest "$GUEST" >> "$GITHUB_OUTPUT"')
+        restore = self.step(job, "actions/cache/restore")
+        save = self.step(job, "actions/cache/save")
+        for body in (restore, save):
+            self.assertIn("          key: ${{ steps.image.outputs.key }}\n", body)
+            self.assertIn("          path: ${{ runner.temp }}/images\n", body)
+            # Only the pinned image: never an older pin's.
+            self.assertNotIn("restore-keys", body)
+        self.assertIn("        id: image-cache\n", restore)
+        self.assertIn("        if: steps.image-cache.outputs.cache-hit != 'true'\n", save)
+        # fetch checks a restored image's digest as it checks a download.
+        self.assertLess(names.index("image cache key"), names.index("actions/cache/restore"))
+        self.assertLess(names.index("actions/cache/restore"), names.index("guest image"))
+        self.assertLess(names.index("guest image"), names.index("actions/cache/save"))
 
     def test_the_guest_gets_the_package_its_package_job_built(self):
-        for guest, (package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                download = self.step(guest_job, "actions/download-artifact")
-                self.assertIn(f"name: {package}\n", download)
-                self.assertIn("path: ${{ runner.temp }}/package\n", download)
-                self.assertEqual(self.run_line(guest_job, "guest image"),
-                                 f'{BOOTED_DRIVER} fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"')
-                self.assertEqual(self.run_line(guest_job, "guest payload"),
-                                 f'{BOOTED_DRIVER} payload --guest "$GUEST" --suite "$SUITE" --package '
-                                 '"$RUNNER_TEMP/package" --output "$RUNNER_TEMP/payload"')
+        job = GUEST_WORKFLOW_JOB
+        download = self.step(job, "actions/download-artifact")
+        # The caller's package job (the call test requires <guest>-package).
+        self.assertIn("name: ${{ inputs.guest }}-package\n", download)
+        self.assertIn("path: ${{ runner.temp }}/package\n", download)
+        self.assertEqual(self.run_line(job, "guest image"),
+                         f'{BOOTED_DRIVER} fetch --guest "$GUEST" --directory "$RUNNER_TEMP/images"')
+        self.assertEqual(self.run_line(job, "guest payload"),
+                         f'{BOOTED_DRIVER} payload --guest "$GUEST" --suite "$SUITE" --package '
+                         '"$RUNNER_TEMP/package" --output "$RUNNER_TEMP/payload"')
 
     def test_each_phase_runs_as_root_in_the_guest_within_its_steps_limit(self):
         phases = {"guest facts": ("facts", None), "guest package manager": ("prepare", None),
                   "installation guide and quick start": ("guides", "matrix.suite == 'guides'"),
                   "privileged runner lifecycle": ("runner", "matrix.suite == 'runner'"),
+                  "SELinux": ("selinux", "${{ !cancelled() && inputs.guest == 'el9' }}"),
                   "guest versions": ("versions", "${{ !cancelled() }}")}
-        for guest, (_package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            these = dict(phases)
-            if guest == "el9":
-                these["SELinux"] = ("selinux", "${{ !cancelled() }}")
-            for name, (phase, condition) in these.items():
-                with self.subTest(guest=guest, step=name):
-                    body = self.step(guest_job, name)
-                    self.assertEqual(re.findall(r"(?m)^        if: (.*)$", body),
-                                     [condition] if condition else [])
-                    line = self.run_line(guest_job, name)
-                    timeout = int(re.search(r"--timeout (\d+) ", line).group(1))
-                    extra = ('--suite "$SUITE"',) if phase == "selinux" else ()
-                    self.assertEqual(line, guest_phase(phase, timeout, *extra))
-                    # The guest's own limit ends the phase before the step's.
-                    minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", body).group(1))
-                    self.assertLess(timeout + 90, minutes * 60)
+        for name, (phase, condition) in phases.items():
+            with self.subTest(step=name):
+                body = self.step(GUEST_WORKFLOW_JOB, name)
+                self.assertEqual(re.findall(r"(?m)^        if: (.*)$", body),
+                                 [condition] if condition else [])
+                line = self.run_line(GUEST_WORKFLOW_JOB, name)
+                timeout = int(re.search(r"--timeout (\d+) ", line).group(1))
+                extra = ('--suite "$SUITE"',) if phase == "selinux" else ()
+                self.assertEqual(line, guest_phase(phase, timeout, *extra))
+                # The guest's own limit ends the phase before the step's.
+                minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", body).group(1))
+                self.assertLess(timeout + 90, minutes * 60)
 
     def test_only_the_el9_guest_records_selinux(self):
-        debian = dict(self.steps_of("debian12-guest"))
-        el9 = dict(self.steps_of("el9-guest"))
-        self.assertNotIn("SELinux", debian)
-        self.assertNotIn("selinux", self.jobs["debian12-guest"])
-        self.assertIn("SELinux", el9)
-        # Otherwise the two jobs run the same steps the same way.
-        for name, body in debian.items():
+        # The guest reaches the steps only through the input: as $GUEST, in
+        # the artifacts' names and in the SELinux step's condition.
+        selinux = self.step(GUEST_WORKFLOW_JOB, "SELinux")
+        self.assertIn("inputs.guest == 'el9'", selinux)
+        for name, body in self.steps_of(GUEST_WORKFLOW_JOB):
             with self.subTest(step=name):
-                self.assertEqual(el9[name].replace("el9", "GUEST"), body.replace("debian12", "GUEST"))
+                if name != "SELinux":
+                    self.assertNotIn("selinux", body.lower())
+                    self.assertNotIn("el9", body)
+                self.assertNotIn("debian12", body)
+                self.assertNotIn("matrix.guest", body)
+        self.assertEqual(self.guest.count("inputs.guest"), 4)
 
     def test_the_logs_are_always_collected_and_kept(self):
-        for guest, (_package, guest_job, *_rest) in BOOTED_GUESTS.items():
-            with self.subTest(guest=guest):
-                collect = self.step(guest_job, "collect guest logs")
-                self.assertIn("if: always()", collect)
-                self.assertEqual(self.run_line(guest_job, "collect guest logs"),
-                                 f'{BOOTED_DRIVER} finish --work "$RUNNER_TEMP/guest" '
-                                 '--output "$RUNNER_TEMP/guest-logs"')
-                upload = self.step(guest_job, "actions/upload-artifact")
-                self.assertIn("if: always()", upload)
-                self.assertIn(f"name: {guest}-guest-${{{{ matrix.suite }}}}-logs\n", upload)
-                self.assertIn("path: ${{ runner.temp }}/guest-logs\n", upload)
-                for kept_out in ("/etc/maki", "/var/lib/maki", "id_ed25519", "seed"):
-                    self.assertNotIn(kept_out, collect + upload)
+        job = GUEST_WORKFLOW_JOB
+        collect = self.step(job, "collect guest logs")
+        self.assertIn("if: always()", collect)
+        self.assertEqual(self.run_line(job, "collect guest logs"),
+                         f'{BOOTED_DRIVER} finish --work "$RUNNER_TEMP/guest" '
+                         '--output "$RUNNER_TEMP/guest-logs"')
+        upload = self.step(job, "actions/upload-artifact")
+        self.assertIn("if: always()", upload)
+        # <guest>-guest-<suite>-logs, as the testing guide names them.
+        self.assertIn("name: ${{ inputs.guest }}-guest-${{ matrix.suite }}-logs\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/guest-logs\n", upload)
+        for kept_out in ("/etc/maki", "/var/lib/maki", "id_ed25519", "seed"):
+            self.assertNotIn(kept_out, collect + upload)
 
 
 FAKE_CARGO_FUZZ = r'''#!/usr/bin/env python3

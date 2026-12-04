@@ -22,9 +22,9 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
 use async_trait::async_trait;
 use base64::Engine as _;
+use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
 use maki_crypto::{
@@ -151,9 +151,8 @@ fn append_owned_response_chunk(
     }
 }
 
-/// Wipe every string in a JSON document in place. Payload encodings are
-/// reversible, so an encoded payload is plaintext; the document is wiped
-/// as soon as it has been serialized (request) or read (response).
+/// Wipe every string in a JSON document in place, including object keys.
+/// Encoded payloads can be reversible, so treat them as plaintext.
 pub fn zeroize_json(value: &mut Value) {
     match value {
         Value::String(s) => s.zeroize(),
@@ -1089,6 +1088,11 @@ impl HttpCryptoProvider {
                     "header {name:?} has an invalid HTTP header value (control character?)"
                 )));
             }
+            // The rule of configuration validation: a path the URL parser
+            // would change (a dot segment, a space, a backslash) is refused
+            // rather than sent elsewhere. Never quote it.
+            maki_format::config::check_http_operation_path(&op.path)
+                .map_err(|reason| fatal(format!("HTTP operation path {reason}")))?;
             let (_, url) = request_target(&spec.base_url, op)?;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));

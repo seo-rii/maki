@@ -79,6 +79,10 @@ A
 .B volume.device_block_size
 above 4096: the kernel NBD device is served only on a host whose page size is
 at least that size, and the setting is fixed at creation.
+It also names HTTP mapping keys that an operation's type or layout never
+reads, such as an
+.B item_index_path
+on a raw response, whose unit echo is then not checked.
 .PP
 .BR "volume inspect" " and " check
 first ask, on Linux, whether the user running them may write the backing
@@ -167,8 +171,15 @@ reads the
 line. A deep check that stops before its verdict (the volume lock is held,
 no checkpoint state copy is valid, the backing cannot be read) prints no
 such line and returns 1. Invalid command usage, including a malformed option value
-or approval, an option given where a configuration, a directory or a
-reload section belongs, and a reload section other than
+or approval, a repeated
+.BR \-\-socket " or " \-\-timeout ,
+a
+.B \-\-socket
+before
+.BR attach ", " detach " or " grow
+(the helper's NBD socket goes after the verb), an option given where a
+configuration, a directory or a reload section belongs, and a reload
+section other than
 .BR cache ", " retry ", " circuit\-breaker ", " batch ", " limits ,
 .BR timeouts ", " semaphores ", " endpoints " and " credentials ,
 returns 2 before anything is read. Name a file
