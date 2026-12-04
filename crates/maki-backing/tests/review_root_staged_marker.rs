@@ -15,11 +15,12 @@
 
 #[path = "support/other_filesystem.rs"]
 mod other_filesystem;
+#[path = "support/other_user.rs"]
+mod other_user;
 #[path = "support/shared_dir.rs"]
 mod shared_dir;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -51,15 +52,13 @@ fn step(name: &str, root: &Path, witness: &Path) {
 
 /// Run `step` as the daemon user in a child that re-enters `test`.
 fn as_daemon(test: &str, step: &str, root: &Path, witness: &Path) -> Output {
-    Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(STEP, step)
         .env(ROOT, root)
-        .env(WITNESS, witness)
-        .uid(DAEMON.0)
-        .gid(DAEMON.1)
-        .output()
-        .unwrap()
+        .env(WITNESS, witness);
+    other_user::output(&mut command, Some(DAEMON))
 }
 
 fn stdout(output: &Output) -> String {
