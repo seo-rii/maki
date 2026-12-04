@@ -870,18 +870,19 @@ fn unwritten_marker(disk: &dyn Backing, magic: &[u8]) -> io::Result<bool> {
 /// (staged, published, or created and never written by an earlier
 /// release), the arena and the two manifest slots, each holding only what
 /// a creation writes there (`unpublished_slot`): slot 1 nothing at all,
-/// slot 0 nothing or the empty generation-0 manifest. Such a backing names
-/// no data that any witness could select, so a creation over it loses
-/// nothing. Every volume that committed anything wrote generation 1 to
-/// slot 1 before its witness moved past the initial manifest, and a slot
-/// holding anything else, bytes that do not decode included, is a
-/// volume's slot in whatever state damage left it: it is refused whatever
-/// the witness directory holds, an empty one included (a witness that is
-/// not mounted). The marker refuses anything but this format. The staged
-/// marker, the arena and the slots must each be a regular file with one
-/// name, which the creation can write again (`leftover`): a staged marker
-/// this user may not open is removed before the marker is staged anew, and
-/// an arena or slot this user may not open is refused with the way out.
+/// slot 0 nothing or an empty generation-0 manifest, exactly as a creation
+/// encodes it. Such a backing names no data that any witness could select,
+/// so a creation over it loses nothing. Every volume that committed
+/// anything wrote generation 1 to slot 1 before its witness moved past the
+/// initial manifest, and a slot holding anything else, bytes that do not
+/// decode included, is a volume's slot in whatever state damage left it:
+/// it is refused whatever the witness directory holds, an empty one
+/// included (a witness that is not mounted). The marker refuses anything
+/// but this format. The staged marker, the arena and the slots must each
+/// be a regular file with one name, which the creation can write again
+/// (`leftover`): a staged marker this user may not open is removed before
+/// the marker is staged anew, and an arena or slot this user may not open
+/// is refused with the way out.
 fn require_unpublished_local(disk: &dyn Backing, witness: &dyn Backing) -> io::Result<()> {
     require_unpublished_disk(disk)?;
     require_unused_witness(witness)
@@ -1104,23 +1105,18 @@ fn entry_names(mut names: Vec<String>) -> String {
 /// Whether manifest slot `index` holds only what a creation writes there.
 /// A creation reserves both slots (zeros) and writes the empty
 /// generation-0 manifest to slot 0 with its length in one write, so a slot
-/// it left is all zeros, or, for slot 0, exactly that manifest. Anything
-/// else, a slot whose length or bytes do not decode included, is refused:
-/// only an all-zero slot is unwritten (S-01).
+/// it left is all zeros, or, for slot 0, exactly such a manifest: its
+/// canonical encoding, valid, of generation 0 with nothing in it and the
+/// first file identity next. Each attempt chooses a new identity, whose
+/// encoding varies in length, so behind the manifest there may be the tail
+/// of an earlier attempt's longer one, but nothing beyond the longest
+/// record a creation writes ([`initial_record_bound`]). Anything else, a
+/// slot whose length or bytes do not decode included, is refused: only an
+/// all-zero slot is unwritten (S-01).
 fn unpublished_slot(disk: &dyn Backing, index: usize) -> io::Result<bool> {
     let file = disk.open(MANIFESTS[index], false)?;
     let size = file.len()?;
-    let mut chunk = vec![0; 64 << 10];
-    let mut offset = 0;
-    while offset < size {
-        let part = &mut chunk[..(size - offset).min(64 << 10) as usize];
-        file.read_at(offset, part)?;
-        if part.iter().any(|byte| *byte != 0) {
-            break;
-        }
-        offset += part.len() as u64;
-    }
-    if offset >= size {
+    if zeros_from(file.as_ref(), 0, size)? {
         return Ok(true);
     }
     if index != 0 || size < 8 {
@@ -1134,11 +1130,49 @@ fn unpublished_slot(disk: &dyn Backing, index: usize) -> io::Result<bool> {
     }
     let mut bytes = vec![0; len as usize];
     file.read_at(8, &mut bytes)?;
-    Ok(
-        serde_json::from_slice::<Manifest>(&bytes).is_ok_and(|manifest| {
-            manifest.generation == 0 && manifest.entries.is_empty() && manifest.files.is_empty()
-        }),
-    )
+    let initial = parse_manifest(&bytes).is_ok_and(|(manifest, canonical)| {
+        canonical == bytes
+            && manifest.generation == 0
+            && manifest.next_id == 1
+            && manifest.entries.is_empty()
+            && manifest.files.is_empty()
+    });
+    if !initial {
+        return Ok(false);
+    }
+    zeros_from(file.as_ref(), initial_record_bound().max(8 + len), size)
+}
+
+/// The length of the longest slot record a creation writes: the length
+/// and the initial manifest of the largest capacity and the identity of
+/// the longest encoding.
+fn initial_record_bound() -> u64 {
+    let longest = Manifest {
+        format: 1,
+        identity: [u8::MAX; 16],
+        generation: 0,
+        capacity: MAX_CAPACITY,
+        next_id: 1,
+        entries: BTreeMap::new(),
+        files: BTreeMap::new(),
+    };
+    8 + serde_json::to_vec(&longest).map_or(0, |bytes| bytes.len() as u64)
+}
+
+/// Whether every byte of `file` from `offset` to `size` is zero, read in
+/// bounded chunks.
+fn zeros_from(file: &dyn BackingFile, mut offset: u64, size: u64) -> io::Result<bool> {
+    const CHUNK: u64 = 64 << 10;
+    let mut chunk = vec![0; CHUNK.min(size.saturating_sub(offset)) as usize];
+    while offset < size {
+        let part = &mut chunk[..(size - offset).min(CHUNK) as usize];
+        file.read_at(offset, part)?;
+        if part.iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+        offset += part.len() as u64;
+    }
+    Ok(true)
 }
 
 fn write_manifest(disk: &dyn Backing, slot: usize, bytes: &[u8]) -> io::Result<()> {
@@ -1893,6 +1927,11 @@ pub(crate) mod fuzzing {
 
     pub(crate) fn unpublished_slot(disk: &dyn Backing, index: usize) -> io::Result<bool> {
         super::unpublished_slot(disk, index)
+    }
+
+    /// The length of the longest slot record a creation writes.
+    pub(crate) fn initial_record_bound() -> u64 {
+        super::initial_record_bound()
     }
 
     /// The manifest a creation writes (generation 0, nothing in it), and

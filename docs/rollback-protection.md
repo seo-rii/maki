@@ -642,8 +642,15 @@ witnesses, conflicting writers, file/directory durability separation, stale open
 handles, full-capacity recovery, FUA, concurrent checkpoint/write, v3 discard and
 rewrite, cached/overlay read checks, and failed arena/manifest/witness commits.
 Witness fault injection covers temporary write, sync, rename and directory sync.
-These are local functional and injected-failure results, not physical power-cut
-or production deployment evidence.
+In the executable crash model, which hosts the backing and the witness on two
+simulated machines, a volume workload (FUA and plain writes, FLUSH,
+checkpoints, discards and the checkpoints that reclaim them) is cut before
+each backing operation of either machine and ended as a restart or a simulated
+power loss with torn writes, and several power-loss and restart cycles run on
+one pair; each time the pair must open against its witness and recover every
+acknowledged write (`review_rollback_power_loss.rs`).
+These are local functional, injected-failure and simulated power-loss results,
+not physical power-cut or production deployment evidence.
 
 A deleted file's reservation is released once its namespace deletion is
 durable and its final handle closed: reclamation commits the pruned manifest
