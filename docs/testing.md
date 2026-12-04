@@ -836,7 +836,7 @@ the Rust source and checks every committed seed against its length:
 | `config_parse` | 70,000 | A gRPC method path of at most 65,534 bytes |
 | `nbd_handshake` | 70,000 | The client reads at most 64 KiB |
 | `nbd_netlink` | 140,000 | Up to eight datagrams of up to 16 KiB each |
-| `backing_records` | 70,000 | The remote witness state, at most 64 KiB |
+| `backing_records` | 180,000 | A rollback manifest of at most 4,096 entries and 4,096 files: one more file takes about 171,000 bytes; the remote witness state, at most 64 KiB |
 | `witness_rpc` | 70,000 | A frame of at most 64 KiB |
 | `witness_etcd` | 270,000 | etcd's answer, at most 256 KiB, with a witness state of at most 64 KiB |
 | `helper_reports` | 70,000 | LVM's report (`MAX_REPORT`), and the output of the filesystem probe and of `dmsetup info`, at most 64 KiB each |
@@ -845,11 +845,14 @@ A length only lets a run get there: a run keeps a longer input only when it
 reaches code no shorter one did. Seeds reach the format targets' bound (a
 whole superblock) and cross those of `journal_scan` (a payload one byte
 longer than the read chunk, intact, covered by the checkpoint, and torn in
-its second chunk), `nbd_handshake`, `nbd_netlink` (a datagram longer than
-the buffer), `witness_rpc` (a frame header beyond 64 KiB), `witness_etcd`
-and `config_parse` (a gRPC method path at its 65,534-byte limit and one byte
-beyond it); no seed of `backing_records` or `helper_reports` is as long as
-its bound.
+its second chunk), `nbd_handshake`, `nbd_netlink` (a datagram that fills the
+buffer and one longer than it), `witness_rpc` (a frame of exactly 64 KiB and
+a frame header beyond it), `witness_etcd`, `config_parse` (a gRPC method
+path at its 65,534-byte limit and one byte beyond it) and `backing_records`'
+manifest (4,096 entries, 4,097 entries and 4,097 files). No seed of
+`backing_records` reaches the remote witness state's limit, and none of
+`helper_reports` is as long as its bound. A manifest's size limit (8 MiB and
+more) lies beyond every target's length.
 
 A crash's input reproduces it with `cargo +nightly fuzz run <target>
 <input>`; once the cause is fixed, commit it under `fuzz/seeds/<target>/`
