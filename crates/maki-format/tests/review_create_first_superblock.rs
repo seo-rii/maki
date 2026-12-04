@@ -14,7 +14,6 @@
 //! initialized again.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use maki_backing::{Backing, MemBacking};
@@ -23,8 +22,8 @@ use maki_format::geometry::Geometry;
 use maki_format::init::{create_volume, create_volume_with_discard};
 use maki_format::layout;
 use maki_format::superblock::{load_volume_superblock, Superblock};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::CrashableBacking;
-use rand::{rngs::StdRng, SeedableRng};
 
 fn superblock() -> Superblock {
     Superblock {
@@ -53,30 +52,20 @@ fn machine() -> CrashableBacking {
 
 fn operations(discard: bool) -> usize {
     let backing = machine();
-    let seen = Arc::new(AtomicUsize::new(0));
-    let counter = seen.clone();
-    backing.set_fault_hook(Some(Arc::new(move |_| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        None
-    })));
-    create(backing.process().as_ref(), discard).unwrap();
-    seen.load(Ordering::SeqCst)
+    sweep::count_operations(&[&backing], || {
+        create(backing.process().as_ref(), discard).unwrap();
+    })
 }
 
 /// The creation stops before operation `cut`, and the machine then loses
 /// power (`Some`) or only the process died.
 fn interrupted(discard: bool, cut: usize, power_loss: Option<u64>) -> CrashableBacking {
     let backing = machine();
-    let seen = Arc::new(AtomicUsize::new(0));
-    backing.set_fault_hook(Some(Arc::new(move |_| {
-        (seen.fetch_add(1, Ordering::SeqCst) >= cut).then(|| io::Error::other("process died"))
-    })));
+    sweep::die_at(&[&backing], cut);
     let _ = create(backing.process().as_ref(), discard);
-    backing.set_fault_hook(None);
-    match power_loss {
-        None => {}
-        Some(0) => backing.crash_all_lost(),
-        Some(seed) => backing.crash(&mut StdRng::seed_from_u64(seed)),
+    sweep::heal(&[&backing]);
+    if let Some(seed) = power_loss {
+        sweep::power_loss(&[&backing], seed);
     }
     backing
 }

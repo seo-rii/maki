@@ -29,9 +29,7 @@ use maki_format::canary::{key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
 use maki_format::checker::{CheckReport, DeepVerdict};
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::layout;
-use maki_format::superblock::{
-    load_volume_superblock_with_fallback, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
-};
+use maki_format::superblock::load_volume_superblock_with_fallback;
 use maki_format::FormatError;
 
 use crate::error::CoreError;
@@ -392,10 +390,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     // read-only backing no attach follows and nothing read is shown to be
     // on disk: `unproven` is all the check can say without an error,
     // whatever its warnings list.
-    let legacy = !matches!(
-        envelope.metadata_version,
-        SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-    );
+    let legacy = !envelope.metadata_envelope.requires_durable_proof();
     let verdict = if !report.errors.is_empty() {
         DeepVerdict::Unrecoverable
     } else if legacy {

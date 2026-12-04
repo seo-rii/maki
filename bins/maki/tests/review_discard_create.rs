@@ -4,9 +4,7 @@ mod volume_config;
 use std::process::{Command, Output};
 
 use maki_backing::FileBacking;
-use maki_format::superblock::{
-    load_volume_superblock, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
-};
+use maki_format::superblock::{load_volume_superblock, MetadataEnvelope};
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_maki"))
@@ -56,7 +54,7 @@ fn field<'a>(output: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing {name:?} in inspect output:\n{output}"))
 }
 
-fn created(discard: bool) -> (u32, String) {
+fn created(discard: bool) -> (MetadataEnvelope, String) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("volume");
     let config_path = directory.path().join("volume.toml");
@@ -73,7 +71,7 @@ fn created(discard: bool) -> (u32, String) {
     );
     let version = load_volume_superblock(&FileBacking::new(root).unwrap())
         .unwrap()
-        .metadata_version;
+        .metadata_envelope;
     let inspect = run(&["volume", "inspect", config_path.to_str().unwrap()]);
     assert!(inspect.status.success());
     (version, String::from_utf8(inspect.stdout).unwrap())
@@ -82,12 +80,12 @@ fn created(discard: bool) -> (u32, String) {
 #[test]
 fn create_uses_v2_by_default_and_v3_only_with_explicit_discard() {
     let (v2, v2_inspect) = created(false);
-    assert_eq!(v2, SUPERBLOCK_VERSION_V2);
+    assert_eq!(v2, MetadataEnvelope::V2);
     assert_eq!(field(&v2_inspect, "metadata envelope"), "2");
     assert_eq!(field(&v2_inspect, "discard map A/B bytes"), "0");
 
     let (v3, v3_inspect) = created(true);
-    assert_eq!(v3, SUPERBLOCK_VERSION_V3);
+    assert_eq!(v3, MetadataEnvelope::V3);
     assert_eq!(field(&v3_inspect, "metadata envelope"), "3");
     assert_eq!(
         field(&v3_inspect, "discard map A/B bytes"),
@@ -111,7 +109,7 @@ fn discard_flag_never_reinitializes_an_existing_volume() {
     assert_eq!(
         load_volume_superblock(&FileBacking::new(root).unwrap())
             .unwrap()
-            .metadata_version,
-        SUPERBLOCK_VERSION_V2
+            .metadata_envelope,
+        MetadataEnvelope::V2
     );
 }

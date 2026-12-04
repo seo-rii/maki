@@ -2,6 +2,7 @@
 //! All arithmetic is checked; invalid or overflowing inputs are errors.
 
 use crate::error::FormatError;
+use crate::superblock::MetadataEnvelope;
 
 pub const SLOT_HEADER_SIZE: u32 = 64;
 
@@ -40,6 +41,9 @@ pub struct CapacityPlan {
     pub num_shards: u64,
     pub full_slot_span_bytes: u64,
     pub allocation_map_ab_bytes: u64,
+    /// The discard maps' A/B bytes: the allocation maps' again under an
+    /// envelope with discard maps (they share the encoding), else 0.
+    pub discard_map_ab_bytes: u64,
     pub catalog_ab_bytes: u64,
 }
 
@@ -157,7 +161,9 @@ impl Geometry {
                 u32::MAX
             )));
         }
-        geometry.capacity_plan()?;
+        // A discard map repeats its allocation map's size, so the envelope
+        // with discard maps checks every bound any envelope has.
+        geometry.capacity_plan(MetadataEnvelope::V3)?;
 
         Ok(geometry)
     }
@@ -174,7 +180,8 @@ impl Geometry {
         self.num_units().div_ceil(self.units_per_shard())
     }
 
-    pub fn capacity_plan(&self) -> Result<CapacityPlan, FormatError> {
+    /// The plan of a volume of this geometry under `envelope`.
+    pub fn capacity_plan(&self, envelope: MetadataEnvelope) -> Result<CapacityPlan, FormatError> {
         let num_units = self.num_units();
         let num_shards = self.num_shards();
         if num_shards > crate::catalog::MAX_SHARDS {
@@ -199,6 +206,11 @@ impl Geometry {
             .checked_mul(2)
             .and_then(|copies| copies.checked_mul(allocation_copy_bytes))
             .ok_or_else(|| FormatError::Overflow("allocation map A/B bytes".to_string()))?;
+        let discard_map_ab_bytes = if envelope.has_discard_maps() {
+            allocation_map_ab_bytes
+        } else {
+            0
+        };
 
         let catalog_copy_bytes = num_shards
             .checked_mul(8)
@@ -213,6 +225,7 @@ impl Geometry {
             num_shards,
             full_slot_span_bytes,
             allocation_map_ab_bytes,
+            discard_map_ab_bytes,
             catalog_ab_bytes,
         })
     }

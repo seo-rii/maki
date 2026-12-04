@@ -53,7 +53,7 @@ use maki_format::journal::{
 use maki_format::layout;
 use maki_format::superblock::{
     load_volume_superblock, load_volume_superblock_with_fallback, persist_volume_superblock,
-    Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
+    Superblock, VolumeSuperblock,
 };
 use maki_format::FormatError;
 
@@ -340,10 +340,7 @@ fn recover_with_replay(
 
     // 2. superblock
     let (envelope, invalid_partner) = load_volume_superblock_with_fallback(backing.as_ref())?;
-    if !matches!(
-        envelope.metadata_version,
-        SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-    ) {
+    if !envelope.metadata_envelope.requires_durable_proof() {
         return Err(RecoveryError::Format(FormatError::Unsupported(
             "legacy v1 volume requires an explicit migration; writable recovery refuses it without changing recovery metadata".into(),
         )));
@@ -839,10 +836,7 @@ fn load_required_proof(
     backing: &Arc<dyn Backing>,
     envelope: &VolumeSuperblock,
 ) -> Result<Option<DurableProof>, RecoveryError> {
-    if !matches!(
-        envelope.metadata_version,
-        SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-    ) {
+    if !envelope.metadata_envelope.requires_durable_proof() {
         return Ok(None);
     }
     Ok(Some(DurableProofStore::load(

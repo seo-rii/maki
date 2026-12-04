@@ -15,9 +15,7 @@ use maki_format::journal::{
     encode_record, scan_segment_bounded, JournalRecord, ScanOutcome, SegmentHeader,
 };
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
-use maki_format::superblock::{
-    Superblock, VolumeSuperblock, SUPERBLOCK_SIZE, SUPERBLOCK_VERSION_V2,
-};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock, SUPERBLOCK_SIZE};
 use maki_test_support::CrashableBacking;
 
 fn uuid1() -> Uuid {
@@ -46,7 +44,7 @@ fn sb() -> Superblock {
 fn volume_sb() -> VolumeSuperblock {
     VolumeSuperblock {
         superblock: sb(),
-        metadata_version: SUPERBLOCK_VERSION_V2,
+        metadata_envelope: MetadataEnvelope::V2,
     }
 }
 
@@ -63,12 +61,24 @@ fn slot_size_matches_spec_example() {
 #[test]
 fn capacity_plan_accounts_for_full_shards_and_both_metadata_copies() {
     let geometry = geom();
-    let plan = geometry.capacity_plan().unwrap();
+    let plan = geometry.capacity_plan(MetadataEnvelope::V2).unwrap();
     assert_eq!(plan.num_units, 1 << 32);
     assert_eq!(plan.num_shards, 256);
     assert_eq!(plan.full_slot_span_bytes, 18 << 40);
     assert_eq!(plan.allocation_map_ab_bytes, (1 << 30) + (16 << 10));
+    assert_eq!(plan.discard_map_ab_bytes, 0);
     assert_eq!(plan.catalog_ab_bytes, 4_152);
+    assert_eq!(
+        geometry.capacity_plan(MetadataEnvelope::LegacyV1).unwrap(),
+        plan
+    );
+    // A v3 volume's discard maps share the allocation maps' encoding.
+    let mut discard = plan.clone();
+    discard.discard_map_ab_bytes = plan.allocation_map_ab_bytes;
+    assert_eq!(
+        geometry.capacity_plan(MetadataEnvelope::V3).unwrap(),
+        discard
+    );
 
     let allocation_copy_bytes = AllocationMap::new(geometry.units_per_shard())
         .encode()
@@ -180,27 +190,13 @@ fn superblock_rejects_corruption() {
     ));
 }
 
-/// Golden vector: the v1 superblock encoding is frozen. If this test fails,
-/// you broke on-disk compatibility.
-#[test]
-fn superblock_golden_vector_frozen() {
-    let bytes = sb().encode();
-    assert_eq!(bytes.len(), 4096);
-    assert_eq!(&bytes[0..8], b"MAKISB01");
-    // Frozen CRC of the image payload. (Excludes the trailing self-CRC:
-    // crc32(data ‖ crc32_le(data)) is a constant residue for ANY data, so
-    // hashing the full self-checksummed image would freeze nothing.)
-    let crc = crc32fast::hash(&bytes[..bytes.len() - 4]);
-    let expected = golden::SUPERBLOCK_V1_CRC;
-    assert_eq!(
-        crc, expected,
-        "superblock encoding changed! bytes-crc={crc:#010x}"
-    );
-}
+// The frozen v1 superblock image (`golden/superblock_v1.crc`) is held by
+// `legacy_superblock_encoding_remains_the_frozen_v1_vector` in
+// review_superblock_v2.rs, and the v2 and v3 envelopes by
+// review_golden_vectors.rs.
 
 mod golden {
     /// Computed once at freeze time; do not update without a format-version bump.
-    pub const SUPERBLOCK_V1_CRC: u32 = include!("golden/superblock_v1.crc");
     pub const SLOT_HEADER_V1_CRC: u32 = include!("golden/slot_header_v1.crc");
     pub const JOURNAL_RECORD_V1_CRC: u32 = include!("golden/journal_record_v1.crc");
 }
@@ -401,17 +397,22 @@ fn journal_sequence_gap_is_corruption() {
 }
 
 #[test]
-fn segment_header_roundtrip_and_journal_golden() {
+fn segment_header_roundtrip() {
     let h = SegmentHeader {
         segment_index: 9,
         volume_uuid: uuid1(),
         base_sequence: 1000,
     };
-    let bytes = h.encode();
-    let d = SegmentHeader::decode(&bytes).unwrap();
-    assert_eq!(d.segment_index, 9);
-    assert_eq!(d.base_sequence, 1000);
+    assert_eq!(SegmentHeader::decode(&h.encode()).unwrap(), h);
+}
 
+/// `golden/journal_record_v1.crc` hashes a whole record, header CRC included,
+/// so it pins only that the payload follows the header and its CRC
+/// unchanged: no header field (sequence, unit index, layout) changes it.
+/// The header layout is frozen by `journal_record_header_golden_vector_frozen`
+/// in review_golden_vectors.rs.
+#[test]
+fn journal_record_v1_vector_pins_only_the_payload() {
     let record_bytes = encode_record(&rec(77, 12, 0xAA, 64)).unwrap();
     assert_eq!(
         crc32fast::hash(&record_bytes),

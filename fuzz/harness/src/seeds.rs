@@ -24,7 +24,7 @@ use maki_format::journal::{
     encode_record, DurableMark, JournalRecord, SegmentHeader, MAX_PAYLOAD, RECORD_HEADER_SIZE,
 };
 use maki_format::slot::SlotHeader;
-use maki_format::superblock::{Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V3};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock};
 use uuid::Uuid;
 
 /// One seed: its target, its file name and its bytes.
@@ -231,7 +231,7 @@ fn records() -> Vec<(u8, &'static str, Vec<u8>)> {
             "volume-superblock",
             VolumeSuperblock {
                 superblock: superblock(),
-                metadata_version: SUPERBLOCK_VERSION_V3,
+                metadata_envelope: MetadataEnvelope::V3,
             }
             .encode(),
         ),

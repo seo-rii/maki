@@ -21,9 +21,7 @@ use maki_format::journal::{
     encode_record, scan_segment_bounded, DurableMark, JournalRecord, ScanOutcome, SegmentHeader,
 };
 use maki_format::slot::SlotHeader;
-use maki_format::superblock::{
-    Superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V2, SUPERBLOCK_VERSION_V3,
-};
+use maki_format::superblock::{MetadataEnvelope, Superblock, VolumeSuperblock};
 
 const ITERATIONS: usize = 3000;
 
@@ -89,10 +87,10 @@ fn superblock() -> Vec<u8> {
 }
 
 /// The same volume in a later metadata envelope.
-fn volume_superblock(metadata_version: u32) -> Vec<u8> {
+fn volume_superblock(metadata_envelope: MetadataEnvelope) -> Vec<u8> {
     VolumeSuperblock {
         superblock: superblock_model(),
-        metadata_version,
+        metadata_envelope,
     }
     .encode()
 }
@@ -199,12 +197,12 @@ fn decoders() -> Vec<(&'static str, Vec<u8>, Decoder)> {
         }),
         (
             "superblock, metadata version 2",
-            volume_superblock(SUPERBLOCK_VERSION_V2),
+            volume_superblock(MetadataEnvelope::V2),
             |b| VolumeSuperblock::decode(b).is_ok(),
         ),
         (
             "superblock, metadata version 3",
-            volume_superblock(SUPERBLOCK_VERSION_V3),
+            volume_superblock(MetadataEnvelope::V3),
             |b| VolumeSuperblock::decode(b).is_ok(),
         ),
     ]

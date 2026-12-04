@@ -1,7 +1,9 @@
 //! Volume superblock (fixed 4096-byte image, A/B replicated).
 //!
-//! Envelope v2 requires the durable-proof recovery policy; the cryptographic
-//! context's `format_version` is separate and is not changed by this envelope.
+//! The metadata envelope ([`MetadataEnvelope`]) selects the recovery policy:
+//! v2 and v3 require the durable proof, v3 adds per-shard discard maps. The
+//! cryptographic context's `format_version` is separate and is not changed by
+//! the envelope.
 //! Writable recovery must use [`load_volume_superblock`] and retain that policy
 //! version, then make the copies durable with [`persist_volume_superblock`]
 //! before it repairs anything. [`Superblock::encode`] deliberately remains the
@@ -9,10 +11,10 @@
 //! keeps the envelope it was loaded with, is an A/B record: a generic store
 //! of a bare `Superblock` would rewrite a v2 or v3 volume's copies as v1.
 //!
-//! Layout: `MAKISB01 | version u32 | generation u64 | uuid[16] |`
+//! Layout: `MAKISB01 | metadata envelope u32 | generation u64 | uuid[16] |`
 //! `device_block u32 | crypto_unit u32 | slot_align u32 | max_ct u32 |`
 //! `slot_hdr u32 | slot_size u64 | max_virtual u64 | shard_logical u64 |`
-//! `format_version u32 | created u64 | flags u64 |`
+//! `crypto format_version u32 | created u64 | flags u64 |`
 //! `provider_type str | compat_id str | key_identity str | pad | crc32`.
 
 use uuid::Uuid;
@@ -23,10 +25,75 @@ use crate::geometry::Geometry;
 
 pub const SUPERBLOCK_SIZE: usize = 4096;
 pub const SUPERBLOCK_MAGIC: &[u8; 8] = b"MAKISB01";
+/// The stored number of [`MetadataEnvelope::LegacyV1`].
 pub const SUPERBLOCK_VERSION: u32 = 1;
+/// The stored number of [`MetadataEnvelope::V2`].
 pub const SUPERBLOCK_VERSION_V2: u32 = 2;
-/// Envelope selecting durable proof plus per-shard discard metadata semantics.
+/// The stored number of [`MetadataEnvelope::V3`].
 pub const SUPERBLOCK_VERSION_V3: u32 = 3;
+
+/// The superblock's metadata envelope: the stored number after the magic,
+/// which selects the volume's recovery policy. Every envelope this binary
+/// supports is a variant, so a decoded superblock cannot carry another, and
+/// every policy question is a method here rather than a comparison of the
+/// stored number at each caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetadataEnvelope {
+    /// The frozen v1 envelope, from before the durable proof: readable,
+    /// and refused by writable recovery until an offline migration.
+    LegacyV1,
+    /// The durable proof is required.
+    V2,
+    /// The durable proof is required, and every shard has a discard map.
+    V3,
+}
+
+impl MetadataEnvelope {
+    /// The envelope a stored number names, if this binary supports it.
+    pub const fn from_version(version: u32) -> Option<Self> {
+        match version {
+            SUPERBLOCK_VERSION => Some(Self::LegacyV1),
+            SUPERBLOCK_VERSION_V2 => Some(Self::V2),
+            SUPERBLOCK_VERSION_V3 => Some(Self::V3),
+            _ => None,
+        }
+    }
+
+    /// The number the superblock stores for this envelope.
+    pub const fn version(self) -> u32 {
+        match self {
+            Self::LegacyV1 => SUPERBLOCK_VERSION,
+            Self::V2 => SUPERBLOCK_VERSION_V2,
+            Self::V3 => SUPERBLOCK_VERSION_V3,
+        }
+    }
+
+    /// Whether recovery requires the durable proof (SPEC §12). A legacy v1
+    /// volume has none and writable recovery refuses it.
+    pub const fn requires_durable_proof(self) -> bool {
+        match self {
+            Self::LegacyV1 => false,
+            Self::V2 | Self::V3 => true,
+        }
+    }
+
+    /// Whether every shard keeps an A/B discard map beside its allocation
+    /// map.
+    pub const fn has_discard_maps(self) -> bool {
+        match self {
+            Self::LegacyV1 | Self::V2 => false,
+            Self::V3 => true,
+        }
+    }
+}
+
+/// The stored number, as `maki volume inspect` shows it.
+impl std::fmt::Display for MetadataEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.version())
+    }
+}
+
 /// The only crypto context format version this binary writes and reads.
 pub const CRYPTO_FORMAT_VERSION: u32 = 1;
 /// Superblock flags this binary understands: none. A later format sets a
@@ -50,18 +117,18 @@ pub struct Superblock {
 
 impl Superblock {
     pub fn encode(&self) -> Vec<u8> {
-        self.encode_metadata_version(SUPERBLOCK_VERSION)
+        self.encode_envelope(MetadataEnvelope::LegacyV1)
             .expect("validated superblock strings")
     }
 
-    pub(crate) fn encode_metadata_version(
+    pub(crate) fn encode_envelope(
         &self,
-        metadata_version: u32,
+        envelope: MetadataEnvelope,
     ) -> Result<Vec<u8>, FormatError> {
         let g = &self.geometry;
         let mut w = Writer::new();
         w.bytes(SUPERBLOCK_MAGIC)
-            .u32(metadata_version)
+            .u32(envelope.version())
             .u64(self.generation)
             .uuid(&self.volume_uuid)
             .u32(g.device_block_size)
@@ -85,37 +152,30 @@ impl Superblock {
     }
 
     /// The volume model of a copy, whatever supported envelope it uses.
-    /// The envelope version is dropped: [`VolumeSuperblock::decode`] keeps it.
+    /// The envelope is dropped: [`VolumeSuperblock::decode`] keeps it.
     pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
         VolumeSuperblock::decode(data).map(|envelope| envelope.superblock)
     }
 }
 
-/// The volume model together with the envelope version that selects its
-/// recovery policy. Loading this does not migrate or mutate a volume.
+/// The volume model together with the envelope that selects its recovery
+/// policy. Loading this does not migrate or mutate a volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeSuperblock {
     pub superblock: Superblock,
-    pub metadata_version: u32,
+    pub metadata_envelope: MetadataEnvelope,
 }
 
 impl VolumeSuperblock {
-    /// Encode an explicitly selected, supported envelope. Callers must not
-    /// use this to convert an existing volume without an offline migration.
+    /// Encode an explicitly selected envelope. Callers must not use this to
+    /// convert an existing volume without an offline migration.
     pub fn encode(&self) -> Vec<u8> {
-        assert!(
-            matches!(
-                self.metadata_version,
-                SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-            ),
-            "unsupported metadata envelope for encoding"
-        );
         self.superblock
-            .encode_metadata_version(self.metadata_version)
+            .encode_envelope(self.metadata_envelope)
             .expect("validated superblock strings")
     }
 
-    /// Decode a copy together with the envelope version it carries.
+    /// Decode a copy together with the envelope it carries.
     pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
         if data.len() < SUPERBLOCK_SIZE {
             return Err(FormatError::Truncated(format!(
@@ -131,14 +191,11 @@ impl VolumeSuperblock {
         let mut r = Reader::new(payload);
         let _magic = r.take(8)?;
         let version = r.u32()?;
-        if !matches!(
-            version,
-            SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-        ) {
+        let Some(metadata_envelope) = MetadataEnvelope::from_version(version) else {
             return Err(FormatError::Unsupported(format!(
                 "superblock version {version}"
             )));
-        }
+        };
         let generation = r.u64()?;
         let volume_uuid = r.uuid()?;
         let device_block_size = r.u32()?;
@@ -193,7 +250,7 @@ impl VolumeSuperblock {
                 format_version,
                 created_unix,
             },
-            metadata_version: version,
+            metadata_envelope,
         })
     }
 }
@@ -214,9 +271,7 @@ impl crate::ab::AbRecord for VolumeSuperblock {
     }
 
     fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
-        let bytes = self
-            .superblock
-            .encode_metadata_version(self.metadata_version)?;
+        let bytes = self.superblock.encode_envelope(self.metadata_envelope)?;
         Self::decode(&bytes)?;
         Ok(bytes)
     }
@@ -272,12 +327,7 @@ fn read_volume_copy(
         backing,
         path,
         SUPERBLOCK_MAGIC,
-        |version| {
-            matches!(
-                version,
-                SUPERBLOCK_VERSION | SUPERBLOCK_VERSION_V2 | SUPERBLOCK_VERSION_V3
-            )
-        },
+        |version| MetadataEnvelope::from_version(version).is_some(),
         "superblock",
     )? {
         Ok(bytes) => bytes,
@@ -351,7 +401,7 @@ fn select_volume_copy(
 ) -> Result<Result<usize, NoValidCopy>, FormatError> {
     Ok(Ok(match copies {
         [Ok((a, a_bytes)), Ok((b, b_bytes))] => {
-            if a.metadata_version != b.metadata_version {
+            if a.metadata_envelope != b.metadata_envelope {
                 return Err(FormatError::Invalid(
                     "mixed superblock metadata versions; refusing an interrupted format change"
                         .into(),

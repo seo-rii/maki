@@ -1229,9 +1229,9 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         sb.geometry.crypto_unit_size,
         sb.geometry.slot_size,
         sb.generation,
-        envelope.metadata_version,
+        envelope.metadata_envelope,
     );
-    let plan = match sb.geometry.capacity_plan() {
+    let plan = match sb.geometry.capacity_plan(envelope.metadata_envelope) {
         Ok(plan) => plan,
         Err(error) => {
             // What the superblock says is still shown before the error.
@@ -1250,11 +1250,7 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         plan.num_shards,
         plan.full_slot_span_bytes,
         plan.allocation_map_ab_bytes,
-        if envelope.metadata_version == maki_format::superblock::SUPERBLOCK_VERSION_V3 {
-            plan.allocation_map_ab_bytes
-        } else {
-            0
-        },
+        plan.discard_map_ab_bytes,
         plan.catalog_ab_bytes,
     );
     print_result(&text)

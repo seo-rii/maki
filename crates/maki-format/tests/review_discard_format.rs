@@ -6,8 +6,8 @@ use maki_format::checker::check_volume;
 use maki_format::durable_proof::{DURABLE_PROOF_A, DURABLE_PROOF_B};
 use maki_format::geometry::Geometry;
 use maki_format::superblock::{
-    load_volume_superblock, Superblock, VolumeSuperblock, SUPERBLOCK_SIZE, SUPERBLOCK_VERSION_V2,
-    SUPERBLOCK_VERSION_V3,
+    load_volume_superblock, MetadataEnvelope, Superblock, VolumeSuperblock, SUPERBLOCK_SIZE,
+    SUPERBLOCK_VERSION_V2,
 };
 use maki_format::{init, layout, FormatError};
 use uuid::Uuid;
@@ -37,13 +37,13 @@ fn default_creation_remains_v2_and_discard_creation_is_v3() {
     let original = sb();
     init::create_volume(&old, original.clone()).unwrap();
     let loaded = load_volume_superblock(&old).unwrap();
-    assert_eq!(loaded.metadata_version, SUPERBLOCK_VERSION_V2);
+    assert_eq!(loaded.metadata_envelope, MetadataEnvelope::V2);
     assert_eq!(loaded.superblock.format_version, original.format_version);
 
     let new = MemBacking::new();
     init::create_volume_with_discard(&new, original.clone()).unwrap();
     let loaded = load_volume_superblock(&new).unwrap();
-    assert_eq!(loaded.metadata_version, SUPERBLOCK_VERSION_V3);
+    assert_eq!(loaded.metadata_envelope, MetadataEnvelope::V3);
     assert_eq!(loaded.superblock.format_version, original.format_version);
     assert!(new.exists(layout::SUPERBLOCK_A).unwrap());
     assert!(new.exists(layout::SUPERBLOCK_B).unwrap());
@@ -53,7 +53,7 @@ fn default_creation_remains_v2_and_discard_creation_is_v3() {
 fn v3_envelope_roundtrips_but_unknown_v4_and_mixed_versions_fail_closed() {
     let record = VolumeSuperblock {
         superblock: sb(),
-        metadata_version: SUPERBLOCK_VERSION_V3,
+        metadata_envelope: MetadataEnvelope::V3,
     };
     assert_eq!(VolumeSuperblock::decode(&record.encode()).unwrap(), record);
 
