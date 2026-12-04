@@ -64,12 +64,17 @@ parking_lot = "0.12"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Both clients (the HTTP provider, the etcd witness store) hand reqwest a rustls
+# configuration of their own, so it needs its ring-backed connector, no root store.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
 base64 = "0.22"
 rcgen = "0.13"
 tokio-rustls = "0.26"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tracing-subscriber = "0.3"
+# The defaults minus `ansi`: every subscriber writes without colours. Keep
+# `tracing-log`: maki-core's logging caps the `log` records of tungstenite and
+# reqwest, which reach tracing only through the LogTracer `try_init` installs.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "smallvec", "std", "tracing-log"] }
 
 # Workspace crates keep integer overflow checks in release builds (the
 # packaged plugin and the release gates), as the debug suite has them: an
