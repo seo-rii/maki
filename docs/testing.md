@@ -703,7 +703,7 @@ the workspace):
 | Target | What it reads |
 |---|---|
 | `format_decoders`, `format_records` | Every on-disk decoder of `maki-format`, on raw bytes and behind a repaired CRC-32 |
-| `journal_scan` | Journal segment bodies through the streaming scanner recovery, attach replay and the deep check use (`maki-core`'s `recovery_scan.rs`), with a durable prefix, a checkpoint, a geometry and a required record boundary from the input, checked against `maki-format`'s `scan_segment_bounded` |
+| `journal_scan` | Journal segment bodies through the streaming scanner recovery, attach replay and the deep check use (`maki-core`'s `recovery/scan.rs`), with a durable prefix, a checkpoint, a geometry and a required record boundary from the input, checked against `maki-format`'s `scan_segment_bounded` |
 | `config_parse`, `endpoint_url` | The configuration file and endpoint URLs |
 | `probe_parsers` | The helper's mountinfo and sysfs-name parsers |
 | `nbd_handshake` (Linux) | The helper's NBD handshake client, which runs as root, against a server that sends the input |
