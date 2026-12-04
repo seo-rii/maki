@@ -761,9 +761,10 @@ answers and sysfs, etcd's JSON gateway, a provider speaking each documented
 mapping, LVM's JSON report, `blkid` and `dmsetup`), with copies cut short or
 changed. The `config_parse` seeds hold a configuration of every provider
 (the remote ones with their endpoints, the HTTP mappings and limits, and gRPC
-metadata), local and remote witness rollback protection, and TLS sections;
-validation opens a configured CA or certificate file, so the TLS and
-remote-witness seeds are refused by rules that do not depend on the host's
+metadata), local and remote witness rollback protection, and TLS sections.
+The target validates with `validate_document`, which opens no configured CA
+or certificate file and compares paths as written; the remote-witness seeds
+are also refused by rules that do not depend on the host's
 files or path syntax. The `witness_etcd` seeds include etcd's answer at the
 store's 256 KiB limit and one byte beyond it, and witness states at the 64 KiB a
 state may have, one byte beyond it and three bytes beyond it, the last a

@@ -399,6 +399,17 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   that is not a header or metadata value (see
   [credentials](#credentials-and-secrets)).
 
+Two of these rules read the host that validates: the TLS files must be
+readable there, and the control and NBD sockets, a local key file, the backing
+root and a local witness are compared with the symlinks in their existing
+ancestors resolved. The verdict can therefore differ by user and by time: a
+`maki check` run by an operator who cannot read a TLS file only the daemon's
+user can read refuses a configuration the daemon accepts. The library's
+`VolumeConfig::validate_document` applies the same rules to the document
+alone (paths as written, TLS paths only checked for being absolute); the
+`config_parse` fuzz target uses it. The remote witness's TLS files are only
+checked for being absolute paths.
+
 The providers additionally refuse unreadable or invalid TLS material at
 construction or handshake, and read `client_key` from its credential source to
 complete the client identity. Certificate and hostname failures prevent
