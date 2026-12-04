@@ -145,6 +145,61 @@ async fn wss_server(
     addr
 }
 
+/// A client certificate for `maki-client` issued by a CA of its own, which no
+/// server here trusts. (A self-signed one would carry the same subject as the
+/// trusted client certificate and be refused for its signature instead.)
+fn issued_by_another_ca() -> rcgen::CertifiedKey {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name = rcgen::DistinguishedName::new();
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "another client CA");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca.self_signed(&ca_key).unwrap();
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["maki-client".to_string()])
+        .unwrap()
+        .signed_by(&key_pair, &ca, &ca_key)
+        .unwrap();
+    rcgen::CertifiedKey { cert, key_pair }
+}
+
+/// A WSS listener (TLS 1.2, like [`wss_server`]) that requires a client
+/// certificate issued by `client_ca` and accepts one connection, which its
+/// acceptor must refuse. The handle yields the rustls error the refusal ended
+/// with: the test sees that the server was reached and why it refused.
+async fn refusing_mtls_server(
+    server: &ServerIdentity,
+    client_ca: rustls::pki_types::CertificateDer<'static>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<rustls::Error>) {
+    install_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(client_ca).unwrap();
+    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        .with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(vec![server.cert_der.clone()], server.key_der.clone_key())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refusal = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let Err(error) = acceptor.accept(tcp).await else {
+            panic!("the server accepted a client it must refuse");
+        };
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .unwrap_or_else(|| panic!("the handshake failed without a TLS refusal: {error:?}"))
+            .clone()
+    });
+    (addr, refusal)
+}
+
 fn provider(addr: std::net::SocketAddr, tls: Option<WsTlsOptions>) -> WsCryptoProvider {
     provider_at(addr, "/", tls)
 }
@@ -238,17 +293,59 @@ async fn mtls_requires_and_accepts_a_client_certificate_key_pair() {
     let client_ca = client.cert_der.clone();
     let server = identity(TLS_HOST);
     let ca_pem = server.cert_pem.clone();
+
+    // Without a client certificate, and with one from a CA the server does
+    // not trust: refused. Under TLS 1.2 the refusal ends the handshake, before
+    // the upgrade and long before a frame is handed over, so the request was
+    // not sent. The call sees the server's alert (an endpoint failure) or,
+    // when the connection is lost before the alert is read, a lost
+    // connection (retryable).
+    let stranger = issued_by_another_ca();
+    for (identity, refusal) in [
+        (None, rustls::Error::NoCertificatesPresented),
+        (
+            Some(stranger),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        ),
+    ] {
+        let (addr, refused) = refusing_mtls_server(&server, client_ca.clone()).await;
+        let error = provider(
+            addr,
+            Some(WsTlsOptions {
+                ca_pem: Some(ca_pem.clone()),
+                client_cert_pem: identity.as_ref().map(|id| id.cert.pem().into_bytes()),
+                client_key_pem: identity.map(|id| {
+                    Arc::new(SecretBuffer::from_vec(
+                        id.key_pair.serialize_pem().into_bytes(),
+                    ))
+                }),
+            }),
+        )
+        .encrypt_batch(&ctx(), &[pt()])
+        .await
+        .unwrap_err();
+        let refused = tokio::time::timeout(Duration::from_secs(10), refused)
+            .await
+            .expect("the server was never reached");
+        assert_eq!(refused.unwrap(), refusal);
+        match error.class() {
+            ErrorClass::EndpointFatal => assert_eq!(
+                error.to_string(),
+                "endpoint fatal: websocket TLS authentication or protocol failure",
+                "{refusal:?}"
+            ),
+            ErrorClass::Retryable => assert!(
+                error
+                    .to_string()
+                    .starts_with("retryable: websocket connection failed before upgrade completed"),
+                "{refusal:?}: {error}"
+            ),
+            _ => panic!("{refusal:?}: {error:?}"),
+        }
+        assert!(error.is_not_sent(), "{refusal:?}: {error:?}");
+    }
+
     let addr = wss_server(server, Some(client_ca), "/").await;
-    assert!(provider(
-        addr,
-        Some(WsTlsOptions {
-            ca_pem: Some(ca_pem.clone()),
-            ..Default::default()
-        })
-    )
-    .encrypt_batch(&ctx(), &[pt()])
-    .await
-    .is_err());
 
     let client_cert_pem = client.cert_pem.clone();
     let client_key_pem = client.key_der.secret_der().to_vec();
