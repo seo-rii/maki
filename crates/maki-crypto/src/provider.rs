@@ -38,6 +38,9 @@ pub(crate) mod private {
 ///   the engine and the daemon's attach checks wrap every stack in, exactly
 ///   the volume's unit size (`CheckedProvider`'s decrypt check), so a
 ///   decrypt returns the length that was encrypted,
+/// - no decrypted unit is byte for byte its own ciphertext
+///   (`validate_decrypt_result`): on a length-preserving profile an endpoint
+///   that echoes its request would otherwise serve stored ciphertext as data,
 /// - a decrypt of corrupted ciphertext returns `CryptoError::Integrity`
 ///   (or another error) — never fabricated plaintext.
 ///

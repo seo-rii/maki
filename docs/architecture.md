@@ -362,9 +362,10 @@ Every provider declares plaintext sizes, maximum ciphertext size, batching,
 retry safety, integrity, context binding, and a compatibility identity. Maki
 validates response count, order, unit index, and size on every call, and
 refuses an encrypt result that carries its own plaintext anywhere in it (an
-echo alone, behind a nonce, before a tag, or both): an endpoint that
-starts passing data through after attach is charged and failed over instead of
-having plaintext persisted. A provider self-test runs before attach, and multi-endpoint configurations verify
+echo alone, behind a nonce, before a tag, or both), or a decrypt result that
+is its own ciphertext: an endpoint that starts passing data through after
+attach is charged and failed over instead of having plaintext persisted or
+ciphertext served as data. A provider self-test runs before attach, and multi-endpoint configurations verify
 cross-endpoint ciphertext compatibility.
 
 The self-test proves only that the provider is coherent with itself. The key
