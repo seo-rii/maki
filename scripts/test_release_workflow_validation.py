@@ -123,6 +123,20 @@ class Workflow(unittest.TestCase):
                 self.assertRegex(job, r"(?m)^    timeout-minutes: \d+$")
                 self.assertNotRegex(job, r"(?m)^    (?:if|continue-on-error):")
 
+    def test_no_step_is_skipped_or_made_non_fatal_but_the_failure_report(self):
+        # Every check refuses by failing its step: one conditioned away or
+        # allowed to fail (the tag and ref check above all, which nothing
+        # later repeats) would let a run publish what it must refuse. The one
+        # condition is the report of a failed publication, which runs only
+        # when something failed. Keys are found at any depth and in any of
+        # YAML's spellings, quoted or opening a step.
+        keys = re.findall(r"""(?m)^[ \t]*(?:-[ \t]+)?["']?(if|continue-on-error)["']?[ \t]*:(.*)$""", self.text)
+        self.assertEqual(keys, [("if", " failure()")])
+        conditioned = [(job_name, step_name) for job_name, job in self.jobs.items()
+                       for step_name, step in steps(job)
+                       if re.search(r"(?m)^        (?:if|continue-on-error):", step)]
+        self.assertEqual(conditioned, [("publish", "what a failed publication left")])
+
     def test_every_run_step_uses_bash(self):
         # In a container job a step without `shell:` runs under `sh -e`, which
         # is dash in debian:12: `set -o pipefail` is an illegal option there

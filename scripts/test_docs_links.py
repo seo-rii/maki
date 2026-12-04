@@ -1,16 +1,19 @@
 """Project links remain checked without rewriting preserved crate documents."""
 
 import codecs
+import contextlib
 import hashlib
+import io
 import os
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.check_docs_links import block_lines, broken_links, private_evidence, table_cells
+from scripts.check_docs_links import block_lines, broken_links, main, private_evidence, table_cells
 
 
 class ShippedDocumentationTables(unittest.TestCase):
@@ -1235,6 +1238,67 @@ class DocumentationReferenceLinks(unittest.TestCase):
         self.assertEqual(broken_links(self.root), [
             "vendor/hyper/README.md:5: guide.md#nope (missing anchor)",
         ])
+
+
+class ExitStatus(unittest.TestCase):
+    """CI gates on the command's exit status, which only a failure can prove."""
+
+    SCRIPT = Path(__file__).resolve().parent / "check_docs_links.py"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", name], check=True)
+
+    def run_main(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = main(["check_docs_links.py", *argv])
+        return status, output.getvalue()
+
+    def test_a_clean_tree_exits_zero(self):
+        self.write("README.md", "[guide](docs/guide.md#guide)\n")
+        self.write("docs/guide.md", "# Guide\n")
+        status, output = self.run_main(str(self.root))
+        self.assertEqual(status, 0, output)
+        self.assertIn("all checked Markdown links and anchors are valid", output)
+
+    def test_a_broken_link_exits_one_and_is_named(self):
+        self.write("README.md", "[guide](docs/missing.md)\n")
+        status, output = self.run_main(str(self.root))
+        self.assertEqual(status, 1, output)
+        self.assertIn("broken link: README.md:1: docs/missing.md\n", output)
+        self.assertIn("1 broken Markdown link(s)", output)
+
+    def test_a_private_evidence_path_exits_one_and_is_named(self):
+        self.write("docs/guide.md", "# Guide\n\nThe run at `/home/someone/logs/run/` passed.\n")
+        status, output = self.run_main(str(self.root))
+        self.assertEqual(status, 1, output)
+        self.assertIn("private evidence: docs/guide.md:3: a private evidence path belongs in a dated record",
+                      output)
+        self.assertIn("1 private evidence path(s) outside dated records", output)
+
+    def test_without_an_argument_the_working_directory_is_checked(self):
+        self.write("README.md", "[guide](docs/missing.md)\n")
+        with contextlib.chdir(self.root):
+            status, output = self.run_main()
+        self.assertEqual(status, 1, output)
+        self.assertIn("broken link: README.md:1: docs/missing.md\n", output)
+
+    def test_the_command_reports_a_failure_in_its_exit_status(self):
+        # As CI runs it: the exit status is main's, not the interpreter's.
+        self.write("README.md", "[guide](docs/missing.md)\n")
+        result = subprocess.run([sys.executable, "-B", str(self.SCRIPT)], cwd=self.root,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("broken link: README.md:1: docs/missing.md", result.stdout)
 
 
 if __name__ == "__main__":

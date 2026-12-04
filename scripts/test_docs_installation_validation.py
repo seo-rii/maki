@@ -16,11 +16,48 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs/getting-started/installation-debian.md"
 
 
+# A fenced code block of any language, also indented under a list item or
+# inside a block quote: (info string, content).
+FENCE = re.compile(r"^[ \t>]*(`{3,}|~{3,})(.*)$")
+SHELL = {"bash", "sh", "shell", "console"}
+
+
+def fenced_blocks(text):
+    blocks = []
+    opening = None
+    for line in text.splitlines(keepends=True):
+        fence = FENCE.match(line)
+        if opening is None:
+            if fence:
+                opening, info = fence.groups()
+                content = []
+        elif fence and fence[1].startswith(opening) and not fence[2].strip():
+            blocks.append((info.strip(), "".join(content)))
+            opening = None
+        else:
+            content.append(line)
+    if opening is not None:
+        blocks.append((info.strip(), "".join(content)))
+    return blocks
+
+
 class NoNbdClient(unittest.TestCase):
     def test_no_step_of_the_guide_builds_or_installs_nbd_client(self):
-        for block in re.findall(r"^```(?:bash|sh)\n(.*?)^```", GUIDE.read_text(), re.M | re.S):
-            self.assertNotIn("nbd-client", block)
-            self.assertNotIn("dpkg-buildpackage", block)
+        blocks = fenced_blocks(GUIDE.read_text())
+        # The guide's steps are four shell blocks: a loop over none would pass.
+        self.assertGreaterEqual(len([info for info, _ in blocks if info.split(" ", 1)[0] in SHELL]), 4)
+        for info, block in blocks:
+            with self.subTest(block=info):
+                self.assertNotIn("nbd-client", block)
+                self.assertNotIn("dpkg-buildpackage", block)
+
+    def test_every_fenced_block_is_inspected(self):
+        # Indented under a list item, in another language or in a block
+        # quote, a step is still checked.
+        text = ("1. Install:\n\n   ```console\n   $ apt install nbd-client\n   ```\n\n"
+                "> ~~~sh\n> dpkg-buildpackage\n> ~~~~\n\n```\nplain\n")
+        self.assertEqual(fenced_blocks(text), [("console", "   $ apt install nbd-client\n"),
+                                               ("sh", "> dpkg-buildpackage\n"), ("", "plain\n")])
 
     def test_the_guide_says_a_source_built_nbd_client_is_no_longer_used(self):
         text = " ".join(GUIDE.read_text().split())
