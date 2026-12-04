@@ -933,9 +933,11 @@ Before its LVM activation, attach inventories the recorded NBD and its kernel
 partitions, compares independently probed PV identifiers with the complete VG
 report, and limits activation to those devices and the discovered VG UUID.
 It refuses incomplete or foreign membership, duplicate PV labels, existing
-holders, overlapping PV regions, blank or unclassified candidates, shared VGs,
-nonempty VG system IDs, cachevol layouts, and thin, VDO and classic snapshot
-LVs, whose name-layered mappings it could not verify after activation. This
+holders, a VG UUID that a device-mapper device on the host already carries
+under any name, overlapping PV regions, blank or unclassified candidates,
+shared VGs, nonempty VG system IDs, cachevol layouts, and thin, VDO and
+classic snapshot LVs, whose name-layered mappings it could not verify after
+activation. This
 requires compatible LVM2 report and scoped activation options.
 When `[lvm_identity]` is present, attach additionally requires the observed PV
 set and VG/target-LV UUIDs to equal the administrator pins before activation.

@@ -763,3 +763,59 @@ fn a_partition_that_goes_during_discovery_is_not_a_candidate() {
         }
     }
 }
+
+/// LVM finds an LV's mapping by its device-mapper uuid,
+/// `LVM-<VG UUID><LV UUID>`, whatever the mapping is named, and makes the
+/// node it finds the LV's (renaming and reloading it). Metadata served
+/// through the NBD device can name the VG UUID of another VG on the host,
+/// whose mappings `--devices` hides from LVM's scan but not from that
+/// lookup: activating it would take the host's mapping over.
+#[test]
+fn a_host_mapping_under_another_name_that_carries_the_verified_vg_uuid_refuses_activation() {
+    let verified = check(&fixture()).unwrap();
+    let bare_vg = VG.replace('-', "");
+    let other_lv = "zzzzzzyyyyxxxxwwwwvvvvuuuuttttss";
+    for uuid in [
+        format!("LVM-{bare_vg}{other_lv}"),
+        format!("LVM-{bare_vg}{}", LV.replace('-', "")),
+        format!("LVM-{bare_vg}{other_lv}-real"),
+        // The form from before LVM prefixed its uuids, which LVM still
+        // looks up.
+        format!("{bare_vg}{other_lv}"),
+        format!("{bare_vg}{other_lv}\n"),
+    ] {
+        let tree = Tree::new();
+        std::fs::create_dir(tree.0.join("sda")).unwrap();
+        tree.mapping("dm-0", "vg_host-swap", "LVM-somethingelse");
+        tree.mapping("dm-7", "vg_host-root", &uuid);
+        let error = ensure_vg_unmapped(&verified, &tree.0).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("dm-7") && message.contains("vg_host-root") && message.contains(VG),
+            "{uuid:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn host_mappings_of_other_volume_groups_do_not_refuse_activation() {
+    let verified = check(&fixture()).unwrap();
+    let tree = Tree::new();
+    std::fs::create_dir(tree.0.join("sda")).unwrap();
+    std::fs::create_dir(tree.0.join("nbd3")).unwrap();
+    tree.mapping(
+        "dm-0",
+        "vg_host-root",
+        &format!("LVM-{}{}", PV1.replace('-', ""), LV.replace('-', "")),
+    );
+    tree.mapping("dm-1", "luks-x", "CRYPT-LUKS2-0123456789abcdef-luks-x");
+    tree.mapping("dm-2", "plain", "");
+    // The VG UUID elsewhere in the uuid is not a prefix LVM looks up.
+    tree.mapping(
+        "dm-3",
+        "vg_host-home",
+        &format!("LVM-{}{}", LV.replace('-', ""), VG.replace('-', "")),
+    );
+    assert!(ensure_vg_unmapped(&verified, &tree.0).is_ok());
+    assert!(ensure_vg_unmapped(&verified, &Tree::new().0).is_ok());
+}

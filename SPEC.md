@@ -2903,7 +2903,10 @@ for compatibility; that does not establish the filesystem UUID match required
 by this production profile. The filesystem probe follows LVM activation.
 The separate pre-activation check compares independently probed PV labels
 with complete LVM metadata and scopes the helper's activation to verified
-NBD candidates and the discovered VG UUID. Detach and recovery MUST deactivate
+NBD candidates and the discovered VG UUID. It MUST refuse activation when any
+device-mapper device on the host already carries the discovered VG UUID in its
+device-mapper UUID, whatever its name: LVM finds an LV's mapping by that UUID
+and would take another VG's mapping over. Detach and recovery MUST deactivate
 the VG within the same scope, as the trusted record holds it: its candidate
 devices and, where the record names it, its VG UUID. Growth MUST extend the LV
 within the recorded candidate devices, after the live check that the mapping
