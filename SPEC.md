@@ -1423,6 +1423,11 @@ status is `Retryable`.
 | `bad-request` | `NonRetryableRequest` |
 | Anything else, a missing class included | Contract violation |
 
+A WebSocket response whose `error` member is `null` is not an error frame: it
+is read as if the member were absent, so its `items` must answer the request.
+Any other `error` value, one that is not an object included, makes the frame
+an error frame and is classified by the table above.
+
 A member that a WebSocket response repeats is read from its last occurrence,
 so a frame's class is the last `class` member of its last `error` member. An
 `integrity` or `unsupported-context` class selected this way is a contract

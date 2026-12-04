@@ -144,7 +144,7 @@ pub fn message(data: &[u8]) -> bool {
     match &results {
         Ok(results) => {
             assert!(
-                reference.get("error").is_none(),
+                reference.get("error").is_none_or(Document::is_null),
                 "a refusal read as results"
             );
             let items = reference["items"]
@@ -287,6 +287,11 @@ fn agrees(text: &str, items: usize, reference: &serde_json::Result<Document>) {
         reference["id"].as_u64()
     );
     let error = parsed.get("error");
+    assert_eq!(
+        error.is_some_and(response::Value::is_null),
+        reference.get("error").is_some_and(Document::is_null),
+        "a null error"
+    );
     for field in ["class", "reason"] {
         assert_eq!(
             error
@@ -849,7 +854,17 @@ pub fn frame_seeds() -> Vec<(String, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_raw_value;
+    use super::{input, message, reads_raw_value, text};
+
+    /// A null `error` beside the items is a success, which the oracle checks
+    /// against serde_json's reading, where that member is present.
+    #[test]
+    fn a_null_error_beside_items_is_accepted_and_checked() {
+        let frame = br#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":null}"#;
+        assert!(message(&input(text(1), frame)));
+        let refused = br#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":false}"#;
+        assert!(!message(&input(text(1), refused)));
+    }
 
     /// The oracle skips exactly the documents serde_json's `Value` reads
     /// otherwise: an object whose first key decodes to the raw-value token,

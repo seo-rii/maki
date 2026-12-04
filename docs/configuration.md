@@ -1067,6 +1067,12 @@ are endpoint failures and every other status is retryable.
 | `bad-request` | Request error |
 | Anything else, a missing class included | Contract error |
 
+A WebSocket response whose `error` is `null`, as serializers that write an
+absent optional field as `null` send it, is not an error frame: it is read as
+if `error` were absent, so its `items` must answer the request. Any other
+`error` value, one that is not an object included, makes the frame an error
+frame, classified by the table above.
+
 A WebSocket error frame cannot report an endpoint failure. The upgrade that
 opens a connection can, as described [above](#websocket-and-grpc-contracts).
 
