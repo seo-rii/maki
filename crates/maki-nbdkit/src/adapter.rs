@@ -75,7 +75,7 @@ impl AdapterError {
 fn core_error_cause(e: &CoreError) -> &'static str {
     use maki_crypto::{CryptoError, ErrorClass};
     match e {
-        CoreError::Io(_) | CoreError::Format(maki_format::FormatError::Io(_)) => "io",
+        CoreError::Io(_) => "io",
         CoreError::Format(_) => "format",
         CoreError::Corrupt(_) => "corrupt",
         CoreError::Durability(_) => "durability",
@@ -97,7 +97,7 @@ fn map_core_error(e: &CoreError) -> AdapterError {
     let errno = match e {
         CoreError::Invalid(_) => EINVAL,
         // nbdkit classifies quota and file-size limits as capacity failures too.
-        CoreError::Io(io) | CoreError::Format(maki_format::FormatError::Io(io))
+        CoreError::Io(io)
             if matches!(
                 io.kind(),
                 std::io::ErrorKind::StorageFull
@@ -676,10 +676,14 @@ mod tests {
                 "io",
             ),
             (
-                CoreError::Format(maki_format::FormatError::Io(
-                    std::io::ErrorKind::Other.into(),
-                )),
+                // An I/O error that maki-format wrapped converts to `Io`.
+                maki_format::FormatError::Io(std::io::ErrorKind::Other.into()).into(),
                 EIO,
+                "io",
+            ),
+            (
+                maki_format::FormatError::Io(std::io::ErrorKind::StorageFull.into()).into(),
+                ENOSPC,
                 "io",
             ),
             (

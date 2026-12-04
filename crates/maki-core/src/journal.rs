@@ -48,8 +48,6 @@
 //! mark lets recovery tell durable-body corruption from a torn tail; it is
 //! only ever a lower bound, so a failed mark write is logged, not fatal.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -64,6 +62,7 @@ use maki_format::journal::{
 use maki_format::layout;
 
 use crate::error::CoreError;
+use crate::fingerprint::Fingerprint;
 use crate::fp;
 
 #[derive(Debug, Clone)]
@@ -102,9 +101,7 @@ struct ActiveSegment {
     /// accepted bytes before retrying sync; either alone is insufficient.
     needs_redirty: bool,
     /// Fingerprint of exactly the records accepted after synced_offset.
-    /// Ephemeral state only: CRC32 cannot fingerprint self-checksummed
-    /// record headers, which all have the same CRC residue.
-    pending_fingerprint: DefaultHasher,
+    pending_fingerprint: Fingerprint,
 }
 
 /// The writer is constructed by volume recovery after validating required
@@ -371,17 +368,14 @@ impl JournalWriter {
             ) {
                 active.needs_redirty = true;
                 self.sanitize();
-                return Err(match error {
-                    maki_format::FormatError::Io(error) => CoreError::Io(error),
-                    error => CoreError::Format(error),
-                });
+                return Err(error.into());
             }
             self.proof = candidate;
         }
         active.unsynced = false;
         active.needs_tail_cleanup = false;
         active.needs_redirty = false;
-        active.pending_fingerprint = DefaultHasher::new();
+        active.pending_fingerprint = Fingerprint::new();
         active.synced_offset = active.write_offset;
         self.durable_sequence = self.appended_sequence;
         let mark = DurableMark {
@@ -530,7 +524,7 @@ impl JournalWriter {
                     unsynced: false,
                     needs_tail_cleanup: false,
                     needs_redirty: false,
-                    pending_fingerprint: DefaultHasher::new(),
+                    pending_fingerprint: Fingerprint::new(),
                 });
                 // Point the mark at the new segment (header only) so it
                 // names the newest segment index even before the first
@@ -660,7 +654,7 @@ impl JournalWriter {
             self.sanitize();
             return Err(error.into());
         }
-        active.pending_fingerprint.write(&bytes);
+        active.pending_fingerprint.update(&bytes);
         active.write_offset += bytes.len() as u64;
         active.info.record_count += 1;
         active.info.size = active.write_offset;
@@ -910,13 +904,13 @@ pub(crate) fn rewrite_verified_range_with_progress(
     progress: &crate::recovery::RecoveryProgress<'_>,
 ) -> Result<(), CoreError> {
     let mut buffer = [0u8; 64 * 1024];
-    let mut fingerprint = DefaultHasher::new();
+    let mut fingerprint = Fingerprint::new();
     let mut offset = range.start;
     while offset < range.end {
         let len = (range.end - offset).min(buffer.len() as u64) as usize;
         let chunk = &mut buffer[..len];
         file.read_at(offset, chunk)?;
-        fingerprint.write(chunk);
+        fingerprint.update(chunk);
         file.write_at(offset, chunk)?;
         offset += len as u64;
         progress();

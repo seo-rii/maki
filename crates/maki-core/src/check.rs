@@ -138,9 +138,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
             ));
             state.checkpoint_sequence
         }
-        Err(RecoveryError::Io(e) | RecoveryError::Format(FormatError::Io(e))) => {
-            return Err(CoreError::Io(e))
-        }
+        Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => {
             report.errors.push(e.to_string());
             return Ok(report);
@@ -246,9 +244,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
             journal_durable = Some(scan.durable_sequence);
             journal_ok = true;
         }
-        Err(RecoveryError::Io(e) | RecoveryError::Format(FormatError::Io(e))) => {
-            return Err(CoreError::Io(e))
-        }
+        Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => report.errors.push(format!("journal: {e}")),
     }
 
@@ -275,9 +271,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
             let known_generation = invalid_copy.is_none().then_some(superblock.generation);
             match check_metadata_generations(&backing, &store, known_generation) {
                 Ok(()) => {}
-                Err(RecoveryError::Io(e) | RecoveryError::Format(FormatError::Io(e))) => {
-                    return Err(CoreError::Io(e))
-                }
+                Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
                 Err(e) => report.errors.push(e.to_string()),
             }
             let mut checked = 0u64;
@@ -355,9 +349,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                 ));
             }
         }
-        Err(CoreError::Io(e) | CoreError::Format(FormatError::Io(e))) => {
-            return Err(CoreError::Io(e))
-        }
+        Err(error @ CoreError::Io(_)) => return Err(error),
         Err(e) => report.errors.push(format!("slot store: {e}")),
     }
 

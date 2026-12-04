@@ -50,7 +50,7 @@
 //! past the end would zero-fill them and turn the evidence into holes; they
 //! read as EIO until rewritten (`ShortFile`, `prove_data_file`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -62,7 +62,6 @@ use maki_format::geometry::Geometry;
 use maki_format::layout;
 use maki_format::slot::{SlotHeader, SLOT_HEADER_SIZE};
 use maki_format::superblock::{load_volume_superblock, VolumeSuperblock, SUPERBLOCK_VERSION_V3};
-use maki_format::FormatError;
 
 use crate::error::CoreError;
 use crate::fp;
@@ -137,6 +136,53 @@ pub(crate) struct CheckpointSlotPlan {
     prepared_reservation_failures: u64,
 }
 
+/// The header of a slot holding `ciphertext` as `unit`'s version
+/// `write_sequence`, refusing a write no reader would accept: a sequence of
+/// 0 (`SlotHeader::decode` rejects it) or a ciphertext above the volume's
+/// maximum. The one encoder of both slot writers, the live checkpoint's
+/// [`CheckpointSlotPlan::write`] and recovery replay's
+/// [`SlotStore::write_slot`].
+fn encode_slot_header(
+    unit: u64,
+    write_sequence: u64,
+    ciphertext: &[u8],
+    max_ciphertext_size: usize,
+) -> Result<[u8; SLOT_HEADER_SIZE as usize], CoreError> {
+    if write_sequence == 0 {
+        return Err(CoreError::Corrupt(
+            "slot write sequence must be positive".into(),
+        ));
+    }
+    if ciphertext.len() > max_ciphertext_size {
+        return Err(CoreError::Corrupt(format!(
+            "ciphertext {} exceeds max {max_ciphertext_size}",
+            ciphertext.len()
+        )));
+    }
+    let header = SlotHeader {
+        unit_index: unit,
+        write_sequence,
+        ciphertext_len: ciphertext.len() as u32,
+        flags: 0,
+        ciphertext_crc: crc32fast::hash(ciphertext),
+    };
+    Ok(header.try_encode()?)
+}
+
+/// Write a slot at `offset`: its header, then the ciphertext after it.
+/// Header and payload are journal-protected until the shard barrier;
+/// writing them separately avoids a second ciphertext-sized allocation.
+fn write_slot_at(
+    data: &dyn BackingFile,
+    offset: u64,
+    header: &[u8; SLOT_HEADER_SIZE as usize],
+    ciphertext: &[u8],
+) -> Result<(), CoreError> {
+    data.write_at(offset, header)?;
+    data.write_at(offset + u64::from(SLOT_HEADER_SIZE), ciphertext)?;
+    Ok(())
+}
+
 impl CheckpointSlotPlan {
     pub(crate) fn validate_reservation_barriers(&self) -> Result<(), CoreError> {
         let failures = self.reservation_failures.load(Ordering::Acquire);
@@ -155,28 +201,16 @@ impl CheckpointSlotPlan {
         write_sequence: u64,
         ciphertext: &[u8],
     ) -> Result<(), CoreError> {
-        if ciphertext.len() > self.max_ciphertext_size {
-            return Err(CoreError::Corrupt(format!(
-                "ciphertext {} exceeds max {}",
-                ciphertext.len(),
-                self.max_ciphertext_size
-            )));
-        }
         let target = self.targets.get(index).ok_or_else(|| {
             CoreError::Corrupt("checkpoint slot plan does not match its snapshot".into())
         })?;
-        let header = SlotHeader {
-            unit_index: target.unit,
+        let header = encode_slot_header(
+            target.unit,
             write_sequence,
-            ciphertext_len: ciphertext.len() as u32,
-            flags: 0,
-            ciphertext_crc: crc32fast::hash(ciphertext),
-        };
-        // Header and payload are journal-protected until the shard barrier;
-        // keeping them separate avoids a second ciphertext-sized allocation.
-        target.data.write_at(target.offset, &header.try_encode()?)?;
-        target.data.write_at(target.offset + 64, ciphertext)?;
-        Ok(())
+            ciphertext,
+            self.max_ciphertext_size,
+        )?;
+        write_slot_at(target.data.as_ref(), target.offset, &header, ciphertext)
     }
 
     pub(crate) fn sync_shards(&self) -> Result<(), CoreError> {
@@ -207,7 +241,14 @@ pub struct SlotStore {
     // A failed barrier keeps its count until directory durability is proven.
     pending_allocations: usize,
     pending_discards: usize,
-    shards: HashMap<u64, Shard>,
+    /// Ordered by shard index, which is the order every pass over the
+    /// shards takes. Which shard's metadata is written first decides
+    /// nothing (the shards are independent and the commit points follow
+    /// the whole pass), but a fault injected at the n-th backing operation,
+    /// or a power loss that keeps the first n, must meet the same operation
+    /// every time, or a failing seed cannot be run again (a hash map's
+    /// order differs from one process to the next).
+    shards: BTreeMap<u64, Shard>,
     /// How many units had their bit repaired from slot headers at open.
     /// A count, not a list: only the number is reported, and a list grew
     /// with the damage (8 bytes per unit, 134 MiB for a 64 GiB shard of
@@ -510,7 +551,7 @@ impl SlotStore {
         units: impl IntoIterator<Item = u64>,
     ) -> Result<CheckpointSlotPlan, CoreError> {
         let mut targets = Vec::new();
-        let mut shard_files = std::collections::BTreeMap::new();
+        let mut shard_files = BTreeMap::new();
         for unit in units {
             let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
             if !self.shards.contains_key(&shard_idx) {
@@ -649,7 +690,7 @@ impl SlotStore {
         }
         progress();
 
-        let mut shards = HashMap::new();
+        let mut shards = BTreeMap::new();
         let mut repaired_units = 0u64;
         let mut damaged_units = 0u64;
         for shard_idx in catalog.shard_indices() {
@@ -782,7 +823,9 @@ impl SlotStore {
                 // shard) never held data and are never marked (R5-027).
                 let mut marked = 0u64;
                 for in_shard in 0..in_device {
-                    if !alloc.get(in_shard) && geometry.slot_offset(in_shard) + 64 > len {
+                    if !alloc.get(in_shard)
+                        && geometry.slot_offset(in_shard) + u64::from(SLOT_HEADER_SIZE) > len
+                    {
                         alloc.set(in_shard, true);
                         marked += 1;
                     }
@@ -1122,10 +1165,7 @@ impl SlotStore {
             format_args!("shard catalog"),
             self.catalog_ab.raw_generations::<ShardCatalog>(backing)?,
         )?;
-        let mut shards: Vec<u64> = self.shards.keys().copied().collect();
-        shards.sort_unstable();
-        for idx in shards {
-            let shard = &self.shards[&idx];
+        for (idx, shard) in &self.shards {
             check_generation_pair(
                 format_args!("shard {idx} allocation map"),
                 shard.alloc_ab.raw_generations::<AllocationMap>(backing)?,
@@ -1195,18 +1235,11 @@ impl SlotStore {
 
     /// Reserve `in_shard` (ascending, without duplicates) in one shard.
     fn reserve_in_shard(&mut self, shard_idx: u64, in_shard: &[u64]) -> Result<(), CoreError> {
-        let prepared = self
-            .ensure_shard(shard_idx)
-            .and_then(|()| self.prove_data_file(shard_idx));
-        if let Err(error) = prepared {
-            // Metadata codecs wrap their underlying I/O. At this live write
-            // boundary callers need the storage error class (ENOSPC/EIO),
-            // not a format classification for otherwise valid metadata.
-            return Err(match error {
-                CoreError::Format(FormatError::Io(error)) => CoreError::Io(error),
-                error => error,
-            });
-        }
+        // A metadata store's I/O failure arrives as `CoreError::Io` (the
+        // `From<FormatError>` conversion), so this live write boundary
+        // reports the storage error class (ENOSPC/EIO), not a format verdict.
+        self.ensure_shard(shard_idx)?;
+        self.prove_data_file(shard_idx)?;
         let slot_size = self.geometry.slot_size;
         let shard = self.shards.get_mut(&shard_idx).unwrap();
         // Allocate each run of consecutive slots not yet reserved together.
@@ -1254,15 +1287,12 @@ impl SlotStore {
 
     /// Every allocated unit, in ascending order (offline check input).
     ///
-    /// Allocation maps stay borrowed while unit IDs are streamed. Traversal
-    /// stores only the sorted shard indices, so auxiliary memory grows with
-    /// the shard count rather than the number of allocated units.
+    /// Allocation maps stay borrowed while unit IDs are streamed, shard by
+    /// shard in index order, so traversal needs no auxiliary memory for
+    /// the allocated units.
     pub fn allocated_units(&self) -> impl Iterator<Item = u64> + '_ {
-        let mut shards: Vec<u64> = self.shards.keys().copied().collect();
-        shards.sort_unstable();
         let per_shard = self.geometry.units_per_shard();
-        shards.into_iter().flat_map(move |shard_idx| {
-            let shard = &self.shards[&shard_idx];
+        self.shards.iter().flat_map(move |(&shard_idx, shard)| {
             let base = shard_idx * per_shard;
             shard
                 .alloc
@@ -1282,11 +1312,8 @@ impl SlotStore {
     /// (a non-zero, undecodable header there is damage, S-01 residual).
     /// The offline deep check reads them like [`allocated_units`](Self::allocated_units).
     pub fn unlisted_units(&self) -> impl Iterator<Item = u64> + '_ {
-        let mut shards: Vec<u64> = self.shards.keys().copied().collect();
-        shards.sort_unstable();
         let per_shard = self.geometry.units_per_shard();
-        shards.into_iter().flat_map(move |shard_idx| {
-            let shard = &self.shards[&shard_idx];
+        self.shards.iter().flat_map(move |(&shard_idx, shard)| {
             let base = shard_idx * per_shard;
             (0..addressable_units(&self.geometry, shard_idx)).filter_map(move |in_shard| {
                 (!shard.alloc.get(in_shard)
@@ -1445,13 +1472,12 @@ impl SlotStore {
         &mut self,
         progress: &crate::recovery::RecoveryProgress<'_>,
     ) -> Result<(), CoreError> {
-        let mut unproven: Vec<u64> = self
+        let unproven: Vec<u64> = self
             .shards
             .iter()
             .filter(|(_, s)| s.short.is_some())
             .map(|(idx, _)| *idx)
             .collect();
-        unproven.sort_unstable();
         for idx in unproven {
             self.prove_data_file(idx)?;
             progress();
@@ -1464,14 +1490,12 @@ impl SlotStore {
     /// A whole-catalog publication must not name any incomplete pair.
     /// Their in-memory maps hold only what open proved from maps and slots.
     fn commit_adopted_maps(&mut self) -> Result<(), CoreError> {
-        let mut pending: Vec<u64> = self
+        let pending: Vec<u64> = self
             .shards
             .iter()
             .filter(|(_, s)| !s.map_stored)
             .map(|(idx, _)| *idx)
             .collect();
-        // Shard order, not the map's: see `persist_allocations_with_progress`.
-        pending.sort_unstable();
         if pending.is_empty() {
             return Ok(());
         }
@@ -1508,32 +1532,19 @@ impl SlotStore {
         ciphertext: &[u8],
     ) -> Result<(), CoreError> {
         self.validate_unit(unit)?;
-        if write_sequence == 0 {
-            return Err(CoreError::Corrupt(
-                "slot write sequence must be positive".into(),
-            ));
-        }
-        if ciphertext.len() > self.geometry.max_ciphertext_size as usize {
-            return Err(CoreError::Corrupt(format!(
-                "ciphertext {} exceeds max {}",
-                ciphertext.len(),
-                self.geometry.max_ciphertext_size
-            )));
-        }
+        // Validated before the shard is created or touched.
+        let header = encode_slot_header(
+            unit,
+            write_sequence,
+            ciphertext,
+            self.geometry.max_ciphertext_size as usize,
+        )?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
         self.ensure_shard(shard_idx)?;
         self.prove_data_file(shard_idx)?;
-        let header = SlotHeader {
-            unit_index: unit,
-            write_sequence,
-            ciphertext_len: ciphertext.len() as u32,
-            flags: 0,
-            ciphertext_crc: crc32fast::hash(ciphertext),
-        };
-        let shard = self.shards.get_mut(&shard_idx).unwrap();
+        let shard = &self.shards[&shard_idx];
         let offset = self.geometry.slot_offset(in_shard);
-        shard.data.write_at(offset, &header.try_encode()?)?;
-        shard.data.write_at(offset + 64, ciphertext)?;
+        write_slot_at(shard.data.as_ref(), offset, &header, ciphertext)?;
         if self.discard_enabled {
             self.set_discarded(unit, false)?;
         }
@@ -1582,21 +1593,12 @@ impl SlotStore {
         self.list_served_unlisted();
         // Loaded pairs awaiting proof are stored here too, before the catalog
         // commit below can name an adopted shard (K-03 / BUG-043).
-        let mut dirty: Vec<u64> = self
+        let dirty: Vec<u64> = self
             .shards
             .iter()
             .filter(|(_, s)| s.dirty_alloc || !s.map_stored)
             .map(|(idx, _)| *idx)
             .collect();
-        // The shards are kept in a hash map, whose order differs from one
-        // process to the next and from one store to the next. Which shard's
-        // metadata is written first decides nothing: the shards are
-        // independent and the commit points come after the whole loop. But
-        // a fault that is injected at the n-th backing operation, or a power
-        // loss that keeps the first n, must meet the same operation every
-        // time, or a failing seed cannot be run again. Ascending order is one
-        // of the orders the map could always have given.
-        dirty.sort_unstable();
         if !dirty.is_empty() {
             for idx in &dirty {
                 fp("checkpoint.alloc_store")?;
@@ -1669,14 +1671,12 @@ impl SlotStore {
         &mut self,
         progress: &crate::recovery::RecoveryProgress<'_>,
     ) -> Result<(), CoreError> {
-        let mut dirty: Vec<u64> = self
+        let dirty: Vec<u64> = self
             .shards
             .iter()
             .filter(|(_, shard)| shard.dirty_discard)
             .map(|(idx, _)| *idx)
             .collect();
-        // Shard order, not the map's: see `persist_allocations_with_progress`.
-        dirty.sort_unstable();
         if dirty.is_empty() {
             return Ok(());
         }
@@ -1971,7 +1971,7 @@ impl SlotStore {
         }
         let offset = self.geometry.slot_offset(in_shard);
         let header = if shard.alloc.get(in_shard) {
-            let mut header_bytes = [0u8; 64];
+            let mut header_bytes = [0u8; SLOT_HEADER_SIZE as usize];
             shard
                 .data
                 .read_at(offset, &mut header_bytes)
@@ -2079,7 +2079,7 @@ impl SlotStore {
             let chunk = &mut buffer[..chunk_len];
             shard
                 .data
-                .read_at(offset + 64 + read as u64, chunk)
+                .read_at(offset + u64::from(SLOT_HEADER_SIZE) + read as u64, chunk)
                 .map_err(|error| slot_read_error(unit, "ciphertext", error))?;
             crc.update(chunk);
             read += chunk_len;
@@ -2140,7 +2140,7 @@ mod tests {
         backing
             .open(&layout::shard_data(0), false)
             .unwrap()
-            .write_at(64 + u64::from(len) - 1, &[4])
+            .write_at(u64::from(SLOT_HEADER_SIZE) + u64::from(len) - 1, &[4])
             .unwrap();
         assert!(matches!(
             store.checked_slots().next().unwrap().2,
