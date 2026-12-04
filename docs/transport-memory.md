@@ -223,11 +223,15 @@ copied out of the guarded frame. A frame of many small values therefore cannot
 multiply its size in memory: kept strings never exceed the frame, and the
 structure adds a fixed amount per kept item.
 
-Every kept string and object key is stored in `SecretBuffer`. Borrowed strings
-copy directly into guarded storage; owned strings transfer their allocation,
-and an owned string nothing reads is adopted and erased at once. Dropping
-malformed partial trees, overwritten duplicate values, stale responses or
-responses to cancelled receivers erases these owners. Debug output is
+Every kept string is stored in `SecretBuffer`. Borrowed strings copy directly
+into guarded storage; owned strings transfer their allocation, and an owned
+string nothing reads is adopted and erased at once. Object keys are not kept:
+a key the response handling reads is one of the protocol's constant member
+names, so it is matched where it lies in the guarded frame and each object
+keeps its read members in fixed fields (an owned key handed over by a
+deserializer is still adopted and erased at once). Dropping malformed partial
+trees, overwritten duplicate values, stale responses or responses to
+cancelled receivers erases these owners. Debug output is
 redacted. Ordinary object lookups still select the last duplicate value.
 Negative self-test errors retain their stricter known field uniqueness and
 type checks without a second parse or remote strings in type-error messages.
@@ -247,7 +251,7 @@ The incoming-response unit adds 14 focused regressions. The complete
 WebSocket package passed 49 tests and all-targets strict Clippy on 2026-09-12.
 Since the parser keeps only what is read, the erasure regressions place their
 sensitive strings on read fields (item data, error reason) and also require
-unread strings and keys never to be copied.
+unread strings and keys, and the read keys, never to be copied.
 `maki-crypto-websocket/tests/review_response_memory.rs` bounds the peak heap of
 one response within the default frame cap to three times the frame; a frame of
 small values previously held 43 times its size as tree nodes.
