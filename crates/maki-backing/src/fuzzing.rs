@@ -145,8 +145,51 @@ fn manifest_slot(body: &[u8], index: usize) -> bool {
         assert!(unpublished, "an all-zero slot is unwritten");
     } else if index == 1 {
         assert!(!unpublished, "a creation writes nothing to slot 1");
+    } else if unpublished {
+        initial_record(body);
     }
     unpublished
+}
+
+/// Panics unless `slot`, a slot 0 accepted as a creation's leftover, holds
+/// exactly what a creation writes there: the length and the canonical
+/// encoding of a valid manifest of generation 0 with nothing in it, and
+/// nothing beyond the longest record a creation writes. Read here as
+/// plain JSON, not through the manifest's own type.
+fn initial_record(slot: &[u8]) {
+    let len = u64::from_le_bytes(slot[..8].try_into().expect("a length"));
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| len.checked_add(8))
+        .filter(|end| *end <= slot.len())
+        .expect("an accepted slot's manifest lies inside it");
+    let manifest = &slot[8..end];
+    assert_eq!(
+        rollback::manifest(manifest).as_deref(),
+        Some(manifest),
+        "an accepted slot's manifest is not a valid manifest's canonical encoding"
+    );
+    let value: serde_json::Value = serde_json::from_slice(manifest).expect("a JSON manifest");
+    for (field, expected) in [
+        ("generation", serde_json::json!(0)),
+        ("next_id", serde_json::json!(1)),
+        ("entries", serde_json::json!({})),
+        ("files", serde_json::json!({})),
+    ] {
+        assert_eq!(
+            value[field], expected,
+            "an accepted slot's manifest is not a creation's: {field}"
+        );
+    }
+    let bound = rollback::initial_record_bound();
+    assert!(
+        end as u64 <= bound,
+        "an accepted slot's record is longer than any a creation writes"
+    );
+    assert!(
+        slot.iter().skip(bound as usize).all(|byte| *byte == 0),
+        "an accepted slot holds bytes beyond the longest record a creation writes"
+    );
 }
 
 fn namespace(body: &[u8]) -> bool {
@@ -403,6 +446,48 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
     add(
         "noise-slot-initial-manifest",
         input(MANIFEST_SLOT, &flipped(&slot(initial), 30)),
+    );
+    let initial_json = std::str::from_utf8(initial).expect("a JSON manifest");
+    add(
+        "refused-slot-noncanonical-initial-manifest",
+        input(MANIFEST_SLOT, &slot(format!(" {initial_json}").as_bytes())),
+    );
+    add(
+        "refused-slot-invalid-initial-manifest",
+        input(
+            MANIFEST_SLOT,
+            &slot(
+                initial_json
+                    .replace("\"capacity\":16384", "\"capacity\":16385")
+                    .as_bytes(),
+            ),
+        ),
+    );
+    add(
+        "refused-slot-initial-manifest-next-identity",
+        input(
+            MANIFEST_SLOT,
+            &slot(
+                initial_json
+                    .replace("\"next_id\":1", "\"next_id\":2")
+                    .as_bytes(),
+            ),
+        ),
+    );
+    // Behind the manifest, the tail of an earlier attempt's longer one may
+    // remain, but nothing beyond the longest record a creation writes.
+    let mut earlier = slot(initial);
+    earlier[8 + initial.len()..8 + initial.len() + 8].copy_from_slice(b"255,9]}}");
+    add(
+        "valid-slot-initial-manifest-earlier-tail",
+        input(MANIFEST_SLOT, &earlier),
+    );
+    let mut trailing = slot(initial);
+    trailing.resize(rollback::initial_record_bound() as usize + 16, 0);
+    *trailing.last_mut().expect("a byte") = 0xa5;
+    add(
+        "refused-slot-initial-manifest-trailing-bytes",
+        input(MANIFEST_SLOT, &trailing),
     );
 
     let name = remote_witness::namespace(1, [2; 16]);

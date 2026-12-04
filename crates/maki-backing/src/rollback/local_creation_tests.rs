@@ -205,3 +205,118 @@ fn control_a_committed_volume_is_never_created_over() {
     let reopened = machines.open().unwrap();
     assert!(reopened.open("payload", false).is_ok());
 }
+
+/// The initial manifest a creation writes, for `identity` and `capacity`.
+fn initial_manifest(identity: [u8; 16], capacity: u64) -> Vec<u8> {
+    Manifest {
+        format: 1,
+        identity,
+        generation: 0,
+        capacity,
+        next_id: 1,
+        entries: BTreeMap::new(),
+        files: BTreeMap::new(),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// Bytes written at an offset.
+type Write = (u64, Vec<u8>);
+
+/// A slot record: the manifest's length, then the manifest.
+fn slot_record(manifest: &[u8]) -> Vec<u8> {
+    [&(manifest.len() as u64).to_le_bytes()[..], manifest].concat()
+}
+
+/// A creation that published nothing beside a witness that lost
+/// everything, with `writes` then made to its slot 0. Returns whether a
+/// creation continues the pair, after checking that a refused one left
+/// slot 0 as it found it.
+fn creation_over_slot_zero(writes: &[Write]) -> bool {
+    let machines = machines();
+    drop(machines.create().unwrap());
+    let slot = machines.root.process().open(MANIFESTS[0], false).unwrap();
+    for (offset, bytes) in writes {
+        slot.write_at(*offset, bytes).unwrap();
+    }
+    slot.sync_data().unwrap();
+    let mut before = vec![0; slot.len().unwrap() as usize];
+    slot.read_at(0, &mut before).unwrap();
+    drop(slot);
+    let empty = CrashableBacking::new();
+    match RollbackBacking::create_backing(machines.root.process(), empty.process(), CAPACITY) {
+        Ok(created) => {
+            drop(created);
+            true
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+            assert!(empty.process().list("").unwrap().is_empty());
+            let slot = machines.root.process().open(MANIFESTS[0], false).unwrap();
+            let mut after = vec![0; slot.len().unwrap() as usize];
+            slot.read_at(0, &mut after).unwrap();
+            assert!(after == before, "a refused creation changed slot 0");
+            false
+        }
+    }
+}
+
+/// A creation retried after an earlier attempt wrote its own initial
+/// manifest continues over it, also when the earlier manifest was longer
+/// and its tail is still there behind the new one: each attempt chooses a
+/// new identity, whose encoding varies in length.
+#[test]
+fn a_creation_continues_over_an_earlier_attempts_longer_initial_manifest() {
+    let longer = slot_record(&initial_manifest([255; 16], MAX_CAPACITY));
+    let shorter = slot_record(&initial_manifest([1; 16], CAPACITY));
+    assert!(longer.len() > shorter.len());
+    assert!(creation_over_slot_zero(&[(0, longer), (0, shorter)]));
+}
+
+/// Slot 0 is continued over only when it holds a manifest a creation
+/// writes: its canonical encoding, valid, of generation 0 with nothing in
+/// it, and nothing behind it beyond the longest such record.
+#[test]
+fn a_creation_never_continues_over_a_slot_zero_a_creation_does_not_write() {
+    let initial = initial_manifest([3; 16], CAPACITY);
+    let json = String::from_utf8(initial.clone()).unwrap();
+    let edited = |from: &str, to: &str| {
+        assert!(json.contains(from), "{json}");
+        slot_record(json.replacen(from, to, 1).as_bytes())
+    };
+    let cases: Vec<(&str, Vec<Write>)> = vec![
+        (
+            "a manifest that is not its canonical encoding",
+            vec![(0, slot_record(format!(" {json}").as_bytes()))],
+        ),
+        (
+            "a capacity no creation accepts",
+            vec![(0, edited("\"capacity\":65536", "\"capacity\":65537"))],
+        ),
+        (
+            "another format",
+            vec![(0, edited("\"format\":1", "\"format\":2"))],
+        ),
+        (
+            "a nil identity",
+            vec![(0, slot_record(&initial_manifest([0; 16], CAPACITY)))],
+        ),
+        (
+            "a next identity a creation never writes",
+            vec![(0, edited("\"next_id\":1", "\"next_id\":9"))],
+        ),
+        (
+            "bytes far beyond the manifest",
+            vec![(0, slot_record(&initial)), (PAGE, vec![0xa5; 16])],
+        ),
+    ];
+    let created_over: Vec<&str> = cases
+        .into_iter()
+        .filter(|(_, writes)| creation_over_slot_zero(writes))
+        .map(|(case, _)| case)
+        .collect();
+    assert!(created_over.is_empty(), "created over {created_over:?}");
+    // The control: the initial manifest alone is continued.
+    assert!(creation_over_slot_zero(&[(0, slot_record(&initial))]));
+}

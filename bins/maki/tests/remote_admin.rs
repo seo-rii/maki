@@ -1483,6 +1483,11 @@ fn witness_and_snapshot_print_the_values_an_approval_takes() {
     assert_eq!(inspect(f.writer.as_ref()).phase, Phase::Released);
 }
 
+/// Set where `maki` is built with the release feature set (CI's `cargo test
+/// -p maki` step): a binary with the fake provider then fails the test that
+/// needs one without it instead of skipping, which libtest shows as a pass.
+const REQUIRE_RELEASE_FEATURES: &str = "MAKI_TEST_REQUIRE_RELEASE_FEATURES";
+
 /// Whether this `maki` binary has the test-only `fake` provider compiled in.
 /// `cargo test --workspace` unifies the nbdkit crate's own dev-dependency
 /// features into every binary; `cargo test -p maki` builds the feature set a
@@ -1518,6 +1523,12 @@ fn fake_provider_compiled(dir: &std::path::Path) -> bool {
 fn resume_enrollment_refuses_a_provider_this_build_cannot_construct() {
     let f = Fixture::new();
     if fake_provider_compiled(f.dir.path()) {
+        assert!(
+            std::env::var(REQUIRE_RELEASE_FEATURES).as_deref() != Ok("1"),
+            "{REQUIRE_RELEASE_FEATURES}=1, but this maki binary includes the fake \
+             provider: build it with `cargo test -p maki`, without the workspace's \
+             feature unification"
+        );
         eprintln!(
             "skipped: this maki binary includes the fake provider (feature unification); \
              run `cargo test -p maki` to exercise the release feature set"

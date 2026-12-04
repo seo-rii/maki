@@ -10,6 +10,7 @@
 //! copied. A frame therefore costs memory in proportion to what is read from
 //! it, not to its node count, which `max_frame_bytes` alone does not bound.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use maki_crypto::SecretBuffer;
@@ -233,10 +234,70 @@ impl Value {
     }
 }
 
-/// Parse one value, keeping what its shape reads.
-struct Select(Shape);
+/// Guarded string storage that values replaced by a later occurrence of
+/// their member gave back during one parse, erased, by capacity.
+///
+/// A frame can repeat a read member as often as `max_frame_bytes` allows,
+/// and only the last occurrence counts. Every fresh guarded allocation is a
+/// page lock (an `mlock`, and usually a `munlock` at release, under one
+/// process-wide lock), so a kept string is written into a spare allocation
+/// that holds it before a new one is made. A new allocation is made only for
+/// a string longer than every spare one, so the allocations of one parse
+/// stay few, and each still comes from a distinct string of the frame:
+/// together they never exceed it. Dropping the pool, after the parse or on
+/// its error, releases them.
+#[derive(Default)]
+struct Spare(BTreeMap<usize, Vec<SecretBuffer>>);
 
-impl<'de> DeserializeSeed<'de> for Select {
+impl Spare {
+    /// `value` in guarded storage: the smallest spare allocation that holds
+    /// it, or a new one.
+    fn string(&mut self, value: &str) -> SecretString {
+        if value.is_empty() {
+            return SecretString::from_str(value);
+        }
+        let Some((&capacity, buffers)) = self.0.range_mut(value.len()..).next() else {
+            return SecretString::from_str(value);
+        };
+        let mut buffer = buffers.pop().expect("the pool keeps no empty list");
+        if buffers.is_empty() {
+            self.0.remove(&capacity);
+        }
+        buffer
+            .try_extend_from_slice(value.as_bytes())
+            .expect("the capacity was checked");
+        SecretString(buffer)
+    }
+
+    /// Take back the guarded strings of a replaced value, erased at once.
+    fn recycle(&mut self, value: Value) {
+        match value {
+            Value::String(SecretString(mut buffer)) => {
+                buffer.truncate(0);
+                if buffer.capacity() != 0 {
+                    self.0.entry(buffer.capacity()).or_default().push(buffer);
+                }
+            }
+            Value::Array(_, values) => values.into_iter().for_each(|value| self.recycle(value)),
+            Value::Object(object) => object
+                .values
+                .into_vec()
+                .into_iter()
+                .flatten()
+                .for_each(|value| self.recycle(value)),
+            Value::Skipped | Value::Null | Value::Number(_) => {}
+        }
+    }
+}
+
+/// Parse one value, keeping what its shape reads. Kept strings are written
+/// into the parse's spare storage where it holds them (see [`Spare`]).
+struct Select<'p> {
+    shape: Shape,
+    spare: &'p mut Spare,
+}
+
+impl<'de> DeserializeSeed<'de> for Select<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
@@ -244,7 +305,7 @@ impl<'de> DeserializeSeed<'de> for Select {
     }
 }
 
-impl<'de> Visitor<'de> for Select {
+impl<'de> Visitor<'de> for Select<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -260,21 +321,21 @@ impl<'de> Visitor<'de> for Select {
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
-        Ok(match self.0 {
+        Ok(match self.shape {
             Shape::Number => Value::Number(value.into()),
             _ => Value::Skipped,
         })
     }
 
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
-        Ok(match self.0 {
+        Ok(match self.shape {
             Shape::Number => Value::Number(value.into()),
             _ => Value::Skipped,
         })
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
-        Ok(match self.0 {
+        Ok(match self.shape {
             Shape::Number => {
                 serde_json::Number::from_f64(value).map_or(Value::Skipped, Value::Number)
             }
@@ -283,8 +344,8 @@ impl<'de> Visitor<'de> for Select {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
-        Ok(match self.0 {
-            Shape::String => Value::String(SecretString::from_str(value)),
+        Ok(match self.shape {
+            Shape::String => Value::String(self.spare.string(value)),
             _ => Value::Skipped,
         })
     }
@@ -292,14 +353,14 @@ impl<'de> Visitor<'de> for Select {
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Value, E> {
         // Adopt the owned string either way, so an unread one is erased.
         let value = SecretString::from_string(value);
-        Ok(match self.0 {
+        Ok(match self.shape {
             Shape::String => Value::String(value),
             _ => Value::Skipped,
         })
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
-        let Shape::Items(limit) = self.0 else {
+        let Shape::Items(limit) = self.shape else {
             while sequence.next_element::<Skip>()?.is_some() {}
             return Ok(Value::Skipped);
         };
@@ -307,7 +368,11 @@ impl<'de> Visitor<'de> for Select {
         let mut length = 0usize;
         loop {
             if length < limit {
-                match sequence.next_element_seed(Select(Shape::Item))? {
+                let seed = Select {
+                    shape: Shape::Item,
+                    spare: &mut *self.spare,
+                };
+                match sequence.next_element_seed(seed)? {
                     Some(item) => kept.push(item),
                     None => break,
                 }
@@ -320,21 +385,26 @@ impl<'de> Visitor<'de> for Select {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let Some(names) = self.0.fields() else {
+        let Some(names) = self.shape.fields() else {
             while map.next_entry::<Skip, Skip>()?.is_some() {}
             return Ok(Value::Skipped);
         };
         let mut values: Box<[Option<Value>]> = names.iter().map(|_| None).collect();
         let mut duplicate_probe_fields = 0;
-        while let Some(member) = map.next_key_seed(Member(self.0))? {
+        while let Some(member) = map.next_key_seed(Member(self.shape))? {
             match member {
                 Some((index, shape, field)) => {
-                    let value = map.next_value_seed(Select(shape))?;
                     // Preserve serde_json::Value's last-value-wins lookups.
-                    // Replacing drops, and so erases, the overwritten value.
-                    if values[index].replace(value).is_some() {
+                    // The replaced value gives its erased strings back.
+                    if let Some(replaced) = values[index].take() {
                         duplicate_probe_fields |= field;
+                        self.spare.recycle(replaced);
                     }
+                    let seed = Select {
+                        shape,
+                        spare: &mut *self.spare,
+                    };
+                    values[index] = Some(map.next_value_seed(seed)?);
                 }
                 None => {
                     map.next_value::<Skip>()?;
@@ -443,7 +513,11 @@ pub(super) fn parse(text: &str, items: usize) -> serde_json::Result<Value> {
     // Preserve serde_json's syntax, number, trailing-input and recursion-limit
     // checks (serde_json::from_str with a seed).
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = Select(Shape::Response { items }).deserialize(&mut deserializer)?;
+    let value = Select {
+        shape: Shape::Response { items },
+        spare: &mut Spare::default(),
+    }
+    .deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
 }
@@ -596,7 +670,11 @@ pub(super) fn deserialize_string<'de, D: Deserializer<'de>>(
     kept: bool,
 ) -> Result<Value, D::Error> {
     let shape = if kept { Shape::String } else { Shape::Number };
-    Select(shape).deserialize(deserializer)
+    Select {
+        shape,
+        spare: &mut Spare::default(),
+    }
+    .deserialize(deserializer)
 }
 
 #[cfg(test)]

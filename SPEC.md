@@ -1747,7 +1747,9 @@ Creating a volume with a remote witness claims a writer at the authority
 and releases it once the volume is initialized. `volume create` MUST NOT
 report success before the authority has confirmed that release; when it
 cannot be confirmed, the command MUST fail with an error that says the
-volume was created.
+volume was created. A remote creation that stopped after the authority's
+first activation and before the superblock is not continued; opening it
+fails with an error that says the creation did not complete.
 
 A remote witness configuration MUST select exactly one numeric `address` or
 `addresses` set (1–8 distinct nonzero socket ports). A set MUST include the
@@ -2614,6 +2616,8 @@ that do not answer delay the attach by about one probe however many are
 configured. The canary checks, which load the volume's canary and may write
 it, run one at a time in configuration order, so on a new volume the first
 endpoint in that order whose canary check succeeds establishes the canary.
+That canary stays when a later endpoint's check then refuses the attach,
+and the refusal names the endpoint that established it in that attach.
 An endpoint whose check fails with a transport failure keeps that turn
 through its remaining attempts, so endpoints that pass their self-test and
 then fail their canary check delay the endpoints after them one after

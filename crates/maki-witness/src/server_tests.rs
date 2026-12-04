@@ -543,6 +543,48 @@ fn accept_failures_are_logged_with_the_os_error_once_per_interval() {
     assert!(text.contains("accept"), "{text}");
 }
 
+/// BUG-111 apart from the process's descriptor table: an accept that fails
+/// with EMFILE is followed by the next connection, which is served.
+/// (`tests/accept_exhaustion.rs` makes the kernel fail it.)
+#[test]
+fn a_failed_accept_is_followed_by_the_next_connection() {
+    let fixture = Fixture::new();
+    let server = fixture.server.clone();
+    let handshakes = fixture.server.handshakes();
+    let caller = fixture.client.clone();
+    let request = serde_json::json!({"after": "EMFILE"});
+    let sent = request.clone();
+    let client = std::thread::spawn(move || caller.call::<_, serde_json::Value>(&sent));
+    let (socket, _) = fixture.listener.accept().unwrap();
+    let handled = Arc::new(AtomicUsize::new(0));
+    let calls = handled.clone();
+    let handler: Arc<Handler> = Arc::new(move |_, request, _| {
+        calls.fetch_add(1, Ordering::AcqRel);
+        serde_json::from_slice(request).map_err(io::Error::other)
+    });
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let incoming = [Err(io::Error::from_raw_os_error(libc_emfile())), Ok(socket)]
+        .into_iter()
+        .inspect({
+            let pulled = pulled.clone();
+            move |_| {
+                pulled.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+    let served = server.serve_incoming(incoming, handler, handshakes, |task| {
+        task();
+        Ok(())
+    });
+    assert!(served.is_ok(), "serve ended at a failed accept: {served:?}");
+    assert_eq!(
+        pulled.load(Ordering::Acquire),
+        2,
+        "the next connection was never taken"
+    );
+    assert_eq!(handled.load(Ordering::Acquire), 1);
+    assert_eq!(client.join().unwrap().unwrap(), request);
+}
+
 fn never(_: Role, _: &[u8], _: Instant) -> io::Result<serde_json::Value> {
     unreachable!("no connection reaches the handler")
 }

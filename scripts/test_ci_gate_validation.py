@@ -770,6 +770,48 @@ class CgroupLeafRequirement(unittest.TestCase):
         self.assertIn(f'const REQUIRE_CGROUP_V2_LEAF: &str = "{self.VARIABLE}";', source)
 
 
+class ReleaseFeatureSetTests(unittest.TestCase):
+    """`cargo test --workspace` unifies maki-nbdkit's dev-dependency feature
+    `fake-provider` into the `maki` binary, so the test that `volume
+    resume-enrollment` refuses a provider the build cannot construct skips
+    there and libtest shows the skip as a pass. The pr job runs it once more
+    with `maki` built alone, the feature set a release has, where the switch
+    turns that skip into a failure."""
+
+    VARIABLE = "MAKI_TEST_REQUIRE_RELEASE_FEATURES"
+    STEP = "release feature set CLI tests (Linux)"
+    SOURCE = ROOT / "bins" / "maki" / "tests" / "remote_admin.rs"
+
+    def test_the_pr_job_tests_maki_alone_and_requires_the_release_feature_set(self):
+        listed = steps(jobs()["pr"])
+        names = [name for name, _ in listed]
+        self.assertIn(self.STEP, names)
+        self.assertLess(names.index("workspace tests"), names.index(self.STEP))
+        step = dict(listed)[self.STEP]
+        self.assertEqual(step_condition(step), "${{ !cancelled() && runner.os == 'Linux' }}")
+        self.assertIn(f'        env:\n          {self.VARIABLE}: "1"\n', step)
+        # Only `-p maki`: another package, `--workspace` or a feature flag
+        # would unify the fake provider back in.
+        self.assertIn("        run: cargo test --locked -p maki --test remote_admin\n", step)
+
+    def test_only_that_step_sets_the_variable(self):
+        # Set for the whole workflow, it would fail every workspace run.
+        workflow = WORKFLOW.read_text()
+        self.assertEqual(workflow.count(f"{self.VARIABLE}:"), 1)
+        environment = workflow[workflow.index("\nenv:\n"):workflow.index("\njobs:\n")]
+        self.assertNotIn(self.VARIABLE, environment)
+
+    def test_the_test_fails_instead_of_skipping_when_the_variable_is_set(self):
+        source = self.SOURCE.read_text()
+        self.assertIn(f'const REQUIRE_RELEASE_FEATURES: &str = "{self.VARIABLE}";', source)
+        test = source.split("fn resume_enrollment_refuses_a_provider_this_build_cannot_construct()",
+                            1)[1]
+        skip = test.index("if fake_provider_compiled(")
+        self.assertLess(test.index('std::env::var(REQUIRE_RELEASE_FEATURES).as_deref() != Ok("1")',
+                                   skip),
+                        test.index("return;", skip))
+
+
 def install_leftover_check(root):
     """scripts/no-attachment-left.sh in the checkout `root`, looking for attach
     records below root/run/maki-attach and NBD devices below root/sys/block."""
@@ -1038,6 +1080,7 @@ STEP_CONDITIONS = {
         ("workspace tests", NOT_CANCELLED),
         ("load the NBD kernel module (Linux)", NOT_CANCELLED_LINUX),
         ("root-only tests (Linux)", NOT_CANCELLED_LINUX),
+        ("release feature set CLI tests (Linux)", NOT_CANCELLED_LINUX),
         ("standalone gRPC TLS provider selection (Linux)", NOT_CANCELLED_LINUX),
         ("pinned plaintext-erasure dependency contract (Linux)", NOT_CANCELLED_LINUX),
         ("parser erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),

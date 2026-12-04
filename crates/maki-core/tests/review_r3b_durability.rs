@@ -25,6 +25,21 @@
 //! write to write (`Ciphertext::Varying`), as a remote provider's may: a
 //! unit rewritten shorter leaves the longer ciphertext's tail in its slot,
 //! and the journal holds records of mixed lengths.
+//!
+//! The checkpoint policy's defaults are far beyond these workloads, so the
+//! sweeps above checkpoint only when asked to. A fourth runs them with bounds
+//! the workloads reach (`tighten`): the worker checkpoints at the journal
+//! watermark, at the overlay watermark and when the workload advances the
+//! manual clock past the interval, a write over the journal or overlay bound
+//! reclaims inline, and a long unsynced tail forces a sync. The worker runs on
+//! its own task, so such a sweep is checked against the oracle but does not
+//! repeat its trace exactly.
+//!
+//! A fifth kills the process in the middle of a request: from a backing
+//! operation drawn from the seed on, every operation fails (`kill_hook`), the
+//! request in flight is unacknowledged whatever it returns, and the cycle
+//! ends there in a power loss or a restart. A crash after completed requests
+//! never sees the states between two barriers of one request.
 
 // Every test holds the process-global failpoint lock for its whole body:
 // even a sweep that installs no global fault can consume another test's
@@ -33,7 +48,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rand::rngs::StdRng;
@@ -51,7 +68,7 @@ use maki_format::layout;
 use maki_format::superblock::Superblock;
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::fake_provider::FakeCryptoProvider;
-use maki_test_support::{CrashableBacking, ReferenceBlockModel};
+use maki_test_support::{CrashableBacking, ManualClock, ReferenceBlockModel};
 
 const UNIT: u32 = 512;
 const DEVICE_UNITS: u64 = 48;
@@ -105,6 +122,19 @@ struct Journal {
     long_tail_restarts: u64,
     /// The longest unsynced tail a workload ended with, in records.
     longest_tail: u64,
+    /// Checkpoints a write ran inline at the journal or overlay bound.
+    inline_reclaims: u64,
+    /// Checkpoints the background worker ran: every checkpoint of a session
+    /// that was neither asked for nor an inline reclaim (a lower bound,
+    /// since a failed inline reclaim counts as a reclaim).
+    worker_checkpoints: u64,
+    /// Cycles that ended with the process killed during a write, a FLUSH, a
+    /// checkpoint, or while the workload only read or let time pass (the
+    /// worker was then the one that died).
+    killed_writes: u64,
+    killed_flushes: u64,
+    killed_checkpoints: u64,
+    killed_elsewhere: u64,
 }
 
 impl Journal {
@@ -132,6 +162,29 @@ impl Journal {
              {LONG_TAIL} unsynced records"
         );
     }
+
+    /// The sweep reclaimed inline and the worker checkpointed at least this
+    /// often.
+    fn assert_automatic_checkpoints(&self, inline: u64, worker: u64) {
+        assert!(
+            self.inline_reclaims >= inline && self.worker_checkpoints >= worker,
+            "the sweep no longer checkpoints on its own as often as it is meant to: {self:?}; \
+             expected at least {inline} inline reclaims and {worker} worker checkpoints"
+        );
+    }
+
+    /// The process died at least this often in a write, a FLUSH and a
+    /// checkpoint.
+    fn assert_kills(&self, writes: u64, flushes: u64, checkpoints: u64) {
+        assert!(
+            self.killed_writes >= writes
+                && self.killed_flushes >= flushes
+                && self.killed_checkpoints >= checkpoints,
+            "the sweep no longer kills the process inside requests as often as it is meant \
+             to: {self:?}; expected at least {writes} writes, {flushes} flushes and \
+             {checkpoints} checkpoints"
+        );
+    }
 }
 
 impl std::ops::AddAssign for Journal {
@@ -140,6 +193,12 @@ impl std::ops::AddAssign for Journal {
         self.long_tail_power_losses += other.long_tail_power_losses;
         self.long_tail_restarts += other.long_tail_restarts;
         self.longest_tail = self.longest_tail.max(other.longest_tail);
+        self.inline_reclaims += other.inline_reclaims;
+        self.worker_checkpoints += other.worker_checkpoints;
+        self.killed_writes += other.killed_writes;
+        self.killed_flushes += other.killed_flushes;
+        self.killed_checkpoints += other.killed_checkpoints;
+        self.killed_elsewhere += other.killed_elsewhere;
     }
 }
 
@@ -223,6 +282,7 @@ async fn try_attach(backing: &Arc<CrashableBacking>) -> Result<Engine, AttachErr
         false,
         VolumeOptions::default().journal_segment_size,
         Ciphertext::Fixed,
+        None,
     )
     .await
 }
@@ -248,21 +308,48 @@ fn cache_options(unit: u32, cache: bool, segment: u64) -> EngineOptions {
     }
 }
 
+/// The checkpoint interval of `tighten`, which the workload's clock passes.
+const INTERVAL: Duration = Duration::from_secs(30);
+
+/// The unsynced records at which `tighten` makes a write sync first.
+const PENDING_RECORDS: u64 = 6;
+
+/// Checkpoint bounds the sweeps' workloads reach, relative to the journal
+/// segment and the volume's longest record: the worker checkpoints from two
+/// segments of journal, from half of an overlay bound of half the device's
+/// units, and once the interval has passed on `clock`, which only the
+/// workload advances; a write that would take the journal past four segments
+/// or the overlay past its bound checkpoints inline first, and one that would
+/// leave more than `PENDING_RECORDS` records unsynced syncs first. With the
+/// default segment, which no workload fills, the journal bounds are never
+/// reached and the others are.
+fn tighten(options: &mut EngineOptions, segment: u64, max_ciphertext: u32, clock: &ManualClock) {
+    let record = maki_format::journal::max_record_len(max_ciphertext);
+    options.checkpoint.journal_high_watermark_bytes = 2 * segment;
+    options.checkpoint.journal_max_bytes = 4 * segment;
+    options.checkpoint.max_pending_bytes = PENDING_RECORDS * record;
+    options.checkpoint.interval = INTERVAL;
+    options.limits.max_overlay_entries = DEVICE_UNITS / 2;
+    options.clock = Some(Arc::new(clock.clone()));
+}
+
+/// Attach with the sweeps' options; with `tight`, the bounds of `tighten` on
+/// that clock.
 async fn try_attach_with(
     backing: &Arc<CrashableBacking>,
     cache: bool,
     segment: u64,
     ciphertext: Ciphertext,
+    tight: Option<&ManualClock>,
 ) -> Result<Engine, AttachError> {
     if !backing.exists("superblock.a").unwrap() {
         init::create_volume(backing.as_ref(), superblock_for(ciphertext)).unwrap();
     }
-    Engine::attach(
-        backing.process(),
-        Arc::new(ciphertext.provider()),
-        cache_options(UNIT, cache, segment),
-    )
-    .await
+    let mut options = cache_options(UNIT, cache, segment);
+    if let Some(clock) = tight {
+        tighten(&mut options, segment, ciphertext.max_size(), clock);
+    }
+    Engine::attach(backing.process(), Arc::new(ciphertext.provider()), options).await
 }
 
 async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
@@ -314,6 +401,33 @@ fn sync_fault_hook(
             }
             _ => None,
         }
+    })
+}
+
+/// The backing operations of a cycle within which a kill is drawn. Most
+/// cycles run more, so a drawn kill usually falls inside the cycle's
+/// workload (in about six cycles of seven); the others end alive.
+const KILL_WINDOW: usize = 400;
+
+/// The process dies before backing operation `cut`, counted from the hook's
+/// installation on the backing that every process view shares: that
+/// operation and every later one fail, as a dead process's would. The ones
+/// before it go to `inner`.
+fn kill_hook(
+    cut: usize,
+    died: Arc<AtomicBool>,
+    faults: Arc<Mutex<Vec<String>>>,
+    inner: Option<maki_test_support::crash_backing::FaultHook>,
+) -> maki_test_support::crash_backing::FaultHook {
+    let seen = AtomicUsize::new(0);
+    Arc::new(move |op| {
+        if seen.fetch_add(1, Ordering::SeqCst) >= cut {
+            if !died.swap(true, Ordering::SeqCst) {
+                faults.lock().push(format!("KILLED before {op:?}"));
+            }
+            return Some(io::Error::other("process killed"));
+        }
+        inner.as_ref().and_then(|hook| hook(op))
     })
 }
 
@@ -393,50 +507,91 @@ struct Ran {
     trace: String,
 }
 
+/// How a sweep runs, beside its seed and its number of cycles.
+#[derive(Clone, Copy, Debug)]
+struct Mode {
+    /// Per mille of journal and directory syncs that fail.
+    sync_fault_permille: u32,
+    /// Record the backing operations whose description contains this.
+    verbose: Option<&'static str>,
+    /// A tiny plaintext cache.
+    cache: bool,
+    ciphertext: Ciphertext,
+    /// The checkpoint bounds of `tighten`.
+    tight: bool,
+    /// About half the cycles end with the process killed at a backing
+    /// operation drawn from the seed (`kill_hook`).
+    kills: bool,
+}
+
+impl Mode {
+    /// Default bounds, no kills, fixed ciphertext and no cache.
+    fn faults(sync_fault_permille: u32) -> Self {
+        Self {
+            sync_fault_permille,
+            verbose: None,
+            cache: false,
+            ciphertext: Ciphertext::Fixed,
+            tight: false,
+            kills: false,
+        }
+    }
+}
+
 /// One seeded workload → crash/restart → recovery → oracle cycle set.
 /// Returns what its workloads did to the journal.
 async fn sweep(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
-    sweep_verbose(
-        seed,
-        cycles,
-        sync_fault_permille,
-        None,
-        false,
-        Ciphertext::Fixed,
-    )
-    .await
-    .journal
-}
-
-async fn sweep_cached(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
-    sweep_verbose(
-        seed,
-        cycles,
-        sync_fault_permille,
-        None,
-        true,
-        Ciphertext::Fixed,
-    )
-    .await
-    .journal
-}
-
-/// `sweep` with a provider whose ciphertext length varies per write.
-async fn sweep_varying(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
-    let ciphertext = Ciphertext::Varying(seed ^ 0xC1_9E47);
-    sweep_verbose(seed, cycles, sync_fault_permille, None, false, ciphertext)
+    sweep_verbose(seed, cycles, Mode::faults(sync_fault_permille))
         .await
         .journal
 }
 
-async fn sweep_verbose(
-    seed: u64,
-    cycles: usize,
-    sync_fault_permille: u32,
-    verbose: Option<&'static str>,
-    cache: bool,
-    ciphertext: Ciphertext,
-) -> Ran {
+async fn sweep_cached(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
+    let mode = Mode {
+        cache: true,
+        ..Mode::faults(sync_fault_permille)
+    };
+    sweep_verbose(seed, cycles, mode).await.journal
+}
+
+/// `sweep` with a provider whose ciphertext length varies per write.
+async fn sweep_varying(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
+    let mode = Mode {
+        ciphertext: Ciphertext::Varying(seed ^ 0xC1_9E47),
+        ..Mode::faults(sync_fault_permille)
+    };
+    sweep_verbose(seed, cycles, mode).await.journal
+}
+
+/// `sweep` with the checkpoint bounds of `tighten`.
+async fn sweep_tight(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
+    let mode = Mode {
+        tight: true,
+        ..Mode::faults(sync_fault_permille)
+    };
+    sweep_verbose(seed, cycles, mode).await.journal
+}
+
+/// `sweep` with kills inside requests, and the bounds of `tighten` on odd
+/// seeds, where the worker's passes are among what a kill interrupts.
+async fn sweep_killed(seed: u64, cycles: usize, sync_fault_permille: u32) -> Journal {
+    let mode = Mode {
+        kills: true,
+        tight: seed % 2 == 1,
+        ..Mode::faults(sync_fault_permille)
+    };
+    sweep_verbose(seed, cycles, mode).await.journal
+}
+
+async fn sweep_verbose(seed: u64, cycles: usize, mode: Mode) -> Ran {
+    let Mode {
+        sync_fault_permille,
+        verbose,
+        cache,
+        ciphertext,
+        tight,
+        kills,
+    } = mode;
     let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x9E37_79B9).wrapping_add(0x1234));
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
     let mut model = ReferenceBlockModel::new(UNIT as usize, DEVICE_UNITS);
@@ -445,20 +600,20 @@ async fn sweep_verbose(
     // Sized for records of the longest ciphertext: a segment of three holds
     // no more than three records of any length, as with fixed ciphertext.
     let segment = segment_for(seed, ciphertext.max_size() - 8);
-    let mut engine = try_attach_with(&backing, cache, segment, ciphertext)
+    let clock = ManualClock::new();
+    let tight = tight.then_some(&clock);
+    let mut engine = try_attach_with(&backing, cache, segment, ciphertext, tight)
         .await
         .unwrap();
 
     // With `verbose` the hook only records the operations it is asked about
     // (a permille of 0 never injects).
-    if sync_fault_permille > 0 || verbose.is_some() {
-        backing.set_fault_hook(Some(sync_fault_hook(
-            seed ^ 0xFA17,
-            sync_fault_permille,
-            trace.faults.clone(),
-            verbose,
-        )));
-    }
+    let faults = trace.faults.clone();
+    let fault_hook = move |hook_seed: u64| {
+        (sync_fault_permille > 0 || verbose.is_some())
+            .then(|| sync_fault_hook(hook_seed, sync_fault_permille, faults.clone(), verbose))
+    };
+    let mut hook = fault_hook(seed ^ 0xFA17);
 
     let mut journal = Journal::default();
     for cycle_index in 0..cycles {
@@ -466,6 +621,22 @@ async fn sweep_verbose(
             ops: rng.random_range(8..48),
             power_loss: rng.random_bool(0.7),
         };
+        let died = Arc::new(AtomicBool::new(false));
+        let killed = || died.load(Ordering::SeqCst);
+        match (kills && rng.random_bool(0.5)).then(|| rng.random_range(0..KILL_WINDOW)) {
+            Some(cut) => backing.set_fault_hook(Some(kill_hook(
+                cut,
+                died.clone(),
+                trace.faults.clone(),
+                hook.clone(),
+            ))),
+            None => backing.set_fault_hook(hook.clone()),
+        }
+        // A request the process died in is unacknowledged whatever it
+        // returned: it may or may not have landed. The cycle ends with it.
+        let mut killed_in_request = false;
+        // Checkpoints the workload asked for and got.
+        let mut explicit_checkpoints = 0;
         // The session's first segment, read after its first write.
         let mut first_segment = None;
         for _ in 0..cycle.ops {
@@ -479,6 +650,7 @@ async fn sweep_verbose(
                         .flat_map(|u| image(u, stamp))
                         .collect();
                     let result = engine.write(off(first), &data, fua).await;
+                    let dead = killed();
                     if first_segment.is_none() {
                         first_segment = newest_segment(&backing);
                     }
@@ -488,7 +660,7 @@ async fn sweep_verbose(
                         result.as_ref().map(|_| ()).map_err(|e| e.to_string())
                     ));
                     match result {
-                        Ok(()) => {
+                        Ok(()) if !dead => {
                             for u in first..first + count {
                                 if fua {
                                     model.write_fua(u, &image(u, stamp));
@@ -497,53 +669,89 @@ async fn sweep_verbose(
                                 }
                             }
                         }
-                        Err(e) => {
-                            assert!(
-                                sync_fault_permille > 0,
-                                "seed {seed} cycle {cycle_index}: write failed without faults: {e}"
-                            );
-                            assert!(
-                                matches!(e, CoreError::Io(_) | CoreError::Durability(_)),
-                                "seed {seed}: unexpected error class {e}"
-                            );
+                        result => {
+                            if let Err(e) = result {
+                                assert!(
+                                    sync_fault_permille > 0 || dead,
+                                    "seed {seed} cycle {cycle_index}: write failed without \
+                                     faults: {e}"
+                                );
+                                assert!(
+                                    matches!(e, CoreError::Io(_) | CoreError::Durability(_)),
+                                    "seed {seed}: unexpected error class {e}"
+                                );
+                            }
                             for u in first..first + count {
                                 model.write_failed(u, &image(u, stamp));
                             }
                         }
                     }
+                    if dead {
+                        journal.killed_writes += 1;
+                        killed_in_request = true;
+                        break;
+                    }
                 }
                 55..=69 => {
                     let result = engine.flush().await;
+                    let dead = killed();
                     trace.op(format!(
                         "flush -> {:?}",
                         result.as_ref().map(|_| ()).map_err(|e| e.to_string())
                     ));
                     match result {
-                        Ok(()) => {
+                        Ok(()) if !dead => {
                             model.flush();
                         }
+                        Ok(()) => {}
                         Err(e) => assert!(
-                            sync_fault_permille > 0 && matches!(e, CoreError::Io(_)),
+                            (sync_fault_permille > 0 || dead) && matches!(e, CoreError::Io(_)),
                             "seed {seed}: flush error {e}"
                         ),
+                    }
+                    if dead {
+                        journal.killed_flushes += 1;
+                        killed_in_request = true;
+                        break;
                     }
                 }
                 70..=79 => {
                     let result = engine.checkpoint().await;
+                    let dead = killed();
                     trace.op(format!(
                         "checkpoint -> {:?}",
                         result.as_ref().map_err(|e| e.to_string())
                     ));
-                    if let Err(e) = result {
-                        assert!(
-                            sync_fault_permille > 0,
+                    match result {
+                        Ok(_) if !dead => explicit_checkpoints += 1,
+                        Ok(_) => {}
+                        Err(e) => assert!(
+                            sync_fault_permille > 0 || dead,
                             "seed {seed} cycle {cycle_index}: checkpoint failed without faults: {e}"
-                        );
+                        ),
                     }
+                    if dead {
+                        journal.killed_checkpoints += 1;
+                        killed_in_request = true;
+                        break;
+                    }
+                }
+                95..=99 if tight.is_some() => {
+                    // The worker's next pass finds the interval elapsed.
+                    clock.advance(INTERVAL);
+                    trace.op("the interval passes".into());
+                    tokio::task::yield_now().await;
                 }
                 _ => {
                     let unit = rng.random_range(0..DEVICE_UNITS);
-                    let actual = engine.read(off(unit), UNIT as usize).await.unwrap();
+                    let actual = match engine.read(off(unit), UNIT as usize).await {
+                        Ok(actual) => actual,
+                        Err(e) if killed() => {
+                            trace.op(format!("read of unit {unit} -> {e}"));
+                            break;
+                        }
+                        Err(e) => panic!("seed {seed} cycle {cycle_index}: read failed: {e}"),
+                    };
                     if actual != model.read(unit) {
                         trace.op(format!("live read of unit {unit} shows a failed write"));
                     }
@@ -557,11 +765,22 @@ async fn sweep_verbose(
                     }
                 }
             }
+            if killed() {
+                // The worker died, or a read did, between two requests.
+                break;
+            }
+        }
+        let killed_cycle = killed();
+        if killed_cycle && !killed_in_request {
+            journal.killed_elsewhere += 1;
         }
 
         // The fault window closes with the workload: recovery itself runs on
-        // a healthy device (its own fault tolerance is covered elsewhere).
-        backing.set_fault_hook(None);
+        // a healthy device (its own fault tolerance is covered elsewhere). A
+        // dead process stays dead until the power loss or the restart.
+        if !killed_cycle {
+            backing.set_fault_hook(None);
+        }
         if let (Some(first), Some(last)) = (first_segment, newest_segment(&backing)) {
             journal.rolls += last - first;
         }
@@ -570,6 +789,13 @@ async fn sweep_verbose(
             stats.appended_sequence - stats.durable_sequence,
             cycle.power_loss,
         );
+        journal.inline_reclaims += stats.inline_reclaims_total;
+        journal.worker_checkpoints += stats
+            .checkpoints_total
+            .saturating_sub(explicit_checkpoints + stats.inline_reclaims_total);
+        // Nothing of this process may run once it is gone: its worker could
+        // otherwise go on beside the next attach, or outlive the kill.
+        engine.stop_checkpoint_worker().await;
         drop(engine);
         let what = if cycle.power_loss {
             backing.crash(&mut rng);
@@ -579,24 +805,18 @@ async fn sweep_verbose(
             trace.op("restart".into());
             format!("seed {seed} cycle {cycle_index} (restart)")
         };
-        engine = match try_attach_with(&backing, cache, segment, ciphertext).await {
+        backing.set_fault_hook(None);
+        engine = match try_attach_with(&backing, cache, segment, ciphertext, tight).await {
             Ok(engine) => engine,
             Err(e) => panic!(
                 "{what}: recovery refused the volume: {e}\n{}",
                 trace.report()
             ),
         };
-        let exact = !cycle.power_loss && sync_fault_permille == 0;
+        let exact = !cycle.power_loss && sync_fault_permille == 0 && !killed_cycle;
         check_all(&engine, &mut model, exact, &what, &trace.report()).await;
 
-        if sync_fault_permille > 0 || verbose.is_some() {
-            backing.set_fault_hook(Some(sync_fault_hook(
-                seed ^ (cycle_index as u64 + 1),
-                sync_fault_permille,
-                trace.faults.clone(),
-                verbose,
-            )));
-        }
+        hook = fault_hook(seed ^ (cycle_index as u64 + 1));
     }
     Ran {
         journal,
@@ -607,26 +827,33 @@ async fn sweep_verbose(
 /// A seed that fails is only useful if it fails again. The same seed must
 /// run the same operations with the same results and meet the same injected
 /// faults, in this process and in the next: nothing in the engine may order
-/// its backing operations by anything but the workload.
+/// its backing operations by anything but the workload. A kill counts the
+/// backing operations, so it lands on the same one too. (With the bounds of
+/// `tighten` the worker checkpoints on its own task, which no seed orders.)
 #[tokio::test]
 async fn a_sync_fault_sweep_runs_the_same_way_twice_from_one_seed() {
     let _serial = maki_test_support::failpoints::test_lock();
-    for seed in 0..24u64 {
-        let first = sweep_verbose(seed, 4, 150, None, false, Ciphertext::Fixed)
-            .await
-            .trace;
-        let second = sweep_verbose(seed, 4, 150, None, false, Ciphertext::Fixed)
-            .await
-            .trace;
-        if let Some((line, (a, b))) = first
-            .lines()
-            .zip(second.lines())
-            .enumerate()
-            .find(|(_, (a, b))| a != b)
-        {
-            panic!("seed {seed}: two runs differ from line {line}:\n  {a}\n  {b}");
+    let modes = [
+        Mode::faults(150),
+        Mode {
+            kills: true,
+            ..Mode::faults(150)
+        },
+    ];
+    for mode in modes {
+        for seed in 0..24u64 {
+            let first = sweep_verbose(seed, 4, mode).await.trace;
+            let second = sweep_verbose(seed, 4, mode).await.trace;
+            if let Some((line, (a, b))) = first
+                .lines()
+                .zip(second.lines())
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+            {
+                panic!("seed {seed} {mode:?}: two runs differ from line {line}:\n  {a}\n  {b}");
+            }
+            assert_eq!(first.len(), second.len(), "seed {seed} {mode:?}");
         }
-        assert_eq!(first.len(), second.len(), "seed {seed}");
     }
 }
 
@@ -677,6 +904,45 @@ async fn random_workloads_with_varying_ciphertext_lengths_keep_the_oracle() {
     // Measured: 636 rolls, 53 power losses and 19 restarts with a long
     // tail, the longest 32 records.
     journal.assert_at_least(480, 40, 14);
+}
+
+/// The bounds that keep a daemon's journal and overlay bounded (`tighten`)
+/// meet the power losses and restarts: inline reclaims, forced syncs and the
+/// worker's watermark, overlay and interval passes, each with its sync first,
+/// on alternate seeds with sync failures.
+#[tokio::test]
+async fn random_workloads_with_tight_checkpoint_bounds_keep_the_oracle() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    let mut journal = Journal::default();
+    for seed in 0..60u64 {
+        let faults = if seed % 2 == 0 { 0 } else { 150 };
+        journal += sweep_tight(seed, 4, faults).await;
+    }
+    // Measured, from run to run: 628 to 658 rolls, 33 or 34 power losses
+    // and 8 to 12 restarts with a long tail, the longest 6 records; 66 to
+    // 117 inline reclaims and 346 to 394 worker checkpoints (debug and
+    // release builds: the worker's share depends on the build's speed).
+    journal.assert_at_least(450, 20, 4);
+    journal.assert_automatic_checkpoints(40, 250);
+    assert!(
+        journal.longest_tail <= PENDING_RECORDS,
+        "a write left more than {PENDING_RECORDS} records unsynced: {journal:?}"
+    );
+}
+
+/// The process dies inside a request: in a write (a shard's creation, a
+/// slot reservation, a roll, the FUA barrier), a FLUSH or a checkpoint, or in
+/// a pass of the worker, and the cycle ends there.
+#[tokio::test]
+async fn random_workloads_killed_inside_requests_keep_the_oracle() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    let mut journal = Journal::default();
+    for seed in 0..80u64 {
+        journal += sweep_killed(seed, 4, 0).await;
+    }
+    // Measured, from run to run: 110 or 111 kills in a write, 9 to 12 in a
+    // FLUSH, 29 to 31 in a checkpoint and 3 or 4 elsewhere.
+    journal.assert_kills(80, 5, 18);
 }
 
 /// Restart-then-power-loss with no FLUSH in between is the K-01 shape: the
@@ -749,6 +1015,25 @@ async fn phase_r3b_durability_gate_full() {
     // Measured: 6367 rolls, 437 power losses and 210 restarts with a long
     // tail, the longest 63 records.
     journal.assert_at_least(4800, 300, 150);
+    let mut journal = Journal::default();
+    for seed in 0..400u64 {
+        let faults = if seed % 2 == 0 { 0 } else { 150 };
+        journal += sweep_tight(seed, 6, faults).await;
+    }
+    // Measured: 6094 rolls, 286 power losses and 99 restarts with a long
+    // tail, the longest 6 records; 1216 inline reclaims and 3569 worker
+    // checkpoints.
+    journal.assert_at_least(4500, 200, 70);
+    journal.assert_automatic_checkpoints(900, 2700);
+    assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
+    let mut journal = Journal::default();
+    for seed in 0..600u64 {
+        let faults = if seed % 3 == 2 { 150 } else { 0 };
+        journal += sweep_killed(seed, 6, faults).await;
+    }
+    // Measured: 1061 kills in a write, 126 in a FLUSH, 267 in a checkpoint
+    // and 20 elsewhere.
+    journal.assert_kills(800, 90, 200);
 }
 
 /// A failed pre-journal reservation can leave an orphan shard file. Creating
@@ -974,15 +1259,24 @@ fn big_superblock() -> Superblock {
     }
 }
 
-async fn attach_big(backing: &Arc<CrashableBacking>, cache: bool, segment: u64) -> Arc<Engine> {
+async fn attach_big(
+    backing: &Arc<CrashableBacking>,
+    cache: bool,
+    segment: u64,
+    tight: Option<&ManualClock>,
+) -> Arc<Engine> {
     if !backing.exists("superblock.a").unwrap() {
         init::create_volume(backing.as_ref(), big_superblock()).unwrap();
+    }
+    let mut options = cache_options(BIG_UNIT, cache, segment);
+    if let Some(clock) = tight {
+        tighten(&mut options, segment, BIG_UNIT + 8, clock);
     }
     Arc::new(
         Engine::attach(
             backing.process(),
             Arc::new(FakeCryptoProvider::new(BIG_UNIT)),
-            cache_options(BIG_UNIT, cache, segment),
+            options,
         )
         .await
         .unwrap(),
@@ -1079,12 +1373,16 @@ fn count_segments_created(backing: &CrashableBacking) -> Arc<std::sync::atomic::
     created
 }
 
-async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
+/// With `tight`, the bounds of `tighten`, and the barriers that race the
+/// writers let the interval pass now and then.
+async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool, tight: bool) -> Journal {
     let mut rng = StdRng::seed_from_u64(seed ^ 0xC0DE);
     let backing = Arc::new(CrashableBacking::new().with_tearing(256));
     let mut model = ReferenceBlockModel::new(BIG_UNIT as usize, DEVICE_UNITS);
     let segment = segment_for(seed, BIG_UNIT);
-    let mut engine = attach_big(&backing, cache, segment).await;
+    let clock = ManualClock::new();
+    let tight = tight.then_some(&clock);
+    let mut engine = attach_big(&backing, cache, segment, tight).await;
     let mut journal = Journal::default();
 
     for cycle in 0..cycles {
@@ -1119,6 +1417,7 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
                 }
             }
         };
+        let mut explicit_checkpoints = 0;
         for _ in 0..rng.random_range(1..4) {
             tokio::task::yield_now().await;
             apply(&mut model, &mut rx);
@@ -1127,6 +1426,10 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
                 model.flush();
             } else {
                 engine.checkpoint().await.unwrap();
+                explicit_checkpoints += 1;
+            }
+            if tight.is_some() {
+                clock.advance(INTERVAL);
             }
         }
         for task in tasks {
@@ -1140,6 +1443,12 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
             .saturating_sub(1);
         let stats = engine.stats().await;
         let tail = stats.appended_sequence - stats.durable_sequence;
+        journal.inline_reclaims += stats.inline_reclaims_total;
+        journal.worker_checkpoints += stats
+            .checkpoints_total
+            .saturating_sub(explicit_checkpoints + stats.inline_reclaims_total);
+        // The worker must not go on beside the next attach.
+        engine.stop_checkpoint_worker().await;
         drop(engine);
         let power_loss = rng.random_bool(0.7);
         journal.ended(tail, power_loss);
@@ -1149,7 +1458,7 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool) -> Journal {
         } else {
             format!("seed {seed} cycle {cycle} (restart)")
         };
-        engine = attach_big(&backing, cache, segment).await;
+        engine = attach_big(&backing, cache, segment, tight).await;
         let stats = engine.stats().await;
         assert!(
             stats.checkpoint_sequence <= stats.durable_sequence,
@@ -1180,7 +1489,7 @@ async fn concurrent_partial_unit_workloads_survive_power_loss_and_restart() {
     let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = Journal::default();
     for seed in 0..24u64 {
-        journal += concurrent_sweep(seed, 3, false).await;
+        journal += concurrent_sweep(seed, 3, false, false).await;
     }
     // Measured: 1173 rolls and, depending on how the writers and the
     // barriers interleave, 12 to 15 power losses and 2 to 10 restarts with
@@ -1194,14 +1503,39 @@ async fn phase_r3b_concurrent_gate_full() {
     let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = Journal::default();
     for seed in 0..300u64 {
-        journal += concurrent_sweep(seed, 4, false).await;
+        journal += concurrent_sweep(seed, 4, false, false).await;
     }
     for seed in 0..150u64 {
-        journal += concurrent_sweep(seed, 4, true).await;
+        journal += concurrent_sweep(seed, 4, true, false).await;
     }
     // Measured: 29147 rolls, 377 power losses and 134 restarts with a long
     // tail, the longest 43 records; the tails vary from run to run.
     journal.assert_at_least(20000, 250, 80);
+    let mut journal = Journal::default();
+    for seed in 0..150u64 {
+        journal += concurrent_sweep(seed, 4, seed % 2 == 1, true).await;
+    }
+    // Measured: 1517 inline reclaims and 6097 worker checkpoints, the
+    // longest unsynced tail 6 records.
+    journal.assert_automatic_checkpoints(1100, 4500);
+    assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
+}
+
+/// The concurrent writers under the bounds of `tighten`: inline reclaims
+/// queue writers behind the reclaim gate while the worker checkpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_partial_unit_workloads_with_tight_checkpoint_bounds() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    let mut journal = Journal::default();
+    for seed in 0..16u64 {
+        journal += concurrent_sweep(seed, 3, false, true).await;
+    }
+    // Measured, from run to run: 44 to 123 inline reclaims and 474 to 539
+    // worker checkpoints, the longest unsynced tail 5 or 6 records (debug
+    // and release builds: how often a writer reclaims before the worker
+    // does depends on the build's speed).
+    journal.assert_automatic_checkpoints(15, 330);
+    assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,7 +1572,7 @@ async fn concurrent_partial_unit_workloads_with_a_plaintext_cache() {
     let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = Journal::default();
     for seed in 0..12u64 {
-        journal += concurrent_sweep(seed, 3, true).await;
+        journal += concurrent_sweep(seed, 3, true, false).await;
     }
     // Measured: 571 rolls, 8 to 10 power losses and at most one restart
     // with a long tail, the longest 16 to 22 records.
@@ -1368,8 +1702,56 @@ fn dump_state(backing: &CrashableBacking, geometry: &Geometry, unit: u64) -> Str
     out.join("\n")
 }
 
-/// Returns whether the volume could still be attached after the damage.
-async fn damage_sweep(seed: u64, cycles: usize) -> bool {
+/// How much of the media-damage sweeps still checks anything. A seed whose
+/// damaged volume is refused checks nothing from that cycle on, and a unit
+/// that reads EIO checks only that it is not served, so a change that made
+/// recovery refuse many more of these volumes, or answer EIO for many more
+/// units, would leave the oracle green while it checked far less. The tests
+/// that run the committed seeds hold their sweep to floors below what it
+/// measured.
+#[derive(Clone, Copy, Debug, Default)]
+struct DamageCoverage {
+    /// Seeds whose volume attached after every cycle's damage.
+    survived: u64,
+    /// Cycles whose damaged volume attached and had every unit read back.
+    cycles: u64,
+    /// Of those, the cycles that damaged at least one file under `journal/`.
+    journal_cycles: u64,
+    /// Unit reads that returned content, each checked against the oracle.
+    values: u64,
+    /// Unit reads answered with EIO.
+    eio: u64,
+}
+
+impl DamageCoverage {
+    fn assert_at_least(&self, floor: DamageCoverage) {
+        assert!(
+            self.survived >= floor.survived
+                && self.cycles >= floor.cycles
+                && self.journal_cycles >= floor.journal_cycles
+                && self.values >= floor.values
+                && self.eio >= floor.eio,
+            "the media-damage sweep no longer covers what it is meant to: {self:?}; expected at \
+             least {floor:?}"
+        );
+    }
+}
+
+impl std::ops::AddAssign for DamageCoverage {
+    fn add_assign(&mut self, other: Self) {
+        self.survived += other.survived;
+        self.cycles += other.cycles;
+        self.journal_cycles += other.journal_cycles;
+        self.values += other.values;
+        self.eio += other.eio;
+    }
+}
+
+/// Power loss, then damage to one to three files, then attach and read
+/// every unit against the oracle, `cycles` times or until an attach is
+/// refused (which `survived` tells apart).
+async fn damage_sweep(seed: u64, cycles: usize) -> DamageCoverage {
+    let mut coverage = DamageCoverage::default();
     let mut rng = StdRng::seed_from_u64(seed ^ 0xDA3A);
     let backing = Arc::new(CrashableBacking::new().with_tearing(128));
     let geometry = superblock().geometry;
@@ -1447,7 +1829,7 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
 
         engine = match try_attach(&backing).await {
             Ok(engine) => engine,
-            Err(_refused) => return false,
+            Err(_refused) => return coverage,
         };
         let stats = engine.stats().await;
         assert!(
@@ -1459,25 +1841,26 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
         for unit in 0..DEVICE_UNITS {
             match engine.read(off(unit), UNIT as usize).await {
                 Ok(actual) => {
+                    // No exemption for journal damage: the required durable
+                    // proof names the exact end of the acknowledged records,
+                    // so damage inside them refuses attach instead of
+                    // reverting a FLUSH-acknowledged write, and damage to
+                    // the advisory mark, one proof copy or the unproven tail
+                    // must leave every unit an allowed value. (The S-04
+                    // revert this sweep once tolerated predates the proof.)
                     if let Err(violation) = model.crash_adopt(unit, &actual) {
-                        // Documented limitation (S-04): the durable mark is
-                        // a plain write and is usually lost in the crash, so
-                        // damage inside the final segment's synced records
-                        // is truncated as a torn tail and a FLUSH-acknowledged
-                        // write can revert to its previous durable value.
-                        // Only journal damage may explain a violation here.
-                        assert!(
-                            journal_damaged,
+                        panic!(
                             "seed {seed} cycle {cycle}: {violation}\nhistory:\n  {}\nstate:\n{}",
                             log.join("\n  "),
                             dump_state(&backing, &geometry, unit)
                         );
-                        model.crash_adopt_explained(unit, &actual);
                     }
+                    coverage.values += 1;
                 }
                 Err(CoreError::Corrupt(_)) | Err(CoreError::Io(_)) => {
                     // EIO: the unit is not adopted, so the oracle keeps
                     // every value it could hold for later cycles.
+                    coverage.eio += 1;
                 }
                 Err(e) => panic!(
                     "seed {seed} cycle {cycle}: unit {unit}: unexpected error class {e}\n{}",
@@ -1485,8 +1868,11 @@ async fn damage_sweep(seed: u64, cycles: usize) -> bool {
                 ),
             }
         }
+        coverage.cycles += 1;
+        coverage.journal_cycles += u64::from(journal_damaged);
     }
-    true
+    coverage.survived = 1;
+    coverage
 }
 
 #[tokio::test]
@@ -1495,16 +1881,19 @@ async fn media_damage_after_power_loss_never_yields_foreign_data() {
     // serialized against the failpoint-using tests, or a background
     // checkpoint of another test consumes an armed failure.
     let _serial = maki_test_support::failpoints::test_lock();
-    let mut attached = 0;
+    let mut coverage = DamageCoverage::default();
     for seed in 0..80u64 {
-        if damage_sweep(seed, 3).await {
-            attached += 1;
-        }
+        coverage += damage_sweep(seed, 3).await;
     }
-    assert!(
-        attached > 0,
-        "every damaged volume was refused; the sweep proves nothing"
-    );
+    // Measured: 60 of 80 seeds survived, 201 cycles read back (45 of them
+    // after journal damage), 9,373 unit reads checked and 275 EIO.
+    coverage.assert_at_least(DamageCoverage {
+        survived: 48,
+        cycles: 160,
+        journal_cycles: 36,
+        values: 7_500,
+        eio: 220,
+    });
 }
 
 #[tokio::test]
@@ -1514,9 +1903,19 @@ async fn phase_r3b_media_damage_gate_full() {
     // serialized against the failpoint-using tests, or a background
     // checkpoint of another test consumes an armed failure.
     let _serial = maki_test_support::failpoints::test_lock();
+    let mut coverage = DamageCoverage::default();
     for seed in 0..800u64 {
-        damage_sweep(seed, 4).await;
+        coverage += damage_sweep(seed, 4).await;
     }
+    // Measured: 566 of 800 seeds survived, 2,604 cycles read back (511 of
+    // them after journal damage), 121,771 unit reads checked and 3,221 EIO.
+    coverage.assert_at_least(DamageCoverage {
+        survived: 450,
+        cycles: 2_080,
+        journal_cycles: 400,
+        values: 97_000,
+        eio: 2_570,
+    });
 }
 
 /// Minimised from `media_damage_after_power_loss_never_yields_foreign_data`

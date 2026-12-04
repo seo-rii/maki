@@ -458,7 +458,13 @@ all mutation retries preserve their exact operation and session authorization.
 If the preferred frontend fails, the remaining frontends share the original
 overall deadline and a successful alternate becomes the next preferred address.
 Authentication failures, malformed records and predecessor conflicts remain
-terminal: the client returns them without trying another frontend. A
+terminal: the client returns them without trying another frontend. That
+includes the client's own refusal of a frontend's server certificate (one its
+CA bundle does not trust, or one that does not name `server_name`): the
+handshake fails on the client's side, which reports `InvalidData`, so one
+frontend with a wrong or untrusted certificate stops failover, and a running
+remote session stops at its next freshness check, as the frontend's etcd
+client stops at a backend certificate it rejects. A
 stalled former first address therefore consumes time once during
 failover rather than on every later successful call. A local socket error, such
 as the EPERM Linux returns from `connect()` when a firewall drops the
@@ -659,7 +665,10 @@ investigation.
 
 If activation actually succeeded, use exact-current takeover and inspect the
 selected state. This command does not reset it or automatically finish inner
-volume initialization that stopped after outer activation. A creation that
+volume initialization that stopped after outer activation; the daemon and the
+offline commands report such a creation as one that did not complete, and
+the way out is a new authority and an emptied backing root
+([enrollment recovery](rollback-protection.md#resume-interrupted-initial-enrollment)). A creation that
 stopped before it published `rollback.format` claimed nothing and is not
 resumed this way: run `maki volume create` again. See
 [enrollment recovery](rollback-protection.md#resume-interrupted-initial-enrollment)

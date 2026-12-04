@@ -218,6 +218,17 @@ jobs:
         env:
           MAKI_TEST_REQUIRE_NBD: "1"
         run: python3 -B scripts/run_root_tests.py --open-build-tree --workspace --locked
+      # The workspace build unifies maki-nbdkit's dev-dependency
+      # `fake-provider` into the `maki` binary, so the test that `volume
+      # resume-enrollment` refuses a provider this build cannot construct
+      # skips there, and a skip shows as a pass. Built alone, `maki` has the
+      # feature set a release has; the switch fails the test if it would
+      # skip all the same.
+      - name: release feature set CLI tests (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          MAKI_TEST_REQUIRE_RELEASE_FEATURES: "1"
+        run: cargo test --locked -p maki --test remote_admin
       # A separate package invocation avoids workspace dev dependencies
       # supplying tonic's TLS backend and hiding missing production features.
       - name: standalone gRPC TLS provider selection (Linux)
@@ -886,9 +897,11 @@ jobs:
           --test phase12_powerloss
           --test review_r3b_durability
           --test review_trim_power_loss
+          --test review_write_path_cuts
           --test phase5_flow
           --test review_ab_torn_reuse
           --test review_interrupted_volume_create
+          --test review_rollback_power_loss
           --test review_release_overflow_checks
           --test rollback_write_cost
           --test review_endpoint_probes
