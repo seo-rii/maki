@@ -67,12 +67,14 @@ struct Allocator;
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
-// SAFETY: every call delegates to System with the same layout. A watched
-// block is inspected while still live, before it is returned to System, and
-// the callbacks touch only fixed-size thread-local state.
+// SAFETY: every call delegates to System with the same layout. Every
+// allocation is zero-filled, including what `realloc` (the default, through
+// `alloc` and `dealloc`) adds, so every byte of a watched block is
+// initialized, and it is inspected while still live, before it is returned to
+// System. The callbacks touch only fixed-size thread-local state.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
+        let pointer = unsafe { System.alloc_zeroed(layout) };
         track(pointer);
         pointer
     }
@@ -124,6 +126,22 @@ fn assert_erased(watch: &Watch, case: &str) {
          {} bytes: plaintext-derived scan state outside guarded memory",
         watch.unerased, watch.largest_unerased
     );
+}
+
+#[test]
+fn the_observer_inspects_only_bytes_the_program_initialized() {
+    // A block freed while armed is read whole. Bytes the program never
+    // wrote must read as zeros, not as whatever an earlier owner of the
+    // memory left there, or an erased block is reported as unerased.
+    const SIZE: usize = 512;
+    let stale: Vec<u8> = vec![0xAA; SIZE];
+    drop(std::hint::black_box(stale));
+    arm();
+    let unwritten: Vec<u8> = Vec::with_capacity(SIZE);
+    drop(std::hint::black_box(unwritten));
+    let watch = disarm();
+    assert_eq!(watch.allocations, 1, "the block was not watched");
+    assert_erased(&watch, "an unwritten block");
 }
 
 /// A secret allocation bitmap: 0x00/0xFF bytes from a fixed LCG.
