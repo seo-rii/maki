@@ -795,22 +795,3 @@ fn a_stale_verdict_cannot_close_a_new_probe_window() {
     probe.on_success();
     assert_eq!(breaker.state(), CircuitState::Closed);
 }
-
-#[test]
-#[allow(deprecated)]
-fn legacy_verdicts_are_serial_and_bound_to_their_admitted_window() {
-    let clock = Arc::new(ManualClock::new());
-    let breaker = CircuitBreaker::new(breaker_cfg(1), clock.clone());
-    assert!(breaker.allow());
-    assert!(!breaker.allow());
-    breaker.acquire().unwrap().on_failure();
-    clock.advance(Duration::from_secs(1));
-    let probe = breaker.acquire().unwrap();
-    breaker.on_success();
-    assert_eq!(breaker.state(), CircuitState::HalfOpen);
-    assert!(!breaker.allow());
-    probe.on_success();
-    assert!(breaker.allow());
-    breaker.on_failure();
-    assert_eq!(breaker.state(), CircuitState::Open);
-}

@@ -45,7 +45,6 @@ struct Inner {
     generation: u64,
     half_open_inflight: u32,
     half_open_successes: u32,
-    legacy_admission: Option<u64>,
     /// How many times the circuit has opened.
     opened: u64,
 }
@@ -137,7 +136,6 @@ impl CircuitBreaker {
                 generation: 0,
                 half_open_inflight: 0,
                 half_open_successes: 0,
-                legacy_admission: None,
                 opened: 0,
             }),
         }
@@ -175,36 +173,6 @@ impl CircuitBreaker {
             CircuitState::HalfOpen => (inner.half_open_inflight
                 < self.config.half_open_max_requests)
                 .then_some(Duration::ZERO),
-        }
-    }
-
-    /// Compatibility API for a single serial caller. Only one outstanding
-    /// boolean admission can be identified by the argument-free completion
-    /// methods. Callers requiring concurrency or cancellation use `acquire`.
-    #[deprecated(note = "keep the permit from acquire() to report the outcome")]
-    pub fn allow(&self) -> bool {
-        let mut inner = self.inner.lock();
-        if inner.legacy_admission.is_some() || !self.admit(&mut inner) {
-            return false;
-        }
-        inner.legacy_admission = Some(inner.generation);
-        true
-    }
-
-    #[deprecated(note = "report success on the permit returned by acquire()")]
-    pub fn on_success(&self) {
-        self.finish_legacy(Verdict::Success);
-    }
-
-    #[deprecated(note = "report failure on the permit returned by acquire()")]
-    pub fn on_failure(&self) {
-        self.finish_legacy(Verdict::Failure);
-    }
-
-    fn finish_legacy(&self, verdict: Verdict) {
-        let generation = self.inner.lock().legacy_admission.take();
-        if let Some(generation) = generation {
-            self.finish(generation, Some(verdict));
         }
     }
 
