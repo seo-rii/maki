@@ -39,12 +39,10 @@ macro_rules! diagnostic {
     }};
 }
 
+// `startup.rs` uses `diagnostic!`, and a `macro_rules!` macro is in scope
+// only below its definition: this declaration must stay after the macro.
 #[path = "startup.rs"]
 mod startup;
-
-pub(crate) fn effective_nbd_socket(configured: Option<&str>) -> std::io::Result<Option<String>> {
-    startup::effective_nbd_socket(configured)
-}
 
 /// Values from `nbdkit-common.h` / `nbdkit-plugin.h` the shim depends on.
 /// `tests/review_abi.rs` compiles a C probe against the installed header
@@ -153,6 +151,7 @@ unsafe extern "C" fn after_fork() -> c_int {
         let probing = notifier.clone();
         let adapter = NbdAdapter::open_native_config(
             &path,
+            startup::effective_nbd_socket,
             Arc::new(move || recovery.progress()),
             Arc::new(move || probing.probing()),
         )
@@ -677,6 +676,25 @@ pub fn abi_layout() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nbdkit reads the fixed capabilities from the plugin table, so they
+    /// are pinned here, where no nbdkit is needed: writes, FLUSH and native
+    /// WRITE_ZEROES (0 from `can_zero` brings back nbdkit's single
+    /// oversized `pwrite`, R5-036), no rotational hint, and no
+    /// `can_multi_conn` callback, which nbdkit answers as multi-connection
+    /// off.
+    #[test]
+    fn the_fixed_capabilities_are_answered_by_the_plugin_table() {
+        let answer = |callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>| {
+            // SAFETY: these callbacks do not read the handle.
+            unsafe { callback.expect("callback is set")(std::ptr::null_mut()) }
+        };
+        assert_eq!(answer(PLUGIN.can_write), 1);
+        assert_eq!(answer(PLUGIN.can_flush), 1);
+        assert_eq!(answer(PLUGIN.can_zero), 1);
+        assert_eq!(answer(PLUGIN.is_rotational), 0);
+        assert!(PLUGIN.can_multi_conn.is_none());
+    }
 
     #[test]
     fn fua_is_advertised_as_native_not_emulated() {

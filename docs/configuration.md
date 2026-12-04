@@ -569,6 +569,21 @@ so they may carry only `volume_id`, `compatibility_id` and `format_version`
 would describe no item), and the array of `item_fields` objects at
 `items_path`.
 
+Every token of a request pointer names an object member, numeric ones
+included: the request is built from objects, and the only array in it is the
+batch array at `items_path`, one `item_fields` object per item. A request
+field `/requests/0/data` is therefore sent as
+`{"requests": {"0": {"data": ...}}}`, not as an array holding one object, and
+`/-` names a member called `-`. A response pointer instead follows the
+structure the server sends: `/results/0/data` reads the `data` field of
+the first element when `results` is an array, or of the member named `0`
+when `results` is an object. A vendor API that takes its items as an array of
+objects is mapped as a batch: `items_path = "/requests"`, `item_fields`
+mapping `/data` to the `payload` and `/unit` to the `unit_index`, and the
+response's `items_path` and `item_index_path` (the server must echo each unit
+index). Each call then sends an array of those objects, which holds one object
+when the call carries a single unit.
+
 JSON requests default to `Content-Type: application/json`. An explicitly
 configured `Content-Type` overrides that default, including vendor media types;
 header-name matching is case-insensitive. This applies to single-item and batch
@@ -770,6 +785,18 @@ probe times are fixed. A server neither sees nor can refuse TCP probes, and
 the transport sends no HTTP/2 PING frames, which a gRPC server's keepalive
 policy answers with `ENHANCE_YOUR_CALM` when they come more often than it
 allows ([provider error signals](#provider-error-signals)).
+
+A gRPC request the endpoint answers with an error status keeps the
+connection for the next request, whatever the status's class: `Unavailable`
+or `Internal` from a server that sheds load, or an intermediary's 502 or 503
+while a backend restarts. A retryable failure that no answer explains (the
+request's `timeout`, a cancelled request, an HTTP/2 reset, a lost connection)
+gives the connection up, and the next request opens a new one; a connection no
+request has completed on yet is kept until four times `timeout` after its
+attempt started, for a slow handshake. A TLS failure inside a call gives it up
+at once ([provider error signals](#provider-error-signals)). A server that
+wants its clients to move to another backend closes their connections with a
+GOAWAY.
 
 A WebSocket request's `timeout` covers the connection it opens, including the
 time the request waited for the connection. The endpoint's host is resolved;

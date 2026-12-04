@@ -392,28 +392,60 @@ fn repairing_a_missing_copy_syncs_its_name_before_success() {
     );
 }
 
+/// A holds horizon 1, B a valid but older generation (horizon 0): A is the
+/// only copy of the acknowledged horizon, so the advance must write B first
+/// and leave A alone until B holds the new horizon. Each write of the
+/// advance is torn in turn, whichever side it goes to, and power is lost
+/// with the torn prefix kept. A write that repeats a side's bytes (the
+/// preserving rewrite) changes nothing when torn; the first write that
+/// changes A loses horizon 1 when it is torn while B is still stale, so a
+/// store that risked A first fails at that cut.
 #[test]
 fn a_valid_stale_side_is_repaired_before_risking_the_newest_proof() {
-    let (backing, mut proof) = setup();
-    let stale = read(&backing, B);
-    advance(&backing, &mut proof, 1);
-    replace(&backing, B, &stale);
-    proof.durable_sequence = 2;
-    proof.durable_size += 64;
-    backing.set_partial_write_hook(Some(Arc::new(|op| match op {
-        FaultOp::WriteAt { path, .. } if *path == B => {
-            Some((24, io::Error::other("torn stale-side update")))
-        }
-        _ => None,
-    })));
-    assert!(DurableProofStore::advance(&backing, &mut proof).is_err());
-    backing.set_partial_write_hook(None);
-    backing.crash_keep_torn_prefix(B, 24);
+    let mut torn_sides = Vec::new();
+    for cut in 1.. {
+        let (backing, mut proof) = setup();
+        let stale = read(&backing, B);
+        advance(&backing, &mut proof, 1);
+        replace(&backing, B, &stale);
+        // The writer reads the copies as they now are (a caller still
+        // holding B's lost generation is refused before anything is
+        // written).
+        let mut proof = DurableProofStore::load(&backing, UUID).unwrap();
+        assert_eq!(proof.durable_sequence, 1);
+        proof.durable_sequence = 2;
+        proof.durable_size += 64;
+        let torn = Arc::new(std::sync::Mutex::new(None));
+        let seen = AtomicUsize::new(0);
+        let record = torn.clone();
+        backing.set_partial_write_hook(Some(Arc::new(move |op| match op {
+            FaultOp::WriteAt { path, .. } if *path == A || *path == B => {
+                (seen.fetch_add(1, Ordering::SeqCst) + 1 == cut).then(|| {
+                    *record.lock().unwrap() = Some(path.to_string());
+                    (24, io::Error::other("torn proof update"))
+                })
+            }
+            _ => None,
+        })));
+        let result = DurableProofStore::advance(&backing, &mut proof);
+        backing.set_partial_write_hook(None);
+        let Some(path) = torn.lock().unwrap().take() else {
+            result.unwrap();
+            break;
+        };
+        assert!(result.is_err(), "cut {cut}: a torn write was not reported");
+        backing.crash_keep_torn_prefix(&path, 24);
+        let recovered = DurableProofStore::load(&backing, UUID)
+            .unwrap_or_else(|error| panic!("cut {cut} (torn {path}): {error}"));
+        assert!(
+            recovered.durable_sequence >= 1,
+            "cut {cut} (torn {path}): the acknowledged horizon was lost"
+        );
+        torn_sides.push(path);
+    }
     assert!(
-        DurableProofStore::load(&backing, UUID)
-            .unwrap()
-            .durable_sequence
-            >= 1
+        torn_sides.iter().any(|path| path == A) && torn_sides.iter().any(|path| path == B),
+        "the sweep must tear writes to both sides: {torn_sides:?}"
     );
 }
 

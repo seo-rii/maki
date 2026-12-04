@@ -264,7 +264,7 @@ fn response_growth_erases_the_replaced_plaintext_allocation() {
     response
         .try_extend_from_slice(&[FILL; PAYLOAD_LEN])
         .unwrap();
-    append_response_chunk(&mut response, &[FILL], PAYLOAD_LEN + 1).unwrap();
+    append_response_chunk(&mut response, &[FILL], None, PAYLOAD_LEN + 1).unwrap();
     drop(response);
 
     let inspection = finish_inspection();
@@ -278,7 +278,7 @@ fn owned_response_unique_chunk_reuses_its_allocation() {
     begin_inspection();
     let source = vec![FILL; PAYLOAD_LEN];
     let address = source.as_ptr();
-    super::append_owned_response_chunk(&mut out, source.into(), PAYLOAD_LEN).unwrap();
+    super::append_owned_response_chunk(&mut out, source.into(), None, PAYLOAD_LEN).unwrap();
     let adopted = out.expose().as_ptr();
     let capacity = out.capacity();
     drop(out);
@@ -296,7 +296,7 @@ fn owned_response_unique_slice_reuses_and_erases_full_backing() {
     let source = vec![FILL; PAYLOAD_LEN + 1];
     let address = source.as_ptr();
     let chunk = bytes::Bytes::from(source).slice(1..PAYLOAD_LEN);
-    super::append_owned_response_chunk(&mut out, chunk, PAYLOAD_LEN + 1).unwrap();
+    super::append_owned_response_chunk(&mut out, chunk, None, PAYLOAD_LEN + 1).unwrap();
     let adopted = out.expose().as_ptr();
     let capacity = out.capacity();
     assert_eq!(out.expose(), &[FILL; PAYLOAD_LEN - 1]);
@@ -313,7 +313,7 @@ fn owned_response_shared_chunk_preserves_the_surviving_owner() {
     let source = bytes::Bytes::from(vec![FILL; PAYLOAD_LEN]);
     let alias = source.clone();
     let mut out = SecretBuffer::zeroed(0);
-    super::append_owned_response_chunk(&mut out, source, PAYLOAD_LEN).unwrap();
+    super::append_owned_response_chunk(&mut out, source, None, PAYLOAD_LEN).unwrap();
     assert_ne!(out.expose().as_ptr(), alias.as_ptr());
     assert_eq!(out.expose(), alias.as_ref());
     drop(out);
@@ -325,7 +325,7 @@ fn owned_response_rejection_erases_unique_chunk_and_preserves_aggregate() {
     let mut out = SecretBuffer::from_slice(b"kept");
     begin_inspection();
     let chunk = bytes::Bytes::from(vec![FILL; PAYLOAD_LEN]);
-    let error = super::append_owned_response_chunk(&mut out, chunk, PAYLOAD_LEN).unwrap_err();
+    let error = super::append_owned_response_chunk(&mut out, chunk, None, PAYLOAD_LEN).unwrap_err();
     let inspection = finish_inspection();
     assert!(matches!(error, maki_crypto::CryptoError::Contract(_)));
     assert_eq!(out.expose(), b"kept");
@@ -337,7 +337,7 @@ fn owned_response_does_not_retain_capacity_above_body_limit() {
     let mut source = bytes::BytesMut::with_capacity(PAYLOAD_LEN);
     source.extend_from_slice(b"ok");
     let mut out = SecretBuffer::zeroed(0);
-    super::append_owned_response_chunk(&mut out, source.freeze(), 2).unwrap();
+    super::append_owned_response_chunk(&mut out, source.freeze(), None, 2).unwrap();
     assert_eq!(out.expose(), b"ok");
     assert!(out.capacity() <= 2);
 }
@@ -346,10 +346,65 @@ fn owned_response_does_not_retain_capacity_above_body_limit() {
 fn owned_response_later_chunks_keep_order_through_growth() {
     let mut out = SecretBuffer::zeroed(0);
     for chunk in [b"first".as_slice(), b"second", b"third"] {
-        super::append_owned_response_chunk(&mut out, bytes::Bytes::copy_from_slice(chunk), 16)
-            .unwrap();
+        super::append_owned_response_chunk(
+            &mut out,
+            bytes::Bytes::copy_from_slice(chunk),
+            None,
+            16,
+        )
+        .unwrap();
     }
     assert_eq!(out.expose(), b"firstsecondthird");
+}
+
+/// A body whose length was declared, and checked against the limit, is
+/// received into one guarded allocation of exactly that length: no chunk
+/// after the first reallocates, copies or re-erases what came before.
+#[test]
+fn owned_response_with_a_declared_length_is_received_into_one_allocation() {
+    const CHUNK: usize = 16;
+    const DECLARED: usize = CHUNK * 16;
+    let body: Vec<u8> = (0..DECLARED).map(|byte| byte as u8).collect();
+    let mut out = SecretBuffer::zeroed(0);
+    let mut address = None;
+    for (position, chunk) in body.chunks(CHUNK).enumerate() {
+        super::append_owned_response_chunk(
+            &mut out,
+            bytes::Bytes::copy_from_slice(chunk),
+            Some(DECLARED),
+            DECLARED * 4,
+        )
+        .unwrap();
+        assert_eq!(
+            out.capacity(),
+            DECLARED,
+            "capacity after chunk {position} is not the declared length"
+        );
+        let now = out.expose().as_ptr();
+        assert_eq!(
+            *address.get_or_insert(now),
+            now,
+            "chunk {position} moved the response to a new allocation"
+        );
+    }
+    assert_eq!(out.expose(), body.as_slice());
+}
+
+/// A declared body that arrives as one unique chunk is still adopted
+/// without a copy.
+#[test]
+fn owned_response_whole_declared_body_in_one_chunk_is_adopted() {
+    let mut out = SecretBuffer::zeroed(0);
+    let source = vec![FILL; PAYLOAD_LEN];
+    let address = source.as_ptr();
+    super::append_owned_response_chunk(&mut out, source.into(), Some(PAYLOAD_LEN), PAYLOAD_LEN)
+        .unwrap();
+    assert_eq!(
+        out.expose().as_ptr(),
+        address,
+        "unique whole body was copied"
+    );
+    assert_eq!(out.expose(), &[FILL; PAYLOAD_LEN]);
 }
 
 #[test]
@@ -360,7 +415,7 @@ fn response_owner_is_page_lock_capable_before_plaintext_is_written() {
     let before = page_lock_failures();
     let mut response = SecretBuffer::with_capacity(PAYLOAD_LEN).unwrap();
     assert!(response.is_page_locked() || page_lock_failures() > before);
-    append_response_chunk(&mut response, &[FILL; PAYLOAD_LEN], PAYLOAD_LEN).unwrap();
+    append_response_chunk(&mut response, &[FILL; PAYLOAD_LEN], None, PAYLOAD_LEN).unwrap();
     assert_eq!(response.expose(), &[FILL; PAYLOAD_LEN]);
     super::response::check_json_page_locks();
     let before = page_lock_failures();

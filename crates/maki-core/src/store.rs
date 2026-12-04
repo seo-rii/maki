@@ -843,8 +843,10 @@ impl SlotStore {
             // older generation, which does not list the newest slots: audit
             // the shard's headers and repair the map in memory (persisted
             // by the next allocation persist). Healthy shards (both copies
-            // valid) skip this.
-            if valid_copies < 2 {
+            // valid) skip this, and so does a shard proven never written:
+            // the scan above found no written byte in any slot header below
+            // the end of its file, and an all-zero header lists no unit.
+            if valid_copies < 2 && !never_written {
                 let found = probe_shard(&geometry, &mut shard, shard_idx, in_device, progress)?;
                 if found > 0 {
                     tracing::warn!(
@@ -1634,6 +1636,44 @@ impl SlotStore {
             progress();
         }
         Ok(())
+    }
+
+    /// Publish the allocation and discard metadata of applied records, given
+    /// as `(unit, is_discard)` in sequence order, before the caller stores
+    /// the checkpoint state that covers them. Shared by the checkpoint and
+    /// by recovery's replay, the one place their order is kept: every write
+    /// is marked allocated (which also creates its shard), then each unit's
+    /// discard bit is set, the discard maps are stored, and the allocation
+    /// maps and the shard catalog are stored last. Both complete discard
+    /// copies and their directory entries are durable before the caller may
+    /// store the state and only then punch a slot (R5-008); an adopted
+    /// shard's map is stored before any catalog commit (K-03). Without
+    /// discard support every record counts as a write. With no records it
+    /// persists whatever the store repaired at open.
+    pub(crate) fn publish_metadata<I>(
+        &mut self,
+        records: I,
+        progress: &crate::recovery::RecoveryProgress<'_>,
+    ) -> Result<(), CoreError>
+    where
+        I: IntoIterator<Item = (u64, bool)>,
+        I::IntoIter: Clone,
+    {
+        let records = records.into_iter();
+        for (unit, is_discard) in records.clone() {
+            if !self.discard_enabled || !is_discard {
+                self.mark_allocated(unit)?;
+                progress();
+            }
+        }
+        if self.discard_enabled {
+            for (unit, is_discard) in records {
+                self.set_discarded(unit, is_discard)?;
+                progress();
+            }
+            self.persist_discards_with_progress(progress)?;
+        }
+        self.persist_allocations_with_progress(progress)
     }
 
     pub(crate) fn set_discarded(&mut self, unit: u64, discarded: bool) -> Result<(), CoreError> {

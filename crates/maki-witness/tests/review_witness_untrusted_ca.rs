@@ -236,9 +236,9 @@ impl ClientCertVerifier for Misbehaving {
 
 fn counted(handler: Arc<Handler>, calls: &Arc<AtomicUsize>) -> Arc<Handler> {
     let calls = calls.clone();
-    Arc::new(move |role, request| {
+    Arc::new(move |role, request, deadline| {
         calls.fetch_add(1, Ordering::SeqCst);
-        handler(role, request)
+        handler(role, request, deadline)
     })
 }
 

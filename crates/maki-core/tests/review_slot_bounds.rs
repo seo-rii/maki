@@ -215,16 +215,17 @@ fn ciphertext_and_sequence_reads_reject_out_of_range_units() {
         // Create the final shard too, so the partial-shard case checks the
         // out-of-device tail of an existing file.
         store.reserve_slot(units - 1).unwrap();
+        for unit in [units, u64::MAX] {
+            assert!(matches!(
+                store.slot_sequence(unit),
+                Err(CoreError::Corrupt(_))
+            ));
+        }
         drop(store);
         let volume = Volume::recover(backing, VolumeOptions::default()).unwrap();
         assert_eq!(volume.read_ct(units - 1).unwrap(), None);
-        assert_eq!(volume.current_sequence(units - 1).unwrap(), None);
         for unit in [units, u64::MAX] {
             assert!(matches!(volume.read_ct(unit), Err(CoreError::Corrupt(_))));
-            assert!(matches!(
-                volume.current_sequence(unit),
-                Err(CoreError::Corrupt(_))
-            ));
         }
     }
 }

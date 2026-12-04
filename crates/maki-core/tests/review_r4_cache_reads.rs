@@ -266,7 +266,7 @@ async fn payload_damage_under_a_valid_header_is_served_from_cache_until_eviction
         data(0x33),
         "the cached, previously verified plaintext of the same version is served"
     );
-    assert!(engine.resize_cache(0), "cache is enabled");
+    assert!(engine.configure_cache(Some(0), None), "cache is enabled");
     let result = engine.read(off(3), UNIT as usize).await;
     assert!(
         matches!(result, Err(CoreError::Corrupt(_))),
@@ -381,7 +381,7 @@ async fn cache_smaller_than_a_unit_skips_the_extra_header_probe() {
     engine.write(off(3), &data(0x33), true).await.unwrap();
     engine.checkpoint().await.unwrap();
     for limit in [0, u64::from(UNIT) - 1] {
-        assert!(engine.resize_cache(limit));
+        assert!(engine.configure_cache(Some(limit), None));
         let before = backing.read_bytes();
         assert_eq!(
             engine.read(off(3), UNIT as usize).await.unwrap(),

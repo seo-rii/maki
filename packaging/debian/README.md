@@ -135,6 +135,16 @@ warning and keeps only the static `Depends`; it exists for the contract tests'
 header-only ELF stubs and must not be used for a package that will be
 installed.
 
+The builder copies the release binaries byte for byte; it strips nothing and
+builds no `-dbgsym` package. Their debug information is what the committed
+release profile emits: line tables only (`debug = "line-tables-only"` in the
+workspace `Cargo.toml`), which keeps backtraces symbolised with file and line
+but carries no type or variable information for a debugger. Full debug info
+made each package about 95 MB; a build for field debugging can set
+`CARGO_PROFILE_RELEASE_DEBUG=full`, which the
+[release preparation](../../docs/releasing.md#prepare-and-inspect) command
+refuses, so such a build is never a candidate.
+
 ## Removal and upgrade behaviour
 
 `prerm` refuses `remove` while any volume is attached: a trusted attachment

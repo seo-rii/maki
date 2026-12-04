@@ -129,7 +129,7 @@ impl Authority {
             let release_fault = release_fault.clone();
             let (state, actions, stop) = (state.clone(), actions.clone(), stop.clone());
             move || {
-                let handler = move |role, value: &[u8]| {
+                let handler = move |role, value: &[u8], _| {
                     let request: Request =
                         serde_json::from_slice(value).map_err(std::io::Error::other)?;
                     actions.lock().unwrap().push(action_name(&request.action));

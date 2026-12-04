@@ -5,6 +5,11 @@
 //! crates; a checked overflow in the nbdkit plugin becomes EIO for that
 //! request at the callback's panic boundary instead of a wrapped offset.
 //! Third-party dependencies keep the release arithmetic their upstreams ship.
+//!
+//! The same profile builds the packaged binaries, which both packages carry
+//! byte for byte, unstripped: it emits line tables only (symbolised
+//! backtraces with file and line), not full debug info, which made each
+//! package about 95 MB.
 
 use std::panic;
 use std::path::Path;
@@ -56,6 +61,45 @@ fn the_release_profile_checks_integer_overflow_in_workspace_crates() {
                 header, "profile.release.package.\"*\"",
                 "[{header}] turns overflow checks off for workspace code"
             );
+        }
+    }
+}
+
+#[test]
+fn the_release_profile_emits_line_tables_only() {
+    let sections = workspace_profile_sections();
+    let release = sections
+        .iter()
+        .find(|(header, _)| header == "profile.release")
+        .expect("the workspace manifest defines [profile.release]");
+    assert!(
+        release
+            .1
+            .iter()
+            .any(|line| line == "debug = \"line-tables-only\""),
+        "[profile.release] must set debug = \"line-tables-only\": {:?}",
+        release.1
+    );
+    // No release-derived profile or package override may bring full debug
+    // info back into the packaged binaries.
+    for (header, lines) in &sections {
+        if !header.starts_with("profile.release") && !header.starts_with("profile.bench") {
+            continue;
+        }
+        for line in lines {
+            if let Some(value) = line.strip_prefix("debug = ") {
+                assert!(
+                    matches!(
+                        value,
+                        "\"line-tables-only\""
+                            | "\"line-directives-only\""
+                            | "false"
+                            | "0"
+                            | "\"none\""
+                    ),
+                    "[{header}] sets {line}: the packaged binaries would carry full debug info"
+                );
+            }
         }
     }
 }

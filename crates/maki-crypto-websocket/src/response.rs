@@ -31,7 +31,12 @@ impl Frame {
     // the caller, rather than retaining both representations in the reader.
     /// Keep at most `items` response items; later ones are only counted.
     pub(super) fn parse(self, items: usize) -> serde_json::Result<Value> {
-        let text = std::str::from_utf8(self.expose()).expect("WebSocket text is UTF-8");
+        // The one UTF-8 check after tungstenite's: the reader parses text
+        // frames only, so it never fails there, but it refuses rather than
+        // panics should another payload reach it.
+        let text = std::str::from_utf8(self.expose()).map_err(|_| {
+            <serde_json::Error as serde::de::Error>::custom("response frame is not UTF-8")
+        })?;
         parse(text, items)
     }
 }
@@ -51,12 +56,13 @@ fn own_frame(bytes: Bytes) -> Frame {
     Frame(buffer)
 }
 
-pub(super) fn own_message(message: Message) -> Option<Frame> {
-    // into_data selects the same payload as into_text, including Close reasons,
-    // but lets us guard Binary/Ping/Pong bytes before UTF-8 rejection frees them.
-    let frame = own_frame(message.into_data());
-    std::str::from_utf8(frame.expose()).ok()?;
-    Some(frame)
+pub(super) fn own_message(message: Message) -> Frame {
+    // into_data selects the same payload as into_text, including Close
+    // reasons, and guards every kind of payload before it is dropped. It does
+    // not scan the bytes: the reader decides by the message's kind, parses
+    // text frames only, whose UTF-8 tungstenite has already validated, and
+    // refuses every other data frame whatever its bytes.
+    own_frame(message.into_data())
 }
 
 pub(super) struct SecretString(SecretBuffer);

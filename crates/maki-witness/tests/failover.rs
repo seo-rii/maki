@@ -102,7 +102,7 @@ impl Fixture {
     }
 }
 fn handler(store: Arc<Mutex<StateStore>>, calls: Arc<AtomicUsize>) -> Arc<Handler> {
-    Arc::new(move |role, value| {
+    Arc::new(move |role, value, _| {
         calls.fetch_add(1, Ordering::SeqCst);
         let request: Request = serde_json::from_slice(value).map_err(io::Error::other)?;
         let record = store.lock().unwrap().handle(role, &request)?;
@@ -211,12 +211,12 @@ fn failed_preferred_frontend_returns_to_recovered_peer_and_updates_hint() {
     let right_calls = Arc::new(AtomicUsize::new(0));
     let health_handler = |live: Arc<AtomicBool>, calls: Arc<AtomicUsize>| -> Arc<Handler> {
         let success = handler(store.clone(), calls.clone());
-        Arc::new(move |role, request| {
+        Arc::new(move |role, request, deadline| {
             if !live.load(Ordering::SeqCst) {
                 calls.fetch_add(1, Ordering::SeqCst);
                 return Err(io::Error::other("frontend temporarily unavailable"));
             }
-            success(role, request)
+            success(role, request, deadline)
         })
     };
     let left = f.service(health_handler(left_live.clone(), left_calls.clone()));
@@ -246,7 +246,7 @@ fn lost_durable_mutation_result_retries_identical_operation_on_other_frontend() 
     let calls = Arc::new(AtomicUsize::new(0));
     let first = f.service({
         let store = store.clone();
-        Arc::new(move |role, value| {
+        Arc::new(move |role, value, _| {
             let request: Request = serde_json::from_slice(value).map_err(io::Error::other)?;
             store.lock().unwrap().handle(role, &request)?;
             Err(io::Error::new(
@@ -310,7 +310,7 @@ fn a_different_authority_identity_is_terminal_and_never_retried() {
 fn permission_and_comparison_errors_are_terminal() {
     for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::WouldBlock] {
         let f = Fixture::new();
-        let denied = f.service(Arc::new(move |_, _| {
+        let denied = f.service(Arc::new(move |_, _, _| {
             Err(io::Error::new(kind, "terminal error"))
         }));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -338,7 +338,7 @@ fn terminal_error_on_preferred_frontend_does_not_retry_a_former_peer() {
         let left_calls = Arc::new(AtomicUsize::new(0));
         let left = f.service({
             let calls = left_calls.clone();
-            Arc::new(move |_, _| {
+            Arc::new(move |_, _, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Err(io::Error::other("temporary transport failure"))
             })
@@ -347,11 +347,11 @@ fn terminal_error_on_preferred_frontend_does_not_retry_a_former_peer() {
         let right = f.service({
             let denied = denied.clone();
             let success = handler(public, Arc::new(AtomicUsize::new(0)));
-            Arc::new(move |role, request| {
+            Arc::new(move |role, request, deadline| {
                 if denied.load(Ordering::SeqCst) {
                     Err(io::Error::new(kind, "terminal error"))
                 } else {
-                    success(role, request)
+                    success(role, request, deadline)
                 }
             })
         });

@@ -603,22 +603,6 @@ impl Volume {
         Ok(())
     }
 
-    /// The write sequence of a unit's current version without reading its
-    /// payload (overlay first, then the slot header); `None` = unwritten
-    /// zeros. Under the same volume lock this equals the sequence `read_ct`
-    /// would return, so a plaintext-cache entry keyed by it is current
-    /// (R4-006).
-    pub fn current_sequence(&self, unit: u64) -> Result<Option<u64>, CoreError> {
-        self.check_freshness()?;
-        if let Some(v) = self.overlay.get(unit) {
-            if self.supports_discard() && v.ciphertext.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(v.sequence));
-        }
-        self.store.slot_sequence(unit)
-    }
-
     /// Under one volume read guard, an absent shard with no overlay record is
     /// a known hole. Materialized shards still need their normal slot checks.
     pub(crate) fn is_unmaterialized(&self, unit: u64) -> bool {
@@ -764,8 +748,7 @@ impl Volume {
             // persist metadata the store repaired at open (an adopted shard
             // or an allocation map rebuilt from slot headers).
             if self.store.has_pending_repairs() {
-                self.store.persist_discards()?;
-                self.store.persist_allocations()?;
+                self.store.publish_metadata([], &|| {})?;
             }
             // Segments the checkpoint already covers can still be on disk:
             // their deletion failed (state was stored first) or was lost in
@@ -792,21 +775,15 @@ impl Volume {
             self.sanitize();
             return Ok(base_checkpoint);
         }
-        // 3. update + sync allocation metadata
-        for (unit, version) in &items {
-            if !allow_discard || !version.ciphertext.is_empty() {
-                self.store.mark_allocated(*unit)?;
-            }
-        }
-        if allow_discard {
-            for (unit, version) in &items {
-                self.store
-                    .set_discarded(*unit, version.ciphertext.is_empty())?;
-            }
-            // Both complete logical copies and their directory entries must
-            // be durable before a slot reservation can be physically removed.
-            self.store.persist_discards()?;
-        }
+        // 3. update + sync allocation and discard metadata: both complete
+        //    discard copies and their directory entries are durable before
+        //    the state store below, and a slot is punched only after it.
+        self.store.publish_metadata(
+            items
+                .iter()
+                .map(|(unit, version)| (*unit, version.ciphertext.is_empty())),
+            &|| {},
+        )?;
         // Slots this checkpoint retires, punched only once its state is
         // durable: until then recovery replays from the older checkpoint and
         // may rewrite an older durable write of the unit into its slot
@@ -826,7 +803,6 @@ impl Volume {
         } else {
             Vec::new()
         };
-        self.store.persist_allocations()?;
         // 4. sync checkpoint metadata (in-memory state only advances after
         //    the durable store succeeds)
         fp("checkpoint.state_store")?;

@@ -301,7 +301,6 @@ fn main() -> ExitCode {
     let config = creation.config();
     // Validate the workload before creating or recovering any backing state.
     let io_size = options.io_size;
-    let maximum_io = config.nbd.maximum_io.0;
     let working_set_bytes = options.working_set.unwrap_or_else(|| {
         let slots = config
             .volume
@@ -384,19 +383,14 @@ fn main() -> ExitCode {
             }
         },
     };
-    let slots = engine.size() / io_size as u64;
-    // Recovered volumes keep their on-disk geometry even when a copied
-    // configuration describes a larger new volume. Recheck before any I/O.
-    let actual_block = engine.geometry().device_block_size as usize;
-    if slots == 0 || io_size as u64 > maximum_io || !io_size.is_multiple_of(actual_block) {
-        diagnostic!(
-            "error: io-size {io_size} does not fit the attached volume: size {}, block {}, maximum I/O {}",
-            engine.size(),
-            actual_block,
-            maximum_io
-        );
-        return ExitCode::from(2);
-    }
+    // Attach refuses a volume whose stored geometry differs from the
+    // configuration in any field, so the workload validated against the
+    // configuration above also fits the attached volume.
+    debug_assert_eq!(engine.size(), config.volume.max_virtual_size.0);
+    debug_assert_eq!(
+        engine.geometry().device_block_size,
+        config.volume.device_block_size
+    );
     let result: Result<Report, String> = runtime.block_on(async {
         let measured = workload::run(engine, &options, working_set_bytes).await?;
         // Each recorded read has already passed the workload's comparison.

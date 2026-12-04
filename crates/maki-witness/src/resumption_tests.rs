@@ -79,7 +79,7 @@ impl Witness {
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let handler: Arc<Handler> = Arc::new(|_, _| Ok(serde_json::Value::from("answer")));
+        let handler: Arc<Handler> = Arc::new(|_, _, _| Ok(serde_json::Value::from("answer")));
         std::thread::spawn(move || server.serve(listener, handler));
         let client = Client::with_tls(
             ClientOptions {

@@ -43,8 +43,8 @@ impl Default for ControlLimits {
     }
 }
 
-/// Runs at most one mutating verb at a time; a concurrent `checkpoint` or
-/// `reload` is refused with a `busy` error rather than queued.
+/// Runs at most one mutating verb at a time; a concurrent `checkpoint`,
+/// `reload` or `drain` is refused with a `busy` error rather than queued.
 pub struct SerializedBackend {
     inner: Arc<dyn ControlBackend>,
     gate: Semaphore,

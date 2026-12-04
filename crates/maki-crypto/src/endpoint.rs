@@ -982,6 +982,14 @@ impl EndpointSet {
         &self,
         deadline: Option<Duration>,
     ) -> Result<&CryptoCapabilities, CryptoError> {
+        // A frozen contract is answered at once: racing it against a timer
+        // only allocates and registers one. With no time left the operation
+        // still expires here.
+        if let Some(caps) = self.caps.get() {
+            if deadline.is_none_or(|deadline| self.clock.now() < deadline) {
+                return Ok(caps);
+            }
+        }
         match self.until_deadline(deadline, self.common_caps()).await {
             Ok(caps) => caps,
             Err(Expired) => Err(self.expire(None)),
