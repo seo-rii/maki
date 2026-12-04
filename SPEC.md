@@ -2910,7 +2910,14 @@ and would take another VG's mapping over. Detach and recovery MUST deactivate
 the VG within the same scope, as the trusted record holds it: its candidate
 devices and, where the record names it, its VG UUID. Growth MUST extend the LV
 within the recorded candidate devices, after the live check that the mapping
-is the recorded one; `lvextend` cannot select a VG by UUID. These commands
+is the recorded one. `lvextend` cannot select a VG by UUID, and the VG and LV
+UUIDs it works with are those of the metadata the device serves, which the
+daemon chooses; LVM reloads the mapping it finds under those UUIDs, which can
+be a host LV's. Where the record names its VG UUID, growth therefore MUST
+change only the metadata with `lvextend` (`--driverloaded n`), reload the
+mapping only with a command selected by the recorded VG UUID
+(`lvchange --refresh --select vg_uuid=`), and refuse to grow the filesystem
+unless the mapping then has the target size. These commands
 MUST NOT resolve the VG name over the host's own LVM device scan, where
 another disk's VG can carry the same name. For the production profile, the
 root-owned attachment configuration MUST also provide the complete PV UUID set,

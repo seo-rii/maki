@@ -1149,6 +1149,23 @@ cloned image) is therefore never extended or deactivated, and because
 `--devices` replaces the host's own LVM device scan, a devices file or filter
 that leaves `/dev/nbd*` out does not stop detach or grow either.
 
+The VG and LV UUIDs `lvextend` works with are still those of the metadata the
+NBD device serves, which the daemon and its crypto provider choose, and LVM
+suspends and reloads the mapping it finds under those UUIDs: metadata naming
+a host LV's UUIDs would have it suspend that LV, the root LV for example, with
+a table of the daemon's choosing. Where the record names the VG UUID (a
+mapping proof, an activation intent or `[lvm_identity]` pins), grow therefore
+runs `lvextend --driverloaded n`, which changes the metadata on the recorded
+PVs and no mapping, and then reloads the LV with
+`lvchange --devices <recorded> --refresh --select vg_uuid=<recorded> <vg>/<lv>`.
+Metadata that does not carry the recorded VG UUID selects nothing, and grow
+then fails before `xfs_growfs` because the LV is still smaller than the
+target, and keeps the record. The refresh also runs after a failed
+`lvextend`: a retry finds the metadata already at the target, which LVM
+refuses to extend to again, and the refresh gives the mapping that size. A
+record from before proofs and intents without pins still runs one
+`lvextend` that reloads the mapping itself.
+
 For a record with a mapping proof, or one from before proofs and intents, the
 deactivation also names the VG: when LVM cannot read it, as after the daemon
 stopped serving, the command fails instead of succeeding without effect, and
