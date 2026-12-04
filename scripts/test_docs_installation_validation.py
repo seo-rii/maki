@@ -18,12 +18,27 @@ GUIDE = ROOT / "docs/getting-started/installation-debian.md"
 
 # A fenced code block of any language, also indented under a list item or
 # inside a block quote: (info string, content).
-FENCE = re.compile(r"^[ \t>]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t>]*\1[ \t]*$", re.M | re.S)
+FENCE = re.compile(r"^[ \t>]*(`{3,}|~{3,})(.*)$")
 SHELL = {"bash", "sh", "shell", "console"}
 
 
 def fenced_blocks(text):
-    return [(info.strip(), content) for _, info, content in FENCE.findall(text)]
+    blocks = []
+    opening = None
+    for line in text.splitlines(keepends=True):
+        fence = FENCE.match(line)
+        if opening is None:
+            if fence:
+                opening, info = fence.groups()
+                content = []
+        elif fence and fence[1].startswith(opening) and not fence[2].strip():
+            blocks.append((info.strip(), "".join(content)))
+            opening = None
+        else:
+            content.append(line)
+    if opening is not None:
+        blocks.append((info.strip(), "".join(content)))
+    return blocks
 
 
 class NoNbdClient(unittest.TestCase):
@@ -40,7 +55,7 @@ class NoNbdClient(unittest.TestCase):
         # Indented under a list item, in another language or in a block
         # quote, a step is still checked.
         text = ("1. Install:\n\n   ```console\n   $ apt install nbd-client\n   ```\n\n"
-                "> ~~~sh\n> dpkg-buildpackage\n> ~~~\n\n```\nplain\n```\n")
+                "> ~~~sh\n> dpkg-buildpackage\n> ~~~~\n\n```\nplain\n")
         self.assertEqual(fenced_blocks(text), [("console", "   $ apt install nbd-client\n"),
                                                ("sh", "> dpkg-buildpackage\n"), ("", "plain\n")])
 
