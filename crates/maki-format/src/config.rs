@@ -1118,6 +1118,12 @@ impl VolumeConfig {
     /// `crypto.max_operation_time` under `availability_policy = "stall"`:
     /// only `bounded-error` applies it.
     ///
+    /// A `bounded-error` `max_operation_time` not longer than the active
+    /// transport's `timeout` (twice it for a retry-safe WebSocket provider)
+    /// with two or more endpoints: a call to an endpoint that never answers
+    /// is abandoned at the deadline before its transport fails it, so the
+    /// endpoint is never charged a failure or failed over from.
+    ///
     /// A remote transport `timeout` above [`LONG_TRANSPORT_TIMEOUT`], or a
     /// remote provider's `crypto.batch.max_wait` above [`LONG_BATCH_WAIT`]:
     /// durations are not bounded above, and such a value is more likely a
@@ -1161,6 +1167,9 @@ impl VolumeConfig {
                  availability_policy = \"bounded-error\" to apply it"
                     .to_string(),
             );
+        }
+        if let Some(warning) = self.unfailed_deadline_warning() {
+            warnings.push(warning);
         }
         let (section, timeout) = match &self.crypto.provider[..] {
             "remote-http" => ("http", self.crypto.http.as_ref().and_then(|t| t.timeout)),
@@ -1244,6 +1253,59 @@ impl VolumeConfig {
             }
         }
         warnings
+    }
+
+    /// The warning for a `bounded-error` `max_operation_time` that is not
+    /// longer than the time the active transport takes to fail a call that
+    /// is never answered, when the transport lists two or more endpoints.
+    /// The dispatcher abandons a call in flight at the deadline without a
+    /// verdict, so only the transport's own timeout charges a silent
+    /// endpoint a failure and fails the operation over to a peer.
+    fn unfailed_deadline_warning(&self) -> Option<String> {
+        let crypto = &self.crypto;
+        if crypto.availability_policy != AvailabilityPolicy::BoundedError {
+            return None;
+        }
+        let max = crypto.max_operation_time?.0;
+        let (section, endpoints, timeout) = match &crypto.provider[..] {
+            "remote-http" => crypto
+                .http
+                .as_ref()
+                .map(|s| ("http", s.endpoint.len(), s.timeout))?,
+            "remote-websocket" => crypto
+                .websocket
+                .as_ref()
+                .map(|s| ("websocket", s.endpoint.len(), s.timeout))?,
+            "remote-grpc" => crypto
+                .grpc
+                .as_ref()
+                .map(|s| ("grpc", s.endpoint.len(), s.timeout))?,
+            _ => return None,
+        };
+        if endpoints < 2 {
+            return None;
+        }
+        let timeout = timeout.map_or(DEFAULT_REMOTE_TIMEOUT, |t| t.0);
+        // A retry-safe WebSocket call whose reused connection is lost is
+        // sent once more on a new connection, with a timeout of its own.
+        let (named, bound) = if section == "websocket" && crypto.capabilities.retry_safe {
+            (
+                "twice [crypto.websocket] timeout".to_string(),
+                timeout.saturating_mul(2),
+            )
+        } else {
+            (format!("[crypto.{section}] timeout"), timeout)
+        };
+        (max <= bound).then(|| {
+            format!(
+                "[crypto] max_operation_time is {max:?}, not longer than {named} ({bound:?}): \
+                 under availability_policy = \"bounded-error\" a call to an endpoint that never \
+                 answers is abandoned at the deadline before the transport fails it, so the \
+                 endpoint is charged no failure, its circuit breaker never opens and later \
+                 operations keep being sent to it instead of failing over to another endpoint; \
+                 set max_operation_time above {bound:?}"
+            )
+        })
     }
 
     /// The batch size the provider can actually take. A `remote-http`

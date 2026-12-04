@@ -870,9 +870,20 @@ progress (one batch of items with its retries and failovers; a call sent as
 several RPC batches reports only the current one), with that error's class, or
 `operation deadline exceeded` when no endpoint failed that batch; either way
 it counts once in `maki_crypto_deadline_exceeded_total`. A shared RPC
-remains active while it still has a live caller. Under `stall`, the default,
-`max_operation_time` is not applied: provider calls are retried without a
-deadline, and a configuration that sets it draws a warning that says so.
+remains active while it still has a live caller. An RPC still in flight at
+the deadline is abandoned without a verdict: it charges its endpoint no
+failure, and only the transport's own `timeout` turns an endpoint that never
+answers into a circuit-breaker failure and a failover. So with two or more
+endpoints, set `max_operation_time` above the transport `timeout` (above twice
+it for a `retry_safe` WebSocket provider, whose call may be sent once more on
+a new connection with a timeout of its own), with room for the batch wait and
+the queueing the deadline also covers; at or below it, an endpoint that stops
+answering fails every operation sent to it at the deadline, its breaker stays
+closed and it keeps being chosen while a healthy peer sits idle. Such a
+configuration is accepted with a warning that names both values. Under
+`stall`, the default, `max_operation_time` is not applied: provider calls are
+retried without a deadline, and a configuration that sets it draws a warning
+that says so.
 Endpoints that could not be cross-validated at attach
 (unreachable at the time) are quarantined and start serving only after the
 cross-endpoint check succeeds against a validated endpoint. Each endpoint, a
@@ -1735,7 +1746,7 @@ described at the top of this guide.
 | `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
 | `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
 | `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |
-| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning |
+| `max_operation_time` | duration | unset | Required, and positive, with `bounded-error`; under `stall` it is not applied, and setting it draws a warning. With `bounded-error` and two or more endpoints, not longer than the transport `timeout` (twice it for a `retry_safe` WebSocket provider) draws a warning: an endpoint that never answers is then never failed over from |
 | `key` | credential reference | unset | The local providers' key, required by them ([credentials](#credentials-and-secrets)); its `name` is fixed at creation |
 | `capabilities` | table | required | |
 | `http` | table | unset | Required by `remote-http` |

@@ -169,3 +169,109 @@ fn a_batch_wait_above_a_second_is_reported_for_remote_providers() {
     );
     assert_eq!(local.warnings(), Vec::<String>::new());
 }
+
+/// The warning for a `bounded-error` deadline that a call of the active
+/// transport's endpoints is abandoned at before its transport fails it.
+fn deadline_warning(max: &str, bound: &str, timeout: &str) -> String {
+    let max = max.parse::<MakiDuration>().unwrap().0;
+    let bound = bound.parse::<MakiDuration>().unwrap().0;
+    format!(
+        "[crypto] max_operation_time is {max:?}, not longer than {timeout} ({bound:?}): under \
+         availability_policy = \"bounded-error\" a call to an endpoint that never answers is \
+         abandoned at the deadline before the transport fails it, so the endpoint is charged no \
+         failure, its circuit breaker never opens and later operations keep being sent to it \
+         instead of failing over to another endpoint; set max_operation_time above {bound:?}"
+    )
+}
+
+/// A `bounded-error` configuration of `provider` with two endpoints,
+/// `max_operation_time` and the transport `timeout` (the default when
+/// empty).
+fn two_endpoints(provider: &str, max: &str, timeout: &str, retry_safe: bool) -> VolumeConfig {
+    let (section, second) = match provider {
+        "remote-http" => ("http", "https://crypto-b.internal"),
+        "remote-websocket" => ("websocket", "wss://crypto-b.internal"),
+        _ => ("grpc", "https://crypto-b.internal"),
+    };
+    let mut config = config(
+        provider,
+        &format!("availability_policy = \"bounded-error\"\nmax_operation_time = \"{max}\""),
+        &format!("[[crypto.{section}.endpoint]]\nname = \"b\"\nurl = \"{second}\"\n"),
+    );
+    let timeout = (!timeout.is_empty()).then(|| timeout.parse::<MakiDuration>().unwrap());
+    match section {
+        "http" => config.crypto.http.as_mut().unwrap().timeout = timeout,
+        "websocket" => config.crypto.websocket.as_mut().unwrap().timeout = timeout,
+        _ => config.crypto.grpc.as_mut().unwrap().timeout = timeout,
+    }
+    config.crypto.capabilities.retry_safe = retry_safe;
+    config.validate().unwrap();
+    config
+}
+
+#[test]
+fn a_deadline_that_never_lets_the_transport_fail_an_unanswered_call_is_reported() {
+    for (provider, section) in [
+        ("remote-http", "http"),
+        ("remote-websocket", "websocket"),
+        ("remote-grpc", "grpc"),
+    ] {
+        let named = format!("[crypto.{section}] timeout");
+        for (max, timeout, bound) in [
+            ("10s", "", "10s"),
+            ("5s", "", "10s"),
+            ("2s", "2s", "2s"),
+            ("500ms", "2s", "2s"),
+        ] {
+            assert_eq!(
+                two_endpoints(provider, max, timeout, false).warnings(),
+                [deadline_warning(max, bound, &named)],
+                "{provider}: max {max}, timeout {timeout:?}"
+            );
+        }
+        for (max, timeout) in [("10001ms", ""), ("11s", ""), ("3s", "2s"), ("30s", "")] {
+            assert_eq!(
+                two_endpoints(provider, max, timeout, false).warnings(),
+                Vec::<String>::new(),
+                "{provider}: max {max}, timeout {timeout:?}"
+            );
+        }
+    }
+    // A retry-safe WebSocket call that loses a reused connection is sent
+    // once more on a new one, with a timeout of its own.
+    let twice = "twice [crypto.websocket] timeout";
+    for (max, timeout, bound) in [("20s", "", "20s"), ("15s", "", "20s"), ("4s", "2s", "4s")] {
+        assert_eq!(
+            two_endpoints("remote-websocket", max, timeout, true).warnings(),
+            [deadline_warning(max, bound, twice)],
+            "max {max}, timeout {timeout:?}"
+        );
+    }
+    for (max, timeout) in [("21s", ""), ("5s", "2s")] {
+        assert_eq!(
+            two_endpoints("remote-websocket", max, timeout, true).warnings(),
+            Vec::<String>::new(),
+            "max {max}, timeout {timeout:?}"
+        );
+    }
+    // The HTTP and gRPC transports never resend a call themselves.
+    for provider in ["remote-http", "remote-grpc"] {
+        assert_eq!(
+            two_endpoints(provider, "11s", "", true).warnings(),
+            Vec::<String>::new(),
+            "{provider}"
+        );
+    }
+}
+
+#[test]
+fn a_short_deadline_with_one_endpoint_has_nothing_to_fail_over_to() {
+    for provider in &PROVIDERS[1..] {
+        let config = config(
+            provider,
+            "availability_policy = \"bounded-error\"\nmax_operation_time = \"1s\"",
+            "",
+        );
+        assert_eq!(config.warnings(), Vec::<String>::new(), "{provider}");
+    }
+}
