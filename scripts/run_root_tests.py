@@ -78,6 +78,9 @@ ROOT_TARGETS = (
     # continued or refused by the daemon user's creation (re-executed as uid
     # 65534).
     "crates/maki-backing/tests/review_root_staged_marker.rs",
+    # The explanation a refused start as uid 65534 gives (the helper the
+    # targets above start their commands as that user with).
+    "crates/maki-backing/tests/review_other_user_spawn.rs",
     # A private mount namespace (and a cgroup for the memory budget), a
     # read-only bind mount, the immutable flag.
     "bins/maki-check/tests/review_read_only_backing.rs",

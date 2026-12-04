@@ -1,16 +1,19 @@
 """Project links remain checked without rewriting preserved crate documents."""
 
 import codecs
+import contextlib
 import hashlib
+import io
 import os
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.check_docs_links import block_lines, broken_links, private_evidence, table_cells
+from scripts.check_docs_links import block_lines, broken_links, main, private_evidence, table_cells
 
 
 class ShippedDocumentationTables(unittest.TestCase):
@@ -144,7 +147,8 @@ class DocumentationLinks(unittest.TestCase):
         self.write("docs/start.md", "[example](../examples/data) [anchor](../examples/guide.md#known)\n")
         self.write("examples/data", "data")
         self.write("examples/guide.md", "# Known\n[missing](absent.md)\n")
-        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "fixture")
         expected = ["examples/guide.md:2: absent.md"]
         self.assertEqual(broken_links(self.root), expected)
         git("sparse-checkout", "set", "docs")
@@ -164,7 +168,7 @@ class DocumentationLinks(unittest.TestCase):
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "add", "--all"], check=True)
         subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "fixture"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
         expected = ["vendor/hyper/README.md:1: alias", "vendor/hyper/README.md:1: escape/missing"]
         self.assertEqual(broken_links(self.root), expected)
         subprocess.run([*git, "sparse-checkout", "set", "docs"], check=True)
@@ -174,7 +178,7 @@ class DocumentationLinks(unittest.TestCase):
         self.write("docs/index.md", "[component](../modules/component) [directory](../modules/component/)\n")
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                        "commit", "-qm", "fixture"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
         oid = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{oid},modules/component"], check=True)
         self.assertEqual(broken_links(self.root), ["docs/index.md:1: ../modules/component",
@@ -410,7 +414,7 @@ class DocumentationLinks(unittest.TestCase):
         git = ["git", "-C", self.root]
         subprocess.run([*git, "add", "manual"], check=True)
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "tracked directory alias"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "tracked directory alias"], check=True)
         with tempfile.TemporaryDirectory() as temp:
             clone = Path(temp) / "clone"
             subprocess.run(["git", "clone", "--quiet", self.root, clone], check=True)
@@ -536,7 +540,7 @@ class DocumentationLinks(unittest.TestCase):
         (self.root / "component").mkdir()
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "fixture commit"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture commit"], check=True)
         oid = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{oid},component"], check=True)
         self.assertEqual(broken_links(self.root), [])
@@ -553,7 +557,7 @@ class DocumentationLinks(unittest.TestCase):
         git = ["git", "-C", str(self.root)]
         subprocess.run([*git, "add", "--all"], check=True)
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "fixture links"], check=True)
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture links"], check=True)
         with tempfile.TemporaryDirectory() as directory:
             clone = Path(directory) / "clone"
             subprocess.run(["git", "clone", "--quiet", str(self.root), str(clone)], check=True)
@@ -1235,6 +1239,67 @@ class DocumentationReferenceLinks(unittest.TestCase):
         self.assertEqual(broken_links(self.root), [
             "vendor/hyper/README.md:5: guide.md#nope (missing anchor)",
         ])
+
+
+class ExitStatus(unittest.TestCase):
+    """CI gates on the command's exit status, which only a failure can prove."""
+
+    SCRIPT = Path(__file__).resolve().parent / "check_docs_links.py"
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve()
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+
+    def write(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", name], check=True)
+
+    def run_main(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = main(["check_docs_links.py", *argv])
+        return status, output.getvalue()
+
+    def test_a_clean_tree_exits_zero(self):
+        self.write("README.md", "[guide](docs/guide.md#guide)\n")
+        self.write("docs/guide.md", "# Guide\n")
+        status, output = self.run_main(str(self.root))
+        self.assertEqual(status, 0, output)
+        self.assertIn("all checked Markdown links and anchors are valid", output)
+
+    def test_a_broken_link_exits_one_and_is_named(self):
+        self.write("README.md", "[guide](docs/missing.md)\n")
+        status, output = self.run_main(str(self.root))
+        self.assertEqual(status, 1, output)
+        self.assertIn("broken link: README.md:1: docs/missing.md\n", output)
+        self.assertIn("1 broken Markdown link(s)", output)
+
+    def test_a_private_evidence_path_exits_one_and_is_named(self):
+        self.write("docs/guide.md", "# Guide\n\nThe run at `/home/someone/logs/run/` passed.\n")
+        status, output = self.run_main(str(self.root))
+        self.assertEqual(status, 1, output)
+        self.assertIn("private evidence: docs/guide.md:3: a private evidence path belongs in a dated record",
+                      output)
+        self.assertIn("1 private evidence path(s) outside dated records", output)
+
+    def test_without_an_argument_the_working_directory_is_checked(self):
+        self.write("README.md", "[guide](docs/missing.md)\n")
+        with contextlib.chdir(self.root):
+            status, output = self.run_main()
+        self.assertEqual(status, 1, output)
+        self.assertIn("broken link: README.md:1: docs/missing.md\n", output)
+
+    def test_the_command_reports_a_failure_in_its_exit_status(self):
+        # As CI runs it: the exit status is main's, not the interpreter's.
+        self.write("README.md", "[guide](docs/missing.md)\n")
+        result = subprocess.run([sys.executable, "-B", str(self.SCRIPT)], cwd=self.root,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("broken link: README.md:1: docs/missing.md", result.stdout)
 
 
 if __name__ == "__main__":

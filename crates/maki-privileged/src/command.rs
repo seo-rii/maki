@@ -130,6 +130,14 @@ impl Drop for Recording {
     }
 }
 
+/// What [`capture`] reports when the cleanup of a failed command's process
+/// group gave up before the group was gone: a member that SIGKILL does not
+/// end (a task in an uninterruptible wait, such as `mount` or `vgchange`
+/// blocked on an NBD device nobody serves) or one another process has not
+/// reaped yet. The command may still take effect after this result.
+pub(super) const CLEANUP_UNFINISHED: &str =
+    "external command failed; process-group cleanup did not finish within its deadline";
+
 pub(super) fn capture(command: &mut Command, mut policy: Policy) -> io::Result<Output> {
     #[cfg(test)]
     if RECORDED
@@ -192,9 +200,7 @@ pub(super) fn capture(command: &mut Command, mut policy: Policy) -> io::Result<O
         }
         result => {
             if !terminate_group(&child, policy) {
-                return Err(io::Error::other(
-                    "external command failed; process-group cleanup did not finish within its deadline",
-                ));
+                return Err(io::Error::other(CLEANUP_UNFINISHED));
             }
             result
         }

@@ -593,7 +593,11 @@ fn lost() -> CryptoError {
 
 /// An endpoint whose key canary check refuses the attach is named in the
 /// refusal, which keeps its class: with several endpoints the operator must
-/// know which one holds another key.
+/// know which one holds another key. On a new volume the canary that it
+/// could not decrypt was established moments earlier, in the same attach,
+/// by the first endpoint in configuration order, and stays: the refusal
+/// says so, or an operator whose first endpoint is the misconfigured one is
+/// steered to the endpoint that holds the right key.
 #[tokio::test(start_paused = true)]
 async fn a_key_canary_refusal_names_the_endpoint() {
     let volume = fixture(true);
@@ -612,6 +616,40 @@ async fn a_key_canary_refusal_names_the_endpoint() {
     );
     assert_eq!(
         message,
+        "key canary verification failed: endpoint \"ep1\": integrity failure: authentication \
+         failed (the key canary was established in this attach by endpoint \"ep0\", which \
+         bound the volume to that endpoint's key and stays bound; if \"ep0\" holds the wrong \
+         key, delete and recreate the volume) — attach refused"
+    );
+    let root = volume.directory.path().join("volume");
+    assert!(root.join(maki_format::layout::KEY_CANARY_A).exists());
+}
+
+/// A canary that an earlier attach established is only verified: a refusal
+/// names the endpoint that cannot decrypt it, and no endpoint as the one
+/// that bound the key.
+#[tokio::test(start_paused = true)]
+async fn a_key_canary_refusal_of_an_earlier_canary_names_no_establishing_endpoint() {
+    let volume = fixture(true);
+    dispatch_endpoint_set(
+        &volume.config,
+        names(vec![picky(None)]),
+        None,
+        None,
+        system_clock(),
+    )
+    .await
+    .unwrap();
+    let endpoints = names(vec![
+        picky(None),
+        picky(Some((Refuse::Canary, another_key))),
+    ]);
+    let error = dispatch_endpoint_set(&volume.config, endpoints, None, None, system_clock())
+        .await
+        .err()
+        .expect("an endpoint with another key refuses the attach");
+    assert_eq!(
+        error.to_string(),
         "key canary verification failed: endpoint \"ep1\": integrity failure: authentication \
          failed — attach refused"
     );

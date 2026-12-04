@@ -103,6 +103,10 @@ pub const TARGETS: &[Target] = &[
         entry: Some(websocket_response),
     },
     Target {
+        name: "websocket_frames",
+        entry: Some(websocket_frames),
+    },
+    Target {
         name: "grpc_response",
         entry: Some(grpc_response),
     },
@@ -404,6 +408,16 @@ pub fn http_response(data: &[u8]) -> bool {
 /// results.
 pub fn websocket_response(data: &[u8]) -> bool {
     maki_crypto_websocket::fuzzing::message(data)
+}
+
+/// The WebSocket provider's reading of a connection's bytes: the vendored
+/// tungstenite's frame codec, with the provider's limits, in reads of the
+/// size and readiness the input selects, and every message it delivers
+/// through the connection reader (`maki_crypto_websocket::fuzzing::stream`,
+/// which describes the input). An input is accepted when the reader reads a
+/// response.
+pub fn websocket_frames(data: &[u8]) -> bool {
+    maki_crypto_websocket::fuzzing::stream(data)
 }
 
 /// The gRPC provider's reading of a response's initial headers, of its body

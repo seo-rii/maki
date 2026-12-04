@@ -943,10 +943,18 @@ def workflow_jobs():
     return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", section))
 
 
+def workflow_values(body, indent, key):
+    """Scalar values at this mapping depth, including quoted YAML keys."""
+    margin = ' ' * indent
+    return re.findall(rf"""(?m)^{margin}(?:{key}|'{key}'|"{key}")[ \t]*:[ \t]*(.*)$""", body)
+
+
 def step_condition(body):
-    """A step's `if:` expression, or None."""
-    match = re.search(r"(?m)^        if: (.+)$", body)
-    return match.group(1) if match else None
+    """A step's condition, or None."""
+    conditions = workflow_values(body, 8, "if")
+    if len(conditions) > 1:
+        raise ValueError("duplicate step condition")
+    return conditions[0] if conditions else None
 
 
 class RunLimits(unittest.TestCase):
@@ -1035,6 +1043,206 @@ class RunLimits(unittest.TestCase):
                 self.assertEqual(set(packages[1::2]), shipped)
                 self.assertEqual(len(packages), 2 * len(shipped))
                 self.assertNotIn("fuzz", run)
+
+
+# Every step of every ci.yml job, in order, with its `if:` exactly (None: it
+# runs unless a step before it failed). A step's condition is part of the
+# gate: `${{ !cancelled() && false }}`, or a plain `false` left from
+# debugging, skips the step and leaves the job green. A step added, moved,
+# removed or conditioned differently is a change to this table.
+ALWAYS, NOT_CANCELLED = "always()", "${{ !cancelled() }}"
+LINUX, NOT_CANCELLED_LINUX = "runner.os == 'Linux'", "${{ !cancelled() && runner.os == 'Linux' }}"
+AFTER_QUICKSTART = "${{ !cancelled() && steps.quickstart.outcome == 'success' }}"
+SETUP = [("actions/checkout", None), ("dtolnay/rust-toolchain", None),
+         ("Swatinem/rust-cache", None)]
+PACKAGE_STEPS = [("build dependencies", None), ("actions/checkout", None),
+                 ("root in the runner-owned workspace", None), ("dtolnay/rust-toolchain", None),
+                 ("Swatinem/rust-cache", None), ("packaged binaries", None),
+                 ("guest package", None), ("actions/upload-artifact", None)]
+STEP_CONDITIONS = {
+    "dependency-audit": SETUP + [
+        ("install pinned RustSec auditor (Linux)", LINUX),
+        ("RustSec dependency audit (Linux)", LINUX),
+    ],
+    "systemd-lifecycle": SETUP + [
+        ("fixture contracts", None),
+        ("build the actual recovery hook", None),
+        ("packaged systemd lifecycle", None),
+        ("collect private fixture results", ALWAYS),
+        ("actions/upload-artifact", ALWAYS),
+    ],
+    "pr": SETUP + [
+        ("fmt (Linux)", LINUX),
+        ("clippy", NOT_CANCELLED),
+        ("shipped feature set clippy (release)", NOT_CANCELLED),
+        ("native NBD test tools (Linux)", NOT_CANCELLED_LINUX),
+        ("actions/setup-python", NOT_CANCELLED),
+        ("workspace tests", NOT_CANCELLED),
+        ("load the NBD kernel module (Linux)", NOT_CANCELLED_LINUX),
+        ("root-only tests (Linux)", NOT_CANCELLED_LINUX),
+        ("standalone gRPC TLS provider selection (Linux)", NOT_CANCELLED_LINUX),
+        ("pinned plaintext-erasure dependency contract (Linux)", NOT_CANCELLED_LINUX),
+        ("parser erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
+        ("TLS erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
+        ("transport framing erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
+        ("fault campaign oracles (Linux)", NOT_CANCELLED_LINUX),
+        ("Debian package contract (Linux)", NOT_CANCELLED_LINUX),
+        ("RPM package contract (Linux)", NOT_CANCELLED_LINUX),
+        ("release candidate preparation contract (Linux)", NOT_CANCELLED_LINUX),
+        ("documentation links (Linux)", NOT_CANCELLED_LINUX),
+        ("frozen golden vectors unchanged (Linux)", NOT_CANCELLED_LINUX),
+        ("script tests that need root (Linux)", NOT_CANCELLED_LINUX),
+        (BYTECODE_STEP, NOT_CANCELLED_LINUX),
+    ],
+    "latest-stable": SETUP + [
+        ("native NBD test tools (Linux)", LINUX),
+        ("fmt (Linux)", LINUX),
+        ("clippy", NOT_CANCELLED),
+        ("shipped feature set clippy (release)", NOT_CANCELLED),
+        ("actions/setup-python", NOT_CANCELLED),
+        ("workspace tests", NOT_CANCELLED),
+    ],
+    "rhel9": [
+        ("build and test dependencies", None),
+        ("actions/checkout", None),
+        ("root in the runner-owned workspace", None),
+        ("dtolnay/rust-toolchain", None),
+        ("Swatinem/rust-cache", None),
+        ("actions/download-artifact", None),
+        ("nbdkit ABI against the EL9 header", None),
+        ("helper, attach and plugin suites", None),
+        ("RPM package contract", None),
+        ("install and remove the RPM", None),
+    ],
+    "kernel-lifecycle": SETUP + [
+        ("runner host", None),
+        ("load the NBD module", None),
+        (KERNEL_RUNNER_STEP, None),
+        ("packaged binaries", NOT_CANCELLED),
+        (QUICKSTART_STEP, NOT_CANCELLED),
+        (STOPPED_STEP, AFTER_QUICKSTART),
+        (TOGETHER_STEP, AFTER_QUICKSTART),
+        ("diagnostics on failure", "${{ failure() || cancelled() }}"),
+        ("collect logs", ALWAYS),
+        ("actions/upload-artifact", ALWAYS),
+    ],
+    "debian12-package": PACKAGE_STEPS,
+    "el9-package": PACKAGE_STEPS,
+    # They call booted-guest.yml (BootedHostJobs).
+    "debian12-guest": [],
+    "el9-guest": [],
+    "nightly-gates": SETUP + [
+        ("phase gates (release)", None),
+        (PLUGIN_STEP, NOT_CANCELLED),
+        (FAKE_STEP, NOT_CANCELLED),
+    ],
+    "fuzz": SETUP + [
+        ("install pinned cargo-fuzz", None),
+        ("build every fuzz target", None),
+        (FUZZ_STEP, None),
+        ("actions/upload-artifact", "failure()"),
+    ],
+    "big-endian-seeds": SETUP + [
+        ("s390x cross compiler and qemu-user", None),
+        ("the target is big-endian", None),
+        ("replay every committed seed on s390x", None),
+    ],
+    "etcd-qualification": SETUP + [
+        ("install verified etcd and matching etcdctl", None),
+        ("build witness frontend from the checked out revision", None),
+        ("real three-member quorum and frontend qualification", None),
+    ],
+}
+# The jobs that run only where a job-level `if:` lets them
+# (test_integration_gate_opt_in_requires_a_same_repository_pull_request), and
+# the jobs that wait for another.
+OPT_IN_JOBS = ("nightly-gates", "fuzz", "etcd-qualification")
+JOB_NEEDS = {"rhel9": "el9-package", "debian12-guest": "debian12-package",
+             "el9-guest": "el9-package"}
+
+
+class StepConditions(unittest.TestCase):
+    """No job or step of ci.yml is skipped or made non-fatal by a condition
+    nobody reviewed: each step runs under exactly the condition the table
+    names, only the opt-in jobs have a job-level `if:`, and nothing may
+    continue on an error."""
+
+    def test_every_step_runs_under_exactly_its_condition(self):
+        found = workflow_jobs()
+        self.assertEqual(sorted(found), sorted(STEP_CONDITIONS))
+        for job, body in found.items():
+            with self.subTest(job=job):
+                code = "".join(line for line in body.splitlines(keepends=True)
+                               if not line.lstrip().startswith("#"))
+                listed = steps(body)
+                # Every step starts with its name or its action, or the
+                # table could not tell it from the step before it.
+                self.assertEqual(len(re.findall(r"(?m)^      - ", code)), len(listed))
+                self.assertEqual([(name, step_condition(step)) for name, step in listed],
+                                 STEP_CONDITIONS[job])
+
+    def test_only_the_opt_in_jobs_have_a_condition_and_only_the_named_jobs_wait(self):
+        for job, body in workflow_jobs().items():
+            with self.subTest(job=job):
+                conditions = workflow_values(body, 4, "if")
+                self.assertEqual(len(conditions), int(job in OPT_IN_JOBS))
+                self.assertEqual(workflow_values(body, 4, "needs"),
+                                 [JOB_NEEDS[job]] if job in JOB_NEEDS else [])
+
+    def test_no_job_or_step_continues_on_an_error(self):
+        for workflow in (WORKFLOW, WORKFLOW.parent / "booted-guest.yml"):
+            with self.subTest(workflow=workflow.name):
+                self.assertNotIn("continue-on-error", workflow.read_text())
+
+
+class SystemdLifecycleJob(unittest.TestCase):
+    """The packaged units' failed-start hook against a real systemd on every
+    change: the hook built from the commit, run by the fixture as root on a
+    disposable runner VM."""
+
+    def setUp(self):
+        self.job = workflow_jobs().get("systemd-lifecycle")
+        self.assertIsNotNone(self.job, "ci.yml has no systemd-lifecycle job")
+        self.steps = steps(self.job)
+        self.names = [name for name, _ in self.steps]
+
+    def step(self, name):
+        self.assertIn(name, self.names)
+        return dict(self.steps)[name]
+
+    def test_runs_on_every_change_on_a_runner_vm(self):
+        # systemd as PID 1: not a container.
+        self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + self.job)
+        self.assertNotIn("container:", self.job)
+        self.assertRegex(self.job, r"(?m)^    timeout-minutes: \d+$")
+        self.assertNotRegex(self.job, r"(?m)^    (?:if|needs|continue-on-error|strategy):")
+        self.assertNotIn("continue-on-error", self.job)
+
+    def test_the_fixture_runs_the_hook_built_from_the_commit_as_root(self):
+        self.assertEqual(self.step("fixture contracts").strip(),
+                         "run: python3 -B -m unittest scripts.test_systemd_lifecycle_validation -v")
+        self.assertEqual(self.step("build the actual recovery hook").strip(),
+                         "run: cargo build --locked -p maki-attach")
+        lifecycle = self.step("packaged systemd lifecycle")
+        self.assertIsNone(step_condition(lifecycle))
+        command = shlex.split(step_script("packaged systemd lifecycle").replace("\\\n", " "))
+        self.assertEqual(command[:3], ["sudo", "python3", "-B"])
+        self.assertEqual(command[3:5], ["scripts/systemd-lifecycle-validation.py",
+                                        "--disposable-host"])
+        self.assertEqual(command[command.index("--helper-binary") + 1],
+                         "$PWD/target/debug/maki-attach")
+        self.assertLess(self.names.index("build the actual recovery hook"),
+                        self.names.index("packaged systemd lifecycle"))
+
+    def test_the_results_are_kept_also_after_a_failure(self):
+        output = "$RUNNER_TEMP/maki-systemd-fixture"
+        command = shlex.split(step_script("packaged systemd lifecycle").replace("\\\n", " "))
+        self.assertEqual(command[command.index("--output") + 1], output)
+        self.assertIn(f'sudo test -d "{output}"', self.step("collect private fixture results"))
+        upload = self.step("actions/upload-artifact")
+        self.assertIn("path: ${{ runner.temp }}/maki-systemd-fixture.tar.gz\n", upload)
+        self.assertEqual(self.names[-2:], ["collect private fixture results",
+                                           "actions/upload-artifact"])
 
 
 class KernelLifecycleJob(unittest.TestCase):

@@ -1182,33 +1182,83 @@ fn identity_error(message: impl Into<String>) -> ExecError {
     }
 }
 
-/// Run detach's or recovery's VG deactivation, or grow's `lvextend`, for
-/// `record`'s attachment, addressed by the record's VG and LV names within
-/// the devices and VG UUID attach activated it with. By name alone, LVM
-/// resolves the VG over whatever its own scan admits: another disk's VG of
-/// the same name (a second disk, a cloned image) when the host's scan
-/// leaves the NBD devices out or the daemon serves no reads, or a refusal
-/// for the duplicate name when it sees both.
+/// Run detach's or recovery's VG deactivation for `record`'s attachment,
+/// addressed by the record's VG name within the devices and VG UUID attach
+/// activated it with. By name alone, LVM resolves the VG over whatever its
+/// own scan admits: another disk's VG of the same name (a second disk, a
+/// cloned image) when the host's scan leaves the NBD devices out or the
+/// daemon serves no reads, or a refusal for the duplicate name when it sees
+/// both. Grow's commands are [`extend_recorded_lv`]'s.
 fn run_recorded_lvm(
     system: &mut impl System,
     step: &PlannedStep,
     record: &BoundDeviceRecord,
 ) -> Result<(), ExecError> {
     let scope = lvm_preflight::recorded_scope(record)?;
-    let identity = &record.attachment;
     let command = match step {
         PlannedStep::LvmDeactivate { .. } => {
-            lvm_preflight::recorded_deactivation_command(&scope, &identity.vg_name)
+            lvm_preflight::recorded_deactivation_command(&scope, &record.attachment.vg_name)
         }
-        PlannedStep::LvExtend { target_bytes, .. } => lvm_preflight::recorded_extend_command(
-            &scope,
-            &identity.vg_name,
-            &identity.lv_name,
-            *target_bytes,
-        ),
         _ => return Err(identity_error("not an LVM step of the recorded attachment")),
     };
     system.run_scoped_lvm(step, command)
+}
+
+/// Extend `record`'s LV to at least `target_bytes`, within the recorded
+/// devices as [`run_recorded_lvm`] addresses the VG, and require its
+/// mapping to have that size afterwards.
+///
+/// The metadata the device serves is the daemon's to choose, and LVM
+/// reloads the mapping it finds under the device-mapper uuid that metadata
+/// names, which can be a host LV's. For a record that names its VG UUID,
+/// the metadata change therefore reaches no mapping, and the reload is
+/// selected by the recorded VG UUID
+/// ([`lvm_preflight::recorded_growth_commands`]). The reload also runs
+/// after a failed `lvextend`: a retry finds the metadata at the target an
+/// earlier attempt wrote before it was cut, and LVM refuses to extend an LV
+/// to the size it already has. A selection that matches nothing succeeds
+/// without effect, so the mapping's size is what proves the reload.
+fn extend_recorded_lv(
+    system: &mut impl System,
+    step: &PlannedStep,
+    record: &BoundDeviceRecord,
+    target_bytes: u64,
+) -> Result<(), ExecError> {
+    let scope = lvm_preflight::recorded_scope(record)?;
+    let identity = &record.attachment;
+    let (extend, refresh) = lvm_preflight::recorded_growth_commands(
+        &scope,
+        &identity.vg_name,
+        &identity.lv_name,
+        target_bytes,
+    );
+    let Some(refresh) = refresh else {
+        return system.run_scoped_lvm(step, extend);
+    };
+    let extended = system.run_scoped_lvm(step, extend);
+    verify_live_attachment(record, system)?;
+    let refreshed = system.run_scoped_lvm(step, refresh);
+    if refreshed.is_ok() && system.lv_size(&identity.vg_name, &identity.lv_name)? >= target_bytes {
+        if let Err(error) = extended {
+            tracing::warn!(
+                "maki-attach: lvextend failed ({error}), but the reloaded mapping has the target \
+                 size: the metadata already had it"
+            );
+        }
+        return Ok(());
+    }
+    extended.and(refreshed)?;
+    Err(identity_error(format!(
+        "{vg}/{lv} on {device} is still smaller than {target_bytes} bytes after lvextend and \
+         lvchange --refresh: the LVM metadata on the device does not carry the recorded VG UUID \
+         {uuid} with an LV of that size, so its mapping was not reloaded to it. Refusing to \
+         grow the filesystem; the attach record is kept. The volume's LVM metadata is not what \
+         attach verified: detach the volume and check it before attaching it again",
+        vg = identity.vg_name,
+        lv = identity.lv_name,
+        device = record.device,
+        uuid = scope.vg_uuid().unwrap_or_default(),
+    )))
 }
 
 /// System interactions are isolated so tests exercise the same ordering,
@@ -1301,8 +1351,8 @@ trait System: Clock {
     fn allocate_excluding(&mut self, reserved: &BTreeSet<String>) -> Result<String, ExecError>;
     fn backend(&self, device: &str) -> io::Result<Option<String>>;
     fn detach_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation>;
-    /// Run `command`, the LVM command of `step` that [`run_recorded_lvm`]
-    /// built from the record.
+    /// Run `command`, an LVM command of `step` that [`run_recorded_lvm`] or
+    /// [`extend_recorded_lv`] built from the record.
     fn run_scoped_lvm(
         &mut self,
         step: &PlannedStep,
@@ -2514,7 +2564,7 @@ fn grow(plan: &Plan, state: &TrustedState, system: &mut impl System) -> Result<(
                     continue;
                 }
                 verify_live_attachment(&record, system)?;
-                run_recorded_lvm(system, step, &record)?;
+                extend_recorded_lv(system, step, &record, *target_bytes)?;
             }
             other => system.run_step(other, None)?,
         }

@@ -87,20 +87,18 @@ python3 -B -m unittest scripts.test_debian_package -v
 
 The builder reads the ELF header of every release file and refuses to
 package it unless its machine, class and byte order match the requested
-`--architecture` (`amd64`, `arm64`, `i386`, `armhf`, `armel`, `ppc64el`,
-`s390x`, `riscv64`, `mips64el`, `loong64`), the plugin is a shared object
-and the binaries are executables. A wrong artifact used to produce a
-"valid" package for the wrong CPU (R4-007).
+`--architecture` (`amd64`, `arm64`, `ppc64el`, `s390x`, `riscv64`,
+`mips64el`, `loong64`), the plugin is a shared object and the binaries are
+executables. A wrong artifact used to produce a "valid" package for the
+wrong CPU (R4-007).
+
+Maki builds for 64-bit targets only: a 32-bit glibc target's `off_t`
+cannot address a volume file past 2 GiB, and `maki-backing` and
+`maki-privileged` refuse such a target at compile time. The builder refuses
+Debian's 32-bit architectures (`i386`, `armhf`, `armel`) with that reason.
 
 Every file must carry the generic System V or GNU/Linux ELF OS ABI. A FreeBSD
 executable can otherwise have the same CPU, word size, and byte order as Linux.
-
-For `armel` and `armhf`, the builder also requires EABI version 5 and checks
-the ARM floating-point procedure-call flags in every artifact. `armhf`
-requires the hard-float flag; `armel` accepts the soft-float flag or the
-implicit base standard when neither flag is set. Conflicting flags are
-rejected. These meanings follow the
-[AAELF32 header contract](https://github.com/ARM-software/abi-aa/blob/main/aaelf32/aaelf32.rst#elf-header).
 
 For Debian `riscv64` and `loong64`, all artifacts must declare the LP64D (double-float)
 calling convention in their ELF flags.

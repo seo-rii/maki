@@ -27,6 +27,10 @@ supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
 [backing]
 root = "/unused-name-rule"
+# No free-space reserves: the test is not about admission, and the
+# defaults (5 GiB together) fail it on a small temporary filesystem.
+checkpoint_reserve_bytes = "0B"
+journal_emergency_reserve_bytes = "0B"
 "#
     ))
     .unwrap()

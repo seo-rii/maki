@@ -16,6 +16,13 @@
 // write fails (a closed pipe, a full disk). Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+// Volume files are addressed with 64-bit offsets throughout. A 32-bit glibc
+// target's `off_t` (and the plain `open`, `fallocate` and `stat` calls that
+// take it) cannot address a file past 2 GiB, so Maki is built and packaged
+// for 64-bit targets only.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("Maki supports 64-bit targets only: volume files need a 64-bit off_t");
+
 pub mod configured;
 pub mod file;
 #[cfg(feature = "fuzzing")]

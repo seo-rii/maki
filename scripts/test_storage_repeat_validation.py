@@ -279,7 +279,8 @@ class BackgroundStorageTests(unittest.TestCase):
         (repo / "suite-link").symlink_to("suite")
         (repo / "expected").write_bytes(b"published fixture")
         git("add", ".")
-        git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "-qm", "fixture")
+        git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "fixture")
         (repo / ".git/info/attributes").write_text("suite export-subst\nexpected export-ignore\n")
         (repo / "local").write_text("untracked")
         (repo / "expected").write_text("local edit")

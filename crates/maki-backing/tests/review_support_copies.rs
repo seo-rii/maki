@@ -7,6 +7,7 @@ const KNOWN: &[(&str, usize)] = &[
     ("support/short_dir.rs", 4),
     ("support/shared_dir.rs", 4),
     ("support/private_dir.rs", 3),
+    ("support/other_user.rs", 3),
     ("support/volume_config.rs", 3),
     ("common/integrity.rs", 3),
 ];

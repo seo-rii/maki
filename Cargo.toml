@@ -91,6 +91,14 @@ overflow-checks = true
 [profile.release.package."*"]
 overflow-checks = false
 
+# The debug suite builds hundreds of test executables with this profile
+# (`test` inherits from `dev`); with full debug info an all-targets build
+# took tens of gigabytes. Line tables keep panic backtraces symbolised with
+# file and line; `CARGO_PROFILE_DEV_DEBUG=true` brings full debug info back
+# for a debugger session.
+[profile.dev]
+debug = "line-tables-only"
+
 [patch.crates-io]
 bytes = { path = "vendor/bytes" }
 hyper = { path = "vendor/hyper" }

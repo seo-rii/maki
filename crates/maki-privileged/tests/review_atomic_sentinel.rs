@@ -66,9 +66,10 @@ fn failed_partial_write_can_retry_without_operator_repair() {
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&root);
+    // libtest exits 0 also when the filter matches no test.
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}"
     );
 }

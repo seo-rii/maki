@@ -105,8 +105,10 @@ def resolve(root: Path) -> dict | None:
     return json.loads(result.stdout)
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parents[1]
+def main(root: Path | None = None) -> int:
+    """Check the repository (or root) and return the command's exit status."""
+    if root is None:
+        root = Path(__file__).resolve().parents[1]
     metadata = resolve(root)
     if metadata is None:
         print("Cannot resolve the locked dependencies for the vendor contract.", file=sys.stderr)

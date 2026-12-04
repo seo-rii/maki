@@ -13,9 +13,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -35,6 +37,17 @@ CONNECTION = "maki-bootstrap-" + UUID
 # What a run records, below the fixture's root, before its first change to
 # the host.
 RECORD = "etc/maki/attach/demo.bootstrap"
+# The host programs the guide's block may run, besides the shell's builtins
+# and the stand-ins in the fixture's bin: each reads, or changes only the
+# fixture's relocated paths. Nothing else on the host's PATH is reachable, so
+# a command the guide gains later fails the test instead of running for real.
+HOST_TOOLS = ["awk", "cat", "chmod", "flock", "install", "ln", "ls", "mountpoint", "mv",
+              "readlink", "rm", "stat", "tr"]
+# An absolute path left in the block after its paths are relocated.
+HOST_PATH = re.compile(r"(?<![\w.}/])/[A-Za-z_][^\s\"'`;|&)<>]*")
+# `command -p` looks a command up on the system's default PATH, not the
+# block's.
+HOST_LOOKUP = re.compile(r"\bcommand\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*p")
 MOCK = r'''#!/usr/bin/env python3
 import json
 import os
@@ -210,9 +223,9 @@ status=0
 command -p rm "$@" || status=$?
 if [[ $status == 0 && $# == 2 && $1 == -f && $2 == */etc/maki/attach/$BOOTSTRAP_RACE_NAME &&
       ! -e $BOOTSTRAP_FIXTURE/raced ]]; then
-    touch "$BOOTSTRAP_FIXTURE/raced"
+    : > "$BOOTSTRAP_FIXTURE/raced"
     case $BOOTSTRAP_RACE in
-        symlink) ln -s "$BOOTSTRAP_FIXTURE/srv/victim" "$2" ;;
+        symlink) command -p ln -s "$BOOTSTRAP_FIXTURE/srv/victim" "$2" ;;
         file) printf 'made by another process\n' > "$2" ;;
     esac
 fi
@@ -250,8 +263,19 @@ class ProvisioningContract(unittest.TestCase):
                     "mkfs.xfs", "blkid", "vgchange", "sync"]
         for name in commands:
             path = root / "bin" / name
-            path.write_text(MOCK)
+            path.write_text(MOCK.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
             path.chmod(0o700)
+        # Links in a directory of their own: a test that replaces a stand-in
+        # in bin must never write through a link into the host's program.
+        # The system's own copy comes first (the default PATH of `command
+        # -p`): a wrapper earlier on the caller's PATH may look for the next
+        # copy on a PATH that no longer has one.
+        tools = root / "host-tools"
+        tools.mkdir()
+        for name in HOST_TOOLS:
+            program = shutil.which(name, path=os.confstr("CS_PATH")) or shutil.which(name)
+            if program:
+                (tools / name).symlink_to(program)
 
     def run_block(self, directory, scenario, program=None):
         """Run the guide's block once on the fixture; return its result and
@@ -266,16 +290,30 @@ class ProvisioningContract(unittest.TestCase):
         # and expect the fixture's files to belong to the user running it.
         program = program.replace("-o root -g root ", "")
         program = program.replace(" == 0:", f" == {os.getuid()}:")
-        env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
-                   BOOTSTRAP_FIXTURE=directory, BOOTSTRAP_SCENARIO=scenario,
+        left = HOST_PATH.findall(program.replace(directory, "FIXTURE"))
+        if left:
+            self.fail(f"the block names host paths the fixture does not relocate: {left}")
+        if HOST_LOOKUP.search(program):
+            self.fail("the block looks a command up on the host's default PATH (command -p)")
+        # Bash calls this for a command found nowhere on PATH, whatever the
+        # command's own redirections, so a missing stand-in is always seen.
+        not_found = root / "not-found.log"
+        not_found.unlink(missing_ok=True)
+        startup = root / "bash-startup"
+        startup.write_text("command_not_found_handle() { printf '%s\\n' \"$1\" >> "
+                           f"{shlex.quote(str(not_found))}; return 127; }}\n")
+        env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + str(root / "host-tools"),
+                   BASH_ENV=str(startup), BOOTSTRAP_FIXTURE=directory, BOOTSTRAP_SCENARIO=scenario,
                    BOOTSTRAP_UUID=UUID, BOOTSTRAP_PV=PV, BOOTSTRAP_VG=VG, BOOTSTRAP_LV=LV,
                    BOOTSTRAP_OTHER_VG=OTHER_VG, BOOTSTRAP_OTHER_DISK_VG=OTHER_DISK_VG)
         # Only the block may tell LVM what to suppress.
         env.pop("LVM_SUPPRESS_FD_WARNINGS", None)
         log = root / "commands.jsonl"
         before = len(log.read_text().splitlines()) if log.exists() else 0
-        result = subprocess.run(["bash", "-c", program], env=env, capture_output=True,
+        result = subprocess.run([shutil.which("bash"), "-c", program], env=env, capture_output=True,
                                 text=True, timeout=10)
+        if not_found.exists():
+            self.fail(f"the block ran commands with no stand-in: {' '.join(not_found.read_text().split())}")
         # What the run prints names the fixture's paths as the guide does.
         result.stdout = result.stdout.replace(directory, "")
         result.stderr = result.stderr.replace(directory, "")
@@ -329,6 +367,34 @@ class ProvisioningContract(unittest.TestCase):
                 "staged": sorted(entry.name for entry in (root / "etc/maki/attach").iterdir()
                                  if entry.name.endswith(".next")),
             }
+
+    def test_a_command_without_a_stand_in_never_runs_from_the_host(self):
+        # A command the guide gains later (udevadm, modprobe, ...) must not
+        # find the host's program, which this module may run as root.
+        with tempfile.TemporaryDirectory(prefix="maki-bootstrap-") as directory:
+            self.make_fixture(directory, "success")
+            escaped = Path(directory) / "escaped"
+            with self.assertRaisesRegex(AssertionError, "no stand-in: mkdir"):
+                self.run_block(directory, "success",
+                               'mkdir "$BOOTSTRAP_FIXTURE/escaped" 2>/dev/null || true\n' + self.program)
+            self.assertFalse(escaped.exists())
+
+    def test_a_lookup_on_the_default_path_is_refused_before_the_block_runs(self):
+        with tempfile.TemporaryDirectory(prefix="maki-bootstrap-") as directory:
+            self.make_fixture(directory, "success")
+            escaped = Path(directory) / "escaped"
+            with self.assertRaisesRegex(AssertionError, "command -p"):
+                self.run_block(directory, "success",
+                               'command -p mkdir "$BOOTSTRAP_FIXTURE/escaped"\n' + self.program)
+            self.assertFalse(escaped.exists())
+            self.assertFalse((Path(directory) / "commands.jsonl").exists())
+
+    def test_an_absolute_path_outside_the_fixture_is_refused_before_the_block_runs(self):
+        with tempfile.TemporaryDirectory(prefix="maki-bootstrap-") as directory:
+            self.make_fixture(directory, "success")
+            with self.assertRaisesRegex(AssertionError, "/var/lib/maki"):
+                self.run_block(directory, "success", ": /var/lib/maki\n" + self.program)
+            self.assertFalse((Path(directory) / "commands.jsonl").exists())
 
     def test_lvm_is_told_not_to_warn_about_the_lock_descriptor(self):
         # Every LVM command inherits the attach lock's descriptor 9; LVM

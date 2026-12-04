@@ -187,7 +187,15 @@ fn write_slot_at(
 }
 
 impl CheckpointSlotPlan {
+    /// Refuse publication when a reservation's shard sync failed after this
+    /// plan was prepared: that failed fsync may have cleared the dirty bits
+    /// of the slot data this plan wrote without the volume lock. A plan
+    /// with no targets (idle, or v3 tombstones only) wrote no slot data,
+    /// so an unrelated reservation failure cannot cost it anything.
     pub(crate) fn validate_reservation_barriers(&self) -> Result<(), CoreError> {
+        if self.targets.is_empty() {
+            return Ok(());
+        }
         let failures = self.reservation_failures.load(Ordering::Acquire);
         if failures == u64::MAX || failures != self.prepared_reservation_failures {
             return Err(CoreError::Durability(
