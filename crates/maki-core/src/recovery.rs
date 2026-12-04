@@ -79,8 +79,10 @@ pub enum RecoveryError {
     AlreadyAttached,
     #[error("volume corrupt: {0}")]
     Corrupt(String),
+    /// A format verdict; an I/O error from maki-format converts to
+    /// [`RecoveryError::Io`] instead (see the `From` impl).
     #[error(transparent)]
-    Format(#[from] FormatError),
+    Format(FormatError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// A core failure that is not corruption (a durability, request or
@@ -89,11 +91,20 @@ pub enum RecoveryError {
     Core(crate::error::CoreError),
 }
 
+impl From<FormatError> for RecoveryError {
+    fn from(error: FormatError) -> Self {
+        match error {
+            FormatError::Io(error) => RecoveryError::Io(error),
+            error => RecoveryError::Format(error),
+        }
+    }
+}
+
 impl From<crate::error::CoreError> for RecoveryError {
     fn from(e: crate::error::CoreError) -> Self {
         match e {
             crate::error::CoreError::Io(io) => RecoveryError::Io(io),
-            crate::error::CoreError::Format(f) => RecoveryError::Format(f),
+            crate::error::CoreError::Format(f) => RecoveryError::from(f),
             // The message alone: `CoreError::Corrupt` would add its own
             // "corrupt:" to this variant's "volume corrupt:".
             crate::error::CoreError::Corrupt(message) => RecoveryError::Corrupt(message),
@@ -139,8 +150,6 @@ pub struct JournalScan {
     /// hold data.
     pub replay_written: std::collections::BTreeSet<u64>,
     pub repairs: Vec<JournalRepair>,
-    /// Whether a durable mark was found for the final segment.
-    pub mark: Option<DurableMark>,
     /// Fingerprints bind recovery's later rewrite to the exact bytes this
     /// read-only scan accepted, with constant metadata per segment.
     verified_prefixes: Vec<VerifiedPrefix>,
@@ -414,33 +423,20 @@ fn recover_with_replay(
     }
 
     // Each repair is logged once applied: afterwards nothing on disk shows
-    // what it removed.
+    // what it removed. A `Truncate` repair is applied by the rewrite of the
+    // verified prefixes below: every segment the scan truncates has a
+    // verified prefix of the truncated length.
     for repair in &scan.repairs {
-        match repair {
-            JournalRepair::Discard { path } => {
-                backing.remove(path)?;
-                backing.sync_dir(layout::JOURNAL_DIR)?;
-                tracing::warn!(
-                    segment = %path,
-                    "journal recovery: removed an unfinished final segment (its creation never \
-                     completed, so it held no acknowledged record)"
-                );
-            }
-            JournalRepair::Truncate { path, len } => {
-                let file = backing.open(path, false)?;
-                let old_len = file.len()?;
-                file.set_len(*len)?;
-                file.sync_data()?;
-                tracing::warn!(
-                    segment = %path,
-                    old_len,
-                    new_len = *len,
-                    "journal recovery: truncated a torn tail after the last complete record of \
-                     the final segment (bytes never acknowledged)"
-                );
-            }
+        if let JournalRepair::Discard { path } = repair {
+            backing.remove(path)?;
+            backing.sync_dir(layout::JOURNAL_DIR)?;
+            tracing::warn!(
+                segment = %path,
+                "journal recovery: removed an unfinished final segment (its creation never \
+                 completed, so it held no acknowledged record)"
+            );
+            progress();
         }
-        progress();
     }
 
     // 7. Everything the scan accepted is durable *from now on*. A process
@@ -452,12 +448,15 @@ fn recover_with_replay(
     //    A writeback EIO may also have cleared the cached pages' dirty bits:
     //    plain fsync can then succeed without writing them. Rewrite each
     //    accepted prefix and its exact length, verify it against the scan,
-    //    and only then sync it. A prior recovery may have truncated a tail
-    //    before a failed sync: its next scan sees the short cached length,
-    //    so no explicit Truncate repair is emitted, while disk still holds
-    //    the old tail (BUG-020).
+    //    and only then sync it. This applies the scan's `Truncate`
+    //    repairs too, which cut a torn tail of the final segment. A prior
+    //    recovery may have truncated a tail before a failed sync: its next
+    //    scan sees the short cached length, so no `Truncate` repair is
+    //    emitted, while disk still holds the old tail (BUG-020); setting
+    //    the length here covers that case as well.
     for prefix in &scan.verified_prefixes {
         let file = backing.open(&prefix.path, false)?;
+        let old_len = file.len()?;
         file.set_len(prefix.len)?;
         rewrite_verified_range_with_progress(
             file.as_ref(),
@@ -466,6 +465,15 @@ fn recover_with_replay(
             progress,
         )?;
         file.sync_data()?;
+        if old_len > prefix.len {
+            tracing::warn!(
+                segment = %prefix.path,
+                old_len,
+                new_len = prefix.len,
+                "journal recovery: truncated a torn tail after the last complete record of \
+                 the final segment (bytes never acknowledged)"
+            );
+        }
         progress();
     }
     if let Some(last) = scan.segments.last() {
@@ -905,7 +913,6 @@ fn scan_journal_with_proof(
     let mut repairs: Vec<JournalRepair> = Vec::new();
     let mut prev_last_seq: Option<u64> = None;
     let mut max_seq: u64 = 0;
-    let mut final_mark: Option<DurableMark> = None;
     let mut verified_prefixes = Vec::new();
 
     let count = names.len();
@@ -943,10 +950,6 @@ fn scan_journal_with_proof(
                 "journal segment {name}: durable mark covers {durable} bytes but file has {len}"
             )));
         }
-        if is_last {
-            final_mark = mark.filter(|m| m.segment_index == index);
-        }
-
         // Shorter than a header: the creation protocol never reached its
         // fdatasync, so no record can have been acknowledged from it.
         if len < SEGMENT_HEADER_SIZE as u64 {
@@ -1250,7 +1253,6 @@ fn scan_journal_with_proof(
         replay_units,
         replay_written,
         repairs,
-        mark: final_mark,
         verified_prefixes,
         checkpoint_evidence,
     })

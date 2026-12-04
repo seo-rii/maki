@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use maki_backing::{Backing, MemBacking};
+use maki_core::error::CoreError;
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::geometry::Geometry;
 use maki_format::init::{create_volume, create_volume_with_discard};
@@ -66,6 +67,30 @@ fn v2_volume_rejects_discard_without_mutation() {
     let mut volume = Volume::recover(backing, VolumeOptions::default()).unwrap();
     assert!(!volume.supports_discard());
     assert!(volume.discard_ct(0, true).is_err());
+    assert_eq!(volume.journal_appended_sequence(), 0);
+}
+
+/// A unit beyond the device reaches the volume only past the engine's range
+/// check, so the volume treats it as an inconsistency (`Corrupt`, EIO) for
+/// every operation alike: a discard is refused with the same class as a
+/// write or a read of that unit, and journals nothing.
+#[test]
+fn v3_discard_beyond_the_device_is_refused_like_a_write() {
+    let backing = Arc::new(MemBacking::new());
+    create_volume_with_discard(backing.as_ref(), superblock(0xbe40d)).unwrap();
+    let mut volume = Volume::recover(backing, VolumeOptions::default()).unwrap();
+    let units = volume.superblock().geometry.num_units();
+    for unit in [units, u64::MAX] {
+        assert!(matches!(
+            volume.write_ct(unit, &[0x41; 1032], true),
+            Err(CoreError::Corrupt(_))
+        ));
+        let discard = volume.discard_ct(unit, true);
+        assert!(
+            matches!(discard, Err(CoreError::Corrupt(_))),
+            "unit {unit}: {discard:?}"
+        );
+    }
     assert_eq!(volume.journal_appended_sequence(), 0);
 }
 

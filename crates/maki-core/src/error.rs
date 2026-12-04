@@ -6,8 +6,11 @@ use maki_format::FormatError;
 pub enum CoreError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A format verdict. An I/O error from maki-format's stores converts to
+    /// [`CoreError::Io`] instead (see the `From` impl), so consumers match
+    /// one shape for every I/O failure.
     #[error(transparent)]
-    Format(#[from] FormatError),
+    Format(FormatError),
     /// On-disk state contradicts metadata — surfaced to the block layer as
     /// EIO; never fabricated data (SPEC §12, §22).
     #[error("corrupt: {0}")]
@@ -20,4 +23,13 @@ pub enum CoreError {
     Invalid(String),
     #[error(transparent)]
     Crypto(#[from] maki_crypto::CryptoError),
+}
+
+impl From<FormatError> for CoreError {
+    fn from(error: FormatError) -> Self {
+        match error {
+            FormatError::Io(error) => CoreError::Io(error),
+            error => CoreError::Format(error),
+        }
+    }
 }

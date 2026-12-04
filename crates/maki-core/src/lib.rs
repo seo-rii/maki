@@ -26,6 +26,7 @@
 pub mod check;
 pub mod engine;
 pub mod error;
+mod fingerprint;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;

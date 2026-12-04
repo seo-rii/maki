@@ -14,7 +14,7 @@ use maki_format::checkpoint::{CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::durable_proof::DURABLE_PROOF_A;
 use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
-use maki_format::{init, layout, FormatError};
+use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
 use uuid::Uuid;
@@ -102,7 +102,7 @@ fn assert_open_failure_is_inconclusive(path: &str, fail_on_open: usize) {
         backing.set_fault_hook(None);
         assert!(opens.load(Ordering::Relaxed) >= fail_on_open);
         match result {
-            Err(CoreError::Io(error) | CoreError::Format(FormatError::Io(error))) => {
+            Err(CoreError::Io(error)) => {
                 assert_eq!(error.kind(), io::Error::from_raw_os_error(errno).kind());
                 assert_eq!(error.raw_os_error(), Some(errno));
             }

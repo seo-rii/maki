@@ -515,8 +515,14 @@ impl Volume {
                 "discard requires a v3 discard-enabled volume".into(),
             ));
         }
+        // The engine refuses a request beyond the device (EINVAL) before it
+        // reaches the volume; here, as for a write or a read of such a unit
+        // (the slot store's check), it is an inconsistency.
         if unit >= self.superblock.geometry.num_units() {
-            return Err(CoreError::Invalid(format!("unit {unit} beyond the device")));
+            return Err(CoreError::Corrupt(format!(
+                "unit {unit} beyond the device ({} units)",
+                self.superblock.geometry.num_units()
+            )));
         }
         if let Some(version) = self.overlay.get(unit) {
             if version.ciphertext.is_empty() {

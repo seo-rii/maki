@@ -448,7 +448,6 @@ fn recovery_surfaces_hard_io_error_on_checkpoint_state() {
     })));
     let kind = match recover(&backing).map(|_| ()) {
         Err(RecoveryError::Io(e)) => e.kind(),
-        Err(RecoveryError::Format(maki_format::FormatError::Io(e))) => e.kind(),
         other => panic!("expected an I/O error, got {other:?}"),
     };
     assert_eq!(kind, io::ErrorKind::PermissionDenied);

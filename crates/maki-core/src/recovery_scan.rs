@@ -12,7 +12,7 @@ use maki_format::journal::{
 };
 
 use super::{RecoveryError, RecoveryProgress};
-use crate::journal::StreamFingerprint;
+use crate::fingerprint::Fingerprint;
 
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -211,10 +211,10 @@ impl SegmentScanner<'_> {
             == Payloads::Read {
                 retain_uncovered: true,
             };
-        let mut fingerprint = StreamFingerprint::new();
-        fingerprint.write(self.header);
-        let mut header_fingerprint = StreamFingerprint::new();
-        header_fingerprint.write(self.header);
+        let mut fingerprint = Fingerprint::new();
+        fingerprint.update(self.header);
+        let mut header_fingerprint = Fingerprint::new();
+        header_fingerprint.update(self.header);
         let mut reader = BodyReader::new(
             self.file,
             (SEGMENT_HEADER_SIZE as u64).saturating_add(self.body_len),
@@ -319,9 +319,9 @@ impl SegmentScanner<'_> {
                 .then(|| vec![0u8; header.payload_len as usize]);
             let mut crc = crc32fast::Hasher::new();
             let mut candidate_fingerprint = fingerprint.clone();
-            candidate_fingerprint.write(&bytes);
+            candidate_fingerprint.update(&bytes);
             let mut candidate_header_fingerprint = header_fingerprint.clone();
-            candidate_header_fingerprint.write(&bytes);
+            candidate_header_fingerprint.update(&bytes);
             let mut read = 0usize;
             if payloads == Payloads::Skip {
                 // An earlier full scan read and checked these bytes.
@@ -340,7 +340,7 @@ impl SegmentScanner<'_> {
                 )?;
                 read_end += count as u64;
                 crc.update(chunk);
-                candidate_fingerprint.write(chunk);
+                candidate_fingerprint.update(chunk);
                 read += count;
                 (self.progress)();
             }
