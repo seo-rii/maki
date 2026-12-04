@@ -17,9 +17,13 @@ partly built batch also erases payloads decoded before a later item fails.
 Streamed HTTP chunks first attempt a unique ownership transfer. A unique
 allocation, including a sliced view's full backing capacity, becomes a
 page-lock-capable `SecretBuffer` before copying or size rejection. The first
-chunk reuses that allocation when its capacity fits `max_response_bytes`.
-Later chunks and backing allocations larger than the limit copy into bounded
-guarded storage, then erase the source owner. Shared chunks preserve surviving
+chunk reuses that allocation when its capacity fits `max_response_bytes` and,
+for a body with a Content-Length, holds that whole length. Later chunks and
+backing allocations larger than the limit copy into bounded guarded storage,
+then erase the source owner. A Content-Length, once checked against
+`max_response_bytes`, sizes that storage once at the declared length, which is
+then reserved (and page-locked, when enabled) before the bytes arrive; a
+chunked body's storage doubles as it grows. Shared chunks preserve surviving
 aliases and copy into guarded storage; their library backing is erased on its
 final release. An empty response allocates no aggregate buffer.
 After a per-item or batch JSON response has been parsed into its owned guarded
@@ -32,6 +36,9 @@ Focused allocation regressions observe the selected output immediately before
 deallocation and show that malformed Base64 and hex inputs no longer release a
 partial plaintext prefix. Response growth allocates a new guarded owner, copies
 into it, wipes the replaced owner, then swaps.
+`maki-crypto-http/tests/review_response_preallocation.rs` checks that an 8 MiB
+body with a Content-Length is received into one allocation; doubling from the
+first chunk had made four of at least 1 MiB.
 
 HTTP JSON requests use a mapping plan whose scalar leaves borrow payloads,
 compatibility identifiers and UUIDs from the input context. The plan owns only
@@ -120,8 +127,8 @@ key/value page locks, JSON pointer compatibility with the complete document,
 malformed UTF-8 and recursion limits inside skipped values.
 `maki-crypto-http/tests/review_response_memory.rs` bounds the peak heap of one
 response within the default cap to three times its body size, which covers
-the guarded body and its growth while chunks arrive; a body of empty arrays
-previously held 43 times its size as tree nodes.
+the guarded body (and, for a chunked body, its growth while chunks arrive); a
+body of empty arrays previously held 43 times its size as tree nodes.
 
 Linux page-lifetime tests verify that spare-capacity pages remain locked, that
 shared-page owners retain their locks, and that memory is erased before

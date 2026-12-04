@@ -82,9 +82,16 @@ fn body_from(bytes: SecretBuffer) -> reqwest::Body {
     reqwest::Body::from(bytes::Bytes::from_owner(LockedBody(bytes)))
 }
 
+/// Append `chunk` to the response body held in `out`, within `limit`.
+/// `declared` is the body's Content-Length, already checked against
+/// `limit`; storage that must grow is then allocated once at that length,
+/// rather than doubled from the first chunk's size, which copied, erased and
+/// page-locked a large body again at every step. Without one (a chunked
+/// body) the capacity doubles.
 fn append_response_chunk(
     out: &mut SecretBuffer,
     chunk: &[u8],
+    declared: Option<usize>,
     limit: usize,
 ) -> Result<(), CryptoError> {
     let length = checked_response_length(out.len(), chunk.len(), limit)?;
@@ -97,7 +104,12 @@ fn append_response_chunk(
     // Vec growth copies before releasing its previous allocation, without
     // giving its owner a chance to wipe that allocation. Move through a new
     // fixed-capacity guard and erase the replaced owner explicitly instead.
-    let capacity = out.capacity().saturating_mul(2).max(length).min(limit);
+    let capacity = out
+        .capacity()
+        .saturating_mul(2)
+        .max(length)
+        .max(declared.unwrap_or(0))
+        .min(limit);
     let mut grown = SecretBuffer::with_capacity(capacity).map_err(|_| {
         CryptoError::NonRetryableRequest(format!(
             "response of {length} bytes cannot be held within limit {limit}"
@@ -132,22 +144,28 @@ fn checked_response_length(
 fn append_owned_response_chunk(
     out: &mut SecretBuffer,
     chunk: bytes::Bytes,
+    declared: Option<usize>,
     limit: usize,
 ) -> Result<(), CryptoError> {
     match chunk.try_into_mut() {
         Ok(unique) => {
             // Adopt the full backing allocation before copying or rejecting
             // its contents. Bytes normalizes a sliced view and wipes hidden
-            // ranges as it transfers the allocation into a Vec.
+            // ranges as it transfers the allocation into a Vec. A first
+            // chunk too small for the declared body is copied into storage
+            // of that length instead, so later chunks never reallocate.
             let chunk = SecretBuffer::from_vec(unique.into());
-            if out.is_empty() && chunk.capacity() <= limit {
+            if out.is_empty()
+                && chunk.capacity() <= limit
+                && chunk.capacity() >= declared.unwrap_or(0)
+            {
                 *out = chunk;
                 Ok(())
             } else {
-                append_response_chunk(out, chunk.expose(), limit)
+                append_response_chunk(out, chunk.expose(), declared, limit)
             }
         }
-        Err(shared) => append_response_chunk(out, &shared, limit),
+        Err(shared) => append_response_chunk(out, &shared, declared, limit),
     }
 }
 
@@ -1208,16 +1226,24 @@ impl HttpCryptoProvider {
                     .into(),
             ));
         }
-        if let Some(len) = response.content_length() {
-            let len = usize::try_from(len)
-                .map_err(|_| CryptoError::Contract("response size overflow".into()))?;
-            checked_response_length(0, len, self.spec.max_response_bytes)?;
-        }
-        // Stream with a hard cap regardless of the declared length.
+        let declared = match response.content_length() {
+            Some(len) => {
+                let len = usize::try_from(len)
+                    .map_err(|_| CryptoError::Contract("response size overflow".into()))?;
+                checked_response_length(0, len, self.spec.max_response_bytes)?;
+                Some(len)
+            }
+            None => None,
+        };
+        // Stream with a hard cap regardless of the declared length. A
+        // declared length sizes the body's storage once: hyper ends a
+        // Content-Length body at that length and fails a shorter one, and
+        // the length was checked against the limit above, so reserving it
+        // before the bytes arrive stays within `max_response_bytes`.
         let mut out = SecretBuffer::zeroed(0);
         let mut response = response;
         while let Some(chunk) = response.chunk().await.map_err(classify_transport)? {
-            append_owned_response_chunk(&mut out, chunk, self.spec.max_response_bytes)?;
+            append_owned_response_chunk(&mut out, chunk, declared, self.spec.max_response_bytes)?;
         }
         Ok(out)
     }

@@ -5,9 +5,10 @@
 //! enough for an out-of-memory kill.
 //!
 //! A counting global allocator measures the peak live heap while one
-//! response is received and parsed. The guarded body itself, its growth
-//! while chunks arrive and hyper's read buffer account for up to about twice
-//! the body; the parse may add at most a small constant on top.
+//! response is received and parsed. The guarded body itself (allocated once
+//! at the declared Content-Length; a chunked body grows by doubling) and
+//! hyper's read buffer account for up to about twice the body; the parse may
+//! add at most a small constant on top.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
