@@ -150,7 +150,7 @@ fn server(selector: u8, stream: &[u8]) -> bool {
         _ => None,
     };
     let (store, _) = authority(selector & RESTORE_CLAIMED);
-    let handler = state_handler(store);
+    let handler = state_handler(crate::LocalAuthority::from(store));
     let Some(frame) = one_frame(stream) else {
         return false;
     };
