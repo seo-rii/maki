@@ -84,10 +84,12 @@ fn activation_interrupted(
         },
         sysfs,
     };
-    let death = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = execute_with(&plan_attach(&req), Some(&state), &mut system);
-    }));
-    assert!(death.is_err(), "fixture must stop after publishing intent");
+    assert!(
+        killed(|| {
+            let _ = execute_with(&plan_attach(&req), Some(&state), &mut system);
+        }),
+        "fixture must stop after publishing intent"
+    );
     let record = state.read("pg").unwrap().unwrap();
     let serialized = serde_json::to_value(&record).unwrap();
     assert!(
@@ -1424,10 +1426,12 @@ fn an_interrupted_64_lv_activation_is_recovered_from_its_intent() {
     let state = fixture.state();
     let mut system = inventory_system(&fixture, 64, false);
     system.inner.fake.process_death_after_activation = true;
-    let death = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = execute_with(&plan_attach(&request()), Some(&state), &mut system);
-    }));
-    assert!(death.is_err(), "fixture must stop after activation");
+    assert!(
+        killed(|| {
+            let _ = execute_with(&plan_attach(&request()), Some(&state), &mut system);
+        }),
+        "fixture must stop after activation"
+    );
     system.inner.fake.process_death_after_activation = false;
     let record = state.read("pg").unwrap().unwrap();
     assert!(record.recovery.is_none() && record.recovery_intent.is_some());

@@ -106,6 +106,28 @@ pub(crate) struct TrustedState {
     /// Where the directory is, for messages only: everything is opened
     /// relative to `directory`.
     path: PathBuf,
+    /// Test seam: the record writes counted so far and the one made to fail.
+    #[cfg(test)]
+    write_faults: std::sync::Mutex<WriteFaults>,
+}
+
+/// Where a record write that a test makes fail stops.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteFault {
+    /// Before its temporary file exists, as the state directory's full
+    /// filesystem fails it (ENOSPC): the record on disk is the earlier one.
+    BeforeTemporary,
+    /// After the rename, when syncing the directory fails (EIO): the new
+    /// record is the one on disk, and the write still reports the failure.
+    AfterRename,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct WriteFaults {
+    writes: usize,
+    fail: Option<(usize, WriteFault)>,
 }
 
 /// Name what could not be opened or locked. The operating system's error
@@ -309,6 +331,8 @@ impl TrustedState {
             directory: trusted_walk(directory, relative, owner, create)?,
             owner,
             path: Path::new("/").join(relative),
+            #[cfg(test)]
+            write_faults: std::sync::Mutex::default(),
         })
     }
 
@@ -439,6 +463,35 @@ impl TrustedState {
                 "the attach lock request ended without an answer",
             )),
         }
+    }
+
+    /// Make record write number `at` (from 1, counted from this call) fail
+    /// as `how` says; `None` stops failing writes. Either way the count
+    /// starts again.
+    #[cfg(test)]
+    pub(crate) fn fail_write(&self, fault: Option<(usize, WriteFault)>) {
+        *self.write_faults.lock().unwrap() = WriteFaults {
+            writes: 0,
+            fail: fault,
+        };
+    }
+
+    /// The record writes since the last [`Self::fail_write`], or since
+    /// this state was opened.
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> usize {
+        self.write_faults.lock().unwrap().writes
+    }
+
+    /// Count one record write and say whether it is the one to fail.
+    #[cfg(test)]
+    fn next_write_fault(&self) -> Option<WriteFault> {
+        let mut faults = self.write_faults.lock().unwrap();
+        faults.writes += 1;
+        let at = faults.writes;
+        faults
+            .fail
+            .and_then(|(faulted, how)| (faulted == at).then_some(how))
     }
 
     /// How many lock requests of this process wait for `attach.lock`, from
@@ -592,15 +645,33 @@ impl TrustedState {
             record.connection_id,
         ))
         .map_err(|_| invalid("invalid temporary record name"))?;
+        // A failure to store the record (a full or failing `/run`) names it:
+        // the operating system's error alone does not say which file.
+        self.store(&bytes.0, &temporary, &destination)
+            .map_err(|error| {
+                let path = self.path.join(format!("{}.nbd", record.volume));
+                named("attach record", &path, self.owner, error)
+            })
+    }
+
+    /// Write `bytes` under `temporary`, sync them, rename them over
+    /// `destination` and sync the directory.
+    fn store(&self, bytes: &[u8], temporary: &CString, destination: &CString) -> io::Result<()> {
+        #[cfg(test)]
+        let fault = self.next_write_fault();
+        #[cfg(test)]
+        if fault == Some(WriteFault::BeforeTemporary) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         let mut file = openat(
             &self.directory,
-            &temporary,
+            temporary,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )?;
         let result = (|| {
             private_regular_file(&file, self.owner)?;
-            file.write_all(&bytes.0)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             let rc = unsafe {
                 libc::renameat(
@@ -612,6 +683,10 @@ impl TrustedState {
             };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
+            }
+            #[cfg(test)]
+            if fault == Some(WriteFault::AfterRename) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
             }
             self.directory.sync_all()
         })();

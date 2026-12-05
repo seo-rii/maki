@@ -8,6 +8,7 @@
 //! backend probe, the mapping checks, every observation and the trusted
 //! state are the production ones reading that tree.
 
+use super::tests::{killed, FIXTURE_KILL};
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -486,12 +487,12 @@ impl Host {
         effect: impl FnOnce(&Self) -> Result<(), ExecError>,
     ) -> Result<(), ExecError> {
         if self.killed_before == Some(kind) {
-            panic!("fixture: helper killed before {kind}");
+            panic!("{FIXTURE_KILL} before {kind}");
         }
         self.commands.push(kind);
         effect(self)?;
         if self.killed_after == Some(kind) {
-            panic!("fixture: helper killed after {kind}");
+            panic!("{FIXTURE_KILL} after {kind}");
         }
         Ok(())
     }
@@ -637,7 +638,7 @@ impl System for Host {
     fn run_step(&mut self, step: &PlannedStep, identifier: Option<&str>) -> Result<(), ExecError> {
         if let PlannedStep::NbdConnect { device, .. } = step {
             if self.killed_before_connecting == Some(device.as_str()) {
-                panic!("fixture: helper killed before connecting {device}");
+                panic!("{FIXTURE_KILL} before connecting {device}");
             }
         }
         match step {
@@ -809,8 +810,29 @@ impl System for Host {
     }
 }
 
-fn killed(run: impl FnOnce()) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err()
+/// Only a fixture's kill counts as the helper dying: an executor panic, or
+/// a fixture refusing a command it does not model, is the test's failure.
+#[test]
+fn only_a_fixture_kill_counts_as_the_helper_dying() {
+    assert!(!killed(|| {}));
+    let kind = "nbd-disconnect";
+    assert!(killed(|| panic!("{FIXTURE_KILL} after {kind}")));
+    assert!(killed(|| panic!("fixture: helper killed")));
+    // Any other panic goes on unwinding with its own payload, whether it
+    // is formatted (a `String`) or a bare literal (a `&'static str`).
+    let option = "--nolocking";
+    let formatted = std::panic::catch_unwind(|| killed(|| panic!("fixture LVM option {option}")))
+        .expect_err("a panic other than the kill goes on unwinding");
+    assert_eq!(
+        formatted.downcast_ref::<String>().map(String::as_str),
+        Some("fixture LVM option --nolocking")
+    );
+    let literal = std::panic::catch_unwind(|| killed(|| panic!("an executor unwrap")))
+        .expect_err("a panic other than the kill goes on unwinding");
+    assert_eq!(
+        literal.downcast_ref::<&str>().copied(),
+        Some("an executor unwrap")
+    );
 }
 
 /// How a record came to outlive its connection.
