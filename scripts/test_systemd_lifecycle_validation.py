@@ -1,17 +1,16 @@
 """Private-unit fixture contracts; these tests never talk to systemd."""
 
-import importlib.util
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from scripts import fixtures
+
 
 SCRIPT = Path(__file__).with_name("systemd-lifecycle-validation.py")
-SPEC = importlib.util.spec_from_file_location("maki_systemd_fixture", SCRIPT)
-fixture = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(fixture)
+fixture = fixtures.load_script(SCRIPT, "maki_systemd_fixture")
 READY_DAEMON = ("daemon-start", "daemon-ready")
 
 

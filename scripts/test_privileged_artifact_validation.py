@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.fixtures import fragment
+
 
 SCRIPT = pathlib.Path(__file__).with_name("privileged-linux-validation.sh")
 FRAGMENT_START = 'readonly build_target_dir="$run_dir/target"'
@@ -21,11 +23,6 @@ def artifact_fragment():
     script = SCRIPT.read_text()
     start = script.index(FRAGMENT_START)
     return script[start:script.index(FRAGMENT_END, start) + len(FRAGMENT_END)]
-
-
-def fragment(source, start, end):
-    begin = source.index(start)
-    return source[begin:source.index(end, begin)]
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("cargo", "rustc", "nm")),

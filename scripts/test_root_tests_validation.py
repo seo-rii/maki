@@ -1,7 +1,6 @@
 """CI must run the test targets that need root as root, and none may be forgotten."""
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -14,10 +13,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-spec = importlib.util.spec_from_file_location(
-    "run_root_tests", Path(__file__).with_name("run_root_tests.py"))
-runner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
+from scripts import fixtures
+
+runner = fixtures.load_script("run_root_tests.py")
 
 ROOT = runner.ROOT
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -235,7 +233,7 @@ class RootOnlyTargetsAreNotForgotten(unittest.TestCase):
 
     def test_the_pull_request_job_runs_them_from_the_workspace_compilation(self):
         workflow = WORKFLOW.read_text()
-        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow))
+        jobs = fixtures.jobs(workflow)
         pull_request = jobs["pr"]
         self.assertNotRegex(pull_request, r"(?m)^    if:")
         self.assertNotIn("continue-on-error", pull_request)
@@ -248,7 +246,7 @@ class RootOnlyTargetsAreNotForgotten(unittest.TestCase):
 
     def test_the_root_step_has_the_nbd_module_and_every_job_requires_the_nbd_tools(self):
         workflow = WORKFLOW.read_text()
-        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow))
+        jobs = fixtures.jobs(workflow)
         pull_request = jobs["pr"]
         # The module is loaded (or the step fails) before the root step, which
         # alone requires kernel NBD.

@@ -6,7 +6,6 @@ and process cleanup are replaced. No kernel device is opened.
 """
 import contextlib
 import errno
-import importlib.util
 import io
 import fcntl
 import json
@@ -22,6 +21,8 @@ import threading
 import time
 import unittest
 from unittest import mock
+
+from scripts import fixtures
 
 
 SCRIPT = Path(__file__).with_name("privileged-linux-validation.sh")
@@ -450,9 +451,7 @@ class LockedNbdOperations(unittest.TestCase):
     identifier = "maki-privval-11111111-2222-3333-4444-555555555555"
 
     def setUp(self):
-        spec = importlib.util.spec_from_file_location("validation_nbd", WRAPPER)
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
+        self.module = fixtures.load_script(WRAPPER, "validation_nbd")
         temporary = tempfile.TemporaryDirectory(prefix="maki-nbd-locked-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -737,9 +736,7 @@ class KernelDisconnect(unittest.TestCase):
     nbd-disconnect refuses by design."""
 
     def setUp(self):
-        spec = importlib.util.spec_from_file_location("validation_nbd", WRAPPER)
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
+        self.module = fixtures.load_script(WRAPPER, "validation_nbd")
         temporary = tempfile.TemporaryDirectory(prefix="maki-nbd-kernel-")
         self.addCleanup(temporary.cleanup)
         self.sysfs = Path(temporary.name) / "nbd15"

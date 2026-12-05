@@ -1,6 +1,5 @@
 """GCE provider attribution through guest main; no VM or native NBD is used."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -11,6 +10,8 @@ import tempfile
 import traceback
 import unittest
 from unittest import mock
+
+from scripts import fixtures
 
 
 VALID_CONFIG = '''config_schema_version = 1
@@ -29,17 +30,10 @@ root = "/mnt/maki-data/synthetic-provider-backing"
 '''
 
 
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).with_name(filename))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 class GuestProviderContracts(unittest.TestCase):
     def setUp(self):
-        self.host = load("gcp_provider_host", "gcp-reset-validation.py")
-        self.guest = load("gcp_provider_guest", "gcp-reset-guest.py")
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_provider_host")
+        self.guest = fixtures.load_script("gcp-reset-guest.py", "gcp_provider_guest")
         temporary = tempfile.TemporaryDirectory(prefix="maki-gcp-provider-")
         self.addCleanup(temporary.cleanup)
         self.path = pathlib.Path(temporary.name)

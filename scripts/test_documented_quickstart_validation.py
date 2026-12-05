@@ -3,7 +3,6 @@ start and first-volume bootstrap as written: every block of the guides, in
 order, in one root shell that stops at the first command that fails. These tests compose the program
 from the guides and run its mechanics with stand-in blocks; nothing here
 installs, attaches or runs as root."""
-import importlib.util
 import os
 from pathlib import Path
 import re
@@ -13,6 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts import fixtures
+from scripts.fixtures import bash_blocks
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = Path(__file__).with_name("documented_quickstart.py")
@@ -20,15 +22,7 @@ GUIDES = ROOT / "docs" / "getting-started"
 
 
 def load_driver():
-    spec = importlib.util.spec_from_file_location("documented_quickstart", DRIVER)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def bash_blocks(text):
-    # As the documentation tests read them.
-    return re.findall(r"```bash\n(.*?)```", text, re.S)
+    return fixtures.load_script(DRIVER)
 
 
 class DocumentedSteps(unittest.TestCase):

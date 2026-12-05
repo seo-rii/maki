@@ -18,6 +18,8 @@ from pathlib import Path
 import re
 import unittest
 
+from scripts import fixtures
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -400,7 +402,7 @@ class CiTierTable(unittest.TestCase):
 
     def formatting_steps(self):
         """{job: condition of its `cargo fmt` step} for the two matrix jobs."""
-        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", WORKFLOW.read_text()))
+        jobs = fixtures.jobs(WORKFLOW)
         found = {}
         for job in ("pr", "latest-stable"):
             self.assertRegex(jobs[job], r"os: \[ubuntu-latest, windows-latest\]")
@@ -533,29 +535,11 @@ class HelperAndWitnessStatements(DocumentTest):
         self.has(prose(self.MAN), "a power of two from 512 up to the kernel's page size", self.MAN)
 
     def test_a_changed_witness_state_is_refused_first_as_invalid(self):
-        def flat(path):
-            return " ".join(rust_strings(path).split())
-        store = flat("crates/maki-backing/src/remote_witness.rs")
-        self.has(store, "fn invalid_data(message: &'static str) -> io::Error { "
-                        "io::Error::new(io::ErrorKind::InvalidData, message) }", "remote_witness.rs")
-        self.has(store, 'invalid_data("remote witness changed while locked")', "remote_witness.rs")
-        wire = flat("crates/maki-witness/src/lib.rs")
-        self.has(wire, "io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "
-                       "WireError::InvalidRequest", "maki-witness lib.rs")
-        self.has(wire, 'WireError::InvalidRequest => invalid_input("witness request rejected")',
-                 "maki-witness lib.rs")
-        self.has(wire, "fn invalid_input(message: &'static str) -> io::Error { "
-                       "io::Error::new(io::ErrorKind::InvalidInput, message) }", "maki-witness lib.rs")
-        session = flat("crates/maki-backing/src/rollback/remote.rs")
-        stops = session[session.index("fn stops_session("):]
-        self.has(stops[:stops.index("fn ", 3)], "Self::Remote(_) => stops_remote_session(error)",
-                 "stops_session")
-        remote = store[store.index("fn stops_remote_session("):]
-        self.has(remote[:remote.index("fn ", 3)], "-> bool { is_final_answer(error) ||",
-                 "stops_remote_session")
-        final = store[store.index("fn is_final_answer("):]
-        self.has(final[:final.index("fn ", 3)], "-> bool { matches!( error.kind(), "
-                 "io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput", "is_final_answer")
+        # What the code does is a Rust test's to hold, not this one's:
+        # maki-witness's server_tests.rs
+        # (`a_state_changed_while_locked_is_refused_as_invalid_then_as_unavailable`)
+        # refuses the next request as invalid, a final answer to the client,
+        # and later ones as unavailable.
         guide = prose("docs/remote-witness-service.md")
         self.lacks(guide, "stops decoding while `serve` holds its lock also makes it answer "
                           "unavailable until a restart", "remote-witness-service.md")

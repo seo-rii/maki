@@ -9,7 +9,6 @@ fuzz qualification workflow the CPU-hours of SPEC §56 per target, recorded,
 and the workspace manifest the baseline toolchain the jobs pin."""
 
 import fnmatch
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+
+from scripts import fixtures
 
 
 ROOT = Path(__file__).parents[1]
@@ -96,18 +97,13 @@ sys.exit(1)
 
 def campaign():
     """scripts/fuzz_campaign.py, which plans and records the fuzz qualification."""
-    spec = importlib.util.spec_from_file_location("fuzz_campaign", CAMPAIGN)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return fixtures.load_script(CAMPAIGN)
 
 
 def step_script(name, workflow=WORKFLOW):
-    """The `run` block of a workflow step, as the runner's shell receives it."""
-    step = workflow.read_text().split(f"      - name: {name}\n", 1)[1]
-    run = re.search(r"(?m)^        run: \|\n((?:          .*\n)+)", step)
-    assert run is not None, f"{name} must have an executable shell block"
-    return "".join(line[10:] + "\n" for line in run.group(1).splitlines())
+    """The `run` value of the one step of a workflow named `name`, as the
+    runner's shell receives it."""
+    return fixtures.run_script(fixtures.workflow_step(workflow, name))
 
 
 def run_step(name, root, environment, replacements=()):
@@ -179,7 +175,7 @@ class ReleaseGateContract(unittest.TestCase):
         # A scheduled run sets a base a million seeds past the last run's;
         # every other run (dispatch, integration pull request) keeps the
         # committed seeds the coverage floors were measured on.
-        step = dict(steps(jobs()["nightly-gates"]))[GATE_STEP]
+        step = fixtures.step(jobs()["nightly-gates"], GATE_STEP)
         self.assertIn(
             "        env:\n          MAKI_SWEEP_SEED_BASE: ${{ github.event_name == 'schedule'"
             " && format('{0}000000', github.run_number) || '0' }}\n", step)
@@ -214,7 +210,7 @@ class ReleaseGateContract(unittest.TestCase):
                               "--workspace", "--profile", "--locked", "--no-fail-fast",
                               "--test")], [])
         # It runs after a failing release gate as well.
-        step = dict(steps(jobs()["nightly-gates"]))[SANITIZER_GATE_STEP]
+        step = fixtures.step(jobs()["nightly-gates"], SANITIZER_GATE_STEP)
         self.assertEqual(step_condition(step), NOT_CANCELLED)
 
     def test_the_sanitizer_profile_is_release_with_debug_assertions(self):
@@ -537,9 +533,13 @@ class NightlyArtifactGates(unittest.TestCase):
 
     def test_fake_refusal_matches_the_daemon_message(self):
         # The gate greps a stable part of this message; rewording it in the
-        # daemon must update the gate in the same change.
-        self.assertIn('"provider \\"fake\\" is not compiled into this build (feature '
-                      '`fake-provider`); \\\n', DAEMON.read_text())
+        # daemon must update the gate in the same change. The daemon's
+        # literal is compared with its continuation lines joined, so where
+        # it wraps does not matter.
+        message = FAKE_REFUSAL.removeprefix("error: config invalid: ")
+        self.assertNotEqual(message, FAKE_REFUSAL)
+        source = re.sub(r"\\\n\s*", "", DAEMON.read_text())
+        self.assertIn('"' + message.replace('"', '\\"') + '"', source)
         self.assertIn("provider \"fake\" is not compiled into this build", FAKE_REFUSAL)
 
 
@@ -557,7 +557,7 @@ FIXTURE_ATTRIBUTE = '#[ignore = "subprocess fixture, invoked explicitly by the c
 def gate_command(name=GATE_STEP):
     """A nightly gate step's command, as words: one command, plain or
     folded (`>-`) over several lines."""
-    step = dict(steps(jobs()["nightly-gates"]))[name]
+    step = fixtures.step(jobs()["nightly-gates"], name)
     run = re.search(r"(?m)^        run: (?:>-\n((?:          .*\n)+)|(.+)\n)", step)
     assert run is not None, f"{name} must run one command"
     return shlex.split(run.group(1) or run.group(2))
@@ -598,24 +598,14 @@ def ignored_test_targets(members=None):
 
 
 def jobs():
-    """Each job's body, by name."""
-    return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", WORKFLOW.read_text()))
-
-
-def steps(job):
-    """(name or action, body) of each step of a job, comments removed. An
-    action is named without the commit it is pinned to
-    (test_ci_security_validation checks the pins)."""
-    body = "".join(line for line in job.splitlines(keepends=True)
-                   if not line.lstrip().startswith("#"))
-    found = re.findall(r"(?ms)^      - (?:name: ([^\n]+)|uses: ([^\n]+))\n(.*?)(?=^      - |\Z)", body)
-    return [(name or uses.split("@", 1)[0], rest) for name, uses, rest in found]
+    """Each job of ci.yml, by name."""
+    return fixtures.jobs(WORKFLOW)
 
 
 def toolchains(job):
     """The toolchain each Rust toolchain step of a job installs."""
     return [re.search(r"(?m)^          toolchain: (\S+)$", rest)[1]
-            for name, rest in steps(job) if name == "dtolnay/rust-toolchain"]
+            for name, rest in fixtures.steps(job) if name == "dtolnay/rust-toolchain"]
 
 
 class RhelUserspaceJob(unittest.TestCase):
@@ -623,11 +613,11 @@ class RhelUserspaceJob(unittest.TestCase):
 
     def setUp(self):
         self.job = jobs()["rhel9"]
-        self.steps = steps(self.job)
+        self.steps = fixtures.steps(self.job)
         self.names = [name for name, _ in self.steps]
 
     def step(self, name):
-        return dict(self.steps)[name]
+        return fixtures.step(self.job, name)
 
     def test_runs_on_every_change_in_a_centos_stream_9_container(self):
         self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + self.job)
@@ -861,7 +851,7 @@ class CgroupLeafRequirement(unittest.TestCase):
 
     def test_the_host_jobs_workspace_tests_require_a_cgroup_v2_leaf(self):
         for job in ("pr", "latest-stable"):
-            step = dict(steps(jobs()[job]))["workspace tests"]
+            step = fixtures.step(jobs()[job], "workspace tests")
             self.assertIn(f'          {self.VARIABLE}: "1"\n', step, job)
 
     def test_no_container_job_requires_it(self):
@@ -891,7 +881,7 @@ class ReleaseFeatureSetTests(unittest.TestCase):
     SOURCE = ROOT / "bins" / "maki" / "tests" / "remote_admin.rs"
 
     def test_the_pr_job_tests_maki_alone_and_requires_the_release_feature_set(self):
-        listed = steps(jobs()["pr"])
+        listed = fixtures.steps(jobs()["pr"])
         names = [name for name, _ in listed]
         self.assertIn(self.STEP, names)
         self.assertLess(names.index("workspace tests"), names.index(self.STEP))
@@ -1043,14 +1033,6 @@ class LeftoverCheck(unittest.TestCase):
                               calls)
 
 
-def workflow_jobs():
-    """Each job's body by name, from the `jobs:` section only (the triggers
-    under `on:` are indented like jobs)."""
-    workflow = WORKFLOW.read_text()
-    section = workflow[workflow.index("\njobs:\n"):]
-    return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", section))
-
-
 def workflow_values(body, indent, key):
     """Scalar values at this mapping depth, including quoted YAML keys."""
     margin = ' ' * indent
@@ -1094,7 +1076,7 @@ class RunLimits(unittest.TestCase):
                 self.assertFalse(group.startswith("ci-"), group)
 
     def test_every_job_has_a_time_limit_below_the_hosted_default(self):
-        found = workflow_jobs()
+        found = jobs()
         self.assertGreater(len(found), 10)
         for job, body in found.items():
             with self.subTest(job=job):
@@ -1108,7 +1090,7 @@ class RunLimits(unittest.TestCase):
     def test_the_host_jobs_run_every_check_after_a_failing_one(self):
         for job in self.HOST_JOBS:
             with self.subTest(job=job):
-                listed = steps(workflow_jobs()[job])
+                listed = fixtures.steps(jobs()[job])
                 names = [name for name, _ in listed]
                 # Setup ends with formatting, the first check; every step after
                 # it runs whatever failed before it, unless the run was
@@ -1139,7 +1121,7 @@ class RunLimits(unittest.TestCase):
                                    "maki-witness-cli"})
         for job in self.HOST_JOBS:
             with self.subTest(job=job):
-                listed = dict(steps(workflow_jobs()[job]))
+                listed = dict(fixtures.steps(jobs()[job]))
                 step = listed[self.SHIPPED_CLIPPY]
                 self.assertEqual(step_condition(step), "${{ !cancelled() }}")
                 run = re.search(r"(?m)^        run: (.+)$", step).group(1)
@@ -1279,13 +1261,13 @@ class StepConditions(unittest.TestCase):
     continue on an error."""
 
     def test_every_step_runs_under_exactly_its_condition(self):
-        found = workflow_jobs()
+        found = jobs()
         self.assertEqual(sorted(found), sorted(STEP_CONDITIONS))
         for job, body in found.items():
             with self.subTest(job=job):
                 code = "".join(line for line in body.splitlines(keepends=True)
                                if not line.lstrip().startswith("#"))
-                listed = steps(body)
+                listed = fixtures.steps(body)
                 # Every step starts with its name or its action, or the
                 # table could not tell it from the step before it.
                 self.assertEqual(len(re.findall(r"(?m)^      - ", code)), len(listed))
@@ -1293,7 +1275,7 @@ class StepConditions(unittest.TestCase):
                                  STEP_CONDITIONS[job])
 
     def test_only_the_opt_in_jobs_have_a_condition_and_only_the_named_jobs_wait(self):
-        for job, body in workflow_jobs().items():
+        for job, body in jobs().items():
             with self.subTest(job=job):
                 conditions = workflow_values(body, 4, "if")
                 self.assertEqual(len(conditions), int(job in OPT_IN_JOBS))
@@ -1312,14 +1294,13 @@ class SystemdLifecycleJob(unittest.TestCase):
     disposable runner VM."""
 
     def setUp(self):
-        self.job = workflow_jobs().get("systemd-lifecycle")
+        self.job = jobs().get("systemd-lifecycle")
         self.assertIsNotNone(self.job, "ci.yml has no systemd-lifecycle job")
-        self.steps = steps(self.job)
+        self.steps = fixtures.steps(self.job)
         self.names = [name for name, _ in self.steps]
 
     def step(self, name):
-        self.assertIn(name, self.names)
-        return dict(self.steps)[name]
+        return fixtures.step(self.job, name)
 
     def test_runs_on_every_change_on_a_runner_vm(self):
         # systemd as PID 1: not a container.
@@ -1364,12 +1345,11 @@ class KernelLifecycleJob(unittest.TestCase):
     def setUp(self):
         self.job = jobs().get("kernel-lifecycle")
         self.assertIsNotNone(self.job, "ci.yml has no kernel-lifecycle job")
-        self.steps = steps(self.job)
+        self.steps = fixtures.steps(self.job)
         self.names = [name for name, _ in self.steps]
 
     def step(self, name):
-        self.assertIn(name, self.names)
-        return dict(self.steps)[name]
+        return fixtures.step(self.job, name)
 
     def test_runs_on_every_change_on_a_runner_vm(self):
         # A VM with systemd as PID 1, udev and the nbd module: not a container.
@@ -1606,10 +1586,7 @@ class KernelLifecycleJob(unittest.TestCase):
         self.assertFalse([call for call in calls if call[0] in ("findmnt", "systemctl")], calls)
 
     def test_the_quick_start_steps_require_the_writers_completion_line(self):
-        spec = importlib.util.spec_from_file_location(
-            "documented_quickstart", Path(__file__).with_name("documented_quickstart.py"))
-        writer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(writer)
+        writer = fixtures.load_script("documented_quickstart.py")
         for name in (QUICKSTART_STEP, STOPPED_STEP):
             with self.subTest(step=name):
                 self.assertIn(f"{shlex.quote(writer.COMPLETION)} ]; then", step_script(name))
@@ -1721,8 +1698,7 @@ BOOTED_GUEST_STEPS = [
 
 def guest_workflow_job():
     """The body of booted-guest.yml's one job, `guest`."""
-    found = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
-                            GUEST_WORKFLOW.read_text().split("\njobs:\n", 1)[1]))
+    found = fixtures.jobs(GUEST_WORKFLOW)
     assert list(found) == ["guest"], list(found)
     return found["guest"]
 
@@ -1759,12 +1735,10 @@ class BootedHostJobs(unittest.TestCase):
         self.jobs[GUEST_WORKFLOW_JOB] = self.guest
 
     def steps_of(self, job):
-        return steps(self.jobs[job])
+        return fixtures.steps(self.jobs[job])
 
     def step(self, job, name):
-        found = dict(self.steps_of(job))
-        self.assertIn(name, found, f"{job} has no step {name!r}")
-        return found[name]
+        return fixtures.step(self.jobs[job], name)
 
     def run_line(self, job, name):
         """A step's `run:` command, which must be a single line."""
@@ -1827,7 +1801,7 @@ class BootedHostJobs(unittest.TestCase):
                 self.assertLess(running, total)
 
     def test_each_package_is_built_from_the_commit_on_its_own_distribution(self):
-        baseline = [name for name, _ in steps(self.jobs["pr"]) if name.startswith("dtolnay/")][:1]
+        baseline = [name for name, _ in fixtures.steps(self.jobs["pr"]) if name.startswith("dtolnay/")][:1]
         for guest, (package, _job, container, filename, builder) in BOOTED_GUESTS.items():
             with self.subTest(guest=guest):
                 body = self.jobs[package]
@@ -2011,11 +1985,11 @@ class FuzzJob(unittest.TestCase):
     def setUp(self):
         self.job = jobs().get("fuzz")
         self.assertIsNotNone(self.job, "ci.yml has no fuzz job")
-        self.steps = steps(self.job)
+        self.steps = fixtures.steps(self.job)
         self.names = [name for name, _ in self.steps]
 
     def step(self, name):
-        return dict(self.steps)[name]
+        return fixtures.step(self.job, name)
 
     def test_a_pinned_nightly_and_cargo_fuzz_off_the_pull_request_path(self):
         self.assertIn("\n    runs-on: ubuntu-latest\n", "\n" + self.job)
@@ -2162,11 +2136,11 @@ class BigEndianSeedReplay(unittest.TestCase):
     def setUp(self):
         self.job = jobs().get("big-endian-seeds")
         self.assertIsNotNone(self.job, "ci.yml has no big-endian-seeds job")
-        self.steps = steps(self.job)
+        self.steps = fixtures.steps(self.job)
         self.names = [name for name, _ in self.steps]
 
     def step(self, name):
-        return dict(self.steps)[name]
+        return fixtures.step(self.job, name)
 
     def test_runs_on_every_change_on_the_baseline_toolchain(self):
         self.assertNotRegex(self.job, r"(?m)^    if:")
@@ -2214,16 +2188,12 @@ class BigEndianSeedReplay(unittest.TestCase):
 
 def qualification_jobs():
     """Each job of the qualification workflow, by name, in order."""
-    text = QUALIFICATION.read_text().split("\njobs:\n", 1)[1]
-    return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", text))
+    return fixtures.jobs(QUALIFICATION)
 
 
 def job_step_script(job, name):
-    """The `run` block of the step `name` of a job's body."""
-    step = job.split(f"      - name: {name}\n", 1)[1]
-    run = re.search(r"(?m)^        run: \|\n((?:          .*\n)+)", step)
-    assert run is not None, f"{name} must have an executable shell block"
-    return "".join(line[10:] + "\n" for line in run.group(1).splitlines())
+    """The `run` value of the one step of a job's body named `name`."""
+    return fixtures.run_script(fixtures.step(job, name))
 
 
 def run_bash(script, root, environment):
@@ -2243,10 +2213,10 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         self.jobs = qualification_jobs()
 
     def step(self, job, name):
-        return dict(steps(self.jobs[job]))[name]
+        return fixtures.step(self.jobs[job], name)
 
     def names(self, job):
-        return [name for name, _ in steps(self.jobs[job])]
+        return [name for name, _ in fixtures.steps(self.jobs[job])]
 
     def test_it_runs_only_when_dispatched_with_the_campaigns_inputs(self):
         on = self.text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
@@ -2266,7 +2236,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
 
     def test_inputs_and_matrix_values_reach_the_shell_only_through_the_environment(self):
         for job, body in self.jobs.items():
-            for name, step in steps(body):
+            for name, step in fixtures.steps(body):
                 run = re.search(r"(?ms)^        run: (.*?)(?=^        [\w-]+:|\Z)", step)
                 if run:
                     with self.subTest(job=job, step=name):
@@ -2319,14 +2289,14 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             self.assertFalse(output.exists() and output.read_text(), "a refused plan wrote outputs")
 
     def test_the_build_is_the_fuzz_jobs(self):
-        ci = dict(steps(jobs()["fuzz"]))
+        ci = dict(fixtures.steps(jobs()["fuzz"]))
         for name in ("dtolnay/rust-toolchain", "install pinned cargo-fuzz"):
             with self.subTest(step=name):
                 self.assertEqual(self.step("build", name), ci[name])
         build = self.step("build", "build every fuzz target")
         self.assertLess(build.index("cp Cargo.lock fuzz/Cargo.lock\n"), build.index("cargo fuzz build\n"))
         self.assertEqual(self.names("build")[-2:], ["actions/upload-artifact"] * 2)
-        uploads = [step for name, step in steps(self.jobs["build"]) if name == "actions/upload-artifact"]
+        uploads = [step for name, step in fixtures.steps(self.jobs["build"]) if name == "actions/upload-artifact"]
         self.assertIn("name: fuzz-binaries\n", uploads[0])
         self.assertIn("name: fuzz-build\n", uploads[1])
 
@@ -2405,7 +2375,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         self.assertEqual(self.names("fuzz")[4:6], ["pack the shard", "actions/upload-artifact"])
         self.assertIn("        if: always()\n", self.step("fuzz", "pack the shard"))
         self.assertEqual(campaign().SHARD_ARCHIVE, "shard.tar")
-        uploads = [step for name, step in steps(fuzz) if name == "actions/upload-artifact"]
+        uploads = [step for name, step in fixtures.steps(fuzz) if name == "actions/upload-artifact"]
         self.assertEqual(len(uploads), 3)
         for upload, condition, name, path in (
                 (uploads[0], "always()", "fuzz-shard-${{ matrix.target }}-${{ matrix.shard }}",
@@ -2423,7 +2393,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         merge = self.jobs["merge"]
         self.assertIn("      matrix:\n        target: ${{ fromJSON(needs.plan.outputs.targets) }}\n", merge)
         # Each shard's artifact to a directory of its own, named after it.
-        download = [step for name, step in steps(merge) if name == "actions/download-artifact"][1]
+        download = [step for name, step in fixtures.steps(merge) if name == "actions/download-artifact"][1]
         self.assertIn("          pattern: fuzz-shard-${{ matrix.target }}-*\n", download)
         self.assertIn("          path: ${{ runner.temp }}/shards\n", download)
         self.assertNotIn("merge-multiple", download)
@@ -2440,7 +2410,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         self.assertEqual(self.names("merge")[-3:], ["pack the merged corpus", "actions/upload-artifact",
                                                     "actions/upload-artifact"])
         self.assertIn("        if: always()\n", self.step("merge", "pack the merged corpus"))
-        uploads = [step for name, step in steps(merge) if name == "actions/upload-artifact"]
+        uploads = [step for name, step in fixtures.steps(merge) if name == "actions/upload-artifact"]
         self.assertEqual(len(uploads), 2)
         for upload, name, path in ((uploads[0], "fuzz-corpus-${{ matrix.target }}",
                                     "${{ runner.temp }}/merged.tar"),

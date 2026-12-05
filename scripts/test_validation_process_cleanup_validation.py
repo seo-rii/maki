@@ -1,5 +1,4 @@
 """Owned launcher cleanup, using local processes without cloud or KVM calls."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+
+from scripts import fixtures
 
 try:
     import campaign_io
@@ -27,9 +28,7 @@ class ProcessCleanupTests(unittest.TestCase):
         for name, filename, classname in (
                 ("gcp", "gcp-reset-validation.py", "RemoteProcess"),
                 ("firecracker", "firecracker-powercut-validation.py", "SerialProcess")):
-            spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            module = fixtures.load_script(filename, name)
             self.runners[name] = (module, getattr(module, classname))
 
     def launch(self, name, leader_exits=True):

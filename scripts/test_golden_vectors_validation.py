@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts import fixtures
 from scripts.check_golden_vectors import GOLDEN, main
 
 
@@ -114,9 +115,7 @@ class GoldenVectorStep(unittest.TestCase):
     """The pr job compares each change with the commit it is made on."""
 
     def setUp(self):
-        workflow = WORKFLOW.read_text()
-        section = workflow[workflow.index("\njobs:\n"):]
-        self.job = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", section))["pr"]
+        self.job = fixtures.jobs(WORKFLOW)["pr"]
 
     def test_the_checkout_holds_the_base_of_the_whole_change(self):
         checkout = re.search(r"(?ms)^      - uses: actions/checkout@.*?(?=^      - )", self.job)[0]

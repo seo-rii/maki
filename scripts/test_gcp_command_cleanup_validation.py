@@ -1,5 +1,4 @@
 """Bounded GCP commands own local process groups; no cloud calls are made."""
-import importlib.util
 import os
 from pathlib import Path
 import select
@@ -11,14 +10,13 @@ import time
 import unittest
 from unittest import mock
 
+from scripts import fixtures
+
 
 @unittest.skipUnless(sys.platform == "linux", "Linux process-group ownership")
 class CommandCleanupTests(unittest.TestCase):
     def setUp(self):
-        spec = importlib.util.spec_from_file_location(
-            "gcp_command_cleanup", Path(__file__).with_name("gcp-reset-validation.py"))
-        self.host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.host)
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_command_cleanup")
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
