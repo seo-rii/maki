@@ -143,6 +143,50 @@ async fn the_validator_excludes_a_candidate_that_does_not_decrypt_the_canary() {
 }
 
 #[tokio::test]
+async fn the_validator_excludes_a_candidate_with_an_integrity_free_other_key() {
+    // Without integrity another key decrypts the canary to other bytes.
+    let other = Arc::new(
+        FakeCryptoProvider::new(UNIT as u32)
+            .with_compat_id(COMPATIBILITY_ID)
+            .with_key(2)
+            .with_integrity_check(false),
+    ) as Arc<dyn CryptoProvider>;
+    let validator = endpoint_validator(context(), Some(canary(1).await), UNIT, 0);
+    let error = validator(other.clone(), other, context())
+        .await
+        .unwrap_err();
+    assert_eq!(error.class(), ErrorClass::ProviderFatal, "{error}");
+    assert!(error.to_string().contains("volume key canary"), "{error}");
+}
+
+#[tokio::test]
+async fn a_canary_record_of_another_volume_never_excludes_a_candidate() {
+    // The attach check refuses such a record, so the validator never holds
+    // one; were it to, the record, not the candidate, is wrong.
+    for foreign in [
+        KeyCanary {
+            volume_uuid: uuid::Uuid::from_u128(7),
+            ..canary(1).await
+        },
+        KeyCanary {
+            unit_index: 0,
+            ..canary(1).await
+        },
+    ] {
+        let validator = endpoint_validator(context(), Some(foreign), UNIT, 0);
+        let error = validate(&validator, 1, 1).await.unwrap_err();
+        assert!(
+            !matches!(
+                error,
+                CryptoError::ProviderFatal(_) | CryptoError::UnsupportedContext(_)
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("volume key canary"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn without_a_canary_the_validator_compares_the_candidate_with_its_reference() {
     let validator = endpoint_validator(context(), None, UNIT, 0);
     validate(&validator, 2, 2).await.unwrap();

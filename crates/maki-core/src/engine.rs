@@ -64,7 +64,9 @@ mod metrics;
 mod unit_locks;
 mod worker;
 
-pub use canary::{check_key_canary, verify_key_canary, KeyCanaryCheck};
+pub use canary::{
+    check_key_canary, decrypt_key_canary, verify_key_canary, KeyCanaryCheck, KeyCanaryDecrypt,
+};
 pub use metrics::{EngineStats, LatencySnapshot, MonitoringSnapshot, ResourceUsage};
 
 use admission::{Admission, ReclaimTicket};
@@ -1424,16 +1426,30 @@ impl Engine {
     /// unit in between, and a checkpoint only moves a version into its slot
     /// or a tombstone onto its discard bit, which keeps each class. Only
     /// units that could not be read (or were never probed) are probed again.
+    ///
+    /// Freshness is checked once before the probes, which check none
+    /// themselves, and once after them when every unit turned out to be
+    /// unwritten: nothing is then appended (each append checks), and a
+    /// session revoked while the probes ran must not see the trim answered.
     fn classify_tombstones(
         volume: &mut Volume,
         units: &mut Vec<(u64, DiscardProbe)>,
     ) -> Result<bool, CoreError> {
+        let probing = units
+            .iter()
+            .any(|(_, class)| *class == DiscardProbe::Unreadable);
+        if probing {
+            volume.check_freshness()?;
+        }
         for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
                 *class = volume.reclaim_unwritten(*unit)?;
             }
         }
         units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
+        if probing && units.is_empty() {
+            volume.check_freshness()?;
+        }
         Ok(units
             .iter()
             .any(|(_, class)| *class == DiscardProbe::Unreadable))
