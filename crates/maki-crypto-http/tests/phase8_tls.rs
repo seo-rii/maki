@@ -162,6 +162,66 @@ async fn tls_server(
     (addr, pem)
 }
 
+/// A client certificate for `maki-client` issued by a CA of its own, which no
+/// server here trusts. (A self-signed one would carry the same subject as the
+/// trusted client certificate and be refused for its signature instead.)
+fn issued_by_another_ca() -> rcgen::CertifiedKey {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name = rcgen::DistinguishedName::new();
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "another client CA");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = ca.self_signed(&ca_key).unwrap();
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["maki-client".to_string()])
+        .unwrap()
+        .signed_by(&key_pair, &ca, &ca_key)
+        .unwrap();
+    rcgen::CertifiedKey { cert, key_pair }
+}
+
+/// An HTTPS listener (TLS 1.3, as [`tls_server`] negotiates) that requires a
+/// client certificate issued by `client_ca` and accepts one connection, which
+/// its acceptor must refuse. The handle yields the rustls error the refusal
+/// ended with: the test sees that the server was reached and why it refused.
+async fn refusing_mtls_server(
+    client_ca: &rcgen::CertifiedKey,
+) -> (
+    std::net::SocketAddr,
+    String, /* server cert pem */
+    tokio::task::JoinHandle<rustls::Error>,
+) {
+    install_crypto_provider();
+    let server_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(server_cert.key_pair.serialize_der());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(client_ca.cert.der().clone()).unwrap();
+    let config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+        )
+        .with_single_cert(vec![server_cert.cert.der().clone()], key_der.into())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refusal = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let Err(error) = acceptor.accept(tcp).await else {
+            panic!("the server accepted a client it must refuse");
+        };
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .unwrap_or_else(|| panic!("the handshake failed without a TLS refusal: {error:?}"))
+            .clone()
+    });
+    (addr, server_cert.cert.pem(), refusal)
+}
+
 fn provider(url: &str, tls: TlsSpec) -> HttpCryptoProvider {
     HttpCryptoProvider::new(HttpProviderSpec {
         base_url: url.to_string(),
@@ -226,30 +286,70 @@ async fn san_mismatch_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mtls_requires_and_accepts_client_identity() {
     let client_identity = rcgen::generate_simple_self_signed(vec!["maki-client".into()]).unwrap();
-    let (addr, cert_pem) = tls_server("localhost", Some(&client_identity)).await;
-    let url = format!("https://localhost:{}", addr.port());
+    let identity_pem = |identity: &rcgen::CertifiedKey| {
+        format!(
+            "{}{}",
+            identity.key_pair.serialize_pem(),
+            identity.cert.pem()
+        )
+    };
 
-    // Without a client certificate: refused.
-    let p = provider(
-        &url,
-        TlsSpec {
-            ca_pem: Some(cert_pem.clone().into_bytes()),
-            identity_pem: None,
-        },
-    );
-    assert!(p.encrypt_batch(&ctx(), &[pt()]).await.is_err());
+    // Without a client certificate, and with one from a CA the server does
+    // not trust: refused. Under TLS 1.3 the server refuses after the client
+    // has finished its side of the handshake and written the request, so the
+    // call sees the server's alert (an endpoint failure) or, when the
+    // connection ends before the alert is read, a cancelled request
+    // (retryable); both occur. Either way the request counts as sent.
+    let stranger = issued_by_another_ca();
+    for (identity, refusal, alert) in [
+        (
+            None,
+            rustls::Error::NoCertificatesPresented,
+            rustls::AlertDescription::CertificateRequired,
+        ),
+        (
+            Some(identity_pem(&stranger)),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            rustls::AlertDescription::UnknownCA,
+        ),
+    ] {
+        let (addr, cert_pem, server) = refusing_mtls_server(&client_identity).await;
+        let p = provider(
+            &format!("https://{addr}"),
+            TlsSpec {
+                ca_pem: Some(cert_pem.into_bytes()),
+                identity_pem: identity.map(String::into_bytes),
+            },
+        );
+        let err = p.encrypt_batch(&ctx(), &[pt()]).await.unwrap_err();
+        let refused = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server was never reached");
+        assert_eq!(refused.unwrap(), refusal);
+        match err.class() {
+            ErrorClass::EndpointFatal => assert!(
+                err.to_string().ends_with(&format!(
+                    "TLS authentication or protocol failure: received fatal alert: {alert:?}"
+                )),
+                "{refusal:?}: {err}"
+            ),
+            ErrorClass::Retryable => assert!(
+                err.to_string().starts_with("retryable: transport error: "),
+                "{refusal:?}: {err}"
+            ),
+            _ => panic!("{refusal:?}: {err:?}"),
+        }
+        assert!(!err.is_not_sent(), "{refusal:?}: {err:?}");
+    }
 
     // With the client identity: works.
-    let identity_pem = format!(
-        "{}{}",
-        client_identity.key_pair.serialize_pem(),
-        client_identity.cert.pem()
-    );
+    let (addr, cert_pem) = tls_server("localhost", Some(&client_identity)).await;
+    let url = format!("https://localhost:{}", addr.port());
     let p = provider(
         &url,
         TlsSpec {
             ca_pem: Some(cert_pem.into_bytes()),
-            identity_pem: Some(identity_pem.into_bytes()),
+            identity_pem: Some(identity_pem(&client_identity).into_bytes()),
         },
     );
     let cts = p.encrypt_batch(&ctx(), &[pt()]).await.unwrap();
