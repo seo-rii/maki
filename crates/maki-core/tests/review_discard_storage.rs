@@ -7,10 +7,13 @@ use maki_format::geometry::Geometry;
 use maki_format::init::{create_volume, create_volume_with_discard};
 use maki_format::layout;
 use maki_format::superblock::Superblock;
-use maki_test_support::crash_backing::FaultOp;
+use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::failpoints;
 use maki_test_support::CrashableBacking;
-use rand::SeedableRng;
+
+/// Power-loss fates of the crash tests below: seed 0 loses every volatile
+/// operation, the others keep random subsets, torn.
+const POWER_LOSS_SEEDS: u64 = 24;
 
 fn superblock(id: u128) -> Superblock {
     Superblock {
@@ -190,54 +193,63 @@ fn discard_map_fallback_cannot_resurrect_a_cleared_marker() {
 
 #[test]
 fn crash_after_durable_punch_preserves_logical_zero() {
-    let backing = Arc::new(CrashableBacking::new());
-    create_volume_with_discard(backing.as_ref(), superblock(0xc4a5a)).unwrap();
-    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
-    volume.write_ct(4, &[0x81; 1032], true).unwrap();
-    volume.checkpoint().unwrap();
-    volume.discard_ct(4, true).unwrap();
-    volume.checkpoint().unwrap();
-    drop(volume);
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let backing = Arc::new(CrashableBacking::new().with_tearing(512));
+        create_volume_with_discard(backing.as_ref(), superblock(0xc4a5a)).unwrap();
+        let mut volume = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        volume.write_ct(4, &[0x81; 1032], true).unwrap();
+        volume.checkpoint().unwrap();
+        volume.discard_ct(4, true).unwrap();
+        volume.checkpoint().unwrap();
+        drop(volume);
 
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(0xd15ca4d));
-    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-    assert!(recovered.read_ct(4).unwrap().is_none());
+        sweep::power_loss(&[&backing], seed);
+        let recovered = Volume::recover(backing, VolumeOptions::default())
+            .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+        assert!(recovered.read_ct(4).unwrap().is_none());
+    }
 }
 
 #[test]
 fn recovery_replays_discard_then_later_write_in_record_order_without_punching() {
-    let backing = Arc::new(CrashableBacking::new());
-    create_volume_with_discard(backing.as_ref(), superblock(0x4e91a7)).unwrap();
-    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
-    volume.write_ct(5, &[0x91; 1032], true).unwrap();
-    volume.checkpoint().unwrap();
-    volume.discard_ct(5, true).unwrap();
-    volume.write_ct(5, &[0x92; 1032], true).unwrap();
-    drop(volume);
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let backing = Arc::new(CrashableBacking::new().with_tearing(512));
+        create_volume_with_discard(backing.as_ref(), superblock(0x4e91a7)).unwrap();
+        let mut volume = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        volume.write_ct(5, &[0x91; 1032], true).unwrap();
+        volume.checkpoint().unwrap();
+        volume.discard_ct(5, true).unwrap();
+        volume.write_ct(5, &[0x92; 1032], true).unwrap();
+        drop(volume);
 
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(0x4e91a7));
-    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-    assert_eq!(recovered.read_ct(5).unwrap().unwrap().1, vec![0x92; 1032]);
+        sweep::power_loss(&[&backing], seed);
+        let recovered = Volume::recover(backing, VolumeOptions::default())
+            .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+        assert_eq!(recovered.read_ct(5).unwrap().unwrap().1, vec![0x92; 1032]);
+    }
 }
 
 #[test]
 fn failed_initial_discard_map_publication_cannot_leave_an_unattachable_data_orphan() {
-    let backing = Arc::new(CrashableBacking::new());
-    create_volume_with_discard(backing.as_ref(), superblock(0x0a4f4a)).unwrap();
-    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
-    backing.set_fault_hook(Some(Arc::new(|operation| match operation {
-        FaultOp::Open { path, create: true } if path.ends_with(".discard.a") => {
-            Some(std::io::Error::other("discard map creation failed"))
-        }
-        _ => None,
-    })));
-    assert!(volume.write_ct(0, &[0xa1; 1032], true).is_err());
-    backing.set_fault_hook(None);
-    drop(volume);
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let backing = Arc::new(CrashableBacking::new().with_tearing(512));
+        create_volume_with_discard(backing.as_ref(), superblock(0x0a4f4a)).unwrap();
+        let mut volume = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        backing.set_fault_hook(Some(Arc::new(|operation| match operation {
+            FaultOp::Open { path, create: true } if path.ends_with(".discard.a") => {
+                Some(std::io::Error::other("discard map creation failed"))
+            }
+            _ => None,
+        })));
+        assert!(volume.write_ct(0, &[0xa1; 1032], true).is_err());
+        backing.set_fault_hook(None);
+        drop(volume);
 
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(0x0a4f4a));
-    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-    assert!(recovered.read_ct(0).unwrap().is_none());
+        sweep::power_loss(&[&backing], seed);
+        let recovered = Volume::recover(backing, VolumeOptions::default())
+            .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+        assert!(recovered.read_ct(0).unwrap().is_none());
+    }
 }
 
 #[test]

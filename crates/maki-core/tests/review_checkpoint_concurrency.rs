@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::{failpoints, CrashableBacking};
-use rand::SeedableRng;
 
 /// How long foreground work may take while a checkpoint is parked in its
 /// slot I/O. The property is that it does not wait for the checkpoint, not
@@ -80,7 +80,7 @@ async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
 }
 
 async fn fixture() -> (Arc<CrashableBacking>, Engine) {
-    let backing = Arc::new(CrashableBacking::new());
+    let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     init::create_volume(
         backing.as_ref(),
         Superblock {
@@ -102,7 +102,17 @@ async fn fixture() -> (Arc<CrashableBacking>, Engine) {
     (backing, engine)
 }
 
+/// Power-loss fates after each concurrent checkpoint: seed 0 loses every
+/// volatile operation, the others keep random subsets, torn.
+const POWER_LOSS_SEEDS: u64 = 24;
+
 async fn concurrent_writes_during_checkpoint(failure: Option<&str>) {
+    for seed in 0..=POWER_LOSS_SEEDS {
+        concurrent_writes_during_checkpoint_then_power_loss(failure, seed).await;
+    }
+}
+
+async fn concurrent_writes_during_checkpoint_then_power_loss(failure: Option<&str>, seed: u64) {
     let (backing, engine) = fixture().await;
     let gate = Arc::new(Gate::default());
     let injection = gate.pause(failure == Some("checkpoint.slot_write"));
@@ -149,7 +159,7 @@ async fn concurrent_writes_during_checkpoint(failure: Option<&str>) {
     assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0x42; 1024]);
     assert_eq!(engine.read(8 * 1024, 1024).await.unwrap(), vec![0x55; 1024]);
     drop(engine);
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(0xc4ec));
+    sweep::power_loss(&[&backing], seed);
     let recovered = attach(&backing).await;
     assert_eq!(recovered.read(0, 1024).await.unwrap(), vec![0x42; 1024]);
     assert_eq!(
