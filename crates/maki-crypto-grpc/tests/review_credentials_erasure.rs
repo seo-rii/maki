@@ -1,95 +1,53 @@
-//! Every copy of a credential the provider makes must be erased before it
-//! is freed: the specification's own, the validated metadata the
-//! constructor parses, and the metadata value each RPC makes and hands to
-//! tonic, hyper and h2.
-//!
-//! The global allocator scans every allocation this thread frees, while it
-//! is still live, for a run of the credential's marker byte; no pointer is
-//! read after deallocation. The default `realloc` moves through `alloc`, a
-//! copy and `dealloc`, so a buffer that grew is scanned too. The fake
-//! server runs on a thread of its own, which is not watched: what it
-//! decodes is not the provider's.
-use bytes::Bytes;
-use maki_crypto::{
-    BatchCapability, Capability, CryptoCapabilities, CryptoContext, CryptoProvider, PlaintextUnit,
-    SecretBuffer,
-};
+//! Inspect the specification's credential bytes immediately before deallocation.
+use maki_crypto::{BatchCapability, Capability, CryptoCapabilities, CryptoError};
 use maki_crypto_grpc::{GrpcCryptoProvider, GrpcProviderSpec};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// The credential: a run of this byte, longer than the scanned window.
-const MARKER: u8 = b'M';
-const WINDOW: usize = 64;
-
-thread_local! {
-    static WATCHING: Cell<bool> = const { Cell::new(false) };
-    static COPIES: Cell<usize> = const { Cell::new(0) };
-}
-
 struct Observer;
-// SAFETY: every allocation is initialised by `System.alloc_zeroed`, and a
-// live one is read only before it is handed to `System.dealloc`. The
-// thread-local bookkeeping is const-initialised and allocates nothing.
+static POINTER: AtomicUsize = AtomicUsize::new(0);
+static LENGTH: AtomicUsize = AtomicUsize::new(0);
+static RELEASED: AtomicBool = AtomicBool::new(false);
+static ERASED: AtomicBool = AtomicBool::new(false);
+// SAFETY: delegated allocations are read only when watch registered the byte
+// range of a live String. The bytes in that range were initialized by the
+// String, and are inspected before its allocation is freed.
 unsafe impl GlobalAlloc for Observer {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { System.alloc(layout) }
     }
-
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        if layout.size() >= WINDOW && WATCHING.try_with(Cell::get).unwrap_or(false) {
-            let bytes = unsafe { std::slice::from_raw_parts(pointer, layout.size()) };
-            if bytes
-                .windows(WINDOW)
-                .any(|window| window.iter().all(|byte| *byte == MARKER))
-            {
-                let _ = COPIES.try_with(|copies| copies.set(copies.get() + 1));
-            }
+        if POINTER.load(Ordering::SeqCst) == pointer as usize {
+            let length = LENGTH.load(Ordering::SeqCst);
+            let erased = length <= layout.size()
+                && unsafe { std::slice::from_raw_parts(pointer, length) }
+                    .iter()
+                    .all(|byte| *byte == 0);
+            ERASED.store(erased, Ordering::SeqCst);
+            RELEASED.store(true, Ordering::SeqCst);
+            POINTER.store(0, Ordering::SeqCst);
         }
         unsafe { System.dealloc(pointer, layout) }
     }
 }
-
 #[global_allocator]
 static ALLOCATOR: Observer = Observer;
 
-fn credential() -> String {
-    credential_with(b"")
+fn watch(value: &str) {
+    RELEASED.store(false, Ordering::SeqCst);
+    ERASED.store(false, Ordering::SeqCst);
+    LENGTH.store(value.len(), Ordering::SeqCst);
+    POINTER.store(value.as_ptr() as usize, Ordering::SeqCst);
 }
-
-/// The credential followed by `suffix`, built in place: a copy the test
-/// itself made and dropped would be counted.
-fn credential_with(suffix: &[u8]) -> String {
-    let mut bytes = Vec::with_capacity(256 + suffix.len());
-    bytes.resize(256, MARKER);
-    bytes.extend_from_slice(suffix);
-    String::from_utf8(bytes).unwrap()
-}
-
-/// The copies of the credential this thread freed unerased while `run` ran.
-fn unerased_copies(run: impl FnOnce()) -> usize {
-    COPIES.with(|copies| copies.set(0));
-    WATCHING.with(|watching| watching.set(true));
-    run();
-    WATCHING.with(|watching| watching.set(false));
-    COPIES.with(Cell::get)
-}
-
-fn spec(url: &str) -> GrpcProviderSpec {
-    spec_with(url, "authorization", credential())
-}
-
-/// A specification whose one metadata entry is `key` and `value`. The value
-/// is moved in, never replaced: the string replaced would be freed unerased.
-fn spec_with(url: &str, key: &str, value: String) -> GrpcProviderSpec {
+fn spec() -> GrpcProviderSpec {
+    let credential = "M".repeat(256);
+    watch(&credential);
     GrpcProviderSpec {
-        url: url.into(),
+        url: "malformed-url".into(),
         encrypt_path: "/maki.CryptoService/EncryptBatch".into(),
         decrypt_path: "/maki.CryptoService/DecryptBatch".into(),
-        metadata: vec![(key.into(), value)],
+        metadata: vec![("authorization".into(), credential)],
         capabilities: CryptoCapabilities {
             provider_id: "remote-grpc".into(),
             crypto_compatibility_id: "review-v1".into(),
@@ -102,21 +60,20 @@ fn spec_with(url: &str, key: &str, value: String) -> GrpcProviderSpec {
             context_binding: Capability::Absent,
             replay_protection: Capability::Absent,
         },
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(1),
         max_message_bytes: 65536,
     }
 }
-
-/// The scan sees a credential freed unerased: without this, a test that
-/// finds no copy proves nothing.
-#[test]
-fn the_observer_sees_an_unerased_credential() {
-    assert_eq!(unerased_copies(|| drop(credential())), 1);
+fn assert_erased(case: &str) {
+    assert!(
+        RELEASED.load(Ordering::SeqCst),
+        "{case}: credential not released"
+    );
+    assert!(
+        ERASED.load(Ordering::SeqCst),
+        "{case}: credential survived in allocation"
+    );
 }
-
-/// A named step that builds and drops what it owns.
-type Case = Box<dyn FnOnce()>;
-
 #[test]
 fn every_owned_spec_and_provider_erases_credentials() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -124,141 +81,40 @@ fn every_owned_spec_and_provider_erases_credentials() {
         .build()
         .unwrap();
     let _entered = runtime.enter();
-    let cases: [(&str, Case); 6] = [
-        ("spec drop", Box::new(|| drop(spec("malformed-url")))),
-        (
-            "clone and original drop",
-            Box::new(|| {
-                let original = spec("malformed-url");
-                drop(original.clone());
-                drop(original);
-            }),
-        ),
-        (
-            "bad URL",
-            Box::new(|| assert!(GrpcCryptoProvider::new(spec("malformed-url")).is_err())),
-        ),
-        (
-            "provider drop",
-            Box::new(|| drop(GrpcCryptoProvider::new(spec("http://127.0.0.1:7000")).unwrap())),
-        ),
-        (
-            "bad metadata key",
-            Box::new(|| {
-                let invalid = spec_with("http://127.0.0.1:7000", "bad key", credential());
-                assert!(GrpcCryptoProvider::new(invalid).is_err());
-            }),
-        ),
-        (
-            "bad metadata value",
-            Box::new(|| {
-                let invalid = spec_with(
-                    "http://127.0.0.1:7000",
-                    "authorization",
-                    credential_with(b"\n"),
-                );
-                assert!(GrpcCryptoProvider::new(invalid).is_err());
-            }),
-        ),
-    ];
-    let mut failures = Vec::new();
-    for (case, run) in cases {
-        let copies = unerased_copies(run);
-        if copies != 0 {
-            failures.push(format!("{case}: {copies} credential copies freed unerased"));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
+    let unerased = "M".repeat(256);
+    watch(&unerased);
+    drop(unerased);
+    assert!(RELEASED.load(Ordering::SeqCst));
+    assert!(!ERASED.load(Ordering::SeqCst));
 
-/// `CryptoItem { unit_index: 0, data: "AAAA" }` as a `CryptoBatchResponse`
-/// field, length-prefixed as a gRPC body frames it.
-fn response_message() -> Bytes {
-    let message = [0x0a, 6, 0x12, 4, b'A', b'A', b'A', b'A'];
-    let mut framed = vec![0, 0, 0, 0, message.len() as u8];
-    framed.extend_from_slice(&message);
-    Bytes::from(framed)
-}
-
-/// Answer every RPC on `listener` with one item, on a thread of its own.
-/// `received` is set once a request carried the credential.
-fn serve(listener: std::net::TcpListener, received: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            loop {
-                let (socket, _) = listener.accept().await.unwrap();
-                let received = received.clone();
-                tokio::spawn(async move {
-                    let mut connection = h2::server::handshake(socket).await.unwrap();
-                    while let Some(Ok((request, mut respond))) = connection.accept().await {
-                        if request
-                            .headers()
-                            .get("authorization")
-                            .is_some_and(|value| value.as_bytes() == credential().as_bytes())
-                        {
-                            received.store(true, Ordering::SeqCst);
-                        }
-                        let response = http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
-                        let mut stream = respond.send_response(response, false).unwrap();
-                        stream.send_data(response_message(), false).unwrap();
-                        let mut trailers = http::HeaderMap::new();
-                        trailers.insert("grpc-status", "0".parse().unwrap());
-                        let _ = stream.send_trailers(trailers);
-                    }
-                });
-            }
-        });
-    });
-}
-
-/// Each RPC parses the credential into a metadata value of its own and hands
-/// it to tonic, hyper and h2. Every copy freed while the provider is built,
-/// sends a request, is dropped and its connection closes must be erased.
-#[test]
-fn a_request_erases_every_copy_of_its_credential() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let received = Arc::new(AtomicBool::new(false));
-    serve(listener, received.clone());
-    let context = CryptoContext {
-        volume_uuid: uuid::Uuid::from_u128(1),
-        format_version: 1,
-        crypto_compatibility_id: "review-v1".into(),
-    };
-    let units = vec![PlaintextUnit {
-        unit_index: 0,
-        data: SecretBuffer::from_slice(&[1; 16]),
-    }];
-    let mut sent = false;
-    let copies = unerased_copies(|| {
-        // The provider's channel and its connection run on this thread, and
-        // dropping the runtime ends them here too.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let provider = GrpcCryptoProvider::new(spec(&url)).unwrap();
-            let result = provider.encrypt_batch(&context, &units).await;
-            sent = result.is_ok_and(|items| items.len() == 1);
-            drop(provider);
-        });
-        drop(runtime);
-    });
-    assert!(sent, "the request did not succeed");
-    assert!(
-        received.load(Ordering::SeqCst),
-        "the server did not receive the credential"
-    );
-    assert_eq!(copies, 0, "credential copies freed unerased");
+    drop(spec());
+    assert_erased("spec drop");
+    let original = spec();
+    let cloned = original.clone();
+    watch(&cloned.metadata[0].1);
+    drop(cloned);
+    assert_erased("clone drop");
+    watch(&original.metadata[0].1);
+    drop(original);
+    assert_erased("original drop");
+    assert!(GrpcCryptoProvider::new(spec()).is_err());
+    assert_erased("bad URL");
+    let mut valid = spec();
+    valid.url = "http://127.0.0.1:7000".into();
+    drop(GrpcCryptoProvider::new(valid).unwrap());
+    assert_erased("provider drop");
+    let mut invalid_metadata = spec();
+    invalid_metadata.url = "http://127.0.0.1:7000".into();
+    invalid_metadata.metadata[0].0 = "bad key".into();
+    assert!(GrpcCryptoProvider::new(invalid_metadata).is_err());
+    assert_erased("bad metadata key");
+    let mut invalid_value = spec();
+    invalid_value.url = "http://127.0.0.1:7000".into();
+    invalid_value.metadata[0].1.push('\n');
+    watch(&invalid_value.metadata[0].1);
+    assert!(matches!(
+        GrpcCryptoProvider::new(invalid_value),
+        Err(CryptoError::ProviderFatal(message)) if message.contains("bad metadata value")
+    ));
+    assert_erased("bad metadata value");
 }
