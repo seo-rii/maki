@@ -8,7 +8,7 @@ use crate::file::GcRemoval;
 use crate::remote_witness::{namespace, Rpc};
 use crate::{Backing, FileBacking, VolumeLock};
 
-pub(super) const TOMBSTONE: &str = ".remote-gc-";
+pub(crate) const TOMBSTONE: &str = ".remote-gc-";
 /// Held exclusively by every operation that changes a remote root.
 pub(super) const OPERATION_LOCK: &str = "remote.operation.lock";
 const REPORT_DETAIL_LIMIT: usize = 4096;
