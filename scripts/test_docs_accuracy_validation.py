@@ -536,15 +536,15 @@ class HelperAndWitnessStatements(DocumentTest):
         def flat(path):
             return " ".join(rust_strings(path).split())
         store = flat("crates/maki-backing/src/remote_witness.rs")
-        self.has(store, "fn invalid(message: &'static str) -> io::Error { "
+        self.has(store, "fn invalid_data(message: &'static str) -> io::Error { "
                         "io::Error::new(io::ErrorKind::InvalidData, message) }", "remote_witness.rs")
-        self.has(store, 'invalid("remote witness changed while locked")', "remote_witness.rs")
+        self.has(store, 'invalid_data("remote witness changed while locked")', "remote_witness.rs")
         wire = flat("crates/maki-witness/src/lib.rs")
         self.has(wire, "io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "
                        "WireError::InvalidRequest", "maki-witness lib.rs")
-        self.has(wire, 'WireError::InvalidRequest => invalid("witness request rejected")',
+        self.has(wire, 'WireError::InvalidRequest => invalid_input("witness request rejected")',
                  "maki-witness lib.rs")
-        self.has(wire, "fn invalid(message: &'static str) -> io::Error { "
+        self.has(wire, "fn invalid_input(message: &'static str) -> io::Error { "
                        "io::Error::new(io::ErrorKind::InvalidInput, message) }", "maki-witness lib.rs")
         session = flat("crates/maki-backing/src/rollback/remote.rs")
         stops = session[session.index("fn stops_session("):]

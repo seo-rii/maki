@@ -38,7 +38,7 @@ impl FailoverClient {
                 .iter()
                 .any(|endpoint| endpoint.address.port() == 0 || !addresses.insert(endpoint.address))
         {
-            return Err(crate::invalid(
+            return Err(crate::invalid_input(
                 "failover requires 1..=8 unique endpoints and a nonzero authority identity",
             ));
         }
@@ -71,7 +71,7 @@ impl Rpc for FailoverClient {
             .as_ref()
             .is_some_and(|expected| expected.identity != self.identity)
         {
-            return Err(crate::corrupt(
+            return Err(crate::invalid_data(
                 "request differs from pinned witness identity",
             ));
         }
@@ -92,7 +92,7 @@ impl Rpc for FailoverClient {
                 Ok(record) => {
                     record.validate()?;
                     if record.identity != self.identity {
-                        return Err(crate::corrupt(
+                        return Err(crate::invalid_data(
                             "response differs from pinned witness identity",
                         ));
                     }
