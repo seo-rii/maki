@@ -120,6 +120,10 @@ pub(super) struct VolumeSnapshot {
     journal_writeback_uncertain: bool,
     overlay_units: usize,
     overlay_bytes: u64,
+    reclamation_pending: bool,
+    reclamation_deferred: bool,
+    reclamation_failures_total: u64,
+    hole_punch_unsupported: bool,
 }
 
 impl VolumeSnapshot {
@@ -138,6 +142,10 @@ impl VolumeSnapshot {
             journal_writeback_uncertain: volume.journal_writeback_uncertain(),
             overlay_units: volume.overlay_len(),
             overlay_bytes: volume.overlay_bytes(),
+            reclamation_pending: volume.has_pending_reclamation(),
+            reclamation_deferred: volume.has_deferred_reclamation(),
+            reclamation_failures_total: volume.reclamation_failures(),
+            hole_punch_unsupported: volume.hole_punch_unsupported(),
         }
     }
 }
@@ -220,6 +228,19 @@ pub struct EngineStats {
     pub journal_writeback_uncertain: bool,
     pub overlay_units: usize,
     pub overlay_bytes: u64,
+    /// A physical reclamation scan (after attach, or after a TRIM behind a
+    /// running scan) has discarded slots left to visit.
+    pub reclamation_pending: bool,
+    /// Releasing discarded slots failed and the scan waits out its backoff
+    /// (one checkpoint interval) before it tries again.
+    pub reclamation_deferred: bool,
+    /// Reclamation attempts (a checkpoint's own punch, or a scan batch)
+    /// whose punch or data sync failed since attach; an `Unsupported`
+    /// answer is not a failure.
+    pub reclamation_failures_total: u64,
+    /// The backing answered a hole punch with "unsupported" since attach:
+    /// discards complete logically but release no backing space.
+    pub hole_punch_unsupported: bool,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_bytes: u64,
@@ -409,6 +430,10 @@ impl Engine {
             journal_writeback_uncertain: volume.journal_writeback_uncertain,
             overlay_units: volume.overlay_units,
             overlay_bytes: resources.overlay_bytes,
+            reclamation_pending: volume.reclamation_pending,
+            reclamation_deferred: volume.reclamation_deferred,
+            reclamation_failures_total: volume.reclamation_failures_total,
+            hole_punch_unsupported: volume.hole_punch_unsupported,
             cache_hits: cache.hits,
             cache_misses: cache.misses,
             cache_bytes: cache.bytes,

@@ -4,6 +4,9 @@
 #![cfg(target_os = "linux")]
 
 #[cfg(target_os = "linux")]
+#[path = "../../maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/native_plugin.rs"]
 mod native_plugin;
 
@@ -294,6 +297,14 @@ fn invalid_configuration_exits_without_ready_or_a_client() {
     let (notify, notify_path) = fixture.notify();
     let mut server = Server::start(&fixture, Some(&notify_path));
     server.wait_failure_without_ready(&notify);
+    // The refusal must be the configuration's: a plugin that fails to load
+    // or an nbdkit that rejects its arguments also exits before READY.
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("maki-nbdkit: startup failed")
+            && diagnostics.contains("config parse error"),
+        "{diagnostics}"
+    );
     assert!(!fixture.control.exists());
 }
 
@@ -308,6 +319,13 @@ fn failed_recovery_exits_without_ready_or_a_client() {
     let (notify, notify_path) = fixture.notify();
     let mut server = Server::start(&fixture, Some(&notify_path));
     server.wait_failure_without_ready(&notify);
+    // The refusal must be recovery's, not any earlier failure to start.
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("maki-nbdkit: startup failed")
+            && diagnostics.contains("no valid superblock"),
+        "{diagnostics}"
+    );
     assert!(!fixture.control.exists());
 }
 
@@ -399,8 +417,9 @@ impl Witness {
         let tls = tempfile::tempdir().unwrap();
         let server_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
-        let server_files = tls_files(tls.path(), "server", &server_key, &writer_key.cert.pem());
-        let writer = tls_files(tls.path(), "writer", &writer_key, &server_key.cert.pem());
+        let server_files =
+            witness_tls::write(tls.path(), "server", &server_key, &writer_key.cert.pem());
+        let writer = witness_tls::write(tls.path(), "writer", &writer_key, &server_key.cert.pem());
         let server = Server::new(ServerOptions {
             tls: server_files,
             principals: vec![Principal {
@@ -477,27 +496,6 @@ impl Drop for Witness {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-    }
-}
-
-fn tls_files(
-    root: &Path,
-    name: &str,
-    key: &rcgen::CertifiedKey,
-    ca: &str,
-) -> maki_witness::TlsFiles {
-    use std::os::unix::fs::PermissionsExt;
-    let ca_file = root.join(format!("{name}.ca.pem"));
-    let cert_file = root.join(format!("{name}.cert.pem"));
-    let key_file = root.join(format!("{name}.key.pem"));
-    std::fs::write(&ca_file, ca).unwrap();
-    std::fs::write(&cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&key_file, key.key_pair.serialize_pem()).unwrap();
-    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    maki_witness::TlsFiles {
-        ca_file,
-        cert_file,
-        key_file,
     }
 }
 

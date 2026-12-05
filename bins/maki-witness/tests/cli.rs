@@ -1,3 +1,6 @@
+#[path = "../../../crates/maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/witness_config.rs"]
 mod witness_config;
 
@@ -157,7 +160,7 @@ fn config_size_type_and_secret_redaction_are_enforced() {
 
 #[test]
 fn real_service_inspect_and_fingerprint_work_and_serve_never_initializes() {
-    use maki_witness::{ClientOptions, Principal, Role, ServerOptions, TlsFiles};
+    use maki_witness::{ClientOptions, Principal, Role, ServerOptions};
     use std::io::BufRead;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -173,21 +176,7 @@ fn real_service_inspect_and_fingerprint_work_and_serve_never_initializes() {
     let server_key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let writer_key = rcgen::generate_simple_self_signed(vec!["writer".to_owned()]).unwrap();
     let save = |name: &str, key: &rcgen::CertifiedKey, roots: &str| {
-        let tls = TlsFiles {
-            ca_file: dir.path().join(format!("{name}.ca")),
-            cert_file: dir.path().join(format!("{name}.cert")),
-            key_file: dir.path().join(format!("{name}.key")),
-        };
-        std::fs::write(&tls.ca_file, roots).unwrap();
-        std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-        std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-        }
-        tls
+        witness_tls::write(dir.path(), name, key, roots)
     };
     let server = save("server", &server_key, &writer_key.cert.pem());
     let writer = save("writer", &writer_key, &server_key.cert.pem());

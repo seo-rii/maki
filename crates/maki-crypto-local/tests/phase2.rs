@@ -250,9 +250,48 @@ async fn error_messages_never_contain_plaintext_or_key() {
     let len = cts[0].data.len();
     cts[0].data[len - 1] ^= 1;
     let err = p.decrypt_batch(&ctx(), &cts).await.unwrap_err();
-    let msg = format!("{err}");
-    assert!(!msg.contains("99, 99"), "error leaks plaintext: {msg}");
-    assert!(!msg.contains("11, 11"), "error leaks key: {msg}");
+    // The detector must recognise every rendering a formatter can give the
+    // fixture bytes, or a leak in another form passes unseen.
+    for byte in [0x99u8, 0x11] {
+        let run = vec![byte; 32];
+        let hex = run.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for rendered in [
+            format!("{run:?}"),
+            format!("{run:x?}"),
+            format!("{run:X?}"),
+            format!("{run:#?}"),
+            hex.clone(),
+            hex.to_uppercase(),
+        ] {
+            assert!(
+                leaks_byte_run(&rendered, byte),
+                "detector misses {rendered}"
+            );
+        }
+    }
+    for msg in [format!("{err}"), format!("{err:?}"), format!("{err:#?}")] {
+        assert!(!leaks_byte_run(&msg, 0x99), "error leaks plaintext: {msg}");
+        assert!(!leaks_byte_run(&msg, 0x11), "error leaks key: {msg}");
+    }
+}
+
+/// Whether `text` holds a run of `byte` as `{:?}`, `{:x?}`, `{:X?}` or
+/// `{:#?}` print a byte slice, or as a hex dump in either case.
+fn leaks_byte_run(text: &str, byte: u8) -> bool {
+    let compact: String = text.split_whitespace().collect();
+    let forms = [
+        format!("{byte}"),
+        format!("{byte:x}"),
+        format!("{byte:X}"),
+        format!("{byte:#x}"),
+        format!("{byte:#X}"),
+    ];
+    forms
+        .iter()
+        .any(|f| compact.contains(&[f.as_str(); 3].join(",")))
+        || text
+            .to_ascii_lowercase()
+            .contains(&format!("{byte:02x}").repeat(4))
 }
 
 /// Every transport must pass the same provider conformance suite (SPEC §51).

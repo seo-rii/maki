@@ -149,6 +149,15 @@ async fn setup_error(tls: bool, failure: SetupFailure) -> CryptoError {
     error
 }
 
+/// A failure during TLS setup ends the connection attempt before the request
+/// could be written: the error must say so, or a provider that is not
+/// `retry_safe` fails the request instead of trying another endpoint.
+async fn tls_setup_error(failure: SetupFailure) -> CryptoError {
+    let error = setup_error(true, failure).await;
+    assert!(error.is_not_sent(), "{error:?}");
+    error
+}
+
 #[tokio::test]
 async fn plain_http_early_close_is_retryable_control() {
     let error = setup_error(false, SetupFailure::Close).await;
@@ -157,26 +166,26 @@ async fn plain_http_early_close_is_retryable_control() {
 
 #[tokio::test]
 async fn tls_early_close_without_any_certificate_must_remain_retryable() {
-    let error = setup_error(true, SetupFailure::Close).await;
+    let error = tls_setup_error(SetupFailure::Close).await;
     assert_eq!(error.class(), ErrorClass::Retryable, "{error:?}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn tls_setup_reset_is_retryable() {
-    let error = setup_error(true, SetupFailure::Reset).await;
+    let error = tls_setup_error(SetupFailure::Reset).await;
     assert_eq!(error.class(), ErrorClass::Retryable, "{error:?}");
 }
 
 #[tokio::test]
 async fn invalid_tls_record_is_endpoint_fatal() {
-    let error = setup_error(true, SetupFailure::InvalidRecord).await;
+    let error = tls_setup_error(SetupFailure::InvalidRecord).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error:?}");
 }
 
 #[tokio::test]
 async fn explicit_tls_protocol_refusal_is_endpoint_fatal() {
-    let error = setup_error(true, SetupFailure::FatalAlert).await;
+    let error = tls_setup_error(SetupFailure::FatalAlert).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error:?}");
 }
 

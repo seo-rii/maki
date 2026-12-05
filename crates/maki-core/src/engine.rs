@@ -54,6 +54,7 @@ use maki_format::geometry::Geometry;
 use maki_format::FormatError;
 
 use crate::error::CoreError;
+use crate::fp;
 use crate::recovery::RecoveryError;
 use crate::volume::{DiscardProbe, Volume, VolumeOptions};
 
@@ -1012,6 +1013,8 @@ impl Engine {
         let last = (end - 1) / unit_size;
 
         // Serialize against other writers/RMW of the same units (SPEC §28).
+        // The failpoint lets a test see a request arrive at its unit locks.
+        fp("engine.unit_lock")?;
         let guards = Arc::new(self.inner.unit_locks.lock_range(first, last).await);
 
         // Build plaintext for each touched unit (RMW for partial coverage).
@@ -1227,6 +1230,7 @@ impl Engine {
             .admit(self.admission_cost(first * unit_size, bytes))
             .await?;
         self.check_freshness(admission.clone()).await?;
+        fp("engine.unit_lock")?;
         let guards = Arc::new(self.inner.unit_locks.lock_range(first, end - 1).await);
         self.publish_batch(JournalBatch::discards(first, end), fua, admission, guards)
             .await

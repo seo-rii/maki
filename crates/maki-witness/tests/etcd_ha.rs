@@ -1,8 +1,10 @@
 //! Protocol regressions plus a real, disposable three-member quorum gate.
 
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
 use std::sync::{mpsc, Arc};
 
 use base64::Engine as _;
@@ -36,31 +38,14 @@ struct Credentials {
     server: Arc<rustls::ServerConfig>,
 }
 
-fn write_identity(dir: &Path, name: &str, cert: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let files = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca.pem")),
-        cert_file: dir.join(format!("{name}.cert.pem")),
-        key_file: dir.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&files.ca_file, ca).unwrap();
-    std::fs::write(&files.cert_file, cert.cert.pem()).unwrap();
-    std::fs::write(&files.key_file, cert.key_pair.serialize_pem()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&files.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    files
-}
-
 impl Credentials {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let client = rcgen::generate_simple_self_signed(vec!["witness-backend".into()]).unwrap();
-        let client_files = write_identity(dir.path(), "client", &client, &server.cert.pem());
+        let client_files = witness_tls::write(dir.path(), "client", &client, &server.cert.pem());
         #[cfg(all(unix, feature = "etcd-qualification"))]
-        let server_files = write_identity(dir.path(), "server", &server, &client.cert.pem());
+        let server_files = witness_tls::write(dir.path(), "server", &server, &client.cert.pem());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(client.cert.der().clone()).unwrap();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -1079,7 +1064,7 @@ mod quorum {
                 rcgen::CertifiedKey { cert, key_pair }
             };
             let client_cert = signed("maki-test-service", vec!["maki-test-service".into()]);
-            let client = write_identity(dir.path(), "client", &client_cert, &ca_cert.pem());
+            let client = witness_tls::write(dir.path(), "client", &client_cert, &ca_cert.pem());
             let clients: Vec<_> = (0..3).map(|_| address()).collect();
             let peers: Vec<_> = (0..3).map(|_| address()).collect();
             let proxies: Vec<_> = peers.iter().map(|peer| PeerProxy::new(*peer)).collect();
@@ -1100,7 +1085,7 @@ mod quorum {
             };
             for i in 0..3 {
                 let cert = signed("localhost", vec!["localhost".into(), "127.0.0.1".into()]);
-                let tls = write_identity(
+                let tls = witness_tls::write(
                     cluster.dir.path(),
                     &format!("node{i}"),
                     &cert,
@@ -1794,7 +1779,7 @@ fn the_frontend_handler_ends_backend_work_at_the_connection_deadline() {
     let store = EtcdStore::open(members(&credentials, &[member.local_addr().unwrap()])).unwrap();
     assert_eq!(kinds(&requests, 1), ["range"]);
     worker.join().unwrap();
-    let handler = maki_witness::etcd::record_handler(store);
+    let handler = maki_witness::record_handler(store);
     let claim = serde_json::to_vec(&claim()).unwrap();
 
     // A deadline that has passed: nothing is sent to etcd.

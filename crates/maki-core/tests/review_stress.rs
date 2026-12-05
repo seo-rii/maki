@@ -465,6 +465,9 @@ const ARMED_ELSEWHERE: &[(&str, &str)] = &[
     ("store.data_size_sync", "review_r3b_durability.rs"),
     ("store.adopted_alloc_store", "review_r3b_durability.rs"),
     ("store.damage_marks_store", "review_r3b_durability.rs"),
+    // Not a persistence boundary: it shows a test a write or a trim
+    // arriving at its unit locks.
+    ("engine.unit_lock", "review_discard_unit_order.rs"),
 ];
 
 /// Every `fp("...")` name in maki-core's sources, with the file it is in.

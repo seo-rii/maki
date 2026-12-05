@@ -62,8 +62,11 @@ fn check_passes_then_fails_closed_on_corruption() {
 
     scribble(&format!("{root}/superblock.b"), 100);
     let out = run(&root);
-    assert!(!out.status.success(), "both corrupt: must fail");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("check FAILED"));
+    // A failed check, not a usage error (2) or a panic (101).
+    assert_eq!(out.status.code(), Some(1), "both corrupt: must fail");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("no valid superblock"), "{report}");
+    assert!(report.contains("check FAILED"), "{report}");
 }
 
 #[test]
@@ -72,7 +75,12 @@ fn check_rejects_a_root_that_is_not_a_volume() {
     let empty = dir.path().join("empty").to_string_lossy().into_owned();
     std::fs::create_dir_all(&empty).unwrap();
     let out = run(&empty);
-    assert!(!out.status.success(), "empty root must not pass");
+    // The check ran and failed on the missing superblocks: not a usage
+    // error (2), a panic (101) or a refusal to open the root.
+    assert_eq!(out.status.code(), Some(1), "empty root must not pass");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("no valid superblock"), "{report}");
+    assert!(report.contains("check FAILED"), "{report}");
 }
 
 /// R5-026: the checker opened the root with `FileBacking::new`, which
@@ -89,7 +97,21 @@ fn check_of_a_missing_root_creates_nothing() {
             command.arg("--deep");
         }
         let out = command.output().expect("spawn maki-check");
-        assert!(!out.status.success(), "a missing root must not pass");
+        // Refused as a root that does not exist, not as misuse (2) or by a
+        // panic (101).
+        assert_eq!(out.status.code(), Some(1), "a missing root must not pass");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error
+                .lines()
+                .any(|line| line.starts_with(&format!("error: {}: ", missing.display()))),
+            "{error}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         assert!(
             !dir.path().join("typo").exists(),
             "the checker created the missing root"

@@ -20,8 +20,8 @@ Status reports these observation boundaries:
 | `observability.cache_snapshot` | `current` when cache statistics can be observed immediately, otherwise `unavailable` |
 | `io_state`, `drain_error`, `io_active_callbacks` | Current admission/drain state and the number of admitted NBD callbacks that have not finished, independently of the volume metadata observation |
 
-Journal sequences, journal size and overlay size come from one volume
-observation. When it is cached, those values remain the last observed values;
+Journal sequences, journal size, overlay size and the `reclamation` state
+come from one volume observation. When it is cached, those values remain the last observed values;
 they are not reset to zero. Admission, latency and checkpoint counters are
 sampled separately and may already include newer activity. The response is
 an observation of those components, not a transaction across all of them.
