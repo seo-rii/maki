@@ -425,9 +425,9 @@ pub fn websocket_frames(data: &[u8]) -> bool {
 }
 
 /// The gRPC provider's reading of a response's initial headers, of its body
-/// as tonic polls it and of its message (`maki_crypto_grpc::fuzzing::response`,
-/// which describes the input). An input is accepted when the provider
-/// accepts what it read.
+/// through tonic's own client over the provider's channel and of its message
+/// (`maki_crypto_grpc::fuzzing::response`, which describes the input). An
+/// input is accepted when the provider accepts what it read.
 pub fn grpc_response(data: &[u8]) -> bool {
     maki_crypto_grpc::fuzzing::response(data)
 }

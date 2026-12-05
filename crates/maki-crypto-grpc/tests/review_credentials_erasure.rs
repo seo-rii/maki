@@ -1,5 +1,5 @@
-//! Inspect live allocations immediately before deallocation, never after free.
-use maki_crypto::{BatchCapability, Capability, CryptoCapabilities};
+//! Inspect the specification's credential bytes immediately before deallocation.
+use maki_crypto::{BatchCapability, Capability, CryptoCapabilities, CryptoError};
 use maki_crypto_grpc::{GrpcCryptoProvider, GrpcProviderSpec};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,16 +7,24 @@ use std::time::Duration;
 
 struct Observer;
 static POINTER: AtomicUsize = AtomicUsize::new(0);
+static LENGTH: AtomicUsize = AtomicUsize::new(0);
 static RELEASED: AtomicBool = AtomicBool::new(false);
 static ERASED: AtomicBool = AtomicBool::new(false);
+// SAFETY: delegated allocations are read only when watch registered the byte
+// range of a live String. The bytes in that range were initialized by the
+// String, and are inspected before its allocation is freed.
 unsafe impl GlobalAlloc for Observer {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         if POINTER.load(Ordering::SeqCst) == pointer as usize {
-            let bytes = unsafe { std::slice::from_raw_parts(pointer, layout.size()) };
-            ERASED.store(bytes.iter().all(|byte| *byte == 0), Ordering::SeqCst);
+            let length = LENGTH.load(Ordering::SeqCst);
+            let erased = length <= layout.size()
+                && unsafe { std::slice::from_raw_parts(pointer, length) }
+                    .iter()
+                    .all(|byte| *byte == 0);
+            ERASED.store(erased, Ordering::SeqCst);
             RELEASED.store(true, Ordering::SeqCst);
             POINTER.store(0, Ordering::SeqCst);
         }
@@ -27,9 +35,10 @@ unsafe impl GlobalAlloc for Observer {
 static ALLOCATOR: Observer = Observer;
 
 fn watch(value: &str) {
-    POINTER.store(value.as_ptr() as usize, Ordering::SeqCst);
     RELEASED.store(false, Ordering::SeqCst);
     ERASED.store(false, Ordering::SeqCst);
+    LENGTH.store(value.len(), Ordering::SeqCst);
+    POINTER.store(value.as_ptr() as usize, Ordering::SeqCst);
 }
 fn spec() -> GrpcProviderSpec {
     let credential = "M".repeat(256);
@@ -72,6 +81,12 @@ fn every_owned_spec_and_provider_erases_credentials() {
         .build()
         .unwrap();
     let _entered = runtime.enter();
+    let unerased = "M".repeat(256);
+    watch(&unerased);
+    drop(unerased);
+    assert!(RELEASED.load(Ordering::SeqCst));
+    assert!(!ERASED.load(Ordering::SeqCst));
+
     drop(spec());
     assert_erased("spec drop");
     let original = spec();
@@ -92,5 +107,14 @@ fn every_owned_spec_and_provider_erases_credentials() {
     invalid_metadata.url = "http://127.0.0.1:7000".into();
     invalid_metadata.metadata[0].0 = "bad key".into();
     assert!(GrpcCryptoProvider::new(invalid_metadata).is_err());
-    assert_erased("bad metadata");
+    assert_erased("bad metadata key");
+    let mut invalid_value = spec();
+    invalid_value.url = "http://127.0.0.1:7000".into();
+    invalid_value.metadata[0].1.push('\n');
+    watch(&invalid_value.metadata[0].1);
+    assert!(matches!(
+        GrpcCryptoProvider::new(invalid_value),
+        Err(CryptoError::ProviderFatal(message)) if message.contains("bad metadata value")
+    ));
+    assert_erased("bad metadata value");
 }

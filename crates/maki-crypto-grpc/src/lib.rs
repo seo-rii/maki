@@ -432,14 +432,24 @@ fn status_from_http(status: tonic::codegen::http::StatusCode) -> tonic::Status {
     )
 }
 
-struct BoundedResponseChannel {
-    inner: Channel,
+/// The provider's channel with its response bounds. Generic over the
+/// channel only so that the fuzz harness can run tonic's own client over a
+/// response it makes up (`fuzzing.rs`); the provider uses a [`Channel`].
+struct BoundedResponseChannel<S = Channel> {
+    inner: S,
     limit: usize,
     answered: Answered,
 }
 
-impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
-    for BoundedResponseChannel
+impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
+    for BoundedResponseChannel<S>
+where
+    S: tonic::codegen::Service<
+        tonic::codegen::http::Request<tonic::body::Body>,
+        Response = tonic::codegen::http::Response<tonic::body::Body>,
+    >,
+    S::Error: Into<tonic::codegen::StdError>,
+    S::Future: Send + 'static,
 {
     type Response = tonic::codegen::http::Response<BoundedResponseBody>;
     type Error = tonic::codegen::StdError;
@@ -454,7 +464,7 @@ impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>>
         let limit = self.limit;
         let answered = self.answered.clone();
         Box::pin(async move {
-            let mut response = response.await?;
+            let mut response = response.await.map_err(Into::into)?;
             let status = response.status();
             initial_headers(status, response.headers_mut(), &answered)?;
             Ok(response.map(|inner| BoundedResponseBody {
