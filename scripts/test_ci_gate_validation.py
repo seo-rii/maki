@@ -191,7 +191,7 @@ class ReleaseGateContract(unittest.TestCase):
                               "--workspace", "--profile", "--locked", "--no-fail-fast",
                               "--test")], [])
         # It runs after a failing release gate as well.
-        step = dict(steps(jobs()["nightly-gates"]))[SANITIZER_GATE_STEP]
+        step = fixtures.step(jobs()["nightly-gates"], SANITIZER_GATE_STEP)
         self.assertEqual(step_condition(step), NOT_CANCELLED)
 
     def test_the_sanitizer_profile_is_release_with_debug_assertions(self):
