@@ -10,6 +10,9 @@
 
 #![cfg(unix)]
 
+#[path = "../../../crates/maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/witness_config.rs"]
 mod witness_config;
 
@@ -20,7 +23,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use maki_witness::{Principal, Role, ServerOptions, TlsFiles};
+use maki_witness::{Principal, Role, ServerOptions};
 
 /// An unprivileged uid and gid that is neither root nor this process.
 const NOBODY: u32 = 65534;
@@ -96,15 +99,7 @@ fn serve(config: &Path) -> Result<(), String> {
 fn server_config(dir: &Path, state: &Path) -> std::path::PathBuf {
     let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let writer = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
-    let tls = TlsFiles {
-        ca_file: dir.join("client-ca.pem"),
-        cert_file: dir.join("server.cert.pem"),
-        key_file: dir.join("server.key.pem"),
-    };
-    std::fs::write(&tls.ca_file, writer.cert.pem()).unwrap();
-    std::fs::write(&tls.cert_file, server.cert.pem()).unwrap();
-    std::fs::write(&tls.key_file, server.key_pair.serialize_pem()).unwrap();
-    chmod(&tls.key_file, 0o600);
+    let tls = witness_tls::write(dir, "server", &server, &writer.cert.pem());
     let options = ServerOptions {
         tls,
         principals: vec![Principal {

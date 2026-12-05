@@ -18,29 +18,16 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use maki_witness::{
     certificate_fingerprint, Client, ClientOptions, Principal, Role, Server, ServerOptions,
-    TlsFiles,
 };
 use serde_json::{json, Value};
 
-fn identity(dir: &Path, name: &str, cert: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    use std::os::unix::fs::PermissionsExt;
-    let files = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca.pem")),
-        cert_file: dir.join(format!("{name}.cert.pem")),
-        key_file: dir.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&files.ca_file, ca).unwrap();
-    std::fs::write(&files.cert_file, cert.cert.pem()).unwrap();
-    std::fs::write(&files.key_file, cert.key_pair.serialize_pem()).unwrap();
-    std::fs::set_permissions(&files.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    files
-}
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
 
 fn open_descriptors() -> u64 {
     // The directory handle itself is one of the entries.
@@ -113,8 +100,8 @@ fn descriptor_exhaustion_does_not_stop_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let alice = rcgen::generate_simple_self_signed(vec!["alice".to_owned()]).unwrap();
-    let server_tls = identity(dir.path(), "server", &server_cert, &alice.cert.pem());
-    let alice_tls = identity(dir.path(), "alice", &alice, &server_cert.cert.pem());
+    let server_tls = witness_tls::write(dir.path(), "server", &server_cert, &alice.cert.pem());
+    let alice_tls = witness_tls::write(dir.path(), "alice", &alice, &server_cert.cert.pem());
     let server = Arc::new(
         Server::new(ServerOptions {
             tls: server_tls,

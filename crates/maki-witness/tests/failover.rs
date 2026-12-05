@@ -1,4 +1,7 @@
 //! Real TLS endpoint failures preserve authority identity and exact operations.
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,21 +36,7 @@ impl Fixture {
         let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let writer = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
         let save = |name: &str, key: &rcgen::CertifiedKey, ca: String| {
-            let tls = TlsFiles {
-                ca_file: directory.path().join(format!("{name}.ca")),
-                cert_file: directory.path().join(format!("{name}.cert")),
-                key_file: directory.path().join(format!("{name}.key")),
-            };
-            std::fs::write(&tls.ca_file, ca).unwrap();
-            std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-            std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600))
-                    .unwrap();
-            }
-            tls
+            witness_tls::write(directory.path(), name, key, &ca)
         };
         let client = save("writer", &writer, server.cert.pem());
         let files = save("server", &server, writer.cert.pem());

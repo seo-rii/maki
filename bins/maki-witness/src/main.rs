@@ -14,7 +14,8 @@ use std::sync::Arc;
 use maki_backing::remote_witness::{Action, Record, Request, Role, Rpc, StateStore};
 use maki_witness::etcd::{EtcdOptions, EtcdStore};
 use maki_witness::{
-    certificate_file_fingerprint, record_handler, Client, ClientOptions, Server, ServerOptions,
+    certificate_file_fingerprint, record_handler, Client, ClientOptions, LocalAuthority, Server,
+    ServerOptions,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -260,12 +261,13 @@ fn run(args: &[String]) -> Result<(), Failure> {
             // Validate credentials before opening state; never create state during serve.
             let server = Arc::new(Server::new(config.server)?);
             let handler = if let Some(etcd) = config.etcd {
-                maki_witness::etcd::record_handler(EtcdStore::open(etcd)?)
+                record_handler(EtcdStore::open(etcd)?)
             } else {
                 let state_dir = config.state_dir.as_ref().expect("validated authority");
-                record_handler(StateStore::open(state_dir).map_err(|error| {
+                let store = StateStore::open(state_dir).map_err(|error| {
                     io::Error::new(error.kind(), format!("state_dir {state_dir:?}: {error}"))
-                })?)
+                })?;
+                record_handler(LocalAuthority::from(store))
             };
             let listener = TcpListener::bind(config.listen).map_err(|error| {
                 io::Error::new(error.kind(), format!("listen {}: {error}", config.listen))

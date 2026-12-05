@@ -1,6 +1,8 @@
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::path::Path;
 use std::sync::{mpsc, Arc};
 
 use maki_backing::remote_witness::Action;
@@ -18,25 +20,6 @@ struct Fixture {
     fingerprint: String,
 }
 
-fn identity(dir: &Path, name: &str, cert: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let ca_file = dir.join(format!("{name}.ca.pem"));
-    let cert_file = dir.join(format!("{name}.cert.pem"));
-    let key_file = dir.join(format!("{name}.key.pem"));
-    std::fs::write(&ca_file, ca).unwrap();
-    std::fs::write(&cert_file, cert.cert.pem()).unwrap();
-    std::fs::write(&key_file, cert.key_pair.serialize_pem()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    TlsFiles {
-        ca_file,
-        cert_file,
-        key_file,
-    }
-}
-
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -45,9 +28,9 @@ impl Fixture {
         let bob = rcgen::generate_simple_self_signed(vec!["bob".to_owned()]).unwrap();
         let clients = format!("{}{}", alice.cert.pem(), bob.cert.pem());
         Self {
-            server: identity(dir.path(), "server", &server, &clients),
-            alice: identity(dir.path(), "alice", &alice, &server.cert.pem()),
-            bob: identity(dir.path(), "bob", &bob, &server.cert.pem()),
+            server: witness_tls::write(dir.path(), "server", &server, &clients),
+            alice: witness_tls::write(dir.path(), "alice", &alice, &server.cert.pem()),
+            bob: witness_tls::write(dir.path(), "bob", &bob, &server.cert.pem()),
             fingerprint: certificate_fingerprint(alice.cert.der()),
             dir,
         }
@@ -745,7 +728,7 @@ fn state_rpc_enforces_authenticated_roles_and_preserves_cas_conflicts() {
     use maki_backing::remote_witness::{Action, Request, Rpc, StateStore};
     let fixture = Fixture::new();
     let state = StateStore::create(&fixture.dir.path().join("authority"), [1; 16]).unwrap();
-    let handler = maki_witness::state_handler(state);
+    let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(state));
     let server = Server::new(ServerOptions {
         tls: fixture.server.clone(),
         principals: vec![
@@ -835,7 +818,7 @@ fn exact_state_operation_can_be_resolved_after_lost_tls_reply() {
         expected: Some(released),
         action: Action::Claim,
     };
-    let handler = maki_witness::state_handler(state);
+    let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(state));
     let server = fixture.server();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -884,7 +867,9 @@ fn different_writer_certificate_cannot_release_the_inspected_active_session() {
     use maki_backing::witness::Anchor;
     let fixture = Fixture::new();
     let directory = fixture.dir.path().join("session-authority");
-    let handler = maki_witness::state_handler(StateStore::create(&directory, [1; 16]).unwrap());
+    let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(
+        StateStore::create(&directory, [1; 16]).unwrap(),
+    ));
     let server = Server::new(ServerOptions {
         tls: fixture.server.clone(),
         principals: vec![
@@ -975,7 +960,9 @@ fn same_writer_certificate_cannot_reuse_its_old_key_after_admin_enrollment_recov
     use maki_backing::remote_witness::{Request, Rpc, SessionAuthorization, StateStore};
     let fixture = Fixture::new();
     let directory = fixture.dir.path().join("recovered-authority");
-    let handler = maki_witness::state_handler(StateStore::create(&directory, [1; 16]).unwrap());
+    let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(
+        StateStore::create(&directory, [1; 16]).unwrap(),
+    ));
     let server = Server::new(ServerOptions {
         tls: fixture.server.clone(),
         principals: vec![
