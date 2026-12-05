@@ -722,7 +722,19 @@ struct FakeSystem {
     lingering: Option<(String, usize)>,
     /// The executor's waits, on a manual clock: every sleep, in order.
     sleeps: Vec<Duration>,
+    /// A mount, a mapping or another holder that takes the device with
+    /// its disconnect. The kernel then keeps showing the connection, as it
+    /// does while anything holds the device open, unless `early_release`.
     resource_after_disconnect: Option<&'static str>,
+    /// The disconnect drops the device's `backend` while a mount, a
+    /// mapping or another holder is still on it: a kernel that lets go of
+    /// a connection earlier than the NBD driver that was read (AUD-203),
+    /// the state outside it that the executor's defensive checks are for.
+    early_release: bool,
+    /// The attach records no mapping proof, as releases from before proofs
+    /// did; production's observers refuse to clean up anything live of
+    /// such a record.
+    legacy_record: bool,
     obstruct_record_cleanup: Option<PathBuf>,
     mounted: bool,
     lv_size: u64,
@@ -741,6 +753,18 @@ struct FakeSystem {
     backend_fault_after: Option<(&'static str, BackendFault)>,
     backend_fault_on_probe: Option<(usize, BackendFault)>,
     backend_probes: std::cell::Cell<usize>,
+    /// Once `backend_fault_on_probe` fired: the steps run by then, and the
+    /// answer the fault replaced.
+    backend_fault_fired: std::cell::Cell<Option<(usize, Option<String>)>>,
+    /// Observations of the kernel state so far ([`ObservedSystem`]'s), and
+    /// a change of the device's backend, from then on, right after the
+    /// given one: the device changed while the executor looked at the rest.
+    observations: std::cell::Cell<usize>,
+    backend_change_after_observation: Option<(usize, BackendFault)>,
+    /// The backend change made, and once made, the steps run by then and
+    /// the answer it replaced.
+    backend_changed: std::cell::Cell<Option<BackendFault>>,
+    backend_change_made: std::cell::Cell<Option<(usize, Option<String>)>>,
     /// The overall limit each step ran under ([`command::finish_by`]).
     command_limits: Vec<Option<Instant>>,
     /// Runs after each sleep of the executor's waits, with its number
@@ -1354,7 +1378,46 @@ impl Clock for FakeSystem {
     }
 }
 
+impl BackendFault {
+    fn answer(self) -> io::Result<Option<String>> {
+        match self {
+            Self::Foreign => Ok(Some("other-connection".into())),
+            Self::Missing => Ok(None),
+            Self::Unreadable => Err(io::Error::other("fixture backend unreadable")),
+        }
+    }
+}
+
 impl FakeSystem {
+    /// Count an observation, and make `backend_change_after_observation`'s
+    /// change once it is the one named.
+    fn observed(&self, record: &BoundDeviceRecord) {
+        let count = self.observations.get() + 1;
+        self.observations.set(count);
+        if let Some((after, change)) = self.backend_change_after_observation {
+            if after == count {
+                let shown = self.backends.get(&record.device).cloned();
+                self.backend_change_made
+                    .set(Some((self.steps.len(), shown)));
+                self.backend_changed.set(Some(change));
+            }
+        }
+    }
+
+    /// The fake's one observation, as both recoveries' observers see it:
+    /// like production's, they refuse a live attachment whose record holds
+    /// neither a mapping proof nor an activation intent.
+    fn proven_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
+        let observed = self.detach_observation(record)?;
+        if record.recovery.is_none() && record.recovery_intent.is_none() && observed.any_live() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy attachment has no independent recovery proof; refusing live cleanup",
+            ));
+        }
+        Ok(observed)
+    }
+
     /// What a [`Linger`] does at the sleep just taken.
     fn linger_after_sleep(&mut self) {
         let Some((device, slept)) = &mut self.lingering else {
@@ -1503,16 +1566,19 @@ impl System for FakeSystem {
                     .insert(device.clone(), identifier.unwrap().to_string());
             }
             PlannedStep::NbdDisconnect { device } => {
-                if self.linger.is_some() {
-                    self.lingering = Some((device.clone(), 0));
-                } else if !self.defer_disconnect {
-                    self.backends.remove(device);
-                }
                 match self.resource_after_disconnect {
                     Some("mount") => self.mounted = true,
                     Some("mapping") => self.vg_active = true,
                     Some("holder") => self.extra_holders = true,
                     _ => {}
+                }
+                // The kernel keeps the connection's `backend` while
+                // anything holds the device open (see `early_release`).
+                let held = self.mounted || self.vg_active || self.extra_holders;
+                if self.linger.is_some() {
+                    self.lingering = Some((device.clone(), 0));
+                } else if !self.defer_disconnect && (self.early_release || !held) {
+                    self.backends.remove(device);
                 }
                 if let Some(path) = &self.obstruct_record_cleanup {
                     std::fs::remove_file(path).unwrap();
@@ -1552,31 +1618,59 @@ impl System for FakeSystem {
         Ok("/dev/nbd3".into())
     }
 
-    /// No sysfs to capture from: the fake's attach records no mapping
-    /// proof, as attachments from before proofs existed.
-    fn recovery_proof(&self, _: &BoundDeviceRecord) -> io::Result<Option<recover::RecoveryProof>> {
-        Ok(None)
+    /// The proof production's attach captures of the fixture's one LV: the
+    /// record's NBD device and the LV's mapping on it, as
+    /// [`ObservedSystem`] captures them from its sysfs. With
+    /// `legacy_record` none, as releases from before proofs recorded.
+    fn recovery_proof(
+        &self,
+        record: &BoundDeviceRecord,
+    ) -> io::Result<Option<recover::RecoveryProof>> {
+        if self.legacy_record {
+            return Ok(None);
+        }
+        let nbd = record.device.strip_prefix("/dev/").unwrap();
+        let index: u32 = nbd.strip_prefix("nbd").unwrap().parse().unwrap();
+        let attachment = &record.attachment;
+        let mapping = crate::probe::mapper_name(&attachment.vg_name, &attachment.lv_name);
+        let proof = serde_json::json!({
+            "nodes": [
+                {"name": nbd, "device": [43, index], "dm_name": null, "dm_uuid": null,
+                    "slaves": []},
+                {"name": "dm-0", "device": [253, 0],
+                    "dm_name": mapping,
+                    "dm_uuid": "LVM-aaaaaabbbbccccddddeeeeffffgggggghhhhhhiiiijjjjkkkkllllmmmmnnnnnn",
+                    "slaves": [nbd]},
+            ],
+            "mount_permitted": true,
+        });
+        Ok(Some(serde_json::from_value(proof).unwrap()))
     }
 
-    /// The fake's one observation serves detach and both recoveries.
     fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        self.detach_observation(record)
+        self.proven_observation(record)
     }
 
     fn disconnected_recovery_observation(
         &self,
         record: &BoundDeviceRecord,
     ) -> io::Result<DetachObservation> {
-        self.detach_observation(record)
+        self.proven_observation(record)
     }
 
-    /// The fake runs no commands: a scoped LVM command is its step.
+    /// The fake runs no commands: a scoped LVM command is its step. A grow
+    /// of a record that names its VG UUID (the proof the fake's attach
+    /// records does) follows its `lvextend` with an `lvchange --refresh`,
+    /// which reloads nothing more here and is logged on its own.
     fn run_scoped_lvm(
         &mut self,
         step: &PlannedStep,
         command: std::process::Command,
     ) -> Result<(), ExecError> {
-        drop(command);
+        if command.get_program() == "lvchange" {
+            self.steps.push("lvchange-refresh");
+            return Ok(());
+        }
         self.run_step(step, None)
     }
 
@@ -1596,20 +1690,17 @@ impl System for FakeSystem {
         self.backend_probes.set(probe);
         if let Some((expected, fault)) = self.backend_fault_on_probe {
             if probe == expected {
-                return match fault {
-                    BackendFault::Foreign => Ok(Some("other-connection".into())),
-                    BackendFault::Missing => Ok(None),
-                    BackendFault::Unreadable => Err(io::Error::other("fixture backend unreadable")),
-                };
+                self.backend_fault_fired
+                    .set(Some((self.steps.len(), self.backends.get(device).cloned())));
+                return fault.answer();
             }
+        }
+        if let Some(fault) = self.backend_changed.get() {
+            return fault.answer();
         }
         if let Some((step, fault)) = self.backend_fault_after {
             if self.steps.contains(&step) {
-                return match fault {
-                    BackendFault::Foreign => Ok(Some("other-connection".into())),
-                    BackendFault::Missing => Ok(None),
-                    BackendFault::Unreadable => Err(io::Error::other("fixture backend unreadable")),
-                };
+                return fault.answer();
             }
         }
         Ok(self.backends.get(device).cloned())
@@ -1863,6 +1954,11 @@ fn cleanup_dispatches_an_owned_connection_to_detach() {
     }
 }
 
+/// The record carries the mapping proof the fake's attach records, as
+/// production's does. A device that shows no connection while the mount
+/// and the mapping remain is a state the kernel does not normally show
+/// (it keeps the connection while they hold the device), kept here because
+/// it makes recovery run steps after the line it logs.
 #[test]
 fn cleanup_dispatches_a_known_absent_connection_to_recovery() {
     let absent = |system: &mut FakeSystem| system.backends.clear();
@@ -1884,6 +1980,57 @@ fn cleanup_dispatches_a_known_absent_connection_to_recovery() {
         assert!(!log.contains(DETACH_PATH), "{log}");
         assert_logged_before_the_first_step(&log, RECOVERY_PATH);
     }
+}
+
+/// The fake's attach records a mapping proof, as production's does, so
+/// that the executor's checks that depend on one run in the tests built on
+/// it; a test of a record from before proofs asks for one without.
+#[test]
+fn the_fake_attach_records_a_mapping_proof_unless_asked_for_a_legacy_record() {
+    for legacy_record in [false, true] {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let mut system = FakeSystem {
+            legacy_record,
+            ..Default::default()
+        };
+        execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
+        let record = state.read("pg").unwrap().unwrap();
+        assert_eq!(record.recovery.is_none(), legacy_record);
+        assert!(record.recovery_intent.is_none());
+    }
+}
+
+/// An attachment recorded without a mapping proof or an activation intent,
+/// as releases from before proofs wrote it, whose device shows no
+/// connection while its mount and mapping remain: production's observer
+/// refuses live cleanup of such a record, so cleanup runs nothing and
+/// keeps it. With a proof the same state is unmounted and deactivated
+/// (`cleanup_dispatches_a_known_absent_connection_to_recovery`).
+#[test]
+fn cleanup_keeps_a_record_without_a_proof_whose_mount_and_mapping_remain() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let request = request();
+    let mut system = FakeSystem {
+        legacy_record: true,
+        ..Default::default()
+    };
+    execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+    let record = state.read("pg").unwrap().unwrap();
+    system.steps.clear();
+    system.backends.clear();
+
+    let error = cleanup_with(&plan_detach(&request), &state, &mut system)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("legacy attachment has no independent recovery proof"),
+        "{error}"
+    );
+    assert!(system.steps.is_empty(), "{:?}", system.steps);
+    assert_eq!(state.read("pg").unwrap(), Some(record));
 }
 
 #[test]
@@ -2149,6 +2296,58 @@ fn an_unreadable_backend_during_the_wait_fails_and_keeps_the_record() {
     }
 }
 
+/// The kernel keeps a connection's `backend` and `pid` while anything
+/// holds the device open, a mount or a mapping above all (AUD-203). A
+/// mount, a mapping or another holder that takes the device between the
+/// last observation and the disconnect therefore keeps the connection
+/// shown: detach and cleanup wait the whole release timeout for it, run
+/// nothing more, keep the record and say that the disconnect has not
+/// completed.
+#[test]
+fn a_holder_that_takes_the_device_at_its_disconnect_keeps_the_record() {
+    for verb in ["detach", "cleanup"] {
+        for resource in ["mount", "mapping", "holder"] {
+            let fixture = Fixture::new();
+            let state = fixture.state();
+            let request = request();
+            let mut system = FakeSystem::default();
+            execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+            let record = state.read("pg").unwrap().unwrap();
+            system.steps.clear();
+            system.resource_after_disconnect = Some(resource);
+
+            let error = tear_down(verb, &request, &state, &mut system)
+                .expect_err("retired the record of a device that shows the connection")
+                .to_string();
+
+            assert!(
+                error.contains("disconnect has not completed"),
+                "{verb}, {resource}: {error}"
+            );
+            assert_eq!(
+                system.steps,
+                ["umount", "lvm-deactivate", "nbd-disconnect"],
+                "{verb}, {resource}"
+            );
+            assert_eq!(
+                system.sleeps.iter().sum::<Duration>(),
+                NBD_RELEASE_TIMEOUT,
+                "{verb}, {resource}"
+            );
+            assert_eq!(
+                system.backends.get(&record.device),
+                Some(&record.connection_id),
+                "{verb}, {resource}"
+            );
+            assert_eq!(
+                state.read("pg").unwrap(),
+                Some(record),
+                "{verb}, {resource}"
+            );
+        }
+    }
+}
+
 /// The wait ends by the deadline the caller set for all of its commands
 /// (the failed-start hook's), as the disconnect step itself does: its last
 /// sleep is cut short to end there. A deadline that has passed leaves one
@@ -2207,15 +2406,20 @@ fn the_wait_ends_by_the_callers_deadline() {
     }
 }
 
+/// The checks after the disconnect. A mount, a mapping or a holder left
+/// once the device let go of the connection is a state the NBD driver that
+/// was read does not produce (it keeps the connection while they hold the
+/// device: `a_holder_that_takes_the_device_at_its_disconnect_keeps_the_record`);
+/// `early_release` models a kernel that does.
 #[test]
 fn final_teardown_requires_absent_backend_and_empty_readable_resources() {
-    for fault in [
-        "foreign",
-        "unreadable",
-        "mount",
-        "mapping",
-        "holder",
-        "observation",
+    for (fault, refusal) in [
+        ("foreign", "another NBD client connected it"),
+        ("unreadable", "fixture backend unreadable"),
+        ("mount", "disconnect left the attachment live"),
+        ("mapping", "disconnect left the attachment live"),
+        ("holder", "disconnect left the attachment live"),
+        ("observation", "fixture mismatched or unreadable attachment"),
     ] {
         let fixture = Fixture::new();
         let state = fixture.state();
@@ -2232,12 +2436,15 @@ fn final_teardown_requires_absent_backend_and_empty_readable_resources() {
                 system.backend_fault_after = Some(("nbd-disconnect", BackendFault::Unreadable));
             }
             "observation" => system.observation_error_after = Some("nbd-disconnect"),
-            _ => system.resource_after_disconnect = Some(fault),
+            _ => {
+                system.resource_after_disconnect = Some(fault);
+                system.early_release = true;
+            }
         }
-        assert!(
-            cleanup_with(&plan_detach(&request), &state, &mut system).is_err(),
-            "{fault}"
-        );
+        let error = cleanup_with(&plan_detach(&request), &state, &mut system)
+            .expect_err(fault)
+            .to_string();
+        assert!(error.contains(refusal), "{fault}: {error}");
         assert_eq!(system.steps, ["umount", "lvm-deactivate", "nbd-disconnect"]);
         assert_eq!(state.read("pg").unwrap(), Some(record), "{fault}");
     }
@@ -2733,7 +2940,7 @@ fn review_next_grow_rejects_reused_backend_and_changed_targets() {
     let live = state.read("pg").unwrap().unwrap().connection_id;
     system.backends.insert("/dev/nbd3".into(), live);
     execute_with(&plan_grow(&grow_request()), Some(&state), &mut system).unwrap();
-    assert_eq!(system.steps, ["lvextend", "xfs-growfs"]);
+    assert_eq!(system.steps, ["lvextend", "lvchange-refresh", "xfs-growfs"]);
     // The record is retained: a grow is not a detach.
     assert!(state.read("pg").unwrap().is_some());
 }
@@ -3164,7 +3371,9 @@ impl System for ObservedSystem {
         record: &BoundDeviceRecord,
         verified: &lvm_preflight::VerifiedLvm,
     ) -> io::Result<()> {
-        lvm_preflight::verify_rollback_mapping(record, verified, &self.sysfs)
+        let verified = lvm_preflight::verify_rollback_mapping(record, verified, &self.sysfs);
+        self.fake.observed(record);
+        verified
     }
     fn deactivate_lvm(
         &mut self,
@@ -3206,14 +3415,18 @@ impl System for ObservedSystem {
         recover::capture(record, self.mounts(record).as_bytes(), &self.sysfs).map(Some)
     }
     fn recovery_observation(&self, record: &BoundDeviceRecord) -> io::Result<DetachObservation> {
-        recover::observe(record, self.mounts(record).as_bytes(), &self.sysfs)
+        let observed = recover::observe(record, self.mounts(record).as_bytes(), &self.sysfs);
+        self.fake.observed(record);
+        observed
     }
     fn disconnected_recovery_observation(
         &self,
         record: &BoundDeviceRecord,
     ) -> io::Result<DetachObservation> {
         let observed =
-            recover::observe_disconnected(record, self.mounts(record).as_bytes(), &self.sysfs)?;
+            recover::observe_disconnected(record, self.mounts(record).as_bytes(), &self.sysfs);
+        self.fake.observed(record);
+        let observed = observed?;
         let count = self.fake.recovery_observations.get() + 1;
         self.fake.recovery_observations.set(count);
         if self.fake.holder_after_recovery_observation && count == 1 {
@@ -3275,7 +3488,9 @@ impl System for ObservedSystem {
         } else {
             String::new()
         };
-        crate::detach::observe_kernel(record, mounts.as_bytes(), &self.sysfs)
+        let observed = crate::detach::observe_kernel(record, mounts.as_bytes(), &self.sysfs);
+        self.fake.observed(record);
+        observed
     }
 }
 
@@ -3465,20 +3680,37 @@ fn a_new_attach_refuses_a_mountpoint_with_mounts_below_it() {
     assert!(state.read("pg").unwrap().is_none());
 }
 
+/// A grow whose `lvextend` or `xfs_growfs` failed after taking effect is
+/// retried to the same absolute target. A record that names its VG UUID
+/// (one with a mapping proof) reloads the mapping after a failed
+/// `lvextend` and goes on once it has the target size; a record from
+/// before proofs fails and leaves that to the retry.
 #[test]
 fn growth_retry_does_not_apply_an_increase_twice() {
-    for failure in ["lvextend", "xfs-growfs"] {
+    for (failure, legacy_record) in [
+        ("lvextend", true),
+        ("lvextend", false),
+        ("xfs-growfs", true),
+        ("xfs-growfs", false),
+    ] {
         let fixture = Fixture::new();
         let state = fixture.state();
         let _lock = state.lock().unwrap();
         let mut system = FakeSystem {
             lv_size: 1 << 30,
+            legacy_record,
             ..Default::default()
         };
         execute_with(&plan_attach(&request()), Some(&state), &mut system).unwrap();
         let plan = plan_grow(&grow_request());
         system.fail_after_at = Some(failure);
-        assert!(execute_with(&plan, Some(&state), &mut system).is_err());
+        let first = execute_with(&plan, Some(&state), &mut system);
+        let refreshed = failure == "lvextend" && !legacy_record;
+        assert_eq!(
+            first.is_ok(),
+            refreshed,
+            "{failure}, legacy {legacy_record}: {first:?}"
+        );
         system.fail_after_at = None;
         execute_with(&plan, Some(&state), &mut system).unwrap();
         assert_eq!(
@@ -3928,12 +4160,15 @@ fn refusals_over_live_resources_name_what_is_left() {
         "{error}"
     );
 
-    // A holder that appears with the disconnect.
+    // A holder that appears with the disconnect, on a kernel that drops the
+    // connection all the same: the one that was read keeps showing it, and
+    // the refusal is then that the disconnect has not completed.
     let fixture = Fixture::new();
     let state = fixture.state();
     let mut system = FakeSystem::default();
     execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
     system.resource_after_disconnect = Some("holder");
+    system.early_release = true;
     let error = execute_with(&plan_detach(&request), Some(&state), &mut system)
         .unwrap_err()
         .to_string();
