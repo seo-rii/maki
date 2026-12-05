@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use maki_backing::{Backing, MemBacking};
@@ -146,27 +147,60 @@ fn v3_empty_ciphertext_is_refused_without_reserving_storage() {
 
 /// Slots are punched only after the checkpoint is published (R5-008): a
 /// failed punch completes the checkpoint and leaves the release to the
-/// reclamation scan, which a later checkpoint runs.
+/// reclamation scan, which a later checkpoint runs. The slot's own bytes
+/// show both: still there after the failed punch, released by the retry.
+/// The discard map answers zeros for the unit either way.
 #[test]
 fn failed_punch_is_retried_by_reclamation_even_when_bitmap_is_already_set() {
     let _serial = failpoints::test_lock();
     let backing = Arc::new(MemBacking::new());
     create_volume_with_discard(backing.as_ref(), superblock(0xfa11ed)).unwrap();
-    let mut volume = Volume::recover(backing, VolumeOptions::default()).unwrap();
+    let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    let geometry = volume.superblock().geometry.clone();
+    let raw_slot = |unit: u64| {
+        let (shard, in_shard) = geometry.shard_of_unit(unit);
+        let mut bytes = vec![0; geometry.slot_size as usize];
+        backing
+            .open(&layout::shard_data(shard), false)
+            .unwrap()
+            .read_at(geometry.slot_offset(in_shard), &mut bytes)
+            .unwrap();
+        bytes
+    };
     volume.write_ct(3, &[0x63; 1032], true).unwrap();
     volume.checkpoint().unwrap();
+    assert!(raw_slot(3).iter().any(|b| *b != 0), "unit 3 has no slot");
     volume.discard_ct(3, true).unwrap();
     let owner = std::thread::current().id();
-    let failure = failpoints::set(
-        "discard.punch",
-        failpoints::FailpointAction::Callback(Arc::new(move || {
-            (std::thread::current().id() == owner).then(|| std::io::Error::other("punch failed"))
-        })),
-    );
+    let punches = Arc::new(AtomicUsize::new(0));
+    let failure = {
+        let punches = punches.clone();
+        failpoints::set(
+            "discard.punch",
+            failpoints::FailpointAction::Callback(Arc::new(move || {
+                (std::thread::current().id() == owner).then(|| {
+                    punches.fetch_add(1, Ordering::SeqCst);
+                    std::io::Error::other("punch failed")
+                })
+            })),
+        )
+    };
     volume.checkpoint().unwrap();
+    assert!(
+        punches.load(Ordering::SeqCst) > 0,
+        "the checkpoint did not try to punch the discarded slot"
+    );
+    assert!(
+        raw_slot(3).iter().any(|b| *b != 0),
+        "the failed punch released the slot"
+    );
     assert!(volume.read_ct(3).unwrap().is_none());
     drop(failure);
     volume.checkpoint().unwrap();
+    assert!(
+        raw_slot(3).iter().all(|b| *b == 0),
+        "the next checkpoint did not retry the failed punch"
+    );
     assert!(volume.read_ct(3).unwrap().is_none());
 }
 
