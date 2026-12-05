@@ -650,34 +650,94 @@ fn private_key_loader_refuses_ambiguous_multiple_keys() {
     assert!(Client::new(fixture.client("127.0.0.1:1".parse().unwrap())).is_err());
 }
 
+/// The refusal `Client::new` gives, checked for its kind and its text: a
+/// bare `is_err` also passes on an error the case does not mean (a
+/// permission or open error, or another syntax refusal).
+fn refused(options: ClientOptions, kind: io::ErrorKind, text: &str) {
+    let error = Client::new(options).unwrap_err();
+    assert_eq!(error.kind(), kind, "{error}");
+    assert!(error.to_string().contains(text), "{error}");
+}
+
 #[test]
-fn private_key_syntax_size_and_certificate_pair_are_strict() {
+fn private_key_syntax_and_certificate_pair_are_strict() {
     let fixture = Fixture::new();
     let good = std::fs::read(&fixture.alice.key_file).unwrap();
-    let mut variants = vec![
-        vec![b'x'; 1024 * 1024 + 1],
-        b"-----BEGIN PRIVATE KEY-----\nnot-base64\n-----END PRIVATE KEY-----\n".to_vec(),
+    let client = || fixture.client("127.0.0.1:1".parse().unwrap());
+    let variants = [
+        (
+            b"-----BEGIN PRIVATE KEY-----\nnot-base64\n-----END PRIVATE KEY-----\n".to_vec(),
+            io::ErrorKind::InvalidData,
+            "witness TLS configuration or authentication failed",
+        ),
+        (
+            String::from_utf8(good.clone())
+                .unwrap()
+                .replace("END PRIVATE KEY", "END RSA PRIVATE KEY")
+                .into_bytes(),
+            io::ErrorKind::InvalidInput,
+            "private key PEM labels do not match",
+        ),
+        (
+            good[..good.len() / 2].to_vec(),
+            io::ErrorKind::InvalidInput,
+            "incomplete private key PEM block",
+        ),
     ];
-    variants.push(
-        String::from_utf8(good.clone())
-            .unwrap()
-            .replace("END PRIVATE KEY", "END RSA PRIVATE KEY")
-            .into_bytes(),
-    );
-    variants.push(good[..good.len() / 2].to_vec());
-    for bad in variants {
+    for (bad, kind, text) in variants {
         std::fs::write(&fixture.alice.key_file, bad).unwrap();
-        assert!(Client::new(fixture.client("127.0.0.1:1".parse().unwrap())).is_err());
+        refused(client(), kind, text);
     }
     std::fs::write(&fixture.alice.key_file, &good).unwrap();
-    let mut options = fixture.client("127.0.0.1:1".parse().unwrap());
+    Client::new(client()).unwrap();
+    let mut options = client();
     options.tls.cert_file = fixture.bob.cert_file.clone();
-    assert!(Client::new(options).is_err());
+    let error = Client::new(options).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert_eq!(
+        error.to_string(),
+        "witness TLS configuration or authentication failed"
+    );
     // Public certificate parsing must not silently decode and discard a key block.
     let mut cert = std::fs::read(&fixture.alice.cert_file).unwrap();
     cert.extend_from_slice(&good);
     std::fs::write(&fixture.alice.cert_file, cert).unwrap();
-    assert!(Client::new(fixture.client("127.0.0.1:1".parse().unwrap())).is_err());
+    refused(
+        client(),
+        io::ErrorKind::InvalidInput,
+        "certificate files must not contain private keys",
+    );
+}
+
+/// Every TLS credential file is read whole into a page-locked buffer, so its
+/// size is bounded at 1 MiB. Each file here is valid content followed by
+/// blank lines, which the PEM readers skip: at exactly 1 MiB it loads, one
+/// byte more is refused for its size and for nothing else.
+#[test]
+fn tls_credential_files_are_bounded_at_one_mebibyte() {
+    const LIMIT: usize = 1024 * 1024;
+    let fixture = Fixture::new();
+    let client = || fixture.client("127.0.0.1:1".parse().unwrap());
+    let files = [
+        fixture.alice.key_file.clone(),
+        fixture.alice.cert_file.clone(),
+        fixture.alice.ca_file.clone(),
+    ];
+    for path in &files {
+        let original = std::fs::read(path).unwrap();
+        let mut padded = original.clone();
+        padded.resize(LIMIT, b'\n');
+        std::fs::write(path, &padded).unwrap();
+        Client::new(client()).unwrap_or_else(|error| panic!("{path:?} at 1 MiB: {error}"));
+        padded.push(b'\n');
+        std::fs::write(path, &padded).unwrap();
+        refused(
+            client(),
+            io::ErrorKind::InvalidInput,
+            "TLS credentials must be regular files at most 1 MiB",
+        );
+        std::fs::write(path, &original).unwrap();
+    }
 }
 
 #[test]
