@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::path::validate;
+use crate::path::{self, parent, validate};
 use crate::{Backing, BackingFile, VolumeLock};
 
 #[derive(Default)]
@@ -27,37 +27,21 @@ impl Namespace {
     /// `dir` ("" = root) and each of its ancestors must be a directory,
     /// as for a path lookup on a filesystem.
     fn require_dir(&self, dir: &str) -> io::Result<()> {
-        let mut prefix = String::new();
-        for part in dir.split('/').filter(|part| !part.is_empty()) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            if self.files.contains_key(&prefix) {
-                return Err(io::Error::new(io::ErrorKind::NotADirectory, prefix));
-            }
-            if !self.dirs.contains(&prefix) {
-                return Err(io::Error::new(io::ErrorKind::NotFound, prefix));
-            }
-        }
-        Ok(())
+        path::require_dir(
+            dir,
+            |path| self.files.contains_key(path),
+            |path| self.dirs.contains(path),
+        )
     }
 
     /// The parent of `path` exists and `path` itself is not a directory.
     fn require_file_name(&self, path: &str) -> io::Result<()> {
-        self.require_dir(parent(path))?;
-        if self.dirs.contains(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::IsADirectory,
-                path.to_string(),
-            ));
-        }
-        Ok(())
+        path::require_file_name(
+            path,
+            |path| self.files.contains_key(path),
+            |path| self.dirs.contains(path),
+        )
     }
-}
-
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
 /// In-memory `Backing`. All operations are immediately "durable".

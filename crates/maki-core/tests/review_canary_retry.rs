@@ -273,3 +273,106 @@ async fn authenticated_provider_can_still_rebind_from_existing_ciphertext() {
     backing.crash_all_lost();
     assert_both_copies(&backing);
 }
+
+/// Counts the writes, truncations and data syncs of either canary copy.
+fn count_canary_mutations(backing: &CrashableBacking) -> Arc<AtomicUsize> {
+    let mutations = Arc::new(AtomicUsize::new(0));
+    let observed = mutations.clone();
+    backing.set_fault_hook(Some(Arc::new(move |op| {
+        if matches!(op, FaultOp::WriteAt { path, .. } | FaultOp::SetLen { path, .. }
+            | FaultOp::SyncData { path } if is_canary(path))
+        {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    })));
+    mutations
+}
+
+/// The restore is owed once per attach. The daemon checks the canary once
+/// for every endpoint, one after another, and the engine then once more;
+/// only the first check that finds the canary as it was before the attach
+/// rewrites and syncs its copies. A canary that is no longer the one that
+/// check made durable (the newest copy damaged meanwhile) is restored again.
+#[tokio::test]
+async fn an_attach_restores_the_canary_once_however_often_it_is_verified() {
+    use maki_core::engine::{check_key_canary, KeyCanaryCheck};
+    use maki_core::volume::Volume;
+    use maki_crypto::checked::CheckedProvider;
+    use maki_crypto::CryptoContext;
+
+    let backing = fixture();
+    drop(attach(&backing, KEY, false).await.unwrap());
+    let volume = Arc::new(Volume::recover(backing.process(), Default::default()).unwrap());
+    let superblock = volume.superblock().clone();
+    let context = CryptoContext {
+        volume_uuid: superblock.volume_uuid,
+        format_version: superblock.format_version,
+        crypto_compatibility_id: superblock.crypto_compatibility_id.clone(),
+    };
+    let provider = Arc::new(FakeCryptoProvider::new(UNIT).with_key(KEY));
+    let checked = CheckedProvider::pinned(provider.clone(), UNIT);
+    let check = || check_key_canary(volume.clone(), &checked, &context, false);
+
+    let mutations = count_canary_mutations(&backing);
+    assert_eq!(check().await.unwrap(), KeyCanaryCheck::Verified);
+    assert!(
+        mutations.load(Ordering::SeqCst) > 0,
+        "the first verification restores the canary"
+    );
+    let restored = load_canary(&backing);
+
+    for _ in 0..3 {
+        mutations.store(0, Ordering::SeqCst);
+        assert_eq!(check().await.unwrap(), KeyCanaryCheck::Verified);
+        assert_eq!(mutations.load(Ordering::SeqCst), 0, "restored again");
+        assert_eq!(load_canary(&backing), restored);
+    }
+
+    // Damage the newest copy: the canary loaded now is the older one,
+    // which this attach has not made durable.
+    let newest = [layout::KEY_CANARY_A, layout::KEY_CANARY_B]
+        .into_iter()
+        .find(|side| {
+            AbStore::new(*side, *side)
+                .load::<KeyCanary>(backing.as_ref())
+                .unwrap()
+                == restored
+        })
+        .expect("one copy holds the restored canary");
+    backing.remove(newest).unwrap();
+    assert_eq!(check().await.unwrap(), KeyCanaryCheck::Verified);
+    assert!(
+        mutations.load(Ordering::SeqCst) > 0,
+        "the older copy is restored"
+    );
+    let restored = load_canary(&backing);
+    assert_both_copies(&backing);
+
+    // The engine's own check, on the volume the probes checked, reuses
+    // the restore too.
+    mutations.store(0, Ordering::SeqCst);
+    let volume = Arc::try_unwrap(volume).unwrap_or_else(|_| panic!("volume still shared"));
+    let engine = Engine::attach_recovered(
+        volume,
+        provider,
+        EngineOptions {
+            checkpoint: CheckpointPolicy {
+                emergency_reserve_bytes: 0,
+                low_space_checkpoint_bytes: 0,
+                interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    engine.stop_checkpoint_worker().await;
+    assert_eq!(mutations.load(Ordering::SeqCst), 0);
+    assert_eq!(load_canary(&backing), restored);
+    backing.set_fault_hook(None);
+    drop(engine);
+    backing.crash_all_lost();
+    assert_both_copies(&backing);
+}

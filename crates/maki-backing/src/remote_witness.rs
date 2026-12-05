@@ -48,10 +48,10 @@ fn lock(backing: &dyn Backing) -> io::Result<Box<dyn VolumeLock>> {
     })
 }
 
-fn invalid(message: &'static str) -> io::Error {
+fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn input(message: &'static str) -> io::Error {
+fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 fn denied() -> io::Error {
@@ -76,14 +76,14 @@ fn increment(value: u64, maximum: u64) -> io::Result<u64> {
     value
         .checked_add(1)
         .filter(|v| *v <= maximum)
-        .ok_or_else(|| input("remote witness counter exhausted"))
+        .ok_or_else(|| invalid_input("remote witness counter exhausted"))
 }
 /// The fence of a remote namespace's name: `remote-`, the nonzero fence
 /// and the nonzero session in lower-case hex. Records and GC read a name
 /// with this one rule.
 pub(crate) fn namespace_fence(value: &str) -> io::Result<u64> {
     if value.len() != 56 || !value.starts_with("remote-") || value.as_bytes()[23] != b'-' {
-        return Err(invalid("invalid remote namespace"));
+        return Err(invalid_data("invalid remote namespace"));
     }
     let bytes = value.as_bytes();
     if !bytes[7..23]
@@ -91,12 +91,12 @@ pub(crate) fn namespace_fence(value: &str) -> io::Result<u64> {
         .chain(&bytes[24..])
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
     {
-        return Err(invalid("invalid remote namespace encoding"));
+        return Err(invalid_data("invalid remote namespace encoding"));
     }
     let fence = u64::from_str_radix(&value[7..23], 16)
-        .map_err(|_| invalid("invalid remote namespace fence"))?;
+        .map_err(|_| invalid_data("invalid remote namespace fence"))?;
     if fence == 0 || bytes[24..].iter().all(|b| *b == b'0') {
-        return Err(invalid("nil remote namespace session or fence"));
+        return Err(invalid_data("nil remote namespace session or fence"));
     }
     Ok(fence)
 }
@@ -107,7 +107,9 @@ impl Descriptor {
             || self.anchor.generation > MAX_GENERATION
             || self.epoch > self.anchor.generation
         {
-            return Err(invalid("invalid remote descriptor identity or counters"));
+            return Err(invalid_data(
+                "invalid remote descriptor identity or counters",
+            ));
         }
         namespace_fence(&self.namespace)?;
         Ok(())
@@ -136,7 +138,7 @@ const SNAPSHOT_LOCK: &str = "snapshot.lock";
 pub fn write_snapshot_descriptor(directory: &Path, descriptor: &Descriptor) -> io::Result<()> {
     let bytes = serde_json::to_vec(descriptor).map_err(io::Error::other)?;
     if bytes.len() as u64 > SNAPSHOT_DESCRIPTOR_LIMIT {
-        return Err(invalid("snapshot descriptor exceeds bound"));
+        return Err(invalid_data("snapshot descriptor exceeds bound"));
     }
     let disk = FileBacking::new(directory)?;
     let _lock = disk.try_lock(SNAPSHOT_LOCK)?;
@@ -168,16 +170,16 @@ pub fn read_snapshot_descriptor(directory: &Path) -> io::Result<Descriptor> {
     let file = disk.open(SNAPSHOT_DESCRIPTOR, false)?;
     let length = file.len()?;
     if length == 0 || length > SNAPSHOT_DESCRIPTOR_LIMIT {
-        return Err(invalid("invalid snapshot descriptor size"));
+        return Err(invalid_data("invalid snapshot descriptor size"));
     }
     let mut bytes = vec![0; length as usize];
     file.read_at(0, &mut bytes)?;
     let descriptor: Descriptor =
-        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid snapshot descriptor"))?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid_data("invalid snapshot descriptor"))?;
     descriptor.validate()?;
     if serde_json::to_vec(&descriptor).map_err(io::Error::other)? != bytes || file.len()? != length
     {
-        return Err(invalid(
+        return Err(invalid_data(
             "snapshot descriptor is not canonical or changed while being read",
         ));
     }
@@ -216,7 +218,7 @@ pub struct Record {
 impl Record {
     pub fn validate(&self) -> io::Result<()> {
         if self.identity == [0; 16] {
-            return Err(invalid("nil remote witness identity"));
+            return Err(invalid_data("nil remote witness identity"));
         }
         if self.fence == 0 {
             if self.current.is_some()
@@ -225,29 +227,31 @@ impl Record {
                 || self.restore_source.is_some()
                 || self.last_operation != [0; 16]
             {
-                return Err(invalid("invalid initial remote witness record"));
+                return Err(invalid_data("invalid initial remote witness record"));
             }
             return Ok(());
         }
         if self.session == [0; 16] || self.last_operation == [0; 16] {
-            return Err(invalid("nil remote witness operation or session"));
+            return Err(invalid_data("nil remote witness operation or session"));
         }
         if let Some(current) = &self.current {
             current.validate()?;
             if current.anchor.identity != self.identity
                 || namespace_fence(&current.namespace)? > self.fence
             {
-                return Err(invalid(
+                return Err(invalid_data(
                     "remote witness descriptor is outside its identity or fence",
                 ));
             }
             if self.phase == Phase::Active
                 && current.namespace != namespace(self.fence, self.session)
             {
-                return Err(invalid("active remote namespace differs from its session"));
+                return Err(invalid_data(
+                    "active remote namespace differs from its session",
+                ));
             }
         } else if matches!(self.phase, Phase::Active | Phase::RestoreClaimed) {
-            return Err(invalid(
+            return Err(invalid_data(
                 "remote witness phase requires a current descriptor",
             ));
         }
@@ -257,17 +261,17 @@ impl Record {
                 let current = self
                     .current
                     .as_ref()
-                    .ok_or_else(|| invalid("restore has no current descriptor"))?;
+                    .ok_or_else(|| invalid_data("restore has no current descriptor"))?;
                 if source.anchor.identity != self.identity
                     || source.anchor.generation > current.anchor.generation
                     || source.epoch > current.epoch
                     || namespace_fence(&source.namespace)? > self.fence
                 {
-                    return Err(invalid("invalid remote restore source"));
+                    return Err(invalid_data("invalid remote restore source"));
                 }
             }
             (None, Phase::RestoreClaimed) | (Some(_), _) => {
-                return Err(invalid("remote restore source does not match phase"))
+                return Err(invalid_data("remote restore source does not match phase"))
             }
             (None, _) => {}
         }
@@ -307,7 +311,7 @@ impl SessionAuthorization {
 
     fn hash(&self) -> io::Result<[u8; 32]> {
         if self.0 == [0; 32] {
-            return Err(input("nil session authorization"));
+            return Err(invalid_input("nil session authorization"));
         }
         Ok(digest(AUTHORIZATION_DOMAIN, &self.0))
     }
@@ -434,7 +438,9 @@ impl Stored {
             || self.last_request_hash.is_some() != (self.record.fence != 0)
             || self.session_authorization_hash.is_some() != (self.record.fence != 0)
         {
-            return Err(invalid("unsupported or inconsistent remote witness format"));
+            return Err(invalid_data(
+                "unsupported or inconsistent remote witness format",
+            ));
         }
         self.record.validate()
     }
@@ -453,7 +459,7 @@ pub struct CanonicalState {
 impl CanonicalState {
     pub fn initial(identity: [u8; 16]) -> io::Result<Self> {
         if identity == [0; 16] {
-            return Err(input("nil remote witness identity"));
+            return Err(invalid_input("nil remote witness identity"));
         }
         Ok(Self {
             stored: Stored {
@@ -490,10 +496,12 @@ impl CanonicalState {
     /// Return the inspected record after checking the inspection's preconditions.
     pub fn inspect(&self, request: &Request) -> io::Result<&Record> {
         if request.action != Action::Inspect {
-            return Err(input("expected an inspection request"));
+            return Err(invalid_input("expected an inspection request"));
         }
         if request.authorization.is_some() {
-            return Err(input("inspection must not carry session authorization"));
+            return Err(invalid_input(
+                "inspection must not carry session authorization",
+            ));
         }
         if request
             .expected
@@ -512,7 +520,7 @@ impl CanonicalState {
             return Ok(self.clone());
         }
         if request.operation_id == [0; 16] {
-            return Err(input("nil remote witness operation id"));
+            return Err(invalid_input("nil remote witness operation id"));
         }
         // Hash directly: an ordinary serialization Vec would retain the secret.
         struct RequestHash {
@@ -522,7 +530,7 @@ impl CanonicalState {
         impl io::Write for RequestHash {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if bytes.len() > MAX_BYTES - self.len {
-                    return Err(input("remote witness request too large"));
+                    return Err(invalid_input("remote witness request too large"));
                 }
                 self.hash.update(bytes);
                 self.len += bytes.len();
@@ -538,13 +546,13 @@ impl CanonicalState {
         };
         encoded.hash.update(REQUEST_DOMAIN);
         serde_json::to_writer(&mut encoded, &(role, request))
-            .map_err(|_| input("invalid or oversized remote witness request"))?;
+            .map_err(|_| invalid_input("invalid or oversized remote witness request"))?;
         let request_hash: [u8; 32] = encoded.hash.finalize().into();
         if request.operation_id == self.record().last_operation {
             return if self.stored.last_request_hash == Some(request_hash) {
                 Ok(self.clone())
             } else {
-                Err(input(
+                Err(invalid_input(
                     "remote witness operation id reused with different request or role",
                 ))
             };
@@ -573,7 +581,7 @@ impl CanonicalState {
             let expected = self
                 .stored
                 .session_authorization_hash
-                .ok_or_else(|| invalid("session authorization absent"))?;
+                .ok_or_else(|| invalid_data("session authorization absent"))?;
             let mismatch = authorization
                 .iter()
                 .zip(expected.iter())
@@ -631,7 +639,7 @@ impl StateStore {
     /// The directory must be private to this process's user (see `open`).
     pub fn create(path: &Path, identity: [u8; 16]) -> io::Result<Self> {
         if identity == [0; 16] {
-            return Err(input("nil remote witness identity"));
+            return Err(invalid_input("nil remote witness identity"));
         }
         Self::create_backing(Arc::new(private_state(FileBacking::new(path)?)?), identity)
     }
@@ -643,7 +651,7 @@ impl StateStore {
     /// group or others: whoever can write them can put an older record back.
     pub fn open(path: &Path) -> io::Result<Self> {
         if !std::fs::metadata(path)?.is_dir() {
-            return Err(input("remote witness path is not a directory"));
+            return Err(invalid_input("remote witness path is not a directory"));
         }
         Self::open_backing(Arc::new(private_state(FileBacking::new(path)?)?))
     }
@@ -651,7 +659,7 @@ impl StateStore {
     /// The backing must uphold `Backing`'s persistence and exclusive-lock contract.
     pub fn create_backing(backing: Arc<dyn Backing>, identity: [u8; 16]) -> io::Result<Self> {
         if identity == [0; 16] {
-            return Err(input("nil remote witness identity"));
+            return Err(invalid_input("nil remote witness identity"));
         }
         let lock = lock(backing.as_ref())?;
         if backing.exists(STATE_FILE)? {
@@ -742,7 +750,7 @@ impl StateStore {
             Ok(current) => {
                 self.poisoned = true;
                 return Err(match decode(&current) {
-                    Ok(_) => invalid("remote witness changed while locked"),
+                    Ok(_) => invalid_data("remote witness changed while locked"),
                     Err(error) => error,
                 });
             }
@@ -822,7 +830,7 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
                 _ => {}
             }
             if request.action == Action::Takeover && next.current.is_none() {
-                return Err(input(
+                return Err(invalid_input(
                     "uninitialized backing requires explicit enrollment recovery",
                 ));
             }
@@ -830,7 +838,7 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
                 && (next.current.is_some()
                     || !matches!(next.phase, Phase::Released | Phase::Claimed))
             {
-                return Err(input(
+                return Err(invalid_input(
                     "cannot recover enrollment after its first activation",
                 ));
             }
@@ -839,13 +847,13 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
                 let current = next
                     .current
                     .as_ref()
-                    .ok_or_else(|| input("cannot restore an unenrolled backing"))?;
+                    .ok_or_else(|| invalid_input("cannot restore an unenrolled backing"))?;
                 if source.anchor.identity != next.identity
                     || source.anchor.generation > current.anchor.generation
                     || source.epoch > current.epoch
                     || namespace_fence(&source.namespace)? > next.fence
                 {
-                    return Err(input(
+                    return Err(invalid_input(
                         "restore source is not an earlier descriptor of this volume",
                     ));
                 }
@@ -865,7 +873,7 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
             if descriptor.anchor.identity != next.identity
                 || descriptor.namespace != namespace(next.fence, next.session)
             {
-                return Err(input(
+                return Err(invalid_input(
                     "activation must use the claimed volume and fresh namespace",
                 ));
             }
@@ -874,10 +882,12 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
                     if let Some(current) = &next.current {
                         if descriptor.anchor != current.anchor || descriptor.epoch != current.epoch
                         {
-                            return Err(input("ordinary activation cannot change anchor or epoch"));
+                            return Err(invalid_input(
+                                "ordinary activation cannot change anchor or epoch",
+                            ));
                         }
                     } else if descriptor.anchor.generation != 0 || descriptor.epoch != 0 {
-                        return Err(input(
+                        return Err(invalid_input(
                             "initial activation requires generation and epoch zero",
                         ));
                     }
@@ -889,12 +899,12 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
                     let current = next
                         .current
                         .as_ref()
-                        .ok_or_else(|| invalid("restore has no current descriptor"))?;
+                        .ok_or_else(|| invalid_data("restore has no current descriptor"))?;
                     if descriptor.anchor.generation
                         != increment(current.anchor.generation, MAX_GENERATION)?
                         || descriptor.epoch != increment(current.epoch, MAX_GENERATION)?
                     {
-                        return Err(input(
+                        return Err(invalid_input(
                             "restore must advance current generation and epoch exactly once",
                         ));
                     }
@@ -902,7 +912,7 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
                     // re-encodes its manifest with the new generation. Its hash
                     // therefore changes; it cannot equal the source's root.
                 }
-                _ => return Err(input("activation requires an outstanding claim")),
+                _ => return Err(invalid_input("activation requires an outstanding claim")),
             }
             next.current = Some(descriptor.clone());
             next.restore_source = None;
@@ -910,16 +920,16 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
         }
         Action::Advance { anchor } => {
             if next.phase != Phase::Active {
-                return Err(input("advance requires active writer"));
+                return Err(invalid_input("advance requires active writer"));
             }
             let current = next
                 .current
                 .as_mut()
-                .ok_or_else(|| invalid("active writer has no descriptor"))?;
+                .ok_or_else(|| invalid_data("active writer has no descriptor"))?;
             if anchor.identity != next.identity
                 || anchor.generation != increment(current.anchor.generation, MAX_GENERATION)?
             {
-                return Err(input(
+                return Err(invalid_input(
                     "advance must increment current volume generation exactly once",
                 ));
             }
@@ -927,7 +937,7 @@ fn transition(next: &mut Record, role: Role, request: &Request) -> io::Result<()
         }
         Action::Release => {
             if next.phase == Phase::Released {
-                return Err(input("remote writer is already released"));
+                return Err(invalid_input("remote writer is already released"));
             }
             if next.phase == Phase::RestoreClaimed && role != Role::Admin {
                 return Err(denied());
@@ -943,7 +953,7 @@ fn encode(stored: &Stored) -> io::Result<Vec<u8>> {
     stored.validate()?;
     let body = serde_json::to_vec(stored).map_err(io::Error::other)?;
     if body.len() + 44 > MAX_BYTES {
-        return Err(input("remote witness state too large"));
+        return Err(invalid_input("remote witness state too large"));
     }
     let mut bytes = Vec::with_capacity(body.len() + 44);
     bytes.extend_from_slice(MAGIC);
@@ -956,20 +966,20 @@ fn encode(stored: &Stored) -> io::Result<Vec<u8>> {
 
 fn decode(bytes: &[u8]) -> io::Result<Stored> {
     if bytes.len() < 44 || bytes.len() > MAX_BYTES || &bytes[..8] != MAGIC {
-        return Err(invalid("invalid remote witness envelope"));
+        return Err(invalid_data("invalid remote witness envelope"));
     }
     let len = u32::from_le_bytes(bytes[8..12].try_into().expect("checked fixed length")) as usize;
     if len != bytes.len() - 44
         || digest(STATE_DOMAIN, &bytes[..bytes.len() - 32]) != bytes[bytes.len() - 32..]
     {
-        return Err(invalid("remote witness length or checksum mismatch"));
+        return Err(invalid_data("remote witness length or checksum mismatch"));
     }
     let body = &bytes[12..12 + len];
     let stored: Stored =
-        serde_json::from_slice(body).map_err(|_| invalid("invalid remote witness record"))?;
+        serde_json::from_slice(body).map_err(|_| invalid_data("invalid remote witness record"))?;
     stored.validate()?;
     if serde_json::to_vec(&stored).map_err(io::Error::other)? != body {
-        return Err(invalid("noncanonical remote witness record"));
+        return Err(invalid_data("noncanonical remote witness record"));
     }
     Ok(stored)
 }
@@ -996,7 +1006,9 @@ fn private_state(backing: FileBacking) -> io::Result<FileBacking> {
                 continue;
             };
             if !metadata.is_file() {
-                return Err(input("remote witness state entry is not a regular file"));
+                return Err(invalid_input(
+                    "remote witness state entry is not a regular file",
+                ));
             }
             trusted_state(&format!("state file {name}"), &metadata)?;
         }
@@ -1037,10 +1049,10 @@ fn read_bytes(backing: &dyn Backing) -> io::Result<Vec<u8>> {
     let file = backing.open(STATE_FILE, false)?;
     let len = file.len()?;
     if len == 0 {
-        return Err(invalid(EMPTY_STATE));
+        return Err(invalid_data(EMPTY_STATE));
     }
     if !(44..=MAX_BYTES as u64).contains(&len) {
-        return Err(invalid("invalid remote witness length"));
+        return Err(invalid_data("invalid remote witness length"));
     }
     let mut bytes = vec![0; len as usize];
     file.read_at(0, &mut bytes)?;

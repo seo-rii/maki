@@ -14,11 +14,18 @@ run       one shard: run each of its libFuzzer processes until the kernel
           has charged it its share of CPU time, and record that time, its
           executions and coverage, and the inputs it failed on
 merge     unpack the archive of each of a target's planned shards, merge
-          the seeds and those corpora into one corpus, and record the shards
-          it merged, the coverage that corpus reaches and the inputs the
-          merge failed on
+          the seeds, the kept corpus and those corpora into one corpus, and
+          record the shards it merged, the coverage that corpus reaches and
+          the inputs the merge failed on
 summary   every target's evidence and verdict; fails unless every target
           qualified
+
+and, by hand after a campaign:
+
+keep      take a target's merged corpus from the merge's archive into
+          fuzz/corpus-min/<target>, the kept corpus that the fuzz job of
+          ci.yml, every later campaign and the stable replay
+          (fuzz/harness/tests/review_fuzz_corpus.rs) read beside the seeds
 
 Only the standard library; Linux (os.waitid, os.wait4).
 """
@@ -45,6 +52,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "fuzz" / "Cargo.toml"
+SEEDS = ROOT / "fuzz" / "seeds"
+# What a campaign's merge kept, one directory per target (`keep`): read
+# after the seeds, never written by a run.
+KEPT = ROOT / "fuzz" / "corpus-min"
 
 # libFuzzer's own limit when -max_len is not given.
 LIBFUZZER_MAX_LEN = 4096
@@ -288,6 +299,19 @@ def files_in(directory, *, recursive=False):
     return count, size
 
 
+def kept_corpus(kept):
+    """(directory, inputs, bytes) of the kept corpus `kept`, which a run and
+    a merge read after the seeds; directory is None, and nothing is read,
+    without one (no campaign's corpus has been kept for the target)."""
+    if kept is None or not os.path.lexists(kept):
+        return None, 0, 0
+    kept = Path(kept)
+    if not kept.is_dir():
+        fail(f"the kept corpus {kept} is not a directory")
+    inputs, size = files_in(kept, recursive=True)
+    return kept, inputs, size
+
+
 def asan_environment():
     """The environment `cargo fuzz run` gives an AddressSanitizer target."""
     environment = dict(os.environ)
@@ -364,9 +388,10 @@ def temporary_root():
 
 def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         grace=GRACE_SECONDS, kill_after=KILL_AFTER_SECONDS, temp=None,
-        min_round=MIN_ROUND_SECONDS, poll=1.0):
-    """Fuzz one shard: `workers` libFuzzer processes on one corpus, each in
-    rounds until the kernel has charged it `cpu_seconds`, none started once
+        min_round=MIN_ROUND_SECONDS, poll=1.0, kept=None):
+    """Fuzz one shard: `workers` libFuzzer processes on one corpus, from
+    `seeds` and the `kept` corpus where there is one, each in rounds until
+    the kernel has charged it `cpu_seconds`, none started once
     `wall_seconds` are spent, with a temporary directory of the shard's own
     below `temp` (by default /dev/shm where it can be written). Returns the
     shard's record."""
@@ -380,6 +405,9 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
     seed_inputs, seed_bytes = files_in(seeds, recursive=True)
     if not seed_inputs:
         fail(f"{seeds} holds no seeds")
+    kept, kept_inputs, kept_bytes = kept_corpus(kept)
+    # libFuzzer writes new inputs to the first directory only.
+    inputs_read = [str(seeds)] + ([str(kept)] if kept is not None else [])
     out = Path(out)
     corpus, artifacts, logs = out / "corpus", out / "artifacts", out / "logs"
     if any(path.exists() for path in (corpus, artifacts, logs, out / "shard.json")):
@@ -413,7 +441,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         log = logs / f"worker-{worker}-round-{len(rounds) + 1}.log"
         with open(log, "wb") as handle:
             process = subprocess.Popen(
-                [str(executable), f"-max_total_time={seconds}", *options, str(corpus), str(seeds)],
+                [str(executable), f"-max_total_time={seconds}", *options, str(corpus), *inputs_read],
                 stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
                 env=environment)
         processes[process.pid] = process
@@ -536,9 +564,10 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
                   "paths_left_in_temporary_directory": len(everything),
                   "timeout_seconds": TIMEOUT_SECONDS, "rss_limit_mb": RSS_LIMIT_MB,
                   "command": [Path(binary).name, "-max_total_time=<round>", *options,
-                              "corpus/", "seeds/"],
+                              "corpus/", "seeds/", *(["kept/"] if kept is not None else [])],
                   "binary_sha256": sha256(executable),
                   "seeds": {"inputs": seed_inputs, "bytes": seed_bytes},
+                  "kept": {"inputs": kept_inputs, "bytes": kept_bytes},
                   "corpus": {"inputs": inputs, "bytes": size}, "artifacts": found,
                   "interrupted": interrupted.is_set(),
                   "workers": list(workers_records.values()), "host": host()}
@@ -780,14 +809,16 @@ def shard_corpora(shards, target, planned, interrupted=None, receipts=None):
     return sources, unmerged
 
 
-def merge(binary, target, seeds, shards, out, planned, temp=None):
+def merge(binary, target, seeds, shards, out, planned, temp=None, kept=None):
     """Unpack the archive of each of the `planned` shards below `shards`
-    (shard_corpora), merge `seeds` and their corpora into one corpus
-    (libFuzzer's -merge=1 keeps the inputs that add coverage), then run that
-    corpus once to read the coverage it reaches. Returns the record, with
-    the shards whose corpus it merged and those it had none of, every input
-    the merge wrote to its artifacts and the attempts it took."""
+    (shard_corpora), merge `seeds`, the `kept` corpus where there is one and
+    their corpora into one corpus (libFuzzer's -merge=1 keeps the inputs
+    that add coverage), then run that corpus once to read the coverage it
+    reaches. Returns the record, with the shards whose corpus it merged and
+    those it had none of, every input the merge wrote to its artifacts and
+    the attempts it took."""
     planned = positive(planned, "planned_shards", MAX_JOBS, integer=True)
+    kept = kept_corpus(kept)
     out = Path(out)
     corpus = out / "corpus"
     corpus.mkdir(parents=True, exist_ok=False)
@@ -808,7 +839,7 @@ def merge(binary, target, seeds, shards, out, planned, temp=None):
         sources, unmerged = shard_corpora(shards, target, planned, interrupted, receipts)
         with snapshot_binary(binary, out) as executable:
             record = merge_and_record(executable, target, seeds, out, corpus, sources, unmerged, planned,
-                                      limits, environment, merge_temp, interrupted)
+                                      limits, environment, merge_temp, interrupted, kept)
         shutil.rmtree(receipts, ignore_errors=True)
         return record
     except OSError:
@@ -822,10 +853,13 @@ def merge(binary, target, seeds, shards, out, planned, temp=None):
 
 
 def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, planned, limits,
-                     environment, merge_temp, interrupted):
+                     environment, merge_temp, interrupted, kept=(None, 0, 0)):
     length = max_len(target)
+    kept_directory, kept_inputs, _ = kept
     merged = run_group([str(binary), "-merge=1", *limits, f"-artifact_prefix={out / 'artifacts'}/",
-                        str(corpus), str(seeds), *(str(source["path"]) for source in sources)],
+                        str(corpus), str(seeds),
+                        *([str(kept_directory)] if kept_directory is not None else []),
+                        *(str(source["path"]) for source in sources)],
                        out / "merge.log", environment, interrupted)
     measured = None
     (out / "coverage.log").write_bytes(b"")
@@ -839,7 +873,7 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     inputs, size = files_in(corpus)
     seed_inputs, _ = files_in(Path(seeds), recursive=True)
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
-              "seeds": seed_inputs, "planned_shards": planned,
+              "seeds": seed_inputs, "kept": kept_inputs, "planned_shards": planned,
               "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes")}
                           for source in sources],
               "unmerged": unmerged,
@@ -851,6 +885,82 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     record["failures"] = merge_failures(record, planned)
     (out / "coverage.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
+
+
+def keep(archive, target, seeds=None, into=None):
+    """Take the merged corpus of `target` from `archive` (merged.tar of the
+    merge job's fuzz-corpus-<target> artifact) into `into`/<target> (by
+    default fuzz/corpus-min/<target>), replacing what was kept there: the
+    merge read that corpus too, so the new one holds every input of it that
+    still adds coverage. Only a merge whose own record (coverage.json in the
+    archive) names the target and lists no failure is taken, and only when
+    the archive holds the inputs and bytes that record counts. Each input is
+    named by its SHA-1, as libFuzzer names it, and none may be longer than
+    the target's -max_len, to which libFuzzer cuts what it reads; inputs
+    equal to one of the target's seeds are left out, as they are committed
+    already. Returns what was kept."""
+    if not TARGET_NAME.fullmatch(target):
+        fail(f"target name {target!r} is not lower-case letters, digits and underscores")
+    seeds = Path(seeds) if seeds is not None else SEEDS / target
+    into = Path(into) if into is not None else KEPT
+    length = max_len(target)
+    record, inputs, received, received_bytes = None, {}, 0, 0
+    try:
+        with tarfile.open(archive, "r:") as handle:
+            for member in handle:
+                parts = PurePosixPath(member.name).parts
+                if parts[:1] != ("merged",) or ".." in parts:
+                    fail(f"{archive} holds {member.name!r}, which is not below merged/")
+                if parts == ("merged", "coverage.json") and member.isfile():
+                    try:
+                        record = json.loads(handle.extractfile(member).read())
+                    except ValueError as error:
+                        fail(f"{archive}: merged/coverage.json is not JSON: {error}")
+                    continue
+                if parts[1:2] != ("corpus",) or parts == ("merged", "corpus") and member.isdir():
+                    continue
+                if len(parts) != 3 or not member.isfile():
+                    fail(f"{archive} holds {member.name!r}, which is not a file of merged/corpus/")
+                if member.size > length:
+                    fail(f"{archive}: {member.name} is {member.size} bytes long, longer than "
+                         f"{target}'s -max_len of {length}")
+                data = handle.extractfile(member).read()
+                inputs[hashlib.sha1(data).hexdigest()] = data
+                received, received_bytes = received + 1, received_bytes + len(data)
+    except (tarfile.TarError, OSError) as error:
+        fail(f"{archive} does not unpack: {error}")
+    if record is None:
+        fail(f"{archive} holds no merged/coverage.json, the merge's record")
+    if not isinstance(record, dict):
+        fail(f"{archive}: merged/coverage.json is not a merge record")
+    if record.get("target") != target:
+        fail(f"{archive} is the merge of {record.get('target')!r}, not of {target}")
+    if record.get("failures") != [] or record.get("interrupted") is not False:
+        fail(f"{archive}: the merge of {target} did not pass: {record.get('failures')!r}")
+    if [record.get("inputs"), record.get("bytes")] != [received, received_bytes]:
+        fail(f"{archive} holds {received} inputs of {received_bytes} bytes in merged/corpus/, "
+             f"but the merge recorded {record.get('inputs')!r} of {record.get('bytes')!r}")
+    seeded = set()
+    if seeds.is_dir():
+        for path in seeds.rglob("*"):
+            if path.is_file():
+                seeded.add(hashlib.sha1(path.read_bytes()).hexdigest())
+    kept = {name: data for name, data in inputs.items() if name not in seeded}
+    into.mkdir(parents=True, exist_ok=True)
+    directory, staged, earlier = into / target, into / f".{target}.next", into / f".{target}.old"
+    for leftover in (staged, earlier):
+        shutil.rmtree(leftover, ignore_errors=True)
+    if kept:
+        staged.mkdir()
+        for name, data in sorted(kept.items()):
+            (staged / name).write_bytes(data)
+    if directory.exists():
+        directory.rename(earlier)
+    if kept:
+        staged.rename(directory)
+    shutil.rmtree(earlier, ignore_errors=True)
+    return {"target": target, "inputs": len(kept), "bytes": sum(map(len, kept.values())),
+            "seeds": len(inputs) - len(kept)}
 
 
 def numbered(entry):
@@ -1192,6 +1302,8 @@ def main(arguments=None):
     running.add_argument("--wall-seconds", required=True, type=int)
     running.add_argument("--workers", required=True, type=int)
     running.add_argument("--seeds", required=True, type=Path)
+    running.add_argument("--kept", type=Path,
+                         help="the target's kept corpus, read after the seeds where it exists")
     running.add_argument("--out", required=True, type=Path)
     running.add_argument("--temp", type=Path,
                          help="where the shard's temporary directory goes (default: /dev/shm "
@@ -1200,11 +1312,19 @@ def main(arguments=None):
     merging.add_argument("--binary", required=True, type=Path)
     merging.add_argument("--target", required=True)
     merging.add_argument("--seeds", required=True, type=Path)
+    merging.add_argument("--kept", type=Path,
+                         help="the target's kept corpus, merged too where it exists")
     merging.add_argument("--shards", required=True, type=Path,
                          help="where each shard's artifact was downloaded, one directory each")
     merging.add_argument("--planned-shards", required=True,
                          help="the plan's number of shards, each of which the merge needs")
     merging.add_argument("--out", required=True, type=Path)
+    keeping = commands.add_parser("keep", help="keep a merged corpus in fuzz/corpus-min")
+    keeping.add_argument("--archive", required=True, type=Path,
+                         help="merged.tar of the target's fuzz-corpus-<target> artifact")
+    keeping.add_argument("--target", required=True)
+    keeping.add_argument("--seeds", type=Path, help="default: fuzz/seeds/<target>")
+    keeping.add_argument("--into", type=Path, help="default: fuzz/corpus-min")
     summarizing = commands.add_parser("summary", help="every target's evidence and verdict")
     summarizing.add_argument("--plan", required=True, help="the plan step's `plan` output (JSON)")
     summarizing.add_argument("--stats", required=True, type=Path)
@@ -1229,7 +1349,7 @@ def main(arguments=None):
     if options.command == "run":
         record = run(options.binary, options.target, options.shard, options.cpu_seconds,
                      options.wall_seconds, options.workers, options.seeds, options.out,
-                     temp=options.temp)
+                     temp=options.temp, kept=options.kept)
         for worker in record["workers"]:
             print(f"process {worker['worker']}: {worker['cpu_seconds']} CPU s in "
                   f"{worker['wall_seconds']} s over {worker['rounds_run']} round(s), "
@@ -1239,13 +1359,18 @@ def main(arguments=None):
         return 1 if record["failures"] else 0
     if options.command == "merge":
         record = merge(options.binary, options.target, options.seeds, options.shards, options.out,
-                       options.planned_shards)
+                       options.planned_shards, kept=options.kept)
         print(f"{options.target}: {record['inputs']} inputs from {len(record['sources'])} of "
               f"{record['planned_shards']} shard corpora and {record['seeds']} seeds, "
               f"cov {record['cov']}, ft {record['ft']}")
         for reason in record["failures"]:
             print(f"failure: {reason}", file=sys.stderr)
         return 1 if record["failures"] else 0
+    if options.command == "keep":
+        record = keep(options.archive, options.target, options.seeds, options.into)
+        print(f"{record['target']}: kept {record['inputs']} inputs of {record['bytes']} bytes "
+              f"(and {record['seeds']} equal to seeds)")
+        return 0
     try:
         plan_record = json.loads(options.plan)
     except ValueError as error:

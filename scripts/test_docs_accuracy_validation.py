@@ -203,6 +203,28 @@ class QuotedRefusals(DocumentTest):
         self.assertIn("unclaimed", before)
         self.assertIn("claimed the authority", after)
 
+    def test_the_refusal_after_activation_is_told_apart_from_the_one_resume_continues(self):
+        # `create_remote` gives the same answer to an authority with a
+        # current descriptor, which `resume-enrollment` refuses, so the
+        # paragraph that quotes it says how `maki volume witness` tells the
+        # two apart, by the root it prints.
+        source = rust_strings("crates/maki-backing/src/rollback/remote.rs")
+        create = source[source.index("pub fn create_remote("):]
+        check = create[:create.index("remote witness already enrolled or occupied")]
+        self.assertIn("expected.current.is_some()", check)
+        cli = rust_strings("bins/maki/src/main.rs")
+        self.assertIn('"info: fence {}, current root {root}, storage identity {}"', cli)
+        self.assertIn('"none".to_owned()', cli)
+        occupied = "`remote witness already enrolled or occupied`"
+        paragraphs = [" ".join(paragraph.split()) for paragraph in
+                      re.split(r"\n[ \t]*\n", (ROOT / self.GUIDE).read_text())]
+        paragraph = next(p for p in paragraphs if occupied in p)
+        for phrase in ("after activation", "`maki volume witness`", "`current root none`"):
+            self.has(paragraph, phrase, f"the paragraph of {self.GUIDE} that quotes {occupied}")
+        # What follows activation is described, not left to a procedure the
+        # guides never give.
+        self.lacks(prose(self.GUIDE), "choosing an explicit recovery procedure", self.GUIDE)
+
 
 class DaemonUserCommands(DocumentTest):
     """How the guides, which run as root, run a command as another user.
@@ -514,15 +536,15 @@ class HelperAndWitnessStatements(DocumentTest):
         def flat(path):
             return " ".join(rust_strings(path).split())
         store = flat("crates/maki-backing/src/remote_witness.rs")
-        self.has(store, "fn invalid(message: &'static str) -> io::Error { "
+        self.has(store, "fn invalid_data(message: &'static str) -> io::Error { "
                         "io::Error::new(io::ErrorKind::InvalidData, message) }", "remote_witness.rs")
-        self.has(store, 'invalid("remote witness changed while locked")', "remote_witness.rs")
+        self.has(store, 'invalid_data("remote witness changed while locked")', "remote_witness.rs")
         wire = flat("crates/maki-witness/src/lib.rs")
         self.has(wire, "io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "
                        "WireError::InvalidRequest", "maki-witness lib.rs")
-        self.has(wire, 'WireError::InvalidRequest => invalid("witness request rejected")',
+        self.has(wire, 'WireError::InvalidRequest => invalid_input("witness request rejected")',
                  "maki-witness lib.rs")
-        self.has(wire, "fn invalid(message: &'static str) -> io::Error { "
+        self.has(wire, "fn invalid_input(message: &'static str) -> io::Error { "
                        "io::Error::new(io::ErrorKind::InvalidInput, message) }", "maki-witness lib.rs")
         session = flat("crates/maki-backing/src/rollback/remote.rs")
         stops = session[session.index("fn stops_session("):]

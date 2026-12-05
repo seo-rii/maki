@@ -120,7 +120,7 @@ jobs:
             sudo tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/maki-systemd-fixture.tar.gz" maki-systemd-fixture
             sudo chmod 0644 "$RUNNER_TEMP/maki-systemd-fixture.tar.gz"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: systemd-lifecycle-results
@@ -269,6 +269,15 @@ jobs:
           cargo test --manifest-path vendor/bytes/Cargo.toml --target-dir target --locked --features serde
           cargo test --manifest-path vendor/hyper/Cargo.toml --target-dir target --locked --features client,server,http1,http2 --lib
           cargo test --manifest-path vendor/tungstenite/Cargo.toml --target-dir target --locked
+      # The Python tooling's lint (ruff.toml): pyflakes' checks and
+      # pycodestyle's error classes. pip takes ruff by exact version and only
+      # as a wheel whose hash scripts/lint-requirements.txt lists.
+      - name: Python lint (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          python3 -m pip install --require-hashes --only-binary :all: --no-deps \
+            -r scripts/lint-requirements.txt
+          python3 -m ruff check --no-cache
       # The script suites run through run_python_tests.py, which fails a run
       # in which a test skips unless --allow-skip names it: unittest itself
       # passes a suite whose tools are missing as `OK (skipped=N)`. The tests
@@ -445,8 +454,14 @@ jobs:
       # failing test binary must not hide the others.
       - name: helper, attach and plugin suites
         run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast -p maki-privileged -p maki-attach -p maki-nbdkit
+      # The RPM tests skip where one of rpm's tools is missing, and the
+      # runner fails such a skip; EL9 has no dpkg-deb, so only the
+      # comparison with the Debian package, which the pr job runs, may skip.
       - name: RPM package contract
-        run: python3 -B -m unittest scripts.test_rpm_package -v
+        run: |
+          python3 -B scripts/run_python_tests.py \
+            --allow-skip scripts.test_rpm_package.SameFilesAsTheDebianPackage \
+            scripts.test_rpm_package -v
       - name: install and remove the RPM
         run: |
           set -euo pipefail
@@ -720,7 +735,7 @@ jobs:
           done > "$out/versions.txt"
           cat "$out/versions.txt"
           ls -l "$out"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: kernel-lifecycle-logs
@@ -777,7 +792,7 @@ jobs:
           dpkg-deb --info dist/maki.deb
           git rev-parse --verify 'HEAD^{commit}' > dist/source-revision
           (cd dist && sha256sum maki.deb source-revision | tee SHA256SUMS)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
           name: debian12-package
@@ -831,7 +846,7 @@ jobs:
           rpm -qp --requires dist/maki.rpm
           git rev-parse --verify 'HEAD^{commit}' > dist/source-revision
           (cd dist && sha256sum maki.rpm source-revision | tee SHA256SUMS)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
           name: el9-package
@@ -864,8 +879,9 @@ jobs:
   nightly-gates:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'review/integration-'))
     runs-on: ubuntu-latest
-    # 22 to 32 minutes from a warm cache (November 2026); the limit leaves
-    # room for a cold cache's release builds.
+    # 22 to 32 minutes from a warm cache (November 2026), before the
+    # sanitizer step, whose gates took about 6 minutes on 4 cores (December
+    # 2026); the limit leaves room for a cold cache's release builds.
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -915,6 +931,28 @@ jobs:
           --test memory_budget
           --test etcd_ha
           -- --ignored
+      # The release profile compiles out the overlay, journal and volume
+      # sanitizers (`check_invariants` after every mutation, debug assertions
+      # only), so the step above runs the long sweeps without them and the
+      # default suite runs them only at its small seed counts. maki-core's
+      # gate binaries run again under `release-checked`, the release profile
+      # with debug assertions on in the workspace crates: an accounting error
+      # that only a longer schedule reaches panics here even when the oracle
+      # reads no wrong data. scripts/test_ci_gate_validation.py requires
+      # every maki-core binary that holds an ignored test to be listed.
+      - name: core gates with the debug sanitizers (release-checked)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --workspace --profile release-checked --locked --no-fail-fast
+          --test phase3
+          --test phase4
+          --test phase11_dbsim
+          --test phase12_powerloss
+          --test review_r3b_durability
+          --test review_trim_power_loss
+          --test review_write_path_cuts
+          --test review_rollback_power_loss
+          -- --ignored
       - name: nbdkit plugin build (cdylib + plugin_init symbol)
         if: ${{ !cancelled() }}
         run: |
@@ -961,7 +999,8 @@ jobs:
     # release gates run, never on the pull-request path; every change still
     # replays the committed seeds through each target's entry function on the
     # baseline toolchain (fuzz/harness/tests/review_fuzz_corpus.rs). Each
-    # target starts from fuzz/seeds/<target> and runs for 30 seconds; what a
+    # target starts from fuzz/seeds/<target> and its kept corpus
+    # (fuzz/corpus-min/<target>, where one was kept) and runs for 30 seconds; what a
     # run finds stays in fuzz/corpus, which is not committed, and a crash's
     # input is uploaded. The 24 CPU-hour qualification of SPEC §56 is the
     # fuzz-qualification workflow, dispatched by hand.
@@ -988,7 +1027,9 @@ jobs:
         run: |
           cp Cargo.lock fuzz/Cargo.lock
           cargo fuzz build
-      # Each target's -max_len is the qualification's
+      # Each target runs from its seeds and from the corpus the last fuzz
+      # qualification kept (fuzz/corpus-min/<target>, where one was kept);
+      # both are only read. Each target's -max_len is the qualification's
       # (scripts/fuzz_campaign.py): beyond every bound its readers check on
       # a longer input (a superblock frame, the 64 KiB limits, etcd's
       # 256 KiB answer), and at least its longest seed, which libFuzzer
@@ -1003,10 +1044,14 @@ jobs:
           for target in $targets; do
             max_len="$(python3 -B scripts/fuzz_campaign.py max-len "$target")"
             mkdir -p "fuzz/corpus/$target"
-            cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+            kept=()
+            if [ -d "fuzz/corpus-min/$target" ]; then
+              kept=("fuzz/corpus-min/$target")
+            fi
+            cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" "${kept[@]}" -- \
               -max_total_time=30 -max_len="$max_len" -timeout=25 -rss_limit_mb=2048
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: fuzz-artifacts

@@ -119,11 +119,11 @@ enum WireError {
     Unavailable,
 }
 
-fn invalid(message: &'static str) -> io::Error {
+fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn corrupt(message: &'static str) -> io::Error {
+fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
@@ -136,12 +136,12 @@ fn unlisted() -> io::Error {
 
 fn tls_error(_: impl std::fmt::Display) -> io::Error {
     // TLS errors must never format key material or a peer's application data.
-    corrupt("witness TLS configuration or authentication failed")
+    invalid_data("witness TLS configuration or authentication failed")
 }
 
 fn timeout(ms: u64) -> io::Result<Duration> {
     if !(1..=60_000).contains(&ms) {
-        return Err(invalid("witness timeout_ms must be in 1..=60000"));
+        return Err(invalid_input("witness timeout_ms must be in 1..=60000"));
     }
     Ok(Duration::from_millis(ms))
 }
@@ -182,7 +182,7 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_TLS_FILE_BYTES as u64 {
-        return Err(invalid(
+        return Err(invalid_input(
             "TLS credentials must be regular files at most 1 MiB",
         ));
     }
@@ -251,11 +251,13 @@ fn read_pem(path: &Path, private: bool) -> io::Result<SecretBuffer> {
         }
     }
     if len > MAX_TLS_FILE_BYTES {
-        return Err(invalid("TLS credential grew beyond 1 MiB"));
+        return Err(invalid_input("TLS credential grew beyond 1 MiB"));
     }
     bytes.truncate(len);
     if !private && bytes.expose().windows(11).any(|w| w == b"PRIVATE KEY") {
-        return Err(invalid("certificate files must not contain private keys"));
+        return Err(invalid_input(
+            "certificate files must not contain private keys",
+        ));
     }
     Ok(bytes)
 }
@@ -266,7 +268,7 @@ fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(tls_error)?;
     if certs.is_empty() {
-        return Err(invalid("empty TLS certificate chain"));
+        return Err(invalid_input("empty TLS certificate chain"));
     }
     Ok(certs)
 }
@@ -296,7 +298,7 @@ fn signing_key(path: &Path) -> io::Result<Arc<dyn rustls::sign::SigningKey>> {
             continue;
         }
         if finished {
-            return Err(invalid(
+            return Err(invalid_input(
                 "private key file must contain exactly one PEM block",
             ));
         }
@@ -305,7 +307,7 @@ fn signing_key(path: &Path) -> io::Result<Arc<dyn rustls::sign::SigningKey>> {
                 b"-----BEGIN PRIVATE KEY-----" => 0,
                 b"-----BEGIN RSA PRIVATE KEY-----" => 1,
                 b"-----BEGIN EC PRIVATE KEY-----" => 2,
-                _ => return Err(invalid("unsupported private key PEM block")),
+                _ => return Err(invalid_input("unsupported private key PEM block")),
             });
         } else if line.starts_with(b"-----END ") {
             let end: &[u8] = match kind {
@@ -314,7 +316,7 @@ fn signing_key(path: &Path) -> io::Result<Arc<dyn rustls::sign::SigningKey>> {
                 _ => b"-----END EC PRIVATE KEY-----",
             };
             if line != end {
-                return Err(invalid("private key PEM labels do not match"));
+                return Err(invalid_input("private key PEM labels do not match"));
             }
             finished = true;
         } else {
@@ -323,7 +325,7 @@ fn signing_key(path: &Path) -> io::Result<Arc<dyn rustls::sign::SigningKey>> {
         }
     }
     if !finished || length == 0 {
-        return Err(invalid("incomplete private key PEM block"));
+        return Err(invalid_input("incomplete private key PEM block"));
     }
     let mut der = SecretBuffer::zeroed(length);
     let decoded = base64::engine::general_purpose::STANDARD
@@ -443,9 +445,9 @@ impl Client {
             id,
             request,
         })
-        .map_err(|_| invalid("request serialization failed"))?;
+        .map_err(|_| invalid_input("request serialization failed"))?;
         if bytes.len() > MAX_FRAME_BYTES {
-            return Err(invalid("witness request exceeds frame limit"));
+            return Err(invalid_input("witness request exceeds frame limit"));
         }
         let socket = TcpStream::connect_timeout(&self.address, remaining(deadline)?)
             .map_err(socket_error)?;
@@ -479,13 +481,15 @@ impl Client {
         let (end_entity, intermediates) = connection
             .peer_certificates()
             .and_then(|chain| chain.split_first())
-            .ok_or_else(|| corrupt("resumed witness session has no server certificate"))?;
+            .ok_or_else(|| invalid_data("resumed witness session has no server certificate"))?;
         let now = self
             .tls
             .config
             .time_provider
             .current_time()
-            .ok_or_else(|| corrupt("current time unavailable for witness certificate check"))?;
+            .ok_or_else(|| {
+                invalid_data("current time unavailable for witness certificate check")
+            })?;
         self.tls
             .verifier
             .verify_server_cert(end_entity, intermediates, &self.server_name, &[], now)
@@ -504,14 +508,16 @@ fn handshake(tls: &mut ClientStream) -> io::Result<()> {
 
 /// The client's reading of the server's answer frame.
 fn parse_response<R: DeserializeOwned>(frame: &[u8]) -> io::Result<WireResponse<R>> {
-    serde_json::from_slice(frame).map_err(|_| corrupt("invalid witness response"))
+    serde_json::from_slice(frame).map_err(|_| invalid_data("invalid witness response"))
 }
 
 /// What an answer to the request `id` says: its result, or the server's
 /// refusal as the kind the caller acts on.
 fn answer<R>(response: WireResponse<R>, id: Uuid) -> io::Result<R> {
     if response.version != WIRE_VERSION || response.id != id {
-        return Err(corrupt("witness response version or request id mismatch"));
+        return Err(invalid_data(
+            "witness response version or request id mismatch",
+        ));
     }
     match (response.response, response.error) {
         (Some(value), None) => Ok(value),
@@ -522,12 +528,12 @@ fn answer<R>(response: WireResponse<R>, id: Uuid) -> io::Result<R> {
             WireError::PermissionDenied => {
                 io::Error::new(io::ErrorKind::PermissionDenied, "witness operation denied")
             }
-            WireError::InvalidRequest => invalid("witness request rejected"),
+            WireError::InvalidRequest => invalid_input("witness request rejected"),
             WireError::Unavailable => {
                 io::Error::other("witness request failed; durable outcome may be unknown")
             }
         }),
-        _ => Err(corrupt("ambiguous witness response")),
+        _ => Err(invalid_data("ambiguous witness response")),
     }
 }
 
@@ -598,7 +604,7 @@ pub fn state_handler(authority: impl Authority) -> Arc<Handler> {
     let handler = record_handler(authority);
     Arc::new(move |role, bytes, deadline| {
         serde_json::to_value(handler(role, bytes, deadline)?)
-            .map_err(|_| corrupt("invalid witness state"))
+            .map_err(|_| invalid_data("invalid witness state"))
     })
 }
 
@@ -648,7 +654,7 @@ fn role_name(role: Role) -> &'static str {
 
 /// A state handler's reading of the operation a request carries.
 fn operation(request: &[u8]) -> io::Result<Request> {
-    serde_json::from_slice(request).map_err(|_| invalid("invalid witness operation"))
+    serde_json::from_slice(request).map_err(|_| invalid_input("invalid witness operation"))
 }
 
 fn remaining(deadline: Instant) -> io::Result<Duration> {
@@ -1106,10 +1112,10 @@ impl Server {
     ) -> io::Result<Self> {
         let timeout = timeout(options.timeout_ms)?;
         if !(1..=256).contains(&options.max_connections) {
-            return Err(invalid("max_connections must be in 1..=256"));
+            return Err(invalid_input("max_connections must be in 1..=256"));
         }
         if options.principals.is_empty() || options.principals.len() > 256 {
-            return Err(invalid(
+            return Err(invalid_input(
                 "between 1 and 256 certificate principals are required",
             ));
         }
@@ -1121,7 +1127,7 @@ impl Server {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
-                return Err(invalid(
+                return Err(invalid_input(
                     "principal fingerprint must be 64 lower-case hex characters",
                 ));
             }
@@ -1129,7 +1135,7 @@ impl Server {
                 .insert(principal.certificate_sha256, principal.role)
                 .is_some()
             {
-                return Err(invalid("duplicate certificate principal"));
+                return Err(invalid_input("duplicate certificate principal"));
             }
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1492,7 +1498,7 @@ fn answer_request<R: Serialize>(
         response: outcome.as_ref().ok(),
         error: outcome.as_ref().err().map(wire_error),
     })
-    .map_err(|_| corrupt("witness response serialization failed"))?;
+    .map_err(|_| invalid_data("witness response serialization failed"))?;
     Ok(Answered {
         frame,
         outcome,
@@ -1503,10 +1509,10 @@ fn answer_request<R: Serialize>(
 /// The server's reading of a request frame: the envelope, which must be of
 /// this wire version, around the operation the handler reads.
 fn parse_request(frame: &SecretBuffer) -> io::Result<IncomingRequest<'_>> {
-    let request: IncomingRequest<'_> =
-        serde_json::from_slice(frame.expose()).map_err(|_| corrupt("invalid witness request"))?;
+    let request: IncomingRequest<'_> = serde_json::from_slice(frame.expose())
+        .map_err(|_| invalid_data("invalid witness request"))?;
     if request.version != WIRE_VERSION {
-        return Err(corrupt("unsupported witness wire version"));
+        return Err(invalid_data("unsupported witness wire version"));
     }
     Ok(request)
 }
@@ -1593,7 +1599,7 @@ fn serialize_frame(value: &impl Serialize) -> io::Result<SecretBuffer> {
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
-                return Err(invalid("witness serialization exceeds frame limit"));
+                return Err(invalid_input("witness serialization exceeds frame limit"));
             }
             let required = self.0.len() + bytes.len();
             if required > self.0.capacity() {
@@ -1605,12 +1611,12 @@ fn serialize_frame(value: &impl Serialize) -> io::Result<SecretBuffer> {
                 let mut grown = allocate(capacity)?;
                 grown
                     .try_extend_from_slice(self.0.expose())
-                    .map_err(|_| invalid("witness frame exceeds reserved capacity"))?;
+                    .map_err(|_| invalid_input("witness frame exceeds reserved capacity"))?;
                 self.0 = grown;
             }
             self.0
                 .try_extend_from_slice(bytes)
-                .map_err(|_| invalid("witness serialization exceeds frame limit"))?;
+                .map_err(|_| invalid_input("witness serialization exceeds frame limit"))?;
             Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -1623,7 +1629,7 @@ fn serialize_frame(value: &impl Serialize) -> io::Result<SecretBuffer> {
     }
     let mut output = Bounded(allocate(128)?);
     serde_json::to_writer(&mut output, value)
-        .map_err(|_| invalid("witness serialization failed or exceeded frame limit"))?;
+        .map_err(|_| invalid_input("witness serialization failed or exceeded frame limit"))?;
     Ok(output.0)
 }
 
@@ -1632,7 +1638,7 @@ fn read_frame(input: &mut impl Read) -> io::Result<SecretBuffer> {
     input.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header) as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
-        return Err(corrupt("invalid witness frame size"));
+        return Err(invalid_data("invalid witness frame size"));
     }
     let mut bytes = SecretBuffer::zeroed(len);
     input.read_exact(bytes.expose_mut())?;
@@ -1641,7 +1647,7 @@ fn read_frame(input: &mut impl Read) -> io::Result<SecretBuffer> {
 
 fn write_frame(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
-        return Err(invalid("invalid witness frame size"));
+        return Err(invalid_input("invalid witness frame size"));
     }
     output.write_all(&(bytes.len() as u32).to_be_bytes())?;
     output.write_all(bytes)?;
@@ -1666,6 +1672,31 @@ mod resumption_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server answers exactly the kinds its clients take as final with
+    /// a refusal, and every other failure as unavailable.
+    #[test]
+    fn handler_errors_are_refused_exactly_when_they_are_final_answers() {
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::Other,
+        ] {
+            let error = io::Error::from(kind);
+            let refused = !matches!(wire_error(&error), WireError::Unavailable);
+            assert_eq!(
+                refused,
+                maki_backing::remote_witness::is_final_answer(&error),
+                "{kind:?}"
+            );
+        }
+    }
 
     #[test]
     #[cfg(unix)]
