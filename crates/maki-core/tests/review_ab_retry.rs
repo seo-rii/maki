@@ -13,14 +13,23 @@ use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_ST
 use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
-use maki_test_support::crash_backing::FaultOp;
+use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::{failpoints, CrashableBacking};
-use rand::{rngs::StdRng, SeedableRng};
 use uuid::Uuid;
+
+/// Power-loss fates after the failed retries: seed 0 loses every volatile
+/// and uncertain write, the others keep random subsets of them, torn.
+const POWER_LOSS_SEEDS: u64 = 24;
 
 #[test]
 fn failed_allocation_checkpoint_retry_survives_crash_and_recovers_all_durable_units() {
     let _guard = failpoints::test_lock();
+    for seed in 0..=POWER_LOSS_SEEDS {
+        failed_allocation_retries_then_power_loss(seed);
+    }
+}
+
+fn failed_allocation_retries_then_power_loss(seed: u64) {
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     let geometry = Geometry::compute(512, 512, 512, 540, 512 * 4096, 512 * 4096).unwrap();
     init::create_volume(
@@ -40,7 +49,7 @@ fn failed_allocation_checkpoint_retry_survives_crash_and_recovers_all_durable_un
     let options = VolumeOptions {
         journal_segment_size: 4096,
     };
-    let mut volume = Volume::recover(backing.clone(), options.clone()).unwrap();
+    let mut volume = Volume::recover(backing.process(), options.clone()).unwrap();
     let first = vec![1; 540];
     let second = vec![2; 540];
     let first_sequence = volume.write_ct(0, &first, true).unwrap();
@@ -83,10 +92,11 @@ fn failed_allocation_checkpoint_retry_survives_crash_and_recovers_all_durable_un
     assert!(volume.checkpoint().is_err());
     drop(volume);
     backing.set_fault_hook(None);
-    backing.crash(&mut StdRng::seed_from_u64(540));
+    sweep::power_loss(&[&backing], seed);
 
-    let mut volume = Volume::recover(backing.clone(), options.clone())
-        .expect("failed allocation retry must not destroy both copies");
+    let mut volume = Volume::recover(backing.process(), options.clone()).unwrap_or_else(|e| {
+        panic!("failed allocation retry must not destroy both copies (seed {seed}): {e:?}")
+    });
     assert_eq!(
         volume.read_ct(0).unwrap(),
         Some((first_sequence, first.clone()))
@@ -98,7 +108,7 @@ fn failed_allocation_checkpoint_retry_survives_crash_and_recovers_all_durable_un
     volume.checkpoint().unwrap();
     drop(volume);
     backing.crash_all_lost();
-    let volume = Volume::recover(backing, options).unwrap();
+    let volume = Volume::recover(backing.process(), options).unwrap();
     assert_eq!(volume.read_ct(0).unwrap(), Some((first_sequence, first)));
     assert_eq!(
         volume.read_ct(4095).unwrap(),

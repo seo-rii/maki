@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::{Handler, TlsFiles};
+use crate::{Authority, TlsFiles};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -611,22 +611,12 @@ fn snapshot(response: &Value, key: &str, identity: &[u8; 16]) -> io::Result<Opti
     }))
 }
 
-pub fn state_handler(store: EtcdStore) -> Arc<Handler> {
-    let handler = record_handler(store);
-    Arc::new(move |role, bytes, deadline| {
-        serde_json::to_value(handler(role, bytes, deadline)?)
-            .map_err(|_| corrupt("invalid witness state"))
-    })
-}
-
-/// Return native records for direct serialization by the server. Each
-/// operation ends by the connection's deadline or the store's `timeout_ms`,
-/// whichever comes first.
-pub fn record_handler(store: EtcdStore) -> Arc<Handler<Record>> {
-    Arc::new(move |role, value, deadline| {
-        let request = crate::operation(value)?;
-        store.handle_by(role, &request, deadline)
-    })
+/// Each operation ends by the connection's deadline or the store's
+/// `timeout_ms`, whichever comes first.
+impl Authority for EtcdStore {
+    fn handle_by(&self, role: Role, request: &Request, deadline: Instant) -> io::Result<Record> {
+        EtcdStore::handle_by(self, role, request, deadline)
+    }
 }
 
 /// The quorum store's reading of etcd's answers, for the fuzz harness

@@ -101,9 +101,9 @@ class VendorErasureContract(unittest.TestCase):
     def test_missing_resolve_section_is_rejected(self):
         expected = ["resolved dependency features are missing",
                     *self.errors_of_every_package("resolved features are missing")]
-        for resolve in (None, {}, {"nodes": []}):
-            with self.subTest(resolve=resolve):
-                self.metadata["resolve"] = resolve
+        for section in (None, {}, {"nodes": []}):
+            with self.subTest(resolve=section):
+                self.metadata["resolve"] = section
                 self.assertEqual(check(self.root, self.metadata), expected)
         del self.metadata["resolve"]
         self.assertEqual(check(self.root, self.metadata), expected)

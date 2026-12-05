@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../../crates/maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/volume_config.rs"]
 mod volume_config;
 
@@ -128,18 +131,7 @@ impl Fixture {
         let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
         let admin_key = rcgen::generate_simple_self_signed(vec!["admin".into()]).unwrap();
         let save = |name: &str, key: &rcgen::CertifiedKey, ca: &str| {
-            let tls = TlsFiles {
-                ca_file: dir.path().join(format!("{name}.ca")),
-                cert_file: dir.path().join(format!("{name}.cert")),
-                key_file: dir.path().join(format!("{name}.key")),
-            };
-            std::fs::write(&tls.ca_file, ca).unwrap();
-            std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-            std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-            tls
+            witness_tls::write(dir.path(), name, key, ca)
         };
         let server_files = save(
             "server",
@@ -166,9 +158,9 @@ impl Fixture {
             ],
         })
         .unwrap();
-        let state = maki_witness::state_handler(
+        let state = maki_witness::state_handler(maki_witness::LocalAuthority::from(
             StateStore::create(&dir.path().join("authority"), [1; 16]).unwrap(),
-        );
+        ));
         let actions = Arc::new(Mutex::new(Vec::new()));
         let takeover_after = Arc::new(Mutex::new(None::<usize>));
         let unavailable_at = Arc::new(Mutex::new(Vec::<usize>::new()));

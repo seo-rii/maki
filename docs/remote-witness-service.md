@@ -668,7 +668,7 @@ selected state. This command does not reset it or automatically finish inner
 volume initialization that stopped after outer activation; the daemon and the
 offline commands report such a creation as one that did not complete, and
 the way out is a new authority and an emptied backing root
-([enrollment recovery](rollback-protection.md#resume-interrupted-initial-enrollment)). A creation that
+([after activation](rollback-protection.md#a-creation-that-stopped-after-activation)). A creation that
 stopped before it published `rollback.format` claimed nothing and is not
 resumed this way: run `maki volume create` again. See
 [enrollment recovery](rollback-protection.md#resume-interrupted-initial-enrollment)

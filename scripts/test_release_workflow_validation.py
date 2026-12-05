@@ -708,7 +708,7 @@ class Assembly(unittest.TestCase):
         for required in (
             "pre-release", "not production-qualified", "not signed", "SHA256SUMS",
             'sha256sum -- "maki-0.1.0-rc.1-debian12-amd64.deb" | grep -Fxf - SHA256SUMS',
-            f"`maki-0.1.0-rc.1-debian12-amd64.deb` | Debian package for Debian 12 (bookworm), amd64",
+            "`maki-0.1.0-rc.1-debian12-amd64.deb` | Debian package for Debian 12 (bookworm), amd64",
             "`maki-0.1.0-rc.1-el9-x86_64.rpm` | RPM package for RHEL 9 and its rebuilds, x86_64",
             "`maki-0.1.0-rc.1-source.tar.gz` | The exact committed source of `" + self.commit + "`",
             f"`{self.version}`", f"`{self.version}-1`",

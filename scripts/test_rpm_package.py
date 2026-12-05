@@ -4,9 +4,11 @@ The package must install what the Debian package installs, with the same
 owners and modes, the same refusal to be removed under a live attachment,
 and the same checks of the release artifacts. These tests need `rpm`,
 `rpmbuild`, `rpm2cpio` and `cpio` (on Debian and Ubuntu: `apt install rpm
-cpio`). The comparison with the Debian package also needs `dpkg-deb`; it is
-skipped where that is missing (a RHEL host), unless
-MAKI_TEST_REQUIRE_DPKG_DEB=1, which CI sets on Ubuntu.
+cpio`) and are skipped where one is missing. The comparison with the Debian
+package also needs `dpkg-deb`; it is skipped where that is missing (a RHEL
+host), unless MAKI_TEST_REQUIRE_DPKG_DEB=1, which CI sets on Ubuntu. CI runs
+this suite through scripts/run_python_tests.py, which fails a skip it does
+not allow.
 """
 
 import gzip
@@ -17,6 +19,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -33,6 +36,9 @@ DEB_BUILDER = ROOT / "packaging" / "debian" / "build-deb.py"
 EPOCH = "1789689600"
 VERSION = "0.1.0~rc+rev12.gitabcdef012345"
 REQUIRE_DPKG_DEB = "MAKI_TEST_REQUIRE_DPKG_DEB"
+RPM_TOOLS = ("rpm", "rpmbuild", "rpm2cpio", "cpio")
+RPM_TOOLS_PRESENT = all(shutil.which(tool) for tool in RPM_TOOLS)
+RPM_TOOLS_REASON = "rpm, rpmbuild, rpm2cpio and cpio are required"
 STATIC_REQUIRES = ["nbdkit-server >= 1.32.5", "lvm2", "xfsprogs", "util-linux", "systemd >= 249", "kmod"]
 DEBIAN_NBDKIT = "ExecStart=/usr/bin/nbdkit \\"
 RPM_NBDKIT = "ExecStart=/usr/sbin/nbdkit \\"
@@ -81,6 +87,7 @@ def busy_check(script, opening, closing):
     return [line.strip() for line in lines[start:lines.index(closing, start)]]
 
 
+@unittest.skipUnless(RPM_TOOLS_PRESENT, RPM_TOOLS_REASON)
 class RpmPackageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -603,7 +610,10 @@ class RpmPackageTests(unittest.TestCase):
     def test_build_is_reproducible(self):
         first = self.build("first.rpm")
         second = self.build("second.rpm")
-        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
         self.assertEqual(digest(first), digest(second))
         self.assertEqual(query(first, "%{BUILDTIME} %{BUILDHOST}"), f"{EPOCH} reproducible")
         times = set(query(first, "[%{FILEMTIMES}\n]").split())
@@ -676,6 +686,7 @@ class RpmPackageTests(unittest.TestCase):
             self.assertIn(int(mode, 8) & 0o777, (0o755, 0o644), name)
 
 
+@unittest.skipUnless(RPM_TOOLS_PRESENT, RPM_TOOLS_REASON)
 @unittest.skipUnless(shutil.which("dpkg-deb") or os.environ.get(REQUIRE_DPKG_DEB) == "1",
                      "dpkg-deb is required to compare with the Debian package")
 class SameFilesAsTheDebianPackage(unittest.TestCase):
@@ -772,6 +783,30 @@ class SameFilesAsTheDebianPackage(unittest.TestCase):
                                  capture_output=True, text=True).stdout.strip().split(", ")
         self.assertIn("nbdkit (>= 1.32.5)", depends)
         self.assertIn("nbdkit-server >= 1.32.5", requires(self.rpm))
+
+
+class MissingRpmTools(unittest.TestCase):
+    """A host without rpm's tools skips the package tests, as the other
+    tool-dependent script suites do, instead of reporting each one as a
+    failure; CI runs them through scripts/run_python_tests.py, where a skip
+    it does not allow fails the run."""
+
+    def test_the_package_tests_skip_where_the_rpm_tools_are_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {key: value for key, value in os.environ.items()
+                           if key != REQUIRE_DPKG_DEB}
+            # An empty PATH: no rpm, rpmbuild, rpm2cpio, cpio or dpkg-deb.
+            environment["PATH"] = directory
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "unittest",
+                 "scripts.test_rpm_package.RpmPackageTests",
+                 "scripts.test_rpm_package.SameFilesAsTheDebianPackage"],
+                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ran = re.search(r"(?m)^Ran (\d+) tests?", result.stderr)
+        self.assertIsNotNone(ran, result.stderr)
+        self.assertGreater(int(ran.group(1)), 30)
+        self.assertIn(f"OK (skipped={ran.group(1)})", result.stderr)
 
 
 if __name__ == "__main__":

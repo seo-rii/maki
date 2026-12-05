@@ -10,12 +10,15 @@
 //! status stands.
 #![cfg(unix)]
 
+#[path = "../../../crates/maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use maki_witness::{ClientOptions, Principal, Role, ServerOptions, TlsFiles};
+use maki_witness::{ClientOptions, Principal, Role, ServerOptions};
 
 /// A pipe whose read end is already closed: every write fails with `EPIPE`.
 fn closed_pipe() -> Stdio {
@@ -39,20 +42,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn save(dir: &Path, name: &str, key: &rcgen::CertifiedKey, roots: &str) -> TlsFiles {
-    use std::os::unix::fs::PermissionsExt;
-    let tls = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca")),
-        cert_file: dir.join(format!("{name}.cert")),
-        key_file: dir.join(format!("{name}.key")),
-    };
-    std::fs::write(&tls.ca_file, roots).unwrap();
-    std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-    std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    tls
-}
-
 struct Service(std::process::Child);
 
 impl Drop for Service {
@@ -67,8 +56,8 @@ impl Drop for Service {
 fn service_without_a_stdout_reader(dir: &Path) -> (Service, PathBuf) {
     let server_key = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let writer_key = rcgen::generate_simple_self_signed(vec!["writer".to_owned()]).unwrap();
-    let server = save(dir, "server", &server_key, &writer_key.cert.pem());
-    let writer = save(dir, "writer", &writer_key, &server_key.cert.pem());
+    let server = witness_tls::write(dir, "server", &server_key, &writer_key.cert.pem());
+    let writer = witness_tls::write(dir, "writer", &writer_key, &server_key.cert.pem());
     let state = dir.join("state");
     let initialized = witness(
         &[
@@ -179,7 +168,7 @@ fn a_service_nobody_listens_to_still_serves_and_can_be_inspected() {
 fn a_fingerprint_nobody_reads_is_not_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let key = rcgen::generate_simple_self_signed(vec!["writer".to_owned()]).unwrap();
-    let certificate = dir.path().join("writer.cert");
+    let certificate = dir.path().join("writer.cert.pem");
     std::fs::write(&certificate, key.cert.pem()).unwrap();
     let output = witness(
         &["fingerprint", certificate.to_str().unwrap()],
@@ -201,7 +190,7 @@ fn a_result_that_cannot_be_written_is_an_error() {
     };
     let dir = tempfile::tempdir().unwrap();
     let key = rcgen::generate_simple_self_signed(vec!["writer".to_owned()]).unwrap();
-    let certificate = dir.path().join("writer.cert");
+    let certificate = dir.path().join("writer.cert.pem");
     std::fs::write(&certificate, key.cert.pem()).unwrap();
     for args in [
         vec!["--help"],

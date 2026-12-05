@@ -466,6 +466,10 @@ async fn provider_passes_body_mapping_self_test() {
 }
 
 /// Every transport must pass the same provider conformance suite (SPEC §51).
+/// This XOR fake declares neither integrity nor context binding, so the
+/// suite skips its tamper and context probes here;
+/// `authenticated_http_passes_provider_conformance` (review_integrity.rs)
+/// runs the whole suite against an authenticated fake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_passes_provider_conformance() {
     let server = TestServer::start(xor_json_handler("data", "ciphertext")).await;

@@ -779,7 +779,10 @@ class DebianPackageTests(unittest.TestCase):
     def test_build_is_reproducible_and_rejects_invalid_inputs(self):
         first = self.build("first.deb")
         second = self.build("second.deb")
-        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
         self.assertEqual(digest(first), digest(second))
 
         (self.release / "maki-check").unlink()

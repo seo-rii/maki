@@ -129,6 +129,10 @@ mode = \"read\"
         "maki_write_refusals_overlay_limit_total",
         "maki_inline_reclaims_total",
         "maki_reclaim_queue_waits_total",
+        "maki_reclamation_pending",
+        "maki_reclamation_deferred",
+        "maki_reclamation_failures_total",
+        "maki_hole_punch_unsupported",
     ] {
         assert_eq!(metrics["data"][counter], json!(0), "{counter}: {metrics}");
     }
@@ -136,6 +140,17 @@ mode = \"read\"
     assert_eq!(
         status["data"]["backing_free_space_error"],
         Value::Null,
+        "{status}"
+    );
+    // Physical reclamation is reported even with nothing to release.
+    assert_eq!(
+        status["data"]["reclamation"],
+        json!({
+            "pending": false,
+            "deferred": false,
+            "failures_total": 0,
+            "hole_punch_unsupported": false,
+        }),
         "{status}"
     );
 

@@ -91,6 +91,18 @@ overflow-checks = true
 [profile.release.package."*"]
 overflow-checks = false
 
+# The release build with debug assertions on in the workspace crates, which
+# compiles in the overlay, journal and volume sanitizers (`check_invariants`
+# after every mutation) that `release` leaves out. The scheduled job runs
+# maki-core's ignored gates under it, so their long sweeps meet the checks
+# too (docs/testing.md). Dependencies keep their release build.
+[profile.release-checked]
+inherits = "release"
+debug-assertions = true
+
+[profile.release-checked.package."*"]
+debug-assertions = false
+
 # The debug suite builds hundreds of test executables with this profile
 # (`test` inherits from `dev`); with full debug info an all-targets build
 # took tens of gigabytes. Line tables keep panic backtraces symbolised with

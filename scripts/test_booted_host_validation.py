@@ -326,7 +326,7 @@ class Payload(unittest.TestCase):
                     self.driver.payload(guest, "guides", self.package(guest), output, self.checkout)
                 program = (output / "quickstart" / "quickstart.sh").read_text()
                 self.assertIn(f"holds {guest.package} and demo.toml", program)
-                self.assertIn(f"step='[1/", program)
+                self.assertIn("step='[1/", program)
                 self.assertIn(first_step, program.split("step='[2/", 1)[0])
                 self.assertTrue((output / "quickstart" / "demo.toml").is_file())
                 self.assertEqual((output / "quickstart" / guest.package).read_bytes(),

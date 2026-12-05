@@ -11,6 +11,9 @@
 //! operations that met it.
 #![cfg(unix)]
 
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -48,18 +51,7 @@ impl Fixture {
         let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let writer = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
         let save = |name: &str, key: &rcgen::CertifiedKey, ca: String| {
-            let tls = TlsFiles {
-                ca_file: directory.path().join(format!("{name}.ca")),
-                cert_file: directory.path().join(format!("{name}.cert")),
-                key_file: directory.path().join(format!("{name}.key")),
-            };
-            std::fs::write(&tls.ca_file, ca).unwrap();
-            std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-            std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-            tls
+            witness_tls::write(directory.path(), name, key, &ca)
         };
         let client = save("writer", &writer, server.cert.pem());
         let files = save("server", &server, writer.cert.pem());
@@ -82,8 +74,9 @@ impl Fixture {
             max_connections: 8,
         })
         .unwrap();
-        let handler =
-            maki_witness::state_handler(StateStore::create(&self.authority(), [1; 16]).unwrap());
+        let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(
+            StateStore::create(&self.authority(), [1; 16]).unwrap(),
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));

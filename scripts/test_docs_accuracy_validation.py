@@ -205,6 +205,28 @@ class QuotedRefusals(DocumentTest):
         self.assertIn("unclaimed", before)
         self.assertIn("claimed the authority", after)
 
+    def test_the_refusal_after_activation_is_told_apart_from_the_one_resume_continues(self):
+        # `create_remote` gives the same answer to an authority with a
+        # current descriptor, which `resume-enrollment` refuses, so the
+        # paragraph that quotes it says how `maki volume witness` tells the
+        # two apart, by the root it prints.
+        source = rust_strings("crates/maki-backing/src/rollback/remote.rs")
+        create = source[source.index("pub fn create_remote("):]
+        check = create[:create.index("remote witness already enrolled or occupied")]
+        self.assertIn("expected.current.is_some()", check)
+        cli = rust_strings("bins/maki/src/main.rs")
+        self.assertIn('"info: fence {}, current root {root}, storage identity {}"', cli)
+        self.assertIn('"none".to_owned()', cli)
+        occupied = "`remote witness already enrolled or occupied`"
+        paragraphs = [" ".join(paragraph.split()) for paragraph in
+                      re.split(r"\n[ \t]*\n", (ROOT / self.GUIDE).read_text())]
+        paragraph = next(p for p in paragraphs if occupied in p)
+        for phrase in ("after activation", "`maki volume witness`", "`current root none`"):
+            self.has(paragraph, phrase, f"the paragraph of {self.GUIDE} that quotes {occupied}")
+        # What follows activation is described, not left to a procedure the
+        # guides never give.
+        self.lacks(prose(self.GUIDE), "choosing an explicit recovery procedure", self.GUIDE)
+
 
 class DaemonUserCommands(DocumentTest):
     """How the guides, which run as root, run a command as another user.

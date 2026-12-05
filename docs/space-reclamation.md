@@ -92,6 +92,9 @@ file length remains unchanged. Checkpointing combines adjacent eligible slots
 within each shard so their shared filesystem blocks can also be released.
 Filesystems may reject hole punching. Such a
 backing can still retain the logical zero state without physical release.
+The first punch the backing answers as unsupported is logged as a warning,
+once per attach, and `maki status` and `maki metrics` report it from then on
+(see [monitoring](#monitoring)); `fstrim` still succeeds.
 Reclamation is measured using the backing file's allocated blocks, rather than
 its apparent length. See the [Linux API contract](https://man7.org/linux/man-pages/man2/fallocate.2.html).
 
@@ -148,8 +151,10 @@ that newer version later. A failed punch or data sync is logged and never fails
 the checkpoint, so `maki drain` and a clean shutdown still succeed while
 punching keeps failing (for example ENOSPC splitting an extent on a full
 filesystem). The scan remembers the earliest failed batch and moves on, so
-later batches and shards are still reclaimed; only the first failure of a scan
-is logged as a warning, the rest at debug level. When it reaches the end it
+later batches and shards are still reclaimed. The log shows changes, not
+repetitions: the first failure is logged as a warning and later ones at debug
+level, until the scan has released every discarded slot again, which is logged
+once at info level; a failure after that warns again. When it reaches the end it
 starts again from that batch as a deferred scan, which is no longer pending
 work: the worker does not rerun it back to back, but waits one checkpoint
 interval (30 seconds) and then retries it by itself, with no new write needed.
@@ -158,7 +163,8 @@ it too. A checkpoint whose own punch fails defers its units the same way, from
 the first of them rather than from the start of the volume. A zero-only TRIM
 behind the running scan is remembered as a hint: when the scan ends it starts
 again from there at once, unless an earlier failed batch comes first. Unsupported
-punching completes the hint without releasing physical blocks. Each attach starts
+punching completes the hint without releasing physical blocks and is not counted
+as a failure. Each attach starts
 a new scan, and nothing records that a slot was already released, so
 previously punched holes can be visited again. Recovery itself
 still performs no physical release while replaying journal records.
@@ -169,6 +175,23 @@ The punch phase holds the volume publication lock, so a new write cannot reserve
 the same slot between eligibility checking and physical release. Coalescing
 reduces the number of punch calls, but a slow backing filesystem can still delay
 foreground requests during this phase.
+
+## Monitoring
+
+Physical release is a space hint, so none of its states makes the volume
+`degraded`. `maki status` reports it under `reclamation`, and `maki metrics`
+as gauges and a counter, all from the volume observation:
+
+| Status field | Metric | Meaning |
+|---|---|---|
+| `reclamation.pending` | `maki_reclamation_pending` | A scan (after attach, or after a TRIM behind a running scan) still has discarded slots to visit; it advances one batch per checkpoint |
+| `reclamation.deferred` | `maki_reclamation_deferred` | Releasing some discarded slots failed; the scan waits one checkpoint interval before it tries again |
+| `reclamation.failures_total` | `maki_reclamation_failures_total` | Reclamation attempts (a checkpoint's own punch or a scan batch) that failed since attach |
+| `reclamation.hole_punch_unsupported` | `maki_hole_punch_unsupported` | The backing answered a punch as unsupported since attach: discarded slots read as zeros but keep their space |
+
+The metrics are 0 or 1 for the flags. A scan that is neither pending nor
+deferred has finished; `failures_total` rising while `deferred` stays set means
+the punch keeps failing (the log has the error of the first failure).
 
 ## Verification
 
@@ -189,7 +212,9 @@ reopening, and rewriting.
 replay, failed-release retry without failing the checkpoint or spinning the worker, preservation of newer write reservations, and the
 per-checkpoint scan bound. `review_reclamation_progress.rs` covers progress past a
 failed batch or shard and the idle worker's interval-spaced retry without new
-writes. The real-file suite also checks that an idle checkpoint
+writes. `review_reclamation_visibility.rs` covers the once-per-attach warning
+for unsupported punching, warnings on failure state changes only, and the
+engine statistics behind the status and metrics fields. The real-file suite also checks that an idle checkpoint
 after recovery releases over 75% of blocks for the 126-of-128-slot discard case.
 
 The native userspace NBD test runs through nbdkit and `libnbd.so.0`: it

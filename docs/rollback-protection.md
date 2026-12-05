@@ -138,7 +138,10 @@ An administrator can resume initial enrollment while the authority has never
 activated a descriptor, using the procedure below. An initialized descriptor
 cannot be reset through enrollment recovery, including when its activation
 reply was lost. Never delete or reinitialize an existing authority to make an
-old backing attach.
+old backing attach. A creation that stopped after activation and before
+its superblock acknowledged nothing and is started over with a new
+authority under a new storage identity, which leaves the existing one as it
+is ([below](#a-creation-that-stopped-after-activation)).
 
 ### Resume interrupted initial enrollment
 
@@ -161,8 +164,13 @@ unclaimed (the creation stopped before its claim, while it wrote the
 binding), and `remote witness already enrolled or occupied` once the
 creation had claimed the authority (it stopped while reserving the
 namespace, on a full disk for example, or before activation). The
-procedure below continues both. The binding, the next file, is written the
-same way, as `remote.enrollment.next` renamed to `remote.enrollment` once it
+procedure below continues both. `volume create` gives the same answer after
+activation, which the procedure refuses: `maki volume witness` tells the
+cases apart, printing `current root none` for a creation the procedure
+continues and a hexadecimal root once the authority has activated a
+descriptor, a case [described at the end of this
+section](#a-creation-that-stopped-after-activation). The binding, the next
+file, is written the same way, as `remote.enrollment.next` renamed to `remote.enrollment` once it
 is synced: a creation that stopped while it wrote the binding leaves at most
 the staged file, which nothing reads, and `resume-enrollment` continues it
 and writes the binding for the approved identity and capacity.
@@ -257,11 +265,13 @@ live handles and unknown artifacts are preserved. An existing corrupt or truncat
 refused; preserve or quarantine it for explicit operator investigation rather
 than automatically overwriting it or changing capacity to force progress.
 
+#### A creation that stopped after activation
+
 If inspection shows a current descriptor after an uncertain activation, use
 the ordinary exact-current takeover/recovery procedure and preserve its
 manifest. Enrollment recovery never clears it. If inner volume initialization
-itself stopped after outer activation, this command does not automatically
-complete or reset that initialized backing, and neither does `maki volume
+itself stopped after outer activation, `resume-enrollment` does not
+automatically complete or reset that initialized backing, and neither does `maki volume
 create`, which refuses an authority with a current descriptor. A kill, a
 power loss or a single witness request that fails while the volume is
 initialized gets there: each backing operation of the initialization asks
@@ -275,9 +285,16 @@ before it claims a writer. A volume that was ever attached holds a
 superblock copy and is never reported so. Nothing was acknowledged; to start
 over, initialize a new authority with a new storage identity (set it as
 `storage_identity` where the configuration names one), empty the backing
-root and run `maki volume create` again. For any other current generation
-without a superblock, inspect its existing volume evidence before choosing
-an explicit recovery procedure.
+root and run `maki volume create` again. Any other current generation
+without a valid superblock is reported as `no valid superblock`, with the
+reason each copy was rejected, as for any volume
+([volume lifecycle](operations.md#volume-lifecycle)): it is a used volume
+whose superblock copies are both damaged or, left by an earlier release that
+created the first copy before writing it, a creation that stopped there, and
+nothing in the backing tells the two apart. Only if the volume was never
+attached, start over as above; otherwise keep its backing as found and
+restore an approved snapshot
+([restore procedure](remote-witness-service.md#snapshot-takeover-and-restore)).
 
 ## Local configuration and creation
 

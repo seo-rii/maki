@@ -8,6 +8,7 @@ the guide tells an operator to do.
 """
 
 import contextlib
+import copy
 import fcntl
 import json
 import os
@@ -48,16 +49,52 @@ HOST_PATH = re.compile(r"(?<![\w.}/])/[A-Za-z_][^\s\"'`;|&)<>]*")
 # `command -p` looks a command up on the system's default PATH, not the
 # block's.
 HOST_LOOKUP = re.compile(r"\bcommand\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*p")
+# The stand-in for every storage command. A run of the block calls it about
+# sixteen times and the module some 4,000 times, so its start is most of the
+# module's run time: it runs isolated and without `site` (-IS) and imports
+# `os`, `sys` and the C encoder that `json.dumps` uses for strings, and
+# `shutil` only where it is used. Importing `json`, `pathlib` and `shutil` on
+# every call took the module about twice as long.
 MOCK = r'''#!/usr/bin/env python3
-import json
 import os
-from pathlib import Path
-import shutil
 import sys
+try:
+    from _json import encode_basestring_ascii as encode
+except ImportError:
+    from json.encoder import encode_basestring_ascii as encode
 
-root = Path(os.environ["BOOTSTRAP_FIXTURE"])
+
+def dumps(values):
+    """`json.dumps(values)` for a list of strings and None."""
+    return "[" + ", ".join("null" if value is None else encode(value) for value in values) + "]"
+
+
+def at(path):
+    return os.path.join(root, path)
+
+
+def read(path):
+    with open(at(path)) as file:
+        return file.read()
+
+
+def write(path, text):
+    with open(at(path), "w") as file:
+        file.write(text)
+
+
+def touch(path):
+    open(at(path), "a").close()
+
+
+def append(path, values):
+    with open(at(path), "a") as log:
+        log.write(dumps(values) + "\n")
+
+
+root = os.environ["BOOTSTRAP_FIXTURE"]
 scenario = os.environ["BOOTSTRAP_SCENARIO"]
-name = Path(sys.argv[0]).name
+name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
 if name == "maki-attach":
     # The helper takes no lock and must not inherit the shell's: a child
@@ -71,22 +108,20 @@ if name == "maki-attach":
 entry = [name, *args]
 if name in ("vgs", "lvs", "pvs", "pvcreate", "vgcreate", "lvcreate", "vgchange"):
     # Whether LVM was told not to warn about the descriptors it inherits.
-    with (root / "lvm-environment.jsonl").open("a") as log:
-        log.write(json.dumps([name, os.environ.get("LVM_SUPPRESS_FD_WARNINGS")]) + "\n")
+    append("lvm-environment.jsonl", [name, os.environ.get("LVM_SUPPRESS_FD_WARNINGS")])
 if name == "sync":
     # Whether the record still exists when something is made durable.
-    entry.append("record" if (root / "etc/maki/attach/demo.bootstrap").exists() else "no record")
-with (root / "commands.jsonl").open("a") as log:
-    log.write(json.dumps(entry) + "\n")
+    entry.append("record" if os.path.exists(at("etc/maki/attach/demo.bootstrap")) else "no record")
+append("commands.jsonl", entry)
 if scenario == "fail-" + name or scenario == "fail-" + "-".join([name, *args[:1]]):
     sys.exit(42)
-backend = root / "sys/block/nbd0/backend"
+backend = "sys/block/nbd0/backend"
 # Another disk of the host holds a VG of the same name: an LVM command that
 # names the VG without --devices for the NBD device acts on that one.
-other_disk = (root / "other-disk-vg").exists()
+other_disk = os.path.exists(at("other-disk-vg"))
 on_device = "--devices" in args and args[args.index("--devices") + 1].endswith("/dev/nbd0")
 if name == "blockdev":
-    active = (root / "connected").exists()
+    active = os.path.exists(at("connected"))
     print(4096 if scenario == "busy" or (scenario == "wrong-size" and active)
           else 8589934592 if active else 0)
 elif name == "lsblk":
@@ -114,7 +149,7 @@ elif name == "maki" and args[:2] == ["volume", "inspect"]:
     print("uuid: " + os.environ["BOOTSTRAP_UUID"])
 elif name == "maki" and args[:1] == ["check"] and scenario == "racing-record":
     # A record appears while a fresh run checks the volume.
-    (root / "etc/maki/attach/demo.bootstrap").write_text("someone else's\n")
+    write("etc/maki/attach/demo.bootstrap", "someone else's\n")
 elif name == "maki-attach":
     # The helper's provisioning verbs, not its volume lifecycle, with the
     # helper's rules: a connect refuses a device that shows a connection, a
@@ -124,22 +159,22 @@ elif name == "maki-attach":
     assert args[args.index("--nbd-device") + 1].endswith("/dev/nbd0"), args
     identity = args[args.index("--identifier") + 1]
     if args[0] == "nbd-disconnect":
-        if backend.exists():
-            if backend.read_text() != identity:
+        if os.path.exists(at(backend)):
+            if read(backend) != identity:
                 sys.exit("refusing to touch another identifier's connection")
             # An active mapping holds the device open, as anything else can.
-            if any((root / "sys/block/nbd0/holders").iterdir()) or scenario == "busy-disconnect":
+            if os.listdir(at("sys/block/nbd0/holders")) or scenario == "busy-disconnect":
                 # The kernel acknowledged it, but something has the device
                 # open, so it still shows the connection.
                 sys.exit("something still has the device open; run the command again")
-            backend.unlink()
-            (root / "connected").unlink()
+            os.unlink(at(backend))
+            os.unlink(at("connected"))
     else:
         assert args[args.index("--socket") + 1].endswith("/run/maki/demo/nbd.sock"), args
         assert args[args.index("--block-size") + 1] == "4096", args
-        assert not backend.exists(), "the device already shows a connection"
-        (root / "connected").touch()
-        backend.write_text("foreign" if scenario == "foreign-backend" else identity)
+        assert not os.path.exists(at(backend)), "the device already shows a connection"
+        touch("connected")
+        write(backend, "foreign" if scenario == "foreign-backend" else identity)
         if scenario == "unacknowledged-connect":
             # The kernel connected, but its answer was lost: the step failed
             # with its effect unknown.
@@ -147,42 +182,45 @@ elif name == "maki-attach":
 elif name == "wipefs":
     if scenario == "signature":
         print("xfs")
-    elif (root / "export-signatures").exists():
-        print((root / "export-signatures").read_text(), end="")
+    elif os.path.exists(at("export-signatures")):
+        print(read("export-signatures"), end="")
 elif name == "pvcreate":
     # The export keeps what was written to it across connections.
-    (root / "export-signatures").write_text("LVM2_member\n")
+    write("export-signatures", "LVM2_member\n")
 elif name == "vgchange":
     assert args[-2:] == ["-an", "vg_maki_demo"], args
     if other_disk and not on_device:
-        (root / "other-disk-vg-deactivated").touch()
+        touch("other-disk-vg-deactivated")
         sys.exit(0)
     # Deactivation removes the LV's mapping, its holder link and its path.
-    shutil.rmtree(root / "dev/vg_maki_demo", ignore_errors=True)
-    shutil.rmtree(root / "sys/class/block/dm-0", ignore_errors=True)
-    (root / "sys/block/nbd0/holders/dm-0").unlink(missing_ok=True)
+    import shutil
+    shutil.rmtree(at("dev/vg_maki_demo"), ignore_errors=True)
+    shutil.rmtree(at("sys/class/block/dm-0"), ignore_errors=True)
+    try:
+        os.unlink(at("sys/block/nbd0/holders/dm-0"))
+    except FileNotFoundError:
+        pass
     if scenario == "racing-config":
-        (root / "etc/maki/attach/demo.toml").write_text("someone else's")
+        write("etc/maki/attach/demo.toml", "someone else's")
 elif name == "lvcreate":
-    target = root / "dev/vg_maki_demo/data"
-    target.parent.mkdir()
-    target.symlink_to(root / "dev/dm-0")
-    dm = root / "sys/class/block/dm-0"
-    (dm / "dm").mkdir(parents=True)
-    (dm / "slaves").mkdir()
-    (dm / "dm/uuid").write_text("LVM-" +
-        ("wrong" if scenario == "foreign-lv" else
-         os.environ["BOOTSTRAP_VG"].replace("-", "") + os.environ["BOOTSTRAP_LV"].replace("-", "")))
-    (dm / "slaves" / ("sda" if scenario == "foreign-pv" else "nbd0")).touch()
+    os.mkdir(at("dev/vg_maki_demo"))
+    os.symlink(at("dev/dm-0"), at("dev/vg_maki_demo/data"))
+    dm = "sys/class/block/dm-0"
+    os.makedirs(at(dm + "/dm"))
+    os.mkdir(at(dm + "/slaves"))
+    write(dm + "/dm/uuid", "LVM-" +
+          ("wrong" if scenario == "foreign-lv" else
+           os.environ["BOOTSTRAP_VG"].replace("-", "") + os.environ["BOOTSTRAP_LV"].replace("-", "")))
+    touch(dm + "/slaves/" + ("sda" if scenario == "foreign-pv" else "nbd0"))
     if scenario != "foreign-pv":
         # The active LV holds the device it maps.
-        (root / "sys/block/nbd0/holders/dm-0").symlink_to(dm)
+        os.symlink(at(dm), at("sys/block/nbd0/holders/dm-0"))
     if scenario == "replaced-backend":
-        (root / "sys/block/nbd0/backend").write_text("foreign")
+        write(backend, "foreign")
     elif scenario == "missing-backend":
-        (root / "sys/block/nbd0/backend").unlink()
+        os.unlink(at(backend))
     elif scenario == "ambiguous-pv":
-        (dm / "slaves/nbd1").touch()
+        touch(dm + "/slaves/nbd1")
 elif name == "blkid":
     print(os.environ["BOOTSTRAP_UUID"])
 elif name == "sync":
@@ -238,6 +276,7 @@ class ProvisioningContract(unittest.TestCase):
     def setUpClass(cls):
         text = (ROOT / "docs/getting-started/first-volume.md").read_text()
         cls.program = re.search(r"bash <<'BASH'\n(.*?)\nBASH\n", text, re.S).group(1)
+        cls.success_run = None
 
     def make_fixture(self, directory, scenario):
         root = Path(directory)
@@ -263,7 +302,7 @@ class ProvisioningContract(unittest.TestCase):
                     "mkfs.xfs", "blkid", "vgchange", "sync"]
         for name in commands:
             path = root / "bin" / name
-            path.write_text(MOCK.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
+            path.write_text(MOCK.replace("#!/usr/bin/env python3", f"#!{sys.executable} -IS", 1))
             path.chmod(0o700)
         # Links in a directory of their own: a test that replaces a stand-in
         # in bin must never write through a link into the host's program.
@@ -339,6 +378,14 @@ class ProvisioningContract(unittest.TestCase):
             content, mode = self.read_file(Path(directory) / "etc/maki/attach/demo.toml", directory)
             return result, calls, content, mode
 
+    def success(self):
+        """`run_case("success")`, run once for the whole class: many tests
+        compare with the configuration a run that does not stop writes. Each
+        caller gets a copy of its own."""
+        if type(self).success_run is None:
+            type(self).success_run = self.run_case("success")
+        return copy.deepcopy(type(self).success_run)
+
     def run_again(self, first, *later, between=None):
         """Run the block with scenario `first`, then once more for each of
         `later` (a scenario, or a scenario and the block to run) on the same
@@ -413,7 +460,7 @@ class ProvisioningContract(unittest.TestCase):
                 self.assertEqual({value for _, value in calls}, {"1"}, calls)
 
     def test_success_pins_created_layout_and_formats_without_force(self):
-        result, calls, content, mode = self.run_case("success")
+        result, calls, content, mode = self.success()
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [call for call in calls if call[0] != "sync"]
         names = [call[0] for call in calls]
@@ -558,7 +605,7 @@ class ProvisioningContract(unittest.TestCase):
                 self.assertIn(self.CONTINUES, result.stderr)
 
     def test_the_next_run_releases_an_unfinished_bootstrap(self):
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         for scenario, mapped in self.UNFINISHED.items():
             with self.subTest(scenario=scenario):
                 runs, records, state = self.run_again(scenario, "success", "success")
@@ -586,7 +633,7 @@ class ProvisioningContract(unittest.TestCase):
                     self.assertEqual(state["config"], (expected, 0o600))
 
     def test_the_next_run_finishes_a_formatted_bootstrap(self):
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         for scenario, mapped in self.FINISHED.items():
             with self.subTest(scenario=scenario):
                 runs, records, state = self.run_again(scenario, "success")
@@ -603,7 +650,7 @@ class ProvisioningContract(unittest.TestCase):
                 self.assertEqual(state["staged"], [])
 
     def test_a_disconnect_that_stays_busy_is_run_again_until_it_succeeds(self):
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         runs, records, state = self.run_again("busy-disconnect", "busy-disconnect", "success")
         _, (second, calls), (third, _) = runs
         self.assertNotEqual(second.returncode, 0)
@@ -679,7 +726,7 @@ class ProvisioningContract(unittest.TestCase):
         def other_disk(root):
             (root / "other-disk-vg").touch()
             yield
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         runs, records, state = self.run_again("fail-vgchange", "success", between=other_disk)
         (finished, calls) = runs[1]
         self.assertEqual(finished.returncode, 0, finished.stderr)
@@ -702,7 +749,7 @@ class ProvisioningContract(unittest.TestCase):
                     (root / "sys/block/nbd0/backend").write_text("maki-" + UUID)
                 yield
             return between
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         for attached in (False, True):
             with self.subTest(attached=attached):
                 runs, records, state = self.run_again("busy-disconnect", "success",
@@ -827,7 +874,7 @@ class ProvisioningContract(unittest.TestCase):
         self.assertNotIn(self.CONTINUES, refused.stderr)
 
     def test_the_record_and_configuration_are_durable_before_they_are_relied_on(self):
-        result, calls, _, _ = self.run_case("success")
+        result, calls, _, _ = self.success()
         self.assertEqual(result.returncode, 0, result.stderr)
         syncs = [call[1:] for call in calls if call[0] == "sync"]
         published = [["/etc/maki/attach/demo.bootstrap.next", "no record"],
@@ -857,7 +904,7 @@ class ProvisioningContract(unittest.TestCase):
                 path.write_text("left by a killed run\n")
                 path.chmod(0o644)
             yield
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         # A run that starts with both staged names taken.
         with tempfile.TemporaryDirectory(prefix="maki-bootstrap-") as directory:
             self.make_fixture(directory, "success")
@@ -961,7 +1008,7 @@ class ProvisioningContract(unittest.TestCase):
                         self.assertEqual(elsewhere.stat().st_mode & 0o777, 0o755)
 
     def test_a_configuration_symlink_is_refused_even_with_its_content(self):
-        _, _, expected, _ = self.run_case("success")
+        _, _, expected, _ = self.success()
         @contextlib.contextmanager
         def linked(root):
             target = root / "srv/attach.toml"

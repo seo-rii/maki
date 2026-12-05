@@ -539,39 +539,75 @@ impl Rpc for Client {
     }
 }
 
-/// Serialize state transactions under the store's exclusive process lease.
-/// Parsing precedes the lock; poison makes all subsequent calls fail closed.
-pub fn state_handler(store: StateStore) -> Arc<Handler> {
-    let handler = record_handler(store);
+/// A store a witness server serves: the shared state machine
+/// (`maki_backing::remote_witness`) applied to one durable copy of the
+/// authority's state. A frontend serves any of them through the same
+/// handler ([`record_handler`], [`state_handler`]).
+pub trait Authority: Send + Sync + 'static {
+    /// Apply one operation for the role the client's certificate maps to.
+    ///
+    /// `deadline` is the connection's: an answer produced after it is never
+    /// sent, so an implementation stops its work by it and never applies an
+    /// operation once it has passed.
+    fn handle_by(&self, role: Role, request: &Request, deadline: Instant) -> io::Result<Record>;
+}
+
+/// A local state directory ([`StateStore`]) served by this process.
+///
+/// Operations are serialized under one lock, held while the store's
+/// exclusive process lease covers its directory. Poison makes all
+/// subsequent calls fail closed, and it is logged once.
+pub struct LocalAuthority {
+    store: Mutex<StateStore>,
+    reported: AtomicBool,
+}
+
+impl From<StateStore> for LocalAuthority {
+    fn from(store: StateStore) -> Self {
+        Self {
+            store: Mutex::new(store),
+            reported: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Authority for LocalAuthority {
+    /// The wait for the store's lock has no deadline (a blocked filesystem
+    /// operation cannot be cancelled), but an operation whose connection
+    /// deadline passed meanwhile is not applied: its answer would never be
+    /// sent.
+    fn handle_by(&self, role: Role, request: &Request, deadline: Instant) -> io::Result<Record> {
+        let mut store = self.store.lock().map_err(|_| {
+            let error = io::Error::other("witness store poisoned");
+            report_poisoned(&self.reported, &error);
+            error
+        })?;
+        remaining(deadline)?;
+        let result = store.handle(role, request);
+        if let Err(error) = &result {
+            if store.is_poisoned() {
+                report_poisoned(&self.reported, error);
+            }
+        }
+        result
+    }
+}
+
+/// [`record_handler`] with the record converted to a JSON value.
+pub fn state_handler(authority: impl Authority) -> Arc<Handler> {
+    let handler = record_handler(authority);
     Arc::new(move |role, bytes, deadline| {
         serde_json::to_value(handler(role, bytes, deadline)?)
             .map_err(|_| corrupt("invalid witness state"))
     })
 }
 
-/// Return native records for direct serialization by the server.
-///
-/// The wait for the store's lock has no deadline (a blocked filesystem
-/// operation cannot be cancelled), but an operation whose connection
-/// deadline passed meanwhile is not applied: its answer would never be sent.
-pub fn record_handler(store: StateStore) -> Arc<Handler<Record>> {
-    let store = Mutex::new(store);
-    let reported = AtomicBool::new(false);
+/// Return native records for direct serialization by the server. Parsing
+/// the operation precedes the authority's work.
+pub fn record_handler(authority: impl Authority) -> Arc<Handler<Record>> {
     Arc::new(move |role, request, deadline| {
         let request = operation(request)?;
-        let mut store = store.lock().map_err(|_| {
-            let error = io::Error::other("witness store poisoned");
-            report_poisoned(&reported, &error);
-            error
-        })?;
-        remaining(deadline)?;
-        let result = store.handle(role, &request);
-        if let Err(error) = &result {
-            if store.is_poisoned() {
-                report_poisoned(&reported, error);
-            }
-        }
-        result
+        authority.handle_by(role, &request, deadline)
     })
 }
 
@@ -1611,6 +1647,15 @@ fn write_frame(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes)?;
     output.flush()
 }
+
+// The unit tests share the integration tests' credential fixture, which
+// names the crate as `maki_witness`.
+#[cfg(test)]
+extern crate self as maki_witness;
+
+#[cfg(test)]
+#[path = "../tests/support/witness_tls.rs"]
+mod witness_tls;
 
 #[cfg(test)]
 mod server_tests;
