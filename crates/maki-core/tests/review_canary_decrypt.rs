@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
-use maki_core::engine::{decrypt_key_canary, KeyCanaryDecrypt};
+use maki_backing::MemBacking;
+use maki_core::engine::{check_key_canary, decrypt_key_canary, AttachError, KeyCanaryDecrypt};
+use maki_core::volume::{Volume, VolumeOptions};
 use maki_crypto::checked::CheckedProvider;
 use maki_crypto::{CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBuffer};
 use maki_format::canary::{canary_plaintext, KeyCanary, CANARY_UNIT_INDEX};
+use maki_format::{geometry::Geometry, init, superblock::Superblock};
 use maki_test_support::fake_provider::FakeCryptoProvider;
 
 const UNIT: usize = 512;
@@ -56,6 +59,41 @@ async fn canary(key: u64) -> KeyCanary {
 
 async fn decrypt(provider: &Arc<FakeCryptoProvider>, canary: &KeyCanary) -> KeyCanaryDecrypt {
     decrypt_key_canary(&checked(provider), &context(), UNIT, canary).await
+}
+
+#[tokio::test]
+async fn attach_refuses_a_context_for_a_different_volume_before_using_the_provider() {
+    let context = context();
+    let backing = Arc::new(MemBacking::new());
+    init::create_volume(
+        backing.as_ref(),
+        Superblock {
+            generation: 0,
+            volume_uuid: context.volume_uuid,
+            provider_type: "fake".into(),
+            crypto_compatibility_id: context.crypto_compatibility_id.clone(),
+            key_identity: "k".into(),
+            geometry: Geometry::compute(512, UNIT as u32, 512, 520, 4096, 4096).unwrap(),
+            format_version: 1,
+            created_unix: 0,
+        },
+    )
+    .unwrap();
+    let volume = Arc::new(Volume::recover(backing, VolumeOptions::default()).unwrap());
+    let context = CryptoContext {
+        volume_uuid: uuid::Uuid::from_u128(7),
+        ..context
+    };
+    let endpoint = provider(1, true);
+
+    let result = check_key_canary(volume, &checked(&endpoint), &context, true).await;
+
+    assert!(
+        matches!(result, Err(AttachError::IdentityMismatch(_))),
+        "{result:?}"
+    );
+    assert_eq!(endpoint.encrypt_calls(), 0);
+    assert_eq!(endpoint.decrypt_calls(), 0);
 }
 
 #[tokio::test]

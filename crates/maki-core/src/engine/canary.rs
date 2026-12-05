@@ -51,6 +51,7 @@ pub enum KeyCanaryCheck {
 /// [`verify_key_canary`], which also says whether the canary was verified
 /// or established by this call: an attach that checks several endpoints in
 /// turn names the one whose key it bound when a later one disagrees.
+/// The provider context must name the volume in its superblock.
 pub async fn check_key_canary(
     volume: Arc<Volume>,
     provider: &CheckedProvider,
@@ -58,6 +59,11 @@ pub async fn check_key_canary(
     provider_has_integrity: bool,
 ) -> Result<KeyCanaryCheck, AttachError> {
     let superblock = volume.superblock().clone();
+    if context.volume_uuid != superblock.volume_uuid {
+        return Err(AttachError::IdentityMismatch(
+            "crypto context names a different volume".to_string(),
+        ));
+    }
     let unit_size = superblock.geometry.crypto_unit_size as usize;
     let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
     let canary_ab = key_canary_store(&superblock.geometry);
