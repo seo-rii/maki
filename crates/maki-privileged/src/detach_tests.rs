@@ -1,31 +1,16 @@
 use super::*;
 
-/// Fixture directories are named by pid + wall clock; the clock can repeat
-/// within one process (coarse ticks), so a per-process sequence keeps them
-/// unique.
-static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use crate::plan::AttachmentIdentity;
-use std::os::unix::fs::PermissionsExt;
+use crate::test_support::TempRoot;
 
 struct Fixture {
-    root: std::path::PathBuf,
+    root: TempRoot,
     record: BoundDeviceRecord,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "maki-detach-observe-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                | (u128::from(FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    << 96)
-        ));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = TempRoot::new("detach-observe");
         std::fs::create_dir_all(root.join("sys/nbd3/holders")).unwrap();
         std::fs::write(root.join("sys/nbd3/dev"), "43:3\n").unwrap();
         let mountpoint = root.join("mount");
@@ -82,12 +67,6 @@ impl Fixture {
         std::fs::create_dir_all(self.root.join("sys/nbd3p1/holders")).unwrap();
         std::fs::write(self.root.join("sys/nbd3p1/partition"), "1\n").unwrap();
         std::fs::write(self.root.join("sys/nbd3p1/dev"), "43:4\n").unwrap();
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

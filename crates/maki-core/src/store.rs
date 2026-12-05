@@ -289,6 +289,10 @@ pub struct SlotStore {
     /// A sweep containing failures finished. Defer its next sweep so an
     /// always-failing hole punch cannot cause an immediate worker loop.
     reclaim_stalled: bool,
+    /// A punch answered `Unsupported` since this store was opened: the
+    /// backing keeps discarded slots allocated (they still read as zeros).
+    /// Reported in status and metrics; warned once per attach.
+    punch_unsupported: bool,
     /// Failed reservation fsync can clear another checkpoint's dirty pages.
     /// Plans observe this counter before publication under the volume lock.
     reservation_failures: Arc<AtomicU64>,
@@ -941,6 +945,7 @@ impl SlotStore {
             reclaim_retry_from: None,
             reclaim_hint_from: None,
             reclaim_stalled: false,
+            punch_unsupported: false,
             reservation_failures: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -1073,6 +1078,11 @@ impl SlotStore {
         self.reclaim_cursor.is_some() && self.reclaim_stalled
     }
 
+    /// Whether a hole punch answered `Unsupported` since open.
+    pub(crate) fn punch_unsupported(&self) -> bool {
+        self.punch_unsupported
+    }
+
     /// Call only after bounded replay has applied every surviving record.
     /// A tombstone seen halfway through replay may precede a reserved write.
     pub(crate) fn schedule_reclamation(&mut self) {
@@ -1127,13 +1137,6 @@ impl SlotStore {
                 self.reclaim_stalled = true;
             }
         }
-    }
-
-    /// Whether the running sweep has already had a failed window. Only the
-    /// first failure of a sweep is worth a warning: a punch that keeps
-    /// failing fails every window that holds a discarded slot.
-    pub(crate) fn reclamation_failed_in_sweep(&self) -> bool {
-        self.reclaim_retry_from.is_some()
     }
 
     /// An existing, logically unwritten slot may still own a reservation
@@ -1896,7 +1899,18 @@ impl SlotStore {
                 }
                 match shard.data.punch_hole(self.geometry.slot_offset(first), len) {
                     Ok(()) => punched = true,
-                    Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                        // The discard is complete logically; only the space
+                        // stays allocated. Say so once per attach, not per
+                        // punch: every later one answers the same.
+                        if !self.punch_unsupported {
+                            self.punch_unsupported = true;
+                            tracing::warn!(
+                                "backing cannot punch holes ({error}): discarded slots read as \
+                                 zeros but their space is not released while attached"
+                            );
+                        }
+                    }
                     Err(error) => {
                         // A separate run can still be released. Keep the failure
                         // for retry after syncing the successful punches.

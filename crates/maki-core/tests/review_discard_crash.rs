@@ -7,9 +7,13 @@ use std::sync::Arc;
 use maki_backing::Backing;
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
-use maki_test_support::crash_backing::FaultOp;
+use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::CrashableBacking;
 use rand::{rngs::StdRng, SeedableRng};
+
+/// Power-loss fates of the tests below that end in one crash: seed 0 loses
+/// every volatile operation, the others keep random subsets, torn.
+const POWER_LOSS_SEEDS: u64 = 24;
 
 fn fixture() -> (Arc<CrashableBacking>, Volume, Geometry) {
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
@@ -28,7 +32,7 @@ fn fixture() -> (Arc<CrashableBacking>, Volume, Geometry) {
         },
     )
     .unwrap();
-    let volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+    let volume = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
     (backing, volume, geometry)
 }
 
@@ -170,126 +174,138 @@ fn crash_without_retry_replays_acknowledged_discard_after_each_sync_failure() {
 
 #[test]
 fn unsupported_punch_still_commits_logical_zero_and_preserves_neighbors() {
-    let (backing, mut volume, geometry) = fixture();
-    for unit in 0..4 {
-        volume.write_ct(unit, &[0x61; 1032], true).unwrap();
-    }
-    volume.checkpoint().unwrap();
-    volume.discard_ct(1, true).unwrap();
-    let punches = Arc::new(AtomicUsize::new(0));
-    let observed = punches.clone();
-    backing.set_fault_hook(Some(Arc::new(move |op| {
-        if matches!(op, FaultOp::WriteAt { path, len, .. }
-            if path.ends_with(".dat") && *len == geometry.slot_size as usize)
-        {
-            observed.fetch_add(1, Ordering::SeqCst);
-            Some(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no hole punching",
-            ))
-        } else {
-            None
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let (backing, mut volume, geometry) = fixture();
+        for unit in 0..4 {
+            volume.write_ct(unit, &[0x61; 1032], true).unwrap();
         }
-    })));
-    volume.checkpoint().unwrap();
-    assert_eq!(punches.load(Ordering::SeqCst), 1);
-    backing.set_fault_hook(None);
-    drop(volume);
-    backing.crash(&mut StdRng::seed_from_u64(17));
-    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-    assert!(recovered.read_ct(1).unwrap().is_none());
-    for unit in [0, 2, 3] {
-        assert_eq!(
-            recovered.read_ct(unit).unwrap().unwrap().1,
-            vec![0x61; 1032]
-        );
+        volume.checkpoint().unwrap();
+        volume.discard_ct(1, true).unwrap();
+        let punches = Arc::new(AtomicUsize::new(0));
+        let observed = punches.clone();
+        backing.set_fault_hook(Some(Arc::new(move |op| {
+            if matches!(op, FaultOp::WriteAt { path, len, .. }
+                if path.ends_with(".dat") && *len == geometry.slot_size as usize)
+            {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Some(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no hole punching",
+                ))
+            } else {
+                None
+            }
+        })));
+        volume.checkpoint().unwrap();
+        assert_eq!(punches.load(Ordering::SeqCst), 1);
+        backing.set_fault_hook(None);
+        drop(volume);
+        sweep::power_loss(&[&backing], seed);
+        let recovered = Volume::recover(backing, VolumeOptions::default())
+            .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+        assert!(recovered.read_ct(1).unwrap().is_none());
+        for unit in [0, 2, 3] {
+            assert_eq!(
+                recovered.read_ct(unit).unwrap().unwrap().1,
+                vec![0x61; 1032]
+            );
+        }
     }
 }
 
 #[test]
 fn partial_punch_failure_keeps_both_discards_and_the_gap_across_crash() {
-    let (backing, mut volume, geometry) = fixture();
-    for unit in 0..5 {
-        volume.write_ct(unit, &[0x71; 1032], true).unwrap();
-    }
-    volume.checkpoint().unwrap();
-    for unit in [1, 3] {
-        volume.discard_ct(unit, true).unwrap();
-    }
-    let previous = volume.checkpoint_sequence();
-    let punches = AtomicUsize::new(0);
-    backing.set_fault_hook(Some(Arc::new(move |op| {
-        if matches!(op, FaultOp::WriteAt { path, len, .. }
-            if path.ends_with(".dat") && *len == geometry.slot_size as usize)
-            && punches.fetch_add(1, Ordering::SeqCst) == 1
-        {
-            Some(io::Error::other("second hole punch failed"))
-        } else {
-            None
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let (backing, mut volume, geometry) = fixture();
+        for unit in 0..5 {
+            volume.write_ct(unit, &[0x71; 1032], true).unwrap();
         }
-    })));
-    // Slots are punched only after the checkpoint state is durable
-    // (R5-008): a failed punch no longer fails the checkpoint, it only
-    // defers physical reclamation to the next scan.
-    volume.checkpoint().unwrap();
-    assert!(volume.checkpoint_sequence() > previous);
-    backing.set_fault_hook(None);
-    drop(volume);
-    backing.crash(&mut StdRng::seed_from_u64(19));
-    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-    for unit in [1, 3] {
-        assert!(recovered.read_ct(unit).unwrap().is_none());
-    }
-    for unit in [0, 2, 4] {
-        assert_eq!(
-            recovered.read_ct(unit).unwrap().unwrap().1,
-            vec![0x71; 1032]
-        );
+        volume.checkpoint().unwrap();
+        for unit in [1, 3] {
+            volume.discard_ct(unit, true).unwrap();
+        }
+        let previous = volume.checkpoint_sequence();
+        let punches = AtomicUsize::new(0);
+        backing.set_fault_hook(Some(Arc::new(move |op| {
+            if matches!(op, FaultOp::WriteAt { path, len, .. }
+                if path.ends_with(".dat") && *len == geometry.slot_size as usize)
+                && punches.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                Some(io::Error::other("second hole punch failed"))
+            } else {
+                None
+            }
+        })));
+        // Slots are punched only after the checkpoint state is durable
+        // (R5-008): a failed punch no longer fails the checkpoint, it only
+        // defers physical reclamation to the next scan.
+        volume.checkpoint().unwrap();
+        assert!(volume.checkpoint_sequence() > previous);
+        backing.set_fault_hook(None);
+        drop(volume);
+        sweep::power_loss(&[&backing], seed);
+        let recovered = Volume::recover(backing, VolumeOptions::default())
+            .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+        for unit in [1, 3] {
+            assert!(recovered.read_ct(unit).unwrap().is_none());
+        }
+        for unit in [0, 2, 4] {
+            assert_eq!(
+                recovered.read_ct(unit).unwrap().unwrap().1,
+                vec![0x71; 1032]
+            );
+        }
     }
 }
 
 #[test]
 fn repeated_discard_with_fua_makes_the_existing_tombstone_durable() {
-    let (backing, mut volume, _) = fixture();
-    volume.write_ct(1, &[0x81; 1032], true).unwrap();
-    volume.checkpoint().unwrap();
-    let sequence = volume.discard_ct(1, false).unwrap();
-    assert!(volume.journal_durable_sequence() < sequence);
-    assert_eq!(volume.discard_ct(1, true).unwrap(), sequence);
-    assert_eq!(volume.journal_durable_sequence(), sequence);
-    drop(volume);
-    backing.crash(&mut StdRng::seed_from_u64(21));
-    let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-    assert!(recovered.read_ct(1).unwrap().is_none());
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let (backing, mut volume, _) = fixture();
+        volume.write_ct(1, &[0x81; 1032], true).unwrap();
+        volume.checkpoint().unwrap();
+        let sequence = volume.discard_ct(1, false).unwrap();
+        assert!(volume.journal_durable_sequence() < sequence);
+        assert_eq!(volume.discard_ct(1, true).unwrap(), sequence);
+        assert_eq!(volume.journal_durable_sequence(), sequence);
+        drop(volume);
+        sweep::power_loss(&[&backing], seed);
+        let recovered = Volume::recover(backing, VolumeOptions::default())
+            .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+        assert!(recovered.read_ct(1).unwrap().is_none());
+    }
 }
 
 #[test]
 fn discard_transitions_replay_in_order_across_multiple_bounded_batches() {
-    for clearing in [false, true] {
-        let (backing, mut volume, _) = fixture();
-        volume.write_ct(0, &[0x91; 1032], true).unwrap();
-        volume.checkpoint().unwrap();
-        if clearing {
-            volume.discard_ct(0, false).unwrap();
-        } else {
-            volume.write_ct(0, &[0x92; 1032], false).unwrap();
+    for seed in 0..=POWER_LOSS_SEEDS {
+        for clearing in [false, true] {
+            let (backing, mut volume, _) = fixture();
+            volume.write_ct(0, &[0x91; 1032], true).unwrap();
+            volume.checkpoint().unwrap();
+            if clearing {
+                volume.discard_ct(0, false).unwrap();
+            } else {
+                volume.write_ct(0, &[0x92; 1032], false).unwrap();
+            }
+            // More than 1 MiB of intervening payload forces separate bounded
+            // recovery batches for the two transitions of unit zero.
+            for _ in 0..1100 {
+                volume.write_ct(1, &[0x93; 1032], false).unwrap();
+            }
+            if clearing {
+                volume.write_ct(0, &[0x94; 1032], false).unwrap();
+            } else {
+                volume.discard_ct(0, false).unwrap();
+            }
+            volume.flush().unwrap();
+            drop(volume);
+            sweep::power_loss(&[&backing], seed);
+            let recovered = Volume::recover(backing, VolumeOptions::default())
+                .unwrap_or_else(|e| panic!("recovery after power loss {seed} failed: {e:?}"));
+            let actual = recovered.read_ct(0).unwrap().map(|(_, ct)| ct);
+            assert_eq!(actual, clearing.then(|| vec![0x94; 1032]));
+            assert_eq!(recovered.read_ct(1).unwrap().unwrap().1, vec![0x93; 1032]);
         }
-        // More than 1 MiB of intervening payload forces separate bounded
-        // recovery batches for the two transitions of unit zero.
-        for _ in 0..1100 {
-            volume.write_ct(1, &[0x93; 1032], false).unwrap();
-        }
-        if clearing {
-            volume.write_ct(0, &[0x94; 1032], false).unwrap();
-        } else {
-            volume.discard_ct(0, false).unwrap();
-        }
-        volume.flush().unwrap();
-        drop(volume);
-        backing.crash(&mut StdRng::seed_from_u64(23));
-        let recovered = Volume::recover(backing, VolumeOptions::default()).unwrap();
-        let actual = recovered.read_ct(0).unwrap().map(|(_, ct)| ct);
-        assert_eq!(actual, clearing.then(|| vec![0x94; 1032]));
-        assert_eq!(recovered.read_ct(1).unwrap().unwrap().1, vec![0x93; 1032]);
     }
 }

@@ -23,6 +23,12 @@ fn recovery_backend_probe_rejects_unknown_pid_metadata() {
     );
 }
 
+/// An attachment with its mapping proof whose device then shows no
+/// connection while its mount and mapping remain. The NBD driver that was
+/// read keeps a connection's `backend` while they hold the device, so a
+/// kernel does not normally show this (AUD-203): it is the state outside
+/// that, which disconnected recovery's unmount and deactivation are kept
+/// for. Tests that need the connection put it back.
 fn attached() -> (Fixture, TrustedState, AttachRequest, ObservedSystem) {
     let fixture = Fixture::new();
     let state = fixture.state();
@@ -51,6 +57,15 @@ fn activation_crashed() -> (Fixture, TrustedState, AttachRequest, ObservedSystem
     activation_interrupted(false)
 }
 
+fn activation_not_started() -> Prepared {
+    activation_interrupted(true)
+}
+
+/// An attach that died after publishing its activation intent, before or
+/// after the activation, and whose device then shows no connection. After
+/// the activation its mapping is left on a device that shows no
+/// connection, which, as for [`attached`], the kernel that was read does
+/// not normally show.
 fn activation_interrupted(
     before_activation: bool,
 ) -> (Fixture, TrustedState, AttachRequest, ObservedSystem) {
@@ -69,10 +84,12 @@ fn activation_interrupted(
         },
         sysfs,
     };
-    let death = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = execute_with(&plan_attach(&req), Some(&state), &mut system);
-    }));
-    assert!(death.is_err(), "fixture must stop after publishing intent");
+    assert!(
+        killed(|| {
+            let _ = execute_with(&plan_attach(&req), Some(&state), &mut system);
+        }),
+        "fixture must stop after publishing intent"
+    );
     let record = state.read("pg").unwrap().unwrap();
     let serialized = serde_json::to_value(&record).unwrap();
     assert!(
@@ -195,21 +212,10 @@ fn empty_intent_cleanup_rejects_new_partitions_holders_and_mounts() {
 
 #[test]
 fn empty_intent_cleanup_rechecks_backend_before_retiring_record() {
-    for fault in [BackendFault::Foreign, BackendFault::Unreadable] {
-        for probe in [1, 3, 4] {
-            let (_fixture, state, req, mut system) = activation_interrupted(true);
-            let record = state.read("pg").unwrap().unwrap();
-            system.fake.backend_probes.set(0);
-            system.fake.backend_fault_on_probe = Some((probe, fault));
-
-            assert!(
-                cleanup_with(&plan_detach(&req), &state, &mut system).is_err(),
-                "retired after backend fault at probe {probe}"
-            );
-            assert!(system.fake.steps.is_empty());
-            assert_eq!(state.read("pg").unwrap(), Some(record));
-        }
-    }
+    let ran = changed_backend_reads_stop_the_run(activation_not_started, |req, state, system| {
+        cleanup_with(&plan_detach(req), state, system)
+    });
+    assert!(ran.is_empty(), "empty cleanup is record-only: {ran:?}");
 }
 
 #[test]
@@ -340,22 +346,223 @@ fn connected_detach_uses_exact_pre_activation_identity() {
     assert!(state.read("pg").unwrap().is_none());
 }
 
+/// Whichever observation the device's connection changes after, the
+/// detach of an activation intent looks at the backend again before its
+/// scoped deactivation, and runs none.
 #[test]
 fn connected_detach_rechecks_the_backend_before_intent_deactivation() {
-    let (_fixture, state, req, mut system) = activation_crashed();
+    let observations = {
+        let (_fixture, state, req, mut system) = connected_intent();
+        system.fake.observations.set(0);
+        execute_with(&plan_detach(&req), Some(&state), &mut system).unwrap();
+        assert_eq!(system.fake.steps, ["lvm-deactivate", "nbd-disconnect"]);
+        system.fake.observations.get()
+    };
+    let mut before_deactivation = 0;
+    for observation in 1..=observations {
+        let (_fixture, state, req, mut system) = connected_intent();
+        let record = state.read("pg").unwrap().unwrap();
+        system.fake.observations.set(0);
+        system.fake.backend_change_after_observation = Some((observation, BackendFault::Foreign));
+
+        let result = execute_with(&plan_detach(&req), Some(&state), &mut system);
+
+        let (steps, _) = system.fake.backend_change_made.take().unwrap();
+        if steps > 0 {
+            continue;
+        }
+        before_deactivation += 1;
+        assert!(result.is_err(), "observation {observation}");
+        assert!(system.fake.steps.is_empty(), "observation {observation}");
+        assert_eq!(system.fake.scoped_lvm_deactivations, 0);
+        assert_eq!(state.read("pg").unwrap(), Some(record));
+    }
+    assert!(before_deactivation > 0);
+}
+
+/// A volume's attach state, its request and the system it was attached on.
+type Prepared = (Fixture, TrustedState, AttachRequest, ObservedSystem);
+
+/// Runs `run` once without faults on what `prepare` sets up, counting the
+/// reads of the device's backend identifier it makes, then once more for
+/// each of those reads and each [`BackendFault`], with that read's answer
+/// changed. Each read is a look the run relies on: an answer other than
+/// what the device shows must stop the run there, with no step after that
+/// read and the record kept. An absent answer where the device shows no
+/// connection is no change and is left out. (A foreign answer at the first
+/// look is a displaced record, which the observed system cannot show to
+/// be empty, so it keeps the record too.) Returns the steps of the run
+/// without faults.
+fn changed_backend_reads_stop_the_run(
+    prepare: impl FnMut() -> Prepared,
+    run: impl FnMut(&AttachRequest, &TrustedState, &mut ObservedSystem) -> Result<(), ExecError>,
+) -> Vec<&'static str> {
+    backend_changes_stop_the_run(prepare, run, false)
+}
+
+/// [`changed_backend_reads_stop_the_run`], and also, for each observation
+/// of the kernel state the run makes, a connection that appears on the
+/// device, or a backend that can no longer be read, right after that
+/// observation: the run must look at the backend again before it acts on
+/// what it observed, so no step runs after the change and the record
+/// stays.
+fn backend_changes_during_observations_stop_the_run(
+    prepare: impl FnMut() -> Prepared,
+    run: impl FnMut(&AttachRequest, &TrustedState, &mut ObservedSystem) -> Result<(), ExecError>,
+) -> Vec<&'static str> {
+    backend_changes_stop_the_run(prepare, run, true)
+}
+
+fn backend_changes_stop_the_run(
+    mut prepare: impl FnMut() -> Prepared,
+    mut run: impl FnMut(&AttachRequest, &TrustedState, &mut ObservedSystem) -> Result<(), ExecError>,
+    after_observations: bool,
+) -> Vec<&'static str> {
+    let mut prepared = || {
+        let (fixture, state, req, mut system) = prepare();
+        system.fake.steps.clear();
+        system.fake.backend_probes.set(0);
+        system.fake.observations.set(0);
+        (fixture, state, req, system)
+    };
+    let (_fixture, state, req, mut system) = prepared();
+    run(&req, &state, &mut system).expect("the run without faults");
+    let reads = system.fake.backend_probes.get();
+    let observations = if after_observations {
+        system.fake.observations.get()
+    } else {
+        0
+    };
+    let ran = system.fake.steps.clone();
+    assert!(reads > 0, "the run read no backend");
+    let changes = (1..=reads)
+        .map(|read| (read, false))
+        .chain((1..=observations).map(|observation| (observation, true)));
+    for (at, after_observation) in changes {
+        // A connection that goes for good is what a teardown ends with.
+        let faults: &[BackendFault] = if after_observation {
+            &[BackendFault::Foreign, BackendFault::Unreadable]
+        } else {
+            &[
+                BackendFault::Foreign,
+                BackendFault::Missing,
+                BackendFault::Unreadable,
+            ]
+        };
+        for &fault in faults {
+            let (_fixture, state, req, mut system) = prepared();
+            let record = state.read("pg").unwrap().unwrap();
+            let change = if after_observation {
+                system.fake.backend_change_after_observation = Some((at, fault));
+                format!("{fault:?} after observation {at} of {observations}")
+            } else {
+                system.fake.backend_fault_on_probe = Some((at, fault));
+                format!("{fault:?} at read {at} of {reads}")
+            };
+
+            let result = run(&req, &state, &mut system);
+
+            let made = if after_observation {
+                system.fake.backend_change_made.take()
+            } else {
+                system.fake.backend_fault_fired.take()
+            };
+            let (steps, shown) = made.unwrap_or_else(|| panic!("{change}: never made"));
+            if matches!(fault, BackendFault::Missing) && shown.is_none() {
+                continue;
+            }
+            assert_eq!(
+                system.fake.steps[..],
+                ran[..steps],
+                "{change}: a step ran after it ({result:?})"
+            );
+            assert_eq!(
+                state.read("pg").unwrap(),
+                Some(record),
+                "{change}: {result:?}"
+            );
+        }
+    }
+    ran
+}
+
+/// A connected attachment, its mapping proof recorded.
+fn connected() -> Prepared {
+    let (fixture, state, req, mut system) = attached();
     let record = state.read("pg").unwrap().unwrap();
     system
         .fake
         .backends
-        .insert(record.device.clone(), record.connection_id.clone());
-    system.fake.backend_probes.set(0);
-    system.fake.backend_fault_on_probe = Some((5, BackendFault::Foreign));
+        .insert(record.device, record.connection_id);
+    (fixture, state, req, system)
+}
 
-    assert!(execute_with(&plan_detach(&req), Some(&state), &mut system).is_err());
+/// An activation intent on a connected device.
+fn connected_intent() -> Prepared {
+    let (fixture, state, req, mut system) = activation_crashed();
+    let record = state.read("pg").unwrap().unwrap();
+    system
+        .fake
+        .backends
+        .insert(record.device, record.connection_id);
+    (fixture, state, req, system)
+}
 
-    assert!(system.fake.steps.is_empty());
-    assert_eq!(system.fake.scoped_lvm_deactivations, 0);
-    assert_eq!(state.read("pg").unwrap(), Some(record));
+/// Detach, cleanup and the failed-start hook look at the backend before
+/// and between their steps, and wait on it after the disconnect: whichever
+/// look answers otherwise than the device shows, nothing runs after it and
+/// the record stays.
+#[test]
+fn every_backend_read_of_a_connected_teardown_stops_it_when_changed() {
+    let detach = |req: &AttachRequest, state: &TrustedState, system: &mut ObservedSystem| {
+        execute_with(&plan_detach(req), Some(state), system)
+    };
+    let cleanup = |req: &AttachRequest, state: &TrustedState, system: &mut ObservedSystem| {
+        cleanup_with(&plan_detach(req), state, system)
+    };
+    let full = ["umount", "lvm-deactivate", "nbd-disconnect"];
+    assert_eq!(changed_backend_reads_stop_the_run(connected, detach), full);
+    assert_eq!(changed_backend_reads_stop_the_run(connected, cleanup), full);
+    let intent = ["lvm-deactivate", "nbd-disconnect"];
+    assert_eq!(
+        changed_backend_reads_stop_the_run(connected_intent, detach),
+        intent
+    );
+    assert_eq!(
+        changed_backend_reads_stop_the_run(connected_intent, cleanup),
+        intent
+    );
+    let hook = |req: &AttachRequest, state: &TrustedState, system: &mut ObservedSystem| {
+        finish_interrupted_activation_with(&plan_detach(req), state, system).map(|_| ())
+    };
+    assert_eq!(
+        changed_backend_reads_stop_the_run(connected_intent, hook),
+        intent
+    );
+}
+
+/// Disconnected recovery, by itself and as cleanup's path, brackets each
+/// observation with looks at the backend: whichever answers with a
+/// connection, or cannot be read, and whenever a connection appears or the
+/// backend becomes unreadable, nothing runs after it and the record stays.
+#[test]
+fn every_backend_read_of_a_disconnected_recovery_stops_it_when_changed() {
+    let recover = |req: &AttachRequest, state: &TrustedState, system: &mut ObservedSystem| {
+        recover_with(&plan_detach(req), state, system)
+    };
+    let cleanup = |req: &AttachRequest, state: &TrustedState, system: &mut ObservedSystem| {
+        cleanup_with(&plan_detach(req), state, system)
+    };
+    let full = ["umount", "lvm-deactivate"];
+    let prepares: [fn() -> Prepared; 3] = [attached, activation_crashed, activation_not_started];
+    for prepare in prepares {
+        let ran = backend_changes_during_observations_stop_the_run(prepare, recover);
+        assert_eq!(
+            backend_changes_during_observations_stop_the_run(prepare, cleanup),
+            ran
+        );
+        assert!(full.ends_with(&ran), "{ran:?}");
+    }
 }
 
 /// The hook's rollback carries no unmount step at all. Even an observer that
@@ -791,27 +998,6 @@ fn connected_cleanup_rejects_a_mapping_changed_since_the_recovery_proof() {
 }
 
 #[test]
-fn recovery_checks_backend_absence_around_every_observation() {
-    for probe in 1..=6 {
-        for fault in [BackendFault::Foreign, BackendFault::Unreadable] {
-            let (_fixture, state, req, mut system) = attached();
-            let record = state.read("pg").unwrap().unwrap();
-            system.fake.backend_probes.set(0);
-            system.fake.backend_fault_on_probe = Some((probe, fault));
-            let result = recover_with(&plan_detach(&req), &state, &mut system);
-            assert!(result.is_err(), "probe {probe}, {fault:?}: {result:?}");
-            assert_eq!(
-                system.fake.steps.len(),
-                (probe - 1) / 2,
-                "probe {probe}, {fault:?}"
-            );
-            assert!(!system.fake.steps.contains(&"nbd-disconnect"));
-            assert_eq!(state.read("pg").unwrap(), Some(record));
-        }
-    }
-}
-
-#[test]
 fn recovery_rejects_changed_kernel_identities_without_cleanup() {
     for (path, value) in [
         ("dm-0/dm/uuid", "LVM-another-volume\n"),
@@ -1138,6 +1324,99 @@ fn the_largest_inventory_preflight_admits_is_proven_and_recorded() {
     assert!(recover::capture(&record, b"", &sysfs).is_err());
 }
 
+/// Recovery reads at most 65 holders of a device and 65 slaves of a
+/// mapping, the larger of preflight's two bounds: a mapping can span the
+/// NBD device and its 64 partitions, and a device can carry 64 LVs. One
+/// more name refuses the inventory before anything is compared, and up to
+/// the bound the names are read and held to the topology.
+#[test]
+fn recovery_reads_at_most_65_holders_or_slaves_of_a_node() {
+    let fixture = Fixture::new();
+    let sysfs = fixture.0.join("sys");
+    let block = |name: &str, number: String| {
+        for directory in ["holders", "slaves"] {
+            std::fs::create_dir_all(sysfs.join(name).join(directory)).unwrap();
+        }
+        std::fs::write(sysfs.join(name).join("dev"), number).unwrap();
+    };
+    // One mapping of the configured LV, whose slaves are the device and
+    // every partition: the device's own holder and theirs.
+    let mapping = "dm-0";
+    let stack = |name: &str| {
+        std::fs::write(sysfs.join(mapping).join("slaves").join(name), "").unwrap();
+        std::fs::write(sysfs.join(name).join("holders").join(mapping), "").unwrap();
+    };
+    let partition = |index: usize| {
+        let name = format!("nbd3p{index}");
+        block(&name, format!("43:{}\n", 48 + index));
+        std::fs::write(sysfs.join(&name).join("partition"), format!("{index}\n")).unwrap();
+        name
+    };
+    block("nbd3", "43:48\n".into());
+    block(mapping, "253:0\n".into());
+    std::fs::create_dir_all(sysfs.join(mapping).join("dm")).unwrap();
+    std::fs::write(sysfs.join(mapping).join("dm/name"), "vg_maki_pg-data\n").unwrap();
+    std::fs::write(
+        sysfs.join(mapping).join("dm/uuid"),
+        "LVM-aaaaaabbbbccccddddeeeeffffgggggghhhhhhiiiijjjjkkkkllllmmmmnnnnnn\n",
+    )
+    .unwrap();
+    stack("nbd3");
+    for index in 1..=64 {
+        stack(&partition(index));
+    }
+    let record = BoundDeviceRecord {
+        version: 1,
+        volume: "pg".into(),
+        attachment: (&request()).into(),
+        device: "/dev/nbd3".into(),
+        connection_id: "maki-11111111-2222-4333-8444-555555555555".into(),
+        recovery: None,
+        recovery_intent: None,
+    };
+    let refusal = || {
+        recover::capture(&record, b"", &sysfs)
+            .unwrap_err()
+            .to_string()
+    };
+    let bound = "recovery topology exceeds the supported bound";
+
+    let proof =
+        recover::capture(&record, b"", &sysfs).expect("a mapping with 65 slaves is read whole");
+    let nodes = serde_json::to_value(&proof).unwrap()["nodes"].clone();
+    assert_eq!(nodes.as_array().map(Vec::len), Some(66));
+    assert_eq!(
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["name"] == mapping)
+            .and_then(|node| node["slaves"].as_array())
+            .map(Vec::len),
+        Some(65)
+    );
+
+    // A 66th slave is more than recovery reads.
+    stack(&partition(65));
+    assert!(refusal().contains(bound), "{}", refusal());
+    std::fs::remove_file(sysfs.join(mapping).join("slaves/nbd3p65")).unwrap();
+    std::fs::remove_dir_all(sysfs.join("nbd3p65")).unwrap();
+    recover::capture(&record, b"", &sysfs).expect("the 65 slaves are read again");
+
+    // The device's holders: its mapping and 64 more names are read and found
+    // unrecorded, a 66th name is more than recovery reads.
+    for index in 1..=64 {
+        std::fs::write(sysfs.join("nbd3/holders").join(format!("dm-{index}")), "").unwrap();
+    }
+    assert!(
+        refusal().contains("unrecorded holder or inconsistent recovery topology"),
+        "{}",
+        refusal()
+    );
+    std::fs::write(sysfs.join("nbd3/holders/dm-65"), "").unwrap();
+    assert!(refusal().contains(bound), "{}", refusal());
+}
+
 /// The same inventory is taken when an activation outlived the helper: the
 /// persisted intent names all 64 LVs, and recovery has to see every one of
 /// their mappings before it deactivates them and retires the record.
@@ -1147,15 +1426,21 @@ fn an_interrupted_64_lv_activation_is_recovered_from_its_intent() {
     let state = fixture.state();
     let mut system = inventory_system(&fixture, 64, false);
     system.inner.fake.process_death_after_activation = true;
-    let death = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = execute_with(&plan_attach(&request()), Some(&state), &mut system);
-    }));
-    assert!(death.is_err(), "fixture must stop after activation");
+    assert!(
+        killed(|| {
+            let _ = execute_with(&plan_attach(&request()), Some(&state), &mut system);
+        }),
+        "fixture must stop after activation"
+    );
     system.inner.fake.process_death_after_activation = false;
     let record = state.read("pg").unwrap().unwrap();
     assert!(record.recovery.is_none() && record.recovery_intent.is_some());
     assert!(system.inner.sysfs.join("dm-63").exists());
-    // The backend went away with the helper; the 64 mappings remain.
+    // The 64 mappings remain on a device that shows no connection. The
+    // helper's death does not end the connection, and the kernel that was
+    // read keeps showing it while the mappings hold the device (AUD-203):
+    // this is the state outside that, which recovery's deactivation is
+    // kept for.
     system.inner.fake.backends.clear();
     system.inner.fake.steps.clear();
 

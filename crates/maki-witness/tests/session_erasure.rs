@@ -1,10 +1,13 @@
 //! Inspect owned session-key copies while allocations are still live at free.
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use maki_backing::remote_witness::{Action, Request, Role, Rpc, SessionAuthorization, StateStore};
-use maki_witness::{Client, ClientOptions, Principal, Server, ServerOptions, TlsFiles};
+use maki_witness::{Client, ClientOptions, Principal, Server, ServerOptions};
 
 struct Observer;
 static OBSERVE: AtomicBool = AtomicBool::new(false);
@@ -51,26 +54,12 @@ fn session_capability_and_tls_frames_are_erased_on_success_and_rejected_requests
     let server_identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let writer_identity = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
     let save = |name: &str, identity: &rcgen::CertifiedKey, ca: &str| {
-        let files = TlsFiles {
-            ca_file: directory.path().join(format!("{name}.ca")),
-            cert_file: directory.path().join(format!("{name}.cert")),
-            key_file: directory.path().join(format!("{name}.key")),
-        };
-        std::fs::write(&files.ca_file, ca).unwrap();
-        std::fs::write(&files.cert_file, identity.cert.pem()).unwrap();
-        std::fs::write(&files.key_file, identity.key_pair.serialize_pem()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&files.key_file, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-        }
-        files
+        witness_tls::write(directory.path(), name, identity, ca)
     };
     let server_files = save("server", &server_identity, &writer_identity.cert.pem());
     let writer_files = save("writer", &writer_identity, &server_identity.cert.pem());
     let state = StateStore::create(&directory.path().join("authority"), [1; 16]).unwrap();
-    let handler = maki_witness::state_handler(state);
+    let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(state));
     let server = Server::new(ServerOptions {
         tls: server_files,
         principals: vec![Principal {

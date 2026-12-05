@@ -16,8 +16,10 @@ use maki_backing::Backing;
 use maki_core::recovery::RecoveryError;
 use maki_core::volume::Volume;
 use maki_format::geometry::Geometry;
+use maki_format::journal::{RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE};
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::failpoints;
 use maki_test_support::model::ReferenceBlockModel;
 use maki_test_support::CrashableBacking;
@@ -185,8 +187,13 @@ fn segment_dirsync_failure_fails_closed() {
 
 // ---------- partial journal tail ----------
 
+/// Bounded recovery (attach) normalizes the torn final segment, checkpoints
+/// the record before the tear and reclaims the segment: what it leaves is
+/// no segment at all, and the next write opens a new one. The exact length
+/// a torn tail is cut back to is pinned by the full-replay test below,
+/// where the segment survives.
 #[test]
-fn torn_journal_tail_is_truncated_on_recovery() {
+fn torn_journal_tail_is_dropped_on_recovery() {
     let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
@@ -194,10 +201,9 @@ fn torn_journal_tail_is_truncated_on_recovery() {
     vol.flush().unwrap();
     vol.write_ct(1, &ct(0x2), false).unwrap(); // will be torn
     let seg = vol.journal_active_segment_path().unwrap();
-    let seg_len_before_tear = 48 + 32 + CT_LEN as u64; // header + rec1
     drop(vol);
 
-    // Crash keeping only half of record 2's bytes.
+    // Crash keeping only the first 100 of record 2's 32 + CT_LEN bytes.
     backing.crash_keep_torn_prefix(&seg, 100);
     let mut vol = recover(&backing).unwrap();
     assert_eq!(
@@ -206,14 +212,54 @@ fn torn_journal_tail_is_truncated_on_recovery() {
         "durable record kept"
     );
     assert!(vol.read_ct(1).unwrap().is_none(), "torn record dropped");
-    let _ = seg_len_before_tear;
+    assert!(
+        !backing.exists(&seg).unwrap(),
+        "bounded recovery checkpoints the surviving record and reclaims its segment"
+    );
 
-    // Journal keeps working after truncation.
+    // The journal keeps working, in a fresh segment.
     vol.write_ct(1, &ct(0x3), true).unwrap();
+    assert_ne!(vol.journal_active_segment_path().unwrap(), seg);
     drop(vol);
     backing.crash_all_lost();
     let vol = recover(&backing).unwrap();
     assert_eq!(vol.read_ct(1).unwrap().unwrap().1, ct(0x3));
+}
+
+/// Full-replay recovery keeps the journal, so the torn final segment
+/// survives it: recovery must cut it back to end exactly at its last whole
+/// record, the torn bytes of record 2 gone.
+#[test]
+fn torn_journal_tail_is_truncated_to_its_last_record_by_full_replay() {
+    let _guard = failpoints::test_lock();
+    let backing = Arc::new(CrashableBacking::new());
+    let mut vol = new_volume(&backing);
+    vol.write_ct(0, &ct(0x1), false).unwrap();
+    vol.flush().unwrap();
+    vol.write_ct(1, &ct(0x2), false).unwrap(); // will be torn
+    let seg = vol.journal_active_segment_path().unwrap();
+    drop(vol);
+
+    backing.crash_keep_torn_prefix(&seg, 100);
+    let process: Arc<dyn Backing> = backing.process();
+    let recovered = maki_core::recovery::recover(&process, small_segments().journal_segment_size)
+        .expect("a torn tail is recoverable");
+    assert_eq!(
+        recovered
+            .replay
+            .iter()
+            .map(|record| record.unit_index)
+            .collect::<Vec<_>>(),
+        [0],
+        "only the record before the tear is replayed"
+    );
+    drop(recovered);
+    let header_and_first_record = (SEGMENT_HEADER_SIZE + RECORD_HEADER_SIZE + CT_LEN) as u64;
+    assert_eq!(
+        backing.open(&seg, false).unwrap().len().unwrap(),
+        header_and_first_record,
+        "the final segment must end exactly at its last record"
+    );
 }
 
 // ---------- middle-record corruption ----------
@@ -293,6 +339,10 @@ fn checkpoint_only_consumes_durable_records() {
     assert!(ck >= 1);
 }
 
+/// Power-loss fates sampled after each failed checkpoint stage: seed 0 loses
+/// every volatile operation, the others keep random subsets, torn.
+const CHECKPOINT_CRASH_SEEDS: u64 = 24;
+
 #[test]
 fn crash_mid_checkpoint_at_every_boundary_recovers_consistently() {
     let _guard = failpoints::test_lock();
@@ -305,39 +355,40 @@ fn crash_mid_checkpoint_at_every_boundary_recovers_consistently() {
         "checkpoint.segment_delete",
         "checkpoint.dirsync",
     ] {
-        let backing = Arc::new(CrashableBacking::new());
-        let mut vol = new_volume(&backing);
-        for i in 0..12u8 {
-            vol.write_ct(i as u64 % 4, &ct(i), false).unwrap();
-        }
-        vol.flush().unwrap();
+        for seed in 0..=CHECKPOINT_CRASH_SEEDS {
+            let backing = Arc::new(CrashableBacking::new().with_tearing(512));
+            let mut vol = new_volume(&backing);
+            for i in 0..12u8 {
+                vol.write_ct(i as u64 % 4, &ct(i), false).unwrap();
+            }
+            vol.flush().unwrap();
 
-        let fp = failpoints::set(
-            stage,
-            failpoints::FailpointAction::IoError(io::ErrorKind::Other, "injected".to_string()),
-        );
-        let result = vol.checkpoint();
-        drop(fp);
-        assert!(result.is_err(), "stage {stage} should fail");
-        drop(vol);
-
-        // Crash with random survival of everything volatile, then recover:
-        // all flushed data must still read correctly.
-        let mut rng = StdRng::seed_from_u64(0xC0DE);
-        backing.crash(&mut rng);
-        let mut vol =
-            recover(&backing).unwrap_or_else(|e| panic!("recovery after {stage} failed: {e:?}"));
-        for unit in 0..4u64 {
-            let expect = (8..12u8).find(|i| *i as u64 % 4 == unit).unwrap();
-            assert_eq!(
-                vol.read_ct(unit).unwrap().unwrap().1,
-                ct(expect),
-                "unit {unit} wrong after {stage}"
+            let fp = failpoints::set(
+                stage,
+                failpoints::FailpointAction::IoError(io::ErrorKind::Other, "injected".to_string()),
             );
+            let result = vol.checkpoint();
+            drop(fp);
+            assert!(result.is_err(), "stage {stage} should fail");
+            drop(vol);
+
+            // Lose, keep or tear everything volatile, then recover: all
+            // flushed data must still read correctly.
+            sweep::power_loss(&[&backing], seed);
+            let mut vol = recover(&backing)
+                .unwrap_or_else(|e| panic!("recovery after {stage} (seed {seed}) failed: {e:?}"));
+            for unit in 0..4u64 {
+                let expect = (8..12u8).find(|i| *i as u64 % 4 == unit).unwrap();
+                assert_eq!(
+                    vol.read_ct(unit).unwrap().unwrap().1,
+                    ct(expect),
+                    "unit {unit} wrong after {stage} (seed {seed})"
+                );
+            }
+            // And a retried checkpoint completes.
+            vol.checkpoint().unwrap();
+            assert_eq!(vol.overlay_len(), 0);
         }
-        // And a retried checkpoint completes.
-        vol.checkpoint().unwrap();
-        assert_eq!(vol.overlay_len(), 0);
     }
 }
 

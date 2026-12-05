@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use maki_crypto_grpc::{CryptoBatchRequest, CryptoBatchResponse, CryptoItem};
-use maki_nbdkit::adapter::NbdAdapter;
+use maki_nbdkit::adapter::{AdapterError, NbdAdapter};
 use tonic::codegen::http;
 use tonic::codegen::{BoxFuture, Service, StdError};
 use tonic::server::NamedService;
@@ -241,6 +241,24 @@ socket = "{socket}"
     }
 }
 
+/// What a certificate refusal of the connection attempt reads as: typed as
+/// endpoint fatal, so neither an unreachable nor a slow endpoint (both
+/// retryable) can pass for it.
+const TLS_REFUSAL: &str = "endpoint fatal: grpc TLS authentication or protocol failure";
+
+/// Attach `path` and return its refusal, which must be EIO.
+fn attach_refusal(path: &std::path::Path) -> AdapterError {
+    let error = match NbdAdapter::open_config(path.to_str().unwrap()) {
+        Ok(adapter) => {
+            adapter.shutdown().unwrap();
+            panic!("attach succeeded");
+        }
+        Err(error) => error,
+    };
+    assert_eq!(error.errno, maki_nbdkit::adapter::EIO, "{error}");
+    error
+}
+
 fn initialize_and_open(raw: &str, path: &std::path::Path) -> NbdAdapter {
     maki_nbdkit::daemon::create_volume_from_config_str(raw).unwrap();
     NbdAdapter::open_config(path.to_str().unwrap()).unwrap()
@@ -286,7 +304,8 @@ fn daemon_rejects_wrong_ca() {
     let server = TlsServer::start("localhost", None);
     let (raw, path) = fixture.config(server.port, &unrelated.cert.pem(), None);
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    assert!(NbdAdapter::open_config(path.to_str().unwrap()).is_err());
+    let error = attach_refusal(&path);
+    assert!(error.message.contains(TLS_REFUSAL), "{error}");
 }
 
 #[test]
@@ -295,7 +314,8 @@ fn daemon_rejects_a_tls_certificate_for_the_wrong_name() {
     let fixture = Fixture::new();
     let (raw, path) = fixture.config(server.port, &server.server_certificate_pem, None);
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    assert!(NbdAdapter::open_config(path.to_str().unwrap()).is_err());
+    let error = attach_refusal(&path);
+    assert!(error.message.contains(TLS_REFUSAL), "{error}");
 }
 
 #[test]
@@ -305,5 +325,17 @@ fn daemon_rejects_missing_mtls_client_identity() {
     let fixture = Fixture::new();
     let (raw, path) = fixture.config(server.port, &server.server_certificate_pem, None);
     maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
-    assert!(NbdAdapter::open_config(path.to_str().unwrap()).is_err());
+    // A TLS 1.3 server refuses the missing certificate after the client's
+    // handshake, on an established connection, where the HTTP/2 library
+    // keeps no TLS error: the documented exception, which reaches the
+    // attach as the call's status (maki-crypto-grpc's
+    // review_tls_failure_in_call.rs). Neither a timeout nor a connect
+    // failure reads so.
+    let error = attach_refusal(&path);
+    assert!(
+        ["Unknown", "Cancelled", "Unavailable"].iter().any(|code| {
+            error.message == format!("retryable: grpc status {code} from remote crypto provider")
+        }),
+        "{error}"
+    );
 }

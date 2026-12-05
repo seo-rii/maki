@@ -1,31 +1,18 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
 use maki_backing::remote_witness::StateStore;
 use maki_nbdkit::daemon::{build_backing, create_volume_from_config_str, parse_and_validate};
-use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions, TlsFiles};
+use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn files(root: &Path, name: &str, key: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let ca_file = root.join(format!("{name}.ca.pem"));
-    let cert_file = root.join(format!("{name}.cert.pem"));
-    let key_file = root.join(format!("{name}.key.pem"));
-    std::fs::write(&ca_file, ca).unwrap();
-    std::fs::write(&cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&key_file, key.key_pair.serialize_pem()).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    TlsFiles {
-        ca_file,
-        cert_file,
-        key_file,
-    }
-}
 struct Service {
     address: std::net::SocketAddr,
     stop: Arc<AtomicBool>,
@@ -48,8 +35,10 @@ fn configured_remote_volume_uses_authenticated_service_and_refuses_offline_fallb
     let tls = tempfile::tempdir().unwrap();
     let server_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
-    let server_files = files(tls.path(), "server", &server_key, &writer_key.cert.pem());
-    let writer_files = files(tls.path(), "writer", &writer_key, &server_key.cert.pem());
+    let server_files =
+        witness_tls::write(tls.path(), "server", &server_key, &writer_key.cert.pem());
+    let writer_files =
+        witness_tls::write(tls.path(), "writer", &writer_key, &server_key.cert.pem());
     let server = Server::new(ServerOptions {
         tls: server_files,
         principals: vec![Principal {

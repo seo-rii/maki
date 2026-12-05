@@ -15,6 +15,9 @@
 //! `MAKI_TEST_REQUIRE_NBDKIT=1` makes that a failure.
 #![cfg(target_os = "linux")]
 
+#[path = "../../maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/native_plugin.rs"]
 mod native_plugin;
 
@@ -38,7 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use maki_backing::remote_witness::{Action, Request, StateStore};
 use maki_backing::{Backing, ReadOnlyRollbackBacking};
-use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions, TlsFiles};
+use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions};
 
 const REQUIRE: &str = "MAKI_TEST_REQUIRE_NBDKIT";
 
@@ -173,20 +176,6 @@ fn a_local_protected_volume_the_daemon_wrote_is_checked_read_only() {
     deep_check_reads_every_slot(ReadOnlyRollbackBacking::open(&root, witness.path()).unwrap());
 }
 
-fn tls_files(root: &Path, name: &str, key: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let files = TlsFiles {
-        ca_file: root.join(format!("{name}.ca.pem")),
-        cert_file: root.join(format!("{name}.cert.pem")),
-        key_file: root.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&files.ca_file, ca).unwrap();
-    std::fs::write(&files.cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&files.key_file, key.key_pair.serialize_pem()).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&files.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    files
-}
-
 #[test]
 fn a_remote_protected_volume_the_daemon_wrote_is_checked_read_only() {
     if !tools_available("a_remote_protected_volume_the_daemon_wrote_is_checked_read_only") {
@@ -197,13 +186,13 @@ fn a_remote_protected_volume_the_daemon_wrote_is_checked_read_only() {
     let state = private_dir::tempdir().unwrap();
     let server_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
-    let server_files = tls_files(
+    let server_files = witness_tls::write(
         directory.path(),
         "server",
         &server_key,
         &writer_key.cert.pem(),
     );
-    let writer = tls_files(
+    let writer = witness_tls::write(
         directory.path(),
         "writer",
         &writer_key,

@@ -205,7 +205,16 @@ fn usage_and_bad_inputs_fail_closed() {
     assert!(stderr(&out).contains("usage"), "{}", stderr(&out));
 
     let out = maki(&["check", "does-not-exist.toml"], None);
-    assert!(!out.status.success(), "missing config must fail");
+    // A failed command naming the file it could not read, not misuse (2)
+    // or a panic (101).
+    assert_eq!(out.status.code(), Some(1), "missing config must fail");
+    assert!(
+        stderr(&out)
+            .lines()
+            .any(|line| line.starts_with("error: does-not-exist.toml: ")),
+        "{}",
+        stderr(&out)
+    );
 
     // Invalid config (unknown provider) is rejected by validation.
     let dir = tempfile::tempdir().unwrap();
