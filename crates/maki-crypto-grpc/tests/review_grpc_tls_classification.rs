@@ -54,16 +54,47 @@ async fn encrypt_error(provider: &GrpcCryptoProvider) -> maki_crypto::CryptoErro
         .unwrap_err()
 }
 
-async fn identity_failure(wrong_hostname: bool) -> maki_crypto::CryptoError {
-    let name = if wrong_hostname {
-        "different-host.invalid"
-    } else {
-        "127.0.0.1"
+/// What is wrong with the server certificate the client sees.
+#[derive(Clone, Copy, Debug)]
+enum Identity {
+    WrongHostname,
+    UnknownAuthority,
+    /// Issued for the right name by a trusted CA, but its validity period
+    /// ended in 2000.
+    Expired,
+    /// Issued for the right name by a trusted CA, but its validity period
+    /// starts in 2999.
+    NotValidYet,
+}
+
+/// A self-signed certificate for `name` that is valid only from
+/// `not_before` to `not_after` (year, month, day); rcgen's default runs to
+/// the year 4096.
+fn certificate_valid(
+    name: &str,
+    not_before: (i32, u8, u8),
+    not_after: (i32, u8, u8),
+) -> rcgen::CertifiedKey {
+    let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+    params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    rcgen::CertifiedKey { cert, key_pair }
+}
+
+async fn identity_failure(identity: Identity) -> maki_crypto::CryptoError {
+    let certificate = match identity {
+        Identity::WrongHostname => {
+            rcgen::generate_simple_self_signed(vec!["different-host.invalid".into()]).unwrap()
+        }
+        Identity::UnknownAuthority => {
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap()
+        }
+        Identity::Expired => certificate_valid("127.0.0.1", (1990, 1, 1), (2000, 1, 1)),
+        Identity::NotValidYet => certificate_valid("127.0.0.1", (2999, 1, 1), (3000, 1, 1)),
     };
-    let certificate = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
-    let ca = if wrong_hostname {
-        certificate.cert.pem()
-    } else {
+    let ca = if matches!(identity, Identity::UnknownAuthority) {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params =
             rcgen::CertificateParams::new(vec!["unrelated-ca.invalid".into()]).unwrap();
@@ -75,6 +106,8 @@ async fn identity_failure(wrong_hostname: bool) -> maki_crypto::CryptoError {
             .push(rcgen::DnType::CommonName, "unrelated audit authority");
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.self_signed(&key).unwrap().pem()
+    } else {
+        certificate.cert.pem()
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -120,10 +153,10 @@ async fn identity_failure(wrong_hostname: bool) -> maki_crypto::CryptoError {
     let tls_error = handshake_error
         .get_ref()
         .and_then(|source| source.downcast_ref::<rustls::Error>());
-    let expected_alert = if wrong_hostname {
-        rustls::AlertDescription::BadCertificate
-    } else {
-        rustls::AlertDescription::UnknownCA
+    let expected_alert = match identity {
+        Identity::WrongHostname => rustls::AlertDescription::BadCertificate,
+        Identity::UnknownAuthority => rustls::AlertDescription::UnknownCA,
+        Identity::Expired | Identity::NotValidYet => rustls::AlertDescription::CertificateExpired,
     };
     assert!(
         matches!(tls_error, Some(rustls::Error::AlertReceived(alert)) if *alert == expected_alert),
@@ -135,14 +168,31 @@ async fn identity_failure(wrong_hostname: bool) -> maki_crypto::CryptoError {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_certificate_hostname_is_endpoint_fatal() {
-    let error = identity_failure(true).await;
+    let error = identity_failure(Identity::WrongHostname).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_certificate_authority_is_endpoint_fatal() {
-    let error = identity_failure(false).await;
+    let error = identity_failure(Identity::UnknownAuthority).await;
     assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error:?}");
+}
+
+/// Certificate validity is rustls's own check: no transport installs a
+/// verifier or a time provider of its own. The fixture proves the client
+/// refused the certificate for its validity period (rustls answers both with
+/// `certificate_expired`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certificate_outside_its_validity_period_is_endpoint_fatal() {
+    for identity in [Identity::Expired, Identity::NotValidYet] {
+        let error = identity_failure(identity).await;
+        assert_eq!(
+            error.class(),
+            ErrorClass::EndpointFatal,
+            "{identity:?}: {error:?}"
+        );
+        assert!(error.is_not_sent(), "{identity:?}: {error:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

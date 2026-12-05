@@ -54,6 +54,7 @@ use maki_format::geometry::Geometry;
 use maki_format::FormatError;
 
 use crate::error::CoreError;
+use crate::fp;
 use crate::recovery::RecoveryError;
 use crate::volume::{DiscardProbe, Volume, VolumeOptions};
 
@@ -1014,6 +1015,8 @@ impl Engine {
         let last = (end - 1) / unit_size;
 
         // Serialize against other writers/RMW of the same units (SPEC §28).
+        // The failpoint lets a test see a request arrive at its unit locks.
+        fp("engine.unit_lock")?;
         let guards = Arc::new(self.inner.unit_locks.lock_range(first, last).await);
 
         // Build plaintext for each touched unit (RMW for partial coverage).
@@ -1229,6 +1232,7 @@ impl Engine {
             .admit(self.admission_cost(first * unit_size, bytes))
             .await?;
         self.check_freshness(admission.clone()).await?;
+        fp("engine.unit_lock")?;
         let guards = Arc::new(self.inner.unit_locks.lock_range(first, end - 1).await);
         self.publish_batch(JournalBatch::discards(first, end), fua, admission, guards)
             .await
@@ -1422,16 +1426,30 @@ impl Engine {
     /// unit in between, and a checkpoint only moves a version into its slot
     /// or a tombstone onto its discard bit, which keeps each class. Only
     /// units that could not be read (or were never probed) are probed again.
+    ///
+    /// Freshness is checked once before the probes, which check none
+    /// themselves, and once after them when every unit turned out to be
+    /// unwritten: nothing is then appended (each append checks), and a
+    /// session revoked while the probes ran must not see the trim answered.
     fn classify_tombstones(
         volume: &mut Volume,
         units: &mut Vec<(u64, DiscardProbe)>,
     ) -> Result<bool, CoreError> {
+        let probing = units
+            .iter()
+            .any(|(_, class)| *class == DiscardProbe::Unreadable);
+        if probing {
+            volume.check_freshness()?;
+        }
         for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
                 *class = volume.reclaim_unwritten(*unit)?;
             }
         }
         units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
+        if probing && units.is_empty() {
+            volume.check_freshness()?;
+        }
         Ok(units
             .iter()
             .any(|(_, class)| *class == DiscardProbe::Unreadable))

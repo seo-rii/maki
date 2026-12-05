@@ -212,6 +212,14 @@ async fn authenticated_websocket_tamper_and_context_probes() {
     verify_probes(&provider(&url, Duration::from_secs(2)).await).await;
 }
 
+/// SPEC §51's conformance suite, with its tamper and context probes and its
+/// wide batch, over authenticated ciphertext (see `verify_conformance`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticated_websocket_passes_provider_conformance() {
+    let (url, _) = server(Mode::Authenticated(1)).await;
+    verify_conformance(&provider(&url, Duration::from_secs(2)).await).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_context_refusals_require_an_unambiguous_field() {
     let (url, state) = server(Mode::Authenticated(1)).await;

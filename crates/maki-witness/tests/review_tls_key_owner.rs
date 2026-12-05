@@ -12,6 +12,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -42,16 +45,8 @@ struct Fixture {
 }
 
 fn save(dir: &Path, name: &str, key: &rcgen::CertifiedKey, ca: &str) -> (TlsFiles, String) {
-    let tls = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca.pem")),
-        cert_file: dir.join(format!("{name}.cert.pem")),
-        key_file: dir.join(format!("{name}.key.pem")),
-    };
-    let pem = key.key_pair.serialize_pem();
-    std::fs::write(&tls.ca_file, ca).unwrap();
-    std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&tls.key_file, &pem).unwrap();
-    std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let tls = witness_tls::write(dir, name, key, ca);
+    let pem = std::fs::read_to_string(&tls.key_file).unwrap();
     let line = pem.lines().nth(1).unwrap().to_owned();
     (tls, line)
 }

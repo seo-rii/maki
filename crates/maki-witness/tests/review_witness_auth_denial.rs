@@ -7,10 +7,12 @@
 //! saw an EOF, a broken pipe or a reset, exactly like a dropped connection:
 //! failover moved on, `transact` retried, and the session reported a witness
 //! that could not be asked on every check instead of stopping.
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,23 +24,6 @@ use maki_witness::{
 };
 
 const IDENTITY: [u8; 16] = [7; 16];
-
-fn save(dir: &Path, name: &str, key: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let tls = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca.pem")),
-        cert_file: dir.join(format!("{name}.cert.pem")),
-        key_file: dir.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&tls.ca_file, ca).unwrap();
-    std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    tls
-}
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -58,8 +43,8 @@ impl Fixture {
         // The server's CA bundle trusts both client certificates.
         let clients = format!("{}{}", writer.cert.pem(), other.cert.pem());
         Self {
-            server: save(directory.path(), "server", &server, &clients),
-            writer: save(directory.path(), "writer", &writer, &server.cert.pem()),
+            server: witness_tls::write(directory.path(), "server", &server, &clients),
+            writer: witness_tls::write(directory.path(), "writer", &writer, &server.cert.pem()),
             writer_fingerprint: certificate_fingerprint(writer.cert.der()),
             other_fingerprint: certificate_fingerprint(other.cert.der()),
             directory,
@@ -90,9 +75,9 @@ impl Fixture {
     }
 
     fn state(&self, name: &str) -> Arc<Handler> {
-        maki_witness::state_handler(
+        maki_witness::state_handler(maki_witness::LocalAuthority::from(
             StateStore::create(&self.directory.path().join(name), IDENTITY).unwrap(),
-        )
+        ))
     }
 }
 

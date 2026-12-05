@@ -5,8 +5,12 @@ use std::time::Duration;
 
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::{CrashableBacking, FakeCryptoProvider};
-use rand::SeedableRng;
+
+/// Power-loss fates of the crash tests below: seed 0 loses every volatile
+/// operation, the others keep random subsets, torn.
+const POWER_LOSS_SEEDS: u64 = 24;
 
 async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
     Engine::attach(
@@ -28,7 +32,7 @@ async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
 }
 
 async fn fixture(discard: bool) -> (Arc<CrashableBacking>, Engine) {
-    let backing = Arc::new(CrashableBacking::new());
+    let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     let sb = Superblock {
         generation: 0,
         volume_uuid: uuid::Uuid::from_u128(0xd15c),
@@ -60,32 +64,34 @@ async fn legacy_volume_rejects_trim_without_changing_data() {
 
 #[tokio::test]
 async fn trim_preserves_partial_unit_edges_and_survives_fua_crash() {
-    let (backing, engine) = fixture(true).await;
-    assert!(engine.can_trim());
-    let mut expected = Vec::new();
-    for value in [0x11, 0x22, 0x33, 0x44] {
-        expected.extend_from_slice(&[value; 1024]);
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let (backing, engine) = fixture(true).await;
+        assert!(engine.can_trim());
+        let mut expected = Vec::new();
+        for value in [0x11, 0x22, 0x33, 0x44] {
+            expected.extend_from_slice(&[value; 1024]);
+        }
+        engine.write(0, &expected, true).await.unwrap();
+        engine.checkpoint().await.unwrap();
+        // Populate any configured read cache before discarding the middle units.
+        assert_eq!(engine.read(0, 4096).await.unwrap(), expected);
+        engine.trim(512, 3072, true).await.unwrap();
+        expected[1024..3072].fill(0);
+        assert_eq!(engine.read(0, 4096).await.unwrap(), expected);
+        drop(engine);
+        sweep::power_loss(&[&backing], seed);
+        let recovered = attach(&backing).await;
+        assert_eq!(recovered.read(0, 4096).await.unwrap(), expected);
+        recovered.write(1024, &[0x55; 1024], true).await.unwrap();
+        recovered.checkpoint().await.unwrap();
+        expected[1024..2048].fill(0x55);
+        drop(recovered);
+        sweep::power_loss(&[&backing], seed);
+        assert_eq!(
+            attach(&backing).await.read(0, 4096).await.unwrap(),
+            expected
+        );
     }
-    engine.write(0, &expected, true).await.unwrap();
-    engine.checkpoint().await.unwrap();
-    // Populate any configured read cache before discarding the middle units.
-    assert_eq!(engine.read(0, 4096).await.unwrap(), expected);
-    engine.trim(512, 3072, true).await.unwrap();
-    expected[1024..3072].fill(0);
-    assert_eq!(engine.read(0, 4096).await.unwrap(), expected);
-    drop(engine);
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(9));
-    let recovered = attach(&backing).await;
-    assert_eq!(recovered.read(0, 4096).await.unwrap(), expected);
-    recovered.write(1024, &[0x55; 1024], true).await.unwrap();
-    recovered.checkpoint().await.unwrap();
-    expected[1024..2048].fill(0x55);
-    drop(recovered);
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(10));
-    assert_eq!(
-        attach(&backing).await.read(0, 4096).await.unwrap(),
-        expected
-    );
 }
 
 #[tokio::test]
@@ -122,23 +128,25 @@ async fn trimming_unwritten_units_and_partial_edges_does_not_append() {
 
 #[tokio::test]
 async fn concurrent_trim_and_write_have_whole_unit_ordering() {
-    let (backing, engine) = fixture(true).await;
-    engine.write(0, &[0x31; 1024], true).await.unwrap();
-    let (trim, write) = tokio::join!(
-        engine.trim(0, 1024, true),
-        engine.write(0, &[0x77; 1024], true)
-    );
-    trim.unwrap();
-    write.unwrap();
-    let expected = engine.read(0, 1024).await.unwrap();
-    assert!(expected == vec![0; 1024] || expected == vec![0x77; 1024]);
-    engine.checkpoint().await.unwrap();
-    drop(engine);
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(11));
-    assert_eq!(
-        attach(&backing).await.read(0, 1024).await.unwrap(),
-        expected
-    );
+    for seed in 0..=POWER_LOSS_SEEDS {
+        let (backing, engine) = fixture(true).await;
+        engine.write(0, &[0x31; 1024], true).await.unwrap();
+        let (trim, write) = tokio::join!(
+            engine.trim(0, 1024, true),
+            engine.write(0, &[0x77; 1024], true)
+        );
+        trim.unwrap();
+        write.unwrap();
+        let expected = engine.read(0, 1024).await.unwrap();
+        assert!(expected == vec![0; 1024] || expected == vec![0x77; 1024]);
+        engine.checkpoint().await.unwrap();
+        drop(engine);
+        sweep::power_loss(&[&backing], seed);
+        assert_eq!(
+            attach(&backing).await.read(0, 1024).await.unwrap(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

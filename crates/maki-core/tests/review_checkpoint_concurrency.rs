@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
+use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions, EngineState};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::{failpoints, CrashableBacking};
-use rand::SeedableRng;
 
 /// How long foreground work may take while a checkpoint is parked in its
 /// slot I/O. The property is that it does not wait for the checkpoint, not
@@ -27,6 +27,9 @@ struct Gate {
     entered: tokio::sync::Notify,
     released: Mutex<bool>,
     wake: Condvar,
+    /// Every slot write, the release and any publication a test records, in
+    /// the order they happened.
+    events: Mutex<Vec<&'static str>>,
 }
 
 impl Gate {
@@ -35,6 +38,7 @@ impl Gate {
         failpoints::set(
             "checkpoint.slot_write",
             failpoints::FailpointAction::Callback(Arc::new(move || {
+                gate.record("slot_write");
                 if gate.once.swap(true, Ordering::SeqCst) {
                     return None;
                 }
@@ -51,8 +55,31 @@ impl Gate {
     }
 
     fn release(&self) {
-        *self.released.lock().unwrap() = true;
+        let mut released = self.released.lock().unwrap();
+        self.record("release");
+        *released = true;
         self.wake.notify_all();
+    }
+
+    fn record(&self, event: &'static str) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    /// Record each checkpoint that passes its stale-plan check and stores
+    /// its checkpoint state.
+    fn record_publications(self: &Arc<Self>) -> failpoints::FailpointGuard {
+        let gate = self.clone();
+        failpoints::set(
+            "checkpoint.state_store",
+            failpoints::FailpointAction::Callback(Arc::new(move || {
+                gate.record("publish");
+                None
+            })),
+        )
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        self.events.lock().unwrap().clone()
     }
 }
 
@@ -80,7 +107,7 @@ async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
 }
 
 async fn fixture() -> (Arc<CrashableBacking>, Engine) {
-    let backing = Arc::new(CrashableBacking::new());
+    let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     init::create_volume(
         backing.as_ref(),
         Superblock {
@@ -102,7 +129,17 @@ async fn fixture() -> (Arc<CrashableBacking>, Engine) {
     (backing, engine)
 }
 
+/// Power-loss fates after each concurrent checkpoint: seed 0 loses every
+/// volatile operation, the others keep random subsets, torn.
+const POWER_LOSS_SEEDS: u64 = 24;
+
 async fn concurrent_writes_during_checkpoint(failure: Option<&str>) {
+    for seed in 0..=POWER_LOSS_SEEDS {
+        concurrent_writes_during_checkpoint_then_power_loss(failure, seed).await;
+    }
+}
+
+async fn concurrent_writes_during_checkpoint_then_power_loss(failure: Option<&str>, seed: u64) {
     let (backing, engine) = fixture().await;
     let gate = Arc::new(Gate::default());
     let injection = gate.pause(failure == Some("checkpoint.slot_write"));
@@ -149,7 +186,7 @@ async fn concurrent_writes_during_checkpoint(failure: Option<&str>) {
     assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0x42; 1024]);
     assert_eq!(engine.read(8 * 1024, 1024).await.unwrap(), vec![0x55; 1024]);
     drop(engine);
-    backing.crash(&mut rand::rngs::StdRng::seed_from_u64(0xc4ec));
+    sweep::power_loss(&[&backing], seed);
     let recovered = attach(&backing).await;
     assert_eq!(recovered.read(0, 1024).await.unwrap(), vec![0x42; 1024]);
     assert_eq!(
@@ -196,8 +233,12 @@ async fn journal_cleanup_failure_preserves_concurrent_writes() {
 async fn cancelled_checkpoint_keeps_publication_serialized() {
     let _serial = failpoints::test_lock();
     let (_backing, engine) = fixture().await;
+    // Only the two checkpoints below may write slots or publish.
+    engine.stop_checkpoint_worker().await;
+    let failures_before = engine.stats().await.checkpoint_failures_total;
     let gate = Arc::new(Gate::default());
     let _injection = gate.pause(false);
+    let _publications = gate.record_publications();
     let first_engine = engine.clone();
     let first = tokio::spawn(async move { first_engine.checkpoint().await });
     gate.entered.notified().await;
@@ -208,16 +249,30 @@ async fn cancelled_checkpoint_keeps_publication_serialized() {
     let second_engine = engine.clone();
     let second = tokio::spawn(async move { second_engine.checkpoint().await });
     tokio::task::yield_now().await;
-    let overtook = second.is_finished();
     gate.release();
-    let sequence = second.await.unwrap().unwrap();
+    let second = second.await.unwrap();
     assert!(
         progress.is_ok(),
         "cancelled checkpoint blocked foreground write"
     );
     progress.unwrap().unwrap();
-    assert!(!overtook, "another checkpoint overtook unfinished data I/O");
-    assert_eq!(sequence, 3);
+    // The abandoned owner writes unit 0's slot for sequence 2 once released
+    // and publishes it; only then may the second plan write unit 0's slot
+    // for sequence 3 and publish. A second plan that overtook it would write
+    // before the release or publish before it, and whichever of two
+    // overlapping plans publishes second is stale and never publishes, so
+    // by the time the second checkpoint returns both publications must have
+    // happened, in this order.
+    assert_eq!(
+        gate.events(),
+        ["slot_write", "release", "publish", "slot_write", "publish"],
+        "another checkpoint overtook unfinished data I/O: {second:?}"
+    );
+    assert_eq!(second.unwrap(), 3);
+    let stats = engine.stats().await;
+    assert_eq!(stats.checkpoint_sequence, 3);
+    assert_eq!(stats.checkpoint_failures_total, failures_before);
+    assert_eq!(engine.state(), EngineState::Ready);
     assert_eq!(engine.read(0, 1024).await.unwrap(), vec![0x43; 1024]);
 }
 

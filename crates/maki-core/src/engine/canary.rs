@@ -92,7 +92,12 @@ pub async fn check_key_canary(
         // both copies and their dirents before accepting data that needs
         // this canary to reopen after a power loss (BUG-085). Keep this
         // after the identity/plaintext checks so a wrong key cannot publish.
-        persist_key_canary(volume, canary).await?;
+        // The restore is owed once per attach: a later check of the same
+        // volume (the next endpoint, the engine) that loads the very record
+        // an earlier one made durable only verifies it.
+        if !volume.key_canary_is_durable(&canary) {
+            persist_key_canary(volume, canary).await?;
+        }
         return Ok(KeyCanaryCheck::Verified);
     }
 
@@ -182,6 +187,7 @@ async fn persist_key_canary(volume: Arc<Volume>, mut record: KeyCanary) -> Resul
         ab.store(backing.as_ref(), &mut record)?;
         ab.store(backing.as_ref(), &mut record)?;
         backing.sync_dir("")?;
+        volume.note_key_canary_durable(record);
         Ok::<_, AttachError>(())
     })
     .await?

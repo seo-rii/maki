@@ -134,11 +134,14 @@ async fn request_timeout_retires_the_connection_so_the_next_request_reconnects()
         assert!(result.unwrap_err().is_retryable());
     }
     // Each logical request must have given up on the silent socket and
-    // opened a fresh one.
-    assert!(
-        connections.load(Ordering::SeqCst) >= 2,
-        "requests kept reusing a connection that never answers ({} connection(s))",
-        connections.load(Ordering::SeqCst)
+    // opened a fresh one, once: a timed-out attempt goes back to the
+    // dispatcher, even from a retry-safe provider, so one connection more
+    // or less than the requests is a request that reused the dead socket
+    // or one the transport sent again itself.
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "each of two timed-out requests must open exactly one connection"
     );
 }
 

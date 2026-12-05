@@ -1188,7 +1188,8 @@ impl EndpointProbe<'_> {
             match provider_self_test(validation_provider.as_ref(), context, unit, compat).await {
                 Ok(()) => {
                     // The canary check loads the volume's canary, rewrites
-                    // it, and on a new volume establishes it: one endpoint
+                    // it (the first check of this attach that verifies it),
+                    // and on a new volume establishes it: one endpoint
                     // at a time, in configuration order, so the first
                     // endpoint whose check succeeds establishes it, as when
                     // the endpoints were probed one after another. A check

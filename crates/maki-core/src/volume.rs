@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use maki_backing::{Backing, VolumeLock};
 use maki_format::ab::AbStore;
+use maki_format::canary::KeyCanary;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
 use maki_format::journal::RECORD_HEADER_SIZE;
 use maki_format::layout;
@@ -61,6 +62,19 @@ pub struct Volume {
     /// Checkpoint state can be durable before journal deletion/fsync and
     /// overlay retirement finish. Keep retry work after its horizon advances.
     checkpoint_cleanup_pending: bool,
+    /// The key canary this volume's attach made durable, both copies and
+    /// their directory, once a check has restored or established it: a
+    /// later check that loads this exact record (several endpoints, then
+    /// the engine) has nothing left to restore. Only the canary check
+    /// reads or sets it, under this volume's exclusive lock.
+    key_canary_durable: parking_lot::Mutex<Option<KeyCanary>>,
+    /// Physical reclamation attempts (a checkpoint's own punch or a scan
+    /// batch) that failed since attach.
+    reclamation_failures: u64,
+    /// A reclamation attempt failed and the scan has not yet released
+    /// every discarded slot since: further failures are logged at debug
+    /// level, and the scan catching up is logged once.
+    reclamation_failing: bool,
 }
 
 /// A fixed checkpoint horizon whose slot destinations have been captured
@@ -155,6 +169,9 @@ impl Volume {
             ck_ab: AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B),
             ck_state: checkpoint_state,
             checkpoint_cleanup_pending: false,
+            key_canary_durable: parking_lot::Mutex::new(None),
+            reclamation_failures: 0,
+            reclamation_failing: false,
         };
         // Replayed records are durable already; the overlay learns the
         // boundary once, after all of them are published.
@@ -164,6 +181,18 @@ impl Volume {
         volume.overlay.promote(durable_sequence);
         volume.sanitize();
         Ok(volume)
+    }
+
+    /// Whether `canary` is the record a canary check of this volume has
+    /// already made durable ([`Self::note_key_canary_durable`]).
+    pub(crate) fn key_canary_is_durable(&self, canary: &KeyCanary) -> bool {
+        self.key_canary_durable.lock().as_ref() == Some(canary)
+    }
+
+    /// Remember `canary`, whose copies and directory entries were just
+    /// stored and synced.
+    pub(crate) fn note_key_canary_durable(&self, canary: KeyCanary) {
+        *self.key_canary_durable.lock() = Some(canary);
     }
 
     pub fn backing(&self) -> &Arc<dyn Backing> {
@@ -361,12 +390,59 @@ impl Volume {
         Ok(())
     }
 
-    pub(crate) fn has_pending_reclamation(&self) -> bool {
+    /// A reclamation scan (after recovery, or after a TRIM behind a running
+    /// scan) still has discarded slots to visit and runs with the next
+    /// checkpoints.
+    pub fn has_pending_reclamation(&self) -> bool {
         self.store.has_pending_reclamation()
     }
 
-    pub(crate) fn has_deferred_reclamation(&self) -> bool {
+    /// A reclamation scan failed to release some discarded slots and waits
+    /// out the backoff (one checkpoint interval) before it tries again.
+    pub fn has_deferred_reclamation(&self) -> bool {
         self.store.has_deferred_reclamation()
+    }
+
+    /// Physical reclamation attempts that failed since attach.
+    pub fn reclamation_failures(&self) -> u64 {
+        self.reclamation_failures
+    }
+
+    /// The backing answered a hole punch with "unsupported" since attach:
+    /// discards complete logically but release no space.
+    pub fn hole_punch_unsupported(&self) -> bool {
+        self.store.punch_unsupported()
+    }
+
+    /// Count and log the outcome of a reclamation attempt. A punch that
+    /// keeps failing fails every pass that holds a discarded slot: warn when
+    /// failures start, log the rest at debug level, and log once when the
+    /// scan has caught up again, so the log shows changes, not repetitions.
+    fn note_reclamation(&mut self, result: Result<(), CoreError>) {
+        match result {
+            Err(error) => {
+                self.reclamation_failures += 1;
+                if self.reclamation_failing {
+                    tracing::debug!("checkpoint: slot reclamation deferred: {error}");
+                } else {
+                    self.reclamation_failing = true;
+                    tracing::warn!("checkpoint: slot reclamation deferred: {error}");
+                }
+            }
+            Ok(()) => {
+                if self.reclamation_failing
+                    && !self.store.has_pending_reclamation()
+                    && !self.store.has_deferred_reclamation()
+                {
+                    self.reclamation_failing = false;
+                    tracing::info!(
+                        "checkpoint: slot reclamation caught up after {} failed attempts since \
+                         attach",
+                        self.reclamation_failures
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn has_pending_metadata_repairs(&self) -> bool {
@@ -590,8 +666,14 @@ impl Volume {
     /// release hint. A volatile overlay tombstone must not expose the older
     /// durable write's reservation to reclamation. Header errors still take
     /// the normal tombstone path so damaged units can be retired (R5-012).
+    ///
+    /// The probe does not check freshness itself: an overlay version or an
+    /// absent shard involves no backing operation, and a check per unit is
+    /// a witness round trip per unit on a remote rollback backing. The
+    /// caller checks under the same exclusive lock, before it classifies
+    /// and, when the classification leaves nothing to journal, again before
+    /// the trim is answered ([`Self::discard_ct`], the engine's batch).
     pub(crate) fn reclaim_unwritten(&mut self, unit: u64) -> Result<DiscardProbe, CoreError> {
-        self.check_freshness()?;
         if let Some(version) = self.overlay.get(unit) {
             return Ok(if version.ciphertext.is_empty() {
                 DiscardProbe::Unwritten
@@ -690,20 +772,10 @@ impl Volume {
         if self.store.has_deferred_reclamation() && !retry_deferred {
             return;
         }
-        // A punch that keeps failing fails every window holding a discarded
-        // slot: warn for the first failure of a sweep, at most once per
-        // backoff interval, and log the rest at debug level.
-        let failed_before = self.store.reclamation_failed_in_sweep();
-        if let Err(error) = self
+        let result = self
             .store
-            .retry_reclamation(|unit| self.overlay.get(unit).is_none())
-        {
-            if failed_before {
-                tracing::debug!("checkpoint: slot reclamation deferred: {error}");
-            } else {
-                tracing::warn!("checkpoint: slot reclamation deferred: {error}");
-            }
-        }
+            .retry_reclamation(|unit| self.overlay.get(unit).is_none());
+        self.note_reclamation(result);
     }
 
     /// Checkpoint (SPEC §26). Consumes only durable journal records;
@@ -851,11 +923,12 @@ impl Volume {
         // reclamation scan retries it (R5-008).
         let mut reclamation_failed = false;
         if let Some(first) = punchable.iter().min().copied() {
-            if let Err(error) = self.store.punch_slots(punchable) {
-                tracing::warn!("checkpoint: slot reclamation deferred: {error}");
+            let result = self.store.punch_slots(punchable);
+            if result.is_err() {
                 self.store.defer_reclamation(first);
                 reclamation_failed = true;
             }
+            self.note_reclamation(result);
         }
         // 5. delete completed journal segments, 6. fsync journal directory
         self.finish_journal_cleanup(horizon)?;
@@ -1161,8 +1234,8 @@ mod discard_tests {
         assert!(!volume.has_deferred_reclamation());
     }
 
-    /// A punch that keeps failing logs one warning per sweep, not one per
-    /// failing pass; the others are logged at debug level.
+    /// A punch that keeps failing logs one warning when failures start, not
+    /// one per failing pass or sweep; the others are logged at debug level.
     #[test]
     fn a_failing_sweep_warns_once() {
         use std::sync::Mutex;
@@ -1204,9 +1277,11 @@ mod discard_tests {
             assert!(volume.has_deferred_reclamation());
             assert_eq!(count("WARN"), 1);
             assert_eq!(count("DEBUG"), 1);
-            // The deferred sweep's first failure warns again.
+            // The deferred sweep fails again: still the same state.
             volume.checkpoint().unwrap();
-            assert_eq!(count("WARN"), 2);
+            assert_eq!(count("WARN"), 1);
+            assert_eq!(count("DEBUG"), 2);
+            assert_eq!(volume.reclamation_failures(), 3);
         });
         backing.set_fault_hook(None);
     }
@@ -1480,12 +1555,20 @@ mod volume_tests {
         // The engine's initial guard may pass before a request waits for its
         // unit locks. The zero-only publication path must check again even
         // when an overlay tombstone lets it skip all storage and journaling.
+        // The probe itself is pure (its callers check once per batch, the
+        // engine's in `review_trim_probe_cost.rs`); `discard_ct` checks.
         backing.revoked.store(true, Ordering::SeqCst);
         assert!(volume.check_freshness().is_err());
-        let error = volume
-            .reclaim_unwritten(0)
-            .expect_err("a revoked session must not accept a zero-only TRIM");
-        assert!(error.to_string().contains("test writer revoked"));
+        assert_eq!(
+            volume.reclaim_unwritten(0).unwrap(),
+            DiscardProbe::Unwritten
+        );
+        for unit in [0, 1] {
+            let error = volume
+                .discard_ct(unit, false)
+                .expect_err("a revoked session must not accept a zero-only TRIM");
+            assert!(error.to_string().contains("test writer revoked"));
+        }
     }
 }
 
