@@ -161,6 +161,9 @@ pub(super) enum Value {
     /// A value nothing reads here: another type, or a container no read
     /// enters. It was validated, never copied.
     Skipped,
+    /// A JSON `null`, kept apart from the values nothing reads: an `error`
+    /// member holding it is no error (see [`decode`]).
+    Null,
     Number(serde_json::Number),
     String(SecretString),
     /// The array's length and its kept leading elements.
@@ -180,6 +183,10 @@ impl Value {
             Self::Object(object) => object.get(key),
             _ => None,
         }
+    }
+
+    pub(super) fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
     }
 
     pub(super) fn as_str(&self) -> Option<&str> {
@@ -278,7 +285,7 @@ impl Spare {
                 .into_iter()
                 .flatten()
                 .for_each(|value| self.recycle(value)),
-            Value::Skipped | Value::Number(_) => {}
+            Value::Skipped | Value::Null | Value::Number(_) => {}
         }
     }
 }
@@ -310,7 +317,7 @@ impl<'de> Visitor<'de> for Select<'_> {
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Skipped)
+        Ok(Value::Null)
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
@@ -528,7 +535,12 @@ pub(super) fn decode(
     use maki_crypto::CryptoError;
 
     let expected = requested.len();
-    if let Some(error) = response.get("error") {
+    // Serializers that write an absent optional member as `null` (Go without
+    // `omitempty`, Jackson's defaults) put `"error": null` on success frames:
+    // that member is absent. Any other `error` value selects the error path,
+    // where a value without a recognized class is a contract violation.
+    let error = response.get("error").filter(|error| !error.is_null());
+    if let Some(error) = error {
         // The remote error *message* is untrusted and may reflect secrets
         // or inject log lines: it is dropped. Only the allowlisted `class`
         // token (from our own protocol) selects the error, and the message

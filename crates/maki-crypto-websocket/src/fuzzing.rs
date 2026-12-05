@@ -146,7 +146,7 @@ pub fn message(data: &[u8], reads_raw_value: fn(&[u8]) -> bool) -> bool {
     match &results {
         Ok(results) => {
             assert!(
-                reference.get("error").is_none(),
+                reference.get("error").is_none_or(Document::is_null),
                 "a refusal read as results"
             );
             let items = reference["items"]
@@ -212,6 +212,11 @@ fn agrees(text: &str, items: usize, reference: &serde_json::Result<Document>) {
         reference["id"].as_u64()
     );
     let error = parsed.get("error");
+    assert_eq!(
+        error.is_some_and(response::Value::is_null),
+        reference.get("error").is_some_and(Document::is_null),
+        "a null error"
+    );
     for field in ["class", "reason"] {
         assert_eq!(
             error
@@ -770,4 +775,18 @@ pub fn frame_seeds() -> Vec<(String, Vec<u8>)> {
     noise[3] ^= 0x01;
     add("noise-response", wide | BLOCK_READS, 4, &[noise]);
     seeds
+}
+#[cfg(test)]
+mod tests {
+    use super::{input, message, text};
+
+    /// A null `error` beside the items is a success, which the oracle checks
+    /// against serde_json's reading, where that member is present.
+    #[test]
+    fn a_null_error_beside_items_is_accepted_and_checked() {
+        let frame = br#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":null}"#;
+        assert!(message(&input(text(1), frame), |_| false));
+        let refused = br#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":false}"#;
+        assert!(!message(&input(text(1), refused), |_| false));
+    }
 }
