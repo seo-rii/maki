@@ -3,7 +3,6 @@ import argparse
 import contextlib
 import csv
 import ctypes
-import importlib.util
 import io
 import os
 import pathlib
@@ -14,11 +13,10 @@ import json
 import unittest
 from unittest import mock
 
-SPEC = importlib.util.spec_from_file_location(
-    "campaign", pathlib.Path(__file__).with_name("cgroup-validation.py")
-)
-campaign = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(campaign)
+from scripts import fixtures
+
+SCRIPT = pathlib.Path(__file__).with_name("cgroup-validation.py")
+campaign = fixtures.load_script(SCRIPT, "campaign")
 
 
 def resource_snapshot(memory_mib, cpu="100000 100000"):
@@ -562,12 +560,12 @@ class OracleTests(unittest.TestCase):
 
     def test_oom_gate_is_not_disabled_by_python_optimization(self):
         code = f'''import importlib.util
-spec = importlib.util.spec_from_file_location("campaign", {str(SPEC.origin)!r})
+spec = importlib.util.spec_from_file_location("campaign", {str(SCRIPT)!r})
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.require_oom({{"Running": False, "ExitCode": 137, "OOMKilled": False}})
 '''
-        script = pathlib.Path(SPEC.origin)
+        script = SCRIPT
         bytecode = (script.with_name("__pycache__"), script.stem + ".*")
         for stale in bytecode[0].glob(bytecode[1]):
             stale.unlink()

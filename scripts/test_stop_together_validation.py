@@ -2,7 +2,6 @@
 the provisioning from the documented blocks, the stop with every device
 held open and what is read from systemd, against a fake host. Nothing here
 attaches, stops a unit or runs as root."""
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -11,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+
+from scripts import fixtures
 
 
 DRIVER = Path(__file__).with_name("stop-together-validation.py")
@@ -34,10 +35,7 @@ def journal(*entries):
 
 
 def load_driver():
-    spec = importlib.util.spec_from_file_location("stop_together_validation", DRIVER)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return fixtures.load_script(DRIVER)
 
 
 class DocumentedVolumes(unittest.TestCase):

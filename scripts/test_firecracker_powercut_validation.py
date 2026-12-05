@@ -2,7 +2,6 @@
 import contextlib
 import ctypes
 import hashlib
-import importlib.util
 import io
 import json
 import pathlib
@@ -13,17 +12,12 @@ import types
 import unittest
 from unittest import mock
 
-
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).with_name(filename))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from scripts import fixtures
 
 
 class HostContracts(unittest.TestCase):
     def setUp(self):
-        self.host = load("fc_host", "firecracker-powercut-validation.py")
+        self.host = fixtures.load_script("firecracker-powercut-validation.py", "fc_host")
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = pathlib.Path(self.directory.name)
@@ -40,8 +34,8 @@ class HostContracts(unittest.TestCase):
             self.host.decode_frame(self.frame(event="ack"), "a" * 32, 2)
 
     def test_wire_fua_requires_a_native_default_export_in_the_server_log(self):
-        guest = load("fc_fua", "firecracker-guest-agent.py")
-        cgroup = load("cgroup_fua", "cgroup-validation.py")
+        guest = fixtures.load_script("firecracker-guest-agent.py", "fc_fua")
+        cgroup = fixtures.load_script("cgroup-validation.py", "cgroup_fua")
         socket = self.path / "nbd.sock"
         connections = self.path / "connections.log"
         for client in (guest, cgroup):
@@ -72,7 +66,7 @@ class HostContracts(unittest.TestCase):
                     library.nbd_close.assert_called_once_with(1)
 
     def test_guest_mount_failure_reaches_host_before_ready(self):
-        guest = load("fc_mount_failure", "firecracker-guest-agent.py")
+        guest = fixtures.load_script("firecracker-guest-agent.py", "fc_mount_failure")
         agent = guest.Agent()
         with mock.patch.object(guest, "mount_guest", side_effect=OSError("data mount failed")), \
                 contextlib.redirect_stdout(io.StringIO()) as console:
@@ -212,8 +206,8 @@ host.record_ack(pathlib.Path({str(self.ledger)!r}), {{"event":"ready"}}, 0)
 
 class GuestContracts(unittest.TestCase):
     def setUp(self):
-        self.guest = load("fc_guest", "firecracker-guest-agent.py")
-        self.host = load("fc_host", "firecracker-powercut-validation.py")
+        self.guest = fixtures.load_script("firecracker-guest-agent.py", "fc_guest")
+        self.host = fixtures.load_script("firecracker-powercut-validation.py", "fc_host")
 
     def test_failed_flush_or_fua_does_not_return_an_ack(self):
         for mode in ("flush", "fua"):
@@ -232,7 +226,7 @@ class GuestContracts(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux guest")
     def test_guest_setup_limits_combined_output_before_child_exit(self):
-        gce = load("gce_setup", "gcp-reset-guest.py")
+        gce = fixtures.load_script("gcp-reset-guest.py", "gce_setup")
         for run in (self.guest.run, gce.run_output):
             for fd in (1, 2):
                 with self.subTest(run=run, fd=fd), self.assertRaisesRegex(ValueError, "output limit"):
@@ -250,7 +244,7 @@ class GuestContracts(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux guest")
     def test_guest_setup_rejects_exit_observed_after_deadline(self):
-        gce = load("gce_deadline", "gcp-reset-guest.py")
+        gce = fixtures.load_script("gcp-reset-guest.py", "gce_deadline")
         shared = self.guest.campaign_io
         clock = mock.Mock(wraps=shared.time)
         command = """import os, sys, time

@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.fixtures import bash_blocks
+
 
 ROOT = Path(__file__).parents[1]
 STOP_GUIDES = [
@@ -23,10 +25,6 @@ STOP_GUIDES = [
     ROOT / "docs" / "getting-started" / "quickstart.md",
     ROOT / "docs" / "deployment" / "postgres.md",
 ]
-
-
-def bash_blocks(text):
-    return re.findall(r"```bash\n(.*?)```", text, flags=re.S)
 
 
 class StopWaitContract(unittest.TestCase):

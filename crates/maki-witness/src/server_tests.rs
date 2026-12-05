@@ -714,3 +714,62 @@ fn the_local_authority_does_not_apply_an_operation_past_its_deadline() {
     // The same claim within its deadline is applied.
     assert_ne!(handler(Role::Writer, &claim, later).unwrap(), initial);
 }
+
+/// A `remote.state` that changes while the server holds its lock (here an
+/// earlier valid state put back, as a restored backup would) is refused as
+/// invalid by the next request, which the client takes as the authority's
+/// final answer, and every later request is answered as unavailable until a
+/// restart (docs/remote-witness-service.md).
+#[test]
+fn a_state_changed_while_locked_is_refused_as_invalid_then_as_unavailable() {
+    let fixture = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    std::fs::create_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Mutex::new(StateStore::create(&path, [5; 16]).unwrap());
+    let handler = move |role, bytes: &[u8], _deadline| -> io::Result<serde_json::Value> {
+        let record = store.lock().unwrap().handle(role, &operation(bytes)?)?;
+        Ok(serde_json::to_value(record).unwrap())
+    };
+    let call = |request: Request| {
+        let client = fixture.client.clone();
+        let caller = std::thread::spawn(move || Rpc::call(&client, &request));
+        let (socket, _) = fixture.listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let _ = fixture.server.handle_until(socket, deadline, &handler);
+        caller.join().unwrap()
+    };
+
+    let earlier = std::fs::read(path.join("remote.state")).unwrap();
+    let initial = call(inspect_request()).unwrap();
+    let claimed = call(Request {
+        operation_id: [4; 16],
+        expected: Some(initial.clone()),
+        action: Action::Claim,
+        authorization: Some(
+            maki_backing::remote_witness::SessionAuthorization::generate().unwrap(),
+        ),
+    })
+    .unwrap();
+    assert_ne!(claimed, initial);
+    std::fs::write(path.join("remote.state"), &earlier).unwrap();
+
+    let refused = call(inspect_request()).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+    assert!(
+        maki_backing::remote_witness::is_final_answer(&refused),
+        "{refused}"
+    );
+    for _ in 0..2 {
+        let unavailable = call(inspect_request()).unwrap_err();
+        assert!(
+            !maki_backing::remote_witness::is_final_answer(&unavailable),
+            "{unavailable}"
+        );
+    }
+}

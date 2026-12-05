@@ -1,6 +1,5 @@
 """Native tests must use artifacts from the same Cargo invocation and feature graph."""
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -9,10 +8,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-spec = importlib.util.spec_from_file_location(
-    "run_cargo_tests", Path(__file__).with_name("run_cargo_tests.py"))
-runner = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(runner)
+from scripts import fixtures
+
+runner = fixtures.load_script("run_cargo_tests.py")
 
 
 class CargoTestRunnerTests(unittest.TestCase):

@@ -1,7 +1,6 @@
 """Host/guest cycle bounds, with simulated infrastructure and in-memory I/O."""
 import argparse
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -14,12 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).with_name(filename))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from scripts import fixtures
 
 
 class ReachedFilesystemSetup(Exception):
@@ -52,8 +46,8 @@ class CycleBoundaryContracts(unittest.TestCase):
     def setUp(self):
         previous_umask = os.umask(0o077)
         self.addCleanup(os.umask, previous_umask)
-        self.host = load("gcp_cycle_host", "gcp-reset-validation.py")
-        self.guest = load("gcp_cycle_guest", "gcp-reset-guest.py")
+        self.host = fixtures.load_script("gcp-reset-validation.py", "gcp_cycle_host")
+        self.guest = fixtures.load_script("gcp-reset-guest.py", "gcp_cycle_guest")
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = pathlib.Path(directory.name)
