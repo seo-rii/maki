@@ -156,7 +156,9 @@ jobs:
           (cd "$RUNNER_TEMP/binaries" && sha256sum --check --strict SHA256SUMS)
           nproc
           free -m
-      # One process per vCPU on one corpus, each in rounds until the kernel
+      # One process per vCPU on one corpus, from the target's seeds and the
+      # corpus kept from an earlier campaign (fuzz/corpus-min/<target>,
+      # where one was kept), each in rounds until the kernel
       # has charged it its share of CPU time, within the shard's wall
       # time; the script stops a process that outlives its round. When
       # GitHub interrupts the step (its time limit, a cancelled run), the
@@ -178,7 +180,7 @@ jobs:
           exec python3 -B scripts/fuzz_campaign.py run --binary "$RUNNER_TEMP/binaries/$TARGET" \
             --target "$TARGET" --shard "$SHARD" --cpu-seconds "$CPU_SECONDS" \
             --wall-seconds "$WALL_SECONDS" --workers "$WORKERS" \
-            --seeds "fuzz/seeds/$TARGET" --out "$RUNNER_TEMP/shard"
+            --seeds "fuzz/seeds/$TARGET" --kept "fuzz/corpus-min/$TARGET" --out "$RUNNER_TEMP/shard"
       # The shard's output (corpus, logs, inputs, record) as one archive:
       # upload-artifact@v4 lists a directory's files with @actions/glob,
       # which fails with "Maximum call stack size exceeded" on a directory
@@ -254,9 +256,12 @@ jobs:
           SHARDS: ${{ fromJSON(needs.plan.outputs.plan).shards }}
         run: |
           exec python3 -B scripts/fuzz_campaign.py merge --binary "$RUNNER_TEMP/binaries/$TARGET" \
-            --target "$TARGET" --seeds "fuzz/seeds/$TARGET" --shards "$RUNNER_TEMP/shards" \
-            --planned-shards "$SHARDS" --out "$RUNNER_TEMP/merged"
-      # One archive, as for a shard.
+            --target "$TARGET" --seeds "fuzz/seeds/$TARGET" --kept "fuzz/corpus-min/$TARGET" \
+            --shards "$RUNNER_TEMP/shards" --planned-shards "$SHARDS" --out "$RUNNER_TEMP/merged"
+      # One archive, as for a shard. It holds every input of the kept corpus
+      # that still adds coverage: after a qualifying campaign, `fuzz_campaign.py
+      # keep` commits it as the target's new kept corpus (docs/testing.md,
+      # "Fuzz qualification").
       - name: pack the merged corpus
         if: always()
         run: |
