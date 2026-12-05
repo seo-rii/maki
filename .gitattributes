@@ -6,3 +6,5 @@ vendor/**/*.bin binary
 vendor/**/*.der binary
 # Fuzz seeds are inputs, compared byte for byte with what their generator writes.
 fuzz/seeds/** -text
+# The corpus a fuzz qualification kept (scripts/fuzz_campaign.py keep): inputs, named by their SHA-1.
+fuzz/corpus-min/** -text

@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "fuzz_campaign.py"
 MANIFEST = ROOT / "fuzz" / "Cargo.toml"
 SEEDS = ROOT / "fuzz" / "seeds"
+KEPT = ROOT / "fuzz" / "corpus-min"
 
 
 def campaign():
@@ -343,6 +344,20 @@ class MaxLen(unittest.TestCase):
                 with self.subTest(target=target, seed=seed.name):
                     self.assertLessEqual(seed.stat().st_size, module.max_len(target))
 
+    def test_the_kept_corpus_holds_inputs_of_targets_within_their_max_len(self):
+        # What a campaign's merge kept (Keep below): libFuzzer cuts what it
+        # reads to -max_len, so a longer input is not one a merge wrote.
+        module = campaign()
+        directories = sorted(KEPT.iterdir()) if KEPT.is_dir() else []
+        self.assertLessEqual({directory.name for directory in directories}, set(targets()))
+        for directory in directories:
+            for path in sorted(directory.iterdir()):
+                with self.subTest(target=directory.name, input=path.name):
+                    self.assertTrue(path.is_file() and not path.is_symlink())
+                    data = path.read_bytes()
+                    self.assertLessEqual(len(data), module.max_len(directory.name))
+                    self.assertEqual(path.name, hashlib.sha1(data).hexdigest())
+
     def test_each_length_lies_beyond_the_bound_its_readers_check(self):
         module = campaign()
         # (target, the shortest input that crosses the bound)
@@ -479,6 +494,39 @@ class Run(Fixture):
                                    workers, self.seeds, out, temp=self.temp, **limits)
         self.assertEqual(json.loads((out / "shard.json").read_text()), record)
         return out, record
+
+    def test_a_kept_corpus_is_read_after_the_seeds_and_counted(self):
+        kept = self.root / "kept"
+        kept.mkdir()
+        (kept / "input").write_bytes(b"kept input")
+        out, record = self.run_shard(workers=2, kept=kept)
+        for call in self.calls_made():
+            # Only read: new inputs go to the shard's corpus, the first.
+            self.assertEqual(call["arguments"][-3:], [str(out / "corpus"), str(self.seeds), str(kept)])
+        self.assertEqual(record["kept"], {"inputs": 1, "bytes": 10})
+        self.assertEqual(record["command"][-3:], ["corpus/", "seeds/", "kept/"])
+        self.assertEqual(record["failures"], [])
+        self.assertEqual(self.campaign.main(["run", "--binary", str(self.binary), "--target",
+                                             "journal_scan", "--shard", "1", "--cpu-seconds", "0.001",
+                                             "--wall-seconds", "5", "--workers", "1", "--seeds", str(self.seeds),
+                                             "--kept", str(kept), "--out", str(self.root / "again")]), 0)
+        self.assertEqual(self.calls_made()[-1]["arguments"][-1], str(kept))
+
+    def test_a_target_without_a_kept_corpus_runs_from_its_seeds(self):
+        # No campaign's corpus has been committed for the target yet.
+        out, record = self.run_shard(workers=1, kept=self.root / "never-kept")
+        call, = self.calls_made()
+        self.assertEqual(call["arguments"][-2:], [str(out / "corpus"), str(self.seeds)])
+        self.assertEqual(record["kept"], {"inputs": 0, "bytes": 0})
+        self.assertEqual(record["command"][-2:], ["corpus/", "seeds/"])
+        self.assertEqual(record["failures"], [])
+
+    def test_a_kept_corpus_that_is_not_a_directory_is_refused(self):
+        kept = self.root / "kept"
+        kept.write_bytes(b"not a directory")
+        with self.assertRaisesRegex(SystemExit, "not a directory"):
+            self.run_shard(workers=1, kept=kept)
+        self.assertEqual(self.calls_made(), [])
 
     def test_workers_use_the_recorded_image_when_the_build_is_replaced(self):
         expected = self.campaign.sha256(self.binary)
@@ -897,15 +945,15 @@ class Merge(Fixture):
     def unpacked(self, number):
         return self.root / "shards" / f"fuzz-shard-witness_etcd-{number}" / "shard" / "corpus"
 
-    def merge(self, out, planned=1):
+    def merge(self, out, planned=1, **options):
         self.download()
         return self.campaign.merge(self.binary, "witness_etcd", self.seeds, self.root / "shards",
-                                   self.root / out, planned, temp=self.root)
+                                   self.root / out, planned, temp=self.root, **options)
 
-    def main(self, out, planned=1):
+    def main(self, out, planned=1, kept=()):
         self.download()
         return self.campaign.main(["merge", "--binary", str(self.binary), "--target", "witness_etcd",
-                                   "--seeds", str(self.seeds), "--shards", str(self.root / "shards"),
+                                   "--seeds", str(self.seeds), *kept, "--shards", str(self.root / "shards"),
                                    "--planned-shards", str(planned), "--out", str(self.root / out)])
 
     def test_merge_and_measurement_share_the_recorded_image_after_replacement(self):
@@ -962,6 +1010,29 @@ class Merge(Fixture):
         self.assertEqual(sorted(path.name for path in out.iterdir()),
                          ["artifacts", "corpus", "coverage.json", "coverage.log", "merge.log"])
         self.assertEqual(self.main("again", planned=2), 0)
+
+    def test_the_kept_corpus_is_merged_with_the_seeds_and_the_shard_corpora(self):
+        # The frontier an earlier campaign reached is in the new merged
+        # corpus too, so keeping that corpus loses none of it.
+        kept = self.root / "kept"
+        kept.mkdir()
+        (kept / "earlier").write_bytes(b"earlier")
+        (kept / "again").write_bytes(b"one")
+        self.shard(1, b"one")
+        out = self.root / "merged"
+        record = self.merge("merged", kept=kept)
+        merge, _ = self.calls_made()
+        self.assertEqual(merge["arguments"][-4:],
+                         [str(out / "corpus"), str(self.seeds), str(kept), str(self.unpacked(1))])
+        self.assertEqual((record["kept"], record["seeds"], record["inputs"]), (2, 2, 4))
+        self.assertIn(b"earlier", {path.read_bytes() for path in (out / "corpus").iterdir()})
+        self.assertEqual(record["failures"], [])
+        self.assertEqual(self.main("again", kept=["--kept", str(kept)]), 0)
+        self.assertEqual(self.calls_made()[-2]["arguments"][-3:-1], [str(self.seeds), str(kept)])
+        # A target with none merges its seeds and shard corpora alone.
+        record = self.merge("without", kept=self.root / "never-kept")
+        self.assertEqual(self.calls_made()[-2]["arguments"][-2:], [str(self.seeds), str(self.unpacked(1))])
+        self.assertEqual((record["kept"], record["failures"]), (0, []))
 
     def test_a_planned_shard_whose_corpus_did_not_arrive_fails_the_merge(self):
         # The second wave of run 45983119347: the upload of each shard of
@@ -1350,6 +1421,147 @@ def cancel_like_the_runner(process):
     process.kill()
     process.wait()
     return signal.SIGKILL
+
+
+class Keep(unittest.TestCase):
+    """What a qualifying campaign found is committed: `keep` takes a merge's
+    archive (fuzz-corpus-<target>, merged.tar) into fuzz/corpus-min/<target>,
+    which the scheduled fuzz job, later campaigns and the stable replay
+    read."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="maki-fuzz-keep-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.seeds = self.root / "seeds"
+        self.seeds.mkdir()
+        (self.seeds / "valid-a").write_bytes(b"seed a")
+        self.into = self.root / "corpus-min"
+        self.campaign = campaign()
+
+    def archive(self, inputs, record=None, members=()):
+        """merged.tar as the merge job packs it (`tar -C "$RUNNER_TEMP" -cf
+        merged.tar merged`): the merged corpus, its record, its logs."""
+        if record is None:
+            record = {"target": "witness_etcd", "failures": [], "interrupted": False}
+        if isinstance(record, dict):
+            # What the merge counted in its corpus, unless the test says otherwise.
+            record = {"inputs": len(inputs), "bytes": sum(map(len, inputs)), **record}
+        path = self.root / "merged.tar"
+        with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as archive:
+            def add(name, data, kind=tarfile.REGTYPE):
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            directory = tarfile.TarInfo("merged/corpus")
+            directory.type = tarfile.DIRTYPE
+            archive.addfile(directory)
+            for data in inputs:
+                add(f"merged/corpus/{hashlib.sha1(data).hexdigest()}", data)
+            add("merged/coverage.json", json.dumps(record).encode())
+            add("merged/merge.log", b"MERGE-OUTER: attempt 1\n")
+            add("merged/artifacts/slow-unit-0123", b"slow")
+            for member, data in members:
+                archive.addfile(member, None if data is None else io.BytesIO(data))
+        return path
+
+    def keep(self, archive, target="witness_etcd"):
+        return self.campaign.keep(archive, target, self.seeds, self.into)
+
+    def held(self, target="witness_etcd"):
+        directory = self.into / target
+        return {path.name: path.read_bytes() for path in directory.iterdir()} if directory.exists() else None
+
+    def test_a_merged_corpus_replaces_the_kept_one_without_the_seeds(self):
+        (self.into / "witness_etcd").mkdir(parents=True)
+        (self.into / "witness_etcd" / "stale").write_bytes(b"an earlier campaign's")
+        (self.into / "format_records").mkdir()
+        (self.into / "format_records" / "other").write_bytes(b"another target's")
+        record = self.keep(self.archive([b"seed a", b"found", b"found too"]))
+        # Named by their SHA-1, as libFuzzer names them; a seed the merge
+        # kept is committed already.
+        self.assertEqual(self.held(), {hashlib.sha1(data).hexdigest(): data
+                                       for data in (b"found", b"found too")})
+        self.assertEqual(record, {"target": "witness_etcd", "inputs": 2, "bytes": 14, "seeds": 1})
+        self.assertEqual(self.held("format_records"), {"other": b"another target's"})
+        self.assertEqual(sorted(path.name for path in self.into.iterdir()),
+                         ["format_records", "witness_etcd"])
+        self.assertEqual(self.campaign.main(["keep", "--archive", str(self.archive([b"new"])),
+                                             "--target", "witness_etcd", "--seeds", str(self.seeds),
+                                             "--into", str(self.into)]), 0)
+        self.assertEqual(self.held(), {hashlib.sha1(b"new").hexdigest(): b"new"})
+
+    def test_a_merge_that_failed_or_of_another_target_is_not_kept(self):
+        (self.into / "witness_etcd").mkdir(parents=True)
+        (self.into / "witness_etcd" / "kept").write_bytes(b"kept")
+        for record, why in (
+                ({"target": "witness_etcd", "failures": ["the merge was interrupted"],
+                  "interrupted": True}, "did not pass"),
+                ({"target": "witness_etcd", "failures": ["the merge took 2 attempts"],
+                  "interrupted": False}, "did not pass"),
+                ({"target": "witness_etcd", "interrupted": False}, "did not pass"),
+                ({"target": "http_response", "failures": [], "interrupted": False}, "http_response"),
+                ([], "not a merge record")):
+            with self.subTest(record=record):
+                with self.assertRaisesRegex(SystemExit, why):
+                    self.keep(self.archive([b"found"], record))
+                self.assertEqual(self.held(), {"kept": b"kept"})
+
+    def test_an_archive_without_a_record_or_with_another_kind_of_member_is_refused(self):
+        link = tarfile.TarInfo("merged/corpus/link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        nested = tarfile.TarInfo("merged/corpus/deeper/input")
+        nested.size = 1
+        escape = tarfile.TarInfo("merged/../outside")
+        escape.size = 1
+        outside = tarfile.TarInfo("shard/corpus/input")
+        outside.size = 1
+        for members, why in (([(link, None)], "merged/corpus/link"),
+                             ([(nested, b"x")], "merged/corpus/deeper/input"),
+                             ([(escape, b"x")], "outside"),
+                             ([(outside, b"x")], "shard/corpus/input")):
+            with self.subTest(why=why), self.assertRaisesRegex(SystemExit, why):
+                self.keep(self.archive([b"found"], members=members))
+        path = self.root / "no-record.tar"
+        with tarfile.open(path, "w") as archive:
+            member = tarfile.TarInfo("merged/corpus/input")
+            member.size = 1
+            archive.addfile(member, io.BytesIO(b"x"))
+        with self.assertRaisesRegex(SystemExit, "coverage.json"):
+            self.keep(path)
+        self.assertIsNone(self.held())
+
+    def test_an_archive_that_lost_an_input_or_a_byte_of_its_merge_is_refused(self):
+        # The archive is checked against what the merge counted in its own
+        # record, not taken for the corpus as it is.
+        (self.into / "witness_etcd").mkdir(parents=True)
+        (self.into / "witness_etcd" / "kept").write_bytes(b"kept")
+        passed = {"target": "witness_etcd", "failures": [], "interrupted": False}
+        for counts in ({"inputs": 3, "bytes": 14}, {"inputs": 2, "bytes": 15}, {"inputs": 2, "bytes": None}):
+            with self.subTest(counts=counts), self.assertRaisesRegex(SystemExit, "recorded"):
+                self.keep(self.archive([b"found", b"found too"], {**passed, **counts}))
+            self.assertEqual(self.held(), {"kept": b"kept"})
+        self.keep(self.archive([b"found", b"found too"], {**passed, "inputs": 2, "bytes": 14}))
+        self.assertEqual(len(self.held()), 2)
+
+    def test_an_input_longer_than_the_targets_max_len_is_refused(self):
+        # libFuzzer cuts what it reads to -max_len: a merge of this target
+        # wrote no such input.
+        with self.assertRaisesRegex(SystemExit, "longer than"):
+            self.keep(self.archive([b"x" * 4097]), target="endpoint_url")
+        self.keep(self.archive([b"x" * 4096], {"target": "endpoint_url", "failures": [],
+                                               "interrupted": False}), target="endpoint_url")
+        self.assertEqual(list(self.held("endpoint_url").values()), [b"x" * 4096])
+
+    def test_a_merge_that_kept_only_seeds_leaves_no_directory(self):
+        (self.into / "witness_etcd").mkdir(parents=True)
+        (self.into / "witness_etcd" / "stale").write_bytes(b"stale")
+        record = self.keep(self.archive([b"seed a"]))
+        self.assertEqual((record["inputs"], record["seeds"]), (0, 1))
+        self.assertIsNone(self.held())
+        self.assertEqual(list(self.into.iterdir()), [])
 
 
 @unittest.skipUnless(sys.platform == "linux", "the steps run in bash on Linux runners")

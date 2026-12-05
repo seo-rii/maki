@@ -2039,6 +2039,11 @@ class FuzzJob(unittest.TestCase):
                 cargo.chmod(0o700)
                 (root / "scripts").mkdir()
                 shutil.copy(CAMPAIGN, root / "scripts" / "fuzz_campaign.py")
+                # One target has a corpus kept from a campaign; the others
+                # have none yet.
+                kept = targets[1]
+                (root / "fuzz" / "corpus-min" / kept).mkdir(parents=True)
+                (root / "fuzz" / "corpus-min" / kept / "input").write_bytes(b"kept")
                 calls = root / "calls.jsonl"
                 environment = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
                                    FUZZ_TARGETS=json.dumps(targets), FUZZ_CALLS=str(calls),
@@ -2054,8 +2059,12 @@ class FuzzJob(unittest.TestCase):
                 self.assertEqual([call[0] for call in ran], targets)
                 for call in ran:
                     target = call[0]
-                    # New inputs go to the uncommitted corpus; the seeds are only read.
-                    self.assertEqual(call[1:3], [f"fuzz/corpus/{target}", f"fuzz/seeds/{target}"])
+                    # New inputs go to the uncommitted corpus; the seeds and
+                    # the corpus kept from a campaign, where there is one,
+                    # are only read.
+                    self.assertEqual(call[1:call.index("--")],
+                                     [f"fuzz/corpus/{target}", f"fuzz/seeds/{target}"]
+                                     + ([f"fuzz/corpus-min/{target}"] if target == kept else []))
                     self.assertTrue((root / "fuzz" / "corpus" / target).is_dir())
                     options = call[call.index("--") + 1:]
                     self.assertTrue(any(re.fullmatch(r"-max_total_time=\d+", option) for option in options),
@@ -2337,7 +2346,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             "exec", "python3", "-B", "scripts/fuzz_campaign.py", "run", "--binary", "$RUNNER_TEMP/binaries/$TARGET",
             "--target", "$TARGET", "--shard", "$SHARD", "--cpu-seconds", "$CPU_SECONDS",
             "--wall-seconds", "$WALL_SECONDS", "--workers", "$WORKERS", "--seeds", "fuzz/seeds/$TARGET",
-            "--out", "$RUNNER_TEMP/shard"])
+            "--kept", "fuzz/corpus-min/$TARGET", "--out", "$RUNNER_TEMP/shard"])
         # Every key the step reads is in the plan's matrix entries.
         entry = campaign().plan("journal_scan", "1", "5", "4")["matrix"][0]
         for key in re.findall(r"\$\{\{ matrix\.(\w+) \}\}", fuzz):
@@ -2372,8 +2381,8 @@ class FuzzQualificationWorkflow(unittest.TestCase):
         script = job_step_script(merge, "merge the seeds and the shard corpora")
         self.assertEqual(shlex.split(script.replace("\\\n", " ")), [
             "exec", "python3", "-B", "scripts/fuzz_campaign.py", "merge", "--binary", "$RUNNER_TEMP/binaries/$TARGET",
-            "--target", "$TARGET", "--seeds", "fuzz/seeds/$TARGET", "--shards", "$RUNNER_TEMP/shards",
-            "--planned-shards", "$SHARDS", "--out", "$RUNNER_TEMP/merged"])
+            "--target", "$TARGET", "--seeds", "fuzz/seeds/$TARGET", "--kept", "fuzz/corpus-min/$TARGET",
+            "--shards", "$RUNNER_TEMP/shards", "--planned-shards", "$SHARDS", "--out", "$RUNNER_TEMP/merged"])
         # The merge needs a corpus of every shard the plan has.
         step = self.step("merge", "merge the seeds and the shard corpora")
         self.assertIn("          SHARDS: ${{ fromJSON(needs.plan.outputs.plan).shards }}\n", step)
