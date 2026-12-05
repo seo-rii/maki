@@ -22,7 +22,16 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings
 python3 -B scripts/run_cargo_tests.py --workspace --locked
 cargo test --workspace --release --locked -- --ignored
+python3 -m ruff check
 ```
+
+The last command lints the Python tooling (`scripts/`, `packaging/`) with
+`ruff.toml`'s rules, pyflakes' checks and pycodestyle's error classes, for
+Python 3.9, the oldest that runs these scripts (EL9's). It needs the ruff
+that `scripts/lint-requirements.txt` pins by version and wheel hash, which
+the Linux baseline installs with `python3 -m pip install --require-hashes
+--only-binary :all: --no-deps -r scripts/lint-requirements.txt` before it
+runs the same command.
 
 The second Clippy command lints the release builds of what the packages ship
 (`maki`, `maki-attach`, `maki-check` and the nbdkit plugin) and of the witness
@@ -87,7 +96,7 @@ which runs only when dispatched by hand ([Fuzz qualification](#fuzz-qualificatio
 
 | Tier | Trigger | Platform | Enforcement |
 |---|---|---|---|
-| Baseline | Pull requests and pushes | Ubuntu and Windows, Rust 1.94.0 | Strict Clippy (the workspace, and the shipped packages' release build) and workspace tests block, and formatting on Ubuntu; on Ubuntu the root-only test targets also run as root |
+| Baseline | Pull requests and pushes | Ubuntu and Windows, Rust 1.94.0 | Strict Clippy (the workspace, and the shipped packages' release build) and workspace tests block, and formatting on Ubuntu; on Ubuntu the Python lint blocks too and the root-only test targets also run as root |
 | Compatibility | Pull requests and pushes | Ubuntu and Windows, latest stable | Strict Clippy (the workspace, and the shipped packages' release build) and workspace tests block independently, and formatting on Ubuntu |
 | Service lifecycle | Pull requests and pushes | Disposable Ubuntu systemd host, Rust 1.94.0 | Real failed-start hook and private simulated-resource unit graph block independently |
 | Kernel lifecycle | Pull requests and pushes | Disposable Ubuntu runner VM: its kernel, udev and systemd, Rust 1.94.0 | A whole attachment through kernel NBD, LVM, device-mapper and XFS with the privileged runner (attach, a capture of what the helper's readers parse, a detach held open by another process, a second attach, a cleanup after nbdkit is killed, a third attach, a second kill with the device disconnected and released by hand and cleanup's disconnected recovery, a fourth attach, a final detach), then the Debian install steps, quick start and first-volume bootstrap on the package built from the commit, the same with the bootstrap stopped once at `mkfs.xfs` and once at `vgchange` and continued from its record, and three volumes stopping together with every device held open, block independently |
@@ -193,7 +202,9 @@ later step runs exactly those as root with `sudo`, allowing no skip, and
 `scripts/test_ci_gate_validation.py` holds both lists equal. There, `scripts/test_rpm_package.py`
 also builds the Debian package from the same stub artifacts and compares the
 two packages file by file; `MAKI_TEST_REQUIRE_DPKG_DEB=1` makes a missing
-`dpkg-deb` a failure instead of a skip.
+`dpkg-deb` a failure instead of a skip. A host without `rpm`, `rpmbuild`,
+`rpm2cpio` or `cpio` skips the RPM tests, like any suite whose tools are
+missing, and the job, which installs them, fails such a skip.
 
 The workspace tests run as the unprivileged runner user. Tests that give a
 fixture to another user, run a binary as the daemon user, enter a private
@@ -430,7 +441,9 @@ warns about, and the kernel UAPI headers. It runs `review_abi.rs` against
 EL9's `nbdkit-plugin.h`; runs the `maki-privileged`, `maki-attach` and
 `maki-nbdkit` suites through `run_cargo_tests.py` with `--no-fail-fast`, so
 the native tests load Maki's plugin into EL9's nbdkit 1.38; and runs
-`scripts/test_rpm_package.py`. It builds no release binaries and no package
+`scripts/test_rpm_package.py` through `run_python_tests.py`, which allows
+only the comparison with the Debian package to skip (EL9 has no
+`dpkg-deb`). It builds no release binaries and no package
 of its own: it waits for the `el9-package` job (below) and installs the RPM
 that job built, the one the EL9 guests install, after checking it against
 its `SHA256SUMS` and its `source-revision` against the commit, so the job

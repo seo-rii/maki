@@ -14,7 +14,6 @@ import re
 import select
 import socket
 import subprocess
-import sys
 import termios
 import time
 import tty
