@@ -259,3 +259,27 @@ fn a_partition_that_goes_during_allocation_leaves_its_device_free() {
         assert!(uses.get() >= at, "never used {at} times");
     }
 }
+
+/// Allocation reads at most 65,536 entries of the block inventory, whatever
+/// they are: the limit counts every entry, NBD or not, and one more refuses
+/// the allocation instead of choosing from a partial listing.
+#[test]
+fn allocation_refuses_a_block_inventory_beyond_its_observation_limit() {
+    let fixture = Fixture::new();
+    // The fixture holds nbd2 and nbd3; the rest of the listing is other
+    // block devices, which allocation lists and skips.
+    for index in 0..MAX_BLOCK_DEVICES - 2 {
+        std::fs::File::create(fixture.0.join(format!("loop{index}"))).unwrap();
+    }
+    assert_eq!(
+        choose(&fixture.0, b"").unwrap(),
+        "/dev/nbd2",
+        "the largest inventory allocation observes"
+    );
+    std::fs::File::create(fixture.0.join("sda")).unwrap();
+    let refused = choose(&fixture.0, b"").unwrap_err().to_string();
+    assert!(
+        refused.contains("block inventory exceeds the allocation observation limit"),
+        "{refused}"
+    );
+}

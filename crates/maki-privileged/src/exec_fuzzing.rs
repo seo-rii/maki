@@ -25,7 +25,20 @@
 //! newline, as sysfs does), `path/` makes a directory and `path>target` a
 //! symbolic link to `target`, both relative to the tree's root. Paths are
 //! up to six components of up to 64 bytes, any bytes but `/` and NUL, and
-//! neither `.` nor `..`; other lines are skipped.
+//! neither `.` nor `..`; other lines are skipped. Only the first 128 lines
+//! are read, about as many as the 4096 bytes of the target's `-max_len`
+//! hold (it has no length of its own in `scripts/fuzz_campaign.py`).
+//!
+//! A node of the tree takes two lines or more, so the target reaches the
+//! bound of 65 holders of a device or slaves of a mapping that recovery
+//! reads, but not the larger topologies: allocation's 65,536 inventory
+//! entries, preflight's 65 candidate devices and 64 logical volumes, and
+//! recovery's 129 nodes are held by unit tests (`allocation_tests.rs`,
+//! `lvm_preflight_tests.rs`, `recover_tests.rs`, `exec_tests.rs`). Preflight
+//! reads the candidates' device nodes from a stub that knows `/dev/nbd3`
+//! (43:48) and its partitions 1 to 15 (43:49 to 43:63), as the kernel
+//! numbers them with 16 minors a device, so its discovery finds at most 16
+//! candidates here.
 //!
 //! The harness makes the directory each input's tree is built in, and
 //! removes it however the process ends (`fuzz/harness/src/sysfs_trees.rs`):
@@ -80,20 +93,28 @@ pub const MAPPING_NAME: &str = "maki--vg-data";
 /// The device a reservation of another volume's record takes.
 pub const RESERVED: &str = "/dev/nbd1";
 
-/// The kernel's numbers of the candidates, as their device nodes show them.
-const NUMBERS: [(&str, (u32, u32)); 3] = [
-    ("/dev/nbd3", (43, 48)),
-    ("/dev/nbd3p1", (43, 49)),
-    ("/dev/nbd3p2", (43, 50)),
-];
 const SECTORS: u64 = 2_097_152;
 const PARTITION_START: u64 = 2048;
 
+/// The kernel's number of a candidate, as its device node shows it:
+/// `/dev/nbd3` and its partitions 1 to 15, with 16 minors a device.
 fn number(path: &Path) -> io::Result<(u32, u32)> {
-    NUMBERS
-        .iter()
-        .find(|(name, _)| Path::new(name) == path)
-        .map(|(_, number)| *number)
+    let partition = match path
+        .to_str()
+        .and_then(|path| path.strip_prefix("/dev/nbd3"))
+    {
+        Some("") => Some(0),
+        Some(suffix) => suffix
+            .strip_prefix('p')
+            .filter(|index| {
+                !index.starts_with('0') && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .and_then(|index| index.parse::<u32>().ok())
+            .filter(|index| (1..16).contains(index)),
+        None => None,
+    };
+    partition
+        .map(|partition| (43, 48 + partition))
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
@@ -871,6 +892,26 @@ fn connected() -> String {
         .collect()
 }
 
+/// The device, connected, with `count` partitions one after another and
+/// nothing above them.
+fn partitioned(count: u64) -> String {
+    let size = (SECTORS - PARTITION_START) / count;
+    let mut tree = format!(
+        "devices/nbd3/dev=43:48\ndevices/nbd3/size={SECTORS}\ndevices/nbd3/holders/\n\
+         nbd3>devices/nbd3\n"
+    );
+    for index in 1..=count {
+        let partition = format!("devices/nbd3/nbd3p{index}");
+        tree.push_str(&format!(
+            "{partition}/dev=43:{}\n{partition}/size={size}\n{partition}/start={}\n\
+             {partition}/partition={index}\n{partition}/holders/\nnbd3p{index}>{partition}\n",
+            48 + index,
+            PARTITION_START + (index - 1) * size
+        ));
+    }
+    tree
+}
+
 /// The mount table with the attachment's LV mounted at its mountpoint.
 fn mounted(options: &str) -> String {
     format!(
@@ -1032,6 +1073,19 @@ pub fn sysfs_seeds() -> Vec<(String, Vec<u8>)> {
         ),
     );
     add(
+        "refused-capture-holders-beyond-the-bound",
+        tree(
+            CAPTURE,
+            ROOT_ONLY,
+            &activated.replace(
+                "devices/nbd3/holders/\n",
+                &(1..=66)
+                    .map(|index| format!("devices/nbd3/holders/dm-{index}=\n"))
+                    .collect::<String>(),
+            ),
+        ),
+    );
+    add(
         "refused-capture-not-activated",
         tree(CAPTURE, ROOT_ONLY, &connected),
     );
@@ -1081,6 +1135,10 @@ pub fn sysfs_seeds() -> Vec<(String, Vec<u8>)> {
             ROOT_ONLY,
             "devices/nbd3/dev=43:48\ndevices/nbd3/size=2097152\ndevices/nbd3/holders/\nnbd3>devices/nbd3\n",
         ),
+    );
+    add(
+        "valid-preflight-fifteen-partitions",
+        tree(PREFLIGHT, ROOT_ONLY, &partitioned(15)),
     );
     add(
         "refused-preflight-holder",
