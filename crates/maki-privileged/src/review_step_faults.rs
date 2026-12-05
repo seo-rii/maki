@@ -412,6 +412,13 @@ impl World {
         }) {
             kernel.connection = None;
         }
+        // The mapping holds the NBD device open, and with it the connection:
+        // a mapping over a device without one does not exist on Linux, and
+        // the tree below publishes a mapping only under its connection.
+        assert!(
+            !kernel.mapped || kernel.connection.is_some(),
+            "the model holds a mapping over a device without a connection"
+        );
         let _ = std::fs::remove_dir_all(&self.sysfs);
         let mut devices = vec![3];
         if self.second_device.get() {
@@ -476,6 +483,19 @@ impl World {
     /// kernel connection of the process that stopped.
     fn start_daemon(&self) {
         self.kernel.borrow_mut().daemon_running = true;
+    }
+
+    /// The operator's `NBD_CMD_DISCONNECT` of the volume's connection, as
+    /// the privileged runner's `kernel-disconnect`: the connection stays
+    /// shown while anything holds the device open.
+    fn disconnect_by_hand(&self) {
+        {
+            let mut kernel = self.kernel.borrow_mut();
+            let connection = kernel.connection.as_mut().expect("a connection");
+            connection.served = false;
+            connection.disconnecting = true;
+        }
+        self.publish();
     }
 
     /// The operator's `dmsetup remove` of the unused mapping.
@@ -1378,23 +1398,45 @@ fn the_failed_start_hook_touches_only_an_interrupted_activation() {
     assert_eq!(attached.run(None, Verb::FailedStartHook), Outcome::Done);
     assert!(attached.commands_run().is_empty() && attached.fully_attached());
 
-    // An intent whose connection is gone or replaced is not the hook's
-    // either: recovery retires the first, and nothing may touch the second.
-    for foreign in [false, true] {
-        let mut case = interrupted_activation(false);
-        let record = case.record().unwrap();
-        case.world.kernel.borrow_mut().connection = foreign.then(|| Connection {
-            device: DEVICE.into(),
-            backend: "maki-ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
-            served: true,
-            disconnecting: false,
-        });
-        case.world.publish();
-        assert_eq!(case.run(None, Verb::FailedStartHook), Outcome::Done);
-        assert!(case.commands_run().is_empty(), "foreign = {foreign}");
-        assert_eq!(case.record(), Some(record));
-        assert!(case.live().1, "the mapping was removed");
-    }
+    // An intent whose connection was replaced is not the hook's: nothing
+    // may touch the mapping, which the observers see under the foreign
+    // connection.
+    let mut case = interrupted_activation(false);
+    let record = case.record().unwrap();
+    case.world.kernel.borrow_mut().connection = Some(Connection {
+        device: DEVICE.into(),
+        backend: "maki-ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+        served: true,
+        disconnecting: false,
+    });
+    case.world.publish();
+    let sysfs = case.world.sysfs.clone();
+    assert!(sysfs.join("dm-0/slaves/nbd3").exists() && sysfs.join("nbd3/holders/dm-0").exists());
+    assert_eq!(case.run(None, Verb::FailedStartHook), Outcome::Done);
+    assert!(case.commands_run().is_empty());
+    assert_eq!(case.record(), Some(record));
+    assert!(
+        sysfs.join("dm-0/slaves/nbd3").exists(),
+        "the mapping was removed"
+    );
+
+    // Nor is one whose connection is gone. The mapping holds the device
+    // open and with it the connection, so the connection goes only once an
+    // operator has disconnected the device and removed the mapping by hand;
+    // recovery then retires the record.
+    let mut case = interrupted_activation(false);
+    let record = case.record().unwrap();
+    case.world.disconnect_by_hand();
+    assert_eq!(case.live(), (true, true, false));
+    case.world.remove_unused_mapping_by_hand();
+    let sysfs = case.world.sysfs.clone();
+    assert!(!sysfs.join("dm-0").exists() && !sysfs.join("nbd3/backend").exists());
+    assert_eq!(case.run(None, Verb::FailedStartHook), Outcome::Done);
+    assert!(case.commands_run().is_empty());
+    assert_eq!(case.record(), Some(record));
+    assert_eq!(case.run(None, Verb::Cleanup), Outcome::Done);
+    assert!(case.commands_run().is_empty(), "{:?}", case.commands_run());
+    assert!(case.clean());
 }
 
 /// Whatever goes wrong inside the hook's rollback, the coordinator that
