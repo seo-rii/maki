@@ -403,8 +403,13 @@ pub async fn provider_conformance(
         }
     }
 
-    // Statelessness sanity: encrypting the same unit twice must decrypt
-    // identically both times.
+    // Statelessness: encrypting the same unit again must leave both
+    // ciphertexts decryptable. Maki reads an older ciphertext of a unit after
+    // a newer one exists (the latest-durable overlay version, recovery after
+    // a crash lost the newer slot write), so the earlier ciphertext is
+    // decrypted again *after* the second encryption: a provider whose
+    // re-encryption replaces per-unit state (a nonce, a key version) fails
+    // here, not on a volume.
     let repeated = std::slice::from_ref(&items[0]);
     let again = encrypt_chunked(provider, context, repeated, &caps).await?;
     let back = decrypt_chunked(provider, context, &again, &caps, unit_size).await?;
@@ -412,6 +417,22 @@ pub async fn provider_conformance(
         return Err(CryptoError::ProviderFatal(
             "conformance: repeated encryption round trip mismatch".to_string(),
         ));
+    }
+    let earlier = std::slice::from_ref(&cts[0]);
+    let stale = "conformance: the earlier ciphertext of a re-encrypted unit no longer decrypts";
+    let back = match decrypt_chunked(provider, context, earlier, &caps, unit_size).await {
+        Ok(back) => back,
+        Err(CryptoError::Integrity(_)) => {
+            return Err(CryptoError::ProviderFatal(format!(
+                "{stale}: it fails integrity verification"
+            )))
+        }
+        Err(error) => return Err(error),
+    };
+    if back[0].data != items[0].data {
+        return Err(CryptoError::ProviderFatal(format!(
+            "{stale} to its plaintext"
+        )));
     }
     Ok(())
 }

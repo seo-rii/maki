@@ -10,9 +10,13 @@
 //! An input of [`message`] is one message. Its first byte selects the message's type (its
 //! low three bits: text, binary, ping, pong, close, and text again for the
 //! other three), how many units the request it may answer carries (bits
-//! 3-4: one to four, units 20 upwards) and whether a request of two more
-//! items is registered on the connection as well (bit 5), which makes the
-//! reader keep that many items. The rest is the payload: a text message
+//! 3-4: one to four, units 20 upwards) and how many items the reader keeps:
+//! as many, two more where a request of two more items is registered on
+//! the connection as well (bit 5), or fewer where the message arrived
+//! before the request was registered, while only a smaller request or none
+//! was (bit 6: one fewer, with bit 7 two fewer, none below none). The
+//! provider must refuse a response the reader kept fewer items of than the
+//! request has. The rest is the payload: a text message
 //! that is not UTF-8 never reaches the reader (tungstenite refuses it).
 //! The message goes through the connection reader's own `receive`, and a
 //! response through the provider's `response::decode`.
@@ -41,6 +45,13 @@ pub const CLOSE: u8 = 4;
 pub const UNITS_SHIFT: u8 = 3;
 /// A request of two more items is registered as well.
 pub const LARGER: u8 = 0x20;
+/// The reader keeps fewer items than the request carries: one fewer, or
+/// two with [`TWO_FEWER`], and none at all for a request of no more (the
+/// reader of a connection with no request registered). Overrides
+/// [`LARGER`].
+pub const KEPT_FEWER: u8 = 0x40;
+/// With [`KEPT_FEWER`], the reader keeps two items fewer.
+pub const TWO_FEWER: u8 = 0x80;
 /// The first unit of the request.
 pub const FIRST_UNIT: u64 = 20;
 
@@ -48,7 +59,9 @@ pub const FIRST_UNIT: u64 = 20;
 /// provider, and return whether the provider accepted the response as the
 /// results of the request. Panics where the frame parser disagrees with
 /// serde_json, or where an accepted result is not the one the frame holds.
-pub fn message(data: &[u8]) -> bool {
+/// `reads_raw_value` is the harness's classifier of the frames
+/// serde_json's `Value` reads otherwise, which have no reference.
+pub fn message(data: &[u8], reads_raw_value: fn(&[u8]) -> bool) -> bool {
     let Some((&selector, payload)) = data.split_first() else {
         return false;
     };
@@ -57,7 +70,11 @@ pub fn message(data: &[u8]) -> bool {
         kind => kind,
     };
     let count = 1 + usize::from((selector >> UNITS_SHIFT) & 3);
-    let items = count + if selector & LARGER != 0 { 2 } else { 0 };
+    let items = if selector & KEPT_FEWER != 0 {
+        count.saturating_sub(if selector & TWO_FEWER != 0 { 2 } else { 1 })
+    } else {
+        count + if selector & LARGER != 0 { 2 } else { 0 }
+    };
     let bytes = Bytes::copy_from_slice(payload);
     let text = std::str::from_utf8(payload).ok();
     let message = match kind {
@@ -138,13 +155,34 @@ pub fn message(data: &[u8]) -> bool {
             "a refusal delivered from an ambiguous envelope"
         );
     }
+    // A frame the reader parsed before this request was registered cannot
+    // be its answer, whatever items it holds.
+    assert!(
+        items >= count || results.is_err(),
+        "a response accepted from {items} kept item(s) for a request of {count}"
+    );
     let Some(reference) = reference else {
         return results.is_ok();
     };
+    // Refused for that reason: the error member is read first, and the
+    // item count before the kept items.
+    if items < count
+        && reference.get("error").is_none()
+        && reference["items"].as_array().map(Vec::len) == Some(count)
+    {
+        assert!(
+            matches!(
+                &results,
+                Err(CryptoError::Contract(message))
+                    if message == "response arrived before its request was sent"
+            ),
+            "a response of {count} item(s) of which the reader kept {items}: {results:?}"
+        );
+    }
     match &results {
         Ok(results) => {
             assert!(
-                reference.get("error").is_none(),
+                reference.get("error").is_none_or(Document::is_null),
                 "a refusal read as results"
             );
             let items = reference["items"]
@@ -184,83 +222,6 @@ pub fn message(data: &[u8]) -> bool {
     results.is_ok()
 }
 
-/// Whether serde_json's `Value` reads some object of `json` as something
-/// else. With the `raw_value` feature, which the witness enables and
-/// feature unification spreads, `Value` reads an object whose first key,
-/// decoded, is serde_json's private raw-value token as the JSON text of
-/// that key's string value. The walk decodes keys as `Value` does (an
-/// escaped token is the token) and stops where the document stops parsing,
-/// which is where `Value` stops before it meets one.
-fn reads_raw_value(json: &[u8]) -> bool {
-    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
-    use std::cell::Cell;
-
-    const TOKEN: &str = "$serde_json::private::RawValue";
-
-    struct Walk<'a>(&'a Cell<bool>);
-
-    impl<'de> DeserializeSeed<'de> for Walk<'_> {
-        type Value = ();
-
-        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-            deserializer.deserialize_any(self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for Walk<'_> {
-        type Value = ();
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a JSON value")
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
-            while sequence.next_element_seed(Walk(self.0))?.is_some() {}
-            Ok(())
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            let mut first = true;
-            while let Some(key) = map.next_key::<String>()? {
-                if first && key == TOKEN {
-                    self.0.set(true);
-                }
-                first = false;
-                map.next_value_seed(Walk(self.0))?;
-            }
-            Ok(())
-        }
-    }
-
-    let found = Cell::new(false);
-    let _ = Walk(&found).deserialize(&mut serde_json::Deserializer::from_slice(json));
-    found.get()
-}
-
 /// The frame parser accepts what serde_json accepts and reads the id, the
 /// error and the kept items as the complete document has them.
 fn agrees(text: &str, items: usize, reference: &serde_json::Result<Document>) {
@@ -287,6 +248,11 @@ fn agrees(text: &str, items: usize, reference: &serde_json::Result<Document>) {
         reference["id"].as_u64()
     );
     let error = parsed.get("error");
+    assert_eq!(
+        error.is_some_and(response::Value::is_null),
+        reference.get("error").is_some_and(Document::is_null),
+        "a null error"
+    );
     for field in ["class", "reason"] {
         assert_eq!(
             error
@@ -367,6 +333,21 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
     add(
         "refused-fewer-items",
         input(text(3), response(&[20, 21]).as_bytes()),
+    );
+    // The reader kept fewer items than this request has: the frame was
+    // parsed while only a smaller request, or none, was registered, so it
+    // arrived before this request was sent.
+    add(
+        "refused-response-before-its-request-was-sent",
+        input(text(3) | KEPT_FEWER, three.as_bytes()),
+    );
+    add(
+        "refused-response-two-items-before-its-request-was-sent",
+        input(text(3) | KEPT_FEWER | TWO_FEWER, three.as_bytes()),
+    );
+    add(
+        "refused-response-while-no-request-is-registered",
+        input(text(1) | KEPT_FEWER, response(&[20]).as_bytes()),
     );
     add("refused-more-items", input(text(2), three.as_bytes()));
     add(
@@ -846,43 +827,17 @@ pub fn frame_seeds() -> Vec<(String, Vec<u8>)> {
     add("noise-response", wide | BLOCK_READS, 4, &[noise]);
     seeds
 }
-
 #[cfg(test)]
 mod tests {
-    use super::reads_raw_value;
+    use super::{input, message, text};
 
-    /// The oracle skips exactly the documents serde_json's `Value` reads
-    /// otherwise: an object whose first key decodes to the raw-value token,
-    /// at any depth. Every other document is compared, so a classifier that
-    /// skipped everything would leave the target without its oracle.
+    /// A null `error` beside the items is a success, which the oracle checks
+    /// against serde_json's reading, where that member is present.
     #[test]
-    fn only_a_first_key_that_decodes_to_the_token_skips_the_reference() {
-        for flagged in [
-            r#"{"$serde_json::private::RawValue":"1"}"#,
-            r#"{"\u0024serde_json::private::RawValue":"1"}"#,
-            r#"{"$s\u0065rde_json::private::RawValue":"1"}"#,
-            r#"{"$serde_json\u003a:private::RawValue":"1"}"#,
-            r#"{"id":5,"trace":{"$serde_json::private::RawValue":"[1]"}}"#,
-            r#"[1,{"$serde_json::private::RawValue":"{}"}]"#,
-        ] {
-            assert!(reads_raw_value(flagged.as_bytes()), "{flagged}");
-        }
-        for compared in [
-            r#"{"id":1,"$serde_json::private::RawValue":"1"}"#,
-            r#"{"id":1,"note":"$serde_json::private::RawValue"}"#,
-            r#"{"$serde_json::private::RawValueX":"1"}"#,
-            r#"["$serde_json::private::RawValue"]"#,
-            r#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":null}"#,
-            "",
-            "[",
-        ] {
-            assert!(!reads_raw_value(compared.as_bytes()), "{compared}");
-        }
-        // The token as a second key is a member like any other, with the
-        // `raw_value` feature or without it (the harness turns it on
-        // through the witness; this crate's own tests do not).
-        let second: serde_json::Value =
-            serde_json::from_str(r#"{"id":1,"$serde_json::private::RawValue":"1"}"#).unwrap();
-        assert_eq!(second["$serde_json::private::RawValue"], "1");
+    fn a_null_error_beside_items_is_accepted_and_checked() {
+        let frame = br#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":null}"#;
+        assert!(message(&input(text(1), frame), |_| false));
+        let refused = br#"{"id":5,"items":[{"unit":20,"data":"YQ=="}],"error":false}"#;
+        assert!(!message(&input(text(1), refused), |_| false));
     }
 }

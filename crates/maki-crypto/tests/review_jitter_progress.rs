@@ -73,7 +73,6 @@ fn direct_library_callers_can_use_the_entire_duration_range() {
         max_delay: Duration::MAX,
     };
     let values = samples(&policy, u32::MAX);
-    assert!(values.iter().all(|delay| *delay <= Duration::MAX));
     assert!(
         values
             .iter()

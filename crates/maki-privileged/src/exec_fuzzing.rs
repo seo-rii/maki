@@ -25,34 +25,32 @@
 //! newline, as sysfs does), `path/` makes a directory and `path>target` a
 //! symbolic link to `target`, both relative to the tree's root. Paths are
 //! up to six components of up to 64 bytes, any bytes but `/` and NUL, and
-//! neither `.` nor `..`; other lines are skipped.
+//! neither `.` nor `..`; other lines are skipped. Only the first 128 lines
+//! are read, about as many as the 4096 bytes of the target's `-max_len`
+//! hold (it has no length of its own in `scripts/fuzz_campaign.py`).
 //!
-//! The trees are built below the temporary directory, in a directory of the
-//! process's own (`maki-fuzz-sysfs-trees-<pid>-<nanoseconds>-<n>`), which it
-//! holds an exclusive `flock` on until it ends. Each input's tree is removed
-//! when the reader is done with it, also when the reader's frame unwinds,
-//! and, under libFuzzer, whose panic hook aborts the process on a failed
-//! assertion, by a hook of this module that runs first. The directory goes
-//! when the process exits normally (libFuzzer at its time limit). A process
-//! that ends otherwise (a timeout or the memory limit, which libFuzzer ends
-//! with `_exit`, an abort, a kill) leaves its directory, with at most the
-//! tree of the input it was reading; the next process that builds a tree
-//! removes every such directory nobody holds the lock on before it makes
-//! its own.
+//! A node of the tree takes two lines or more, so the target reaches the
+//! bound of 65 holders of a device or slaves of a mapping that recovery
+//! reads, but not the larger topologies: allocation's 65,536 inventory
+//! entries, preflight's 65 candidate devices and 64 logical volumes, and
+//! recovery's 129 nodes are held by unit tests (`allocation_tests.rs`,
+//! `lvm_preflight_tests.rs`, `recover_tests.rs`, `exec_tests.rs`). Preflight
+//! reads the candidates' device nodes from a stub that knows `/dev/nbd3`
+//! (43:48) and its partitions 1 to 15 (43:49 to 43:63), as the kernel
+//! numbers them with 16 minors a device, so its discovery finds at most 16
+//! candidates here.
+//!
+//! The harness makes the directory each input's tree is built in, and
+//! removes it however the process ends (`fuzz/harness/src/sysfs_trees.rs`):
+//! nothing here manages the temporary directory.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{ExitStatus, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::lvm_preflight::{self, Device, VerifiedLvm};
 use super::{allocation, blkid_value, displaced, lv_size_of, recover, verify_filesystem_probe};
@@ -95,20 +93,28 @@ pub const MAPPING_NAME: &str = "maki--vg-data";
 /// The device a reservation of another volume's record takes.
 pub const RESERVED: &str = "/dev/nbd1";
 
-/// The kernel's numbers of the candidates, as their device nodes show them.
-const NUMBERS: [(&str, (u32, u32)); 3] = [
-    ("/dev/nbd3", (43, 48)),
-    ("/dev/nbd3p1", (43, 49)),
-    ("/dev/nbd3p2", (43, 50)),
-];
 const SECTORS: u64 = 2_097_152;
 const PARTITION_START: u64 = 2048;
 
+/// The kernel's number of a candidate, as its device node shows it:
+/// `/dev/nbd3` and its partitions 1 to 15, with 16 minors a device.
 fn number(path: &Path) -> io::Result<(u32, u32)> {
-    NUMBERS
-        .iter()
-        .find(|(name, _)| Path::new(name) == path)
-        .map(|(_, number)| *number)
+    let partition = match path
+        .to_str()
+        .and_then(|path| path.strip_prefix("/dev/nbd3"))
+    {
+        Some("") => Some(0),
+        Some(suffix) => suffix
+            .strip_prefix('p')
+            .filter(|index| {
+                !index.starts_with('0') && index.bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .and_then(|index| index.parse::<u32>().ok())
+            .filter(|index| (1..16).contains(index)),
+        None => None,
+    };
+    partition
+        .map(|partition| (43, 48 + partition))
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
@@ -309,123 +315,6 @@ pub fn reports(data: &[u8]) -> bool {
     }
 }
 
-/// The start of the name of a directory that holds one process's trees.
-pub const TREES: &str = "maki-fuzz-sysfs-trees-";
-
-/// This process's directory of trees, and the lock that says it runs.
-struct Trees {
-    path: PathBuf,
-    _lock: File,
-}
-
-static PROCESS_TREES: OnceLock<Trees> = OnceLock::new();
-
-thread_local! {
-    /// The tree of the input this thread reads.
-    static CURRENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
-
-/// This process's directory of trees, made on first use (see the module's
-/// documentation).
-fn trees() -> &'static Path {
-    &PROCESS_TREES
-        .get_or_init(|| {
-            let temp = std::env::temp_dir();
-            remove_ended(&temp);
-            let trees = claim(&temp);
-            // libfuzzer-sys's hook aborts: remove the tree of the input
-            // whose reader panicked before it runs.
-            let previous = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                let _ = CURRENT.try_with(|current| {
-                    if let Some(tree) = current
-                        .try_borrow()
-                        .ok()
-                        .as_deref()
-                        .and_then(Option::as_ref)
-                    {
-                        let _ = std::fs::remove_dir_all(tree);
-                    }
-                });
-                previous(info);
-            }));
-            // SAFETY: `atexit` only records a function, which takes no
-            // arguments and touches nothing but this module's directory.
-            unsafe { libc::atexit(remove_at_exit) };
-            trees
-        })
-        .path
-}
-
-/// Open a directory itself, never what a link of that name points to.
-fn open_directory(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)
-}
-
-/// Remove the directories of trees below `temp` whose processes have
-/// ended: a running process holds the lock on its own.
-fn remove_ended(temp: &Path) {
-    let Ok(entries) = std::fs::read_dir(temp) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_name().as_bytes().starts_with(TREES.as_bytes()) {
-            continue;
-        }
-        let Ok(directory) = open_directory(&entry.path()) else {
-            continue;
-        };
-        if directory.try_lock().is_ok() {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-/// Make and lock this process's directory below `temp`. Another process's
-/// [`remove_ended`] may take the lock of a directory made a moment ago and
-/// remove it; then the next name is tried.
-fn claim(temp: &Path) -> Trees {
-    for attempt in 0..64 {
-        let nanoseconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let path = temp.join(format!(
-            "{TREES}{}-{nanoseconds}-{attempt}",
-            std::process::id()
-        ));
-        match DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => panic!("cannot make {}: {error}", path.display()),
-        }
-        let Ok(lock) = open_directory(&path) else {
-            continue;
-        };
-        if lock.try_lock().is_err() {
-            continue;
-        }
-        // Still the directory just made, not removed before the lock.
-        if let (Ok(named), Ok(held)) = (std::fs::symlink_metadata(&path), lock.metadata()) {
-            if (named.dev(), named.ino()) == (held.dev(), held.ino()) {
-                return Trees { path, _lock: lock };
-            }
-        }
-    }
-    panic!(
-        "no directory of this process's own below {}",
-        temp.display()
-    );
-}
-
-extern "C" fn remove_at_exit() {
-    if let Some(trees) = PROCESS_TREES.get() {
-        let _ = std::fs::remove_dir_all(&trees.path);
-    }
-}
-
 /// A path of the tree, if `bytes` is one.
 fn tree_path(bytes: &[u8]) -> Option<&Path> {
     let components: Vec<&[u8]> = bytes.split(|byte| *byte == b'/').collect();
@@ -469,19 +358,12 @@ fn build(root: &Path, spec: &[u8]) {
     }
 }
 
-/// Build the tree in `data`, run the reader its first byte selects over it
-/// and its mount table, and return whether the reader accepted what it
+/// Build the tree in `data` below `root`, an empty directory the harness
+/// made for this input, run the reader its first byte selects over it and
+/// its mount table, and return whether the reader accepted what it
 /// observed. Panics where an accepted observation contradicts itself or
 /// what a later reader of the same state must accept.
-pub fn sysfs(data: &[u8]) -> bool {
-    sysfs_with(data, read)
-}
-
-/// [`sysfs`] with the reader `read` (the selector modulo 8, the mount
-/// table and the tree): the harness's tests read a tree with one that fails
-/// an assertion, as a crashing input's reader does.
-#[doc(hidden)]
-pub fn sysfs_with(data: &[u8], read: impl FnOnce(u8, &[u8], &Path) -> bool) -> bool {
+pub fn sysfs(data: &[u8], root: &Path) -> bool {
     let Some((&selector, rest)) = data.split_first() else {
         return false;
     };
@@ -489,32 +371,8 @@ pub fn sysfs_with(data: &[u8], read: impl FnOnce(u8, &[u8], &Path) -> bool) -> b
         Some(at) => (&rest[..at], &rest[at + 1..]),
         None => (rest, &[][..]),
     };
-    let tree = Tree::new();
-    build(&tree.0, spec);
-    read(selector % 8, mounts, &tree.0)
-}
-
-/// The tree of one input, removed when the reader is done with it, also
-/// when one of the target's assertions fails.
-struct Tree(PathBuf);
-
-impl Tree {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = trees().join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-        if let Err(error) = std::fs::create_dir(&path) {
-            panic!("cannot make the tree {}: {error}", path.display());
-        }
-        CURRENT.with(|current| *current.borrow_mut() = Some(path.clone()));
-        Self(path)
-    }
-}
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        let _ = CURRENT.try_with(|current| current.borrow_mut().take());
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    build(root, spec);
+    read(selector % 8, mounts, root)
 }
 
 fn read(reader: u8, mounts: &[u8], sysfs: &Path) -> bool {
@@ -1034,6 +892,26 @@ fn connected() -> String {
         .collect()
 }
 
+/// The device, connected, with `count` partitions one after another and
+/// nothing above them.
+fn partitioned(count: u64) -> String {
+    let size = (SECTORS - PARTITION_START) / count;
+    let mut tree = format!(
+        "devices/nbd3/dev=43:48\ndevices/nbd3/size={SECTORS}\ndevices/nbd3/holders/\n\
+         nbd3>devices/nbd3\n"
+    );
+    for index in 1..=count {
+        let partition = format!("devices/nbd3/nbd3p{index}");
+        tree.push_str(&format!(
+            "{partition}/dev=43:{}\n{partition}/size={size}\n{partition}/start={}\n\
+             {partition}/partition={index}\n{partition}/holders/\nnbd3p{index}>{partition}\n",
+            48 + index,
+            PARTITION_START + (index - 1) * size
+        ));
+    }
+    tree
+}
+
 /// The mount table with the attachment's LV mounted at its mountpoint.
 fn mounted(options: &str) -> String {
     format!(
@@ -1195,6 +1073,19 @@ pub fn sysfs_seeds() -> Vec<(String, Vec<u8>)> {
         ),
     );
     add(
+        "refused-capture-holders-beyond-the-bound",
+        tree(
+            CAPTURE,
+            ROOT_ONLY,
+            &activated.replace(
+                "devices/nbd3/holders/\n",
+                &(1..=66)
+                    .map(|index| format!("devices/nbd3/holders/dm-{index}=\n"))
+                    .collect::<String>(),
+            ),
+        ),
+    );
+    add(
         "refused-capture-not-activated",
         tree(CAPTURE, ROOT_ONLY, &connected),
     );
@@ -1244,6 +1135,10 @@ pub fn sysfs_seeds() -> Vec<(String, Vec<u8>)> {
             ROOT_ONLY,
             "devices/nbd3/dev=43:48\ndevices/nbd3/size=2097152\ndevices/nbd3/holders/\nnbd3>devices/nbd3\n",
         ),
+    );
+    add(
+        "valid-preflight-fifteen-partitions",
+        tree(PREFLIGHT, ROOT_ONLY, &partitioned(15)),
     );
     add(
         "refused-preflight-holder",

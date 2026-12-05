@@ -545,39 +545,75 @@ impl Rpc for Client {
     }
 }
 
-/// Serialize state transactions under the store's exclusive process lease.
-/// Parsing precedes the lock; poison makes all subsequent calls fail closed.
-pub fn state_handler(store: StateStore) -> Arc<Handler> {
-    let handler = record_handler(store);
+/// A store a witness server serves: the shared state machine
+/// (`maki_backing::remote_witness`) applied to one durable copy of the
+/// authority's state. A frontend serves any of them through the same
+/// handler ([`record_handler`], [`state_handler`]).
+pub trait Authority: Send + Sync + 'static {
+    /// Apply one operation for the role the client's certificate maps to.
+    ///
+    /// `deadline` is the connection's: an answer produced after it is never
+    /// sent, so an implementation stops its work by it and never applies an
+    /// operation once it has passed.
+    fn handle_by(&self, role: Role, request: &Request, deadline: Instant) -> io::Result<Record>;
+}
+
+/// A local state directory ([`StateStore`]) served by this process.
+///
+/// Operations are serialized under one lock, held while the store's
+/// exclusive process lease covers its directory. Poison makes all
+/// subsequent calls fail closed, and it is logged once.
+pub struct LocalAuthority {
+    store: Mutex<StateStore>,
+    reported: AtomicBool,
+}
+
+impl From<StateStore> for LocalAuthority {
+    fn from(store: StateStore) -> Self {
+        Self {
+            store: Mutex::new(store),
+            reported: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Authority for LocalAuthority {
+    /// The wait for the store's lock has no deadline (a blocked filesystem
+    /// operation cannot be cancelled), but an operation whose connection
+    /// deadline passed meanwhile is not applied: its answer would never be
+    /// sent.
+    fn handle_by(&self, role: Role, request: &Request, deadline: Instant) -> io::Result<Record> {
+        let mut store = self.store.lock().map_err(|_| {
+            let error = io::Error::other("witness store poisoned");
+            report_poisoned(&self.reported, &error);
+            error
+        })?;
+        remaining(deadline)?;
+        let result = store.handle(role, request);
+        if let Err(error) = &result {
+            if store.is_poisoned() {
+                report_poisoned(&self.reported, error);
+            }
+        }
+        result
+    }
+}
+
+/// [`record_handler`] with the record converted to a JSON value.
+pub fn state_handler(authority: impl Authority) -> Arc<Handler> {
+    let handler = record_handler(authority);
     Arc::new(move |role, bytes, deadline| {
         serde_json::to_value(handler(role, bytes, deadline)?)
             .map_err(|_| invalid_data("invalid witness state"))
     })
 }
 
-/// Return native records for direct serialization by the server.
-///
-/// The wait for the store's lock has no deadline (a blocked filesystem
-/// operation cannot be cancelled), but an operation whose connection
-/// deadline passed meanwhile is not applied: its answer would never be sent.
-pub fn record_handler(store: StateStore) -> Arc<Handler<Record>> {
-    let store = Mutex::new(store);
-    let reported = AtomicBool::new(false);
+/// Return native records for direct serialization by the server. Parsing
+/// the operation precedes the authority's work.
+pub fn record_handler(authority: impl Authority) -> Arc<Handler<Record>> {
     Arc::new(move |role, request, deadline| {
         let request = operation(request)?;
-        let mut store = store.lock().map_err(|_| {
-            let error = io::Error::other("witness store poisoned");
-            report_poisoned(&reported, &error);
-            error
-        })?;
-        remaining(deadline)?;
-        let result = store.handle(role, &request);
-        if let Err(error) = &result {
-            if store.is_poisoned() {
-                report_poisoned(&reported, error);
-            }
-        }
-        result
+        authority.handle_by(role, &request, deadline)
     })
 }
 
@@ -1221,6 +1257,8 @@ impl Server {
     /// both final, and one of another version receives an answer in a
     /// version it does not read. A frame that names no id cannot be answered
     /// and closes the connection.
+    ///
+    /// The answer is [`answer_request`]'s, which the fuzz harness calls too.
     fn respond<R: Serialize>(
         &self,
         mut tls: ServerStream,
@@ -1234,44 +1272,12 @@ impl Server {
             error
         };
         let frame = read_frame(&mut tls).map_err(failed)?;
-        let (id, response, error, result) = match parse_request(&frame) {
-            Ok(request) => {
-                remaining(deadline).map_err(failed)?;
-                let operation = request.request.get().as_bytes();
-                let outcome = match role {
-                    Some(role) => handler(role, operation, deadline),
-                    None => Err(unlisted()),
-                };
-                let result = role.map(|_| ()).ok_or_else(unlisted);
-                match outcome {
-                    Ok(response) => (request.id, Some(response), None, result),
-                    Err(error) => {
-                        log_refusal(&tls, role, operation, &error);
-                        (request.id, None, Some(wire_error(&error)), result)
-                    }
-                }
-            }
-            Err(refused) => {
-                let Some(id) = refused_envelope_id(&frame) else {
-                    return Err(failed(refused));
-                };
-                let refused = if role.is_some() { refused } else { unlisted() };
-                log_refusal(&tls, role, b"", &refused);
-                let error = wire_error(&refused);
-                (id, None, Some(error), Err(refused))
-            }
-        };
-        remaining(deadline).map_err(failed)?;
-        let bytes = serialize_frame(&WireResponse {
-            version: WIRE_VERSION,
-            id,
-            response,
-            error,
+        let answered = answer_request(&frame, role, deadline, handler, |operation, error| {
+            log_refusal(&tls, role, operation, error)
         })
-        .map_err(|_| invalid_data("witness response serialization failed"))
         .map_err(failed)?;
-        write_frame(&mut tls, bytes.expose()).map_err(failed)?;
-        result
+        write_frame(&mut tls, answered.frame.expose()).map_err(failed)?;
+        answered.result()
     }
 
     /// Log a connection that ended without its answer, at most once per
@@ -1427,6 +1433,79 @@ impl Server {
     }
 }
 
+/// A server's answer to one request frame (see [`answer_request`]).
+struct Answered<R> {
+    /// The answer as it is written to the connection.
+    frame: SecretBuffer,
+    /// What the handler returned, or the refusal answered in its place.
+    outcome: io::Result<R>,
+    /// Whether the handler was called: the request was read and the
+    /// certificate has a role.
+    handled: bool,
+}
+
+impl<R> Answered<R> {
+    /// What [`Server::respond`] returns: success once the handler was
+    /// called, whatever it answered, and otherwise the refusal.
+    fn result(self) -> io::Result<()> {
+        match self.outcome {
+            Ok(_) => Ok(()),
+            Err(_) if self.handled => Ok(()),
+            Err(refused) => Err(refused),
+        }
+    }
+}
+
+/// Answer the request `frame` holds, as [`Server::respond`] does, apart
+/// from the connection that carries it: `role` is what the client's
+/// certificate maps to, `refused` logs a refusal (the request's operation
+/// and the error). An error means the frame is not answered: it names no
+/// request id, or `deadline` passed before the handler was called or before
+/// its answer was serialized.
+fn answer_request<R: Serialize>(
+    frame: &SecretBuffer,
+    role: Option<Role>,
+    deadline: Instant,
+    handler: &Handler<R>,
+    refused: impl FnOnce(&[u8], &io::Error),
+) -> io::Result<Answered<R>> {
+    let (id, outcome, handled) = match parse_request(frame) {
+        Ok(request) => {
+            remaining(deadline)?;
+            let operation = request.request.get().as_bytes();
+            let outcome = match role {
+                Some(role) => handler(role, operation, deadline),
+                None => Err(unlisted()),
+            };
+            if let Err(error) = &outcome {
+                refused(operation, error);
+            }
+            (request.id, outcome, role.is_some())
+        }
+        Err(error) => {
+            let Some(id) = refused_envelope_id(frame) else {
+                return Err(error);
+            };
+            let error = if role.is_some() { error } else { unlisted() };
+            refused(b"", &error);
+            (id, Err(error), false)
+        }
+    };
+    remaining(deadline)?;
+    let frame = serialize_frame(&WireResponse {
+        version: WIRE_VERSION,
+        id,
+        response: outcome.as_ref().ok(),
+        error: outcome.as_ref().err().map(wire_error),
+    })
+    .map_err(|_| invalid_data("witness response serialization failed"))?;
+    Ok(Answered {
+        frame,
+        outcome,
+        handled,
+    })
+}
+
 /// The server's reading of a request frame: the envelope, which must be of
 /// this wire version, around the operation the handler reads.
 fn parse_request(frame: &SecretBuffer) -> io::Result<IncomingRequest<'_>> {
@@ -1574,6 +1653,15 @@ fn write_frame(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes)?;
     output.flush()
 }
+
+// The unit tests share the integration tests' credential fixture, which
+// names the crate as `maki_witness`.
+#[cfg(test)]
+extern crate self as maki_witness;
+
+#[cfg(test)]
+#[path = "../tests/support/witness_tls.rs"]
+mod witness_tls;
 
 #[cfg(test)]
 mod server_tests;

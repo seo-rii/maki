@@ -45,7 +45,7 @@ use maki_format::durable_proof::DurableProofStore;
 use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
-use maki_test_support::crash_backing::FaultOp;
+use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::{failpoints, CrashableBacking};
 
@@ -619,68 +619,78 @@ fn a_trim_in_a_pruned_segment_explains_an_older_covered_write() {
     assert_accepted(&backing, "pruned trim", &[(9, None), (20, Some(version))]);
 }
 
+/// Power-loss fates of the engine test: seed 0 loses every volatile
+/// operation, the others keep random subsets, torn.
+const ENGINE_POWER_LOSS_SEEDS: u64 = 24;
+
 /// The engine path: writes, WRITE_ZEROES and TRIM (v3), restarted with
 /// covered records in its journal, then the same after a power loss.
 #[tokio::test]
 async fn engine_writes_zeroes_and_trims_are_accepted() {
     let _serial = failpoints::test_lock();
     for discard in [false, true] {
-        // The engine binds its own key canary.
-        let backing = create_unbound(CrashableBacking::new().with_tearing(128), discard);
-        let options = || EngineOptions {
-            checkpoint: CheckpointPolicy {
-                emergency_reserve_bytes: 0,
-                ..Default::default()
-            },
-            volume: options(),
-            ..EngineOptions::default()
-        };
-        let attach = || async {
-            Engine::attach(
-                backing.process() as Arc<dyn Backing>,
-                Arc::new(FakeCryptoProvider::new(512)),
-                options(),
-            )
-            .await
-            .unwrap()
-        };
-        let block = |stamp: u8| vec![stamp; 512];
-        let engine = attach().await;
-        for unit in 0..6u64 {
-            engine
-                .write(unit * 512, &block(unit as u8 + 1), false)
+        for seed in 0..=ENGINE_POWER_LOSS_SEEDS {
+            // The engine binds its own key canary.
+            let backing = create_unbound(CrashableBacking::new().with_tearing(128), discard);
+            let options = || EngineOptions {
+                checkpoint: CheckpointPolicy {
+                    emergency_reserve_bytes: 0,
+                    ..Default::default()
+                },
+                volume: options(),
+                ..EngineOptions::default()
+            };
+            let attach = || async {
+                Engine::attach(
+                    backing.process() as Arc<dyn Backing>,
+                    Arc::new(FakeCryptoProvider::new(512)),
+                    options(),
+                )
                 .await
-                .unwrap();
-        }
-        engine.flush().await.unwrap();
-        engine.checkpoint().await.unwrap();
-        engine.write_zeroes(512, 1024, true).await.unwrap();
-        engine.write(4 * 512, &block(0x44), true).await.unwrap();
-        if discard {
-            engine.trim(0, 512, true).await.unwrap();
-        }
-        engine.checkpoint().await.unwrap();
-        engine.write(5 * 512, &block(0x55), true).await.unwrap();
-        let expected = [if discard { 0 } else { 1 }, 0, 0, 4, 0x44, 0x55];
-        engine.stop_checkpoint_worker().await;
-        drop(engine);
-
-        for power_loss in [false, true] {
-            if power_loss {
-                backing.crash(&mut StdRng::seed_from_u64(7));
-            }
-            let report = check(&backing);
-            assert!(report.ok(), "power loss {power_loss}: {:?}", report.errors);
+                .unwrap()
+            };
+            let block = |stamp: u8| vec![stamp; 512];
             let engine = attach().await;
-            for (unit, stamp) in expected.iter().enumerate() {
-                assert_eq!(
-                    engine.read(unit as u64 * 512, 512).await.unwrap(),
-                    block(*stamp),
-                    "unit {unit}"
-                );
+            for unit in 0..6u64 {
+                engine
+                    .write(unit * 512, &block(unit as u8 + 1), false)
+                    .await
+                    .unwrap();
             }
+            engine.flush().await.unwrap();
+            engine.checkpoint().await.unwrap();
+            engine.write_zeroes(512, 1024, true).await.unwrap();
+            engine.write(4 * 512, &block(0x44), true).await.unwrap();
+            if discard {
+                engine.trim(0, 512, true).await.unwrap();
+            }
+            engine.checkpoint().await.unwrap();
+            engine.write(5 * 512, &block(0x55), true).await.unwrap();
+            let expected = [if discard { 0 } else { 1 }, 0, 0, 4, 0x44, 0x55];
             engine.stop_checkpoint_worker().await;
             drop(engine);
+
+            for power_loss in [false, true] {
+                if power_loss {
+                    sweep::power_loss(&[&backing], seed);
+                }
+                let report = check(&backing);
+                assert!(
+                    report.ok(),
+                    "power loss {power_loss} (seed {seed}): {:?}",
+                    report.errors
+                );
+                let engine = attach().await;
+                for (unit, stamp) in expected.iter().enumerate() {
+                    assert_eq!(
+                        engine.read(unit as u64 * 512, 512).await.unwrap(),
+                        block(*stamp),
+                        "unit {unit}"
+                    );
+                }
+                engine.stop_checkpoint_worker().await;
+                drop(engine);
+            }
         }
     }
 }

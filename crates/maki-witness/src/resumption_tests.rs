@@ -6,8 +6,8 @@
 //! certificate past its notAfter stops authenticating at its expiry, not at
 //! the next restart of the client or the frontend.
 
-use super::server_tests::files;
 use super::*;
+use crate::witness_tls;
 use rustls::pki_types::UnixTime;
 use rustls::time_provider::TimeProvider;
 use std::sync::atomic::AtomicU64;
@@ -59,8 +59,10 @@ impl Witness {
         let dir = tempfile::tempdir().unwrap();
         let server_cert = certificate("localhost", server_expires);
         let client_cert = certificate("alice", client_expires);
-        let server_tls = files(dir.path(), "server", &server_cert, &client_cert.cert.pem());
-        let client_tls = files(dir.path(), "client", &client_cert, &server_cert.cert.pem());
+        let server_tls =
+            witness_tls::write(dir.path(), "server", &server_cert, &client_cert.cert.pem());
+        let client_tls =
+            witness_tls::write(dir.path(), "client", &client_cert, &server_cert.cert.pem());
         let time = Arc::new(ManualTime(AtomicU64::new(EXPIRY - 60)));
         let server = Arc::new(
             Server::with_time(

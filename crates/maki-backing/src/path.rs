@@ -45,6 +45,14 @@ pub fn parent(path: &str) -> &str {
     }
 }
 
+/// Final component of a relative path.
+pub fn file_name(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(i) => &path[i + 1..],
+        None => path,
+    }
+}
+
 /// The POSIX lookup rule of an in-memory namespace: `dir` ("" = root) and
 /// each of its ancestors must be a directory. A prefix that names a file is
 /// `NotADirectory`, a missing one `NotFound`; both name the prefix.
@@ -108,10 +116,11 @@ mod tests {
     }
 
     #[test]
-    fn parent_of_nested_and_top_level_paths() {
+    fn parent_and_name() {
         assert_eq!(parent("journal/seg-1"), "journal");
         assert_eq!(parent("data/shard-0000/x"), "data/shard-0000");
         assert_eq!(parent("volume.lock"), "");
+        assert_eq!(file_name("journal/seg-1"), "seg-1");
     }
 
     #[test]

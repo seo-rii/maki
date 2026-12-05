@@ -1202,8 +1202,12 @@ fn http_request_mapping_errors_and_duplicate_keys_erase_owned_key_storage() {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn f02_http_echo_response_is_erased_before_rejection() {
+/// One raw encryption of a `PAYLOAD_LEN`-byte FILL unit against a loopback
+/// server that answers with `response`, observing only the provider's
+/// allocations of exactly `PAYLOAD_LEN` bytes on this (the runtime's) thread.
+async fn inspect_raw_exchange(
+    response: Vec<u8>,
+) -> (Result<(), maki_crypto::CryptoError>, Inspection) {
     use maki_crypto::checked::CheckedProvider;
     use maki_crypto::{CryptoProvider, PlaintextUnit};
     use std::io::{Read, Write};
@@ -1228,12 +1232,7 @@ async fn f02_http_echo_response_is_erased_before_rejection() {
                 }
             }
         }
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Length: {PAYLOAD_LEN}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        socket.write_all(&[FILL; PAYLOAD_LEN]).unwrap();
+        socket.write_all(&response).unwrap();
     });
     let op = test_op(BodySpec::Raw);
     let mut provider = test_provider(&op);
@@ -1249,15 +1248,50 @@ async fn f02_http_echo_response_is_erased_before_rejection() {
     }];
     let context = test_context();
     begin_inspection_for_size(PAYLOAD_LEN);
-    let result = checked.encrypt_batch(&context, &input).await;
-    let rejected = matches!(result, Err(maki_crypto::CryptoError::Contract(_)));
-    drop(result);
+    let result = checked.encrypt_batch(&context, &input).await.map(drop);
     let inspection = finish_inspection();
     server.join().unwrap();
-    assert!(rejected, "an HTTP plaintext echo was accepted");
+    (result, inspection)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn f02_http_echo_response_is_erased_before_rejection() {
+    // The echoed body is `PAYLOAD_LEN` bytes of the unit's own plaintext.
+    let mut echo =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {PAYLOAD_LEN}\r\nConnection: close\r\n\r\n")
+            .into_bytes();
+    echo.extend_from_slice(&[FILL; PAYLOAD_LEN]);
+    // The request body is a `PAYLOAD_LEN`-byte owner of its own, erased when
+    // hyper drops it. A refusal without a body allocates no response owner,
+    // so it counts the request's owners alone: the echo must add at least
+    // one erased owner of the selected size, or the response has left the
+    // observer's view and the zero count of unerased frees proves nothing
+    // about it.
+    let refusal =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (refused, request_only) = inspect_raw_exchange(refusal.to_vec()).await;
     assert!(
-        inspection.zeroized > 0,
-        "no provider allocation was observed"
+        matches!(refused, Err(maki_crypto::CryptoError::Retryable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        request_only.plaintext_deallocations, 0,
+        "request plaintext reached allocator without erasure: {request_only:?}"
+    );
+    assert!(
+        request_only.zeroized > 0,
+        "the request body's owner was not observed: {request_only:?}"
+    );
+
+    let (result, inspection) = inspect_raw_exchange(echo).await;
+    assert!(
+        matches!(result, Err(maki_crypto::CryptoError::Contract(_))),
+        "an HTTP plaintext echo was accepted: {result:?}"
+    );
+    assert!(
+        inspection.zeroized > request_only.zeroized,
+        "the echoed response's owner was not observed: {inspection:?} \
+         (request alone: {request_only:?})"
     );
     assert_eq!(
         inspection.plaintext_deallocations, 0,

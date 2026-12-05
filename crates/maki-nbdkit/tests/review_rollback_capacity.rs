@@ -1,6 +1,9 @@
 //! BUG-061: an existing outer COW capacity is immutable configuration geometry.
 #![cfg(target_os = "linux")]
 
+#[path = "../../maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
@@ -14,7 +17,7 @@ use maki_nbdkit::daemon::{
     attach_from_config, build_backing, build_backing_to_read, create_volume_from_config_str,
     parse_and_validate, DaemonError,
 };
-use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions, TlsFiles};
+use maki_witness::{certificate_fingerprint, Principal, Role, Server, ServerOptions};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -232,19 +235,6 @@ fn removing_rollback_configuration_still_refuses_raw_fallback() {
     build_backing(&fixture.config).unwrap();
 }
 
-fn tls_files(root: &Path, name: &str, key: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let files = TlsFiles {
-        ca_file: root.join(format!("{name}.ca.pem")),
-        cert_file: root.join(format!("{name}.cert.pem")),
-        key_file: root.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&files.ca_file, ca).unwrap();
-    std::fs::write(&files.cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&files.key_file, key.key_pair.serialize_pem()).unwrap();
-    std::fs::set_permissions(&files.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    files
-}
-
 struct Service {
     address: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -276,8 +266,10 @@ impl Remote {
         let key = write_key(directory.path());
         let server_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
-        let server_files = tls_files(tls.path(), "server", &server_key, &writer_key.cert.pem());
-        let writer_files = tls_files(tls.path(), "writer", &writer_key, &server_key.cert.pem());
+        let server_files =
+            witness_tls::write(tls.path(), "server", &server_key, &writer_key.cert.pem());
+        let writer_files =
+            witness_tls::write(tls.path(), "writer", &writer_key, &server_key.cert.pem());
         let server = Server::new(ServerOptions {
             tls: server_files,
             principals: vec![Principal {

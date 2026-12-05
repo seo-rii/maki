@@ -31,4 +31,13 @@ maki-crypto-websocket = { workspace = true, features = ["fuzzing"] }
 maki-format = { workspace = true, features = ["reference-scanner"] }
 maki-privileged = { workspace = true, features = ["fuzzing"] }
 maki-witness = { workspace = true, features = ["fuzzing"] }
+# The oracle of the JSON targets: which documents serde_json's `Value`
+# reads otherwise (`raw_value`).
+serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The directories of `helper_sysfs`'s trees (`src/sysfs_trees.rs`): opened
+# without following a link, and removed at exit.
+libc = "0.2"

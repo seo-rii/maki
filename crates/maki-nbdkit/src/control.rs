@@ -240,6 +240,14 @@ impl ControlBackend for EngineControlBackend {
             "backing_free_space_error": stats.backing_free_space_error,
             "checkpoints_total": stats.checkpoints_total,
             "checkpoint_failures_total": stats.checkpoint_failures_total,
+            // Physical release of discarded slots (space hints: none of
+            // these makes the volume degraded).
+            "reclamation": {
+                "pending": stats.reclamation_pending,
+                "deferred": stats.reclamation_deferred,
+                "failures_total": stats.reclamation_failures_total,
+                "hole_punch_unsupported": stats.hole_punch_unsupported,
+            },
             // Panics caught at the plugin's boundaries (engine calls, nbdkit
             // callbacks): each failed one request or callback with EIO.
             "panics_caught_total": crate::panic_report::caught_total(),
@@ -325,6 +333,10 @@ impl ControlBackend for EngineControlBackend {
             "maki_write_refusals_overlay_limit_total": stats.write_refusals_overlay_limit_total,
             "maki_inline_reclaims_total": stats.inline_reclaims_total,
             "maki_reclaim_queue_waits_total": stats.reclaim_queue_waits_total,
+            "maki_reclamation_pending": u8::from(stats.reclamation_pending),
+            "maki_reclamation_deferred": u8::from(stats.reclamation_deferred),
+            "maki_reclamation_failures_total": stats.reclamation_failures_total,
+            "maki_hole_punch_unsupported": u8::from(stats.hole_punch_unsupported),
             "maki_backing_free_bytes": stats.backing_free_bytes,
             "maki_overlay_units": stats.overlay_units,
             "maki_overlay_bytes": stats.overlay_bytes,

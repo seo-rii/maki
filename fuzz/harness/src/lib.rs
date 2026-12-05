@@ -19,7 +19,11 @@
 pub mod journal;
 #[cfg(target_os = "linux")]
 mod nbd;
+mod raw_value;
 pub mod seeds;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod sysfs_trees;
 
 #[cfg(target_os = "linux")]
 pub use nbd::{helper_reports, helper_sysfs, nbd_handshake, nbd_netlink};
@@ -398,7 +402,7 @@ pub fn witness_etcd(data: &[u8]) -> bool {
 /// the input). The selective JSON parser must agree with serde_json. An
 /// input is accepted when the provider accepts the response.
 pub fn http_response(data: &[u8]) -> bool {
-    maki_crypto_http::fuzzing::response(data)
+    maki_crypto_http::fuzzing::response(data, raw_value::reads_raw_value)
 }
 
 /// The WebSocket provider's reading of a message and of the response it
@@ -407,7 +411,7 @@ pub fn http_response(data: &[u8]) -> bool {
 /// accepted when the provider accepts the response as the request's
 /// results.
 pub fn websocket_response(data: &[u8]) -> bool {
-    maki_crypto_websocket::fuzzing::message(data)
+    maki_crypto_websocket::fuzzing::message(data, raw_value::reads_raw_value)
 }
 
 /// The WebSocket provider's reading of a connection's bytes: the vendored

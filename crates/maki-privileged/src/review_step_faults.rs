@@ -8,7 +8,8 @@
 //! and the helper itself can die at any point (a start timeout, the OOM
 //! killer). After each fault the sweeps follow the packaged lifecycle and
 //! require it to converge: nothing live, no record, and a fresh attach that
-//! succeeds.
+//! succeeds. The rollback of an attach a fault refused is faulted a second
+//! time, and each write of the trusted record can fail as well.
 //!
 //! The model is one volume with one linear LV on `/dev/nbd3`, or on a second
 //! device, `/dev/nbd4`, where a sweep adds one. It knows what the helper's
@@ -54,6 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{parse, AttachOverrides};
 use crate::plan::{plan_attach, plan_detach, AttachRequest};
+use crate::state::WriteFault;
 
 const VOLUME_UUID: &str = "0f7c2b1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c";
 const VG_UUID: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
@@ -314,7 +316,9 @@ struct World {
     kernel: RefCell<Kernel>,
     commands: Cell<usize>,
     observations: Cell<usize>,
-    fault: Option<Fault>,
+    /// The faults of the running verb, each at its own command or
+    /// observation.
+    faults: Vec<Fault>,
     /// `c<n>:<command>` and `o<n>:<observation>` in the order they ran.
     trace: RefCell<Vec<String>>,
     /// How a `--select vg_uuid=` command answers when LVM cannot read the PV:
@@ -338,6 +342,8 @@ struct World {
     sleeps: Vec<Duration>,
     /// A command the runner gave up on that has not ended yet.
     late: RefCell<Option<Late>>,
+    /// An operator removed the unused mapping by hand.
+    removed_by_hand: Cell<bool>,
 }
 
 impl World {
@@ -371,7 +377,7 @@ impl World {
             }),
             commands: Cell::new(0),
             observations: Cell::new(0),
-            fault: None,
+            faults: Vec::new(),
             trace: RefCell::new(Vec::new()),
             lvm_select_matches_nothing: false,
             schedule: Schedule::default(),
@@ -383,6 +389,7 @@ impl World {
             slept: Duration::ZERO,
             sleeps: Vec::new(),
             late: RefCell::new(None),
+            removed_by_hand: Cell::new(false),
         };
         world.publish();
         world
@@ -412,6 +419,13 @@ impl World {
         }) {
             kernel.connection = None;
         }
+        // The mapping holds the NBD device open, and with it the connection:
+        // a mapping over a device without one does not exist on Linux, and
+        // the tree below publishes a mapping only under its connection.
+        assert!(
+            !kernel.mapped || kernel.connection.is_some(),
+            "the model holds a mapping over a device without a connection"
+        );
         let _ = std::fs::remove_dir_all(&self.sysfs);
         let mut devices = vec![3];
         if self.second_device.get() {
@@ -478,6 +492,19 @@ impl World {
         self.kernel.borrow_mut().daemon_running = true;
     }
 
+    /// The operator's `NBD_CMD_DISCONNECT` of the volume's connection, as
+    /// the privileged runner's `kernel-disconnect`: the connection stays
+    /// shown while anything holds the device open.
+    fn disconnect_by_hand(&self) {
+        {
+            let mut kernel = self.kernel.borrow_mut();
+            let connection = kernel.connection.as_mut().expect("a connection");
+            connection.served = false;
+            connection.disconnecting = true;
+        }
+        self.publish();
+    }
+
     /// The operator's `dmsetup remove` of the unused mapping.
     fn remove_unused_mapping_by_hand(&self) {
         {
@@ -485,6 +512,7 @@ impl World {
             assert!(kernel.mapped && !kernel.mounted, "the mapping is in use");
             kernel.mapped = false;
         }
+        self.removed_by_hand.set(true);
         self.publish();
     }
 
@@ -501,17 +529,17 @@ impl World {
         let at = self.observations.get() + 1;
         self.observations.set(at);
         self.trace.borrow_mut().push(format!("o{at}:{name}"));
-        match self.fault {
-            Some(Fault::Observation {
+        let fault = self.faults.iter().find_map(|fault| match *fault {
+            Fault::Observation {
                 at: faulted,
                 helper_dies,
-            }) if faulted == at => {
-                if helper_dies {
-                    panic!("{HELPER_DIED} at observation {name}");
-                }
-                Err(io::Error::other("simulated unreadable observation"))
-            }
-            _ => Ok(()),
+            } if faulted == at => Some(helper_dies),
+            _ => None,
+        });
+        match fault {
+            Some(true) => panic!("{HELPER_DIED} at observation {name}"),
+            Some(false) => Err(io::Error::other("simulated unreadable observation")),
+            None => Ok(()),
         }
     }
 
@@ -574,14 +602,14 @@ impl World {
                 late.command
             )));
         }
-        let fault = match self.fault {
-            Some(Fault::Command {
+        let fault = self.faults.iter().find_map(|fault| match *fault {
+            Fault::Command {
                 at: faulted,
                 end,
                 took_effect,
-            }) if faulted == at => Some((end, took_effect)),
+            } if faulted == at => Some((end, took_effect)),
             _ => None,
-        };
+        });
         if let Some((end @ End::StillRunning { lands_before }, _)) = fault {
             // The command's effect is decided now, against the state it
             // started on, and lands when it ends.
@@ -1045,12 +1073,18 @@ impl Case {
 
     /// One helper invocation with events at chosen commands.
     fn run_scheduled(&mut self, fault: Option<Fault>, schedule: Schedule, verb: Verb) -> Outcome {
+        self.run_faulted(fault.into_iter().collect(), schedule, verb)
+    }
+
+    /// One helper invocation with any number of faults, each at its own
+    /// command or observation.
+    fn run_faulted(&mut self, faults: Vec<Fault>, schedule: Schedule, verb: Verb) -> Outcome {
         self.world.schedule = schedule;
         self.world.commands.set(0);
         self.world.observations.set(0);
         self.world.trace.borrow_mut().clear();
         self.world.sleeps.clear();
-        self.world.fault = fault;
+        self.world.faults = faults;
         let (world, state) = (&mut self.world, &self.state);
         let attach = plan_attach(&self.request);
         let detach = plan_detach(&self.request);
@@ -1065,7 +1099,7 @@ impl Case {
                 finish_interrupted_activation_with(&detach, state, world).map(drop)
             }
         }));
-        self.world.fault = None;
+        self.world.faults.clear();
         self.world.schedule = Schedule::default();
         // A command the helper gave up on ends after the helper did, before
         // anything else runs.
@@ -1292,6 +1326,103 @@ fn a_failed_attach_start_converges_through_the_packaged_recovery() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// A failed attach step starts the rollback late: the step's command can
+/// have run into its deadline, and systemd's start timeout can then kill the
+/// helper inside the rollback, or another of its commands time out. Every
+/// command and observation the rollback adds after each refused single
+/// fault is faulted a second time, and the packaged recovery must converge
+/// from whatever that leaves.
+#[test]
+fn a_fault_inside_an_attach_rollback_converges_through_the_packaged_recovery() {
+    let mut baseline = Case::new();
+    assert_eq!(baseline.run(None, Verb::Attach), Outcome::Done);
+    let (commands, observations) = baseline.points();
+    let mut problems = Vec::new();
+    let mut second_faulted = BTreeSet::new();
+    for lvm_select_matches_nothing in [false, true] {
+        for first in faults(commands, observations) {
+            let mut probe = Case::new();
+            probe.world.lvm_select_matches_nothing = lvm_select_matches_nothing;
+            if !matches!(probe.run(Some(first), Verb::Attach), Outcome::Refused(_)) {
+                continue;
+            }
+            // What ran after the first fault is the rollback's.
+            let trace = probe.world.trace.borrow().clone();
+            let faulted = match first {
+                Fault::Command { at, .. } => format!("c{at}:"),
+                Fault::Observation { at, .. } => format!("o{at}:"),
+            };
+            let start = trace
+                .iter()
+                .position(|entry| entry.starts_with(&faulted))
+                .unwrap_or_else(|| panic!("{first:?} never ran: {trace:?}"));
+            for entry in &trace[start + 1..] {
+                let (point, name) = entry.split_once(':').unwrap();
+                let at: usize = point[1..].parse().unwrap();
+                let seconds: Vec<Fault> = if point.starts_with('c') {
+                    [End::TimedOut, End::HelperDies]
+                        .into_iter()
+                        .flat_map(|end| {
+                            [false, true].map(|took_effect| Fault::Command {
+                                at,
+                                end,
+                                took_effect,
+                            })
+                        })
+                        .collect()
+                } else {
+                    [false, true]
+                        .map(|helper_dies| Fault::Observation { at, helper_dies })
+                        .to_vec()
+                };
+                second_faulted.insert(name.to_string());
+                for second in seconds {
+                    let mut case = Case::new();
+                    case.world.lvm_select_matches_nothing = lvm_select_matches_nothing;
+                    let outcome =
+                        case.run_faulted(vec![first, second], Schedule::default(), Verb::Attach);
+                    let context = format!(
+                        "select matches nothing = {lvm_select_matches_nothing}, {first:?} then {second:?} at {name} -> {outcome:?}"
+                    );
+                    if outcome == Outcome::Done {
+                        problems.push(format!("{context}: a refused attach succeeded"));
+                        continue;
+                    }
+                    // A rollback that reports no failed step must leave
+                    // nothing live, as in the single-fault sweep. Its record
+                    // stays when the last look at the backend fails, and
+                    // the packaged recovery below retires it.
+                    if let Outcome::Refused(text) = &outcome {
+                        if text.contains("rolled back")
+                            && !text.contains("the rollback stopped")
+                            && case.live() != (false, false, false)
+                        {
+                            problems.push(format!(
+                                "{context}: a complete rollback left {:?}",
+                                case.live()
+                            ));
+                        }
+                    }
+                    if let Err(problem) = case
+                        .record_covers_live_state()
+                        .and_then(|()| case.packaged_failed_start_recovery())
+                    {
+                        problems.push(format!("{context}: {problem}"));
+                    }
+                }
+            }
+        }
+    }
+    // The sweep reaches each layer the rollback removes.
+    for command in ["umount", "vgchange-deactivate-scoped", "nbd-disconnect"] {
+        assert!(
+            second_faulted.contains(command),
+            "no rollback ran {command}: {second_faulted:?}"
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 #[test]
 fn a_faulted_teardown_converges_when_cleanup_is_retried() {
     let mut problems = Vec::new();
@@ -1378,23 +1509,45 @@ fn the_failed_start_hook_touches_only_an_interrupted_activation() {
     assert_eq!(attached.run(None, Verb::FailedStartHook), Outcome::Done);
     assert!(attached.commands_run().is_empty() && attached.fully_attached());
 
-    // An intent whose connection is gone or replaced is not the hook's
-    // either: recovery retires the first, and nothing may touch the second.
-    for foreign in [false, true] {
-        let mut case = interrupted_activation(false);
-        let record = case.record().unwrap();
-        case.world.kernel.borrow_mut().connection = foreign.then(|| Connection {
-            device: DEVICE.into(),
-            backend: "maki-ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
-            served: true,
-            disconnecting: false,
-        });
-        case.world.publish();
-        assert_eq!(case.run(None, Verb::FailedStartHook), Outcome::Done);
-        assert!(case.commands_run().is_empty(), "foreign = {foreign}");
-        assert_eq!(case.record(), Some(record));
-        assert!(case.live().1, "the mapping was removed");
-    }
+    // An intent whose connection was replaced is not the hook's: nothing
+    // may touch the mapping, which the observers see under the foreign
+    // connection.
+    let mut case = interrupted_activation(false);
+    let record = case.record().unwrap();
+    case.world.kernel.borrow_mut().connection = Some(Connection {
+        device: DEVICE.into(),
+        backend: "maki-ffffffff-ffff-4fff-8fff-ffffffffffff".into(),
+        served: true,
+        disconnecting: false,
+    });
+    case.world.publish();
+    let sysfs = case.world.sysfs.clone();
+    assert!(sysfs.join("dm-0/slaves/nbd3").exists() && sysfs.join("nbd3/holders/dm-0").exists());
+    assert_eq!(case.run(None, Verb::FailedStartHook), Outcome::Done);
+    assert!(case.commands_run().is_empty());
+    assert_eq!(case.record(), Some(record));
+    assert!(
+        sysfs.join("dm-0/slaves/nbd3").exists(),
+        "the mapping was removed"
+    );
+
+    // Nor is one whose connection is gone. The mapping holds the device
+    // open and with it the connection, so the connection goes only once an
+    // operator has disconnected the device and removed the mapping by hand;
+    // recovery then retires the record.
+    let mut case = interrupted_activation(false);
+    let record = case.record().unwrap();
+    case.world.disconnect_by_hand();
+    assert_eq!(case.live(), (true, true, false));
+    case.world.remove_unused_mapping_by_hand();
+    let sysfs = case.world.sysfs.clone();
+    assert!(!sysfs.join("dm-0").exists() && !sysfs.join("nbd3/backend").exists());
+    assert_eq!(case.run(None, Verb::FailedStartHook), Outcome::Done);
+    assert!(case.commands_run().is_empty());
+    assert_eq!(case.record(), Some(record));
+    assert_eq!(case.run(None, Verb::Cleanup), Outcome::Done);
+    assert!(case.commands_run().is_empty(), "{:?}", case.commands_run());
+    assert!(case.clean());
 }
 
 /// Whatever goes wrong inside the hook's rollback, the coordinator that
@@ -2103,6 +2256,75 @@ fn the_failed_start_hook_waits_for_an_opener_after_its_disconnect() {
         assert!(case.lingering() && case.record().is_some(), "{context}");
         case.checks().unwrap();
     }
+}
+
+/// The attach writes its trusted record before it connects, with the
+/// activation intent, with the mapping proof and, past a device that stays
+/// busy, for the device it moves to. Each write can fail on `/run` (ENOSPC,
+/// EDQUOT, EIO): before its temporary file exists, which keeps the record
+/// before it, or after its rename, when only the directory sync failed and
+/// the new record is the one on disk while the helper takes the write as
+/// failed. Either way the attach is refused, everything live stays named by
+/// the record on disk, and the packaged recovery converges.
+#[test]
+fn a_failed_record_write_during_an_attach_converges_through_the_packaged_recovery() {
+    let plain = Case::new;
+    let held = || {
+        let case = Case::new();
+        case.world.second_device.set(true);
+        case.world.set_opener(true);
+        case
+    };
+    let mut problems = Vec::new();
+    for (name, setup, writes) in [
+        ("plain", &plain as &dyn Fn() -> Case, 3),
+        ("past a held device", &held, 4),
+    ] {
+        let mut baseline = setup();
+        assert_eq!(baseline.run(None, Verb::Attach), Outcome::Done);
+        assert_eq!(baseline.state.writes(), writes, "{name}");
+        for at in 1..=writes {
+            for how in [WriteFault::BeforeTemporary, WriteFault::AfterRename] {
+                let mut case = setup();
+                case.state.fail_write(Some((at, how)));
+                let first = case.run(None, Verb::Attach);
+                case.state.fail_write(None);
+                let context = format!("{name}: write {at} fails {how:?} -> {first:?}");
+                let Outcome::Refused(text) = &first else {
+                    problems.push(format!("{context}: the attach was not refused"));
+                    continue;
+                };
+                if !text.contains("attach record /state/pg.nbd: ") {
+                    problems.push(format!("{context}: the refusal does not name the record"));
+                }
+                if let Err(problem) = case.checks() {
+                    problems.push(format!("{context}: {problem}"));
+                    continue;
+                }
+                if let Err(problem) = case.converge(true, 0) {
+                    problems.push(format!("{context}: {problem}"));
+                }
+                // No write leaves the one state that needs an operator.
+                if case.world.removed_by_hand.get() {
+                    problems.push(format!("{context}: the mapping was removed by hand"));
+                }
+            }
+        }
+    }
+    // The first write fails before anything is connected: nothing is left
+    // but what the refusal names.
+    let mut case = Case::new();
+    case.state
+        .fail_write(Some((1, WriteFault::BeforeTemporary)));
+    let Outcome::Refused(text) = case.run(None, Verb::Attach) else {
+        panic!("the first record write failed and the attach went on");
+    };
+    assert!(case.clean(), "{:?}", case.live());
+    assert_eq!(
+        text,
+        "attach record /state/pg.nbd: No space left on device (os error 28)"
+    );
+    report(problems);
 }
 
 /// With `/dev/nbd3` held open and `/dev/nbd4` free, an attach gives the

@@ -56,8 +56,7 @@ fn child() {
                 report(info);
                 std::process::abort();
             }));
-            let seed = seeds().remove(0);
-            maki_privileged::exec::fuzzing::sysfs_with(&seed, |_, _, sysfs| {
+            maki_fuzz_harness::sysfs_trees::in_tree(|sysfs| {
                 assert!(sysfs.is_dir(), "the reader runs on the input's tree");
                 panic!("an assertion of the target failed");
             });

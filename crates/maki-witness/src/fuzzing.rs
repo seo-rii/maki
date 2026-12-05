@@ -6,11 +6,10 @@
 //! - [`rpc`]: the bytes one RPC connection carries after TLS. A client
 //!   reads the server's answer (`read_frame`, `parse_response`, `answer`,
 //!   then `Record::validate` as `Rpc::call` does). A server reads a request
-//!   (`read_frame`, `parse_request`) and hands its operation to the file
-//!   authority's own handler (`state_handler` over a `StateStore` in memory),
-//!   or, for an envelope it refuses, reads the request id to answer
-//!   (`refused_envelope_id`); the client must then read the answer the server
-//!   writes as it was sent.
+//!   frame (`read_frame`) and answers it with `answer_request`, the function
+//!   `Server::respond` answers a connection's frame with, over the file
+//!   authority's own handler (`state_handler` over a `StateStore` in memory);
+//!   the client must then read the answer the server writes as it was sent.
 //! - [`etcd`]: the body of etcd's answer to the quorum store's range and
 //!   transaction requests (`etcd::fuzzing`, which describes the input).
 //!
@@ -32,8 +31,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    answer, operation, parse_request, parse_response, read_frame, refused_envelope_id,
-    serialize_frame, state_handler, unlisted, wire_error, write_frame, WireError, WireRequest,
+    answer, answer_request, operation, parse_request, parse_response, read_frame,
+    refused_envelope_id, serialize_frame, state_handler, write_frame, WireError, WireRequest,
     WireResponse, MAX_FRAME_BYTES, WIRE_VERSION,
 };
 
@@ -150,46 +149,28 @@ fn server(selector: u8, stream: &[u8]) -> bool {
         _ => None,
     };
     let (store, _) = authority(selector & RESTORE_CLAIMED);
-    let handler = state_handler(store);
+    let handler = state_handler(crate::LocalAuthority::from(store));
     let Some(frame) = one_frame(stream) else {
         return false;
     };
-    let (id, outcome, request) = match parse_request(&frame) {
-        Ok(parsed) => {
-            let request = parsed.request.get().as_bytes();
-            let outcome = match role {
-                Some(role) => handler(
-                    role,
-                    request,
-                    std::time::Instant::now() + std::time::Duration::from_secs(60),
-                ),
-                None => Err(unlisted()),
-            };
-            (parsed.id, outcome, Some(request))
-        }
-        // An envelope the server refuses is answered when it names its id,
-        // as `Server::respond` does.
-        Err(refused) => {
-            let Some(id) = refused_envelope_id(&frame) else {
-                return false;
-            };
-            let refused = if role.is_some() { refused } else { unlisted() };
-            (id, Err(refused), None)
-        }
+    // The server's own answer to the frame, as `Server::respond` writes it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let Ok(answered) = answer_request(&frame, role, deadline, handler.as_ref(), |_, _| {}) else {
+        // Only a refused envelope that names no request id goes unanswered.
+        assert!(
+            parse_request(&frame).is_err() && refused_envelope_id(&frame).is_none(),
+            "the server did not answer a frame that names its request"
+        );
+        return false;
     };
-    let (response, error) = match &outcome {
-        Ok(response) => (Some(response.clone()), None),
-        Err(error) => (None, Some(wire_error(error))),
-    };
-    let bytes = serialize_frame(&WireResponse {
-        version: WIRE_VERSION,
-        id,
-        response,
-        error,
-    })
-    .expect("an answer fits a frame");
+    let outcome = answered.outcome;
     let mut wire = Vec::new();
-    write_frame(&mut wire, bytes.expose()).expect("an answer is written");
+    write_frame(&mut wire, answered.frame.expose()).expect("an answer is written");
+    let id = parse_request(&frame)
+        .map(|parsed| parsed.id)
+        .ok()
+        .or_else(|| refused_envelope_id(&frame))
+        .expect("an answered frame names its request");
     let read = one_frame(&wire).expect("the client reads the server's frame");
     let read = parse_response::<Record>(read.expose())
         .map(|response| answer(response, id))
@@ -204,7 +185,8 @@ fn server(selector: u8, stream: &[u8]) -> bool {
             record
                 .validate()
                 .expect("the authority answers a valid record");
-            let operation = operation(request.expect("a handled request was parsed"))
+            let parsed = parse_request(&frame).expect("a handled request was parsed");
+            let operation = operation(parsed.request.get().as_bytes())
                 .expect("a handled request has an operation");
             if operation.action != Action::Inspect {
                 assert_eq!(record.last_operation, operation.operation_id);

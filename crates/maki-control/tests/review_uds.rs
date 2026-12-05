@@ -15,7 +15,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use maki_control::server::ControlBackend;
-use maki_control::uds::{bind_control_socket, resolve_gid, resolve_gid_with_capacity, serve};
+use maki_control::uds::{bind_control_socket, serve};
+#[cfg(target_os = "linux")]
+use maki_control::uds::{resolve_gid, resolve_gid_with_capacity};
 
 struct Fake;
 

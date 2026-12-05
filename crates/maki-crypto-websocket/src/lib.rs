@@ -11,6 +11,8 @@
 //!        or `{"id": n, "error": {"class": …, "message": …}}`
 //! (each response item echoes the `unit` of the request item it answers, in
 //! request order; a missing or different `unit` is a contract violation.)
+//! A success response may carry `"error": null`, which is read as no
+//! `error` member; any other `error` value is an error response.
 //! Integrity errors require `class: "integrity"` and a `reason` of exactly
 //! `"auth-tag-mismatch"` or `"context-mismatch"`; remote messages are ignored.
 //! Context refusals require `class: "unsupported-context"` and a `reason` of

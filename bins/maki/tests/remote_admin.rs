@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../../crates/maki-witness/tests/support/witness_tls.rs"]
+mod witness_tls;
+
 #[path = "support/volume_config.rs"]
 mod volume_config;
 
@@ -128,18 +131,7 @@ impl Fixture {
         let writer_key = rcgen::generate_simple_self_signed(vec!["writer".into()]).unwrap();
         let admin_key = rcgen::generate_simple_self_signed(vec!["admin".into()]).unwrap();
         let save = |name: &str, key: &rcgen::CertifiedKey, ca: &str| {
-            let tls = TlsFiles {
-                ca_file: dir.path().join(format!("{name}.ca")),
-                cert_file: dir.path().join(format!("{name}.cert")),
-                key_file: dir.path().join(format!("{name}.key")),
-            };
-            std::fs::write(&tls.ca_file, ca).unwrap();
-            std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-            std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-            tls
+            witness_tls::write(dir.path(), name, key, ca)
         };
         let server_files = save(
             "server",
@@ -166,9 +158,9 @@ impl Fixture {
             ],
         })
         .unwrap();
-        let state = maki_witness::state_handler(
+        let state = maki_witness::state_handler(maki_witness::LocalAuthority::from(
             StateStore::create(&dir.path().join("authority"), [1; 16]).unwrap(),
-        );
+        ));
         let actions = Arc::new(Mutex::new(Vec::new()));
         let takeover_after = Arc::new(Mutex::new(None::<usize>));
         let unavailable_at = Arc::new(Mutex::new(Vec::<usize>::new()));
@@ -1483,6 +1475,11 @@ fn witness_and_snapshot_print_the_values_an_approval_takes() {
     assert_eq!(inspect(f.writer.as_ref()).phase, Phase::Released);
 }
 
+/// Set where `maki` is built with the release feature set (CI's `cargo test
+/// -p maki` step): a binary with the fake provider then fails the test that
+/// needs one without it instead of skipping, which libtest shows as a pass.
+const REQUIRE_RELEASE_FEATURES: &str = "MAKI_TEST_REQUIRE_RELEASE_FEATURES";
+
 /// Whether this `maki` binary has the test-only `fake` provider compiled in.
 /// `cargo test --workspace` unifies the nbdkit crate's own dev-dependency
 /// features into every binary; `cargo test -p maki` builds the feature set a
@@ -1518,6 +1515,12 @@ fn fake_provider_compiled(dir: &std::path::Path) -> bool {
 fn resume_enrollment_refuses_a_provider_this_build_cannot_construct() {
     let f = Fixture::new();
     if fake_provider_compiled(f.dir.path()) {
+        assert!(
+            std::env::var(REQUIRE_RELEASE_FEATURES).as_deref() != Ok("1"),
+            "{REQUIRE_RELEASE_FEATURES}=1, but this maki binary includes the fake \
+             provider: build it with `cargo test -p maki`, without the workspace's \
+             feature unification"
+        );
         eprintln!(
             "skipped: this maki binary includes the fake provider (feature unification); \
              run `cargo test -p maki` to exercise the release feature set"

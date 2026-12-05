@@ -18,6 +18,13 @@
 //! is SQLite's "WAL reset fsync"). The oracle: every page equals the value
 //! of the last ledger-committed transaction that wrote it — durable
 //! transaction loss = 0, silent corruption = 0.
+//!
+//! The journal moves under the workload too: two seeds in three run with a
+//! journal segment of a few records, so commit records, their FLUSH and the
+//! apply writes are split by segment rolls, and some transactions run a
+//! checkpoint between two of their writes, which applies and reclaims the
+//! journal while the transaction is open. The gates hold their sweep to a
+//! floor of both, so that coverage cannot silently fall back to zero.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,9 +35,11 @@ use uuid::Uuid;
 
 use maki_backing::Backing;
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
+use maki_core::volume::VolumeOptions;
 use maki_format::geometry::Geometry;
-use maki_format::init;
+use maki_format::journal::{RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE};
 use maki_format::superblock::Superblock;
+use maki_format::{init, layout};
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::CrashableBacking;
 
@@ -69,7 +78,24 @@ fn superblock() -> Superblock {
     }
 }
 
-async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
+/// A journal segment that holds `records` records of the fake provider's
+/// ciphertext (`UNIT + 8` bytes).
+fn segment_bytes(records: u64) -> u64 {
+    let record = RECORD_HEADER_SIZE as u64 + UNIT as u64 + 8;
+    SEGMENT_HEADER_SIZE as u64 + records * record
+}
+
+/// The journal segment a seed's runs use: the default one, which these
+/// workloads never fill, or one that rolls every few records.
+fn segment_for(seed: u64) -> u64 {
+    match seed % 3 {
+        0 => VolumeOptions::default().journal_segment_size,
+        1 => segment_bytes(3),
+        _ => segment_bytes(8),
+    }
+}
+
+async fn attach(backing: &Arc<CrashableBacking>, segment: u64) -> Engine {
     if !backing.exists("superblock.a").unwrap() {
         init::create_volume(backing.as_ref(), superblock()).unwrap();
     }
@@ -81,11 +107,53 @@ async fn attach(backing: &Arc<CrashableBacking>) -> Engine {
                 emergency_reserve_bytes: 0,
                 ..Default::default()
             },
+            volume: VolumeOptions {
+                journal_segment_size: segment,
+            },
             ..Default::default()
         },
     )
     .await
     .unwrap()
+}
+
+/// The highest journal segment index on the backing. A session numbers the
+/// segments it opens consecutively and a checkpoint never deletes the active
+/// one, so the difference between two readings within a session counts the
+/// segments opened in between.
+fn newest_segment(backing: &CrashableBacking) -> Option<u64> {
+    backing
+        .list(layout::JOURNAL_DIR)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| layout::parse_journal_segment(name))
+        .max()
+}
+
+/// What a gate's runs did to the journal while transactions were open. A
+/// sweep that stops doing either still passes, and proves much less.
+#[derive(Clone, Copy, Debug, Default)]
+struct Coverage {
+    /// Journal segments opened after a session's first.
+    rolls: u64,
+    /// Checkpoints run between two writes of a transaction that advanced
+    /// the checkpoint sequence.
+    live_checkpoints: u64,
+}
+
+impl Coverage {
+    fn add(&mut self, other: Coverage) {
+        self.rolls += other.rolls;
+        self.live_checkpoints += other.live_checkpoints;
+    }
+
+    fn assert_at_least(&self, rolls: u64, live_checkpoints: u64) {
+        assert!(
+            self.rolls >= rolls && self.live_checkpoints >= live_checkpoints,
+            "the sweep no longer moves the journal under its transactions: {self:?}; \
+             expected at least {rolls} rolls and {live_checkpoints} live checkpoints"
+        );
+    }
 }
 
 fn off(unit: u64) -> u64 {
@@ -250,6 +318,7 @@ struct MiniDb {
     engine: Engine,
     next_wal_slot: u64,
     epoch: u32,
+    live_checkpoints: u64,
 }
 
 enum TxnOutcome {
@@ -259,14 +328,30 @@ enum TxnOutcome {
 }
 
 impl MiniDb {
+    /// Checkpoint before the transaction's write `step` if `checkpoint_at`
+    /// selects it (a step past its last write is its apply FLUSH).
+    async fn checkpoint_at(&mut self, checkpoint_at: Option<usize>, step: usize) {
+        if checkpoint_at != Some(step) {
+            return;
+        }
+        let before = self.engine.stats().await.checkpoint_sequence;
+        let after = self.engine.checkpoint().await.expect("live checkpoint");
+        if after > before {
+            self.live_checkpoints += 1;
+        }
+    }
+
     /// Run one transaction; `crash_stage` injects a crash (via returning
     /// early — the caller then crashes the backing): 0 = mid WAL write,
     /// 1 = after commit flush, 2 = after apply (before WAL reuse matters).
+    /// `checkpoint_at` runs a checkpoint before the transaction's write of
+    /// that index (frames, then the commit record, then the apply writes).
     async fn transaction(
         &mut self,
         txn: u32,
         pages: &[u64],
         crash_stage: Option<u8>,
+        checkpoint_at: Option<usize>,
     ) -> TxnOutcome {
         // WAL wrap: bump the epoch and rewrite the header (WAL reset).
         // Everything committed so far is durably applied at this point, so
@@ -287,6 +372,7 @@ impl MiniDb {
             if crash_stage == Some(0) && i == frames.len() / 2 {
                 return TxnOutcome::CrashedBeforeCommit;
             }
+            self.checkpoint_at(checkpoint_at, i).await;
             self.engine
                 .write(off(first_slot + i as u64), frame, false)
                 .await
@@ -300,6 +386,7 @@ impl MiniDb {
             first_slot,
             self.epoch,
         );
+        self.checkpoint_at(checkpoint_at, frames.len()).await;
         self.engine
             .write(off(first_slot + frames.len() as u64), &commit, false)
             .await
@@ -310,12 +397,16 @@ impl MiniDb {
             return TxnOutcome::CrashedAfterCommit;
         }
         // 3. Apply to main pages + FLUSH.
-        for page in pages {
+        for (i, page) in pages.iter().enumerate() {
+            self.checkpoint_at(checkpoint_at, frames.len() + 1 + i)
+                .await;
             self.engine
                 .write(off(*page), &page_image(txn, *page), false)
                 .await
                 .expect("apply");
         }
+        self.checkpoint_at(checkpoint_at, 2 * frames.len() + 1)
+            .await;
         self.engine.flush().await.expect("apply flush");
         if crash_stage == Some(2) {
             return TxnOutcome::CrashedAfterCommit;
@@ -326,15 +417,19 @@ impl MiniDb {
 
 /// One full qualification run: transactions with random crash injection,
 /// crash/recover cycles, ledger verification after every recovery.
-async fn db_qualification_run(seed: u64, txn_count: u32) {
+async fn db_qualification_run(seed: u64, txn_count: u32) -> Coverage {
     let mut rng = StdRng::seed_from_u64(seed.wrapping_mul(0x9E37).wrapping_add(3));
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
-    let engine = attach(&backing).await;
+    let segment = segment_for(seed);
+    let mut coverage = Coverage::default();
+    let engine = attach(&backing, segment).await;
     write_wal_header(&engine, 1).await;
+    let mut first_segment = newest_segment(&backing);
     let mut db = MiniDb {
         engine,
         next_wal_slot: FIRST_FRAME_SLOT,
         epoch: 1,
+        live_checkpoints: 0,
     };
     // page → last committed txn writing it
     let mut ledger: HashMap<u64, u32> = HashMap::new();
@@ -353,7 +448,13 @@ async fn db_qualification_run(seed: u64, txn_count: u32) {
         } else {
             None
         };
-        let outcome = db.transaction(txn, &pages, crash_stage).await;
+        // Writes of the transaction: frames, commit record, apply writes,
+        // and the apply FLUSH as the last step.
+        let steps = 2 * pages.len() + 2;
+        let checkpoint_at = rng.random_bool(0.25).then(|| rng.random_range(0..steps));
+        let outcome = db
+            .transaction(txn, &pages, crash_stage, checkpoint_at)
+            .await;
         match outcome {
             TxnOutcome::Committed | TxnOutcome::CrashedAfterCommit => {
                 for p in &pages {
@@ -366,9 +467,13 @@ async fn db_qualification_run(seed: u64, txn_count: u32) {
         if crash_stage.is_some() {
             // Hard crash: random survival of everything volatile.
             let old_epoch = db.epoch;
+            coverage.live_checkpoints += db.live_checkpoints;
+            if let (Some(first), Some(last)) = (first_segment, newest_segment(&backing)) {
+                coverage.rolls += last - first;
+            }
             drop(db);
             backing.crash(&mut rng);
-            let engine = attach(&backing).await;
+            let engine = attach(&backing, segment).await;
             let (_replayed, hdr_epoch) = recover_database(&engine).await;
 
             // Oracle: every page shows its last committed value.
@@ -385,13 +490,20 @@ async fn db_qualification_run(seed: u64, txn_count: u32) {
             // header durable before any new frames (WAL reset fsync).
             let new_epoch = old_epoch.max(hdr_epoch) + 1;
             write_wal_header(&engine, new_epoch).await;
+            first_segment = newest_segment(&backing);
             db = MiniDb {
                 engine,
                 next_wal_slot: FIRST_FRAME_SLOT,
                 epoch: new_epoch,
+                live_checkpoints: 0,
             };
         }
         txn += 1;
+    }
+
+    coverage.live_checkpoints += db.live_checkpoints;
+    if let (Some(first), Some(last)) = (first_segment, newest_segment(&backing)) {
+        coverage.rolls += last - first;
     }
 
     // Final clean shutdown + reopen + integrity check (PRAGMA-style).
@@ -406,6 +518,7 @@ async fn db_qualification_run(seed: u64, txn_count: u32) {
             "seed {seed}: final check"
         );
     }
+    coverage
 }
 
 /// Provider outage mid-transaction: writes fail, the transaction aborts,
@@ -456,26 +569,38 @@ async fn provider_outage_aborts_transaction_without_corruption() {
     engine.write(off(0), &page_image(3, 0), true).await.unwrap();
     drop(engine);
     backing.crash_all_lost();
-    let engine = attach(&backing).await;
+    let engine = attach(&backing, VolumeOptions::default().journal_segment_size).await;
     assert_eq!(
         engine.read(off(0), UNIT as usize).await.unwrap(),
         page_image(3, 0)
     );
 }
 
+/// The least rolls and live checkpoints each gate's sweep must reach, about
+/// half of what the committed seeds reach (measured: 738 rolls and 210 live
+/// checkpoints for the smoke gate, 15,670 and 4,350 for the full one).
+const SMOKE_FLOOR: (u64, u64) = (350, 100);
+const FULL_FLOOR: (u64, u64) = (7500, 2000);
+
 /// Smoke gate: 40 randomized qualification runs.
 #[tokio::test]
 async fn phase11_gate_dbsim_smoke() {
+    let mut coverage = Coverage::default();
     for seed in 0..40u64 {
-        db_qualification_run(seed, 25).await;
+        coverage.add(db_qualification_run(seed, 25).await);
     }
+    eprintln!("phase11 smoke: {coverage:?}");
+    coverage.assert_at_least(SMOKE_FLOOR.0, SMOKE_FLOOR.1);
 }
 
 /// Full gate: DB corruption = 0, durable transaction loss = 0.
 #[tokio::test]
 #[ignore = "phase gate: extended DB-sim crash qualification"]
 async fn phase11_gate_dbsim_full() {
+    let mut coverage = Coverage::default();
     for seed in 0..500u64 {
-        db_qualification_run(seed, 40).await;
+        coverage.add(db_qualification_run(seed, 40).await);
     }
+    eprintln!("phase11 full: {coverage:?}");
+    coverage.assert_at_least(FULL_FLOOR.0, FULL_FLOOR.1);
 }

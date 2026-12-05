@@ -360,6 +360,10 @@ async fn invalid_metadata_fails_closed_at_construction() {
 }
 
 /// Every transport must pass the same provider conformance suite (SPEC §51).
+/// This XOR fake declares neither integrity nor context binding, so the
+/// suite skips its tamper and context probes here;
+/// `authenticated_grpc_passes_provider_conformance` (review_integrity.rs)
+/// runs the whole suite against an authenticated fake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_passes_provider_conformance() {
     let url = grpc_server(Arc::new(ServerState::default())).await;

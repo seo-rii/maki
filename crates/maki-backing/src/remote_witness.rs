@@ -625,8 +625,8 @@ impl CanonicalState {
 /// The authority directory must never follow data restores.
 pub struct StateStore {
     backing: Arc<dyn Backing>,
-    stored: Stored,
-    /// The exact bytes of `stored` as published: its canonical encoding.
+    state: CanonicalState,
+    /// The exact bytes of `state` as published: its canonical encoding.
     published: Vec<u8>,
     poisoned: bool,
     _lock: Box<dyn VolumeLock>,
@@ -678,7 +678,7 @@ impl StateStore {
                 },
             ));
         }
-        let stored = CanonicalState::initial(identity)?.stored;
+        let state = CanonicalState::initial(identity)?;
         // The first record is published like every later one: staged as
         // `remote.next`, synced, renamed to `remote.state`, and the
         // directory synced. `remote.state` therefore exists only once it
@@ -688,10 +688,10 @@ impl StateStore {
         // placeholder is created under the state's name first: an empty
         // `remote.state` could not be told from an enrolled authority's
         // truncated state, so nothing could ever complete it.
-        let published = publish(backing.as_ref(), &stored)?;
+        let published = publish(backing.as_ref(), &state.stored)?;
         Ok(Self {
             backing,
-            stored,
+            state,
             published,
             poisoned: false,
             _lock: lock,
@@ -715,7 +715,7 @@ impl StateStore {
         let published = publish(backing.as_ref(), &stored)?;
         Ok(Self {
             backing,
-            stored,
+            state: CanonicalState { stored },
             published,
             poisoned: false,
             _lock: lock,
@@ -739,9 +739,9 @@ impl StateStore {
                 "remote witness state uncertain; reopen required",
             ));
         }
-        // The published bytes are the canonical encoding of `stored`, and
+        // The published bytes are the canonical encoding of `state`, and
         // `decode` accepts only canonical bytes, so the file decodes to
-        // `stored` exactly when it holds these bytes: comparing them spares
+        // `state` exactly when it holds these bytes: comparing them spares
         // every request a JSON parse, a re-encode and a checksum. Bytes that
         // differ are decoded only to tell damage from another record.
         let current = read_bytes(self.backing.as_ref());
@@ -758,7 +758,7 @@ impl StateStore {
             // Any other read failure (EMFILE, a transient EIO, EACCES from
             // a re-owned file or an SELinux denial, the refusal of a second
             // hard link a backup added) proves nothing: nothing was written,
-            // `stored` is still the published state and the next request
+            // `state` is still the published state and the next request
             // reads and compares again, so only this request fails, as an
             // outage.
             Err(error)
@@ -774,27 +774,26 @@ impl StateStore {
             }
             Err(error) => return Err(outage(error)),
         }
-        let candidate = CanonicalState {
-            stored: self.stored.clone(),
+        if request.action == Action::Inspect {
+            return Ok(self.state.inspect(request)?.clone());
         }
-        .apply(role, request)?;
-        let stored = candidate.stored;
-        if stored == self.stored {
-            return Ok(self.stored.record.clone());
+        let candidate = self.state.apply(role, request)?;
+        if candidate == self.state {
+            return Ok(candidate.stored.record);
         }
         // A failure before the rename (EMFILE, a transient ENOSPC or EIO)
-        // leaves `remote.state` exactly as published and `stored` still
+        // leaves `remote.state` exactly as published and `state` still
         // describes it, so only this request fails. Once the rename has
         // been attempted either state may be the published one.
-        let bytes = encode(&stored)?;
+        let bytes = candidate.encode()?;
         stage(self.backing.as_ref(), &bytes).map_err(outage)?;
         if let Err(error) = commit(self.backing.as_ref()) {
             self.poisoned = true;
             return Err(outage(error));
         }
-        self.stored = stored;
+        self.state = candidate;
         self.published = bytes;
-        Ok(self.stored.record.clone())
+        Ok(self.state.record().clone())
     }
 }
 

@@ -410,28 +410,16 @@ fn plan_describes_conditional_verified_activation_without_claiming_to_have_probe
     );
 }
 
-struct Tree(std::path::PathBuf);
+struct Tree(crate::test_support::TempRoot);
 impl Tree {
     fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "maki-lvm-preflight-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(crate::test_support::TempRoot::new("lvm-preflight"))
     }
     fn mapping(&self, node: &str, name: &str, id: &str) {
         let path = self.0.join(node).join("dm");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("name"), name).unwrap();
         std::fs::write(path.join("uuid"), id).unwrap();
-    }
-}
-impl Drop for Tree {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

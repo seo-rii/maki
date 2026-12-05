@@ -1067,6 +1067,12 @@ are endpoint failures and every other status is retryable.
 | `bad-request` | Request error |
 | Anything else, a missing class included | Contract error |
 
+A WebSocket response whose `error` is `null`, as serializers that write an
+absent optional field as `null` send it, is not an error frame: it is read as
+if `error` were absent, so its `items` must answer the request. Any other
+`error` value, one that is not an object included, makes the frame an error
+frame, classified by the table above.
+
 A WebSocket error frame cannot report an endpoint failure. The upgrade that
 opens a connection can, as described [above](#websocket-and-grpc-contracts).
 
@@ -2057,5 +2063,9 @@ before any mutation.
 Omitting the table remains accepted for old configurations and records, but
 does not authenticate the discovered LVM metadata against an administrator's
 expected identity. Do not use that compatibility mode for the production
-profile. Obtain the identifiers from a separately verified host inventory; the
-helper never learns or rewrites them.
+profile. An executing attach without `[lvm_identity]`, or without `fs_uuid`
+(or `--fs-uuid`), still runs but writes one `warning:` line for each missing
+pin to stderr, the unit's journal, naming the attach configuration file and
+what to add, and the plan's activation step ends in
+`(LVM identity unpinned)`. Obtain the identifiers from a separately verified
+host inventory; the helper never learns or rewrites them.

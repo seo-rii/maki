@@ -959,8 +959,9 @@ metadata again: it checks the identity persisted from attach's report against
 the pins, and the live device-mapper mappings against that identity or the
 post-activation mapping proof. A grow or detach whose current configuration
 omits or changes them is refused before mutation. Omitting the table is
-supported only for compatibility and is outside the production profile. The
-checks do not coordinate host udev or other
+supported only for compatibility and is outside the production profile; such
+an attach warns about it in the journal on every run. The checks do not
+coordinate host udev or other
 privileged processes. See [the support limits](storage-recovery.md#checking-lvm-before-activation)
 before using an existing partition layout or host activation policy.
 
@@ -1900,6 +1901,13 @@ one's inline reclaim; both rising steadily mean the worker's watermarks are
 too high or its checkpoints too slow. A refusal below the reserve also wakes
 the worker, whose pass `maki_checkpoints_total` counts even when it has
 nothing to apply.
+
+Physical release of discarded slots on a `--discard` volume is reported by
+`maki_reclamation_pending`, `maki_reclamation_deferred`,
+`maki_reclamation_failures_total` and `maki_hole_punch_unsupported` (in
+`maki status`, the `reclamation` object). A backing that cannot punch holes
+completes every TRIM logically and releases no space; see
+[space reclamation monitoring](space-reclamation.md#monitoring).
 
 `maki_checkpoint_lag_bytes` counts durable journal records newer than the
 published checkpoint, in bytes including record headers. Repeated writes to
