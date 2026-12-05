@@ -346,7 +346,7 @@ async fn spec54_c_exhibits_both_outcomes() {
 #[ignore = "phase gate: 500+ power-loss cycles per scenario"]
 async fn phase12_gate_full() {
     let mut coverage = Coverage::default();
-    for seed in 0..500u64 {
+    for seed in maki_test_support::seeds::gate(500) {
         coverage.add(critical_sequence(seed).await);
         coverage.add(fua_sequence(seed).await);
     }

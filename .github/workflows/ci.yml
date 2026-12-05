@@ -903,7 +903,14 @@ jobs:
       # must not hide the verdict of every binary after it. Gates that need
       # operator infrastructure (cgroup-qualification, etcd-qualification)
       # are opt-in features, so their binaries run no test here.
+      # A scheduled run moves the randomized gates' seeds a million past the
+      # last run's (`MAKI_SWEEP_SEED_BASE`, docs/testing.md), so each night
+      # explores new workloads; every other run keeps the committed seeds
+      # the coverage floors were measured on. A failing gate prints its base
+      # and the failing seed.
       - name: phase gates (release)
+        env:
+          MAKI_SWEEP_SEED_BASE: ${{ github.event_name == 'schedule' && format('{0}000000', github.run_number) || '0' }}
         run: >-
           cargo test --workspace --release --locked --no-fail-fast
           --test phase0

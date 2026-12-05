@@ -596,7 +596,7 @@ fn phase3_gate_crash_recovery_smoke() {
 #[ignore = "phase gate: 10,000+ crash/recovery cycles"]
 fn phase3_gate_full() {
     let _guard = failpoints::test_lock();
-    for seed in 0..10_000u64 {
+    for seed in maki_test_support::seeds::gate(10_000) {
         crash_cycle(seed, 60);
     }
 }

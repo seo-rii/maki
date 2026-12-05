@@ -598,7 +598,7 @@ async fn phase11_gate_dbsim_smoke() {
 #[ignore = "phase gate: extended DB-sim crash qualification"]
 async fn phase11_gate_dbsim_full() {
     let mut coverage = Coverage::default();
-    for seed in 0..500u64 {
+    for seed in maki_test_support::seeds::gate(500) {
         coverage.add(db_qualification_run(seed, 40).await);
     }
     eprintln!("phase11 full: {coverage:?}");

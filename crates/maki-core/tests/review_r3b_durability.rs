@@ -135,6 +135,14 @@ struct Journal {
     killed_flushes: u64,
     killed_checkpoints: u64,
     killed_elsewhere: u64,
+    /// Barriers of the concurrent sweep (a FLUSH or a checkpoint) that
+    /// completed while a writer was still running.
+    racing_barriers: u64,
+    /// Of those, the ones that began after the cycle's writers had
+    /// acknowledged `LATE_WRITES` writes, and the checkpoints among them:
+    /// they race read-modify-writes over a filled overlay and cache.
+    late_racing_barriers: u64,
+    late_racing_checkpoints: u64,
 }
 
 impl Journal {
@@ -173,6 +181,19 @@ impl Journal {
         );
     }
 
+    /// The concurrent sweep's barriers raced its writers at least this often:
+    /// at all, late in a cycle, and as a late checkpoint.
+    fn assert_racing_barriers(&self, racing: u64, late: u64, late_checkpoints: u64) {
+        assert!(
+            self.racing_barriers >= racing
+                && self.late_racing_barriers >= late
+                && self.late_racing_checkpoints >= late_checkpoints,
+            "the sweep's barriers no longer race its writers as often as they are meant to: \
+             {self:?}; expected at least {racing} racing barriers, {late} of them late and \
+             {late_checkpoints} late checkpoints"
+        );
+    }
+
     /// The process died at least this often in a write, a FLUSH and a
     /// checkpoint.
     fn assert_kills(&self, writes: u64, flushes: u64, checkpoints: u64) {
@@ -199,6 +220,9 @@ impl std::ops::AddAssign for Journal {
         self.killed_flushes += other.killed_flushes;
         self.killed_checkpoints += other.killed_checkpoints;
         self.killed_elsewhere += other.killed_elsewhere;
+        self.racing_barriers += other.racing_barriers;
+        self.late_racing_barriers += other.late_racing_barriers;
+        self.late_racing_checkpoints += other.late_racing_checkpoints;
     }
 }
 
@@ -994,21 +1018,21 @@ async fn restart_followed_by_power_loss_keeps_recovered_state() {
 async fn phase_r3b_durability_gate_full() {
     let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = Journal::default();
-    for seed in 0..1500u64 {
+    for seed in maki_test_support::seeds::gate(1500) {
         journal += sweep(seed, 6, 0).await;
     }
     // Measured: 40249 rolls, 1443 power losses and 631 restarts with a long
     // tail, the longest 50 records.
     journal.assert_at_least(30000, 1000, 450);
     let mut journal = Journal::default();
-    for seed in 0..600u64 {
+    for seed in maki_test_support::seeds::gate(600) {
         journal += sweep(seed, 6, 150).await;
     }
     // Measured: 2738 rolls, 885 power losses and 349 restarts with a long
     // tail, the longest 70 records.
     journal.assert_at_least(1800, 600, 240);
     let mut journal = Journal::default();
-    for seed in 0..400u64 {
+    for seed in maki_test_support::seeds::gate(400) {
         let faults = if seed % 2 == 0 { 0 } else { 150 };
         journal += sweep_varying(seed, 6, faults).await;
     }
@@ -1016,7 +1040,7 @@ async fn phase_r3b_durability_gate_full() {
     // tail, the longest 63 records.
     journal.assert_at_least(4800, 300, 150);
     let mut journal = Journal::default();
-    for seed in 0..400u64 {
+    for seed in maki_test_support::seeds::gate(400) {
         let faults = if seed % 2 == 0 { 0 } else { 150 };
         journal += sweep_tight(seed, 6, faults).await;
     }
@@ -1027,7 +1051,7 @@ async fn phase_r3b_durability_gate_full() {
     journal.assert_automatic_checkpoints(900, 2700);
     assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
     let mut journal = Journal::default();
-    for seed in 0..600u64 {
+    for seed in maki_test_support::seeds::gate(600) {
         let faults = if seed % 3 == 2 { 150 } else { 0 };
         journal += sweep_killed(seed, 6, faults).await;
     }
@@ -1237,6 +1261,13 @@ const BIG_UNIT: u32 = 4096;
 const BLOCK: u64 = 512;
 const WRITERS: u64 = 4;
 const UNITS_PER_WRITER: u64 = 12;
+/// A barrier that begins after the cycle's writers have acknowledged this many
+/// writes is a late one: about two in five of an average cycle's writes (four
+/// writers of 10 to 39 steps, four in five of them writes).
+const LATE_WRITES: u64 = 32;
+/// The most acknowledged writes a barrier of the concurrent sweep waits for
+/// after the one before it.
+const BARRIER_GAP: u64 = 24;
 
 fn big_superblock() -> Superblock {
     Superblock {
@@ -1283,20 +1314,28 @@ async fn attach_big(
     )
 }
 
-/// What a writer task acknowledged, in order, for the main task's model.
-enum Ack {
-    Write { unit: u64, data: Vec<u8>, fua: bool },
+/// A write a writer task acknowledged, for the main task's model and its
+/// history: writer `writer` wrote `len` bytes from `start`, made of `stamp`,
+/// and `units` are the unit images it left, in unit order.
+struct Ack {
+    writer: u64,
+    start: u64,
+    len: u64,
+    stamp: u32,
+    fua: bool,
+    units: Vec<(u64, Vec<u8>)>,
 }
 
 async fn writer_task(
     engine: Arc<Engine>,
     seed: u64,
-    first_unit: u64,
+    writer: u64,
     initial: BTreeMap<u64, Vec<u8>>,
     acks: tokio::sync::mpsc::UnboundedSender<Ack>,
 ) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut expected = initial;
+    let first_unit = writer * UNITS_PER_WRITER;
     let last_unit = first_unit + UNITS_PER_WRITER;
     let unit = BIG_UNIT as u64;
     for step in 0..rng.random_range(10..40u32) {
@@ -1315,6 +1354,7 @@ async fn writer_task(
             // Compose the acknowledged unit images.
             let first = start / unit;
             let last = (start + len - 1) / unit;
+            let mut units = Vec::new();
             for u in first..=last {
                 let image = expected
                     .entry(u)
@@ -1325,12 +1365,16 @@ async fn writer_task(
                 let src = start.max(unit_start) - start;
                 image[from as usize..to as usize]
                     .copy_from_slice(&data[src as usize..src as usize + (to - from) as usize]);
-                let _ = acks.send(Ack::Write {
-                    unit: u,
-                    data: image.clone(),
-                    fua,
-                });
+                units.push((u, image.clone()));
             }
+            let _ = acks.send(Ack {
+                writer,
+                start,
+                len,
+                stamp,
+                fua,
+                units,
+            });
         } else {
             // Live read of a block range this task owns: must equal what it
             // acknowledged (nobody else writes these units).
@@ -1346,11 +1390,110 @@ async fn writer_task(
                 .unwrap_or_else(|| vec![0u8; BLOCK as usize]);
             assert_eq!(
                 got, want,
-                "writer {seed}: live block read of unit {u} block {block}"
+                "writer {writer}: live block read of unit {u} block {block}"
             );
         }
         tokio::task::yield_now().await;
     }
+}
+
+/// Apply `ack` to the model and record it in the history.
+fn apply_ack(model: &mut ReferenceBlockModel, log: &mut Vec<String>, ack: Ack) {
+    let units: Vec<u64> = ack.units.iter().map(|(unit, _)| *unit).collect();
+    log.push(format!(
+        "writer {} acked {}+{} stamp {} fua={} units {units:?}",
+        ack.writer, ack.start, ack.len, ack.stamp, ack.fua
+    ));
+    for (unit, image) in ack.units {
+        if ack.fua {
+            model.write_fua(unit, &image);
+        } else {
+            model.write(unit, &image);
+        }
+    }
+}
+
+async fn acknowledge_before_barrier(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ack>,
+    gap: u64,
+    mut apply: impl FnMut(Ack),
+) -> bool {
+    for _ in 0..gap {
+        match rx.recv().await {
+            Some(ack) => apply(ack),
+            None => return false,
+        }
+    }
+    use tokio::sync::mpsc::error::TryRecvError;
+    loop {
+        match rx.try_recv() {
+            Ok(ack) => apply(ack),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_last_acknowledgements_do_not_start_a_terminal_barrier() {
+    for gap in [0, 1] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(tx
+            .send(Ack {
+                writer: 0,
+                start: 0,
+                len: BLOCK,
+                stamp: 1,
+                fua: false,
+                units: Vec::new(),
+            })
+            .is_ok());
+        drop(tx);
+        let mut acknowledgements = 0;
+
+        let start_barrier = acknowledge_before_barrier(&mut rx, gap, |_| {
+            acknowledgements += 1;
+        })
+        .await;
+
+        assert_eq!(acknowledgements, 1);
+        assert!(!start_barrier, "gap {gap} starts a terminal barrier");
+    }
+}
+
+/// A concurrent sweep's failure report: `what` went wrong, then the seed's
+/// history in acknowledgement order and, for a unit, its on-disk state.
+fn concurrent_report(
+    what: &str,
+    log: &[String],
+    backing: &CrashableBacking,
+    unit: Option<u64>,
+) -> String {
+    let state = unit
+        .map(|unit| {
+            format!(
+                "\non-disk state of unit {unit}:\n{}",
+                dump_state(backing, &big_superblock().geometry, unit)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "{what}\nhistory, in acknowledgement order (the seed does not replay it):\n  {}{state}",
+        log.join("\n  ")
+    )
+}
+
+/// The text of a writer task's panic.
+fn panic_text(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return error.to_string();
+    }
+    let payload = error.into_panic();
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+        .unwrap_or_else(|| "a panic without a message".to_string())
 }
 
 /// Count the journal segments that are created while the returned hook is
@@ -1375,7 +1518,26 @@ fn count_segments_created(backing: &CrashableBacking) -> Arc<std::sync::atomic::
 
 /// With `tight`, the bounds of `tighten`, and the barriers that race the
 /// writers let the interval pass now and then.
+///
+/// The writers run on a multi-thread runtime, so a seed does not replay the
+/// interleaving that failed. A failure therefore reports the seed's history
+/// instead: every acknowledged write in the order the main task received it,
+/// every barrier with the writes acknowledged before it began and whether a
+/// writer was still running when it completed, and each cycle's end.
 async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool, tight: bool) -> Journal {
+    concurrent_sweep_with(seed, cycles, cache, tight, false).await
+}
+
+/// `concurrent_sweep`, and with `forget_last_write` a sweep whose model
+/// misses each cycle's last acknowledged write, so that the failure report
+/// can be tested.
+async fn concurrent_sweep_with(
+    seed: u64,
+    cycles: usize,
+    cache: bool,
+    tight: bool,
+    forget_last_write: bool,
+) -> Journal {
     let mut rng = StdRng::seed_from_u64(seed ^ 0xC0DE);
     let backing = Arc::new(CrashableBacking::new().with_tearing(256));
     let mut model = ReferenceBlockModel::new(BIG_UNIT as usize, DEVICE_UNITS);
@@ -1384,6 +1546,7 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool, tight: bool) ->
     let tight = tight.then_some(&clock);
     let mut engine = attach_big(&backing, cache, segment, tight).await;
     let mut journal = Journal::default();
+    let mut log = Vec::new();
 
     for cycle in 0..cycles {
         let created = count_segments_created(&backing);
@@ -1396,8 +1559,8 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool, tight: bool) ->
                 .collect();
             tasks.push(tokio::spawn(writer_task(
                 engine.clone(),
-                seed * 100 + cycle as u64 * 10 + w,
-                first_unit,
+                seed.wrapping_mul(100) + cycle as u64 * 10 + w,
+                w,
                 initial,
                 tx.clone(),
             )));
@@ -1406,36 +1569,78 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool, tight: bool) ->
         // Barriers race the writers: a FLUSH covers what was acknowledged
         // before it started; whatever is acknowledged afterwards stays
         // pending in the model (the engine may make it durable too, which
-        // the oracle allows).
-        let apply = |model: &mut ReferenceBlockModel,
-                     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ack>| {
-            while let Ok(Ack::Write { unit, data, fua }) = rx.try_recv() {
-                if fua {
-                    model.write_fua(unit, &data);
-                } else {
-                    model.write(unit, &data);
-                }
-            }
-        };
+        // the oracle allows). Each barrier waits for a drawn number of
+        // further acknowledged writes, so they spread over the cycle, and
+        // none begins once every writer is done: a cycle whose barriers
+        // would reach past its last write keeps the tail after the last one
+        // that ran, which the long-tail floors count.
+        let barriers = rng.random_range(1..6);
+        log.push(format!("-- cycle {cycle}: up to {barriers} barriers --"));
         let mut explicit_checkpoints = 0;
-        for _ in 0..rng.random_range(1..4) {
-            tokio::task::yield_now().await;
-            apply(&mut model, &mut rx);
-            if rng.random_bool(0.7) {
-                engine.flush().await.unwrap();
-                model.flush();
-            } else {
+        let mut writes = 0u64;
+        for barrier in 0..barriers {
+            let gap = rng.random_range(0..=BARRIER_GAP);
+            if !acknowledge_before_barrier(&mut rx, gap, |ack| {
+                writes += 1;
+                apply_ack(&mut model, &mut log, ack);
+            })
+            .await
+            {
+                break;
+            }
+            let late = writes >= LATE_WRITES;
+            let checkpoint = !rng.random_bool(0.7);
+            let kind = if checkpoint { "checkpoint" } else { "flush" };
+            log.push(format!("{kind} {barrier} begins after {writes} writes"));
+            if checkpoint {
                 engine.checkpoint().await.unwrap();
                 explicit_checkpoints += 1;
+            } else {
+                engine.flush().await.unwrap();
+                model.flush();
+            }
+            let running = tasks.iter().filter(|task| !task.is_finished()).count();
+            log.push(format!("{kind} {barrier} done, {running} writers running"));
+            if running > 0 {
+                journal.racing_barriers += 1;
+                journal.late_racing_barriers += u64::from(late);
+                journal.late_racing_checkpoints += u64::from(late && checkpoint);
             }
             if tight.is_some() {
                 clock.advance(INTERVAL);
             }
         }
+        let mut failure = None;
         for task in tasks {
-            task.await.unwrap();
+            if let Err(error) = task.await {
+                failure.get_or_insert(panic_text(error));
+            }
         }
-        apply(&mut model, &mut rx);
+        let mut rest = Vec::new();
+        while let Some(ack) = rx.recv().await {
+            rest.push(ack);
+        }
+        let forgotten = if forget_last_write { rest.pop() } else { None };
+        for ack in rest {
+            apply_ack(&mut model, &mut log, ack);
+        }
+        if let Some(failure) = failure {
+            panic!(
+                "{}",
+                concurrent_report(
+                    &format!("seed {seed} cycle {cycle}: a writer failed: {failure}"),
+                    &log,
+                    &backing,
+                    None,
+                )
+            );
+        }
+        if let Some(ack) = forgotten {
+            log.push(format!(
+                "(the model forgets writer {}'s write {}+{} stamp {})",
+                ack.writer, ack.start, ack.len, ack.stamp
+            ));
+        }
 
         backing.set_fault_hook(None);
         journal.rolls += created
@@ -1458,26 +1663,48 @@ async fn concurrent_sweep(seed: u64, cycles: usize, cache: bool, tight: bool) ->
         } else {
             format!("seed {seed} cycle {cycle} (restart)")
         };
+        log.push(format!(
+            "-- {what} after {writes} writes before the last barrier, {tail} records unsynced \
+             (appended {}, durable {}, checkpoint {}) --",
+            stats.appended_sequence, stats.durable_sequence, stats.checkpoint_sequence
+        ));
         engine = attach_big(&backing, cache, segment, tight).await;
         let stats = engine.stats().await;
-        assert!(
-            stats.checkpoint_sequence <= stats.durable_sequence,
-            "{what}"
-        );
+        if stats.checkpoint_sequence > stats.durable_sequence {
+            panic!(
+                "{}",
+                concurrent_report(
+                    &format!(
+                        "{what}: checkpoint sequence {} beyond durable sequence {}",
+                        stats.checkpoint_sequence, stats.durable_sequence
+                    ),
+                    &log,
+                    &backing,
+                    None,
+                )
+            );
+        }
         let newest: Vec<Vec<u8>> = (0..DEVICE_UNITS).map(|unit| model.read(unit)).collect();
         model.crash();
         for unit in 0..DEVICE_UNITS {
+            let fail = |problem: String| -> ! {
+                panic!(
+                    "{}",
+                    concurrent_report(&format!("{what}: {problem}"), &log, &backing, Some(unit))
+                )
+            };
             let actual = engine
                 .read(unit * BIG_UNIT as u64, BIG_UNIT as usize)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| fail(format!("unit {unit} cannot be read: {error}")));
             // A plain restart keeps every acknowledged write (see `check_all`).
-            assert!(
-                power_loss || actual == newest[unit as usize],
-                "{what}: unit {unit} does not read its newest acknowledged write"
-            );
+            if !power_loss && actual != newest[unit as usize] {
+                fail(format!(
+                    "unit {unit} does not read its newest acknowledged write"
+                ));
+            }
             if let Err(violation) = model.crash_adopt(unit, &actual) {
-                panic!("{what}: {violation}");
+                fail(violation.to_string());
             }
         }
     }
@@ -1492,9 +1719,12 @@ async fn concurrent_partial_unit_workloads_survive_power_loss_and_restart() {
         journal += concurrent_sweep(seed, 3, false, false).await;
     }
     // Measured: 1173 rolls and, depending on how the writers and the
-    // barriers interleave, 12 to 15 power losses and 2 to 10 restarts with
-    // a long tail, the longest 19 to 28 records.
+    // barriers interleave, 12 to 16 power losses and 3 to 6 restarts with
+    // a long tail, the longest 12 to 28 records; 210 to 224 barriers that
+    // completed while a writer ran, 72 to 90 of them late, 25 to 30 of
+    // those checkpoints.
     journal.assert_at_least(900, 6, 1);
+    journal.assert_racing_barriers(140, 45, 15);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1502,22 +1732,27 @@ async fn concurrent_partial_unit_workloads_survive_power_loss_and_restart() {
 async fn phase_r3b_concurrent_gate_full() {
     let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = Journal::default();
-    for seed in 0..300u64 {
+    for seed in maki_test_support::seeds::gate(300) {
         journal += concurrent_sweep(seed, 4, false, false).await;
     }
-    for seed in 0..150u64 {
+    for seed in maki_test_support::seeds::gate(150) {
         journal += concurrent_sweep(seed, 4, true, false).await;
     }
-    // Measured: 29147 rolls, 377 power losses and 134 restarts with a long
-    // tail, the longest 43 records; the tails vary from run to run.
+    // Measured: 29147 rolls, 364 power losses and 141 restarts with a long
+    // tail, the longest 35 records; the tails vary from run to run. 5222
+    // barriers completed while a writer ran, 1901 of them late, 558 of
+    // those checkpoints.
     journal.assert_at_least(20000, 250, 80);
+    journal.assert_racing_barriers(3500, 1200, 350);
     let mut journal = Journal::default();
-    for seed in 0..150u64 {
+    for seed in maki_test_support::seeds::gate(150) {
         journal += concurrent_sweep(seed, 4, seed % 2 == 1, true).await;
     }
-    // Measured: 1517 inline reclaims and 6097 worker checkpoints, the
-    // longest unsynced tail 6 records.
+    // Measured: 1479 inline reclaims and 6026 worker checkpoints, the
+    // longest unsynced tail 6 records; 1805 racing barriers, 646 of them
+    // late, 196 of those checkpoints.
     journal.assert_automatic_checkpoints(1100, 4500);
+    journal.assert_racing_barriers(1200, 400, 120);
     assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
 }
 
@@ -1530,11 +1765,13 @@ async fn concurrent_partial_unit_workloads_with_tight_checkpoint_bounds() {
     for seed in 0..16u64 {
         journal += concurrent_sweep(seed, 3, false, true).await;
     }
-    // Measured, from run to run: 44 to 123 inline reclaims and 474 to 539
-    // worker checkpoints, the longest unsynced tail 5 or 6 records (debug
-    // and release builds: how often a writer reclaims before the worker
-    // does depends on the build's speed).
+    // Measured, from run to run: 36 to 98 inline reclaims and 488 to 545
+    // worker checkpoints, the longest unsynced tail 6 records (debug and
+    // release builds: how often a writer reclaims before the worker does
+    // depends on the build's speed); 129 to 149 racing barriers, 46 to 60
+    // of them late, 19 to 23 of those checkpoints.
     journal.assert_automatic_checkpoints(15, 330);
+    journal.assert_racing_barriers(90, 30, 10);
     assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
 }
 
@@ -1574,9 +1811,43 @@ async fn concurrent_partial_unit_workloads_with_a_plaintext_cache() {
     for seed in 0..12u64 {
         journal += concurrent_sweep(seed, 3, true, false).await;
     }
-    // Measured: 571 rolls, 8 to 10 power losses and at most one restart
-    // with a long tail, the longest 16 to 22 records.
+    // Measured: 571 rolls, 7 to 11 power losses and up to three restarts
+    // with a long tail, the longest 11 to 17 records; 93 to 106 racing
+    // barriers, 31 to 37 of them late, 10 to 18 of those checkpoints.
     journal.assert_at_least(400, 4, 0);
+    journal.assert_racing_barriers(60, 20, 6);
+}
+
+/// A failure of the concurrent sweep, whose seed does not replay the
+/// interleaving, reports the history that led to it: here a model that
+/// misses each cycle's last acknowledged write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_sweep_failure_reports_its_history() {
+    let _serial = maki_test_support::failpoints::test_lock();
+    for seed in 0..8u64 {
+        let Err(error) = tokio::spawn(concurrent_sweep_with(seed, 3, false, false, true)).await
+        else {
+            continue;
+        };
+        let report = panic_text(error);
+        for needle in [
+            "history, in acknowledgement order",
+            "-- cycle 0: up to",
+            " acked ",
+            " begins after ",
+            " writers running",
+            "(the model forgets writer ",
+            "on-disk state of unit ",
+            "alloc generations",
+        ] {
+            assert!(
+                report.contains(needle),
+                "{needle:?} missing from:\n{report}"
+            );
+        }
+        return;
+    }
+    panic!("a sweep whose model forgets writes never failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,7 +2175,7 @@ async fn phase_r3b_media_damage_gate_full() {
     // checkpoint of another test consumes an armed failure.
     let _serial = maki_test_support::failpoints::test_lock();
     let mut coverage = DamageCoverage::default();
-    for seed in 0..800u64 {
+    for seed in maki_test_support::seeds::gate(800) {
         coverage += damage_sweep(seed, 4).await;
     }
     // Measured: 566 of 800 seeds survived, 2,604 cycles read back (511 of

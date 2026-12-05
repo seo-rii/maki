@@ -3290,8 +3290,9 @@ maki-core's gates again with the debug-build sanitizers compiled in (the
 `release-checked` profile), the plugin build/ABI check, fake-provider
 refusal, and every fuzz target for 30 seconds from its committed seeds and
 the corpus kept from a fuzz qualification. The pull-request suite replays
-both. The DB gate is a simulated commit ledger; it does not run SQLite,
-PostgreSQL or a kernel XFS stack. The broader
+both. The release gate step uses committed seeds by default and advances
+them on scheduled runs with `MAKI_SWEEP_SEED_BASE`. The DB gate simulates a
+commit ledger without a database engine or a kernel XFS stack. The broader
 tiers below are qualification targets. Continued fuzzing, systemd sandbox,
 real DB/XFS, weekly and release qualification require separate runners and
 recorded results; a green push or nightly run does not certify those targets.
