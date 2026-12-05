@@ -1609,6 +1609,7 @@ fn endpoint_validator(
     unit: usize,
     prefix_bytes: u32,
 ) -> maki_crypto::endpoint::EndpointValidator {
+    use maki_core::engine::{decrypt_key_canary, KeyCanaryDecrypt};
     use maki_crypto::checked::CheckedProvider;
     use maki_crypto::selftest::{cross_endpoint_self_test, provider_self_test};
 
@@ -1639,34 +1640,36 @@ fn endpoint_validator(
             .await?;
             if let Some(canary) = canary {
                 let checked = CheckedProvider::pinned(candidate.clone(), unit as u32);
-                let plain = checked
-                    .decrypt_batch(
-                        &context,
-                        &[maki_crypto::CiphertextUnit {
-                            unit_index: canary.unit_index,
-                            data: canary.ciphertext,
-                        }],
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        // The validated endpoints authenticated this canary
-                        // under the volume context at attach, so its
-                        // refusal proves another key, like a wrong
-                        // plaintext below. Any other failure only shows a
-                        // failed exchange and is validated again later.
-                        maki_crypto::CryptoError::Integrity(reason) => {
-                            maki_crypto::CryptoError::ProviderFatal(format!(
-                                "endpoint does not match the volume key canary: {reason}"
-                            ))
-                        }
-                        other => other,
-                    })?;
-                if plain[0].data.expose()
-                    != maki_format::canary::canary_plaintext(&context.volume_uuid, unit)
-                {
-                    return Err(maki_crypto::CryptoError::ProviderFatal(
-                        "endpoint does not match the volume key canary".into(),
-                    ));
+                match decrypt_key_canary(&checked, &context, unit, &canary).await {
+                    KeyCanaryDecrypt::Matches => {}
+                    KeyCanaryDecrypt::WrongPlaintext => {
+                        return Err(maki_crypto::CryptoError::ProviderFatal(
+                            "endpoint does not match the volume key canary".into(),
+                        ));
+                    }
+                    // The validated endpoints authenticated this canary
+                    // under the volume context at attach, so its refusal
+                    // proves another key, like a wrong plaintext.
+                    KeyCanaryDecrypt::Unauthenticated(error) => {
+                        return Err(maki_crypto::CryptoError::ProviderFatal(format!(
+                            "endpoint does not match the volume key canary: {error}"
+                        )));
+                    }
+                    // The attach check refused such a record, so this
+                    // snapshot never holds one; were it to, the record,
+                    // not the candidate, is wrong, which must not exclude
+                    // the candidate.
+                    KeyCanaryDecrypt::Foreign(reason) => {
+                        return Err(maki_crypto::CryptoError::NonRetryableRequest(format!(
+                            "the volume key canary cannot validate an endpoint: {reason}"
+                        )));
+                    }
+                    // Any other failure proves no other key and keeps its
+                    // own class: a failed exchange, or a refusal the views
+                    // judged inconclusive, is validated again later.
+                    KeyCanaryDecrypt::Refused(error) | KeyCanaryDecrypt::Failed(error) => {
+                        return Err(error);
+                    }
                 }
             }
             cross_endpoint_self_test(reference.as_ref(), candidate.as_ref(), &context, unit).await
