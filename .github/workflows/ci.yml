@@ -120,7 +120,7 @@ jobs:
             sudo tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/maki-systemd-fixture.tar.gz" maki-systemd-fixture
             sudo chmod 0644 "$RUNNER_TEMP/maki-systemd-fixture.tar.gz"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: systemd-lifecycle-results
@@ -735,7 +735,7 @@ jobs:
           done > "$out/versions.txt"
           cat "$out/versions.txt"
           ls -l "$out"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: kernel-lifecycle-logs
@@ -792,7 +792,7 @@ jobs:
           dpkg-deb --info dist/maki.deb
           git rev-parse --verify 'HEAD^{commit}' > dist/source-revision
           (cd dist && sha256sum maki.deb source-revision | tee SHA256SUMS)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
           name: debian12-package
@@ -846,7 +846,7 @@ jobs:
           rpm -qp --requires dist/maki.rpm
           git rev-parse --verify 'HEAD^{commit}' > dist/source-revision
           (cd dist && sha256sum maki.rpm source-revision | tee SHA256SUMS)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 10
         with:
           name: el9-package
@@ -1037,7 +1037,7 @@ jobs:
             cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
               -max_total_time=30 -max_len="$max_len" -timeout=25 -rss_limit_mb=2048
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: fuzz-artifacts
