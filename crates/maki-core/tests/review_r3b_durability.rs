@@ -1413,6 +1413,54 @@ fn apply_ack(model: &mut ReferenceBlockModel, log: &mut Vec<String>, ack: Ack) {
     }
 }
 
+async fn acknowledge_before_barrier(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Ack>,
+    gap: u64,
+    mut apply: impl FnMut(Ack),
+) -> bool {
+    for _ in 0..gap {
+        match rx.recv().await {
+            Some(ack) => apply(ack),
+            None => return false,
+        }
+    }
+    use tokio::sync::mpsc::error::TryRecvError;
+    loop {
+        match rx.try_recv() {
+            Ok(ack) => apply(ack),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_last_acknowledgements_do_not_start_a_terminal_barrier() {
+    for gap in [0, 1] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(tx
+            .send(Ack {
+                writer: 0,
+                start: 0,
+                len: BLOCK,
+                stamp: 1,
+                fua: false,
+                units: Vec::new(),
+            })
+            .is_ok());
+        drop(tx);
+        let mut acknowledgements = 0;
+
+        let start_barrier = acknowledge_before_barrier(&mut rx, gap, |_| {
+            acknowledgements += 1;
+        })
+        .await;
+
+        assert_eq!(acknowledgements, 1);
+        assert!(!start_barrier, "gap {gap} starts a terminal barrier");
+    }
+}
+
 /// A concurrent sweep's failure report: `what` went wrong, then the seed's
 /// history in acknowledgement order and, for a unit, its on-disk state.
 fn concurrent_report(
@@ -1530,19 +1578,15 @@ async fn concurrent_sweep_with(
         log.push(format!("-- cycle {cycle}: up to {barriers} barriers --"));
         let mut explicit_checkpoints = 0;
         let mut writes = 0u64;
-        'barriers: for barrier in 0..barriers {
-            for _ in 0..rng.random_range(0..=BARRIER_GAP) {
-                match rx.recv().await {
-                    Some(ack) => {
-                        writes += 1;
-                        apply_ack(&mut model, &mut log, ack);
-                    }
-                    None => break 'barriers,
-                }
-            }
-            while let Ok(ack) = rx.try_recv() {
+        for barrier in 0..barriers {
+            let gap = rng.random_range(0..=BARRIER_GAP);
+            if !acknowledge_before_barrier(&mut rx, gap, |ack| {
                 writes += 1;
                 apply_ack(&mut model, &mut log, ack);
+            })
+            .await
+            {
+                break;
             }
             let late = writes >= LATE_WRITES;
             let checkpoint = !rng.random_bool(0.7);

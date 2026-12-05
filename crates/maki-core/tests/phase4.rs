@@ -432,7 +432,10 @@ async fn phase4_differential_smoke() {
 #[ignore = "phase gate: 100,000+ randomized ops"]
 async fn phase4_gate_full() {
     let seeds = maki_test_support::seeds::gate(50);
-    let long = seeds.start() + 999;
+    let long = seeds
+        .start()
+        .checked_add(999)
+        .expect("MAKI_SWEEP_SEED_BASE must leave room for the long run's seed");
     for seed in seeds {
         differential_run(seed, 2000).await;
     }
