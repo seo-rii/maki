@@ -222,6 +222,14 @@ async fn authenticated_http_tamper_and_context_probes() {
     verify_probes(&provider_for(&server).await).await;
 }
 
+/// SPEC §51's conformance suite, with its tamper and context probes and its
+/// wide batch, over authenticated ciphertext (see `verify_conformance`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticated_http_passes_provider_conformance() {
+    let server = TestServer::start(authenticated(1)).await;
+    verify_conformance(&provider_for(&server).await).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_context_refusals_require_exact_status_and_one_field() {
     let server = TestServer::start(Arc::new(|_| ResponseSpec::status(400))).await;

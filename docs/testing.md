@@ -1114,7 +1114,16 @@ See [space reclamation](space-reclamation.md) for supported semantics and limits
 `maki-crypto-websocket/tests/wss_tls.rs` and
 `maki-crypto-grpc/src/tls_tests.rs` run local TLS/mTLS peers, verify trust and
 hostname rejection, and preserve the transport request contracts. The WSS suite
-also uses a TLS-1.2-only peer and checks the exact upgrade URI. Each transport
+also uses a TLS-1.2-only peer and checks the exact upgrade URI. Certificate
+validity periods are rustls's own check, since no transport installs a verifier
+or time source of its own; `maki-crypto-http/tests/phase8_tls.rs`, `wss_tls.rs`
+and gRPC's `review_grpc_tls_classification.rs` pin a server certificate that
+has expired or is not valid yet as an endpoint failure, and the first two and
+gRPC's `review_tls_failure_in_call.rs` an expired client certificate refused by
+a TLS 1.2 peer. Each remote transport's `tests/review_integrity.rs` runs the
+provider conformance suite against an authenticated fake (integrity and context
+binding `Verified`), so its tamper and context probes run on every transport;
+the phase tests' XOR fakes skip them. Each transport
 crate's `tests/review_default_trust.rs` checks the shared default trust against
 servers of three test CAs: one in the host's trust store, one in `ca_file` and
 one in neither, then with the host's store emptied. It points `SSL_CERT_FILE`
