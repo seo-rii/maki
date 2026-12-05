@@ -35,6 +35,9 @@ ETCD_CFG = '#[cfg(all(unix, feature = "etcd-qualification"))]'
 DAEMON = ROOT / "crates" / "maki-nbdkit" / "src" / "daemon.rs"
 PLUGIN_STEP = "nbdkit plugin build (cdylib + plugin_init symbol)"
 BYTECODE_STEP = "Python suites leave no bytecode in the checkout (Linux)"
+LINT_STEP = "Python lint (Linux)"
+LINT_CONFIG = ROOT / "ruff.toml"
+LINT_REQUIREMENTS = ROOT / "scripts" / "lint-requirements.txt"
 FAKE_STEP = 'release build refuses provider = "fake"'
 KERNEL_RUNNER_STEP = "attach lifecycle through the privileged runner"
 QUICKSTART_STEP = "documented quick start on the installed package"
@@ -170,6 +173,42 @@ class ReleaseGateContract(unittest.TestCase):
                           if word.startswith("--") and word not in (
                               "--workspace", "--release", "--locked", "--no-fail-fast",
                               "--test")], [])
+
+    def test_the_core_gates_also_run_with_the_debug_sanitizers(self):
+        # The overlay, journal and volume sanitizers are compiled only with
+        # debug assertions, which the release profile turns off, so the
+        # release gates run the long sweeps without them. Every maki-core
+        # binary that holds an ignored test runs again under a profile that
+        # is the release profile with debug assertions on.
+        command = gate_command(SANITIZER_GATE_STEP)
+        self.assertEqual(command[:7], ["cargo", "test", "--workspace", "--profile",
+                                       SANITIZER_PROFILE, "--locked", "--no-fail-fast"])
+        self.assertEqual(command[command.index("--"):], ["--", "--ignored"])
+        listed = [command[i + 1] for i, word in enumerate(command[:command.index("--")])
+                  if word == "--test"]
+        self.assertEqual(len(listed), len(set(listed)))
+        found, _ = ignored_test_targets(members=["crates/maki-core"])
+        self.assertEqual(sorted(listed), sorted(found))
+        self.assertGreaterEqual(len(listed), 8)
+        self.assertEqual([word for word in command[:command.index("--")]
+                          if word.startswith("--") and word not in (
+                              "--workspace", "--profile", "--locked", "--no-fail-fast",
+                              "--test")], [])
+        # It runs after a failing release gate as well.
+        step = dict(steps(jobs()["nightly-gates"]))[SANITIZER_GATE_STEP]
+        self.assertEqual(step_condition(step), NOT_CANCELLED)
+
+    def test_the_sanitizer_profile_is_release_with_debug_assertions(self):
+        import tomllib
+        profiles = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]
+        profile = profiles[SANITIZER_PROFILE]
+        # Only what makes it the release build with the checks compiled in:
+        # the release overflow checks and line tables come by inheritance.
+        self.assertEqual({key: value for key, value in profile.items() if key != "package"},
+                         {"inherits": "release", "debug-assertions": True})
+        # Dependencies stay as release ships them; no override reaches a
+        # workspace crate.
+        self.assertEqual(profile.get("package", {}), {"*": {"debug-assertions": False}})
 
     def test_the_gate_target_discovery_sees_every_form_of_ignore(self):
         for text, ignored in (
@@ -371,6 +410,46 @@ class PythonSuites(unittest.TestCase):
             self.assertIn("campaign_io.cpython-311.opt-1.pyc", result.stderr)
 
 
+class PythonLint(unittest.TestCase):
+    """The script and packaging tooling is linted on every change: ruff with
+    pyflakes' checks and pycodestyle's error classes, installed from PyPI by
+    exact version and wheel hash."""
+
+    def test_the_configuration_selects_the_error_classes_for_the_oldest_python(self):
+        config = [line for line in LINT_CONFIG.read_text().splitlines()
+                  if line.strip() and not line.lstrip().startswith("#")]
+        # EL9's Python 3.9 runs the RPM builder and its suite (the rhel9
+        # job); vendor/ holds upstream sources, which are not ours to lint.
+        self.assertEqual(config, ['target-version = "py39"',
+                                  'extend-exclude = ["vendor"]',
+                                  "[lint]",
+                                  'select = ["E4", "E7", "E9", "F"]'])
+
+    def test_the_linter_is_installed_by_exact_version_and_wheel_hash(self):
+        text = LINT_REQUIREMENTS.read_text().replace("\\\n", " ")
+        requirements = [line.split() for line in text.splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(len(requirements), 1, requirements)
+        requirement, *hashes = requirements[0]
+        self.assertRegex(requirement, r"^ruff==\d+\.\d+\.\d+$")
+        self.assertGreater(len(hashes), 0)
+        self.assertEqual(len(set(hashes)), len(hashes))
+        for value in hashes:
+            self.assertRegex(value, r"^--hash=sha256:[0-9a-f]{64}$")
+
+    def test_the_pull_request_job_lints_on_linux(self):
+        # Hashes are required, so pip refuses a wheel the file does not
+        # name, and only wheels are taken: no build runs on the runner.
+        self.assertEqual(step_script(LINT_STEP),
+                         "python3 -m pip install --require-hashes --only-binary :all: --no-deps \\\n"
+                         "  -r scripts/lint-requirements.txt\n"
+                         "python3 -m ruff check --no-cache\n")
+        job = PythonSuites.pull_request_job(self)
+        self.assertLess(job.index("uses: actions/setup-python@"), job.index(f"- name: {LINT_STEP}\n"))
+        self.assertIn(f"      - name: {LINT_STEP}\n"
+                      "        if: ${{ !cancelled() && runner.os == 'Linux' }}\n", job)
+
+
 @unittest.skipUnless(os.name == "posix", "the nightly steps run in bash on Linux runners")
 class NightlyArtifactGates(unittest.TestCase):
     def setUp(self):
@@ -446,6 +525,8 @@ class NightlyArtifactGates(unittest.TestCase):
 
 
 GATE_STEP = "phase gates (release)"
+SANITIZER_GATE_STEP = "core gates with the debug sanitizers (release-checked)"
+SANITIZER_PROFILE = "release-checked"
 # An `#[ignore]` attribute, plain or under `cfg_attr`.
 IGNORE_ATTRIBUTE = re.compile(r"#\[\s*(?:ignore\b|cfg_attr\((?:[^\]]*[,(\s])?ignore\b)")
 # Ignored tests outside a test target that are not release gates: the
@@ -454,23 +535,24 @@ FIXTURE_PATH = "crates/maki-privileged/src/command_tests.rs"
 FIXTURE_ATTRIBUTE = '#[ignore = "subprocess fixture, invoked explicitly by the command tests"]'
 
 
-def gate_command():
-    """The nightly gate step's command, as words: one command, plain or
+def gate_command(name=GATE_STEP):
+    """A nightly gate step's command, as words: one command, plain or
     folded (`>-`) over several lines."""
-    step = dict(steps(jobs()["nightly-gates"]))[GATE_STEP]
+    step = dict(steps(jobs()["nightly-gates"]))[name]
     run = re.search(r"(?m)^        run: (?:>-\n((?:          .*\n)+)|(.+)\n)", step)
-    assert run is not None, f"{GATE_STEP} must run one command"
+    assert run is not None, f"{name} must run one command"
     return shlex.split(run.group(1) or run.group(2))
 
 
-def ignored_test_targets():
-    """The test targets of the workspace members that hold an ignored test,
-    and the files holding one that map to no test target the gate step can
-    name (a `src/` file other than a known fixture, a shared module under
-    `tests/`)."""
+def ignored_test_targets(members=None):
+    """The test targets of the workspace members (or of the members named)
+    that hold an ignored test, and the files holding one that map to no test
+    target the gate step can name (a `src/` file other than a known fixture,
+    a shared module under `tests/`)."""
     import tomllib
     found, unmapped = set(), []
-    members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
+    if members is None:
+        members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
     for member in members:
         manifest = (ROOT / member / "Cargo.toml").read_text()
         # Test targets are discovered by file name: a target declared in the
@@ -618,8 +700,15 @@ class RhelUserspaceJob(unittest.TestCase):
         self.assertIn("run: python3 -B scripts/run_cargo_tests.py --locked --no-fail-fast "
                       "-p maki-privileged -p maki-attach -p maki-nbdkit\n",
                       self.step("helper, attach and plugin suites"))
-        self.assertIn("run: python3 -B -m unittest scripts.test_rpm_package -v\n",
+        # The RPM tests skip where a tool is missing; here the runner fails
+        # such a skip. Only the comparison with the Debian package may skip:
+        # EL9 has no dpkg-deb, and the pr job compares the two.
+        self.assertIn("run: |\n"
+                      "          python3 -B scripts/run_python_tests.py \\\n"
+                      "            --allow-skip scripts.test_rpm_package.SameFilesAsTheDebianPackage \\\n"
+                      "            scripts.test_rpm_package -v\n",
                       self.step("RPM package contract"))
+        self.assertIsNone(re.search(r"-m\s+unittest", self.job))
 
     def test_the_built_rpm_is_installed_checked_and_refuses_removal_under_a_record(self):
         script = self.step("install and remove the RPM")
@@ -1086,6 +1175,7 @@ STEP_CONDITIONS = {
         ("parser erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
         ("TLS erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
         ("transport framing erasure and upstream compatibility (Linux)", NOT_CANCELLED_LINUX),
+        (LINT_STEP, NOT_CANCELLED_LINUX),
         ("fault campaign oracles (Linux)", NOT_CANCELLED_LINUX),
         ("Debian package contract (Linux)", NOT_CANCELLED_LINUX),
         ("RPM package contract (Linux)", NOT_CANCELLED_LINUX),
@@ -1134,6 +1224,7 @@ STEP_CONDITIONS = {
     "el9-guest": [],
     "nightly-gates": SETUP + [
         ("phase gates (release)", None),
+        (SANITIZER_GATE_STEP, NOT_CANCELLED),
         (PLUGIN_STEP, NOT_CANCELLED),
         (FAKE_STEP, NOT_CANCELLED),
     ],

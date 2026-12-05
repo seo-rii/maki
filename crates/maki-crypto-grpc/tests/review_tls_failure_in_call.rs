@@ -399,7 +399,7 @@ fn would_block(error: &std::io::Error) -> bool {
 /// client reads the alert. Returns the server's handshake error.
 fn refusing_server(
     tls13: bool,
-    client_ca: rcgen::CertifiedKey,
+    client_ca: rustls::pki_types::CertificateDer<'static>,
     hold: Duration,
 ) -> (
     std::net::SocketAddr,
@@ -417,7 +417,7 @@ fn refusing_server(
             .unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(client_ca.cert.der().clone()).unwrap();
+        roots.add(client_ca).unwrap();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
@@ -467,15 +467,26 @@ fn refusing_server(
 /// The client's error for a refused client certificate, after checking that
 /// the fixture really refused it (and did not just time out).
 async fn refusal(tls13: bool, present_foreign_certificate: bool) -> CryptoError {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let client_ca = rcgen::generate_simple_self_signed(vec!["client-ca".into()]).unwrap();
+    let presented = present_foreign_certificate
+        .then(|| rcgen::generate_simple_self_signed(vec!["foreign-client".into()]).unwrap());
+    refusal_of(tls13, client_ca.cert.der().clone(), presented)
+        .await
+        .0
+}
+
+/// The client's error when a server that trusts `client_ca` is presented
+/// `presented` (or no certificate), and the rustls error that refused it.
+async fn refusal_of(
+    tls13: bool,
+    client_ca: rustls::pki_types::CertificateDer<'static>,
+    presented: Option<rcgen::CertifiedKey>,
+) -> (CryptoError, rustls::Error) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let (address, server_pem, server) = refusing_server(tls13, client_ca, Duration::from_secs(2));
-    let client_identity = present_foreign_certificate.then(|| {
-        let foreign = rcgen::generate_simple_self_signed(vec!["foreign-client".into()]).unwrap();
-        GrpcClientIdentity {
-            certificate_pem: foreign.cert.pem().into_bytes(),
-            private_key_pem: SecretBuffer::from_vec(foreign.key_pair.serialize_pem().into_bytes()),
-        }
+    let client_identity = presented.map(|presented| GrpcClientIdentity {
+        certificate_pem: presented.cert.pem().into_bytes(),
+        private_key_pem: SecretBuffer::from_vec(presented.key_pair.serialize_pem().into_bytes()),
     });
     let provider = GrpcCryptoProvider::new_with_tls(
         spec(format!("https://{address}")),
@@ -490,13 +501,13 @@ async fn refusal(tls13: bool, present_foreign_certificate: bool) -> CryptoError 
         .join()
         .unwrap()
         .expect("the fixture must refuse the client certificate");
-    assert!(
-        refused
-            .get_ref()
-            .is_some_and(|source| source.is::<rustls::Error>()),
-        "the fixture's handshake must fail in rustls, not on the socket: {refused:?}"
-    );
-    error
+    let Some(why) = refused
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<rustls::Error>())
+    else {
+        panic!("the fixture's handshake must fail in rustls, not on the socket: {refused:?}");
+    };
+    (error, why.clone())
 }
 
 /// The documented exception: what the HTTP/2 library hands the call after a
@@ -530,4 +541,32 @@ async fn a_tls12_refusal_inside_the_handshake_is_an_endpoint_failure() {
         assert_eq!(error.to_string(), TLS_FAILURE);
         assert!(error.is_not_sent(), "{error:?}");
     }
+}
+
+/// A client certificate the server would trust but whose validity period
+/// ended in 2000 (certificate validity is rustls's own check on both sides),
+/// refused inside a TLS 1.2 handshake: an endpoint failure, not sent. Under
+/// TLS 1.3 the refusal reaches the call as the documented exception above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls12_refusal_of_an_expired_client_certificate_is_an_endpoint_failure() {
+    let mut params = rcgen::CertificateParams::new(vec!["expired-client".into()]).unwrap();
+    params.not_before = rcgen::date_time_ymd(1990, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2000, 1, 1);
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let client_ca = cert.der().clone();
+    let presented = rcgen::CertifiedKey { cert, key_pair };
+    let (error, why) = refusal_of(false, client_ca, Some(presented)).await;
+    assert!(
+        matches!(
+            why,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. }
+            )
+        ),
+        "the fixture must refuse the certificate as expired: {why:?}"
+    );
+    assert_eq!(error.class(), ErrorClass::EndpointFatal, "{error}");
+    assert_eq!(error.to_string(), TLS_FAILURE);
+    assert!(error.is_not_sent(), "{error:?}");
 }

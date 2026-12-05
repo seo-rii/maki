@@ -1,4 +1,5 @@
 use super::*;
+use crate::witness_tls;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 
@@ -7,23 +8,6 @@ struct Fixture {
     server: Arc<Server>,
     client: Client,
     listener: TcpListener,
-}
-
-pub(super) fn files(dir: &Path, name: &str, cert: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let tls = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca.pem")),
-        cert_file: dir.join(format!("{name}.cert.pem")),
-        key_file: dir.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&tls.ca_file, ca).unwrap();
-    std::fs::write(&tls.cert_file, cert.cert.pem()).unwrap();
-    std::fs::write(&tls.key_file, cert.key_pair.serialize_pem()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    tls
 }
 
 impl Fixture {
@@ -38,8 +22,10 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let client_cert = rcgen::generate_simple_self_signed(vec!["alice".into()]).unwrap();
-        let server_tls = files(dir.path(), "server", &server_cert, &client_cert.cert.pem());
-        let client_tls = files(dir.path(), "client", &client_cert, &server_cert.cert.pem());
+        let server_tls =
+            witness_tls::write(dir.path(), "server", &server_cert, &client_cert.cert.pem());
+        let client_tls =
+            witness_tls::write(dir.path(), "client", &client_cert, &server_cert.cert.pem());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         Self {
             server: Arc::new(
@@ -634,7 +620,9 @@ fn a_poisoned_state_store_is_reported_once() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let handler = record_handler(StateStore::create(&path, [5; 16]).unwrap());
+    let handler = record_handler(LocalAuthority::from(
+        StateStore::create(&path, [5; 16]).unwrap(),
+    ));
     let request = serde_json::to_vec(&inspect_request()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     handler(Role::Writer, &request, deadline).unwrap();
@@ -705,7 +693,9 @@ fn the_local_authority_does_not_apply_an_operation_past_its_deadline() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let handler = record_handler(StateStore::create(&path, [5; 16]).unwrap());
+    let handler = record_handler(LocalAuthority::from(
+        StateStore::create(&path, [5; 16]).unwrap(),
+    ));
     let inspect = serde_json::to_vec(&inspect_request()).unwrap();
     let later = Instant::now() + Duration::from_secs(60);
     let initial = handler(Role::Writer, &inspect, later).unwrap();

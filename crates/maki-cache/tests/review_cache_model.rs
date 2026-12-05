@@ -2,7 +2,11 @@
 //! thousands of random put/get/invalidate/resize/TTL operations against an
 //! independent reference model. Checks exact hit/miss semantics (version
 //! match, TTL), LRU eviction order, byte accounting, the size bound after
-//! every operation, and that a stale version is never served.
+//! every operation, and that a stale version is never served. Puts also
+//! carry the version before the latest, as a slow reader that finishes
+//! decrypting after a faster one cached the newer version does: the newer
+//! entry is kept, untouched, expired or not (R5-020), and each run must
+//! take that branch.
 //!
 //! The engine caches fixed-size read units whose provider buffers can carry
 //! spare capacity, which the cache may keep or compact. The padded runs give
@@ -36,6 +40,8 @@ struct Model {
     max_bytes: u64,
     ttl: Duration,
     tick: u64,
+    /// Puts refused because a newer version was cached.
+    kept_newer: u64,
 }
 
 impl Model {
@@ -57,6 +63,7 @@ impl Model {
     fn put(&mut self, unit: u64, seq: u64, len: u64, now: Duration) {
         // A newer cached version is kept (R5-020).
         if self.entries.get(&unit).is_some_and(|e| e.seq > seq) {
+            self.kept_newer += 1;
             return;
         }
         self.entries.remove(&unit);
@@ -168,13 +175,16 @@ fn run(seed: u64, unit_len: Option<usize>) {
         let now = clock.now();
         match rng.random_range(0..100u32) {
             0..=39 => {
-                // put a (possibly new) version
-                let seq = if rng.random_bool(0.7) {
-                    let s = latest_seq.get(&unit).copied().unwrap_or(0) + 1;
-                    latest_seq.insert(unit, s);
-                    s
-                } else {
-                    latest_seq.get(&unit).copied().unwrap_or(1)
+                // put a new version, the latest one again, or (a slow
+                // reader) the one before it; `latest_seq` never goes back
+                let latest = latest_seq.get(&unit).copied().unwrap_or(0);
+                let seq = match rng.random_range(0..100u32) {
+                    0..=59 => {
+                        latest_seq.insert(unit, latest + 1);
+                        latest + 1
+                    }
+                    60..=84 => latest.max(1),
+                    _ => latest.saturating_sub(1).max(1),
                 };
                 let (len, spare) = match unit_len {
                     None => ([64usize, 128, 256, 512, 1024][rng.random_range(0..5)], 0),
@@ -278,6 +288,10 @@ fn run(seed: u64, unit_len: Option<usize>) {
         assert_eq!(stats.hits, hits);
         assert_eq!(stats.misses, misses);
     }
+    assert!(
+        model.kept_newer > 0,
+        "seed {seed}: no put found a newer version cached"
+    );
 }
 
 /// A resize that evicts must remove the least recently used entries first,

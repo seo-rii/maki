@@ -14,10 +14,12 @@
 //! Linux only: the client reads the alert the frontend sent before its reset,
 //! which Linux keeps readable after the reset arrives.
 #![cfg(target_os = "linux")]
+#[path = "support/witness_tls.rs"]
+mod witness_tls;
+
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -65,20 +67,6 @@ fn pin(cpu: usize) {
     }
 }
 
-fn save(dir: &Path, name: &str, key: &rcgen::CertifiedKey, ca: &str) -> TlsFiles {
-    let tls = TlsFiles {
-        ca_file: dir.join(format!("{name}.ca.pem")),
-        cert_file: dir.join(format!("{name}.cert.pem")),
-        key_file: dir.join(format!("{name}.key.pem")),
-    };
-    std::fs::write(&tls.ca_file, ca).unwrap();
-    std::fs::write(&tls.cert_file, key.cert.pem()).unwrap();
-    std::fs::write(&tls.key_file, key.key_pair.serialize_pem()).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tls.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    tls
-}
-
 struct Fixture {
     directory: tempfile::TempDir,
     cpu: usize,
@@ -111,10 +99,15 @@ impl Fixture {
         let other_ca = params.self_signed(&key).unwrap().pem();
         Self {
             cpu,
-            trusting: save(directory.path(), "trusting", &server, &writer.cert.pem()),
-            other_ca: save(directory.path(), "other-ca", &server, &other_ca),
-            same_name_other_key: save(directory.path(), "same-name", &server, &impostor.cert.pem()),
-            writer: save(directory.path(), "writer", &writer, &server.cert.pem()),
+            trusting: witness_tls::write(directory.path(), "trusting", &server, &writer.cert.pem()),
+            other_ca: witness_tls::write(directory.path(), "other-ca", &server, &other_ca),
+            same_name_other_key: witness_tls::write(
+                directory.path(),
+                "same-name",
+                &server,
+                &impostor.cert.pem(),
+            ),
+            writer: witness_tls::write(directory.path(), "writer", &writer, &server.cert.pem()),
             writer_fingerprint: certificate_fingerprint(writer.cert.der()),
             directory,
         }
@@ -149,9 +142,9 @@ impl Fixture {
     }
 
     fn state(&self, name: &str) -> Arc<Handler> {
-        maki_witness::state_handler(
+        maki_witness::state_handler(maki_witness::LocalAuthority::from(
             StateStore::create(&self.directory.path().join(name), IDENTITY).unwrap(),
-        )
+        ))
     }
 
     /// The frontend's identity, with `verifier` or no client authentication.

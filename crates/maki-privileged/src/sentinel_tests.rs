@@ -1,6 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
-static NEXT: AtomicU64 = AtomicU64::new(0);
+use crate::test_support::TempRoot;
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
 
 #[test]
@@ -19,16 +18,10 @@ fn review_f05_existing_sentinel_accepts_volume_uuid_case_change() {
     .is_err());
 }
 
-struct Fixture(PathBuf);
+struct Fixture(TempRoot);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "maki-atomic-sentinel-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TempRoot::new("atomic-sentinel"))
     }
     fn mountpoint(&self) -> &str {
         self.0.to_str().unwrap()
@@ -38,11 +31,6 @@ impl Fixture {
             mountpoint: self.mountpoint().into(),
             volume_uuid: UUID.into(),
         }
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

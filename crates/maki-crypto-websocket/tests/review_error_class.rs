@@ -38,6 +38,8 @@ fn input() -> [PlaintextUnit; 1] {
 struct Server {
     url: String,
     error: Arc<Mutex<Option<Value>>>,
+    /// An `error` member a success response carries beside its items.
+    success_error: Arc<Mutex<Option<Value>>>,
     calls: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
@@ -81,6 +83,7 @@ impl Server {
             url,
             calls,
             error: Arc::new(Mutex::new(None)),
+            success_error: Arc::new(Mutex::new(None)),
             task,
         }
     }
@@ -89,13 +92,16 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let error = Arc::new(Mutex::new(None::<Value>));
+        let success_error = Arc::new(Mutex::new(None::<Value>));
         let calls = Arc::new(AtomicUsize::new(0));
         let state = error.clone();
+        let success_state = success_error.clone();
         let count = calls.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((socket, _)) = listener.accept().await {
                 let state = state.clone();
+                let success_state = success_state.clone();
                 let count = count.clone();
                 connections.spawn(async move {
                     let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
@@ -121,7 +127,11 @@ impl Server {
                                         json!({"unit": item["unit"], "data": base64::engine::general_purpose::STANDARD.encode(data)})
                                     })
                                     .collect();
-                                json!({"id": request["id"], "items": items})
+                                let mut response = json!({"id": request["id"], "items": items});
+                                if let Some(error) = success_state.lock().unwrap().clone() {
+                                    response["error"] = error;
+                                }
+                                response
                             }
                         };
                         if ws.send(response.to_string().into()).await.is_err() {
@@ -134,6 +144,7 @@ impl Server {
         Self {
             url,
             error,
+            success_error,
             calls,
             task,
         }
@@ -259,6 +270,47 @@ async fn missing_and_malformed_error_classes_are_contract_violations() {
         assert!(matches!(error, CryptoError::Contract(_)), "{error:?}");
     }
     assert_eq!(server.calls.load(Ordering::SeqCst), 5);
+}
+
+/// Serializers that write an absent optional member as `null` (Go without
+/// `omitempty`, Jackson's defaults) put `"error": null` on every success
+/// frame. A null `error` is no error: the frame's items are its answer, and
+/// the attach self-test passes. Any other non-object `error` still selects
+/// the error path and is a contract violation, items or not.
+#[tokio::test]
+async fn a_null_error_beside_items_is_a_success() {
+    let server = Server::start().await;
+    let provider = server.provider(true);
+    *server.success_error.lock().unwrap() = Some(Value::Null);
+    maki_crypto::selftest::provider_conformance(
+        provider.as_ref(),
+        &context(),
+        UNIT,
+        "review-error-v1",
+    )
+    .await
+    .unwrap();
+    let output = provider.encrypt_batch(&context(), &input()).await.unwrap();
+    assert_eq!(output[0].data, vec![0x42 ^ 0x5a; UNIT]);
+
+    for error in [
+        json!(false),
+        json!(0),
+        json!(""),
+        json!([]),
+        json!({}),
+        json!({"class": null}),
+    ] {
+        *server.success_error.lock().unwrap() = Some(error.clone());
+        let refused = provider
+            .encrypt_batch(&context(), &input())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, CryptoError::Contract(_)),
+            "{error}: {refused:?}"
+        );
+    }
 }
 
 #[tokio::test]

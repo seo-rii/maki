@@ -266,6 +266,10 @@ async fn oversized_outgoing_request_is_rejected_before_send() {
 }
 
 /// Every transport must pass the same provider conformance suite (SPEC §51).
+/// This XOR fake declares neither integrity nor context binding, so the
+/// suite skips its tamper and context probes here;
+/// `authenticated_websocket_passes_provider_conformance` (review_integrity.rs)
+/// runs the whole suite against an authenticated fake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_passes_provider_conformance() {
     let (url, _) = ws_server(Mode::Normal).await;

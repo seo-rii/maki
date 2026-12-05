@@ -1423,6 +1423,11 @@ status is `Retryable`.
 | `bad-request` | `NonRetryableRequest` |
 | Anything else, a missing class included | Contract violation |
 
+A WebSocket response whose `error` member is `null` is not an error frame: it
+is read as if the member were absent, so its `items` must answer the request.
+Any other `error` value, one that is not an object included, makes the frame
+an error frame and is classified by the table above.
+
 A member that a WebSocket response repeats is read from its last occurrence,
 so a frame's class is the last `class` member of its last `error` member. An
 `integrity` or `unsupported-context` class selected this way is a contract
@@ -3280,11 +3285,13 @@ valid power-loss evidence.
 # 55. CI Strategy
 
 The checked-in workflow runs the pull-request suite on Linux and Windows.
-Scheduled nightly jobs run every ignored release gate (no name filter), the
-plugin build/ABI check, fake-provider refusal, and every fuzz target for 30
-seconds from its committed seeds and the corpus kept from a fuzz
-qualification, both of which the pull-request suite replays. The DB gate is a simulated commit
-ledger; it does not run SQLite, PostgreSQL or a kernel XFS stack. The broader
+Scheduled nightly jobs run every ignored release gate (no name filter),
+maki-core's gates again with the debug-build sanitizers compiled in (the
+`release-checked` profile), the plugin build/ABI check, fake-provider
+refusal, and every fuzz target for 30 seconds from its committed seeds and
+the corpus kept from a fuzz qualification. The pull-request suite replays
+both. The DB gate is a simulated commit ledger; it does not run SQLite,
+PostgreSQL or a kernel XFS stack. The broader
 tiers below are qualification targets. Continued fuzzing, systemd sandbox,
 real DB/XFS, weekly and release qualification require separate runners and
 recorded results; a green push or nightly run does not certify those targets.
