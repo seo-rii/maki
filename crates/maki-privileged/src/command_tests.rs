@@ -1,20 +1,16 @@
 //! Safe subprocess fixtures: even the baseline implementation finishes within
 //! ten seconds. These tests never call a storage utility or touch a device.
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::test_support::TempRoot;
+
 use super::command::{
     capture, finish_by, state_parent_and_group, step_deadline, Policy, CLEANUP_UNFINISHED,
 };
-
-/// Fixture directories are named by pid + wall clock; the clock can repeat
-/// within one process (coarse ticks), so a per-process sequence keeps them
-/// unique.
-static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The limit a timed fixture runs under. Each fixture is a fresh copy of
 /// this test binary, which must start, pass libtest's dispatch and write its
@@ -37,22 +33,12 @@ fn policy() -> Policy {
     }
 }
 
-struct Fixture(PathBuf);
+/// The directory a child fixture writes its pid files into. Dropping it
+/// ends the known descendant before the directory goes.
+struct Fixture(TempRoot);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "maki-command-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                | (u128::from(FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    << 96)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
+        Self(TempRoot::new("command"))
     }
     fn command(&self, scenario: &str) -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -63,7 +49,7 @@ impl Fixture {
             "--nocapture",
         ])
         .env("MAKI_COMMAND_SCENARIO", scenario)
-        .env("MAKI_COMMAND_FIXTURE_DIR", &self.0)
+        .env("MAKI_COMMAND_FIXTURE_DIR", self.0.as_os_str())
         .process_group(0);
         cmd
     }
@@ -100,7 +86,6 @@ impl Drop for Fixture {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

@@ -1,44 +1,17 @@
 use super::*;
-
-/// Fixture directories are named by pid + wall clock; the clock can repeat
-/// within one process (coarse ticks), so a per-process sequence keeps them
-/// unique.
-static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+use crate::test_support::{open_state, TempRoot};
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::PathBuf;
 use std::time::Duration;
 
-struct Fixture(PathBuf);
+struct Fixture(TempRoot);
 
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "maki-trusted-state-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                | (u128::from(FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    << 96)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
+        Self(TempRoot::new("trusted-state"))
     }
 
     fn state(&self) -> io::Result<TrustedState> {
-        TrustedState::open_beneath(
-            File::open(&self.0)?,
-            Path::new("state"),
-            self.0.metadata()?.uid(),
-        )
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        open_state(&self.0)
     }
 }
 
