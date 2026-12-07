@@ -12,11 +12,13 @@
 # seeds and keeps what it finds in fuzz/corpus/<target>, which is not
 # committed either; a crash's input goes to fuzz/artifacts/<target>.
 #   cp Cargo.lock fuzz/Cargo.lock
-#   cargo +nightly fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=60
-# Add -max_len=8192 for format_decoders and format_records (a superblock is
-# a 4096-byte frame after the byte that selects the decoder, longer than
-# libFuzzer's default limit of 4096 bytes) and -max_len=70000 for
-# nbd_handshake (beyond the client's 64 KiB byte limit). The fuzz job of
+#   cargo +nightly fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- \
+#     -max_len="$(python3 -B scripts/fuzz_campaign.py max-len <target>)" -max_total_time=60
+# The length is the one the fuzz job and the qualification use (MAX_LEN in
+# scripts/fuzz_campaign.py, docs/testing.md#fuzzing): libFuzzer's default
+# of 4096 bytes, or one beyond the bound a target's readers check on a
+# longer input. Without -max_len libFuzzer takes the longest seed's length
+# (at least 4096 bytes) and generates no longer input. The fuzz job of
 # .github/workflows/ci.yml runs every target so for 30 seconds.
 
 [package]
