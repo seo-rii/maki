@@ -21,6 +21,7 @@ use maki_crypto_http::{
     BodySpec, HttpCryptoProvider, HttpProviderSpec, OpSpec, PayloadEncoding, RespKind, RespSpec,
     TlsSpec,
 };
+use maki_test_support::net::ClosedPort;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -223,9 +224,8 @@ fn not_retry_safe(peers: Vec<(&str, Arc<dyn CryptoProvider>)>) -> EndpointSet {
 #[tokio::test]
 async fn a_refused_connection_fails_a_non_retry_safe_request_over_to_a_peer() {
     // Keep the port bound without listening throughout the request.
-    let closed = tokio::net::TcpSocket::new_v4().unwrap();
-    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let down = format!("http://{}", closed.local_addr().unwrap());
+    let closed = ClosedPort::new();
+    let down = closed.url("http");
     let good = Peer::start(Mode::Serve).await;
     let set = not_retry_safe(vec![
         ("down", provider(&down, None)),

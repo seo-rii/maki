@@ -21,6 +21,7 @@ use maki_crypto::{
     PlaintextUnit, SecretBuffer, SystemClock,
 };
 use maki_crypto_websocket::{WsCryptoProvider, WsProviderSpec};
+use maki_test_support::net::ClosedPort;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -236,26 +237,6 @@ fn not_retry_safe(peers: Vec<(&str, Arc<dyn CryptoProvider>)>) -> EndpointSet {
     .with_plaintext_size(UNIT as u32)
 }
 
-/// An endpoint that refuses every connection for as long as it lives: its
-/// socket is bound and never listens. The bound socket also keeps the port;
-/// a listener dropped once its address was taken frees it, and the kernel
-/// may give it to the next `127.0.0.1:0` bind of any test.
-struct ClosedPort {
-    url: String,
-    _socket: tokio::net::TcpSocket,
-}
-
-impl ClosedPort {
-    fn new() -> Self {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        Self {
-            url: format!("ws://{}", socket.local_addr().unwrap()),
-            _socket: socket,
-        }
-    }
-}
-
 /// The tests of this file run side by side in one process, and each binds
 /// `127.0.0.1:0` for its peers. The refused endpoint's port must stay out of
 /// their reach for as long as a test uses it: one that another test's peer
@@ -263,7 +244,7 @@ impl ClosedPort {
 #[tokio::test]
 async fn the_refused_endpoint_keeps_its_port_while_a_test_uses_it() {
     let down = ClosedPort::new();
-    let address: std::net::SocketAddr = down.url.strip_prefix("ws://").unwrap().parse().unwrap();
+    let address = down.address();
     // The kernel gives a listener only a port that it could bind like this.
     let taken = TcpListener::bind(address).await;
     assert!(
@@ -282,7 +263,7 @@ async fn a_refused_connection_fails_a_non_retry_safe_request_over_to_a_peer() {
     let down = ClosedPort::new();
     let good = Peer::start(|_| Connection::Serve).await;
     let set = not_retry_safe(vec![
-        ("down", provider(&down.url, false)),
+        ("down", provider(&down.url("ws"), false)),
         ("good", good.provider(false)),
     ]);
     let output = set

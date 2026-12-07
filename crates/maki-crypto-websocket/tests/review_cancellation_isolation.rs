@@ -16,8 +16,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-#[path = "common/paused_time.rs"]
-mod paused_time;
+use maki_test_support::paused_time::without_advancing;
 
 struct Request {
     generation: usize,
@@ -249,7 +248,7 @@ async fn successful_concurrent_requests_keep_the_connection_reusable() {
 
 #[tokio::test(start_paused = true)]
 async fn request_deadline_preserves_a_younger_sibling() {
-    paused_time::bounded(async {
+    without_advancing(async {
         let mut server = Server::start().await;
         let provider = server.provider();
         let expired = launch(&provider, 1);
