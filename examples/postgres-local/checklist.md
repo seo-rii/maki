@@ -22,8 +22,9 @@ rule it enforces. Guide: [PostgreSQL deployment](../../docs/deployment/postgres.
 ## Data plane
 
 - [ ] `/etc/maki/volumes/postgres.toml` is `root:maki 0640` and uses
-      `local-aes-gcm-siv` or a remote provider with `integrity` and
-      `context_binding` declared `contractual`
+      `crypto.provider_policy = "local-aead"` with `local-aes-gcm-siv`, or
+      explicitly permits a trusted remote service with `local-aead-or-remote-contract`
+      and both `integrity` and `context_binding` declared `contractual`
 - [ ] `security.require_secure_swap_policy = true`, `disable_core_dump = true`
 - [ ] `journal_emergency_reserve_bytes` and `checkpoint_reserve_bytes` are non-zero
 - [ ] `/etc/maki/secrets/postgres.token` is `root:root 0400`, 32 bytes, and a

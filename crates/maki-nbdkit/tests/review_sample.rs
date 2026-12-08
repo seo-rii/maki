@@ -195,3 +195,45 @@ async fn production_sample_requires_authenticated_full_context_encryption() {
         "AEAD does not prove freshness"
     );
 }
+
+#[tokio::test]
+async fn provider_policy_precedes_create_recovery_and_credential_lookup() {
+    use maki_nbdkit::daemon::{attach_from_config, build_provider};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("uncreated");
+    let raw = sample_with_root(&root.to_string_lossy().replace('\\', "/"))
+        .replace("local-aead-or-remote-contract", "local-aead");
+    let config = maki_format::config::parse_config(&raw).unwrap();
+    let creation =
+        create_volume_from_config_str(&raw).expect_err("create must refuse the remote provider");
+    assert!(
+        creation.to_string().contains("crypto.provider_policy"),
+        "{creation}"
+    );
+    assert!(!root.exists());
+
+    // These public entry points also accept programmatically supplied configs.
+    let attach = attach_from_config(&config)
+        .await
+        .expect_err("attach must refuse before recovery");
+    assert!(
+        attach.to_string().contains("crypto.provider_policy"),
+        "{attach}"
+    );
+    let keys = MapKeySource::new();
+    let http = HttpCryptoProvider::from_config(&config, "https://crypto.internal", &keys)
+        .expect_err("HTTP construction must refuse before looking up credentials");
+    assert!(
+        http.to_string().contains("crypto.provider_policy"),
+        "{http}"
+    );
+    let provider = build_provider(&config)
+        .await
+        .map(|_| ())
+        .expect_err("provider construction must apply the policy");
+    assert!(
+        provider.to_string().contains("crypto.provider_policy"),
+        "{provider}"
+    );
+}

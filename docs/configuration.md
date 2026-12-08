@@ -157,6 +157,26 @@ configuration; this configuration creates no infrastructure.
 | `remote-grpc` | gRPC | Declared by provider contract | HTTPS, custom CA, and mTLS supported |
 | `fake` | In-process test provider | Test-only | Refused unless built with `--features fake-provider` |
 
+Set `crypto.provider_policy` to choose which provider guarantees the volume
+requires. Configuration validation applies the policy before creation or attach.
+
+| Policy | Accepted providers |
+|---|---|
+| `local-aead` | The built-in `local-aes-gcm-siv` authenticates the ciphertext, volume UUID, unit index, format version and compatibility ID. |
+| `local-aead-or-remote-contract` | The same local provider, or a remote provider declaring both `integrity` and `context_binding`. Attach exercises both declarations against each endpoint before admitting it. |
+| `unrestricted` (default) | All otherwise valid and available providers, including `local-aes-xts`. |
+
+Choose `local-aead` when plaintext must stay with the local provider. Under
+the remote-contract policy the service receives plaintext and the operator
+trusts its algorithm and key handling. Writing `verified` in the configuration
+counts as a contract, even after the attach probes succeed. Both policies
+cover provider payloads. Freshness requires separate
+[rollback protection](rollback-protection.md).
+
+The policy is an admission rule in the trusted volume configuration. An
+existing volume can enable a policy its provider satisfies on the next attach.
+Changing the provider requires migration to a new volume.
+
 The `fake` provider is not compiled into a default build; `maki volume create`,
 `maki volume resume-enrollment` and attach reject it at validation time,
 before the backing or a remote witness changes. Enable the `fake-provider`
@@ -1752,6 +1772,7 @@ described at the top of this guide.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `provider` | string | required | One of the [providers](#providers). Fixed at creation |
+| `provider_policy` | string | `"unrestricted"` | `local-aead`, `local-aead-or-remote-contract` or `unrestricted` ([provider guarantees](#providers)) |
 | `crypto_compatibility_id` | string | required | See [compatibility identity](#compatibility-identity). Fixed at creation |
 | `random_prefix_bytes` | integer | `0` | `0`, or 16 to 256 in multiples of 16 ([random plaintext prefixes](random-plaintext-prefix.md)). Fixed at creation |
 | `availability_policy` | string | `"stall"` | `stall` or `bounded-error` |

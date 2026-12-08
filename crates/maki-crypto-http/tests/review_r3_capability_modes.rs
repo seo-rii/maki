@@ -11,6 +11,8 @@ async fn remote_security_declarations_are_at_most_contractual() {
         "../../../packaging/examples/postgres-prod.toml"
     ))
     .unwrap();
+    // Exercise every declaration, including an absent capability.
+    config.crypto.provider_policy = maki_format::config::ProviderPolicy::Unrestricted;
     config.crypto.capabilities.mode = "declared".into();
     let mut keys = MapKeySource::new();
     keys.insert("crypto-token", b"test-token".to_vec());

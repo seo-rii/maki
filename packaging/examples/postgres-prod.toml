@@ -12,6 +12,7 @@ shard_logical_size = "64GiB"
 
 [crypto]
 provider = "remote-http"
+provider_policy = "local-aead-or-remote-contract"
 
 crypto_compatibility_id = "vendor-profile-prod-v1"
 

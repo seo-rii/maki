@@ -1144,6 +1144,15 @@ replay protection capability
 
 If a provider cannot prove or contractually guarantee a security capability, Maki MUST treat that capability as absent.
 
+`crypto.provider_policy` defaults to `unrestricted`. With `local-aead`, Maki
+MUST accept only built-in authenticated encryption that binds the complete
+unit context (currently `local-aes-gcm-siv`). With
+`local-aead-or-remote-contract`, Maki MAY also admit a remote provider with
+both integrity and context binding declared, subject to the endpoint probes
+in §18. Both `contractual` and the legacy `verified` spelling are remote
+contract declarations. Maki MUST reject a disallowed provider before creating
+the volume or opening it for attach.
+
 ---
 
 # 17. Local Crypto

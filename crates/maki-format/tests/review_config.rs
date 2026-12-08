@@ -140,6 +140,54 @@ fn production_sample_and_full_fixture_validate() {
     }
 }
 
+#[test]
+fn provider_policy_uses_intrinsic_local_guarantees() {
+    let xts = local().replace("local-aes-gcm-siv", "local-aes-xts");
+    ok(&xts); // Existing configurations can still select XTS.
+    for policy in ["local-aead", "local-aead-or-remote-contract"] {
+        let section = format!("[crypto]\nprovider_policy = \"{policy}\"");
+        ok(&local().replace("[crypto]", &section));
+        for provider in ["local-aes-xts", "fake"] {
+            let claimed = local()
+                .replace("[crypto]", &section)
+                .replace("local-aes-gcm-siv", provider)
+                .replace(
+                    "[crypto.capabilities]",
+                    "[crypto.capabilities]\nintegrity = \"verified\"\ncontext_binding = \"verified\"",
+                );
+            assert!(err(&claimed).contains("crypto.provider_policy"));
+        }
+    }
+}
+
+#[test]
+fn postgres_profiles_enforce_their_provider_trust_boundaries() {
+    let local = include_str!("../../../examples/postgres-local/volume.toml");
+    ok(local);
+    let downgrade = local.replace("local-aes-gcm-siv", "local-aes-xts");
+    assert!(err(&downgrade).contains("local-aead"));
+
+    let remote = parse(SAMPLE);
+    remote.validate().unwrap();
+    for (integrity, binding) in [("none", "verified"), ("contractual", "none")] {
+        let mut missing = remote.clone();
+        missing.crypto.capabilities.integrity = integrity.into();
+        missing.crypto.capabilities.context_binding = binding.into();
+        let error = missing.validate().unwrap_err().to_string();
+        assert!(error.contains("crypto.provider_policy"), "{error}");
+    }
+    // The legacy spelling still denotes a contract. Only the explicit
+    // remote-contract policy may admit that trust relationship.
+    let mut claims = remote.clone();
+    claims.crypto.capabilities.integrity = "verified".into();
+    claims.crypto.capabilities.context_binding = "verified".into();
+    claims.validate().unwrap();
+    let strict = SAMPLE
+        .replace("local-aead-or-remote-contract", "local-aead")
+        .replace("\"contractual\"", "\"verified\"");
+    assert!(err(&strict).contains("local-aead"));
+}
+
 // ---------- provider sections (M-014) ----------
 
 #[test]
