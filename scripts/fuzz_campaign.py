@@ -887,6 +887,27 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     return record
 
 
+@contextmanager
+def corpus_lock(into, target):
+    """Serialize recovery and publication, releasing the lock even if the process exits."""
+    if os.name == "nt":
+        # Windows removes a temporary file at the last close, including process exit.
+        marker = into / f".{target}.lock"
+        try:
+            descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
+        except FileExistsError:
+            fail(f"another keep is publishing {target}")
+    else:
+        import fcntl
+        descriptor = os.open(into, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if os.name != "nt":
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def keep(archive, target, seeds=None, into=None):
     """Take the merged corpus of `target` from `archive` (merged.tar of the
     merge job's fuzz-corpus-<target> artifact) into `into`/<target> (by
@@ -951,17 +972,33 @@ def keep(archive, target, seeds=None, into=None):
     kept = {name: data for name, data in inputs.items() if name not in seeded}
     into.mkdir(parents=True, exist_ok=True)
     directory, staged, earlier = into / target, into / f".{target}.next", into / f".{target}.old"
-    for leftover in (staged, earlier):
-        shutil.rmtree(leftover, ignore_errors=True)
-    if kept:
+    with corpus_lock(into, target):
+        if earlier.exists():
+            if directory.exists():
+                shutil.rmtree(earlier)  # Publication completed before cleanup was interrupted.
+            else:
+                earlier.rename(directory)
+        if staged.exists():
+            shutil.rmtree(staged)
         staged.mkdir()
-        for name, data in sorted(kept.items()):
-            (staged / name).write_bytes(data)
-    if directory.exists():
-        directory.rename(earlier)
-    if kept:
-        staged.rename(directory)
-    shutil.rmtree(earlier, ignore_errors=True)
+        try:
+            for name, data in sorted(kept.items()):
+                (staged / name).write_bytes(data)
+            if directory.exists():
+                directory.rename(earlier)
+            try:
+                staged.rename(directory)
+            except BaseException:
+                if earlier.exists() and not directory.exists():
+                    earlier.rename(directory)
+                raise
+            if earlier.exists():
+                shutil.rmtree(earlier)
+            if not kept:
+                directory.rmdir()
+        finally:
+            if staged.exists():
+                shutil.rmtree(staged)
     return {"target": target, "inputs": len(kept), "bytes": sum(map(len, kept.values())),
             "seeds": len(inputs) - len(kept)}
 

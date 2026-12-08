@@ -1562,6 +1562,26 @@ class Keep(unittest.TestCase):
         self.keep(self.archive([b"found", b"found too"], {**passed, "inputs": 2, "bytes": 14}))
         self.assertEqual(len(self.held()), 2)
 
+    def test_failed_publication_and_interrupted_rollback_preserve_the_previous_corpus(self):
+        directory = self.into / "witness_etcd"
+        directory.mkdir(parents=True)
+        (directory / "previous").write_bytes(b"previous")
+        archive = self.archive([b"new"])
+        rename = Path.rename
+
+        def fail_publication(source, destination):
+            if source.name.endswith(".next"):
+                raise OSError("cannot publish")
+            return rename(source, destination)
+
+        with unittest.mock.patch.object(Path, "rename", fail_publication), self.assertRaises(OSError):
+            self.keep(archive)
+        self.assertEqual(self.held(), {"previous": b"previous"})
+        directory.rename(self.into / ".witness_etcd.old")  # Interrupted before rollback.
+        with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.keep(archive)
+        self.assertEqual(self.held(), {"previous": b"previous"})
+
     def test_duplicate_inputs_cannot_satisfy_the_recorded_corpus_size(self):
         with self.assertRaisesRegex(SystemExit, "repeats a corpus input"):
             self.keep(self.archive([b"ab", b"ab"]))
