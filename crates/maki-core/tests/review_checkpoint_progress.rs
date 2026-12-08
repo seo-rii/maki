@@ -100,6 +100,23 @@ async fn no_progress_admin_checkpoints_cannot_starve_periodic_sync() {
     assert_eq!(s.journal_pending_bytes, 0);
 }
 #[tokio::test]
+async fn periodic_sync_keeps_the_deadline_of_an_advancing_admin_checkpoint() {
+    let c = Arc::new(ObservedClock::new());
+    let e = engine(policy(), Some(c.clone())).await.unwrap();
+    c.parked(1).await;
+    c.set(Duration::from_secs(1));
+    e.write(0, &[1; 1024], true).await.unwrap();
+    assert_eq!(e.checkpoint().await.unwrap(), 1);
+    e.write(1024, &[2; 1024], false).await.unwrap();
+    c.set(Duration::from_secs(30));
+    c.parked(2).await;
+    assert_eq!(e.stats().await.checkpoint_sequence, 1);
+    c.set(Duration::from_secs(31));
+    c.parked(3).await;
+    assert_eq!(e.stats().await.checkpoint_sequence, 2);
+}
+
+#[tokio::test]
 async fn periodic_worker_without_admin_syncs_on_time() {
     let c = Arc::new(ObservedClock::new());
     let e = engine(policy(), Some(c.clone())).await.unwrap();

@@ -137,7 +137,7 @@ impl CheckpointScheduler {
 
     /// How long the worker sleeps before its next pass unless it is woken:
     /// until the retry deadline of a failed pass, else until that of a
-    /// deferred reclamation sweep, else one interval. A write above a
+    /// deferred reclamation sweep, else the remaining regular interval. A write above a
     /// watermark can wake the worker during a backoff; parking again keeps
     /// the original deadline. A deadline that has passed is consumed, since
     /// an independent checkpoint may already have cleared the work, instead
@@ -145,18 +145,34 @@ impl CheckpointScheduler {
     fn next_pass_in(&self, now: Duration, interval: Duration) -> Duration {
         // A failed checkpoint blocks all worker passes. Otherwise, keep a
         // deferred sweep's original deadline across write wakeups.
-        for timer in [&self.checkpoint_retry_at, &self.reclamation_retry_at] {
+        let elapsed = now.saturating_sub(*self.last_checkpoint_at.lock());
+        let regular = if elapsed < interval {
+            interval - elapsed
+        } else {
+            interval
+        };
+        for (timer, maximum) in [
+            (&self.checkpoint_retry_at, interval),
+            (&self.reclamation_retry_at, regular),
+        ] {
             let mut retry = timer.lock();
             if let Some(deadline) = *retry {
                 let delay = deadline.saturating_sub(now);
                 if delay.is_zero() {
                     *retry = None;
                 }
-                return delay.min(interval);
+                return delay.min(maximum);
             }
         }
-        interval
+        // Once the regular deadline has passed, an idle worker parks for
+        // another interval instead of repeatedly waking at the same time.
+        regular
     }
+}
+
+/// The latest representable clock reading is also the latest retry deadline.
+fn retry_deadline(now: Duration, interval: Duration) -> Duration {
+    now.saturating_add(interval)
 }
 
 impl EngineInner {
@@ -200,8 +216,10 @@ impl EngineInner {
                             if !volume.has_deferred_reclamation() {
                                 *retry_at = None;
                             } else if retry_deferred {
-                                *retry_at =
-                                    Some(publishing.clock.now() + publishing.policy.interval);
+                                *retry_at = Some(retry_deadline(
+                                    publishing.clock.now(),
+                                    publishing.policy.interval,
+                                ));
                             }
                         }
                         publishing.checkpoints_total.fetch_add(1, Ordering::Relaxed);
@@ -328,7 +346,7 @@ impl EngineInner {
                 // back, so a journal whose syncs keep failing does not also
                 // stop every checkpoint. With nothing durable to apply or
                 // reclaim there is nothing to checkpoint until the retry.
-                scheduler.defer_retry(self.clock.now() + self.policy.interval);
+                scheduler.defer_retry(retry_deadline(self.clock.now(), self.policy.interval));
                 if !(durable_work || retry_reclaim) {
                     return;
                 }
@@ -341,7 +359,7 @@ impl EngineInner {
             match self.checkpoint(plan.force_reclamation).await {
                 Err(e) => {
                     tracing::warn!("checkpoint worker: checkpoint failed: {e}");
-                    scheduler.defer_retry(self.clock.now() + self.policy.interval);
+                    scheduler.defer_retry(retry_deadline(self.clock.now(), self.policy.interval));
                 }
                 Ok(_) => {
                     // A checkpoint after a failed sync keeps that sync's
@@ -614,6 +632,12 @@ mod decision_tests {
 
     const INTERVAL: Duration = Duration::from_secs(30);
     const NOW: Duration = Duration::from_secs(100);
+
+    #[test]
+    fn retry_deadlines_saturate_at_the_largest_clock_reading() {
+        assert_eq!(retry_deadline(NOW, Duration::MAX), Duration::MAX);
+        assert_eq!(retry_deadline(NOW, INTERVAL), NOW + INTERVAL);
+    }
 
     fn policy(low_space_checkpoint_bytes: u64) -> CheckpointPolicy {
         CheckpointPolicy {
