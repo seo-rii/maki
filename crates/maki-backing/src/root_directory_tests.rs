@@ -371,3 +371,26 @@ fn an_open_interrupted_by_a_signal_is_retried() {
     opened.expect("an interrupted open is retried, not failed with EINTR");
     writer.unwrap();
 }
+
+#[test]
+fn snapshot_destination_refuses_a_different_mount_of_the_source_filesystem_before_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_path = temp.path().join("live");
+    let source = Directory::new(&source_path).unwrap();
+    let source_inode = source.root_metadata().unwrap().ino();
+    let target = temp.path().join("nightly/first");
+    // A bind mount can expose the source's subtree under another parent.
+    // Model just the kernel mount IDs without mounting anything on the host.
+    let result = source.snapshot_destination_with_mount_id(&target, |file| {
+        Ok(if file.metadata()?.ino() == source_inode {
+            11
+        } else {
+            22
+        })
+    });
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+    assert!(!temp.path().join("nightly").exists());
+    source
+        .snapshot_destination_with_mount_id(&target, |_| Ok(11))
+        .unwrap();
+}

@@ -14,6 +14,8 @@
 
 #[path = "support/authority.rs"]
 mod authority;
+#[path = "support/other_filesystem.rs"]
+mod other_filesystem;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -202,19 +204,184 @@ impl Rpc for Racing {
 /// changed while the snapshot was copied is not reported as its source.
 #[test]
 fn a_snapshot_whose_authority_changed_meanwhile_is_refused() {
+    for publish in [false, true] {
+        let volume = Volume::new(b"snapshot");
+        let destination = tempfile::tempdir().unwrap();
+        let target = destination.path().join("snapshot-001");
+        // The open inspects twice and the snapshot once before it copies: the
+        // fourth inspection is the one after the copy.
+        let racing = Arc::new(Racing {
+            inner: volume.rpc.clone(),
+            inspections: Mutex::new(0),
+            at: 4,
+        });
+        let error = if publish {
+            ReadOnlyRollbackBacking::publish_remote_snapshot(
+                volume.root.path(),
+                racing.clone(),
+                &target,
+            )
+        } else {
+            let view =
+                ReadOnlyRollbackBacking::open_remote(volume.root.path(), racing.clone()).unwrap();
+            view.snapshot_remote(&target)
+        }
+        .unwrap_err();
+        assert!(error.to_string().contains("changed"), "{error}");
+        assert_eq!(*racing.inspections.lock().unwrap(), 4);
+        assert!(!target.join("snapshot.json").exists());
+    }
+}
+
+#[test]
+fn snapshot_destinations_below_the_live_root_leave_no_entries() {
     let volume = Volume::new(b"snapshot");
-    let destination = tempfile::tempdir().unwrap();
-    let target = destination.path().join("snapshot-001");
-    // The open inspects twice and the snapshot once before it copies: the
-    // fourth inspection is the one after the copy.
-    let racing = Arc::new(Racing {
-        inner: volume.rpc.clone(),
-        inspections: Mutex::new(0),
-        at: 4,
-    });
-    let view = ReadOnlyRollbackBacking::open_remote(volume.root.path(), racing.clone()).unwrap();
-    let error = view.snapshot_remote(&target).unwrap_err();
-    assert!(error.to_string().contains("changed"), "{error}");
-    assert_eq!(*racing.inspections.lock().unwrap(), 4);
+    let current = inspect(volume.rpc.as_ref());
+    let existing = volume.root.path().join("operator-backup");
+    std::fs::create_dir(&existing).unwrap();
+    let initial = tree(volume.root.path());
+    for target in [
+        existing,
+        volume.root.path().join("nightly/backup"),
+        volume
+            .root
+            .path()
+            .join(&current.current.as_ref().unwrap().namespace)
+            .join("backup"),
+    ] {
+        let error = volume.view().unwrap().snapshot_remote(&target).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(ReadOnlyRollbackBacking::publish_remote_snapshot(
+            volume.root.path(),
+            volume.rpc.clone(),
+            &target
+        )
+        .is_err());
+        assert_eq!(tree(volume.root.path()), initial);
+    }
+    let writer = RollbackBacking::open_remote(volume.root.path(), volume.rpc.clone()).unwrap();
+    let initial = tree(volume.root.path());
+    assert!(writer
+        .snapshot_remote(&volume.root.path().join("nightly/backup"))
+        .is_err());
+    assert_eq!(tree(volume.root.path()), initial);
+}
+
+struct RotatingBackup {
+    rpc: Arc<StoreRpc>,
+    target: std::path::PathBuf,
+    rotated: std::path::PathBuf,
+}
+
+impl Rpc for RotatingBackup {
+    fn call(&self, request: &Request) -> io::Result<Record> {
+        if matches!(request.action, Action::Inspect)
+            && self.target.is_dir()
+            && !self.rotated.exists()
+        {
+            std::fs::rename(&self.target, &self.rotated)?;
+            std::fs::create_dir(&self.target)?;
+        }
+        self.rpc.call(request)
+    }
+}
+
+#[test]
+fn rotation_before_the_final_inspection_never_accepts_a_replacement_directory() {
+    let volume = Volume::new(b"snapshot");
+    for publish in [false, true] {
+        let backup = tempfile::tempdir().unwrap();
+        let target = backup.path().join("active");
+        let rpc = Arc::new(RotatingBackup {
+            rpc: volume.rpc.clone(),
+            target: target.clone(),
+            rotated: backup.path().join("rotated"),
+        });
+        let result = if publish {
+            ReadOnlyRollbackBacking::publish_remote_snapshot(
+                volume.root.path(),
+                rpc.clone(),
+                &target,
+            )
+        } else {
+            ReadOnlyRollbackBacking::open_remote(volume.root.path(), rpc.clone())
+                .unwrap()
+                .snapshot_remote(&target)
+        };
+        assert!(result.is_err());
+        assert!(rpc.rotated.is_dir());
+        assert!(tree(&target).is_empty());
+        if publish {
+            let descriptor =
+                maki_backing::remote_witness::read_snapshot_descriptor(&rpc.rotated).unwrap();
+            let approved = inspect(volume.rpc.as_ref());
+            assert_eq!(Some(&descriptor), approved.current.as_ref());
+            let restored = RollbackBacking::restore_remote(
+                volume.root.path(),
+                &rpc.rotated,
+                &descriptor,
+                volume.rpc.clone(),
+                &approved,
+            )
+            .unwrap();
+            assert_eq!(read(&restored), b"snapshot");
+        }
+    }
+}
+
+#[test]
+fn publication_authenticates_payload_in_the_copy_pass_and_withholds_the_descriptor_on_failure() {
+    use std::os::unix::fs::FileExt;
+    let volume = Volume::new(b"snapshot");
+    let record = inspect(volume.rpc.as_ref());
+    let namespace = &record.current.as_ref().unwrap().namespace;
+    let arena = volume.root.path().join(namespace).join("rollback.arena");
+    let file = std::fs::OpenOptions::new().write(true).open(arena).unwrap();
+    file.write_all_at(
+        &vec![0; usize::try_from(file.metadata().unwrap().len()).unwrap()],
+        0,
+    )
+    .unwrap();
+
+    assert!(
+        volume.view().is_err(),
+        "ordinary diagnostics must authenticate at open"
+    );
+    let backup = tempfile::tempdir().unwrap();
+    let target = backup.path().join("copy");
+    let error = ReadOnlyRollbackBacking::publish_remote_snapshot(
+        volume.root.path(),
+        volume.rpc.clone(),
+        &target,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("authentication failed"),
+        "{error}"
+    );
+    assert!(
+        target.join(namespace).join("rollback.arena").is_file(),
+        "snapshot payload authentication belongs in the copy pass"
+    );
     assert!(!target.join("snapshot.json").exists());
+    assert_eq!(record, inspect(volume.rpc.as_ref()));
+}
+
+#[test]
+fn publishing_to_a_separate_filesystem_uses_the_named_directory() {
+    let volume = Volume::new(b"off-host copy");
+    let Some(backup) = other_filesystem::tempdir(volume.root.path()) else {
+        return;
+    };
+    let target = backup.path().join("backup/first");
+    let approved = ReadOnlyRollbackBacking::publish_remote_snapshot(
+        volume.root.path(),
+        volume.rpc.clone(),
+        &target,
+    )
+    .unwrap();
+    assert_eq!(
+        maki_backing::remote_witness::read_snapshot_descriptor(&target).unwrap(),
+        approved
+    );
 }

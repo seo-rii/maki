@@ -367,13 +367,65 @@ fn probe_write(directory: &File) -> io::Result<()> {
 }
 
 impl Directory {
+    pub(super) fn same_directory(&self, other: &Self) -> io::Result<bool> {
+        let a = self.0.metadata()?;
+        let b = other.0.metadata()?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    pub(super) fn snapshot_destination(&self, path: &Path) -> io::Result<Self> {
+        self.snapshot_destination_with_mount_id(path, mount_id)
+    }
+
+    fn snapshot_destination_with_mount_id(
+        &self,
+        path: &Path,
+        identify_mount: impl Fn(&File) -> io::Result<u64>,
+    ) -> io::Result<Self> {
+        let source = self.0.metadata()?;
+        Self::create_root(path, File::sync_all, |directory| {
+            // At the root of a bind mount, ".." reaches its mountpoint's
+            // parent and cannot reveal the underlying source ancestry.
+            if directory.metadata()?.dev() == source.dev()
+                && identify_mount(directory)? != identify_mount(&self.0)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot destination on the backing filesystem must use the same mount; \
+                     a separate mount may expose the live backing tree",
+                ));
+            }
+            let mut ancestor = directory.try_clone()?;
+            loop {
+                let here = ancestor.metadata()?;
+                if (here.dev(), here.ino()) == (source.dev(), source.ino()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "snapshot destination must be outside the live backing root",
+                    ));
+                }
+                let parent = open_at(&ancestor, c"..", libc::O_PATH | libc::O_DIRECTORY)?;
+                let above = parent.metadata()?;
+                if (here.dev(), here.ino()) == (above.dev(), above.ino()) {
+                    return Ok(());
+                }
+                ancestor = parent;
+            }
+        })
+    }
+
     pub(super) fn new(root: &Path) -> io::Result<Self> {
         Self::new_with_sync(root, File::sync_all)
     }
 
-    fn new_with_sync(
+    fn new_with_sync(root: &Path, sync: impl FnMut(&File) -> io::Result<()>) -> io::Result<Self> {
+        Self::create_root(root, sync, |_| Ok(()))
+    }
+
+    fn create_root(
         root: &Path,
         mut sync: impl FnMut(&File) -> io::Result<()>,
+        check_location: impl Fn(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut directory = File::open(if root.is_absolute() { "/" } else { "." })?;
         let mut parents = Vec::new();
@@ -392,6 +444,7 @@ impl Directory {
                     let next = match open_at(&directory, &child, libc::O_PATH | libc::O_DIRECTORY) {
                         Ok(next) => next,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            check_location(&directory)?;
                             // O_PATH cannot be fsynced. Establish the ability
                             // to sync before mkdir, so an unreadable parent
                             // cannot leave an entry that retries would skip.
@@ -455,6 +508,7 @@ impl Directory {
             }
         }
         let root = open_at(&directory, c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        check_location(&root)?;
         if writable_directory(&root)? {
             sync(&root)?;
         }
@@ -821,7 +875,7 @@ fn mount_id(file: &File) -> io::Result<u64> {
     if stat.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "GC needs mount identity support",
+            "Linux mount identity support is required",
         ));
     }
     Ok(stat.stx_mnt_id)

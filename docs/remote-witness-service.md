@@ -519,14 +519,23 @@ runuser -u maki -- maki volume snapshot /etc/maki/volume-writer.toml /backup/mak
 
 The command only reads the volume. It opens the backing root as `check` does
 ([below](#diagnostic-commands-and-writer-ownership)), copies the authority's
-current generation from where it is, every page authenticated, and asks the
+current generation from where it is, authenticating each page as it copies it, and asks the
 authority again once the copy is durable. It claims no writer, creates
 nothing in the backing root and leaves the authority's record, its fence
 included, as it was. It refuses an authority that is not released: stop the
 writer first, or take over one that stopped without releasing it. It then
 durably writes the bounded canonical `snapshot.json` descriptor and prints it
-as JSON. Keep its approved
-root in a separate independently controlled record. A root stored next to the
+as JSON. Choose an empty or new directory outside the live backing tree.
+For a backup on the same filesystem, use the same Linux mount for both
+paths. A second bind mount of that filesystem can expose a subtree of the
+live backing under an unrelated name. Maki refuses an ambiguous mount
+before creating the destination and requires Linux mount identity support
+for this same-filesystem check. A separate backup filesystem is supported.
+Let the command finish before rotating the backup directory. The copy and descriptor
+are written through one open directory. If the destination name is moved or
+replaced before the final check, the command reports failure. A failed copy
+may leave a partial directory; use a fresh destination for another attempt.
+Keep the approved root in a separate independently controlled record. A root stored next to the
 backup is not its own approval. In the JSON, roots and identities are arrays
 of bytes; the commands below take them in another form, which `snapshot` and
 `maki volume witness` print on stderr after the JSON: `snapshot` prints
