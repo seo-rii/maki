@@ -9,7 +9,7 @@ Status reports these observation boundaries:
 
 | Field | Meaning |
 |---|---|
-| `version` | Version of the running daemon's build. Packages restart no service on upgrade, so a volume started before an upgrade reports the earlier version until its `maki@` unit is restarted |
+| `version` | Workspace software version compiled into the running daemon. Several package builds can report the same value. Record the package revision and service restart when verifying an upgrade. |
 | `state` | `ready` or `degraded` when the volume metadata can be observed immediately; `busy` while its lock is unavailable |
 | `last_observed_state` | Engine state. While `busy`, the volume metadata is the cached observation, but the state is read again without the volume lock: a stopped engine, a stopped rollback session or a stopped checkpoint worker shows at once as `degraded` with its `degraded_reason`. A `ready` value while `busy` does not establish current readiness |
 | `observability.volume_snapshot` | `current` for an immediate metadata observation, or `cached` for the last completed journal/flush/checkpoint observation |
@@ -18,7 +18,7 @@ Status reports these observation boundaries:
 | `observability.backing_space_age_ms` | Age of the free-space sample, or `null` when unavailable |
 | `backing_free_space_error` | The error of the last free-space query, or `null` once a query answered, with or without a reading |
 | `observability.cache_snapshot` | `current` when cache statistics can be observed immediately, otherwise `unavailable` |
-| `io_state`, `drain_error`, `io_active_callbacks` | Current admission/drain state and the number of admitted NBD callbacks that have not finished, independently of the volume metadata observation |
+| `io_state`, `drain_error`, `io_active_callbacks` | Admission/drain state, the last drain error, and the count of unfinished operations admitted through the gate. That count includes NBD callbacks and admitted control requests such as checkpoint and cache reload. |
 
 Journal sequences, journal size, overlay size and the `reclamation` state
 come from one volume observation. When it is cached, those values remain the last observed values;

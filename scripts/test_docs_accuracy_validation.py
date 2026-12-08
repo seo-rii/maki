@@ -5,7 +5,8 @@ testing guide describes steps of the workflow, a layout lists directories,
 the release pages describe what the release workflow tags, and a command a
 guide runs must exist on a host that has only the package's dependencies.
 
-Each test reads the source and the document. Two compare structures and hold
+The operations examples run with simulated storage, service and Cargo commands.
+Two of the source comparisons check structures and hold
 what they say: the directories SPEC §11 lists against `packaging/`, and the
 commands of the guides against the forms `DaemonUserCommands` names. The
 others pin prose by an exact phrase, present or absent. They keep a quoted
@@ -14,8 +15,11 @@ from being put back as it was; a page that says the same false thing in
 other words passes, and so does a false statement no phrase was written for.
 """
 
+import json
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 from scripts import fixtures
@@ -567,6 +571,140 @@ class HelperAndWitnessStatements(DocumentTest):
         }
         for path, phrase in pages.items():
             self.has(prose(path), phrase, path)
+
+
+class OperationsExamples(unittest.TestCase):
+    """Run the operations guide’s Bash blocks against a simulated build and storage stack."""
+
+    def block_with(self, command):
+        blocks = fixtures.bash_blocks((ROOT / "docs/operations.md").read_text())
+        block, = [block for block in blocks if command in block]
+        return block
+
+    def test_maintenance_mount_requires_the_recorded_device_and_the_attach_lock(self):
+        block = self.block_with("vg=vg_maki_pg lv=data")
+        # Redirect only the lockfile. No host storage, LVM or mount command is on PATH.
+        block = block.replace("/run/maki-attach/attach.lock", "attach.lock")
+        vg_pin = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg"
+        lv_pin = "hhhhhh-iiii-jjjj-kkkk-llll-mmmm-nnnnnn"
+        setup = r"""
+set -e
+scenario=$1 expected_vg=$2 expected_lv=$3
+lock_tool=$(command -v flock)
+PATH=/nonexistent
+flock() { "$lock_tool" "$@"; }
+if [[ $scenario == busy ]]; then exec 7>attach.lock; flock -n 7 || exit 99; fi
+step() { echo "$1" >> calls; [[ "$scenario" != "$1" ]]; }
+maki-attach() { step connect; }
+cat() {
+    case "$1" in
+        /proc/sys/kernel/random/uuid) echo fixture;;
+        */backend) step backend && { [[ $scenario == wrong-backend ]] && echo other || echo "$id"; };;
+        */dm/uuid) step mapping && echo "LVM-${expected_vg//-/}${expected_lv//-/}";;
+        *) return 1;;
+    esac
+}
+vgs() { step vgs && printf '  %s  \n' "$expected_vg"; }
+vgchange() { step activate; }
+readlink() { step resolve && echo /dev/dm-42; }
+ls() { step slaves && echo nbd0 && { [[ $scenario != extra-slave ]] || echo nbd1; }; }
+mkdir() { step mkdir && [[ $scenario != resume ]]; }
+mount() { step mount; }
+"""
+        observed = """
+status=$?
+if [[ $scenario == resume && $status != 0 ]]; then
+    scenario=success
+    mount_pg_for_maintenance
+    status=$?
+fi
+if { : >&9; } 2>/dev/null; then echo open; else echo closed; fi
+exit "$status"
+"""
+        stages = ["connect", "backend", "vgs", "activate", "resolve", "mapping", "slaves", "mkdir", "mount"]
+        cases = [("invalid-input", [], "closed"), ("busy", [], "closed"),
+                 ("wrong-backend", stages[:2], "open"), ("wrong-vg", stages[:3], "open"),
+                 ("wrong-lv", stages[:6], "open"),
+                 ("extra-slave", stages[:7], "open"), ("success", stages, "open"),
+                 ("resume", stages[:-1] + stages[1:], "open")]
+        cases.extend((stage, stages[:index + 1], "open") for index, stage in enumerate(stages))
+        with tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "calls"
+            for scenario, reached, fd in cases:
+                with self.subTest(scenario=scenario):
+                    calls.write_text("")
+                    entered = {"invalid-input": "invalid", "wrong-vg": f"{lv_pin} {lv_pin}",
+                               "wrong-lv": f"{vg_pin} {vg_pin}"}.get(scenario, f"{vg_pin} {lv_pin}")
+                    result = subprocess.run(["bash", "-c", setup + block + observed, "test",
+                                             scenario, vg_pin, lv_pin], input=entered + "\n", cwd=directory,
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, scenario in ("success", "resume"), result.stderr)
+                    self.assertEqual(result.stdout.strip(), fd)
+                    self.assertEqual(calls.read_text().splitlines(), reached)
+
+    def test_full_filesystem_cleanup_holds_the_lock_until_storage_is_released(self):
+        block = self.block_with("umount /root/maki-pg-full")
+        operations = ["umount", "vgchange", "nbd-disconnect", "stop", "reset-failed", "unmask", "start"]
+        setup = """
+fail=$1
+vg=fixture dev=/dev/nbd0 id=fixture
+exec 9>attach.lock
+flock -n 9 || exit 99
+lock_tool=$(command -v flock)
+PATH=/nonexistent
+step() { echo "$1"; [[ "$1" != "$fail" ]]; }
+umount() { step umount; }
+vgchange() { step vgchange; }
+maki-attach() { step "$1"; }
+systemctl() { step "$1"; }
+"""
+        check_lock = """
+status=$?
+if { : >&9; } 2>/dev/null; then echo open; else echo closed; fi
+if "$lock_tool" -n attach.lock /bin/true; then echo released; else echo held; fi
+exit "$status"
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            for index, failure in enumerate([*operations, "success"]):
+                with self.subTest(failure=failure):
+                    result = subprocess.run(["bash", "-c", setup + block + check_lock, "test", failure],
+                                            cwd=directory, text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, int(failure != "success"), result.stderr)
+                    locks = ["open", "held"] if index < 3 else ["closed", "released"]
+                    self.assertEqual(result.stdout.splitlines(), operations[:index + 1] + locks)
+
+    def test_plugin_check_inspects_the_artifact_of_a_successful_build(self):
+        block = self.block_with("cargo build --release --locked -p maki-nbdkit")
+        setup = r"""
+events=$1 build_status=$2
+cargo() { printf '%s\n' "$events"; return "$build_status"; }
+nm() { echo "checking ${!#}" >&2; command nm "$@"; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale = root / "target/release/libmaki_nbdkit.so"
+            plugin = root / "custom target/release/libmaki_nbdkit.so"
+            missing_symbol = root / "other target/release/libmaki_nbdkit.so"
+            for artifact, symbol in [(stale, "plugin_init"), (plugin, "plugin_init"), (missing_symbol, "other")]:
+                artifact.parent.mkdir(parents=True)
+                subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", str(artifact)],
+                               input=f"void {symbol}(void) {{}}", text=True, check=True)
+            cases = [
+                ("custom target", [plugin], 0, True, plugin),
+                ("failed build", [plugin], 101, False, None),
+                ("missing symbol", [missing_symbol], 0, False, missing_symbol),
+                ("missing artifact", [], 0, False, None),
+                ("ambiguous artifacts", [plugin, missing_symbol], 0, False, None),
+            ]
+            for name, files, status, succeeds, checked in cases:
+                with self.subTest(name=name):
+                    event = json.dumps({"reason": "compiler-artifact", "target": {"name": "maki_nbdkit"},
+                                        "filenames": [str(path) for path in files]})
+                    result = subprocess.run(["bash", "-c", setup + block, "test", event, str(status)],
+                                            cwd=root, text=True, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+                    checks = [line for line in result.stderr.splitlines() if line.startswith("checking ")]
+                    self.assertEqual(checks, [f"checking {checked}"] if checked else [])
 
 
 class PackageRemovalOrder(DocumentTest):

@@ -87,9 +87,17 @@ the [support matrix](deployment/support-matrix.md).
 ## Build the plugin
 
 ```bash
-cargo build --release --locked -p maki-nbdkit
-nm -D --defined-only target/release/libmaki_nbdkit.so |
-  grep -Eq '[[:space:]]T[[:space:]]plugin_init$'
+(
+set -euo pipefail
+plugin=$(cargo build --release --locked -p maki-nbdkit --message-format=json-render-diagnostics |
+  python3 -c 'import json, sys
+files = [path for event in map(json.loads, sys.stdin)
+         if event.get("reason") == "compiler-artifact" and event["target"]["name"] == "maki_nbdkit"
+         for path in event["filenames"] if path.endswith("/libmaki_nbdkit.so")]
+if len(files) != 1: sys.exit("Expected one Linux plugin from this build")
+print(files[0])')
+nm -D --defined-only "$plugin" | grep -E '[[:space:]]T[[:space:]]plugin_init$'
+)
 ```
 
 The exported structure uses the validated nbdkit API-v2 prefix. FLUSH and
@@ -1642,31 +1650,81 @@ systemctl mask --runtime maki-recover@pg.service &&
     systemctl start maki@pg.service
 ```
 
-Then, in one interactive root shell that holds the helper's attach lock for
-the whole procedure, as [provisioning](getting-started/first-volume.md) does,
-connect the volume by hand and mount it on a private directory. Take the
-socket, block size, VG, LV and `[lvm_identity]` VG UUID from
-`/etc/maki/attach/pg.toml` (the values below are the defaults), choose a
-device that shows no connection (`maki-attach nbd-connect` refuses one that
-does, or that an attach record names), and stop at the first command that
-fails or check that does not hold:
+Use one interactive root Bash shell throughout, so the helper's attach lock on
+file descriptor 9 survives between commands. Read `/etc/maki/attach/pg.toml`
+and adjust the socket, block size, VG and LV below to that configuration.
+Use an unused NBD device and a fresh private mountpoint, `/root/maki-pg-full`.
+Keep other NBD and LVM administration on those devices stopped until teardown.
+At the prompt, enter the recorded `vg_uuid` and `lv_uuid` from
+`[lvm_identity]`, separated by a space and without TOML quotes. The block turns off Bash
+`errexit` so a failed step leaves this shell and its lock available. These pins
+identify the intended volume group and logical volume even if names are reused.
 
 ```bash
-dev=/dev/nbd0 socket=/run/maki/pg/nbd.sock block_size=4096
-vg=vg_maki_pg lv=data vg_uuid=<the vg_uuid of [lvm_identity]>
-id="maki-maintenance-$(cat /proc/sys/kernel/random/uuid)"
-export LVM_SUPPRESS_FD_WARNINGS=1
-exec 9>>/run/maki-attach/attach.lock
-flock -n 9      # fails while a maki-attach command runs; try again later
-maki-attach nbd-connect --nbd-device "$dev" --socket "$socket" \
-    --block-size "$block_size" --identifier "$id" 9>&-
-vgs --readonly --devices "$dev" --noheadings -o vg_uuid "$vg"  # must print $vg_uuid
-vgchange --devices "$dev" --activate y "$vg"
-lv_device=$(readlink -e "/dev/$vg/$lv")
-ls -A "/sys/class/block/${lv_device##*/}/slaves"  # must print only ${dev#/dev/}
-install -d -m 0700 -o root -g root /root/maki-pg-full
-mount -t xfs -o noatime,nosuid,nodev "$lv_device" /root/maki-pg-full
+set +e
+connect_pg_for_maintenance() {
+    if { : >&9; } 2>/dev/null; then
+        echo "Descriptor 9 is in use; inspect the existing maintenance session." >&2
+        return 1
+    fi
+    dev=/dev/nbd0 socket=/run/maki/pg/nbd.sock block_size=4096
+    vg=vg_maki_pg lv=data
+    local uuid_pattern='^[A-Za-z0-9]{6}(-[A-Za-z0-9]{4}){5}-[A-Za-z0-9]{6}$'
+    read -r -p 'Enter the recorded vg_uuid and lv_uuid: ' vg_uuid lv_uuid || return 1
+    if ! [[ $vg_uuid =~ $uuid_pattern && $lv_uuid =~ $uuid_pattern ]]; then
+        echo "Expected two LVM UUIDs from /etc/maki/attach/pg.toml." >&2
+        return 1
+    fi
+    id=$(cat /proc/sys/kernel/random/uuid) || return 1
+    id="maki-maintenance-$id"
+    export LVM_SUPPRESS_FD_WARNINGS=1
+    exec 9>>/run/maki-attach/attach.lock || return 1
+    if ! flock -n 9; then
+        exec 9>&-
+        echo "Another operation holds the attach lock; try again later." >&2
+        return 1
+    fi
+    maki-attach nbd-connect --nbd-device "$dev" --socket "$socket" \
+        --block-size "$block_size" --identifier "$id" 9>&-
+}
+
+mount_pg_for_maintenance() {
+    local backend live_vg lv_device dm_uuid slaves
+    if ! [[ /proc/self/fd/9 -ef /run/maki-attach/attach.lock ]] || ! flock -n 9; then
+        echo "The maintenance shell must hold the attach lock." >&2
+        return 1
+    fi
+    backend=$(cat "/sys/block/${dev##*/}/backend") || return 1
+    [[ $backend == "$id" ]] || { echo "NBD backend identifier differs." >&2; return 1; }
+    live_vg=$(vgs --readonly --devices "$dev" --noheadings -o vg_uuid "$vg") || return 1
+    [[ $live_vg =~ ^[[:blank:]]*"$vg_uuid"[[:blank:]]*$ ]] ||
+        { echo "VG UUID differs from the recorded value." >&2; return 1; }
+    vgchange --devices "$dev" --activate y "$vg" || return 1
+    lv_device=$(readlink -e "/dev/$vg/$lv") || return 1
+    [[ $lv_device =~ ^/dev/dm-[0-9]+$ ]] || { echo "Expected a device-mapper LV." >&2; return 1; }
+    dm_uuid=$(cat "/sys/class/block/${lv_device##*/}/dm/uuid") || return 1
+    [[ $dm_uuid == "LVM-${vg_uuid//-/}${lv_uuid//-/}" ]] ||
+        { echo "Live LV identity differs from the recorded VG and LV." >&2; return 1; }
+    slaves=$(ls -A "/sys/class/block/${lv_device##*/}/slaves") || return 1
+    [[ $slaves == "${dev##*/}" ]] || { echo "LV does not map solely to $dev." >&2; return 1; }
+    mkdir -m 0700 /root/maki-pg-full || return 1
+    mount -t xfs -o noatime,nosuid,nodev "$lv_device" /root/maki-pg-full
+}
+
+connect_pg_for_maintenance && mount_pg_for_maintenance
 ```
+
+Continue only after the mount succeeds. If the connection or a later step
+fails, keep the same shell open and retain `$id`. Inspect the backend in
+`/sys/block/${dev##*/}/backend`, the mapping and the mount before retrying.
+If the backend matches `$id`, keep that connection while diagnosing the
+failure. Once the recorded identities have been confirmed and the private
+path is unused, `mount_pg_for_maintenance` repeats the identity checks
+without reconnecting. If a failed mount left an empty directory, confirm it
+is unmounted before using `rmdir /root/maki-pg-full` to free the name. To
+abandon a partial operation, undo only the steps confirmed to have completed:
+deactivate only a verified VG and disconnect only the matching backend. Keep
+the lock and recovery mask in place while the state is uncertain.
 
 Make room: remove files the workload can do without, or, when the VG has free
 extents, extend the LV and the filesystem
@@ -1675,16 +1733,21 @@ extents, extend the LV and the filesystem
 lock, and restart the lifecycle:
 
 ```bash
-umount /root/maki-pg-full
-vgchange --devices "$dev" --activate n "$vg"
-maki-attach nbd-disconnect --nbd-device "$dev" --identifier "$id" 9>&-
-exec 9>&-
-systemctl stop maki@pg.service &&
+umount /root/maki-pg-full &&
+    vgchange --devices "$dev" --activate n "$vg" &&
+    maki-attach nbd-disconnect --nbd-device "$dev" --identifier "$id" 9>&- &&
+    exec 9>&- &&
+    systemctl stop maki@pg.service &&
     systemctl reset-failed maki-attach@pg.service &&
     systemctl unmask --runtime maki-recover@pg.service &&
     systemctl start maki-workload@pg.target
 ```
 
+If a step fails, keep the same shell open. Resolve the reported holder or
+other error and continue from the failed step. The shell holds the lock
+until all three storage cleanup commands succeed. After a successful teardown,
+remove the empty private mountpoint with `rmdir /root/maki-pg-full` so its name
+is available for the next maintenance run.
 Naming the VG makes a deactivation that does not find it fail instead of
 succeeding without effect. If `nbd-disconnect` reports that something still
 holds the device open, run it again once nothing does, before you release the
@@ -1783,8 +1846,10 @@ accepts I/O, and daemon shutdown performs the final drain. Upgrades
 are not blocked and no maintainer script starts, stops or restarts a service
 ([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)),
 so every attached volume keeps running the plugin it started with until its
-`maki@` unit is restarted. `maki status` reports that build as `version`,
-which tells the volumes still running the earlier release from the others.
+`maki@` unit is restarted. The `version` field in `maki status` is the
+workspace software version. Package revisions can share that value. Record
+the installed package revision and confirm that each volume was stopped
+before the upgrade and started again afterwards.
 On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
 in the same cases. `dnf remove maki` is always refused: rpm cannot stop a
 transaction from `%preun`, so the package is protected from dnf, which would
