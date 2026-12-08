@@ -342,7 +342,9 @@ fn replaying_old_valid_arena_bytes_under_current_witness_is_rejected() {
     let Some((root, witness)) = dirs() else {
         return;
     };
-    let backing = RollbackBacking::create(root.path(), witness.path(), CAPACITY as u64).unwrap();
+    // A logical capacity of one page leaves two copy-on-write slots. The
+    // third committed value must reuse the slot which held the first.
+    let backing = RollbackBacking::create(root.path(), witness.path(), PAGE as u64).unwrap();
     let file = backing.open("data", true).unwrap();
     file.write_at(0, &[0x19; PAGE]).unwrap();
     file.sync_data().unwrap();
@@ -350,20 +352,54 @@ fn replaying_old_valid_arena_bytes_under_current_witness_is_rejected() {
 
     let arena_path = root.path().join("rollback.arena");
     let old_arena = fs::read(&arena_path).unwrap();
+    file.write_at(0, &[0x58; PAGE]).unwrap();
+    file.sync_data().unwrap();
     file.write_at(0, &[0x91; PAGE]).unwrap();
     file.sync_data().unwrap();
+    let mut visible = [0; PAGE];
+    file.read_at(0, &mut visible).unwrap();
+    assert!(visible == [0x91; PAGE]);
     drop((file, backing));
 
-    let arena = fs::OpenOptions::new().write(true).open(arena_path).unwrap();
-    arena.write_all_at(&old_arena, 0).unwrap();
-    arena.sync_data().unwrap();
-    assert_eq!(
-        RollbackBacking::open(root.path(), witness.path())
-            .err()
-            .unwrap()
-            .kind(),
-        io::ErrorKind::InvalidData
+    let anchor_path = witness.path().join("anchor");
+    let anchor = fs::read(&anchor_path).unwrap();
+    let current_arena = fs::read(&arena_path).unwrap();
+    let slot = current_arena
+        .chunks_exact(PAGE)
+        .position(|page| page == [0x91; PAGE])
+        .expect("the current page is present");
+    let start = slot * PAGE;
+    let old_page = &old_arena[start..start + PAGE];
+    assert!(
+        old_page == [0x19; PAGE],
+        "this slot must hold previously committed data"
     );
+    let arena = fs::OpenOptions::new().write(true).open(arena_path).unwrap();
+    arena.write_all_at(old_page, start as u64).unwrap();
+    arena.sync_data().unwrap();
+    let err = RollbackBacking::open(root.path(), witness.path())
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("rollback arena page authentication failed"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
+
+    arena
+        .write_all_at(&current_arena[start..start + PAGE], start as u64)
+        .unwrap();
+    arena.sync_data().unwrap();
+    let reopened = RollbackBacking::open(root.path(), witness.path()).unwrap();
+    visible.fill(0);
+    reopened
+        .open("data", false)
+        .unwrap()
+        .read_at(0, &mut visible)
+        .unwrap();
+    assert!(visible == [0x91; PAGE]);
 }
 
 /// A directory sync publishes the committed names of every other directory

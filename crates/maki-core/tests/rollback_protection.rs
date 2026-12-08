@@ -248,17 +248,56 @@ fn rollback_backing_checkpoint_discard_and_rewrite_roundtrip() {
     let Some((fixture, mut volume, backing)) = RollbackFixture::new(256 * 1024, true) else {
         return;
     };
-    volume.write_ct(2, &ciphertext(0x21), true).unwrap();
+    let manifests = ["rollback.manifest.0", "rollback.manifest.1"];
+    let snapshot = || manifests.map(|name| std::fs::read(fixture.root.path().join(name)).unwrap());
+
+    let written = volume.write_ct(2, &ciphertext(0x21), true).unwrap();
     volume.checkpoint().unwrap();
+    assert_eq!(
+        volume.read_ct(2).unwrap(),
+        Some((written, ciphertext(0x21)))
+    );
+    let allocated = snapshot();
+
     volume.discard_ct(2, true).unwrap();
     volume.checkpoint().unwrap();
     assert!(volume.read_ct(2).unwrap().is_none());
-    volume.write_ct(2, &ciphertext(0x22), true).unwrap();
+    let discarded = snapshot();
+
+    let rewritten = volume.write_ct(2, &ciphertext(0x22), true).unwrap();
     volume.checkpoint().unwrap();
     drop((volume, backing));
 
+    let candidate = tempfile::tempdir().unwrap();
+    copy_backing(fixture.root.path(), candidate.path());
+    let witness = fixture.witness.path();
+    let anchor = std::fs::read(witness.join("anchor")).unwrap();
+    drop(RollbackBacking::open(candidate.path(), witness).unwrap());
+    for (state, prior) in [("allocated", allocated), ("discarded", discarded)] {
+        // Keep the healthy current arena. Only the manifest pair comes
+        // from the earlier, checkpointed state of the same volume.
+        for (name, bytes) in manifests.into_iter().zip(prior) {
+            std::fs::write(candidate.path().join(name), bytes).unwrap();
+        }
+        let err = RollbackBacking::open(candidate.path(), witness)
+            .err()
+            .expect("a historical manifest pair was accepted");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{state}: {err}");
+        assert!(
+            err.to_string().contains("no exact witnessed manifest"),
+            "{state}: {err}"
+        );
+        assert_eq!(
+            std::fs::read(witness.join("anchor")).unwrap(),
+            anchor,
+            "{state}"
+        );
+    }
     let (volume, _backing) = fixture.reopen();
-    assert_eq!(volume.read_ct(2).unwrap().unwrap().1, ciphertext(0x22));
+    assert_eq!(
+        volume.read_ct(2).unwrap(),
+        Some((rewritten, ciphertext(0x22)))
+    );
 }
 
 #[cfg(target_os = "linux")]
