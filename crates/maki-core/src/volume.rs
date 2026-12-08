@@ -1018,7 +1018,7 @@ impl Volume {
 #[cfg(test)]
 mod discard_tests {
     use std::io;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use maki_format::geometry::Geometry;
     use maki_format::init::create_volume_with_discard;
@@ -1027,6 +1027,11 @@ mod discard_tests {
     use maki_test_support::CrashableBacking;
 
     use super::{Volume, VolumeOptions};
+
+    // Failed checkpoint punches share a tracing callsite. Hold this lock during
+    // failing checkpoints so another test cannot register it without the scoped
+    // subscriber while the warning is being captured.
+    static FAILED_PUNCH_LOG: Mutex<()> = Mutex::new(());
 
     #[test]
     fn reopened_reclamation_finishes_at_the_end_of_a_partial_shard() {
@@ -1241,7 +1246,10 @@ mod discard_tests {
             }
             _ => None,
         })));
-        volume.checkpoint().unwrap();
+        {
+            let _turn = FAILED_PUNCH_LOG.lock().unwrap();
+            volume.checkpoint().unwrap();
+        }
         assert!(!slot_is_zero(&backing, &geometry, unit));
         assert!(!volume.has_pending_reclamation(), "retried without backoff");
         assert!(volume.has_deferred_reclamation());
@@ -1271,7 +1279,6 @@ mod discard_tests {
     /// one per failing pass or sweep; the others are logged at debug level.
     #[test]
     fn a_failing_sweep_warns_once() {
-        use std::sync::Mutex;
         let units: Vec<u64> = (0..=4096).map(|n| n * 2).collect();
         let (backing, mut volume, _) = reopened_with_discards(&units);
         backing.set_fault_hook(Some(Arc::new(|operation| match operation {
@@ -1303,6 +1310,7 @@ mod discard_tests {
                 .filter(|line| line.contains(level) && line.contains("slot reclamation deferred"))
                 .count()
         };
+        let _turn = FAILED_PUNCH_LOG.lock().unwrap();
         tracing::subscriber::with_default(subscriber, || {
             // Two failing passes make one sweep, which then waits as deferred.
             volume.checkpoint().unwrap();

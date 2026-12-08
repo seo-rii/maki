@@ -966,12 +966,17 @@ mod tests {
         assert_eq!(PLUGIN._struct_size as usize, of("sizeof_prefix"));
     }
 
+    // Both panic fixtures reach the same tracing callsite. Its first use on
+    // an uncaptured thread must not race the other test's scoped subscriber.
+    static CALLBACK_PANIC_TEST: Mutex<()> = Mutex::new(());
+
     /// BUG-098: a panic inside a callback must reach nbdkit as a failed
     /// request, never unwind into C, which aborts the whole server. Only
     /// the adapter's engine call had a boundary; buffer allocation and
     /// copying, and the configuration callbacks, ran outside it.
     #[test]
     fn a_panicking_callback_fails_the_request_with_eio() {
+        let _serial = CALLBACK_PANIC_TEST.lock();
         set_errno(0);
         let status = guarded("pwrite", -1, || -> c_int { panic!("simulated") });
         assert_eq!(status, -1);
@@ -1031,6 +1036,7 @@ mod tests {
     /// and the panic is counted for `maki status` and `maki metrics`.
     #[test]
     fn a_caught_callback_panic_is_logged_with_its_message_and_counted() {
+        let _serial = CALLBACK_PANIC_TEST.lock();
         let capture = Arc::new(Capture::default());
         let _default = tracing::subscriber::set_default(capture.clone());
         let before = crate::panic_report::caught_total();
