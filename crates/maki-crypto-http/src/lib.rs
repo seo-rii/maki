@@ -1203,7 +1203,7 @@ fn classify_status(
         // misconfigured or hijacked, and a request must not be re-sent to
         // a server-chosen URL. Fail over to another endpoint instead.
         300..=399 => CryptoError::EndpointFatal(format!(
-            "HTTP {code}: redirects are refused (the request is never re-sent elsewhere)"
+            "HTTP {code}: redirect refused (the Location target was not followed)"
         )),
         429 => CryptoError::Throttled(format!("HTTP {code}")),
         401 | 403 | 407 => CryptoError::EndpointFatal(format!("HTTP {code}")),
