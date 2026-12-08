@@ -391,7 +391,7 @@ plaintext search, are outside the page-lock claim; `memory_lock_mode = "all"`
 
 ## Parser and TLS library-owned copies
 
-Maki pins local patches of `serde_json` 1.0.151 and `rustls` 0.23.46 through
+Maki pins local patches of `serde_json` 1.0.157 and `rustls` 0.23.46 through
 workspace dependency overrides. All HTTP and WebSocket JSON parsing, and all
 rustls-based HTTP, WebSocket and gRPC TLS connections resolve to these patched
 sources. The [vendor guide](../vendor/README.md) records the covered owners and
@@ -421,9 +421,9 @@ the borrowed `&RawValue` seed adopts it before rejecting text it cannot borrow.
 Owned-string and enum callbacks retain upstream behavior.
 
 The `arbitrary_precision` path also guards scanned number text, owned number-map
-and seed storage, the library's internal number visitor and temporary float
-formatting. Consuming a `Number` as a deserializer adopts its string allocation
-through scalar conversion, type/parse errors and unwinding. A borrowed `Number`
+and seed storage, and the library's internal number visitor. Canonical float
+comparisons use a stack buffer. Consuming a `Number` as a deserializer adopts its
+string allocation through scalar conversion, type/parse errors and unwinding. A borrowed `Number`
 keeps its original allocation and guards only additional internal copies.
 Visitor-created public `Number` values retain their ordinary ownership and Drop,
 including parsed outputs discarded by a later trailing-input error. This is the

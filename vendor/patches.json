@@ -2,7 +2,7 @@
   "packages": {
     "bytes": {
       "files": {
-        "Cargo.lock": "1f996ac3e591d91a45a1b7e2b5e49a99f5b20cc9c9f0fb42ed2d7108e65f4c76",
+        "Cargo.lock": "5e85c5707b2ca88a84ff158ceb0d102a354b5ead41487bd9fe4c4e19fdc4ddf6",
         "Cargo.toml": "a5e26bdaf1de7d261e023fab66a4d02ee67f13d759164364f1da2f372a912778",
         "src/bytes.rs": "e5dd4cb3febf8caa4fd86bc17eb80a1687339f21b97eb16de3b92ccc7eafec48",
         "src/bytes_mut.rs": "797accda7a8ae045bd75e7c5863356a363727f26ee040d2e444b8e5aef8d0ecb",
@@ -14,7 +14,7 @@
     },
     "hyper": {
       "files": {
-        "Cargo.lock": "274f0c2607e0f3d83dc0f30b2d45f760b683bbd056d59b536669fc7d5c81d325",
+        "Cargo.lock": "3cce02f989991b3f549de60008336a78752fd9c70d348682724b709c6418dec2",
         "Cargo.toml": "c982f048847d39543a7419f3e022aaccc125bf1e63825b4848ac7642c8c0bf07",
         "src/common/date.rs": "a0f90ed9115d766b450322ea57594610afc5411871d41cba8acc411ed4555c07",
         "src/error.rs": "1f8ffa4998ee431840fc623c8ad43925aa8f21346e427ef8eb9dd59950675480",
@@ -30,7 +30,7 @@
     },
     "rustls": {
       "files": {
-        "Cargo.lock": "e64944829e6318cd77925535ed6bc17d8d52fed2317bdbc3d5a2fa5b6ac639ea",
+        "Cargo.lock": "cfcd4bd4b1a60708002bad70d136f329c309de16d4fccf3516eb9f004198cf2a",
         "Cargo.toml": "00dd3b8b7ac1cc718dc2235c5c1cefe4dd1881322595a42629d116ee06ad7db2",
         "src/client/client_conn.rs": "ad612ecbd8b83b6e202b5cc88242f1d737b0f69ceea9b40bcc20aef38403d854",
         "src/common_state.rs": "f699296d065836b9f1f882536c4948a84cbf7e8399d302071d10d80e6f1b1514",
@@ -100,31 +100,31 @@
     },
     "serde_json": {
       "files": {
-        "Cargo.lock": "3df99baa22ca27d06b5446585d96ca1c3e70e0dad81c37e3690cfe6d6c153b9b",
-        "Cargo.toml": "d474a571912f9e450ba22ec989891d16f6de7e3e958af325a107e2f35c90a85f",
-        "src/de.rs": "c32b06120696682bd044680405f4518c7c11aa3d8e128b002d8836a58b326788",
-        "src/error.rs": "07f1c9f1192b2376f04a4f2db5940c4d39c3d986deb874c7810af505e6d8444d",
+        "Cargo.lock": "44a56190945656180e83a9149db6d282d6b2459ab81fcd1a59f206d56c8bea35",
+        "Cargo.toml": "ff065c7107864bf854b374ee692bf16c6c78947c9b5239b35131bb6b0d76d1c8",
+        "src/de.rs": "3e555cd942164d103f7638127c45afd3d682e6db5067fa925f43b783e0b0233f",
+        "src/error.rs": "af13af92b346efd332f70bb063f02f4014575297056fd113eb026ac2db442b56",
         "src/lexical/bignum.rs": "91d9ccf248f3f2f5475fcd1824749cb9a534fcc8265b1cd797ff4ebc2e02a9e3",
-        "src/lexical/math.rs": "7712011ee7d8d839dc6bffd5538a1fdc246e6bfb41013751f4c8227e179d6c47",
-        "src/lib.rs": "9a2c202d1755a61e2acfe9223d7857766e753a207ad7ef128b8cd792967dce3b",
-        "src/number.rs": "ef653b92e549ec560a7d4cd5541cf7701b647f9caa4bc3ce4580de4c75d4b566",
-        "src/raw.rs": "1441b7917991eb2606c665b57998ed7728f157b01c8825e0b85caf7c50f3fdec",
-        "src/read.rs": "7cd326ed1445dbfdc4e8b7178cb729a939e5a5195e4db6e0e4b84e29fac6c84f",
-        "src/scratch.rs": "f87cd599a52d4696ec7c9cd4d21619841530738147be16582bd574e0c4e2242c",
+        "src/lexical/math.rs": "fb0b45efe392976ff8fcbe7e1d2673d1a6aa17516e93e0758af3ac588b3811b1",
+        "src/lib.rs": "479e80b659401e3b937d6b790bf1a56c541c6197a83a97b34a0e04ea4d14a7c0",
+        "src/number.rs": "e6c5165c2b82a4d977bca9907c33f3c5b1e89a167758814b6fe92c54f6932982",
+        "src/raw.rs": "8b406aa3acd386849c6b2f12195537fcbe8a1f6e7ae03eac16c318b178e1c68f",
+        "src/read.rs": "35602eda8c6f44985a333855865de43b4ab46c75dca52ae7974f8b74f0fbdc77",
+        "src/scratch.rs": "c276e00c531ec6b5d23fff9e5e4e6d8990185edc346fed65386ab9745b94cee8",
         "src/ser.rs": "803ad007f7baf4fbcc09427ef43ac4027a8c9b537511c1957e71d51893b3380f",
         "src/value/de.rs": "8200de72b3505f390710c6be6d7530121de01997325158dd0cb2b939c5a9fc9b",
         "src/value/ser.rs": "3ecf73694723b97285b27a03e8183db34824fcee27c718fe4d49c7eae444db46",
         "tests/lexical/math.rs": "68a89bd07fb4eff1b86d9533832fba15ae36449d0ec5806f71000aa8900dee4c",
         "tests/maki_allocator.rs": "dbd55bbaa3864ed074bde53d4b73becfec527e14d473081cf6bf1e5782a7a9f1",
         "tests/maki_float.rs": "483283fd449a3cf16086ee5c807459b62c9a211c10055bd6bca621e8344544e8",
-        "tests/maki_number.rs": "5ea38c10030d35caf532a8b694cef180c6210e7fac9edfd9037b10ca90ca6014",
+        "tests/maki_number.rs": "c727102396ecb9a9bbffed49205b0fe66bc2d8e92e875358b20c592b9b052e49",
         "tests/maki_raw.rs": "8fa0f62c3c7461b04f4ab3020628b6a62498e3ffc030d9432d0fb097f07d4de9",
         "tests/maki_scratch.rs": "4c9c561b904112c7173216f1e9f917d9feddf8e59eaf8eb9328653b27a1f51a4"
       }
     },
     "tungstenite": {
       "files": {
-        "Cargo.lock": "beaf2b557519dfb12544e44ca248fe6403617fbc1a8f33a6e72fa0b932cd4d0d",
+        "Cargo.lock": "08584b084ca3fe45fb1ca950e269cc097f1b2cad5d38bff2581f40185dbdf308",
         "Cargo.toml": "dbf154a766d01bfc2f27054c6e6ed922d4a8368ad9cb2636f47cddac56c6d4c6",
         "src/buffer.rs": "67102a9adde8421ce61e12da72d87ce4d920cf3de4ba4c8d7bb45d5e6eae506f",
         "src/handshake/client.rs": "909326c12e65ca520c31a8291f643b4b1e1213046b8d3784212abe26ed4b57af",

@@ -276,10 +276,10 @@ if [[ -z "$run_dir" ]]; then
     [[ -z "$prebuilt_dir" ]] || child_args+=(--prebuilt "$prebuilt_dir")
     snapshot_runner="$run_dir/source/scripts/privileged-linux-validation.sh"
     if [[ "$background" == false ]]; then
-        # The terminal's Ctrl-C and timeout's signal reach the whole process
-        # group, this tee too: it ignores them and ends when the worker has
-        # closed its output, so cleanup's lines still reach the log.
-        exec > >(trap '' INT TERM HUP; exec tee -a "$run_dir/run.log") 2>&1
+        # Keep tee alive for the worker's cleanup after a group signal.
+        # Bash 5.3 can reset SIGINT on exec in a process substitution, so
+        # have env set the dispositions immediately before it starts tee.
+        exec > >(exec env --ignore-signal=INT,TERM,HUP tee -a "$run_dir/run.log") 2>&1
         exec "$snapshot_runner" "${child_args[@]}"
     fi
     nohup "$snapshot_runner" "${child_args[@]}" >"$run_dir/run.log" 2>&1 </dev/null &
