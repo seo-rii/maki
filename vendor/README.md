@@ -1,6 +1,6 @@
 # Pinned plaintext-erasure patches
 
-Maki uses local patches of `serde_json` 1.0.151, `rustls` 0.23.46, `bytes`
+Maki uses local patches of `serde_json` 1.0.157, `rustls` 0.23.46, `bytes`
 1.12.2, `hyper` 1.11.1 and `tungstenite` 0.26.2. Their
 published sources and licenses are retained here. `upstream.json` records the
 published crate archive SHA-256 and every original file hash; the archive hashes
@@ -23,9 +23,9 @@ String to an arbitrary visitor transfers cleanup responsibility at
 `visit_string`; the library's own visitors immediately adopt it again.
 The borrowed `&RawValue` seed also adopts owned text before rejecting it.
 The `arbitrary_precision` path guards scanned number text, owned number-map
-and seed storage, internal number-visitor handoffs and float display
-temporaries. Consuming a `Number` as a deserializer adopts its owned string
-through conversion, errors and unwinding; borrowing a `Number` preserves its
+and seed storage, and internal number-visitor handoffs. Canonical float
+comparisons use a stack buffer. Consuming a `Number` as a deserializer adopts its
+owned string through conversion, errors and unwinding; borrowing a `Number` preserves its
 original storage. Visitor-created public `Number` values keep their ordinary
 Drop, including outputs discarded after a later trailing-input error.
 The `float_roundtrip` lexical path guards 32-bit and 64-bit limb arrays,

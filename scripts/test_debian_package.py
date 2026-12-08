@@ -814,7 +814,12 @@ class DebianPackageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("mount"), "needs Linux mount namespaces")
     def test_output_cannot_replace_input_through_a_bind_mount(self):
-        namespace = ["unshare", "--map-root-user", "--mount", "--propagation", "private", "--"]
+        # Host root needs its original user namespace to read a runner-owned
+        # checkout below a private home directory. It can already bind-mount.
+        namespace = ["unshare", "--mount", "--propagation", "private"]
+        if os.geteuid() != 0:
+            namespace.append("--map-root-user")
+        namespace.append("--")
         if subprocess.run([*namespace, "true"], capture_output=True).returncode:
             self.skipTest("unprivileged mount namespace unavailable")
         alias = self.work / "bind"

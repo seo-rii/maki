@@ -196,8 +196,10 @@ impl GuardedString {
     }
 
     #[cfg(feature = "raw_value")]
-    pub(crate) fn from_utf8(bytes: Scratch) -> Result<Self, str::Utf8Error> {
-        tri!(str::from_utf8(&bytes));
+    pub(crate) fn from_utf8(bytes: Scratch) -> Result<Self, (str::Utf8Error, Scratch)> {
+        if let Err(error) = str::from_utf8(&bytes) {
+            return Err((error, bytes));
+        }
         Ok(GuardedString(bytes))
     }
 
