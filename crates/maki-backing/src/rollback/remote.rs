@@ -888,6 +888,119 @@ fn copy_generation(
     Ok(arena)
 }
 
+/// The candidate namespace is durable locally. Publishing it is a separate
+/// operation because a lost Activate reply may already have committed.
+struct PreparedFork {
+    disk: Arc<FileBacking>,
+    target: Arc<dyn Backing>,
+    arena: Arc<dyn BackingFile>,
+    disk_lock: Box<dyn VolumeLock>,
+    manifest: Manifest,
+    descriptor: Descriptor,
+}
+
+impl PreparedFork {
+    fn from_current(disk: Arc<FileBacking>, claim: &Record) -> io::Result<Self> {
+        let source = claim
+            .current
+            .as_ref()
+            .ok_or_else(|| invalid("uninitialized remote backing"))?;
+        let source_disk = scope(disk.clone(), &source.namespace)?;
+        let (manifest, _) = load_generation(source_disk.as_ref(), source)?;
+        Self::prepare(disk, Some(source_disk), manifest, source.epoch, claim)
+    }
+
+    fn prepare(
+        disk: Arc<FileBacking>,
+        source: Option<Arc<dyn Backing>>,
+        manifest: Manifest,
+        epoch: u64,
+        claim: &Record,
+    ) -> io::Result<Self> {
+        claim.validate()?;
+        if !matches!(claim.phase, Phase::Claimed | Phase::RestoreClaimed) {
+            return Err(invalid("remote writer was not claimed"));
+        }
+        let name = namespace(claim.fence, claim.session);
+        if disk.exists(&name)? {
+            return Err(input("remote writer namespace already exists"));
+        }
+        disk.create_dir_all(&name)?;
+        disk.sync_dir("")?;
+        let target = scope(disk.clone(), &name)?;
+        let disk_lock = crate::try_lock_volume(target.as_ref(), super::LOCK)?;
+        let bytes = manifest.encode()?;
+        let source = source.map(|source| source.open(ARENA, false)).transpose()?;
+        let arena = copy_generation(source.as_deref(), target.as_ref(), &manifest, &bytes)?;
+        disk.sync_dir("")?;
+        let descriptor = Descriptor {
+            anchor: Anchor {
+                identity: manifest.identity,
+                generation: manifest.generation,
+                root: digest(b"maki.rollback.manifest.v1\0", &bytes),
+            },
+            epoch,
+            namespace: name,
+        };
+        Ok(Self {
+            disk,
+            target,
+            arena,
+            disk_lock,
+            manifest,
+            descriptor,
+        })
+    }
+
+    fn activate(
+        self,
+        claim: &Record,
+        rpc: Arc<dyn Rpc>,
+        authorization: SessionAuthorization,
+    ) -> io::Result<RollbackBacking> {
+        let Self {
+            disk,
+            target,
+            arena,
+            disk_lock,
+            manifest,
+            descriptor,
+        } = self;
+        let record = transact(
+            rpc.as_ref(),
+            claim,
+            &authorization,
+            Action::Activate {
+                descriptor: descriptor.clone(),
+            },
+        )?;
+        if record.current.as_ref() != Some(&descriptor)
+            || record.phase != Phase::Active
+            || record.fence != claim.fence
+            || record.session != claim.session
+        {
+            return Err(invalid(
+                "remote activation does not match durable candidate",
+            ));
+        }
+        Ok(RollbackBacking::assemble_witness(
+            target,
+            arena,
+            Witness::Remote(Box::new(RemoteSession {
+                root: disk,
+                rpc,
+                record,
+                descriptor,
+                authorization,
+                release_operation: None,
+            })),
+            disk_lock,
+            manifest,
+            0,
+        ))
+    }
+}
+
 impl RollbackBacking {
     /// Resume only an independently approved, never-activated authority.
     /// The immutable local identity/capacity binding cannot be replaced.
@@ -975,7 +1088,7 @@ impl RollbackBacking {
         authorization: SessionAuthorization,
     ) -> io::Result<Self> {
         let manifest = empty_manifest(claim.identity, capacity);
-        Self::activate_fork(disk, None, manifest, 0, claim, rpc, authorization)
+        PreparedFork::prepare(disk, None, manifest, 0, &claim)?.activate(&claim, rpc, authorization)
     }
 
     pub fn open_remote(root: &Path, rpc: Arc<dyn Rpc>) -> io::Result<Self> {
@@ -1019,7 +1132,26 @@ impl RollbackBacking {
         }
         let authorization = SessionAuthorization::generate()?;
         let claim = transact(rpc.as_ref(), &expected, &authorization, Action::Claim)?;
-        let result = Self::fork_current(disk.clone(), claim, rpc.clone(), authorization)?;
+        if claim.phase != Phase::Claimed
+            || expected.fence.checked_add(1) != Some(claim.fence)
+            || claim.session != claim.last_operation
+            || claim.current != expected.current
+        {
+            return Err(
+                invalid("remote claim response does not match the requested writer").into(),
+            );
+        }
+        // No Activate has been sent if local preparation fails. Release only
+        // our exact claim; a takeover meanwhile makes the predecessor stale.
+        let fork = PreparedFork::from_current(disk.clone(), &claim).map_err(|error| {
+            match transact(rpc.as_ref(), &claim, &authorization, Action::Release) {
+                Ok(_) => error,
+                Err(release) => io::Error::new(error.kind(), format!(
+                    "failed to prepare the writer: {error}; releasing its unactivated claim failed: {release}"
+                )),
+            }
+        })?;
+        let result = fork.activate(&claim, rpc.clone(), authorization)?;
         collect_after_activation(&guard, rpc.as_ref(), None);
         Ok(result)
     }
@@ -1030,100 +1162,13 @@ impl RollbackBacking {
         holds_current(&disk, expected)?;
         let authorization = SessionAuthorization::generate()?;
         let claim = transact(rpc.as_ref(), expected, &authorization, Action::Takeover)?;
-        let result = Self::fork_current(disk.clone(), claim, rpc.clone(), authorization)?;
+        let result = PreparedFork::from_current(disk.clone(), &claim)?.activate(
+            &claim,
+            rpc.clone(),
+            authorization,
+        )?;
         collect_after_activation(&guard, rpc.as_ref(), None);
         Ok(result)
-    }
-
-    fn fork_current(
-        disk: Arc<FileBacking>,
-        claim: Record,
-        rpc: Arc<dyn Rpc>,
-        authorization: SessionAuthorization,
-    ) -> io::Result<Self> {
-        let source = claim
-            .current
-            .as_ref()
-            .ok_or_else(|| invalid("uninitialized remote backing"))?;
-        let source_disk = scope(disk.clone(), &source.namespace)?;
-        let (manifest, _) = load_generation(source_disk.as_ref(), source)?;
-        Self::activate_fork(
-            disk,
-            Some(source_disk),
-            manifest,
-            source.epoch,
-            claim,
-            rpc,
-            authorization,
-        )
-    }
-
-    fn activate_fork(
-        disk: Arc<FileBacking>,
-        source: Option<Arc<dyn Backing>>,
-        manifest: Manifest,
-        epoch: u64,
-        claim: Record,
-        rpc: Arc<dyn Rpc>,
-        authorization: SessionAuthorization,
-    ) -> io::Result<Self> {
-        claim.validate()?;
-        if !matches!(claim.phase, Phase::Claimed | Phase::RestoreClaimed) {
-            return Err(invalid("remote writer was not claimed"));
-        }
-        let name = namespace(claim.fence, claim.session);
-        if disk.exists(&name)? {
-            return Err(input("remote writer namespace already exists"));
-        }
-        disk.create_dir_all(&name)?;
-        disk.sync_dir("")?;
-        let target = scope(disk.clone(), &name)?;
-        let disk_lock = crate::try_lock_volume(target.as_ref(), super::LOCK)?;
-        let bytes = manifest.encode()?;
-        let source = source.map(|source| source.open(ARENA, false)).transpose()?;
-        let arena = copy_generation(source.as_deref(), target.as_ref(), &manifest, &bytes)?;
-        disk.sync_dir("")?;
-        let descriptor = Descriptor {
-            anchor: Anchor {
-                identity: manifest.identity,
-                generation: manifest.generation,
-                root: digest(b"maki.rollback.manifest.v1\0", &bytes),
-            },
-            epoch,
-            namespace: name,
-        };
-        let record = transact(
-            rpc.as_ref(),
-            &claim,
-            &authorization,
-            Action::Activate {
-                descriptor: descriptor.clone(),
-            },
-        )?;
-        if record.current.as_ref() != Some(&descriptor)
-            || record.phase != Phase::Active
-            || record.fence != claim.fence
-            || record.session != claim.session
-        {
-            return Err(invalid(
-                "remote activation does not match durable candidate",
-            ));
-        }
-        Ok(Self::assemble_witness(
-            target,
-            arena,
-            Witness::Remote(Box::new(RemoteSession {
-                root: disk,
-                rpc,
-                record,
-                descriptor,
-                authorization,
-                release_operation: None,
-            })),
-            disk_lock,
-            manifest,
-            0,
-        ))
     }
 
     /// Source descriptor is an administrator-approved backup root, not an
@@ -1188,15 +1233,9 @@ impl RollbackBacking {
             },
         )?;
         manifest.generation = generation;
-        let result = Self::activate_fork(
-            disk.clone(),
-            Some(source_disk),
-            manifest,
-            epoch,
-            claim,
-            rpc.clone(),
-            authorization,
-        )?;
+        let result =
+            PreparedFork::prepare(disk.clone(), Some(source_disk), manifest, epoch, &claim)?
+                .activate(&claim, rpc.clone(), authorization)?;
         collect_after_activation(&guard, rpc.as_ref(), None);
         Ok(result)
     }
