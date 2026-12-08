@@ -96,25 +96,52 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn network(error: reqwest::Error) -> io::Error {
-    // Never include upstream errors, URLs, configuration, or response bodies.
-    // Any rustls error in the chain, inside an io::Error too (the transports'
-    // walk, `maki_crypto::error::causes`), at most 32 links deep.
-    if maki_crypto::error::causes(&error)
-        .take(32)
-        .any(|cause| cause.is::<rustls::Error>())
-    {
-        return invalid_data("etcd TLS authentication or protocol failed");
+#[derive(Clone, Copy)]
+enum KvRequest {
+    Range,
+    Transaction,
+}
+
+impl KvRequest {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Range => "/v3/kv/range",
+            Self::Transaction => "/v3/kv/txn",
+        }
     }
-    if error.is_timeout() {
-        io::Error::new(io::ErrorKind::TimedOut, "etcd quorum RPC deadline expired")
-    } else if error.is_connect() {
-        io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "etcd quorum connection failed",
-        )
-    } else {
-        io::Error::other("etcd quorum RPC failed; durable outcome may be unknown")
+
+    fn network_error(self, error: &(dyn std::error::Error + 'static)) -> io::Error {
+        // Inspect typed causes, including reqwest inside Read's io::Error.
+        // Keep URLs, response bytes and upstream diagnostics out of the answer.
+        let mut kind = io::ErrorKind::Other;
+        for cause in maki_crypto::error::causes(error).take(32) {
+            if cause.is::<rustls::Error>() {
+                return invalid_data("etcd TLS authentication or protocol failed");
+            }
+            if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+                if request.is_timeout() {
+                    kind = io::ErrorKind::TimedOut;
+                } else if request.is_connect() && kind == io::ErrorKind::Other {
+                    kind = io::ErrorKind::ConnectionAborted;
+                }
+            }
+            if cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+            {
+                kind = io::ErrorKind::TimedOut;
+            }
+        }
+        let message = match (self, kind) {
+            (Self::Range, io::ErrorKind::TimedOut) => "etcd range read deadline expired",
+            (Self::Transaction, io::ErrorKind::TimedOut) => {
+                "etcd transaction deadline expired; durable outcome may be unknown"
+            }
+            (_, io::ErrorKind::ConnectionAborted) => "etcd quorum connection failed",
+            (Self::Range, _) => "etcd range read failed",
+            (Self::Transaction, _) => "etcd transaction failed; durable outcome may be unknown",
+        };
+        io::Error::new(kind, message)
     }
 }
 
@@ -142,7 +169,7 @@ fn transaction_budget(left: Duration, attempts_left: usize) -> Duration {
 
 /// Whether a request that failed on one endpoint is asked of the next: every
 /// failure but a final answer ([`is_final_answer`], which a refused TLS
-/// handshake is too, see [`network`]).
+/// handshake is too, see [`KvRequest::network_error`]).
 fn retryable(error: &io::Error) -> bool {
     !is_final_answer(error)
 }
@@ -273,7 +300,7 @@ impl EtcdStore {
         let state = CanonicalState::initial(identity)?;
         let store = Self::configured(options)?;
         let deadline = Instant::now() + store.timeout;
-        let (current, endpoint) = store.load(deadline)?;
+        let (current, endpoint) = store.load(deadline, None)?;
         if current.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -286,7 +313,12 @@ impl EtcdStore {
             "failure":[{"request_range":{"key":store.key,"serializable":false}}]
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
-        let response = store.post(endpoint, "/v3/kv/txn", &body, remaining(deadline)?)?;
+        let response = store.post(
+            endpoint,
+            KvRequest::Transaction,
+            &body,
+            remaining(deadline)?,
+        )?;
         created(&response, &store.key, &store.identity)?;
         Ok((store, state.record().clone()))
     }
@@ -295,7 +327,7 @@ impl EtcdStore {
     pub fn open(options: EtcdOptions) -> io::Result<Self> {
         let store = Self::configured(options)?;
         store
-            .load(Instant::now() + store.timeout)?
+            .load(Instant::now() + store.timeout, None)?
             .0
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key is not enrolled")
@@ -328,8 +360,18 @@ impl EtcdStore {
         let deadline = deadline.min(Instant::now() + self.timeout);
         let attempts = self.endpoints.len() * 2 + 2;
         let mut uncertain = None;
+        let mut retry_start = None;
         for attempt in 0..attempts {
-            let (current, endpoint) = self.load(deadline)?;
+            let (current, endpoint) = self.load(deadline, retry_start).map_err(|error| {
+                if uncertain.is_some() {
+                    io::Error::new(
+                        error.kind(),
+                        format!("{error}. The preceding transaction may have committed"),
+                    )
+                } else {
+                    error
+                }
+            })?;
             let current = current.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key disappeared")
             })?;
@@ -350,7 +392,7 @@ impl EtcdStore {
                 "failure":[{"request_range":{"key":self.key,"serializable":false}}]
             });
             let budget = transaction_budget(remaining(deadline)?, attempts - attempt);
-            match self.post(endpoint, "/v3/kv/txn", &body, budget) {
+            match self.post(endpoint, KvRequest::Transaction, &body, budget) {
                 Ok(response) => {
                     return transacted(
                         &response,
@@ -365,8 +407,9 @@ impl EtcdStore {
                     // Commit may have occurred. The next fresh Range resolves the
                     // persisted operation digest before any mutation is retried.
                     uncertain = Some(error);
-                    self.cursor
-                        .store((endpoint + 1) % self.endpoints.len(), Ordering::Relaxed);
+                    let next = (endpoint + 1) % self.endpoints.len();
+                    retry_start = Some(next);
+                    self.cursor.store(next, Ordering::Relaxed);
                 }
                 Err(error) => return Err(error),
             }
@@ -378,7 +421,7 @@ impl EtcdStore {
     fn post(
         &self,
         endpoint: usize,
-        path: &str,
+        operation: KvRequest,
         body: &Value,
         budget: Duration,
     ) -> io::Result<Value> {
@@ -395,7 +438,7 @@ impl EtcdStore {
         let endpoint = &self.endpoints[endpoint];
         let url = endpoint
             .base
-            .join(path)
+            .join(operation.path())
             .map_err(|_| invalid_input("invalid etcd request path"))?;
         let response = endpoint
             .client
@@ -404,7 +447,7 @@ impl EtcdStore {
             .body(bytes)
             .timeout(budget)
             .send()
-            .map_err(network)?;
+            .map_err(|error| operation.network_error(&error))?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
                 401 | 403 => io::Error::new(
@@ -426,20 +469,24 @@ impl EtcdStore {
         response
             .take((MAX_JSON_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|_| {
-                io::Error::other("etcd response failed; durable outcome may be unknown")
-            })?;
+            .map_err(|error| operation.network_error(&error))?;
         answer(&bytes, self.cluster_id)
     }
 
-    fn load(&self, deadline: Instant) -> io::Result<(Option<Snapshot>, usize)> {
-        let start = self.cursor.load(Ordering::Relaxed) % self.endpoints.len();
+    fn load(
+        &self,
+        deadline: Instant,
+        retry_start: Option<usize>,
+    ) -> io::Result<(Option<Snapshot>, usize)> {
+        // Concurrent reads may change the shared preference. An unresolved
+        // transaction must still start at its own next endpoint.
+        let start = retry_start.unwrap_or_else(|| self.cursor.load(Ordering::Relaxed));
         let body = json!({"key":self.key,"serializable":false,"limit":"1"});
         let mut last = None;
         for offset in 0..self.endpoints.len() {
             let endpoint = (start + offset) % self.endpoints.len();
             let budget = remaining(deadline)? / (self.endpoints.len() - offset) as u32;
-            match self.post(endpoint, "/v3/kv/range", &body, budget) {
+            match self.post(endpoint, KvRequest::Range, &body, budget) {
                 Ok(response) => {
                     let state = self.snapshot(&response)?;
                     self.cursor.store(endpoint, Ordering::Relaxed);

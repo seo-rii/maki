@@ -110,6 +110,7 @@ enum Reply {
     /// Take the request and close the connection without an answer: the
     /// request may have been carried out.
     Lost,
+    HoldBody(mpsc::Receiver<()>),
 }
 
 impl From<Option<Value>> for Reply {
@@ -212,6 +213,11 @@ fn serve<R: Into<Reply>>(
                         tls.flush().unwrap();
                     }
                     Reply::Lost => {}
+                    Reply::HoldBody(release) => {
+                        write!(tls, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{{").unwrap();
+                        tls.flush().unwrap();
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                    }
                 }
             }
         }
@@ -225,6 +231,21 @@ fn range(state: &CanonicalState, revision: u64) -> Value {
         "kvs": [{"key": encode(b"/maki/witness/test"), "value": encode(&state.encode().unwrap()), "mod_revision": revision.to_string()}],
         "count": "1"
     })
+}
+
+#[test]
+fn a_range_body_deadline_is_reported_as_a_read_timeout() {
+    let credentials = Credentials::new();
+    let (release, wait) = mpsc::channel();
+    let (address, requests, worker) = gateway(&credentials, vec![Reply::HoldBody(wait)]);
+    let mut options = credentials.options(address);
+    options.timeout_ms = 1500;
+    let error = EtcdStore::open(options).err().unwrap();
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(requests.recv().unwrap().0.contains("/v3/kv/range"));
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(error.to_string(), "etcd range read deadline expired");
 }
 
 #[test]
@@ -869,6 +890,34 @@ fn an_unanswered_transaction_is_retried_through_a_fresh_range_on_the_next_member
     );
     assert_not_contacted(&first, "the member that failed the transaction");
     assert_not_contacted(&second, "the member that committed it");
+}
+
+#[test]
+fn a_failed_range_after_a_lost_transaction_reports_the_uncertain_outcome() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    let (release, wait) = mpsc::channel();
+    let (address, requests, worker) = gateway(
+        &credentials,
+        vec![
+            Reply::Answer(range(&initial, 1)),
+            Reply::Answer(range(&initial, 1)),
+            Reply::Lost,
+            Reply::HoldBody(wait),
+        ],
+    );
+    let mut options = credentials.options(address);
+    options.timeout_ms = 1500;
+    let store = EtcdStore::open(options).unwrap();
+    let error = store.handle(Role::Writer, &claim()).unwrap_err();
+    release.send(()).unwrap();
+    assert_eq!(kinds(&requests, 4), ["range", "range", "txn", "range"]);
+    worker.join().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        error.to_string(),
+        "etcd range read deadline expired. The preceding transaction may have committed"
+    );
 }
 
 /// When no attempt's transaction is answered, the store gives up after two
