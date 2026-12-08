@@ -438,7 +438,7 @@ capacity = "128MiB"
 addresses = ["192.0.2.10:9443", "192.0.2.11:9443", "192.0.2.12:9443"]
 storage_identity = "01234567-89ab-cdef-0123-456789abcdef"
 server_name = "witness.example.net"
-timeout_ms = 7000
+timeout_ms = 21000
 ca_file = "/etc/maki/witness/server-ca.pem"
 client_cert_file = "/etc/maki/witness/writer.cert.pem"
 client_key_file = "/etc/maki/witness/writer.key.pem"
@@ -828,8 +828,10 @@ deadline, but workers remain bounded and clients time out. Order the
 timeouts so that each layer finishes before the one that waits for it: the
 etcd timeout below the server's, which leaves the rest for admission, TLS and
 the wait for a worker. Give the client additional time to connect and
-receive the reply (7000 ms in the examples, with a 5000 ms server
-timeout). Failover attempts share the client's remaining budget.
+receive the reply. For one address the example allows 7000 ms with a 5000 ms
+server timeout. For three addresses the example allows 21000 ms in total:
+the first attempt gets up to 7000 ms, and each subsequent attempt gets the
+time still available divided by the number of addresses still to try.
 
 TLS/protocol failures are logged without request payloads or peer-provided
 error text (see [Server log](#server-log)).
