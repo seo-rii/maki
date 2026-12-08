@@ -152,6 +152,24 @@ class PythonTestRunner(unittest.TestCase):
                                 "fixture.test_suite.Tools")
         self.assert_fails(result, "fixture.test_suite.Tools.test_needs_a_tool")
 
+    def test_parent_package_cannot_allow_skips_in_distinct_modules(self):
+        self.module("first", SUITE)
+        self.module("second", SUITE)
+        result = self.run_tests("--allow-skip", "fixture", "fixture.first.Tools", "fixture.second.Tools")
+        self.assert_fails(result, "names no test", "2 skipped tests are not allowed")
+
+    def test_interrupt_stopping_an_otherwise_passing_run_fails(self):
+        self.module("stopped", '''
+            import signal, unittest
+            class Cases(unittest.TestCase):
+                def test_a_interrupt(self):
+                    signal.raise_signal(signal.SIGINT)
+                def test_b_unreached(self):
+                    self.fail("unexpected second test")
+            ''')
+        result = self.run_tests("-c", "fixture.stopped")
+        self.assert_fails(result, "1 tests ran", "test run stopped")
+
     def test_a_skipped_subtest_is_a_skip_its_test_id_allows(self):
         self.module("test_suite", SUITE)
         refused = self.run_tests("fixture.test_suite.Cases")
