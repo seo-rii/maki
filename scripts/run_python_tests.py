@@ -20,27 +20,29 @@ import unittest
 USAGE = "usage: run_python_tests.py [--allow-skip TEST-ID]... UNITTEST-ARGUMENTS"
 
 
-def test_ids(suite):
-    """The id of every test case in a suite, nested suites included."""
+def test_cases(suite):
+    """Every test case in a suite, nested suites included."""
     if isinstance(suite, unittest.TestSuite):
         for test in suite:
-            yield from test_ids(test)
+            yield from test_cases(test)
     elif suite is not None:
-        yield suite.id()
-
-
-def covers(allowed, test_id):
-    """Whether an allowance names this test, or its class or module."""
-    return test_id == allowed or test_id.startswith(allowed + ".")
+        yield suite
 
 
 class Runner(unittest.TextTestRunner):
-    """unittest's runner, which keeps the ids of the tests it was given."""
+    """Record the exact scopes that can allow each test or fixture to skip."""
 
     def run(self, test):
-        loaded = list(test_ids(test))
+        scopes = {}
+        for case in test_cases(test):
+            cls = type(case)
+            module = cls.__module__
+            owner = f"{module}.{cls.__qualname__}"
+            scopes[module] = {module}
+            scopes[owner] = {module, owner}
+            scopes[case.id()] = {module, owner, case.id()}
         result = super().run(test)
-        result.loaded_ids = loaded
+        result.skip_scopes = scopes
         return result
 
 
@@ -80,15 +82,18 @@ def main(arguments):
     program = unittest.main(module=None, argv=["run_python_tests.py", *unittest_arguments],
                             testRunner=Runner, exit=False)
     result = program.result
-    loaded = getattr(result, "loaded_ids", [])
+    scopes = result.skip_scopes
     problems = []
-    if not loaded:
+    if not scopes:
         problems.append("no test was loaded")
+    if result.shouldStop and result.wasSuccessful():
+        problems.append("test run stopped before completion")
     for entry in allowed:
-        if not any(covers(entry, test_id) for test_id in loaded):
+        if entry not in scopes:
             problems.append(f"--allow-skip {entry} names no test of this run")
     skips = [(skipped_id(test), test.id(), reason) for test, reason in result.skipped]
-    refused = [skip for skip in skips if not any(covers(entry, skip[0]) for entry in allowed)]
+    allowed_scopes = set(allowed)
+    refused = [skip for skip in skips if allowed_scopes.isdisjoint(scopes.get(skip[0], ()))]
     if skips:
         print(f"python tests: {result.testsRun} tests ran, {len(skips)} skipped "
               f"({len(skips) - len(refused)} allowed)", file=sys.stderr)
