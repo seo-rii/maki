@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use tonic::codegen::{http, BoxFuture, Service};
 
+use maki_test_support::paused_time::run_for;
+
 use super::test_resolver::TestResolver;
 use super::{
     CryptoBatchRequest, CryptoBatchResponse, CryptoItem, GrpcCryptoProvider, GrpcProviderSpec,
@@ -252,23 +254,6 @@ fn unit() -> PlaintextUnit {
 
 type Encrypting<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<CiphertextUnit>, CryptoError>> + Send + 'a>>;
-
-/// Poll `future` with loopback I/O running for up to `wall` of wall-clock
-/// time, while paused time stays where the test put it: a runtime that is
-/// never idle does not advance the clock. `None` if it has not finished.
-async fn run_for<F: Future + Unpin>(future: &mut F, wall: Duration) -> Option<F::Output> {
-    let started = std::time::Instant::now();
-    loop {
-        let polled = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *future).poll(cx))).await;
-        if let Poll::Ready(output) = polled {
-            return Some(output);
-        }
-        if started.elapsed() >= wall {
-            return None;
-        }
-        tokio::task::yield_now().await;
-    }
-}
 
 /// Start `request` at the current paused time: the first address is dialed.
 async fn start(request: &mut Encrypting<'_>) {

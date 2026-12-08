@@ -19,6 +19,7 @@ use maki_crypto_http::{
     BodySpec, FieldSource, HttpCryptoProvider, HttpProviderSpec, OpSpec, PayloadEncoding, RespKind,
     RespSpec, TlsSpec,
 };
+use maki_test_support::paused_time::{self, run_for, without_advancing};
 
 const UNIT: usize = 64;
 
@@ -202,8 +203,33 @@ async fn timeouts_do_not_expose_query_credentials() {
     config.tls = None;
     config.timeout = Duration::from_secs(1);
     let provider = HttpCryptoProvider::new(config).unwrap();
-    let error = provider.encrypt_batch(&ctx(), &[pt(0)]).await.unwrap_err();
-    assert!(error.to_string().contains("timeout"));
+    // Paused time must not move while the connect and the request are on
+    // the loopback socket: an idle runtime would advance it to the timeout
+    // first, and the call could end as a connect timeout before any byte
+    // was sent. Only once the server holds the request does time pass.
+    let (context, units) = (ctx(), [pt(0)]);
+    let mut call = Box::pin(provider.encrypt_batch(&context, &units));
+    let waiting = std::time::Instant::now();
+    while server.requests.lock().is_empty() {
+        assert!(
+            run_for(&mut call, Duration::from_millis(10))
+                .await
+                .is_none(),
+            "the call ended before its request reached the server"
+        );
+        assert!(
+            waiting.elapsed() < paused_time::WALL_LIMIT,
+            "the request never reached the server"
+        );
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let error = without_advancing(call).await.unwrap_err();
+    assert_eq!(server.requests.lock().len(), 1);
+    assert!(
+        error.to_string().contains("request timeout"),
+        "the request's timeout ended the call: {error}"
+    );
+    assert!(!error.is_not_sent(), "the request had been sent: {error:?}");
     assert_transport_error_is_redacted(&error);
 }
 

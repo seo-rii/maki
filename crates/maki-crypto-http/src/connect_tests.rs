@@ -23,13 +23,13 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
 use maki_crypto::{
     BatchCapability, Capability, CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError,
     CryptoProvider, PlaintextUnit, SecretBuffer,
 };
+use maki_test_support::paused_time::run_for;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{
@@ -264,22 +264,6 @@ fn unit() -> PlaintextUnit {
 
 type Encrypting<'a> =
     std::pin::Pin<Box<dyn Future<Output = Result<Vec<CiphertextUnit>, CryptoError>> + Send + 'a>>;
-
-/// Poll `future` with loopback I/O running for up to `wall` of wall-clock
-/// time, while paused time stays where the test put it: a runtime that is
-/// never idle does not advance the clock. `None` if it has not finished.
-async fn run_for<F: Future + Unpin>(future: &mut F, wall: Duration) -> Option<F::Output> {
-    let started = std::time::Instant::now();
-    loop {
-        if let Poll::Ready(output) = futures_util::poll!(&mut *future) {
-            return Some(output);
-        }
-        if started.elapsed() >= wall {
-            return None;
-        }
-        tokio::task::yield_now().await;
-    }
-}
 
 /// Start `request` at the current paused time: the first address is dialed.
 async fn start(request: &mut Encrypting<'_>) {

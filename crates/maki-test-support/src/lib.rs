@@ -16,6 +16,10 @@
 //! - [`sched::DeterministicScheduler`] — seeded single-thread interleaving
 //!   executor,
 //! - [`failpoints`] — named failpoints injected at persistence boundaries,
+//! - [`paused_time`] — polling loopback I/O under paused time without
+//!   letting the runtime advance the clock,
+//! - [`net::ClosedPort`] — a loopback endpoint that refuses connections and
+//!   keeps its port for the whole test,
 //! - [`seeds`] — the seeds a randomized release gate runs
 //!   (`MAKI_SWEEP_SEED_BASE`).
 
@@ -26,7 +30,9 @@ pub mod fake_provider;
 pub mod http_chaos;
 pub mod intercept;
 pub mod model;
+pub mod net;
 pub mod oracle;
+pub mod paused_time;
 pub mod sched;
 pub mod seeds;
 

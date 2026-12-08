@@ -29,8 +29,7 @@ use maki_crypto::{
 };
 use maki_crypto_websocket::{WsCryptoProvider, WsProviderSpec};
 
-#[path = "common/paused_time.rs"]
-mod paused_time;
+use maki_test_support::paused_time::without_advancing;
 
 const UNIT: usize = 64;
 const XOR: u8 = 0x5a;
@@ -215,7 +214,7 @@ async fn a_failure_of_the_connection_the_request_opened_is_left_to_the_dispatche
 
 #[tokio::test(start_paused = true)]
 async fn a_request_that_timed_out_is_not_sent_again() {
-    paused_time::bounded(async {
+    without_advancing(async {
         let peer = Peer::start(1, Then::Silent).await;
         let provider = peer.provider(true);
         provider.encrypt_batch(&context(), &input(1)).await.unwrap();

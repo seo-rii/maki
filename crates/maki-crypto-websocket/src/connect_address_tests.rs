@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
+use maki_test_support::paused_time::without_advancing;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
@@ -253,23 +254,6 @@ fn unit() -> PlaintextUnit {
     PlaintextUnit {
         unit_index: 0,
         data: SecretBuffer::from_slice(&[0x5A; 16]),
-    }
-}
-
-/// Drive `future` with loopback IO pending while paused time stays where the
-/// test put it: a runtime that is never idle does not advance the clock.
-async fn without_advancing<T>(future: impl std::future::Future<Output = T>) -> T {
-    let started = std::time::Instant::now();
-    tokio::pin!(future);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut future => return result,
-            _ = tokio::task::yield_now() => {
-                assert!(started.elapsed() < Duration::from_secs(10),
-                    "the connect made no progress within 10 seconds of wall-clock time");
-            }
-        }
     }
 }
 

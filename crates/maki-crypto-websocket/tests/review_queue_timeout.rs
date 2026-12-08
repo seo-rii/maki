@@ -14,8 +14,7 @@ use maki_crypto::{
 use maki_crypto_websocket::{WsCryptoProvider, WsProviderSpec};
 use tokio::net::TcpListener;
 
-#[path = "common/paused_time.rs"]
-mod paused_time;
+use maki_test_support::paused_time::without_advancing;
 
 struct TokioClock(tokio::time::Instant);
 
@@ -78,7 +77,7 @@ async fn silent_peer_elapsed(
     outer_deadline: Option<Duration>,
     retry_safe: bool,
 ) -> Vec<Duration> {
-    paused_time::bounded(async {
+    without_advancing(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let raw = provider(listener.local_addr().unwrap(), retry_safe, TIMEOUT);
         let provider: Arc<dyn CryptoProvider> = match outer_deadline {
@@ -257,7 +256,7 @@ async fn control_normal_peer_serves_all_concurrent_requests() {
 
 #[tokio::test(start_paused = true)]
 async fn handshake_and_reply_wait_use_the_same_attempt_budget() {
-    paused_time::bounded(async {
+    without_advancing(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = provider(listener.local_addr().unwrap(), false, TIMEOUT);
         let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
