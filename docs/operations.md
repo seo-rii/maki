@@ -644,7 +644,7 @@ READY, when any listener is not a Unix pathname socket (`-p`, `-i`,
 The plugin creates its Tokio runtime after nbdkit forks. Run it in the foreground,
 including under systemd, and retain stderr in the service journal: attach and
 unload failures are reported there. Background daemonization is not a qualified
-logging mode. Clean shutdown closes I/O admission, waits for admitted callbacks,
+logging mode. Clean shutdown closes I/O admission, waits for admitted operations,
 flushes the engine, checkpoints durable state, and releases the volume lock.
 
 After stopping workloads and unmounting their filesystems, use `maki drain` to
@@ -674,7 +674,7 @@ Events that matter operationally:
 | Level | Event |
 |---|---|
 | `ERROR` | control socket server stopped; shutdown during unload failed; panic caught at the NBD boundary (at most one line a second, counting the ones suppressed) or at an nbdkit callback boundary (naming the callback), each with the panic's message and counted in `maki_panics_caught_total`; `maki-attach` rollback halted (attach record kept) |
-| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted NBD callbacks (every 10 s); rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
+| `WARN` | checkpoint worker: journal sync failed / checkpoint failed; requested checkpoint failed; drain failed (I/O admission stays closed); drain still waiting for admitted operations (every 10 s); control socket cleanup failed; rollback session stopped; endpoint quarantined at attach; key probe of a volume without a canary skipped damaged slots; allocation map repaired from slot headers; a slot served although its allocation copies do not list it (once per unit, with its shard, until a checkpoint lists it); adopted or truncated shard data file; journal recovery removed an unfinished final segment or truncated a torn tail (segment, old and new length); recovery rewrote a missing or invalid superblock copy from the other one; swap policy findings; automatic remote namespace GC did not complete, or kept namespaces it could not examine or could not finish retiring |
 | `INFO` | default threshold; lifecycle milestones; `journal recovery complete` after every recovery, which each attach runs (checkpoint and durable-proof sequence before, checkpoint after, durable sequence, segments scanned and removed, records replayed, repairs applied) |
 | `DEBUG` | free-space query failures after the first (the first failure after a query that answered is a `WARN` naming the error, unless the rollback session stopped, which is logged once as its own `WARN`), control session lifecycle |
 
@@ -811,7 +811,7 @@ its timeout exits 1 with `error: <command>: no response from <socket> ...`:
 the outcome is unknown, so read `status` before repeating it.
 
 `drain` permanently closes admission to reads, writes, flushes, checkpoints,
-and reloads for that attachment. It waits for already admitted callbacks,
+and reloads for that attachment. It waits for already admitted operations,
 including writes still waiting for encryption, then flushes and checkpoints.
 Success returns `checkpoint_sequence`; repeated drains return the same
 acknowledgement. `status` and `metrics` remain available, and the daemon retains
@@ -823,13 +823,15 @@ drain `vgchange -an` can no longer read the VG's metadata from the device. The
 detach and cleanup.
 
 `status` includes `io_state` (`running`, `draining`, `failed`, or `drained`),
-`drain_error`, and `io_active_callbacks`, the number of admitted NBD callbacks
-that have not finished. The wait for them has no bound: a callback blocked in
+`drain_error`, and `io_active_callbacks`, the number of unfinished operations
+admitted by the gate. This includes NBD callbacks and control requests for
+checkpoint and cache reload. The wait has no bound: an operation blocked in
 the provider (under `availability_policy = "stall"`) or in storage keeps
 `maki drain` and `systemctl stop` waiting. A drain that has to wait logs
-`drain waiting for <n> admitted NBD callback(s)` at `INFO` and then, every
-10 s while it still waits, `drain still waiting for <n> admitted NBD
-callback(s) after <s> s` at `WARN`. A failed drain returns an error to the CLI, preserves the engine
+`drain waiting for <n> admitted operation(s)` at `INFO` and then, every
+10 s while it still waits, `drain still waiting for <n> admitted operation(s)
+after <s> s` at `WARN`. A delayed timer reports the current count and elapsed
+time once. A failed drain returns an error to the CLI, preserves the engine
 and volume lock, and keeps admission closed. Correct the storage failure and
 retry `maki drain` while the process is still alive. A timeout is not an
 acknowledgement: inspect status and retry. If the process exits after a failed

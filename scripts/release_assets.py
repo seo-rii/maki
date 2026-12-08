@@ -296,6 +296,8 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
                             str(output / names["deb"])]).splitlines()
         if fields != ["maki", package_version, deb_architecture]:
             fail(f"Debian package header {fields!r} does not match maki {package_version} {deb_architecture}")
+        subprocess.run(["dpkg-deb", "--contents", str(output / names["deb"])],
+                       check=True, stdout=subprocess.DEVNULL)
         fields = output_of(["rpm", "-qp", "--queryformat", "%{NAME}\n%{VERSION}\n%{RELEASE}\n%{ARCH}\n",
                             str(output / names["rpm"])]).splitlines()
         if fields != ["maki", package_version, values["rpm_release"], rpm_architecture]:

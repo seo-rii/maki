@@ -1119,7 +1119,8 @@ it, in five jobs:
    (it is cut short, or holds anything but files and directories below
    `shard/`) or holds no corpus fails the merge (`the merge had no corpus
    of shard N`), whatever the shard's record says: the merge records the
-   shards it merged (`sources`, with the inputs and bytes of each corpus)
+   shards it merged (`sources`, with each corpus's input count, byte count
+   and SHA-256 over its sorted per-input SHA-256 digests)
    and why it had no corpus of the others (`unmerged`). It removes each
    downloaded archive once it unpacked it; the `fuzz-shard-<target>-<n>`
    artifact keeps every shard's archive for 30 days.
@@ -1175,7 +1176,8 @@ as the merge job now does first:
 
 `keep` takes only a merge whose own record (`merged/coverage.json`) names
 the target, lists no failure and counts the inputs and bytes the archive
-holds, and only files directly below
+holds. It stages one input at a time and checks the whole archive before
+replacing the previous corpus. It accepts only files directly below
 `merged/corpus/`, none longer than the target's `-max_len`. It replaces
 `fuzz/corpus-min/<target>/` with those inputs, named by their SHA-1, less
 those equal to one of the target's seeds; as the merge read the kept corpus
@@ -1198,10 +1200,11 @@ runs for the CPU time still missing), every process was charged its share,
 no process wrote a crash, timeout, out-of-memory or leak input,
 the CPU time charged to its processes reaches the requested CPU-hours, the
 merge had a corpus of every planned shard (the summary reads the merge's
-`sources` against the plan), each of the inputs and bytes its shard's record
-counted, and exited 0 after one attempt without writing
-such an input, its coverage run exited 0 and printed its `INITED` line, and
-the shards and the merge ran the build's binary. A CPU-hour is an hour of
+`sources` against the plan), with the same counts and SHA-256 as the shard's
+record, and exited 0 after one attempt without writing such an input, its coverage run exited 0 and printed its `INITED` line, and
+the shards and the merge ran the build's binary. Older records without
+per-shard content digests cannot establish that the same inputs arrived.
+A CPU-hour is an hour of
 CPU time the kernel charged to the target's fuzzing processes; their wall
 time is reported beside it. A hosted runner is a virtual machine on
 GitHub's hardware, and its vCPUs may be hardware threads that share cores.

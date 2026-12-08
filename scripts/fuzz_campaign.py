@@ -323,6 +323,26 @@ def corpus_digest(hashes):
     return hashlib.sha256(b"".join(hashes)).hexdigest()
 
 
+def shard_corpus(directory, interrupted):
+    """Count and fingerprint the input files libFuzzer reads from a corpus."""
+    hashes = []
+    size = 0
+    pending = [directory]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if interrupted.is_set():
+                    return None
+                if entry.is_dir(follow_symlinks=False):
+                    # ListFilesInDirRecursive skips dot directories but reads dot files.
+                    if not entry.name.startswith("."):
+                        pending.append(entry.path)
+                elif entry.is_file():
+                    hashes.append(bytes.fromhex(sha256(Path(entry.path))))
+                    size += entry.stat().st_size
+    return {"inputs": len(hashes), "bytes": size, "sha256": corpus_digest(sorted(hashes))}
+
+
 def asan_environment():
     """The environment `cargo fuzz run` gives an AddressSanitizer target."""
     environment = dict(os.environ)
@@ -568,7 +588,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         everything = list(shard_temp.rglob("*"))
         left = sorted(str(path.relative_to(shard_temp)) for path in everything
                       if len(path.relative_to(shard_temp).parts) <= 2)
-        inputs, size = files_in(corpus)
+        evidence = shard_corpus(corpus, interrupted)
         record = {"target": target, "shard": shard, "cpu_seconds": cpu_seconds,
                   "wall_seconds": wall_seconds, "max_len": length,
                   "temporary_directory": str(shard_temp), "left_in_temporary_directory": left,
@@ -579,7 +599,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
                   "binary_sha256": sha256(executable),
                   "seeds": {"inputs": seed_inputs, "bytes": seed_bytes},
                   "kept": {"inputs": kept_inputs, "bytes": kept_bytes},
-                  "corpus": {"inputs": inputs, "bytes": size}, "artifacts": found,
+                  "corpus": evidence, "artifacts": found,
                   "interrupted": interrupted.is_set(),
                   "workers": list(workers_records.values()), "host": host()}
         record["failures"] = shard_failures(record, cpu_seconds)
@@ -803,9 +823,10 @@ def shard_corpora(shards, target, planned, interrupted=None, receipts=None):
         if why is None and not corpus.is_dir():
             why = f"{artifact}/{SHARD_ARCHIVE} holds no shard/corpus"
         if why is None:
-            # 2.4 s for 405,750 inputs here, within the 10 s an interrupt
-            # leaves.
-            inputs, size = files_in(corpus)
+            evidence = shard_corpus(corpus, interrupted)
+            if evidence is None:
+                why = "the merge was interrupted while checking the corpus"
+        if why is None:
             if archive.exists():
                 # Keep a receipt so a failed launch can retry from this
                 # extraction while still freeing each large archive promptly.
@@ -813,8 +834,7 @@ def shard_corpora(shards, target, planned, interrupted=None, receipts=None):
                     receipts.mkdir(exist_ok=True)
                     receipt.write_text(str(directory.resolve()))
                 archive.unlink()
-            sources.append({"shard": shard, "artifact": artifact, "path": corpus,
-                            "inputs": inputs, "bytes": size})
+            sources.append({"shard": shard, "artifact": artifact, "path": corpus, **evidence})
         else:
             unmerged.append({"shard": shard, "artifact": artifact, "why": why})
     return sources, unmerged
@@ -891,7 +911,7 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
               "seeds": seed_inputs, "kept": len(kept_hashes), "kept_sha256": corpus_digest(kept_hashes),
               "planned_shards": planned,
-              "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes")}
+              "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes", "sha256")}
                           for source in sources],
               "unmerged": unmerged,
               "merge_exit": merged, "attempts": attempts,
@@ -925,6 +945,70 @@ def corpus_lock(into, target):
         os.close(descriptor)
 
 
+def merged_entries(archive, target, length):
+    """Yield the coverage record and each size-bounded input while the archive is open."""
+    try:
+        with tarfile.open(archive, "r:") as handle:
+            for member in handle:
+                parts = PurePosixPath(member.name).parts
+                if parts[:1] != ("merged",) or ".." in parts:
+                    fail(f"{archive} holds {member.name!r}, which is not below merged/")
+                if parts == ("merged", "coverage.json") and member.isfile():
+                    try:
+                        record = json.loads(handle.extractfile(member).read())
+                    except ValueError as error:
+                        fail(f"{archive}: merged/coverage.json is not JSON: {error}")
+                    yield None, record
+                    continue
+                if parts[1:2] != ("corpus",) or parts == ("merged", "corpus") and member.isdir():
+                    continue
+                if len(parts) != 3 or not member.isfile():
+                    fail(f"{archive} holds {member.name!r}, which is not a file of merged/corpus/")
+                if member.size > length:
+                    fail(f"{archive}: {member.name} is {member.size} bytes long, longer than "
+                         f"{target}'s -max_len of {length}")
+                yield member.name, handle.extractfile(member).read()
+    except (tarfile.TarError, OSError) as error:
+        fail(f"{archive} does not unpack: {error}")
+
+
+def stage_merged(archive, target, length, seeds, staged):
+    """Write kept inputs as they arrive. Retain only content identities in memory."""
+    seeded = set()
+    if seeds.is_dir():
+        for path in seeds.rglob("*"):
+            if path.is_file():
+                seeded.add(hashlib.sha1(path.read_bytes()).hexdigest())
+    record, inputs = None, {}
+    received_bytes = kept_count = kept_bytes = 0
+    for name, data in merged_entries(archive, target, length):
+        if name is None:
+            record = data
+            continue
+        digest = hashlib.sha1(data).hexdigest()
+        if digest in inputs:
+            fail(f"{archive} repeats a corpus input: {name}")
+        inputs[digest] = hashlib.sha256(data).digest()
+        received_bytes += len(data)
+        if digest not in seeded:
+            (staged / digest).write_bytes(data)
+            kept_count += 1
+            kept_bytes += len(data)
+    if record is None:
+        fail(f"{archive} holds no merged/coverage.json, the merge's record")
+    if not isinstance(record, dict):
+        fail(f"{archive}: merged/coverage.json is not a merge record")
+    if record.get("target") != target:
+        fail(f"{archive} is the merge of {record.get('target')!r}, not of {target}")
+    if record.get("failures") != [] or record.get("interrupted") is not False:
+        fail(f"{archive}: the merge of {target} did not pass: {record.get('failures')!r}")
+    received = len(inputs)
+    if [record.get("inputs"), record.get("bytes")] != [received, received_bytes]:
+        fail(f"{archive} holds {received} inputs of {received_bytes} bytes in merged/corpus/, "
+             f"but the merge recorded {record.get('inputs')!r} of {record.get('bytes')!r}")
+    return record, inputs, kept_count, kept_bytes
+
+
 def keep(archive, target, seeds=None, into=None):
     """Take the merged corpus of `target` from `archive` (merged.tar of the
     merge job's fuzz-corpus-<target> artifact) into `into`/<target> (by
@@ -942,51 +1026,6 @@ def keep(archive, target, seeds=None, into=None):
     seeds = Path(seeds) if seeds is not None else SEEDS / target
     into = Path(into) if into is not None else KEPT
     length = max_len(target)
-    record, inputs = None, {}
-    try:
-        with tarfile.open(archive, "r:") as handle:
-            for member in handle:
-                parts = PurePosixPath(member.name).parts
-                if parts[:1] != ("merged",) or ".." in parts:
-                    fail(f"{archive} holds {member.name!r}, which is not below merged/")
-                if parts == ("merged", "coverage.json") and member.isfile():
-                    try:
-                        record = json.loads(handle.extractfile(member).read())
-                    except ValueError as error:
-                        fail(f"{archive}: merged/coverage.json is not JSON: {error}")
-                    continue
-                if parts[1:2] != ("corpus",) or parts == ("merged", "corpus") and member.isdir():
-                    continue
-                if len(parts) != 3 or not member.isfile():
-                    fail(f"{archive} holds {member.name!r}, which is not a file of merged/corpus/")
-                if member.size > length:
-                    fail(f"{archive}: {member.name} is {member.size} bytes long, longer than "
-                         f"{target}'s -max_len of {length}")
-                data = handle.extractfile(member).read()
-                digest = hashlib.sha1(data).hexdigest()
-                if digest in inputs:
-                    fail(f"{archive} repeats a corpus input: {member.name}")
-                inputs[digest] = data
-    except (tarfile.TarError, OSError) as error:
-        fail(f"{archive} does not unpack: {error}")
-    if record is None:
-        fail(f"{archive} holds no merged/coverage.json, the merge's record")
-    if not isinstance(record, dict):
-        fail(f"{archive}: merged/coverage.json is not a merge record")
-    if record.get("target") != target:
-        fail(f"{archive} is the merge of {record.get('target')!r}, not of {target}")
-    if record.get("failures") != [] or record.get("interrupted") is not False:
-        fail(f"{archive}: the merge of {target} did not pass: {record.get('failures')!r}")
-    received, received_bytes = len(inputs), sum(map(len, inputs.values()))
-    if [record.get("inputs"), record.get("bytes")] != [received, received_bytes]:
-        fail(f"{archive} holds {received} inputs of {received_bytes} bytes in merged/corpus/, "
-             f"but the merge recorded {record.get('inputs')!r} of {record.get('bytes')!r}")
-    seeded = set()
-    if seeds.is_dir():
-        for path in seeds.rglob("*"):
-            if path.is_file():
-                seeded.add(hashlib.sha1(path.read_bytes()).hexdigest())
-    kept = {name: data for name, data in inputs.items() if name not in seeded}
     into.mkdir(parents=True, exist_ok=True)
     directory, staged, earlier = into / target, into / f".{target}.next", into / f".{target}.old"
     with corpus_lock(into, target):
@@ -995,20 +1034,17 @@ def keep(archive, target, seeds=None, into=None):
                 shutil.rmtree(earlier)  # Publication completed before cleanup was interrupted.
             else:
                 earlier.rename(directory)
-        current = corpus_hashes(directory)
-        if current and record.get("kept_sha256") != corpus_digest(current):
-            # Historical merges have no base digest. They can replace a corpus
-            # when every existing input is preserved in their output.
-            surviving = {hashlib.sha256(data).digest() for data in inputs.values()}
-            if not set(current).issubset(surviving):
-                fail(f"{archive}: the merge did not use the current kept corpus of {target}; "
-                     "merge it with the current corpus before replacing it")
         if staged.exists():
             shutil.rmtree(staged)
         staged.mkdir()
         try:
-            for name, data in sorted(kept.items()):
-                (staged / name).write_bytes(data)
+            record, inputs, kept_count, kept_bytes = stage_merged(archive, target, length, seeds, staged)
+            current = corpus_hashes(directory)
+            if current and record.get("kept_sha256") != corpus_digest(current):
+                # Historical merges can replace a corpus when every existing input survives.
+                if not set(current).issubset(inputs.values()):
+                    fail(f"{archive}: the merge did not use the current kept corpus of {target}; "
+                         "merge it with the current corpus before replacing it")
             if directory.exists():
                 directory.rename(earlier)
             try:
@@ -1019,13 +1055,12 @@ def keep(archive, target, seeds=None, into=None):
                 raise
             if earlier.exists():
                 shutil.rmtree(earlier)
-            if not kept:
+            if kept_count == 0:
                 directory.rmdir()
         finally:
             if staged.exists():
                 shutil.rmtree(staged)
-    return {"target": target, "inputs": len(kept), "bytes": sum(map(len, kept.values())),
-            "seeds": len(inputs) - len(kept)}
+    return {"target": target, "inputs": kept_count, "bytes": kept_bytes, "seeds": len(inputs) - kept_count}
 
 
 def numbered(entry):
@@ -1041,10 +1076,7 @@ def counted(inputs, size):
 
 
 def corpus_mismatches(result, records):
-    """Each merged source whose inputs and bytes are not those its shard's
-    record (in `records`, by shard) counted: both are files_in of the same
-    corpus, in the fuzz job once its processes ended and in the merge once
-    it unpacked the archive."""
+    """Compare a merged source with the independent receipt saved by its shard."""
     reasons = []
     for source in result.get("sources") or []:
         record = records.get(source["shard"]) if numbered(source) else None
@@ -1058,6 +1090,11 @@ def corpus_mismatches(result, records):
                       else f"counted {counted(*recorded)}")
             reasons.append(f"the merge's corpus of shard {source['shard']} held {counted(*held)}, "
                            f"its record {theirs}")
+            continue
+        digest = corpus.get("sha256")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or source.get("sha256") != digest):
+            reasons.append(f"the merge's corpus of shard {source['shard']} has no matching SHA-256 digest")
     return reasons
 
 
@@ -1135,6 +1172,11 @@ def validate_evidence(record, name):
             raise ValueError("expected a workers array")
         for worker in record["workers"]:
             require_fields(worker, ("worker", "cpu_seconds"))
+            for field in ("cpu_seconds", "wall_seconds"):
+                if type(worker.get(field)) not in (int, float):
+                    raise ValueError(f"expected a number for worker {field}")
+            if type(worker.get("executions")) is not int:
+                raise ValueError("expected an integer for worker executions")
     else:
         require_fields(record, ("merge_exit", "coverage_exit", "cov"))
         for field in ("inputs", "bytes", "cov", "ft"):

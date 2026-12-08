@@ -9,7 +9,6 @@ use std::fs::OpenOptions;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(any(not(target_os = "linux"), test))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(not(target_os = "linux"))]
@@ -48,6 +47,48 @@ pub struct FileBacking {
 }
 
 impl FileBacking {
+    /// Create a snapshot directory while excluding the pinned source tree.
+    pub(crate) fn snapshot_destination(&self, target: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                directory: self.directory.snapshot_destination(target)?,
+                read_only: false,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "remote snapshots require Linux",
+            ))
+        }
+    }
+
+    /// A rotated destination may still be usable at its new name, but must
+    /// never be reported as the backup at the requested name.
+    pub(crate) fn verify_snapshot_destination(&self, target: &Path) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let named = linux::Directory::existing(target)?;
+            if !self.directory.same_directory(&named)? {
+                return Err(io::Error::other(
+                    "snapshot destination directory changed during publication",
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "remote snapshots require Linux",
+            ))
+        }
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         #[cfg(target_os = "linux")]

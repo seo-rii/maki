@@ -1078,21 +1078,12 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, S
             Reported::plain(serde_json::to_string(&after).map_err(|e| e.to_string())?)
         }
         RemoteVolume::Snapshot { directory: target } => {
-            RollbackBacking::check_snapshot_destination(target).map_err(|e| e.to_string())?;
-            // Only read the volume: the view authenticates the authority's
-            // current generation where it is and holds the locks that keep
-            // a writer and every operation that changes the root out until
-            // it is dropped, after the descriptor is durable. Nothing is
-            // claimed, forked or released.
-            let backing = maki_backing::ReadOnlyRollbackBacking::open_remote(
+            let descriptor = maki_backing::ReadOnlyRollbackBacking::publish_remote_snapshot(
                 Path::new(&cfg.backing.root),
                 rpc.clone(),
+                target,
             )
             .map_err(|e| e.to_string())?;
-            let descriptor = backing.snapshot_remote(target).map_err(|e| e.to_string())?;
-            maki_backing::remote_witness::write_snapshot_descriptor(target, &descriptor)
-                .map_err(|e| e.to_string())?;
-            drop(backing);
             Reported::snapshot(&descriptor)?
         }
         RemoteVolume::Takeover { approval } => {

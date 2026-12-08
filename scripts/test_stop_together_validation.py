@@ -414,6 +414,58 @@ class StopTogether(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual(len(report["problems"]), 3)
 
+    def test_systemctl_stop_timeout_preserves_the_report_and_releases_openers(self):
+        host = self.host
+        def timeout(argv, **options):
+            if argv[:2] == ["systemctl", "stop"]:
+                raise subprocess.TimeoutExpired(argv, options["timeout"])
+            return host(argv, **options)
+        with mock.patch.object(self, "host", timeout), self.assertRaisesRegex(RuntimeError, "timed out"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertIsNone(report["stop_status"])
+        self.assertIn("timed out", report["problems"][0])
+        self.assertEqual([v["volume"] for v in report["volumes"]], ["stop1", "stop2", "stop3"])
+        self.assertTrue(all((self.work / f"stop-opener-{v['volume']}").exists() for v in report["volumes"]))
+
+    def test_daemon_state_queries_share_one_deadline_across_all_volumes(self):
+        self.deactivating = {1: 0, 2: 0, 3: 0}
+        now = [0.]
+        host = self.host
+        def slow(argv, **options):
+            if argv[:2] == ["systemctl", "show"] and argv[-1].startswith("maki@"):
+                now[0] += min(29, options["timeout"])
+                return subprocess.CompletedProcess(argv, 0, stdout="deactivating")
+            return host(argv, **options)
+        def sleep(seconds):
+            now[0] += seconds
+        with mock.patch.object(self, "host", slow), self.assertRaises(RuntimeError):
+            self.driver.stop_together(["stop1", "stop2", "stop3"], 10, self.work, run=self.host,
+                                      popen=self.popen, clock=lambda: 100 + now[0], sleep=sleep,
+                                      state=self.state, sysfs=self.sysfs)
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertTrue(all(any(f"maki@{name}.service" in problem for problem in report["problems"])
+                            for name in ("stop1", "stop2", "stop3")))
+        self.assertLessEqual(now[0], 60.001)
+
+    def test_an_inactive_daemon_that_restarts_while_another_stops_fails_the_report(self):
+        host = self.host
+        responses = {"maki@stop1.service": iter(["inactive", "failed"]),
+                     "maki@stop2.service": iter(["deactivating", "inactive"])}
+
+        def changing(argv, **options):
+            if argv[:2] == ["systemctl", "show"] and argv[-1] in responses:
+                state = next(responses[argv[-1]])
+                return subprocess.CompletedProcess(argv, 0, stdout=state)
+            return host(argv, **options)
+
+        with mock.patch.object(self, "host", changing), self.assertRaisesRegex(RuntimeError, "stop1.service is failed"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+
     def test_report_records_postcondition_failures(self):
         self.mounted = "stop2"
         with self.assertRaisesRegex(RuntimeError, "still mounted"):
