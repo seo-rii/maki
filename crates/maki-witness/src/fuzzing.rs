@@ -148,14 +148,19 @@ fn server(selector: u8, stream: &[u8]) -> bool {
         ADMIN => Some(Role::Admin),
         _ => None,
     };
-    let (store, _) = authority(selector & RESTORE_CLAIMED);
-    let handler = state_handler(crate::LocalAuthority::from(store));
     let Some(frame) = one_frame(stream) else {
         return false;
     };
+    // The authority's own handler, over a store built only when the server
+    // calls it: a frame refused at its envelope, or a certificate with no
+    // role, never reaches the handler and does not pay for the store.
+    let state = selector & RESTORE_CLAIMED;
+    let handler = move |role, operation: &[u8], deadline| {
+        state_handler(crate::LocalAuthority::from(authority(state).0))(role, operation, deadline)
+    };
     // The server's own answer to the frame, as `Server::respond` writes it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let Ok(answered) = answer_request(&frame, role, deadline, handler.as_ref(), |_, _| {}) else {
+    let Ok(answered) = answer_request(&frame, role, deadline, &handler, |_, _| {}) else {
         // Only a refused envelope that names no request id goes unanswered.
         assert!(
             parse_request(&frame).is_err() && refused_envelope_id(&frame).is_none(),
