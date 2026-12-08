@@ -253,6 +253,17 @@ fn a_raw_connect_checks_the_device_and_its_values_before_connecting() {
 
 /// Run `action` and return what it logged.
 fn logged<T>(action: impl FnOnce() -> T) -> (T, String) {
+    // A shared callsite must account for both the observing dispatcher
+    // and the disabled context on other test threads. With just the first
+    // registered, a sibling can cache its own disabled interest for both.
+    static QUIET: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    QUIET.get_or_init(|| {
+        use tracing_subscriber::layer::SubscriberExt;
+        tracing::Dispatch::new(
+            tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
+        )
+    });
+
     #[derive(Clone, Default)]
     struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl io::Write for Lines {
@@ -297,12 +308,21 @@ fn an_executed_connect_names_the_identifier_it_sends() {
     let executed = planned.replace("<generated-connection-uuid>", OURS);
 
     // The step itself: netlink sockets are refused here, so it fails.
-    let (result, log) = logged(|| run_step(&step, Some(OURS)));
+    let (result, log) = logged(|| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _netlink = crate::nbd_kernel::netlink::refuse_sockets();
+                assert!(run_step(&step, Some("uncaptured-connection")).is_err());
+            });
+        });
+        run_step(&step, Some(OURS))
+    });
     match result {
         Err(ExecError::Step { step, .. }) => assert_eq!(step, executed),
         other => panic!("{other:?}"),
     }
     assert!(log.contains(&format!("maki-attach: {executed}")), "{log}");
+    assert!(!log.contains("uncaptured-connection"), "{log}");
     assert!(!log.contains("generated-connection-uuid"), "{log}");
 
     // `nbd-connect` waits for the device as an attach does: that wait is
@@ -1894,6 +1914,38 @@ fn cleanup_is_idempotent_when_no_trusted_record_exists() {
 /// choice: an operator, and the kernel run of CI, read the path taken here.
 const DETACH_PATH: &str = "shows the attachment's connection; cleanup follows the detach path";
 const RECOVERY_PATH: &str = "shows no connection; cleanup follows disconnected recovery";
+
+#[test]
+fn another_threads_cleanup_does_not_suppress_either_logged_path() {
+    fn clean_up_both_attachments() {
+        for disconnected in [false, true] {
+            let fixture = Fixture::new();
+            let state = fixture.state();
+            let mut system = FakeSystem::default();
+            let request = request();
+            execute_with(&plan_attach(&request), Some(&state), &mut system).unwrap();
+            if disconnected {
+                system.backends.clear();
+            }
+            cleanup_with(&plan_detach(&request), &state, &mut system).unwrap();
+            assert!(state.read("pg").unwrap().is_none());
+        }
+    }
+    let ((), log) = logged(|| {
+        std::thread::spawn(clean_up_both_attachments)
+            .join()
+            .unwrap();
+        clean_up_both_attachments();
+    });
+    assert_eq!(
+        [
+            log.matches(DETACH_PATH).count(),
+            log.matches(RECOVERY_PATH).count()
+        ],
+        [1, 1],
+        "{log}"
+    );
+}
 
 /// A cleanup's verdict, what it logged, the steps it ran, the device its
 /// record named and whether the record is gone.
