@@ -14,7 +14,11 @@ The publish steps are run against a stand-in `gh` that keeps releases and
 tags the way GitHub does (a draft has no tag until it is published).
 """
 
+from functools import lru_cache
+import gzip
 import hashlib
+import io
+import tarfile
 import json
 import os
 import pathlib
@@ -36,7 +40,6 @@ HELPER = ROOT / "scripts" / "release_assets.py"
 TEMPLATE = ROOT / ".github" / "release-notes.md"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
-TREE = "0011223344556677889900112233445566778899"
 REPOSITORY = "seo-rii/maki"
 ALLOWED_ACTIONS = {"actions/checkout", "actions/upload-artifact", "actions/download-artifact"}
 TOOLCHAIN = "dtolnay/rust-toolchain"
@@ -587,6 +590,31 @@ class TagCheck(unittest.TestCase):
                 self.assertIn("from main only", result.stderr)
 
 
+@lru_cache(maxsize=4)
+def rpm_bytes(version):
+    with tempfile.TemporaryDirectory() as temporary:
+        top = pathlib.Path(temporary)
+        spec = top / "fixture.spec"
+        spec.write_text(f"""%global debug_package %{{nil}}
+%global __os_install_post %{{nil}}
+Name: maki
+Version: {version}
+Release: 1
+Summary: Release verification fixture
+License: Apache-2.0
+%description
+Release verification fixture
+%install
+mkdir -p "%{{buildroot}}/usr/share/maki"
+echo fixture > "%{{buildroot}}/usr/share/maki/fixture"
+%files
+/usr/share/maki/fixture
+""")
+        subprocess.run(["rpmbuild", "-bb", "--quiet", "--target", "x86_64", "--define",
+                        f"_topdir {top}", str(spec)], check=True, capture_output=True)
+        return next((top / "RPMS").rglob("*.rpm")).read_bytes()
+
+
 class Assembly(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -594,33 +622,39 @@ class Assembly(unittest.TestCase):
         self.work = pathlib.Path(temporary.name)
         self.cargo = cargo_toml(self.work)
         subprocess.run(["git", "init", "--quiet", str(self.work)], check=True)
-        subprocess.run(["git", "-C", str(self.work), "add", "Cargo.toml"], check=True)
+        (self.work / "manifest-link").symlink_to("Cargo.toml")
+        subprocess.run(["git", "-C", str(self.work), "add", "Cargo.toml", "manifest-link"], check=True)
         subprocess.run(["git", "-C", str(self.work), "-c", "user.name=fixture",
                         "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false",
-                        "commit", "--quiet", "-m", "candidate"], check=True)
+                        "commit", "--quiet", "-m", "candidate"], check=True,
+                       env={**os.environ, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+                            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"})
         self.commit = subprocess.check_output(["git", "-C", str(self.work), "rev-parse", "HEAD"],
                                               text=True).strip()
         self.version = f"0.1.0~rc+rev1.git{self.commit[:12]}"
         self.deb_name = f"maki_{self.version}_amd64.deb"
         self.source_name = f"maki-{self.version}-source.tar.gz"
         self.rpm_name = f"maki-{self.version}-1.x86_64.rpm"
-        self.deb_files = {self.deb_name: self.package_bytes(self.version), self.source_name: b"source archive\n"}
-        self.rpm_files = {self.rpm_name: b"rpm package\n"}
+        tree = subprocess.check_output(["git", "-C", self.work, "rev-parse", "HEAD^{tree}"], text=True).strip()
+        source = gzip.compress(subprocess.check_output(["git", "-C", self.work, "archive",
+                                                       "--prefix=maki-0.1.0/", "HEAD"]))
+        self.deb_files = {self.deb_name: self.package_bytes(self.version), self.source_name: source}
+        self.rpm_files = {self.rpm_name: rpm_bytes(self.version)}
         self.deb_manifest = {
             "workspace_version": "0.1.0",
-            "source": {"commit": self.commit, "tree": TREE, "filename": self.source_name,
-                       "sha256": hashlib.sha256(b"source archive\n").hexdigest()},
+            "source": {"commit": self.commit, "tree": tree, "filename": self.source_name,
+                       "sha256": hashlib.sha256(source).hexdigest()},
             "build_host": {"distribution": {"id": "debian", "version_id": "12", "version_codename": "bookworm"},
                            "architecture": "amd64"},
             "package": {"filename": self.deb_name, "version": self.version,
                         "sha256": hashlib.sha256(self.deb_files[self.deb_name]).hexdigest()},
         }
         self.rpm_manifest = {
-            "source": {"commit": self.commit, "tree": TREE},
+            "source": {"commit": self.commit, "tree": tree},
             "build_host": {"distribution": {"id": "centos", "version_id": "9", "name": "CentOS Stream"},
                            "dist": ".el9", "architecture": "x86_64"},
             "package": {"filename": self.rpm_name, "version": self.version, "release": "1",
-                        "sha256": hashlib.sha256(b"rpm package\n").hexdigest()},
+                        "sha256": hashlib.sha256(self.rpm_files[self.rpm_name]).hexdigest()},
         }
 
     def package_bytes(self, version):
@@ -633,6 +667,44 @@ class Assembly(unittest.TestCase):
         subprocess.run(["dpkg-deb", "--build", str(control.parent.parent), str(package)],
                        check=True, capture_output=True)
         return package.read_bytes()
+
+    def test_invalid_rpm_and_source_bytes_are_refused_after_bundle_verification(self):
+        source = self.deb_files[self.source_name]
+        unpacked = gzip.decompress(source)
+        changed = unpacked.replace(b"members = []", b"members = {}")
+        self.assertNotEqual(unpacked, changed)
+        for suffix, contents in (("rpm", b"plain text"), ("rpm", rpm_bytes("0.2.0")),
+                                 ("source", b"plain text"), ("source", gzip.compress(b"plain text")),
+                                 ("source", gzip.compress(changed)), ("source", source[:-3])):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory(dir=self.work) as directory:
+                files, manifest, name = ((self.rpm_files, self.rpm_manifest["package"], self.rpm_name)
+                                         if suffix == "rpm" else
+                                         (self.deb_files, self.deb_manifest["source"], self.source_name))
+                previous = files[name]
+                files[name] = contents
+                manifest["sha256"] = hashlib.sha256(contents).hexdigest()
+                result, output, notes, *_ = self.assemble(name=pathlib.Path(directory).name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.exists())
+                self.assertFalse(notes.exists())
+                files[name] = previous
+                manifest["sha256"] = hashlib.sha256(previous).hexdigest()
+
+    def test_an_archived_symbolic_link_must_have_its_committed_target(self):
+        modified = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(self.deb_files[self.source_name]), mode="r:gz") as original, \
+                tarfile.open(fileobj=modified, mode="w:gz", pax_headers=original.pax_headers) as output:
+            for member in original:
+                if member.issym():
+                    member.linkname = "other.toml"
+                output.addfile(member, original.extractfile(member) if member.isfile() else None)
+        self.deb_files[self.source_name] = modified.getvalue()
+        self.deb_manifest["source"]["sha256"] = hashlib.sha256(modified.getvalue()).hexdigest()
+        result, output, notes, *_ = self.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("source archive member differs from the commit: maki-0.1.0/manifest-link", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
 
     def test_wrong_version_inside_the_debian_package_is_refused(self):
         contents = self.package_bytes("0.0.1")
