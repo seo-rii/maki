@@ -2100,6 +2100,18 @@ class Summary(unittest.TestCase):
                 self.assertTrue(summary["targets"][0]["qualified"])
                 self.assertIn("expected a JSON object", summary["unreadable"][0])
 
+    def test_invalid_coverage_counts_do_not_qualify(self):
+        for field in ("cov", "ft", "inputs", "bytes"):
+            for value in (-1, True, 2.5, "3"):
+                with self.subTest(field=field, value=value):
+                    self.coverage("witness_etcd", **{field: value})
+                    summary = self.summarize()
+                    self.assertFalse(summary["qualified"])
+                    self.assertTrue(summary["targets"][0]["qualified"])
+                    self.assertIn(field, campaign().markdown(summary))
+        self.coverage("witness_etcd", cov=0, ft=0, inputs=0, bytes=0)
+        self.assertTrue(self.summarize()["qualified"])
+
     def test_invalid_host_does_not_break_the_markdown_report(self):
         self.shard("witness_etcd", 1, host="unknown")
         result = self.summarize()
