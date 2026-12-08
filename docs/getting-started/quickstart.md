@@ -1,5 +1,7 @@
 # Quick start
 
+[한국어 빠른 시작](../ko/quickstart.md)
+
 One volume, local AES-256-GCM-SIV, the packaged systemd lifecycle, a file
 written and read back across a full stop and start. Every command is meant
 to be pasted in order on a disposable Debian 12 host as root.

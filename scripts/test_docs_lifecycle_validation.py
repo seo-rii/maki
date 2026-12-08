@@ -24,10 +24,41 @@ STOP_GUIDES = [
     ROOT / "docs" / "operations.md",
     ROOT / "docs" / "getting-started" / "quickstart.md",
     ROOT / "docs" / "deployment" / "postgres.md",
+    ROOT / "docs" / "ko" / "quickstart.md",
 ]
 
 
 class StopWaitContract(unittest.TestCase):
+    def test_demo_cleanup_preserves_backing_and_key_when_stop_or_rmdir_fails(self):
+        guide = ROOT / "docs" / "ko" / "backup-removal.md"
+        [cleanup] = [block for block in bash_blocks(guide.read_text()) if "shred -u" in block]
+        # Run the documented commands against shell functions with no binaries on PATH.
+        setup = """
+PATH=/nonexistent
+systemctl() {
+    if [[ "$1" == disable ]]; then [[ "$failure" != disable ]]; return; fi
+    [[ "$failure" != show ]] || return 1
+    if [[ "$failure" == active && "${!#}" == maki-recover@demo.service ]]; then
+        echo active
+    else
+        echo inactive
+    fi
+}
+rmdir() { [[ "$failure" != rmdir ]]; }
+rm() { echo "rm $*"; }
+shred() { echo "shred $*"; }
+"""
+        for failure in ("disable", "show", "active", "rmdir", "success"):
+            with self.subTest(failure=failure):
+                result = subprocess.run(["bash", "-c", setup + cleanup],
+                                        env={**os.environ, "failure": failure},
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, failure == "success", result.stderr)
+                expected = ["rm -r -- /var/lib/maki/demo",
+                            "rm -- /etc/maki/attach/demo.toml /etc/maki/volumes/demo.toml",
+                            "shred -u -- /etc/maki/secrets/demo.token"] if failure == "success" else []
+                self.assertEqual(result.stdout.splitlines(), expected)
+
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_rechecks_units_while_others_stop(self):
         for path in STOP_GUIDES:

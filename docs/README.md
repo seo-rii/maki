@@ -11,6 +11,9 @@ hold everywhere:
 
 ## Getting started
 
+For a first installation, follow the volume from setup through a restore
+test and eventual removal. [Operator guide](getting-started/operator-guide.md) · [한국어 운영 안내](ko/README.md)
+
 | Task | Document |
 |---|---|
 | Install on Debian 12 | [Installation](getting-started/installation-debian.md) |
@@ -83,6 +86,7 @@ hold everywhere:
 docs/
 ├── status.md                 current state (authoritative)
 ├── getting-started/          install, quick start, first volume
+├── ko/                       한국어 빠른 시작, 설정, 장애 복구, 백업 및 제거
 ├── deployment/               support matrix, RAID, PostgreSQL guide,
 │                             qualification profile, first candidate plan
 ├── *.md                      operations and reference pages, the review

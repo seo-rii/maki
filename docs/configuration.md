@@ -1,5 +1,7 @@
 # Configuration
 
+[한국어 설정 안내](ko/configuration.md)
+
 Maki uses a versioned TOML configuration per volume. Parsing rejects unknown
 fields, and validation checks geometry, limits, provider capabilities, endpoint
 contracts, and credential references before a volume is created or attached.

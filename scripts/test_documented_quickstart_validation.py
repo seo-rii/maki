@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -64,6 +65,11 @@ class DocumentedSteps(unittest.TestCase):
         # Step 2 installs it from the directory the program runs in.
         self.assertIn("install -m 0640 -o root -g maki demo.toml /etc/maki/volumes/demo.toml\n",
                       self.blocks[4])
+
+    def test_the_korean_quick_start_installs_the_same_volume_configuration(self):
+        guide = (GUIDES.parent / "ko" / "quickstart.md").read_text(encoding="utf-8")
+        [installed] = re.findall(r"<<'TOML'\n(.*?)^TOML$", guide, re.M | re.S)
+        self.assertEqual(tomllib.loads(installed), tomllib.loads(self.driver.configuration()))
 
     @unittest.skipUnless(shutil.which("bash"), "the writer reads each block with Bash")
     def test_the_program_holds_each_block_verbatim_in_order(self):

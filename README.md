@@ -4,6 +4,8 @@ Maki is a crash-consistent encrypted block-storage layer for Linux. It exposes
 a standard NBD device through nbdkit, stores encrypted payloads alongside volume metadata, and can
 use local AES-256-GCM-SIV or a remote HTTP, WebSocket or gRPC crypto service.
 
+[한국어 운영 안내](docs/ko/README.md) · [English operator guide](docs/getting-started/operator-guide.md)
+
 ```text
  database / files            root-owned helper: attach, verify, detach, grow
         │                                     │
