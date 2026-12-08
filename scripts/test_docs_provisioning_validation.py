@@ -972,14 +972,11 @@ class ProvisioningContract(unittest.TestCase):
         self.assertNotIn(self.CONTINUES, result.stderr)
 
     def test_the_next_run_uses_only_the_mountpoint_it_made(self):
-        def at_mountpoint(make):
-            @contextlib.contextmanager
-            def between(root):
-                make(root, root / "srv/demo")
-                yield
-            return between
+        def make_public_directory(path):
+            path.mkdir(mode=0o700)
+            path.chmod(0o755)
         def symlink(root, path):
-            (root / "srv/elsewhere").mkdir(mode=0o755)
+            make_public_directory(root / "srv/elsewhere")
             path.symlink_to(root / "srv/elsewhere")
         def not_empty(root, path):
             path.mkdir(mode=0o700)
@@ -987,7 +984,7 @@ class ProvisioningContract(unittest.TestCase):
         cases = {
             "symlink": symlink,
             "not empty": not_empty,
-            "other mode": lambda root, path: path.mkdir(mode=0o755),
+            "other mode": lambda root, path: make_public_directory(path),
             "file": lambda root, path: path.touch(),
         }
         for name, make in cases.items():
