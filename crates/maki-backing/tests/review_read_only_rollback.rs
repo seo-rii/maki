@@ -18,6 +18,7 @@ mod other_filesystem;
 #[path = "support/private_dir.rs"]
 mod private_dir;
 
+use std::cell::RefCell;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -1247,8 +1248,11 @@ fn a_remote_read_only_open_reads_an_active_authority_whose_writer_is_gone() {
     assert_eq!(remote.record(), record);
 }
 
-/// The message of every event logged on this thread.
-struct Messages(Arc<Mutex<Vec<String>>>);
+thread_local! {
+    static MESSAGES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+struct Messages;
 
 impl tracing::Subscriber for Messages {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -1268,20 +1272,41 @@ impl tracing::Subscriber for Messages {
                 }
             }
         }
-        let mut message = Message(String::new());
-        event.record(&mut message);
-        self.0.lock().unwrap().push(message.0);
+        MESSAGES.with_borrow_mut(|messages| {
+            if let Some(messages) = messages {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                messages.push(message.0);
+            }
+        });
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Run `run` and return what it returned and the messages it logged.
+/// A sibling test may register the same callsite first. Install the subscriber
+/// for the whole binary, and capture only this thread's events while `run` runs.
 fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let messages = Arc::new(Mutex::new(Vec::new()));
-    let value = tracing::subscriber::with_default(Messages(messages.clone()), run);
-    let messages = messages.lock().unwrap().clone();
-    (value, messages)
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| tracing::subscriber::set_global_default(Messages).unwrap());
+    MESSAGES.set(Some(Vec::new()));
+    let value = run();
+    (value, MESSAGES.take().unwrap())
+}
+
+#[test]
+fn a_log_site_first_used_on_another_thread_still_records_this_threads_event() {
+    fn report(origin: &str) {
+        tracing::warn!("rollback log capture from {origin}");
+    }
+
+    let ((), messages) = logged(|| {
+        std::thread::spawn(|| report("other thread"))
+            .join()
+            .unwrap();
+        report("this thread");
+    });
+    assert_eq!(messages, ["rollback log capture from this thread"]);
 }
 
 /// The view a writable open reads before its claim belongs to no read-only
