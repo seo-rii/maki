@@ -45,6 +45,10 @@ Current overall state is in [status](../status.md).
 | Windows | Unsupported for the data plane | CI builds the workspace and runs its portable tests; nbdkit plugin and privileged helper are Linux-only |
 | macOS | Unsupported for the data plane | Never built or tested: no CI job runs on macOS, so whether the portable crates build there is unchecked |
 
+Whole-process locking and the enforced swap check require Linux. This applies
+to attach and to offline commands using a remote witness identity.
+See [security settings](../configuration.md#security-settings).
+
 Host requirements common to every Linux target: the kernel's `nbd` module with
 its generic-netlink interface and the backend identifier in sysfs (the helper
 negotiates and connects NBD devices itself; no NBD client package is needed),

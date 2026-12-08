@@ -364,11 +364,102 @@ fn read(backing: &RollbackBacking) -> Vec<u8> {
     bytes
 }
 
+/// Run as the packaged daemon would, without a capability to override
+/// the kernel limit. The caller and the witness run with their usual limits.
+fn run_without_memlock(args: &[&str], config: &std::path::Path) -> Output {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_maki"));
+    command.args(args).arg(config);
+    // SAFETY: only system calls in the child after fork. Clear privileges
+    // so that CAP_IPC_LOCK cannot bypass RLIMIT_MEMLOCK, even as root.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let header = [0x2008_0522u32, 0]; // capability ABI v3, calling thread
+            let empty = [0u32; 6]; // two sets of effective, permitted and inheritable bits
+            let zero: libc::c_ulong = 0;
+            if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0
+                || libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    zero,
+                    zero,
+                    zero,
+                ) != 0
+                || libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.output().unwrap()
+}
+
+/// A strict volume's offline commands read the witness TLS key. An exhausted
+/// memlock limit must stop each one before it can load that key or make an RPC.
+#[test]
+fn witness_commands_refuse_exhausted_memlock_before_loading_credentials() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(&fixture.root).unwrap();
+    let raw = std::fs::read_to_string(&fixture.writer_config).unwrap();
+    let security = "\n[security]\nmemory_lock_mode = \"all\"\n";
+    volume_config::write(&fixture.writer_config, raw.clone() + security).unwrap();
+    // A credential read before the failed lock would report a missing key.
+    std::fs::remove_file(fixture.dir.path().join("writer.key.pem")).unwrap();
+    for args in [
+        &["volume", "witness"][..],
+        &["volume", "create"],
+        &["volume", "inspect"],
+        &["check"],
+    ] {
+        let output = run_without_memlock(args, &fixture.writer_config);
+        assert!(
+            !output.status.success(),
+            "{args:?} accepted exhausted memlock"
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("mlockall failed"), "{args:?}: {error}");
+        assert!(
+            fixture.sent().is_empty(),
+            "{args:?} contacted the authority"
+        );
+    }
+
+    // Plain create/inspect/check operate on metadata without any credential.
+    let (plain, _) = raw.split_once("[backing.rollback_protection]").unwrap();
+    let plain_config = fixture.dir.path().join("plain.toml");
+    volume_config::write(&plain_config, format!("{plain}{security}")).unwrap();
+    for args in [
+        &["volume", "create"][..],
+        &["volume", "inspect"],
+        &["check"],
+    ] {
+        let output = run_without_memlock(args, &plain_config);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn witness_inspection_is_read_only_and_prints_exact_record() {
     let fixture = Fixture::new();
     let backing = fixture.create();
     let before = inspect(fixture.writer.as_ref());
+    // A command runs in the operator's cgroup. Only daemon attach requires
+    // the service memory.max to match this (deliberately impossible) budget.
+    let raw = std::fs::read_to_string(&fixture.writer_config).unwrap();
+    volume_config::write(
+        &fixture.writer_config,
+        raw + "[security.memory_budget]\nmax_bytes=2\nstartup_headroom_bytes=1\nrequired_memlock_bytes=1\n",
+    ).unwrap();
     let output = success(&["volume", "witness", fixture.path(false)]);
     let record: Record = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(record, before);

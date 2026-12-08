@@ -86,7 +86,9 @@ pub fn check_provider_available(
 }
 
 /// Construct the authenticated remote authority shared by volume lifecycle
-/// operations and explicit administrative recovery commands.
+/// operations and explicit administrative recovery commands. A standalone
+/// caller applies [`crate::security::protect_credentials`] in its process
+/// before loading this TLS identity.
 pub fn remote_witness_client(
     remote: &maki_format::config::RemoteWitnessSection,
 ) -> Result<Arc<dyn maki_backing::remote_witness::Rpc>, DaemonError> {
@@ -602,7 +604,8 @@ pub fn volume_layout_present(config: &VolumeConfig) -> Result<bool, DaemonError>
 /// inside attach ([`attach_from_config`]), and only tests reach it. It takes
 /// a configuration that may never have been validated, so the credential
 /// references and the `bounded-error` deadline are checked again on this
-/// path.
+/// path. A standalone caller applies [`crate::security::protect_credentials`]
+/// before constructing the provider, as attach does through [`crate::security::apply`].
 pub async fn build_provider(config: &VolumeConfig) -> Result<Arc<dyn CryptoProvider>, DaemonError> {
     Ok(build_provider_with_endpoints(config).await?.0)
 }

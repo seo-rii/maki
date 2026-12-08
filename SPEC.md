@@ -2807,6 +2807,14 @@ secure-buffers
 swap disabled or independently encrypted swap
 ```
 
+An offline `maki` command opening a remote witness MUST apply the volume's
+core-dump, memory-lock and swap controls before loading the witness TLS identity.
+The daemon's cgroup memory budget applies to attach. Purely local offline
+metadata operations need no data-encryption key or witness credential.
+When `memory_lock_mode = "all"` or `require_secure_swap_policy = true` is
+requested, a host that cannot implement the requested control MUST refuse the
+credential operation or attach.
+
 Additional protections:
 
 ```text
