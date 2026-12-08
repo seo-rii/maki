@@ -1150,6 +1150,11 @@ def validate_evidence(record, name):
             raise ValueError("expected a workers array")
         for worker in record["workers"]:
             require_fields(worker, ("worker", "cpu_seconds"))
+            for field in ("cpu_seconds", "wall_seconds"):
+                if type(worker.get(field)) not in (int, float):
+                    raise ValueError(f"expected a number for worker {field}")
+            if type(worker.get("executions")) is not int:
+                raise ValueError("expected an integer for worker executions")
     else:
         require_fields(record, ("merge_exit", "coverage_exit", "cov"))
         for field in ("inputs", "bytes", "cov", "ft"):

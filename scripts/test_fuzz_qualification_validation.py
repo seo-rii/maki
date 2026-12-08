@@ -2118,6 +2118,20 @@ class Summary(unittest.TestCase):
         self.coverage("witness_etcd", binary_sha256="cd" * 32)
         self.assertEqual(self.verdicts()["witness_etcd"], ["a binary that is not the build job's"])
 
+    def test_invalid_worker_measurements_preserve_the_other_target_report(self):
+        path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
+        valid = path.read_text()
+        for field, value in (("cpu_seconds", "900.0"), ("cpu_seconds", True),
+                             ("wall_seconds", []), ("executions", "10")):
+            with self.subTest(field=field, value=value):
+                shard = json.loads(valid)
+                shard["workers"][0][field] = value
+                path.write_text(json.dumps(shard))
+                summary = self.summarize()
+                verdicts = {row["target"]: row["qualified"] for row in summary["targets"]}
+                self.assertEqual(verdicts, {"format_decoders": True, "witness_etcd": False})
+                self.assertTrue(any(field in reason for reason in summary["unreadable"]))
+
     def test_nonfinite_measurements_do_not_qualify(self):
         path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
         shard = json.loads(path.read_text())
