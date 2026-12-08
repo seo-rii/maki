@@ -160,7 +160,13 @@ fn server(selector: u8, stream: &[u8]) -> bool {
     };
     // The server's own answer to the frame, as `Server::respond` writes it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let Ok(answered) = answer_request(&frame, role, deadline, &handler, |_, _| {}) else {
+    let Ok(answered) = answer_request(
+        &frame,
+        role.ok_or(super::CertificateRefusal::Unlisted),
+        deadline,
+        &handler,
+        |_, _| {},
+    ) else {
         // Only a refused envelope that names no request id goes unanswered.
         assert!(
             parse_request(&frame).is_err() && refused_envelope_id(&frame).is_none(),

@@ -366,7 +366,7 @@ fn failed_thread_spawn_releases_connection_and_serves_next_client() {
 }
 
 /// What the server logged while `action` ran on this thread.
-fn logged<T>(action: impl FnOnce() -> T) -> (T, String) {
+pub(super) fn logged<T>(action: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<u8>>>);
     impl Write for Lines {

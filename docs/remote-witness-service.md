@@ -143,7 +143,9 @@ journal) at `info`:
 
 - a refused request, before it is answered, with the client certificate's
   SHA-256 fingerprint: a certificate the CA trusts but the allow-list does
-  not name (`WARN`, the fingerprint to add); and, with the role and the
+  not name (`WARN`, the fingerprint to add), or a resumed client certificate
+  chain that no longer verifies at the current time (`WARN`, check the clock
+  and certificate validity); and, with the role and the
   action name, a denial, a request answered as unavailable or rejected as
   invalid (`WARN`) and one that does not match the current record (`INFO`),
   each with the server's own error;

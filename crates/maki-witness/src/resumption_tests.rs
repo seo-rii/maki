@@ -51,6 +51,7 @@ fn certificate(name: &str, expires: bool) -> rcgen::CertifiedKey {
 struct Witness {
     _dir: tempfile::TempDir,
     client: Client,
+    logs: std::sync::mpsc::Receiver<String>,
     time: Arc<ManualTime>,
 }
 
@@ -82,7 +83,18 @@ impl Witness {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handler: Arc<Handler> = Arc::new(|_, _, _| Ok(serde_json::Value::from("answer")));
-        std::thread::spawn(move || server.serve(listener, handler));
+        let (sent, logs) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // The two calls, the resumption check and the final call.
+            for socket in listener.incoming().take(4) {
+                let (_, log) = super::server_tests::logged(|| {
+                    server.handle_connection(socket.unwrap(), handler.as_ref())
+                });
+                if sent.send(log).is_err() {
+                    break;
+                }
+            }
+        });
         let client = Client::with_tls(
             ClientOptions {
                 address,
@@ -96,6 +108,7 @@ impl Witness {
         Self {
             _dir: dir,
             client,
+            logs,
             time,
         }
     }
@@ -131,6 +144,12 @@ fn a_client_certificate_stops_authenticating_at_its_expiry_on_a_resumed_session(
     witness.time.set(EXPIRY + 60);
     let error = witness.call().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let log = witness.logs.iter().last().unwrap();
+    assert!(
+        log.contains("resumed client certificate chain no longer verifies"),
+        "{log}"
+    );
+    assert!(!log.contains("allow-list"), "{log}");
 }
 
 #[test]

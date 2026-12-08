@@ -127,12 +127,27 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn unlisted() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "unlisted client certificate",
-    )
+#[derive(Clone, Copy)]
+enum CertificateRefusal {
+    Unlisted,
+    InvalidResumption,
 }
+
+impl CertificateRefusal {
+    fn error(self) -> io::Error {
+        let message = match self {
+            Self::Unlisted => {
+                "the CA trusts the client certificate, but the allow-list does not name it"
+            }
+            Self::InvalidResumption => {
+                "the resumed client certificate chain no longer verifies at the current time"
+            }
+        };
+        io::Error::new(io::ErrorKind::PermissionDenied, message)
+    }
+}
+
+type ClientRole = Result<Role, CertificateRefusal>;
 
 fn tls_error(_: impl std::fmt::Display) -> io::Error {
     // TLS errors must never format key material or a peer's application data.
@@ -1191,7 +1206,7 @@ impl Server {
         &self,
         socket: TcpStream,
         deadline: Instant,
-    ) -> io::Result<(ServerStream, Option<Role>)> {
+    ) -> io::Result<(ServerStream, ClientRole)> {
         socket.set_nodelay(true)?;
         let mut io = DeadlineIo { socket, deadline };
         let mut connection =
@@ -1212,8 +1227,9 @@ impl Server {
             self.principals
                 .get(&certificate_fingerprint(certificate))
                 .copied()
+                .ok_or(CertificateRefusal::Unlisted)
         } else {
-            None
+            Err(CertificateRefusal::InvalidResumption)
         };
         Ok((rustls::StreamOwned::new(connection, io), role))
     }
@@ -1262,7 +1278,7 @@ impl Server {
     fn respond<R: Serialize>(
         &self,
         mut tls: ServerStream,
-        role: Option<Role>,
+        role: ClientRole,
         deadline: Instant,
         handler: &Handler<R>,
     ) -> io::Result<()> {
@@ -1273,7 +1289,7 @@ impl Server {
         };
         let frame = read_frame(&mut tls).map_err(failed)?;
         let answered = answer_request(&frame, role, deadline, handler, |operation, error| {
-            log_refusal(&tls, role, operation, error)
+            log_refusal(&tls, role.ok(), operation, error)
         })
         .map_err(failed)?;
         write_frame(&mut tls, answered.frame.expose()).map_err(failed)?;
@@ -1385,12 +1401,12 @@ impl Server {
                 let accepted = (|| -> io::Result<_> {
                     let (tls, role) = server.authenticate(socket, deadline)?;
                     let permit = match role {
-                        Some(_) => {
+                        Ok(_) => {
                             let permit = server.reserve_until(deadline, &ticket)?;
                             ticket.worker_acquired()?;
                             Some(permit)
                         }
-                        None => None,
+                        Err(_) => None,
                     };
                     Ok((tls, role, permit))
                 })();
@@ -1464,7 +1480,7 @@ impl<R> Answered<R> {
 /// its answer was serialized.
 fn answer_request<R: Serialize>(
     frame: &SecretBuffer,
-    role: Option<Role>,
+    role: ClientRole,
     deadline: Instant,
     handler: &Handler<R>,
     refused: impl FnOnce(&[u8], &io::Error),
@@ -1474,19 +1490,22 @@ fn answer_request<R: Serialize>(
             remaining(deadline)?;
             let operation = request.request.get().as_bytes();
             let outcome = match role {
-                Some(role) => handler(role, operation, deadline),
-                None => Err(unlisted()),
+                Ok(role) => handler(role, operation, deadline),
+                Err(reason) => Err(reason.error()),
             };
             if let Err(error) = &outcome {
                 refused(operation, error);
             }
-            (request.id, outcome, role.is_some())
+            (request.id, outcome, role.is_ok())
         }
         Err(error) => {
             let Some(id) = refused_envelope_id(frame) else {
                 return Err(error);
             };
-            let error = if role.is_some() { error } else { unlisted() };
+            let error = match role {
+                Ok(_) => error,
+                Err(reason) => reason.error(),
+            };
             refused(b"", &error);
             (id, Err(error), false)
         }
@@ -1543,8 +1562,7 @@ fn log_refusal(tls: &ServerStream, role: Option<Role>, operation: &[u8], error: 
     let Some(role) = role else {
         tracing::warn!(
             certificate_sha256 = %certificate,
-            "denied a witness request: the CA trusts the client certificate, but the \
-             allow-list does not name it"
+            "denied a witness request: {error}"
         );
         return;
     };
