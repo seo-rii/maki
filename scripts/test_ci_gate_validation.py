@@ -2341,10 +2341,8 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             result = run_bash(job_step_script(self.jobs["build"], "package the planned targets"),
                               root, environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            members = subprocess.run(["tar", "-tvf", str(temp / "fuzz-binaries.tar")],
-                                     capture_output=True, text=True, check=True).stdout
-            self.assertRegex(members, r"(?m)^-rwxr-xr-x .* binaries/witness_etcd$")
-            self.assertNotIn("helper_sysfs", members)
+            with tarfile.open(temp / "fuzz-binaries.tar") as archive:
+                self.assertNotIn("binaries/helper_sysfs", archive.getnames())
             sums = (temp / "build-record" / "SHA256SUMS").read_text()
             self.assertEqual([line.split()[1] for line in sums.splitlines()],
                              ["format_decoders", "witness_etcd"])
@@ -2356,7 +2354,10 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             shutil.rmtree(temp / "binaries")
             result = run_bash(unpack, root, environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertTrue(os.access(temp / "binaries" / "witness_etcd", os.X_OK))
+            for target in ("format_decoders", "witness_etcd"):
+                executed = subprocess.run([temp / "binaries" / target], check=True,
+                                          capture_output=True, text=True)
+                self.assertEqual(executed.stdout.strip(), target)
             (temp / "binaries" / "witness_etcd").write_text("#!/bin/sh\necho changed\n")
             subprocess.run(["tar", "-C", str(temp), "-cf", str(temp / "fuzz-binaries.tar"), "binaries"],
                            check=True)
