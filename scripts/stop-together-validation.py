@@ -225,37 +225,47 @@ def await_stops(volumes, run, sleep, clock=time.monotonic):
     a target stops before the units it is ordered after, and systemctl waits
     only for the jobs of the units it names. Until an attach unit has
     stopped, systemd shows no time for the end of its stop."""
-    stopping = [f"maki-attach@{name}.service" for name in volumes]
-    deadline = clock() + STOP_LOOKS * STOP_LOOK
-    for _ in range(STOP_LOOKS):
+    units = [f"maki-attach@{name}.service" for name in volumes]
+    settled = settled_states(units, run, sleep, clock, STOP_LOOKS, STOP_LOOK)
+    return [unit for unit in units if unit not in settled]
+
+
+def settled_states(units, run, sleep, clock, looks, interval):
+    """Collect inactive and failed states within one budget shared by these units."""
+    stopping = list(units)
+    settled = {}
+    deadline = clock() + looks * interval
+    for _ in range(looks):
         for unit in stopping.copy():
             remaining = deadline - clock()
             if remaining <= 0:
-                return stopping
+                return settled
             try:
                 state = unit_state(unit, run, timeout=min(30, remaining))
             except subprocess.TimeoutExpired:
                 continue
             if clock() <= deadline and state in ("inactive", "failed"):
                 stopping.remove(unit)
+                settled[unit] = state
         if not stopping:
             break
-        sleep(min(STOP_LOOK, max(0, deadline - clock())))
-    return stopping
+        sleep(min(interval, max(0, deadline - clock())))
+    return settled
 
 
-def leftovers(name, device, run, sleep, state=STATE, sysfs=SYSFS):
+def leftovers(name, device, run, daemon_states, state=STATE, sysfs=SYSFS):
     """What is left of the attachment of `name` on `device`."""
     found = []
-    # The attach unit queues the daemon's stop without waiting for it.
-    for _ in range(600):
-        if unit_state(f"maki@{name}.service", run) == "inactive":
-            break
-        sleep(0.1)
-    for unit in (f"maki-attach@{name}.service", f"maki@{name}.service"):
-        active = unit_state(unit, run)
-        if active != "inactive":
-            found.append(f"{name}: {unit} is {active}")
+    daemon = f"maki@{name}.service"
+    active = daemon_states.get(daemon)
+    if active is None:
+        found.append(f"{name}: {daemon} did not settle within 60 s")
+    elif active != "inactive":
+        found.append(f"{name}: {daemon} is {active}")
+    attach = f"maki-attach@{name}.service"
+    active = unit_state(attach, run)
+    if active != "inactive":
+        found.append(f"{name}: {attach} is {active}")
     if (state / f"{name}.nbd").exists():
         found.append(f"{name}: its attach record remains")
     probe = run(["findmnt", "-M", f"/srv/{name}"], capture_output=True, timeout=30)
@@ -301,7 +311,12 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
         announce(f"stopping {' '.join(targets)} together, each device held open for {hold} s "
                  "after its disconnect")
         started = clock()
-        stop = run(["systemctl", "stop", *targets], timeout=STOP_TIMEOUT)
+        stop_error = None
+        try:
+            stop_status = run(["systemctl", "stop", *targets], timeout=STOP_TIMEOUT).returncode
+        except subprocess.TimeoutExpired as error:
+            stop_status = None
+            stop_error = f"systemctl stop timed out after {error.timeout} s"
         returned = clock()
         unfinished = await_stops(volumes, run, sleep, clock)
         stopped = clock()
@@ -320,7 +335,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
         accounts = {}
         # An opener whose device was never disconnected lets go at its stop
         # file; one that saw its disconnect ends after its hold.
-        patience = hold + 60 if stop.returncode == 0 else 5
+        patience = hold + 60 if stop_status == 0 else 5
         for name, (process, log) in openers.items():
             try:
                 status = process.wait(timeout=patience)
@@ -337,7 +352,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-    report = {"hold_seconds": hold, "stop_status": stop.returncode,
+    report = {"hold_seconds": hold, "stop_status": stop_status,
               "stop_command_seconds": round(returned - started, 3),
               "stopped_seconds": round(stopped - started, 3),
               "volumes": [{"volume": name, "device": devices[name], **times[name],
@@ -350,14 +365,24 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
     for volume in report["volumes"]:
         print(f"{volume['volume']:8} {volume['device']:10} {seconds(volume['stop_began'])} "
               f"{seconds(volume['stop_ended'])} {seconds(volume['stop_seconds'])}  {volume['result']}")
-    print(f"systemctl stop returned {stop.returncode} after {report['stop_command_seconds']:.3f} s; "
+    outcome = stop_error or f"systemctl stop returned {stop_status}"
+    print(f"{outcome} (elapsed {report['stop_command_seconds']:.3f} s); "
           f"every attach unit had stopped, or was given up, after {report['stopped_seconds']:.3f} s")
     for name in volumes:
         print(f"\n--- the opener of {devices[name]} ({name}), status {accounts[name][0]}")
         print(accounts[name][1], end="")
     problems = []
-    if stop.returncode:
-        problems.append(f"systemctl stop exited with status {stop.returncode}")
+    if stop_error:
+        problems.append(stop_error)
+    elif stop_status:
+        problems.append(f"systemctl stop exited with status {stop_status}")
+    # Attach services queue daemon stops. Slow probes on multiple daemons
+    # share the same 60 seconds, including command latency.
+    daemons = [f"maki@{name}.service" for name in volumes]
+    try:
+        daemon_states = settled_states(daemons, run, sleep, clock, 600, 0.1)
+    except OSError as error:
+        daemon_states = dict.fromkeys(daemons, f"unknown ({error})")
     for name in volumes:
         if f"maki-attach@{name}.service" in unfinished:
             problems.append(times[name]["result"])
@@ -382,7 +407,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
                                 f"request, before the opener of {devices[name]} closed it at "
                                 f"{closed:.6f} s: its cleanup did not wait for the connection to go")
         try:
-            problems += leftovers(name, devices[name], run, sleep, state, sysfs)
+            problems += leftovers(name, devices[name], run, daemon_states, state, sysfs)
         except (OSError, subprocess.SubprocessError) as error:
             problems.append(f"{name}: could not check cleanup: {error}")
     report["problems"] = problems
