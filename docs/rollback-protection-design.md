@@ -146,6 +146,26 @@ alone does not stop it overwriting in-place data or serving stale reads. The
 first release should keep one writer and use immutable candidate generations,
 with explicitly tested session revocation and reconnect behavior.
 
+## Evaluating an incremental tree for larger volumes
+
+The bounded witness format serializes a flat manifest at each commit. Before
+raising its 1 GiB logical backing capacity, compare it with a separately
+versioned format that writes only dirty leaves and their ancestor paths.
+Measure bytes persisted per FLUSH/FUA, barrier latency, attach verification
+time, peak memory and retained copy-on-write space. Exercise both sparse
+random updates and dense checkpoints, including concurrent discards. A faster
+manifest commit alone would leave the remote writer's namespace copy cost.
+
+Define a canonical authenticated encoding for empty subtrees, allocated
+units and tombstones. Bind the logical address, unit generation and any
+future key epoch, and commit the catalog, journal horizon and checkpoint
+state under the same root. The reader must distinguish a proved empty range
+from a missing proof. Exercise restart and power loss between persisting the
+changed paths, publishing the root at the witness and collecting predecessor
+pages. Include retries after a lost publication response and readers of the
+retained generation. Keep existing formats readable through their existing
+decoders and require explicit migration for the new layout.
+
 ## Witness service and restoration
 
 Use an existing trusted transactional service if one is available independently
