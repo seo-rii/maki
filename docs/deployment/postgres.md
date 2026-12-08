@@ -41,6 +41,10 @@ commercial endpoint has been qualified.
 
 ## 2. Volume configuration
 
+For a new volume requiring a private daemon UID and a TPM2-wrapped key,
+use [per-volume identities and TPM2-wrapped keys](isolated-credentials.md)
+for steps 2 and 3, then continue at step 4.
+
 `/etc/maki/volumes/postgres.toml`, `root:maki 0640`. The example
 [`volume.toml`](../../examples/postgres-local/volume.toml) is a complete file;
 the values that need a decision:
