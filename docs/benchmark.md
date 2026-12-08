@@ -143,7 +143,9 @@ read and no write's journal append proceeds during the barrier. The drained FLUS
 while other requests are outstanding: after every N submitted measured
 operations of the write phase or the mixed workload (counted across cohorts,
 reads included), it requests a FLUSH from a separate task while the cohort keeps
-submitting. One such FLUSH runs at a time and at most one more waits; a request
+submitting. Each operation counts once its engine call has been polled for the
+first time. A cohort that crosses no threshold starts no FLUSH worker.
+One such FLUSH runs at a time and at most one more waits; a request
 that arrives while one waits joins it. Each cohort's concurrent FLUSHes end
 before its drained FLUSH starts, so `flush` and `flush_us` keep their meaning.
 Phased reads issue none. The data oracle does not depend on FLUSH, so
