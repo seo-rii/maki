@@ -1,5 +1,21 @@
 use super::*;
 
+#[tokio::test]
+async fn failure_to_unlink_the_published_control_socket_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.sock");
+    let listener = bind_control_socket(&path, None).unwrap();
+    let error = listener
+        .remove_owned_socket(|published| {
+            assert_eq!(published, path);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    drop(listener);
+    assert!(!path.exists());
+}
+
 /// A lookup that fails for another reason than an unknown name (an NSS
 /// service that is down answers with its own errno, or a record above the
 /// buffer limit answers `ERANGE`) must name the group: the daemon prefixes

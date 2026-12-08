@@ -57,8 +57,8 @@ impl DrainGate {
         Ok(Callback(self.clone()))
     }
 
-    /// The phase, the error of a failed drain, and how many admitted NBD
-    /// callbacks have not finished.
+    /// The phase, the error of a failed drain, and how many admitted I/O
+    /// or control operations have not finished.
     pub(crate) fn status(&self) -> (&'static str, Option<String>, usize) {
         let state = self.state.lock();
         let (phase, error) = match &state.phase {
@@ -102,7 +102,7 @@ impl DrainGate {
                 Some(next) => next,
                 None => {
                     tracing::info!(
-                        "drain waiting for {active} admitted NBD callback(s) to finish before \
+                        "drain waiting for {active} admitted operation(s) to finish before \
                          its flush and checkpoint"
                     );
                     started + DRAIN_WAIT_REPORT
@@ -118,12 +118,12 @@ impl DrainGate {
                     if active > 0 {
                         let waited = self.clock.now().saturating_sub(started).as_secs();
                         tracing::warn!(
-                            "drain still waiting for {active} admitted NBD callback(s) after \
-                             {waited} s; a callback blocked in the provider or in storage \
+                            "drain still waiting for {active} admitted operation(s) after \
+                             {waited} s; an operation blocked in the provider or in storage \
                              keeps it waiting"
                         );
                     }
-                    report = Some(next + DRAIN_WAIT_REPORT);
+                    report = Some(self.clock.now() + DRAIN_WAIT_REPORT);
                 }
             }
         }
@@ -214,7 +214,7 @@ mod tests {
             self.0
                 .lock()
                 .iter()
-                .filter(|line| line.contains("callback"))
+                .filter(|line| line.contains("drain") && line.contains("waiting for"))
                 .cloned()
                 .collect()
         }
@@ -300,12 +300,15 @@ mod tests {
         drop(first);
         settle().await;
         assert_eq!(gate.status(), ("draining", None, 1));
-        clock.advance(DRAIN_WAIT_REPORT);
+        // A worker resuming after a long stall reports once at the current
+        // elapsed time rather than replaying every missed interval.
+        clock.advance(DRAIN_WAIT_REPORT * 12);
         settle().await;
         let waiting = events.waiting();
         assert_eq!(waiting.len(), 3, "{waiting:#?}");
         assert!(
-            waiting[2].contains("still waiting for 1 admitted") && waiting[2].contains("20 s"),
+            waiting[2].contains("still waiting for 1 admitted operation")
+                && waiting[2].contains("130 s"),
             "{waiting:#?}"
         );
         assert!(!draining.is_finished(), "the wait stays unbounded");
