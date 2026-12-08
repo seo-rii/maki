@@ -316,7 +316,7 @@ impl Number {
         match self.n {
             N::PosInt(n) => Some(n as f32),
             N::NegInt(n) => Some(n as f32),
-            N::Float(n) => Some(n as f32),
+            N::Float(n) => Some(n as f32).filter(|float| float.is_finite()),
         }
         #[cfg(feature = "arbitrary_precision")]
         self.n.parse::<f32>().ok().filter(|float| float.is_finite())
@@ -339,12 +339,18 @@ impl Number {
             None
         }
     }
+}
 
-    #[cfg(feature = "arbitrary_precision")]
-    /// Not public API. Only tests use this.
-    #[doc(hidden)]
-    #[inline]
-    pub fn from_string_unchecked(n: String) -> Self {
+/// Not public API. Only tests use this.
+#[cfg(feature = "arbitrary_precision")]
+#[doc(hidden)]
+pub trait NumberTestingExt {
+    fn from_string_unchecked(n: String) -> Self;
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl NumberTestingExt for Number {
+    fn from_string_unchecked(n: String) -> Self {
         Number { n }
     }
 }
@@ -593,9 +599,7 @@ macro_rules! deserialize_any {
             } else if let Ok(i) = text.parse::<i128>() {
                 return visitor.visit_i128(i);
             } else if let Some(f) = text.parse::<f64>().ok().filter(|float| float.is_finite()) {
-                if zmij::Buffer::new().format_finite(f) == text
-                    || &*GuardedString::from_display(f) == text
-                {
+                if zmij::Buffer::new().format_finite(f) == text {
                     return visitor.visit_f64(f);
                 }
             }
