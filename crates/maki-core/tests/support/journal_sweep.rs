@@ -155,8 +155,16 @@ pub fn sync_fault_hook(
 pub fn image(unit_bytes: u32, unit: u64, stamp: u32) -> Vec<u8> {
     let mut v = vec![0u8; unit_bytes as usize];
     let seed = (unit as u32).wrapping_mul(0x9E37_79B1) ^ stamp.wrapping_mul(0x85EB_CA6B);
+    // Repeat the complete identity in each 24-byte span. Use bits 1..=4
+    // so the trim sweep can set bit 0 without losing any part of it.
+    let mut identity = [0u8; 12];
+    identity[..8].copy_from_slice(&unit.to_le_bytes());
+    identity[8..].copy_from_slice(&stamp.to_le_bytes());
     for (i, b) in v.iter_mut().enumerate() {
-        *b = (seed.wrapping_add(i as u32).wrapping_mul(0x2545_F491) >> 24) as u8;
+        let byte = identity[(i / 2) % identity.len()];
+        let nibble = (byte >> (4 * (i % 2))) & 0xf;
+        let pattern = (seed.wrapping_add(i as u32).wrapping_mul(0x2545_F491) >> 24) as u8;
+        *b = (pattern & 0xe1) | (nibble << 1);
     }
     v
 }

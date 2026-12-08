@@ -93,6 +93,24 @@ fn image(unit: u64, stamp: u32) -> Vec<u8> {
     v
 }
 
+#[test]
+fn each_unit_and_generation_has_a_distinct_image_even_after_setting_the_low_bit() {
+    for (left, right) in [((18, 1), (29, 7)), ((31, 19), (31, 67))] {
+        for (a, b) in [
+            (
+                journal_sweep::image(UNIT, left.0, left.1),
+                journal_sweep::image(UNIT, right.0, right.1),
+            ),
+            (image(left.0, left.1), image(right.0, right.1)),
+        ] {
+            // The backing can tear whole 128-byte chunks independently.
+            let (left_sectors, _) = a.as_chunks::<128>();
+            let (right_sectors, _) = b.as_chunks::<128>();
+            assert!(left_sectors.iter().zip(right_sectors).all(|(a, b)| a != b));
+        }
+    }
+}
+
 fn zeros() -> Vec<u8> {
     vec![0; UNIT as usize]
 }
