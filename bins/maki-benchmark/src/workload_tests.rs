@@ -498,6 +498,82 @@ fn payload_distinguishes_every_crypto_unit_in_a_large_request() {
 }
 
 #[tokio::test]
+async fn the_threshold_requests_a_flush_only_after_polling_the_engine() {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let requests = FlushRequests {
+        sender,
+        submitted: AtomicU64::new(1),
+        every: 2,
+    };
+    let pending = Pending::default();
+    let mut polls = 0;
+    let engine_call = std::future::poll_fn(|_| {
+        polls += 1;
+        if polls == 1 {
+            assert!(
+                receiver.try_recv().is_err(),
+                "FLUSH preceded the engine call"
+            );
+            std::task::Poll::Pending
+        } else {
+            assert_eq!(receiver.try_recv(), Ok(()));
+            std::task::Poll::Ready(())
+        }
+    });
+    let mut tracked = std::pin::pin!(pending.track(engine_call, Some(&requests)));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(tracked.as_mut().poll(&mut cx).is_pending());
+    assert!(tracked.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(requests.submitted.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn cohorts_without_a_threshold_do_not_start_a_flush_worker() {
+    async fn tasks_added(every: Option<u64>) -> usize {
+        let (engine, _) = fixture().await;
+        let mut options = options();
+        options.concurrency = 1;
+        options.ops = 1;
+        options.concurrent_flush_every = every;
+        let oracle = Arc::new(Oracle::new(1, &options).unwrap());
+        let pending = Arc::new(Pending::default());
+        let mut samples = samples();
+        let mut writes = std::pin::pin!(phase(
+            &engine,
+            &options,
+            1,
+            Kind::Write,
+            &oracle,
+            &pending,
+            &mut samples,
+        ));
+        // The current-thread runtime cannot schedule spawned tasks during this poll.
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(writes.as_mut().poll(&mut cx).is_pending());
+        let added = metrics.num_alive_tasks() - before;
+        writes.await.unwrap();
+        added
+    }
+    let baseline = tasks_added(None).await;
+    assert_eq!(tasks_added(Some(2)).await, baseline);
+    assert_eq!(tasks_added(Some(1)).await, baseline + 1);
+}
+
+#[tokio::test]
+async fn flush_thresholds_continue_across_drained_cohorts() {
+    let (engine, _) = fixture().await;
+    let mut options = options();
+    options.ops = 9;
+    options.flush_every = Some(2);
+    options.concurrent_flush_every = Some(3);
+    let result = run(engine, &options, 4 * 4096).await.unwrap();
+    assert_eq!(result.concurrent_flushes.report().samples, 3);
+    assert_eq!(result.flushes.report().samples, 5);
+}
+
+#[tokio::test]
 async fn a_serial_phase_polls_the_engine_in_its_first_poll() {
     let (engine, _) = fixture().await;
     let mut options = options();
