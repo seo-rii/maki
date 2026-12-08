@@ -904,7 +904,7 @@ def keep(archive, target, seeds=None, into=None):
     seeds = Path(seeds) if seeds is not None else SEEDS / target
     into = Path(into) if into is not None else KEPT
     length = max_len(target)
-    record, inputs, received, received_bytes = None, {}, 0, 0
+    record, inputs = None, {}
     try:
         with tarfile.open(archive, "r:") as handle:
             for member in handle:
@@ -925,8 +925,10 @@ def keep(archive, target, seeds=None, into=None):
                     fail(f"{archive}: {member.name} is {member.size} bytes long, longer than "
                          f"{target}'s -max_len of {length}")
                 data = handle.extractfile(member).read()
-                inputs[hashlib.sha1(data).hexdigest()] = data
-                received, received_bytes = received + 1, received_bytes + len(data)
+                digest = hashlib.sha1(data).hexdigest()
+                if digest in inputs:
+                    fail(f"{archive} repeats a corpus input: {member.name}")
+                inputs[digest] = data
     except (tarfile.TarError, OSError) as error:
         fail(f"{archive} does not unpack: {error}")
     if record is None:
@@ -937,6 +939,7 @@ def keep(archive, target, seeds=None, into=None):
         fail(f"{archive} is the merge of {record.get('target')!r}, not of {target}")
     if record.get("failures") != [] or record.get("interrupted") is not False:
         fail(f"{archive}: the merge of {target} did not pass: {record.get('failures')!r}")
+    received, received_bytes = len(inputs), sum(map(len, inputs.values()))
     if [record.get("inputs"), record.get("bytes")] != [received, received_bytes]:
         fail(f"{archive} holds {received} inputs of {received_bytes} bytes in merged/corpus/, "
              f"but the merge recorded {record.get('inputs')!r} of {record.get('bytes')!r}")

@@ -1562,6 +1562,11 @@ class Keep(unittest.TestCase):
         self.keep(self.archive([b"found", b"found too"], {**passed, "inputs": 2, "bytes": 14}))
         self.assertEqual(len(self.held()), 2)
 
+    def test_duplicate_inputs_cannot_satisfy_the_recorded_corpus_size(self):
+        with self.assertRaisesRegex(SystemExit, "repeats a corpus input"):
+            self.keep(self.archive([b"ab", b"ab"]))
+        self.assertIsNone(self.held())
+
     def test_an_input_longer_than_the_targets_max_len_is_refused(self):
         # libFuzzer cuts what it reads to -max_len: a merge of this target
         # wrote no such input.
