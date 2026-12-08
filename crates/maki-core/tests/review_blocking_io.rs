@@ -10,6 +10,7 @@ use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
 use maki_test_support::crash_backing::CrashableBacking;
 use maki_test_support::fake_provider::FakeCryptoProvider;
+use maki_test_support::intercept::{FileOp, InterceptBacking};
 
 const READ: usize = 1;
 const WRITE: usize = 2;
@@ -52,38 +53,36 @@ impl Gate {
     }
 }
 
-#[derive(Default)]
 struct SlowBacking {
-    inner: MemBacking,
+    /// Holds file reads, writes and syncs at the gate and forwards every
+    /// file method, so only the gate differs from a `MemBacking`.
+    inner: InterceptBacking<MemBacking>,
     gate: Arc<Gate>,
     freshness_calls: AtomicUsize,
     /// Declares no freshness authority while it still counts the calls.
     without_authority: AtomicBool,
 }
 
-struct SlowFile {
-    inner: Arc<dyn BackingFile>,
-    gate: Arc<Gate>,
-}
-
-impl BackingFile for SlowFile {
-    fn read_at(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        self.gate.block(READ);
-        self.inner.read_at(offset, data)
-    }
-    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.gate.block(WRITE);
-        self.inner.write_at(offset, data)
-    }
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        self.inner.set_len(len)
-    }
-    fn len(&self) -> io::Result<u64> {
-        self.inner.len()
-    }
-    fn sync_data(&self) -> io::Result<()> {
-        self.gate.block(SYNC);
-        self.inner.sync_data()
+impl Default for SlowBacking {
+    fn default() -> Self {
+        let inner = InterceptBacking::<MemBacking>::default();
+        let gate = Arc::<Gate>::default();
+        let hold = gate.clone();
+        inner.set_file_hook(Some(Arc::new(move |op| {
+            match op {
+                FileOp::ReadAt { .. } => hold.block(READ),
+                FileOp::WriteAt { .. } => hold.block(WRITE),
+                FileOp::SyncData { .. } | FileOp::SyncAll { .. } => hold.block(SYNC),
+                _ => {}
+            }
+            Ok(())
+        })));
+        Self {
+            inner,
+            gate,
+            freshness_calls: AtomicUsize::default(),
+            without_authority: AtomicBool::default(),
+        }
     }
 }
 
@@ -99,10 +98,7 @@ impl Backing for SlowBacking {
 
     fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
         self.gate.block(OPEN);
-        Ok(Arc::new(SlowFile {
-            inner: self.inner.open(path, create)?,
-            gate: self.gate.clone(),
-        }))
+        self.inner.open(path, create)
     }
     fn exists(&self, path: &str) -> io::Result<bool> {
         self.inner.exists(path)
