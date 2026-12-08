@@ -17,7 +17,7 @@ from scripts.check_vendor_erasure import check, main, resolve
 
 # The patched packages in the order check() reports them (upstream.json's).
 PACKAGES = {
-    "serde_json": "1.0.151", "rustls": "0.23.46", "bytes": "1.12.1",
+    "serde_json": "1.0.157", "rustls": "0.23.46", "bytes": "1.12.1",
     "hyper": "1.11.1", "tungstenite": "0.26.2",
 }
 
@@ -261,7 +261,7 @@ class WorkspaceFeatureResolution(unittest.TestCase):
 
     # One reviewed and one unreviewed feature of each patched package.
     PACKAGES = {
-        "serde_json": ("1.0.151", "raw_value", "unbounded_depth"),
+        "serde_json": ("1.0.157", "raw_value", "unbounded_depth"),
         "rustls": ("0.23.46", "tls12", "brotli"),
         "bytes": ("1.12.1", "std", "serde"),
         "hyper": ("1.11.1", "http2", "ffi"),
