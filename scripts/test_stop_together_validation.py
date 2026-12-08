@@ -354,13 +354,21 @@ class StopTogether(unittest.TestCase):
         with self.assertRaises(RuntimeError) as raised:
             self.stop()
         self.assertEqual(str(raised.exception),
-                         "maki-attach@stop2.service stopped 20.400 s after the request, before "
-                         "the opener of /dev/nbd1 closed it at 20.900 s: its cleanup did not wait "
+                         "maki-attach@stop2.service stopped 20.400000 s after the request, before "
+                         "the opener of /dev/nbd1 closed it at 20.900000 s: its cleanup did not wait "
                          "for the connection to go")
         report = json.loads((self.work / "stop-together.json").read_text())
         self.assertFalse(report["passed"])
         self.assertEqual([volume["opener_closed"] for volume in report["volumes"]],
                          [10.0, 20.9, 30.4])
+
+    def test_stop_and_close_in_the_same_millisecond_remain_ordered(self):
+        self.closed_at["/dev/nbd1"] = 120.400400
+        with self.assertRaisesRegex(RuntimeError, "before the opener"):
+            self.stop()
+        volume = json.loads((self.work / "stop-together.json").read_text())["volumes"][1]
+        self.assertEqual(volume["stop_ended"], 20.4)
+        self.assertEqual(volume["opener_closed"], 20.4004)
 
     def test_an_opener_that_succeeded_without_its_close_time_fails(self):
         # Without the time of the close the stop's end cannot be checked
@@ -372,6 +380,27 @@ class StopTogether(unittest.TestCase):
                          "the opener of /dev/nbd2 wrote no time at which it closed the device")
         report = json.loads((self.work / "stop-together.json").read_text())
         self.assertIsNone(report["volumes"][2]["opener_closed"])
+
+    def test_failed_journal_observation_preserves_each_volumes_report(self):
+        host = self.host
+
+        def fail_journal(argv, **options):
+            result = host(argv, **options)
+            if argv[0] == "journalctl":
+                if "UNIT=maki-attach@stop1.service" in argv:
+                    result.returncode = 1  # Its stdout still contains a complete-looking stop.
+                if "UNIT=maki-attach@stop2.service" in argv:
+                    raise subprocess.TimeoutExpired(argv, 60)
+            return result
+
+        with mock.patch.object(self, "host", fail_journal), self.assertRaises(RuntimeError):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+        first, second, third = report["volumes"]
+        self.assertIn("exit status 1", first["result"])
+        self.assertIn("timed out", second["result"])
+        self.assertEqual(third["result"], "success")
 
     def test_report_is_saved_when_a_cleanup_probe_times_out(self):
         host = self.host

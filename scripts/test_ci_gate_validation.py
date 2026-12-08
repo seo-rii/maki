@@ -944,6 +944,8 @@ if name == "sudo":
 elif name == "findmnt":
     assert len(args) == 1, args
     status = int(os.environ.get("FINDMNT_STATUS", "1"))
+    if os.environ.get("FINDMNT_ERROR"):
+        print(os.environ["FINDMNT_ERROR"], file=sys.stderr)
     if status == 0:
         print(f"TARGET SOURCE\n{args[0]} /dev/mapper/vg-lv")
     sys.exit(status)
@@ -960,7 +962,7 @@ class LeftoverCheck(unittest.TestCase):
     """scripts/no-attachment-left.sh: the one check the kernel-lifecycle job
     runs after each quick start and the stop together."""
 
-    def check(self, *volumes, devices=None, records=(), **environment):
+    def check(self, *volumes, devices=None, records=(), pids=(), **environment):
         directory = tempfile.TemporaryDirectory(prefix="maki-ci-leftover-")
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -972,9 +974,13 @@ class LeftoverCheck(unittest.TestCase):
         stub.chmod(0o700)
         for name in ("sudo", "findmnt", "systemctl"):
             (binary / name).symlink_to(stub)
-        for device, backend in (devices or {"nbd0": "", "nbd15": ""}).items():
+        for device, backend in ({"nbd0": "", "nbd15": ""} if devices is None else devices).items():
             (root / "sys/block" / device).mkdir()
             (root / "sys/block" / device / "backend").write_text(backend)
+        for device in pids:
+            directory = root / "sys/block" / device
+            directory.mkdir(exist_ok=True)
+            (directory / "pid").write_text("4242\n")
         for volume in records:
             (root / f"run/maki-attach/{volume}.nbd").write_text("{}")
         env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"], FIXTURE=str(root),
@@ -1011,6 +1017,8 @@ class LeftoverCheck(unittest.TestCase):
             ({"records": ("stop2",)}, "stop2: its attach record"),
             ({"SUDO_FAILS": "1"}, "stop1: its attach record"),
             ({"FINDMNT_STATUS": "0"}, "stop1: /srv/stop1 is still mounted"),
+            ({"FINDMNT_ERROR": "cannot read mount table"}, "cannot read mount table"),
+            ({"devices": {}, "pids": ("nbd1",)}, "/nbd1/pid shows a connection"),
             ({"FINDMNT_STATUS": "32"}, "stop1: could not check whether /srv/stop1 is mounted"),
             ({"ACTIVE_STATES": json.dumps({"maki-recover@stop2.service": "failed"})},
              "stop2: maki-recover@stop2.service is failed, not inactive"),

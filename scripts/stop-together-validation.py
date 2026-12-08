@@ -170,6 +170,7 @@ def journal_times(name, started, run, sleep):
             sleep(JOURNAL_LOOK)
         shown = run(["journalctl", "--boot", "--no-pager", "--output=json", "_PID=1",
                      f"UNIT={unit}"], capture_output=True, text=True, timeout=60)
+        shown.check_returncode()
         entries = []
         for line in shown.stdout.splitlines():
             try:
@@ -192,9 +193,9 @@ def journal_times(name, started, run, sleep):
         failure = next((item.get("UNIT_RESULT", "failed") for at, item in entries
                         if begun[0] <= at <= ended[0] and item.get("MESSAGE_ID") == UNIT_FAILED
                         and item.get("JOB_ID", begun[1].get("JOB_ID")) == begun[1].get("JOB_ID")), None)
-        return {"stop_began": round(begun[0] / 1e6 - started, 3),
-                "stop_ended": round(ended[0] / 1e6 - started, 3),
-                "stop_seconds": round((ended[0] - begun[0]) / 1e6, 3),
+        return {"stop_began": (begun[0] - since) / 1e6,
+                "stop_ended": (ended[0] - since) / 1e6,
+                "stop_seconds": (ended[0] - begun[0]) / 1e6,
                 "result": failure or "success", "job_result": ended[1].get("JOB_RESULT")}
     raise RuntimeError(f"the journal shows no stop job of {unit} begun and finished after the "
                        "stop request")
@@ -205,7 +206,10 @@ def opener_closed(account, started):
     seconds after `started` (time.monotonic, CLOCK_MONOTONIC as the
     opener's time is), or None if it wrote no such time."""
     found = CLOSING.search(account)
-    return None if found is None else round(float(found.group(1)) - started, 3)
+    if found is None:
+        return None
+    closed_us = round(float(found.group(1)) * 1e6)
+    return (closed_us - int(started * 1e6)) / 1e6
 
 
 def unit_state(unit, run, timeout=30):
@@ -310,7 +314,7 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
                 continue
             try:
                 times[name] = journal_times(name, started, run, sleep)
-            except RuntimeError as error:
+            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                 times[name] = {"stop_began": None, "stop_ended": None, "stop_seconds": None,
                                "result": f"unknown ({error})"}
         accounts = {}
@@ -374,9 +378,9 @@ def stop_together(volumes, hold, directory, *, run=subprocess.run, popen=subproc
                 problems.append(f"the opener of {devices[name]} wrote no time at which it closed "
                                 "the device")
             elif ended is not None and ended < closed:
-                problems.append(f"maki-attach@{name}.service stopped {ended:.3f} s after the "
+                problems.append(f"maki-attach@{name}.service stopped {ended:.6f} s after the "
                                 f"request, before the opener of {devices[name]} closed it at "
-                                f"{closed:.3f} s: its cleanup did not wait for the connection to go")
+                                f"{closed:.6f} s: its cleanup did not wait for the connection to go")
         try:
             problems += leftovers(name, devices[name], run, sleep, state, sysfs)
         except (OSError, subprocess.SubprocessError) as error:
