@@ -358,6 +358,22 @@ fn check_protected_capacity(
 /// that reports what it read through the backing returned here calls it
 /// once it has read everything, before it reports.
 pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
+    open_backing_for_check(config, false)
+}
+
+/// Open only a witness-authenticated backing, always read-only. The caller
+/// must confirm freshness once more before reporting its findings, as for
+/// [`build_backing_to_read`].
+pub fn build_witnessed_backing_to_read(
+    config: &VolumeConfig,
+) -> Result<Arc<dyn Backing>, DaemonError> {
+    open_backing_for_check(config, true)
+}
+
+fn open_backing_for_check(
+    config: &VolumeConfig,
+    require_witness: bool,
+) -> Result<Arc<dyn Backing>, DaemonError> {
     use maki_backing::configured::BACKING_ROOT;
     let root = Path::new(&config.backing.root);
     if let Some(rollback) = &config.backing.rollback_protection {
@@ -376,7 +392,10 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
                     let witness = Path::new(&rollback.witness_root);
                     BACKING_ROOT.reachable(root)?;
                     WITNESS_ROOT.reachable(witness)?;
-                    if BACKING_ROOT.may_write(root)? && WITNESS_ROOT.may_write(witness)? {
+                    if !require_witness
+                        && BACKING_ROOT.may_write(root)?
+                        && WITNESS_ROOT.may_write(witness)?
+                    {
                         return build_backing(config);
                     }
                     let backing = ReadOnlyRollbackBacking::open(root, witness)?;
@@ -394,6 +413,12 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
             let _ = rollback;
             return build_backing(config);
         }
+    }
+    if require_witness {
+        return Err(DaemonError::Refused(
+            "--require-witness requires [backing.rollback_protection] in the volume configuration"
+                .into(),
+        ));
     }
     // Ask about the view that is then read, through its pinned descriptor:
     // the directory found unwritable is the one checked. A root that becomes

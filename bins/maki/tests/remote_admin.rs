@@ -1707,6 +1707,9 @@ fn diagnostic_commands_read_a_remote_volume_with_inspections_only() {
             report.contains("warning: read-only check: ") && report.ends_with("check passed\n"),
             "{report}"
         );
+        let witnessed = success(&["check", path, "--require-witness"]);
+        assert!(String::from_utf8_lossy(&witnessed.stdout)
+            .contains("verified the manifest and its committed pages against the current witness"));
         let deep = success(&["check", path, "--deep"]);
         let report = String::from_utf8_lossy(&deep.stdout);
         assert!(

@@ -53,6 +53,32 @@ Cached plaintext and journal-overlay reads also check the freshness authority.
 The provider's advertised replay-protection capability is not changed by this
 storage option.
 
+## Verify the current backing against its witness
+
+To require a freshness check in an offline verification job, detach the volume
+and run the following as an identity that can read its configuration, backing,
+and local witness or remote witness credentials.
+
+```sh
+maki check /etc/maki/volumes/protected.toml --require-witness
+```
+
+The command requires `[backing.rollback_protection]`. It takes shared locks,
+authenticates the selected manifest and every referenced page, checks the
+volume configuration, and confirms the witness still selects what was read
+before reporting it. This covers backing files that hold allocation and
+discard maps, the catalog, checkpoint, journal and data slots. It opens even
+a writable local pair read-only. A remote check sends only inspections.
+An ordinary backing, a missing or stale manifest, a damaged referenced page,
+or an unavailable witness fails the check. Use a trusted configuration and a
+witness whose lifecycle is independent of the backing copy.
+
+Add `--deep` to check the inner journal, checkpoint and slot relationships as
+well. The outer authentication and the deep durability verdict answer different
+questions. A successful read-only deep check can report `unproven` because
+bytes read from the page cache have not been established as durable by that
+check. Neither check needs the payload encryption key.
+
 ## Remote witness mode
 
 Replace `witness_root` with a remote section; configuring both is refused:

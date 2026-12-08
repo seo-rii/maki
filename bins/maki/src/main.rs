@@ -26,7 +26,9 @@ const USAGE: &str = "usage:
   maki volume snapshot <config.toml> <backup-dir>  capture an offline remote backing
   maki volume takeover <admin-config> <fence> <current-root-hex>
   maki volume restore <admin-config> <backup-dir> <fence> <current-root-hex> <snapshot-root-hex>
-  maki check <config.toml> [--deep]    offline format and configuration check (--deep: journal, checkpoint, slots)
+  maki check <config.toml> [--deep] [--require-witness]    offline format and configuration check
+    --deep checks the journal, checkpoint and slots
+    --require-witness verifies the backing against an independent witness, read-only
   maki status <config.toml>            daemon status (control socket)
   maki metrics <config.toml>           metrics snapshot (control socket)
   maki checkpoint <config.toml>        graceful checkpoint (control socket)
@@ -552,7 +554,17 @@ fn main() -> ExitCode {
                 Err(error) => fail(error),
             }
         }
-        (Some(config), ["check"] | ["check", "--deep"]) => match check(config, words.len() == 2) {
+        (
+            Some(config),
+            ["check"]
+            | ["check", "--deep" | "--require-witness"]
+            | ["check", "--deep", "--require-witness"]
+            | ["check", "--require-witness", "--deep"],
+        ) => match check(
+            config,
+            words.contains(&"--deep"),
+            words.contains(&"--require-witness"),
+        ) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => ExitCode::FAILURE,
             Err(e) => fail(e),
@@ -1106,6 +1118,7 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, S
 
 fn existing_backing(
     cfg: &maki_format::config::VolumeConfig,
+    require_witness: bool,
 ) -> Result<std::sync::Arc<dyn maki_backing::Backing>, String> {
     // An existing directory only: opening it read-only creates nothing.
     maki_backing::configured::BACKING_ROOT
@@ -1116,7 +1129,12 @@ fn existing_backing(
     // remote-protected backing: opening one to write claims a writer at the
     // authority and forks a namespace, which a diagnostic command must never
     // do, even if it fails or is killed before it could release that session.
-    maki_nbdkit::daemon::build_backing_to_read(cfg).map_err(|error| error.to_string())
+    if require_witness {
+        maki_nbdkit::daemon::build_witnessed_backing_to_read(cfg)
+    } else {
+        maki_nbdkit::daemon::build_backing_to_read(cfg)
+    }
+    .map_err(|error| error.to_string())
 }
 
 /// A command reading a volume whose backing it has opened, and the log
@@ -1201,7 +1219,7 @@ impl Reading {
 
 fn inspect(config: &std::path::Path) -> Result<(), String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg)?;
+    let backing = existing_backing(&cfg, false)?;
     let mut reading = Reading::start(&cfg);
     let envelope = maki_format::superblock::load_volume_superblock(backing.as_ref())
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
@@ -1297,9 +1315,9 @@ fn creation_time(unix_seconds: u64) -> String {
     )
 }
 
-fn check(config: &Path, deep: bool) -> Result<bool, String> {
+fn check(config: &Path, deep: bool, require_witness: bool) -> Result<bool, String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg)?;
+    let backing = existing_backing(&cfg, require_witness)?;
     let mut reading = Reading::start(&cfg);
     let mut report = if deep {
         maki_core::check::deep_check(backing.clone(), cfg.backing.journal_segment_size.0)
@@ -1313,6 +1331,11 @@ fn check(config: &Path, deep: bool) -> Result<bool, String> {
     maki_nbdkit::daemon::report_configuration_mismatches(&cfg, backing.as_ref(), &mut report)
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
     reading.still_current(backing.as_ref())?;
+    if require_witness {
+        report.info.push(
+            "verified the manifest and its committed pages against the current witness".into(),
+        );
+    }
     // A reader that has gone leaves the verdict to the exit status. A report
     // that could not be written is an error, which still names the verdict.
     print_stdout(&report.render()).map_err(|error| {

@@ -378,6 +378,7 @@ fn refused(config: &Path, directories: &[PathBuf], expected: &str) {
         &["volume", "inspect", config.to_str().unwrap()][..],
         &["check", config.to_str().unwrap()],
         &["check", config.to_str().unwrap(), "--deep"],
+        &["check", config.to_str().unwrap(), "--require-witness"],
     ] {
         let output = maki(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {}", text(&output));
@@ -433,6 +434,58 @@ fn a_protected_backing_it_cannot_write_is_checked_read_only() {
         report.contains("info: deep check verdict: clean\n") && !report.contains("read-only"),
         "{}",
         text(&deep)
+    );
+}
+
+/// Operators can require an independent witness even when the supplied
+/// configuration names an otherwise valid ordinary volume.
+#[test]
+fn require_witness_refuses_a_plain_volume() {
+    let fixture = Fixture::new();
+    let config = fixture.config();
+    for options in [
+        vec!["--require-witness"],
+        vec!["--deep", "--require-witness"],
+    ] {
+        let mut args = vec!["check", config.to_str().unwrap()];
+        args.extend(options);
+        let out = maki(&args);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("[backing.rollback_protection]"));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn require_witness_reads_a_writable_local_pair_without_writing() {
+    let Some(protected) = Protected::new() else {
+        return;
+    };
+    let config = protected.config();
+    let before = [tree(&protected.root()), tree(&protected.witness())];
+    for options in [
+        vec!["--require-witness"],
+        vec!["--require-witness", "--deep"],
+    ] {
+        let mut args = vec!["check", config.to_str().unwrap()];
+        args.extend(options);
+        let out = maki(&args);
+        succeeded("required witness", &out);
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            report.contains(
+                "info: verified the manifest and its committed pages against the current witness"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("warning: read-only check:"), "{report}");
+        if args.contains(&"--deep") {
+            assert!(report.contains("deep check verdict: unproven"), "{report}");
+        }
+    }
+    assert!(
+        [tree(&protected.root()), tree(&protected.witness())] == before,
+        "witness check changed the writable pair"
     );
 }
 

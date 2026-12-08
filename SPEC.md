@@ -2272,6 +2272,13 @@ finds damage), and MUST report the
 records recovery would replay and the journal repairs it would make as
 warnings.
 
+With `maki check <config> --require-witness`, the checker MUST require a
+configured local or remote rollback witness and open the protected backing
+read-only even when the process may write it. It MUST refuse an ordinary
+backing and report witnessed verification only after the final freshness
+check. The option MAY be combined with `--deep`, whose read-only verdict
+retains its usual meaning.
+
 A rollback-protected backing is read so, by `maki check` and `maki volume
 inspect`, where the running process may not write its backing root or, with a
 local witness, its witness directory, and with a remote witness always: opening
