@@ -14,6 +14,8 @@
 
 #[path = "support/authority.rs"]
 mod authority;
+#[path = "support/other_filesystem.rs"]
+mod other_filesystem;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -363,4 +365,23 @@ fn publication_authenticates_payload_in_the_copy_pass_and_withholds_the_descript
     );
     assert!(!target.join("snapshot.json").exists());
     assert_eq!(record, inspect(volume.rpc.as_ref()));
+}
+
+#[test]
+fn publishing_to_a_separate_filesystem_uses_the_named_directory() {
+    let volume = Volume::new(b"off-host copy");
+    let Some(backup) = other_filesystem::tempdir(volume.root.path()) else {
+        return;
+    };
+    let target = backup.path().join("backup/first");
+    let approved = ReadOnlyRollbackBacking::publish_remote_snapshot(
+        volume.root.path(),
+        volume.rpc.clone(),
+        &target,
+    )
+    .unwrap();
+    assert_eq!(
+        maki_backing::remote_witness::read_snapshot_descriptor(&target).unwrap(),
+        approved
+    );
 }

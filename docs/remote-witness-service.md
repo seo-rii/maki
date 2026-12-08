@@ -525,8 +525,13 @@ nothing in the backing root and leaves the authority's record, its fence
 included, as it was. It refuses an authority that is not released: stop the
 writer first, or take over one that stopped without releasing it. It then
 durably writes the bounded canonical `snapshot.json` descriptor and prints it
-as JSON. Choose an empty or new directory outside the live backing tree, and
-let the command finish before rotating that directory. The copy and descriptor
+as JSON. Choose an empty or new directory outside the live backing tree.
+For a backup on the same filesystem, use the same Linux mount for both
+paths. A second bind mount of that filesystem can expose a subtree of the
+live backing under an unrelated name. Maki refuses an ambiguous mount
+before creating the destination and requires Linux mount identity support
+for this same-filesystem check. A separate backup filesystem is supported.
+Let the command finish before rotating the backup directory. The copy and descriptor
 are written through one open directory. If the destination name is moved or
 replaced before the final check, the command reports failure. A failed copy
 may leave a partial directory; use a fresh destination for another attempt.

@@ -374,8 +374,27 @@ impl Directory {
     }
 
     pub(super) fn snapshot_destination(&self, path: &Path) -> io::Result<Self> {
+        self.snapshot_destination_with_mount_id(path, mount_id)
+    }
+
+    fn snapshot_destination_with_mount_id(
+        &self,
+        path: &Path,
+        identify_mount: impl Fn(&File) -> io::Result<u64>,
+    ) -> io::Result<Self> {
         let source = self.0.metadata()?;
         Self::create_root(path, File::sync_all, |directory| {
+            // At the root of a bind mount, ".." reaches its mountpoint's
+            // parent and cannot reveal the underlying source ancestry.
+            if directory.metadata()?.dev() == source.dev()
+                && identify_mount(directory)? != identify_mount(&self.0)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot destination on the backing filesystem must use the same mount; \
+                     a separate mount may expose the live backing tree",
+                ));
+            }
             let mut ancestor = directory.try_clone()?;
             loop {
                 let here = ancestor.metadata()?;
@@ -856,7 +875,7 @@ fn mount_id(file: &File) -> io::Result<u64> {
     if stat.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "GC needs mount identity support",
+            "Linux mount identity support is required",
         ));
     }
     Ok(stat.stx_mnt_id)
