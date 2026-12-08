@@ -7,9 +7,6 @@
 //! probe could never succeed. A connection attempt, TLS included, is now
 //! abandoned after four RPC timeouts.
 
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_crypto::{
@@ -17,6 +14,8 @@ use maki_crypto::{
     PlaintextUnit, SecretBuffer,
 };
 use maki_crypto_grpc::{GrpcCryptoProvider, GrpcProviderSpec, GrpcTlsConfig};
+
+use maki_test_support::net::SilentPeer;
 
 const UNIT: usize = 256;
 const TIMEOUT: Duration = Duration::from_millis(250);
@@ -48,21 +47,12 @@ async fn a_peer_that_never_answers_tls_does_not_pin_the_channel() {
     // would panic before the first connection attempt.
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
     // Accept every TCP connection and hold it open without a byte of TLS.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let counted = accepts.clone();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for socket in listener.incoming() {
-            counted.fetch_add(1, Ordering::SeqCst);
-            held.push(socket);
-        }
-    });
+    let peer = SilentPeer::bind().await;
+    let address = peer.address();
 
     let provider = GrpcCryptoProvider::new_with_tls(
         GrpcProviderSpec {
-            url: format!("https://127.0.0.1:{port}"),
+            url: format!("https://{address}"),
             encrypt_path: "/maki.CryptoService/EncryptBatch".to_string(),
             decrypt_path: "/maki.CryptoService/DecryptBatch".to_string(),
             metadata: vec![],
@@ -99,7 +89,7 @@ async fn a_peer_that_never_answers_tls_does_not_pin_the_channel() {
     };
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+    while peer.accepts() < 2 && Instant::now() < deadline {
         let started = Instant::now();
         let result = provider
             .encrypt_batch(&context, std::slice::from_ref(&item))
@@ -117,7 +107,7 @@ async fn a_peer_that_never_answers_tls_does_not_pin_the_channel() {
         );
     }
     assert!(
-        accepts.load(Ordering::SeqCst) >= 2,
+        peer.accepts() >= 2,
         "the stalled TLS handshake was never abandoned: one connection attempt in 5 s"
     );
 }

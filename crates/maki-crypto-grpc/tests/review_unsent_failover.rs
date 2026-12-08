@@ -27,7 +27,7 @@ use maki_crypto_grpc::{
     CryptoBatchRequest, CryptoBatchResponse, CryptoItem, GrpcCryptoProvider, GrpcProviderSpec,
     GrpcTlsConfig,
 };
-use maki_test_support::net::ClosedPort;
+use maki_test_support::net::{ClosedPort, SilentPeer};
 
 const UNIT: usize = 256;
 const XOR: u8 = 0x66;
@@ -254,24 +254,12 @@ async fn a_refused_connection_fails_a_non_retry_safe_request_over_to_a_peer() {
 /// request byte is handed to tonic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unfinished_tls_handshake_fails_a_non_retry_safe_request_over_to_a_peer() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let counted = accepts.clone();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for socket in listener.incoming() {
-            counted.fetch_add(1, Ordering::SeqCst);
-            held.push(socket);
-        }
-    });
+    let peer = SilentPeer::bind().await;
+    let address = peer.address();
     let authority = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let silent: Arc<dyn CryptoProvider> = Arc::new(
         GrpcCryptoProvider::new_with_tls(
-            spec(
-                &format!("https://127.0.0.1:{port}"),
-                Duration::from_millis(250),
-            ),
+            spec(&format!("https://{address}"), Duration::from_millis(250)),
             GrpcTlsConfig {
                 ca_certificate_pem: Some(authority.cert.pem().into_bytes()),
                 ..GrpcTlsConfig::default()
@@ -291,10 +279,7 @@ async fn an_unfinished_tls_handshake_fails_a_non_retry_safe_request_over_to_a_pe
             panic!("an unfinished TLS handshake failed a request that was never sent: {error:?}")
         });
     assert_eq!(output[0].data, vec![0x42 ^ XOR; UNIT]);
-    assert!(
-        accepts.load(Ordering::SeqCst) >= 1,
-        "the silent peer was never tried"
-    );
+    assert!(peer.accepts() >= 1, "the silent peer was never tried");
     assert_eq!(served.load(Ordering::SeqCst), 1);
     assert_eq!(set.metrics().failovers_total(), 1);
 }
