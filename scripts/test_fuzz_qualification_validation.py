@@ -477,6 +477,22 @@ class MaxLen(unittest.TestCase):
                 self.assertEqual(len(base64.b64decode(value, validate=True)), length)
                 self.assertEqual(len(value) > (state + 2) // 3 * 4, length == state + 3)
 
+    def test_the_manifests_run_instructions_take_the_length_from_the_table(self):
+        # A length written out in the manifest's comment goes stale as
+        # targets gain one; a local run made as it says then cannot cross
+        # the bounds the fuzz job and the qualification reach.
+        lines = []
+        for line in MANIFEST.read_text().splitlines():
+            if not line.lstrip().startswith("#"):
+                break
+            lines.append(line.strip())
+        header = "\n".join(lines).replace("\\\n# ", " ")
+        run = re.search(r"cargo \+nightly fuzz run <target> .*", header)
+        self.assertIsNotNone(run, "the manifest's header shows no run command")
+        self.assertIn('-max_len="$(python3 -B scripts/fuzz_campaign.py max-len <target>)"',
+                      run.group(0))
+        self.assertNotRegex(header, r"-max_len=\d")
+
     def test_the_length_is_printed_for_the_fuzz_job(self):
         for target, expected in (("witness_etcd", "270000"), ("endpoint_url", "4096")):
             result = subprocess.run([sys.executable, "-B", str(SCRIPT), "max-len", target],

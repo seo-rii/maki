@@ -7,9 +7,10 @@ use std::sync::{
     Arc,
 };
 
-use maki_backing::{Backing, BackingFile, VolumeLock};
+use maki_backing::Backing;
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::{geometry::Geometry, init, journal::DurableMark, layout, superblock::Superblock};
+use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
 
 fn check_acknowledged_corruption(missing: bool) {
@@ -72,85 +73,37 @@ fn stale_mark_cannot_hide_acknowledged_tail_corruption() {
 // One-shot faults target the required metadata only. The first FUA creates
 // the journal segment before arming, so directory failures occur during proof
 // publication rather than the segment creation protocol.
-#[derive(Default)]
 struct ProofFaultBacking {
-    inner: CrashableBacking,
+    inner: Arc<CrashableBacking>,
     fault: Arc<AtomicU8>,
 }
 
-struct ProofFaultFile {
-    inner: Arc<dyn BackingFile>,
-    proof: bool,
-    fault: Arc<AtomicU8>,
-}
-
-fn inject(fault: &AtomicU8, point: u8) -> io::Result<()> {
-    if fault
+fn inject(fault: &AtomicU8, point: u8) -> Option<io::Error> {
+    fault
         .compare_exchange(point, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
-    {
-        Err(io::Error::other("required proof persistence failed"))
-    } else {
-        Ok(())
-    }
+        .then(|| io::Error::other("required proof persistence failed"))
 }
 
-impl BackingFile for ProofFaultFile {
-    fn read_at(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        self.inner.read_at(offset, data)
-    }
-    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        if self.proof {
-            inject(&self.fault, 1)?;
+/// Fault points: 1 fails a proof side's write, 2 its sync and 3 the sync of
+/// the journal directory. A failed sync leaves the writes dirty, as if it
+/// had not run.
+fn proof_fault_backing() -> ProofFaultBacking {
+    let inner = Arc::new(CrashableBacking::new());
+    inner.set_lenient_sync_failures(true);
+    let fault = Arc::new(AtomicU8::new(0));
+    let armed = fault.clone();
+    inner.set_fault_hook(Some(Arc::new(move |op| match *op {
+        FaultOp::WriteAt { path, .. } if path.starts_with("journal/durable-proof.") => {
+            inject(&armed, 1)
         }
-        self.inner.write_at(offset, data)
-    }
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        self.inner.set_len(len)
-    }
-    fn len(&self) -> io::Result<u64> {
-        self.inner.len()
-    }
-    fn sync_data(&self) -> io::Result<()> {
-        if self.proof {
-            inject(&self.fault, 2)?;
+        FaultOp::SyncData { path } if path.starts_with("journal/durable-proof.") => {
+            inject(&armed, 2)
         }
-        self.inner.sync_data()
-    }
-}
-
-impl Backing for ProofFaultBacking {
-    fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
-        Ok(Arc::new(ProofFaultFile {
-            inner: self.inner.open(path, create)?,
-            proof: path.starts_with("journal/durable-proof."),
-            fault: self.fault.clone(),
-        }))
-    }
-    fn exists(&self, path: &str) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-    fn remove(&self, path: &str) -> io::Result<()> {
-        self.inner.remove(path)
-    }
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.inner.rename(from, to)
-    }
-    fn create_dir_all(&self, path: &str) -> io::Result<()> {
-        self.inner.create_dir_all(path)
-    }
-    fn list(&self, path: &str) -> io::Result<Vec<String>> {
-        self.inner.list(path)
-    }
-    fn sync_dir(&self, path: &str) -> io::Result<()> {
-        if path == "journal" {
-            inject(&self.fault, 3)?;
-        }
-        self.inner.sync_dir(path)
-    }
-    fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
-        self.inner.try_lock(path)
-    }
+        FaultOp::SyncDir { dir: "journal" } => inject(&armed, 3),
+        _ => None,
+    })));
+    ProofFaultBacking { inner, fault }
 }
 
 fn initialize(backing: &dyn Backing) -> VolumeOptions {
@@ -178,7 +131,10 @@ fn initialize(backing: &dyn Backing) -> VolumeOptions {
 /// journal directory (fault point 3). Otherwise it is a later one, which
 /// writes and syncs each side once and syncs no directory.
 fn proof_failure_blocks_fua_checkpoint_and_retry(point: u8, fresh_writer: bool) {
-    let backing = Arc::new(ProofFaultBacking::default());
+    let ProofFaultBacking {
+        inner: backing,
+        fault,
+    } = proof_fault_backing();
     let options = initialize(backing.as_ref());
     let mut volume = Volume::recover(backing.clone(), options.clone()).unwrap();
     volume.write_ct(0, &[1; 540], true).unwrap();
@@ -190,7 +146,7 @@ fn proof_failure_blocks_fua_checkpoint_and_retry(point: u8, fresh_writer: bool) 
         volume.write_ct(2, &[3; 540], false).unwrap();
         last = 3;
     }
-    backing.fault.store(point, Ordering::SeqCst);
+    fault.store(point, Ordering::SeqCst);
     assert!(
         matches!(
             volume.write_ct(1, &[2; 540], true),
@@ -198,7 +154,7 @@ fn proof_failure_blocks_fua_checkpoint_and_retry(point: u8, fresh_writer: bool) 
         ),
         "proof fault {point} must prevent FUA ACK and remain an I/O error"
     );
-    assert_eq!(backing.fault.load(Ordering::SeqCst), 0, "fault must fire");
+    assert_eq!(fault.load(Ordering::SeqCst), 0, "fault must fire");
     assert_eq!(
         volume.journal_durable_sequence(),
         1,
@@ -216,7 +172,7 @@ fn proof_failure_blocks_fua_checkpoint_and_retry(point: u8, fresh_writer: bool) 
         "flush without another append must retry the proof"
     );
     drop(volume);
-    backing.inner.crash_all_lost();
+    backing.crash_all_lost();
     let volume = Volume::recover(backing, options).unwrap();
     assert_eq!(volume.read_ct(0).unwrap().unwrap().1, vec![1; 540]);
     assert_eq!(volume.read_ct(1).unwrap().unwrap().1, vec![2; 540]);

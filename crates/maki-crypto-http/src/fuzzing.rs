@@ -401,7 +401,7 @@ fn input(selector: u8, parameter: u8, body: &[u8]) -> Vec<u8> {
 
 /// The committed seeds of `http_response`: responses a provider that
 /// speaks each mapping sends, and copies changed where the provider must
-/// refuse them. A seed's name says what [`response`] returns for it
+/// refuse them. A seed's name says what `response` returns for it
 /// (`valid-` true, `refused-` false, `noise-` either).
 pub fn seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<(String, Vec<u8>)> = Vec::new();

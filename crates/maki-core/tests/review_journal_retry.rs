@@ -4,12 +4,12 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use maki_backing::{Backing, BackingFile, VolumeLock};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::geometry::Geometry;
 use maki_format::journal::SEGMENT_HEADER_SIZE;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
+use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::CrashableBacking;
 use uuid::Uuid;
 
@@ -19,89 +19,46 @@ struct Faults {
     fail_truncate: bool,
 }
 
-#[derive(Default)]
 struct PartialWriteBacking {
-    inner: CrashableBacking,
+    inner: Arc<CrashableBacking>,
     faults: Arc<Mutex<Faults>>,
 }
 
-struct PartialWriteFile {
-    inner: Arc<dyn BackingFile>,
-    is_segment: bool,
-    faults: Arc<Mutex<Faults>>,
+fn is_segment(path: &str) -> bool {
+    path.strip_prefix("journal/")
+        .and_then(layout::parse_journal_segment)
+        .is_some()
 }
 
-impl BackingFile for PartialWriteFile {
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.inner.read_at(offset, buf)
-    }
-
-    fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        if self.is_segment && offset >= SEGMENT_HEADER_SIZE as u64 {
-            if let Some(keep) = self.faults.lock().unwrap().partial_write.take() {
-                assert!(keep < bytes.len(), "fault must leave a partial record");
-                self.inner.write_at(offset, &bytes[..keep])?;
-                return Err(io::Error::new(io::ErrorKind::StorageFull, "partial ENOSPC"));
-            }
+/// A `CrashableBacking` whose hooks cut one journal record write short
+/// (`partial_write`: the bytes it keeps) or fail a segment's length change.
+fn partial_write_backing() -> PartialWriteBacking {
+    let inner = Arc::new(CrashableBacking::new());
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    let partial = faults.clone();
+    inner.set_partial_write_hook(Some(Arc::new(move |op| match *op {
+        FaultOp::WriteAt { path, offset, len }
+            if is_segment(path) && offset >= SEGMENT_HEADER_SIZE as u64 =>
+        {
+            let keep = partial.lock().unwrap().partial_write.take()?;
+            assert!(keep < len, "fault must leave a partial record");
+            Some((
+                keep,
+                io::Error::new(io::ErrorKind::StorageFull, "partial ENOSPC"),
+            ))
         }
-        self.inner.write_at(offset, bytes)
-    }
-
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        if self.is_segment && self.faults.lock().unwrap().fail_truncate {
-            return Err(io::Error::other("journal truncate failed"));
+        _ => None,
+    })));
+    let truncate = faults.clone();
+    inner.set_fault_hook(Some(Arc::new(move |op| match *op {
+        FaultOp::SetLen { path, .. }
+            if is_segment(path) && truncate.lock().unwrap().fail_truncate =>
+        {
+            Some(io::Error::other("journal truncate failed"))
         }
-        self.inner.set_len(len)
-    }
-
-    fn len(&self) -> io::Result<u64> {
-        self.inner.len()
-    }
-
-    fn sync_data(&self) -> io::Result<()> {
-        self.inner.sync_data()
-    }
-}
-
-impl Backing for PartialWriteBacking {
-    fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
-        Ok(Arc::new(PartialWriteFile {
-            inner: self.inner.open(path, create)?,
-            is_segment: path
-                .strip_prefix("journal/")
-                .and_then(layout::parse_journal_segment)
-                .is_some(),
-            faults: self.faults.clone(),
-        }))
-    }
-
-    fn exists(&self, path: &str) -> io::Result<bool> {
-        self.inner.exists(path)
-    }
-
-    fn remove(&self, path: &str) -> io::Result<()> {
-        self.inner.remove(path)
-    }
-
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.inner.rename(from, to)
-    }
-
-    fn create_dir_all(&self, path: &str) -> io::Result<()> {
-        self.inner.create_dir_all(path)
-    }
-
-    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
-        self.inner.list(dir)
-    }
-
-    fn sync_dir(&self, dir: &str) -> io::Result<()> {
-        self.inner.sync_dir(dir)
-    }
-
-    fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
-        self.inner.try_lock(path)
-    }
+        _ => None,
+    })));
+    PartialWriteBacking { inner, faults }
 }
 
 fn options() -> VolumeOptions {
@@ -110,9 +67,9 @@ fn options() -> VolumeOptions {
     }
 }
 
-fn new_volume(backing: &Arc<PartialWriteBacking>) -> Volume {
+fn new_volume(backing: &PartialWriteBacking) -> Volume {
     init::create_volume(
-        backing.as_ref(),
+        backing.inner.as_ref(),
         Superblock {
             generation: 0,
             volume_uuid: Uuid::from_u128(0xB020),
@@ -125,12 +82,12 @@ fn new_volume(backing: &Arc<PartialWriteBacking>) -> Volume {
         },
     )
     .unwrap();
-    Volume::recover(backing.clone(), options()).unwrap()
+    Volume::recover(backing.inner.clone(), options()).unwrap()
 }
 
 #[test]
 fn shorter_retry_after_partial_append_does_not_seal_the_failed_suffix() {
-    let backing = Arc::new(PartialWriteBacking::default());
+    let backing = partial_write_backing();
     let mut volume = new_volume(&backing);
     let first = vec![1; 932];
     let short = vec![2; 64];
@@ -144,7 +101,7 @@ fn shorter_retry_after_partial_append_does_not_seal_the_failed_suffix() {
     drop(volume);
     backing.inner.crash_all_lost();
 
-    let volume = Volume::recover(backing, options())
+    let volume = Volume::recover(backing.inner, options())
         .expect("a shorter retry must not leave corrupt bytes in the sealed segment");
     assert_eq!(volume.read_ct(0).unwrap().unwrap().1, first);
     assert!(volume.read_ct(1).unwrap().is_none());
@@ -155,7 +112,7 @@ fn shorter_retry_after_partial_append_does_not_seal_the_failed_suffix() {
 #[test]
 fn flush_and_roll_after_a_partial_append_make_tail_cleanup_durable() {
     for flush_before_roll in [false, true] {
-        let backing = Arc::new(PartialWriteBacking::default());
+        let backing = partial_write_backing();
         let mut volume = new_volume(&backing);
         let first = vec![1; 932];
         let next = vec![2; 1024];
@@ -172,7 +129,7 @@ fn flush_and_roll_after_a_partial_append_make_tail_cleanup_durable() {
         // truncation alone cannot protect the now non-final segment.
         backing.inner.crash_keep_torn_prefix(&original_segment, 700);
 
-        let volume = Volume::recover(backing, options()).unwrap_or_else(|error| {
+        let volume = Volume::recover(backing.inner, options()).unwrap_or_else(|error| {
             panic!("failed suffix survived a roll (flush={flush_before_roll}): {error}")
         });
         assert_eq!(volume.read_ct(0).unwrap().unwrap().1, first);
@@ -183,7 +140,7 @@ fn flush_and_roll_after_a_partial_append_make_tail_cleanup_durable() {
 
 #[test]
 fn failed_tail_cleanup_blocks_appends_and_flush_until_retry_succeeds() {
-    let backing = Arc::new(PartialWriteBacking::default());
+    let backing = partial_write_backing();
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; 932], true).unwrap();
     backing.faults.lock().unwrap().partial_write = Some(700);
@@ -207,7 +164,7 @@ fn failed_tail_cleanup_blocks_appends_and_flush_until_retry_succeeds() {
     assert_eq!(volume.write_ct(2, &[2; 64], true).unwrap(), 2);
     drop(volume);
     backing.inner.crash_all_lost();
-    let volume = Volume::recover(backing, options()).unwrap();
+    let volume = Volume::recover(backing.inner, options()).unwrap();
     assert!(volume.read_ct(1).unwrap().is_none());
     assert_eq!(volume.read_ct(2).unwrap().unwrap().1, vec![2; 64]);
 }

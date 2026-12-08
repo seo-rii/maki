@@ -100,6 +100,23 @@ impl BackingFile for WritebackFile {
         Ok(())
     }
 
+    /// Dirty only when it changes the length, like the `set_len` the
+    /// trait's default would make.
+    fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
+        let before = self.inner.len()?;
+        self.inner.allocate_range(offset, len)?;
+        if self.inner.len()? != before {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.inner.punch_hole(offset, len)?;
+        self.dirty.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn len(&self) -> io::Result<u64> {
         self.inner.len()
     }
@@ -110,6 +127,13 @@ impl BackingFile for WritebackFile {
         }
         // With `fail_sync` set, the inner backing's fault hook fails this.
         self.inner.sync_data()
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        if self.is_segment && !self.dirty.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.inner.sync_all()
     }
 }
 

@@ -8,8 +8,8 @@
 //! `NBD_CMD_DISCONNECT`), and each datagram follows as its sender (0 is the
 //! kernel, any other byte a netlink port of that number), its length as a
 //! little-endian `u16` and as many bytes as remain of it. A length above
-//! [`netlink::MAX_DATAGRAM`] is a datagram that did not fit the buffer
-//! (`MSG_TRUNC`). The datagrams go through [`netlink::collect`], the
+//! `netlink::MAX_DATAGRAM` is a datagram that did not fit the buffer
+//! (`MSG_TRUNC`). The datagrams go through `netlink::collect`, the
 //! helper's own loop, then the reply goes to the reader of the request it
 //! answers.
 
@@ -72,7 +72,7 @@ struct Delivered {
 
 /// Feed the answer in `data` to the helper's reader, and return whether the
 /// request it answers succeeded: the family lookup found a family the
-/// helper can use, the connect connected [`INDEX`], the disconnect was
+/// helper can use, the connect connected `INDEX`, the disconnect was
 /// acknowledged without a reply. Panics where the reader took for the
 /// kernel's verdict what the kernel does not send.
 pub fn netlink_answer(data: &[u8]) -> bool {
