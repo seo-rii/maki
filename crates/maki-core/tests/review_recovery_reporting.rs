@@ -11,8 +11,7 @@
 //! a short advisory mark, and a core corruption error reaches the operator
 //! with one "volume corrupt" label, not two.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use maki_backing::Backing;
 use maki_core::error::CoreError;
@@ -21,6 +20,11 @@ use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::journal::{DurableMark, SEGMENT_HEADER_SIZE};
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::CrashableBacking;
+
+#[path = "support/log_capture.rs"]
+mod log_capture;
+
+static LOG: log_capture::LogCapture = log_capture::LogCapture::new(tracing::Level::INFO);
 
 const CT: usize = 1024;
 const RECORD: u64 = 32 + CT as u64;
@@ -32,6 +36,7 @@ fn options() -> VolumeOptions {
 }
 
 fn backing() -> Arc<CrashableBacking> {
+    LOG.install();
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     init::create_volume(
         backing.as_ref(),
@@ -74,34 +79,6 @@ fn file_len(backing: &Arc<CrashableBacking>, path: &str) -> u64 {
     backing.open(path, false).unwrap().len().unwrap()
 }
 
-#[derive(Clone)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Run `run` with an INFO subscriber on this thread; returns its log text.
-fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
-    let buffer = Lines(Arc::new(Mutex::new(Vec::new())));
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone())
-        .finish();
-    let value = tracing::subscriber::with_default(subscriber, run);
-    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    (value, text)
-}
-
 fn line<'a>(text: &'a str, needle: &str) -> &'a str {
     text.lines()
         .find(|line| line.contains(needle))
@@ -120,7 +97,7 @@ fn recovery_logs_the_torn_tail_it_truncates() {
     file.sync_data().unwrap();
     drop(file);
 
-    let (volume, text) = logged(|| recover(&backing));
+    let (volume, text) = LOG.capture(|| recover(&backing));
     let volume = volume.unwrap();
     assert_eq!(volume.read_ct(1).unwrap().map(|(_, d)| d), Some(ct(1)));
     let name = path.rsplit('/').next().unwrap();
@@ -144,7 +121,7 @@ fn recovery_logs_the_unfinished_segment_it_removes() {
     drop(backing.open(&unfinished, true).unwrap());
     backing.sync_dir(layout::JOURNAL_DIR).unwrap();
 
-    let (volume, text) = logged(|| recover(&backing));
+    let (volume, text) = LOG.capture(|| recover(&backing));
     volume.unwrap();
     assert!(!backing.exists(&unfinished).unwrap());
     let removed = line(&text, "unfinished");
@@ -164,7 +141,7 @@ fn recovery_logs_the_superblock_copy_it_restores() {
     file.sync_data().unwrap();
     drop(file);
 
-    let (volume, text) = logged(|| recover(&backing));
+    let (volume, text) = LOG.capture(|| recover(&backing));
     volume.unwrap();
     let restored = line(&text, layout::SUPERBLOCK_B);
     assert!(restored.contains("WARN"), "{restored}");
@@ -173,9 +150,11 @@ fn recovery_logs_the_superblock_copy_it_restores() {
 #[test]
 fn recovery_logs_a_summary_of_what_it_replayed() {
     let backing = backing();
-    acknowledged(&backing, 3);
-
-    let (volume, text) = logged(|| recover(&backing));
+    let (volume, text) = LOG.capture(|| {
+        // Another recovery can register the summary callsite before this thread.
+        std::thread::scope(|scope| scope.spawn(|| acknowledged(&backing, 3)).join().unwrap());
+        recover(&backing)
+    });
     let volume = volume.unwrap();
     assert_eq!(volume.checkpoint_sequence(), 3);
     let summary = line(&text, "journal recovery complete");
@@ -193,7 +172,7 @@ fn recovery_logs_a_summary_of_what_it_replayed() {
 
     // Nothing left to replay: the summary says so.
     drop(volume);
-    let (volume, text) = logged(|| recover(&backing));
+    let (volume, text) = LOG.capture(|| recover(&backing));
     volume.unwrap();
     let summary = line(&text, "journal recovery complete");
     assert!(summary.contains("records_replayed=0"), "{summary}");
