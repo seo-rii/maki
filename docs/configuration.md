@@ -1571,9 +1571,12 @@ The default administrative socket is
 daemon group's `/run/maki` tree. `control.socket` can override the path; its
 parent directories must permit traversal by the configured control group.
 
-The `[security]` section is applied by the daemon before the volume is
-attached, fails closed on Linux, and is reported under `security` in
-`maki status` so nothing in it is a placebo.
+The daemon applies `[security]` before attach and reports its posture under
+`security` in `maki status`. Offline `maki` commands that use a remote witness
+apply the volume's core-dump, memory-lock and swap settings to the CLI process
+before loading its witness TLS identity. This includes volume creation,
+inspection, checks and witness administration. They can run outside the
+daemon's cgroup. Local metadata commands need no encryption key.
 
 | Setting | Effect on Linux |
 |---|---|
@@ -1589,9 +1592,33 @@ buffer as a plain vector releases that buffer's ownership and transfers the
 zeroization obligation to the caller; other buffers sharing its pages retain
 their locks.
 
-Without an explicit memory budget, non-Linux hosts report
-`platform = "unsupported-platform"` and a warning; hardening is not enforced.
-An explicit memory budget requires Linux and refuses attach elsewhere.
+Use process-wide locking when the daemon and offline witness commands must pin
+current and future mappings. Set these fields in the volume configuration.
+
+```toml
+[security]
+memory_lock_mode = "all"
+require_secure_swap_policy = true
+disable_core_dump = true
+```
+
+Size the service's `LimitMEMLOCK=` and the offline operator process's soft
+memlock limit for their respective address-space peaks. Startup refuses a
+failed `mlockall`. Later allocations and thread creation can fail when the
+limit is reached. Exercise recovery and the intended peak workload before
+selecting the limit. After attach, verify `security.process_locked = true` and
+the enforced `security.swap_policy` in `maki status`. With the default
+`secure-buffers` mode, alert on increases in
+`maki_secret_buffer_lock_failures_total`.
+
+A database runs in a separate process and the kernel also handles plaintext.
+Set the database service's dump policy and the host's swap and hibernation
+policy accordingly. See [buffer lifetime limits](transport-memory.md).
+
+On non-Linux hosts, `all` and `require_secure_swap_policy = true` refuse
+attach or use of offline witness credentials. A daemon with an explicit memory
+budget also refuses attach. Other configurations allow portable development
+and report `platform = "unsupported-platform"` with a warning.
 
 ### Measured memory budget
 

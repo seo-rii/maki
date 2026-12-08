@@ -224,3 +224,24 @@ fn linux_disables_core_dumps_for_real() {
     let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
     assert_eq!(dumpable, 0, "{status}");
 }
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn required_process_lock_and_swap_policy_refuse_an_unsupported_host() {
+    let _serial = serial();
+    for (security, setting) in [
+        ("memory_lock_mode = \"all\"", "memory_lock_mode"),
+        (
+            "require_secure_swap_policy = true",
+            "require_secure_swap_policy",
+        ),
+    ] {
+        let cfg = parse_and_validate(&config(security, "")).unwrap();
+        let error = apply(&cfg).unwrap_err().to_string();
+        assert!(
+            error.contains(setting) && error.contains("Linux"),
+            "{error}"
+        );
+        assert!(posture().is_none());
+    }
+}

@@ -12,15 +12,15 @@
 //! | `cache.lock_memory` | Cache plaintext lives in `SecretBuffer`s, so it follows `memory_lock_mode` (validation refuses it with `off`) |
 //! | `memory_budget` | Requires matching finite cgroup-v2 ceiling, visible ancestor headroom and sufficient `RLIMIT_MEMLOCK`, before recovery and readiness |
 //!
-//! On non-Linux hosts a requested memory budget refuses attach; otherwise
-//! nothing is enforced, the posture says so and a warning is logged.
+//! Non-Linux hosts refuse whole-process locking, required swap verification
+//! and measured memory budgets. Other development settings report a warning.
 //! Production runs on Linux. The swap topology is checked
 //! at attach; operators must keep it fixed for the lifetime of the attachment.
 
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use maki_format::config::VolumeConfig;
+use maki_format::config::{MemoryLockMode, VolumeConfig};
 
 use crate::daemon::DaemonError;
 
@@ -291,7 +291,6 @@ pub fn classify_zram_backing(
 mod linux {
     use super::*;
 
-    use maki_format::config::MemoryLockMode;
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
@@ -608,28 +607,51 @@ pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
     // validate, and a mode outside the closed set refuses here.
     let lock_mode = config.security.lock_mode()?;
     let memory_budget = memory::verify(config)?;
-    #[cfg(target_os = "linux")]
-    let mut posture = linux::apply(config, lock_mode)?;
-    #[cfg(not(target_os = "linux"))]
-    let mut posture = {
-        tracing::warn!(
-            "[security] settings are not enforced on this platform (development host); \
-             production runs on Linux"
-        );
-        maki_crypto::secret::set_page_locking(false);
-        SecurityPosture {
-            platform: "unsupported-platform",
-            core_dump_disabled: false,
-            memory_lock_mode: lock_mode.as_str().to_string(),
-            secret_buffers_locked: false,
-            process_locked: false,
-            swap_policy: "not enforced (platform)".to_string(),
-            memory_budget: None,
-        }
-    };
+    let mut posture = apply_process(config, lock_mode)?;
     posture.memory_budget = memory_budget;
     *posture_slot().lock() = Some(posture.clone());
     Ok(posture)
+}
+
+/// Apply this process's core-dump, memory-lock and swap controls before it
+/// loads credentials. Call once at the process entry point. The daemon's
+/// cgroup budget and published attach posture belong to [`apply`].
+pub fn protect_credentials(config: &VolumeConfig) -> Result<(), DaemonError> {
+    apply_process(config, config.security.lock_mode()?).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+use linux::apply as apply_process;
+
+#[cfg(not(target_os = "linux"))]
+fn apply_process(
+    config: &VolumeConfig,
+    lock_mode: MemoryLockMode,
+) -> Result<SecurityPosture, DaemonError> {
+    if lock_mode == MemoryLockMode::All {
+        return Err(DaemonError::Unsupported(
+            "security.memory_lock_mode = \"all\" requires Linux".into(),
+        ));
+    }
+    if config.security.require_secure_swap_policy {
+        return Err(DaemonError::Unsupported(
+            "security.require_secure_swap_policy requires Linux".into(),
+        ));
+    }
+    tracing::warn!(
+        "[security] settings are not enforced on this platform (development host); \
+         production runs on Linux"
+    );
+    maki_crypto::secret::set_page_locking(false);
+    Ok(SecurityPosture {
+        platform: "unsupported-platform",
+        core_dump_disabled: false,
+        memory_lock_mode: lock_mode.as_str().to_string(),
+        secret_buffers_locked: false,
+        process_locked: false,
+        swap_policy: "not enforced (platform)".to_string(),
+        memory_budget: None,
+    })
 }
 
 /// Recovery can consume substantial memory. Refuse readiness if the measured

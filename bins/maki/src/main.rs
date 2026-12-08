@@ -163,6 +163,19 @@ fn read_config_text(path: &std::path::Path) -> Result<String, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Offline operations load a TLS client identity for a remote witness.
+fn protect_witness_credentials(config: &maki_format::config::VolumeConfig) -> Result<(), String> {
+    if config
+        .backing
+        .rollback_protection
+        .as_ref()
+        .is_some_and(|rollback| rollback.remote.is_some())
+    {
+        maki_nbdkit::security::protect_credentials(config).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn read_config(
     path: impl AsRef<std::path::Path>,
 ) -> Result<maki_format::config::VolumeConfig, String> {
@@ -170,6 +183,7 @@ fn read_config(
     let raw = read_config_text(path)?;
     let cfg = maki_format::config::parse_config(&raw).map_err(|e| e.to_string())?;
     cfg.validate().map_err(|e| e.to_string())?;
+    protect_witness_credentials(&cfg)?;
     Ok(cfg)
 }
 
@@ -461,6 +475,9 @@ fn main() -> ExitCode {
                 Ok(creation) => creation,
                 Err(error) => return fail(error.to_string()),
             };
+            if let Err(error) = protect_witness_credentials(creation.config()) {
+                return fail(error);
+            }
             match creation.create(words.len() == 3) {
                 Ok(sb) => {
                     let cfg = creation.config();
