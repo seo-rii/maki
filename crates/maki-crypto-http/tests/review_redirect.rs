@@ -139,7 +139,7 @@ async fn redirects_are_never_followed() {
             "HTTP {status}: a redirect must not be retried against the same endpoint"
         );
         assert!(
-            matches!(err, CryptoError::EndpointFatal(_)),
+            matches!(&err, CryptoError::EndpointFatal(message) if message.contains("Location target was not followed")),
             "HTTP {status}: a redirect is an endpoint fault, got {err}"
         );
     }
