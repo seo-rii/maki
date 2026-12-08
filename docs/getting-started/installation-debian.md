@@ -50,8 +50,10 @@ through the same netlink interface.
 
 Release candidates are published only as unsigned GitHub pre-releases
 ([release workflow](../releasing.md#publishing-a-pre-release)); to install one,
-check it against its `SHA256SUMS` and continue with
-[Install the Maki package](#install-the-maki-package). Otherwise build the release binaries and the
+download the package and its `SHA256SUMS` into the same directory. In that
+directory set `maki_release_asset` to the exact downloaded filename (for example
+`maki_release_asset=maki-0.1.0-rc.1-debian12-amd64.deb`), then continue with
+[Install the Maki package](#install-the-maki-package) in the same shell. Otherwise build the release binaries and the
 package on a native Debian 12 build host with Rust **1.94.0**, the pinned CI
 baseline (a separate job also checks latest stable), then copy the `.deb` to
 the target. For a candidate bundle that also records the exact committed
@@ -101,7 +103,11 @@ Those legacy versions sort above the new candidates and final `0.1.0`;
 the normal command below intentionally refuses an unattended downgrade.
 
 ```bash
-apt install -y ./maki.deb
+set -e
+if [ -n "${maki_release_asset:-}" ]; then
+    sha256sum -- "$maki_release_asset" | grep -Fxf - SHA256SUMS
+fi
+apt install -y "./${maki_release_asset:-maki.deb}"
 ```
 
 This installs `maki`, `maki-attach`, `maki-check`, the nbdkit plugin at

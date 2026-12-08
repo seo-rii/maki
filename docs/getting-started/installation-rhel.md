@@ -97,8 +97,10 @@ Neither building nor installing Maki needs it.
 
 Release candidates are published only as unsigned GitHub pre-releases
 ([release workflow](../releasing.md#publishing-a-pre-release)); to install one,
-check it against its `SHA256SUMS` and continue with
-[Install the Maki package](#install-the-maki-package). Otherwise build the release binaries and the RPM on
+download the package and its `SHA256SUMS` into the same directory. In that
+directory set `maki_release_asset` to the exact downloaded filename (for example
+`maki_release_asset=maki-0.1.0-rc.1-el9-x86_64.rpm`), then continue with
+[Install the Maki package](#install-the-maki-package) in the same shell. Otherwise build the release binaries and the RPM on
 a RHEL 9 family build host, then copy the `.rpm` to the target. The binaries
 link against the build host's glibc, and the RPM builder requires that a
 package of the build host's RPM database owns their ELF loader, so do not
@@ -164,7 +166,10 @@ it.
 
 ```bash
 set -e
-dnf install -y ./maki.rpm
+if [ -n "${maki_release_asset:-}" ]; then
+    sha256sum -- "$maki_release_asset" | grep -Fxf - SHA256SUMS
+fi
+dnf install -y "./${maki_release_asset:-maki.rpm}"
 ! rpm -q nbdkit-selinux   # expected: package nbdkit-selinux is not installed
 ```
 
