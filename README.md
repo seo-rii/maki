@@ -1,7 +1,7 @@
 # Maki
 
 Maki is a crash-consistent encrypted block-storage layer for Linux. It exposes
-a standard NBD device through nbdkit, keeps only ciphertext on disk, and can
+a standard NBD device through nbdkit, stores encrypted payloads alongside volume metadata, and can
 use local AES-256-GCM-SIV or a remote HTTP, WebSocket or gRPC crypto service.
 
 ```text
@@ -16,7 +16,9 @@ use local AES-256-GCM-SIV or a remote HTTP, WebSocket or gRPC crypto service.
 
 ## Why Maki
 
-- Plaintext never reaches the backing store. Maki protects owned key and
+- With a trusted encryption provider, filesystem and database contents reach
+  the backing as ciphertext. Backing metadata and I/O reveal [allocation and
+  access patterns](docs/storage-threat-model.md). Maki protects owned key and
   plaintext buffers with zeroization; page locking and library-owned copies
   have documented [memory limits](docs/transport-memory.md).
 - Every acknowledged FLUSH and FUA survives a crash: journal, mirrored
