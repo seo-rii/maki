@@ -1072,8 +1072,14 @@ def validate_evidence(record, name):
             require_fields(worker, ("worker", "cpu_seconds"))
     else:
         require_fields(record, ("merge_exit", "coverage_exit", "cov"))
-        if record.get("inputs") is not None and type(record.get("bytes")) is not int:
-            raise ValueError("expected integer bytes for the merged corpus")
+        for field in ("inputs", "bytes", "cov", "ft"):
+            value = record.get(field)
+            if value is None and field in ("cov", "ft"):
+                continue  # A failed coverage run may have no INITED line.
+            if type(value) is not int or value < 0:
+                raise ValueError(f"expected a nonnegative integer for {field}")
+        if (record["cov"] is None) != (record.get("ft") is None):
+            raise ValueError("coverage edges and features must come from the same INITED line")
     artifacts = record.get("artifacts", [])
     if not isinstance(artifacts, list):
         raise ValueError("expected an artifacts array")
