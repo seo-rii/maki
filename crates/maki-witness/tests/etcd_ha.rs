@@ -892,6 +892,34 @@ fn an_unanswered_transaction_is_retried_through_a_fresh_range_on_the_next_member
     assert_not_contacted(&second, "the member that committed it");
 }
 
+#[test]
+fn a_failed_range_after_a_lost_transaction_reports_the_uncertain_outcome() {
+    let credentials = Credentials::new();
+    let initial = CanonicalState::initial(IDENTITY).unwrap();
+    let (release, wait) = mpsc::channel();
+    let (address, requests, worker) = gateway(
+        &credentials,
+        vec![
+            Reply::Answer(range(&initial, 1)),
+            Reply::Answer(range(&initial, 1)),
+            Reply::Lost,
+            Reply::HoldBody(wait),
+        ],
+    );
+    let mut options = credentials.options(address);
+    options.timeout_ms = 1500;
+    let store = EtcdStore::open(options).unwrap();
+    let error = store.handle(Role::Writer, &claim()).unwrap_err();
+    release.send(()).unwrap();
+    assert_eq!(kinds(&requests, 4), ["range", "range", "txn", "range"]);
+    worker.join().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        error.to_string(),
+        "etcd range read deadline expired. The preceding transaction may have committed"
+    );
+}
+
 /// When no attempt's transaction is answered, the store gives up after two
 /// rounds over the members and two more attempts, alternating between them,
 /// and returns the uncertain outcome as an error, never as success, with

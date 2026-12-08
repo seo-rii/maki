@@ -362,7 +362,16 @@ impl EtcdStore {
         let mut uncertain = None;
         let mut retry_start = None;
         for attempt in 0..attempts {
-            let (current, endpoint) = self.load(deadline, retry_start)?;
+            let (current, endpoint) = self.load(deadline, retry_start).map_err(|error| {
+                if uncertain.is_some() {
+                    io::Error::new(
+                        error.kind(),
+                        format!("{error}. The preceding transaction may have committed"),
+                    )
+                } else {
+                    error
+                }
+            })?;
             let current = current.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key disappeared")
             })?;
