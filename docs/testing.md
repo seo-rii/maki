@@ -1169,7 +1169,12 @@ holds, and only files directly below
 `merged/corpus/`, none longer than the target's `-max_len`. It replaces
 `fuzz/corpus-min/<target>/` with those inputs, named by their SHA-1, less
 those equal to one of the target's seeds; as the merge read the kept corpus
-too, every kept input that still added coverage is among them. The
+too, every kept input that still added coverage is among them. The merge
+records a digest of its input corpus. If another campaign has updated the
+local corpus, `keep` requires every current input to be present in the
+archive. This also allows older archives without a digest to seed an empty
+corpus. To retain new discoveries from a divergent archive, merge its inputs
+with the current corpus first. The
 scheduled `fuzz` job, every later campaign and the default suite then read
 it ([Fuzzing](#fuzzing)). A `fuzz-corpus-*` artifact expires after 90 days:
 those of the 2026-11-27 campaigns (runs 45983119347 and 46062600943) on

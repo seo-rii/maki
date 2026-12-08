@@ -312,6 +312,17 @@ def kept_corpus(kept):
     return kept, inputs, size
 
 
+def corpus_hashes(directory):
+    """A content identity independent of input names and directory iteration order."""
+    if directory is None or not directory.exists():
+        return []
+    return sorted(bytes.fromhex(sha256(path)) for path in directory.rglob("*") if path.is_file())
+
+
+def corpus_digest(hashes):
+    return hashlib.sha256(b"".join(hashes)).hexdigest()
+
+
 def asan_environment():
     """The environment `cargo fuzz run` gives an AddressSanitizer target."""
     environment = dict(os.environ)
@@ -855,12 +866,17 @@ def merge(binary, target, seeds, shards, out, planned, temp=None, kept=None):
 def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, planned, limits,
                      environment, merge_temp, interrupted, kept=(None, 0, 0)):
     length = max_len(target)
-    kept_directory, kept_inputs, _ = kept
-    merged = run_group([str(binary), "-merge=1", *limits, f"-artifact_prefix={out / 'artifacts'}/",
-                        str(corpus), str(seeds),
-                        *([str(kept_directory)] if kept_directory is not None else []),
-                        *(str(source["path"]) for source in sources)],
-                       out / "merge.log", environment, interrupted)
+    kept_directory, _, _ = kept
+    with tempfile.TemporaryDirectory(dir=out, prefix=".merge-inputs-") as temporary:
+        snapshot = Path(temporary) / "kept" if kept_directory is not None else None
+        if snapshot is not None:
+            shutil.copytree(kept_directory, snapshot)
+        kept_hashes = corpus_hashes(snapshot)
+        merged = run_group([str(binary), "-merge=1", *limits, f"-artifact_prefix={out / 'artifacts'}/",
+                            str(corpus), str(seeds),
+                            *([str(snapshot)] if snapshot is not None else []),
+                            *(str(source["path"]) for source in sources)],
+                           out / "merge.log", environment, interrupted)
     measured = None
     (out / "coverage.log").write_bytes(b"")
     if not interrupted.is_set():
@@ -873,7 +889,8 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     inputs, size = files_in(corpus)
     seed_inputs, _ = files_in(Path(seeds), recursive=True)
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
-              "seeds": seed_inputs, "kept": kept_inputs, "planned_shards": planned,
+              "seeds": seed_inputs, "kept": len(kept_hashes), "kept_sha256": corpus_digest(kept_hashes),
+              "planned_shards": planned,
               "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes")}
                           for source in sources],
               "unmerged": unmerged,
@@ -978,6 +995,14 @@ def keep(archive, target, seeds=None, into=None):
                 shutil.rmtree(earlier)  # Publication completed before cleanup was interrupted.
             else:
                 earlier.rename(directory)
+        current = corpus_hashes(directory)
+        if current and record.get("kept_sha256") != corpus_digest(current):
+            # Historical merges have no base digest. They can replace a corpus
+            # when every existing input is preserved in their output.
+            surviving = {hashlib.sha256(data).digest() for data in inputs.values()}
+            if not set(current).issubset(surviving):
+                fail(f"{archive}: the merge did not use the current kept corpus of {target}; "
+                     "merge it with the current corpus before replacing it")
         if staged.exists():
             shutil.rmtree(staged)
         staged.mkdir()
