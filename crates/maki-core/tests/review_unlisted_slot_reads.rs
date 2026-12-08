@@ -8,9 +8,10 @@
 //! and the next allocation persist (an idle checkpoint does one) sets the
 //! bit from the slot's header and stores the map.
 
-use std::cell::RefCell;
-use std::io::{self, Write};
-use std::sync::{Arc, Once};
+#[path = "support/log_capture.rs"]
+mod log_capture;
+
+use std::sync::Arc;
 
 use maki_backing::{Backing, MemBacking};
 use maki_core::store::SlotStore;
@@ -19,6 +20,7 @@ use maki_format::ab::AbStore;
 use maki_format::allocation::AllocationMap;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 
+static LOG: log_capture::LogCapture = log_capture::LogCapture::new(tracing::Level::INFO);
 const CT: usize = 540;
 
 fn geometry() -> Geometry {
@@ -44,54 +46,10 @@ fn options() -> VolumeOptions {
     }
 }
 
-thread_local! {
-    static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
-}
-
-struct Lines;
-
-impl Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        CAPTURE.with_borrow_mut(|buffer| {
-            if let Some(buffer) = buffer {
-                buffer.extend_from_slice(bytes);
-            }
-        });
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Every fixture waits for installation before any thread can register a
-/// slot warning's callsite with a disabled subscriber.
-fn install_log_subscriber() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(|| Lines)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).unwrap();
-    });
-}
-
-/// Capture the INFO subscriber's output on this thread while `run` runs.
-fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
-    install_log_subscriber();
-    let previous = CAPTURE.replace(Some(Vec::new()));
-    let value = run();
-    let bytes = CAPTURE.replace(previous).unwrap();
-    (value, String::from_utf8(bytes).unwrap())
-}
-
 /// Unit 1 checkpointed into shard 0, then both allocation copies replaced
 /// by valid empty maps: the slot is listed by neither.
 fn unlisted_fixture() -> Arc<MemBacking> {
-    install_log_subscriber();
+    LOG.install();
     let backing = Arc::new(MemBacking::new());
     init::create_volume(backing.as_ref(), superblock()).unwrap();
     let mut volume = Volume::recover(backing.clone(), options()).unwrap();
@@ -122,7 +80,7 @@ fn a_sibling_threads_slot_warning_does_not_hide_the_logged_warning() {
         let store = SlotStore::open(backing as Arc<dyn Backing>, geometry()).unwrap();
         assert!(store.slot_sequence(1).unwrap().is_some());
     }
-    let ((), text) = logged(|| {
+    let ((), text) = LOG.capture(|| {
         std::thread::spawn(read_unlisted_slot).join().unwrap();
         read_unlisted_slot();
     });
@@ -137,7 +95,7 @@ fn a_served_unlisted_slot_is_logged_once_and_repaired_by_the_next_persist() {
     store.persist_allocations().unwrap();
     assert!(!store.has_pending_repairs());
 
-    let (sequences, text) = logged(|| {
+    let (sequences, text) = LOG.capture(|| {
         (0..3)
             .map(|_| store.slot_sequence(1).unwrap())
             .collect::<Vec<_>>()
@@ -163,7 +121,7 @@ fn an_idle_checkpoint_stores_the_map_a_served_unlisted_slot_repaired() {
     let backing = unlisted_fixture();
     // Recovery compares the covered journal record with the slot, which
     // reaches it through the same probe as a read: logged once in all.
-    let ((), text) = logged(|| {
+    let ((), text) = LOG.capture(|| {
         let mut volume = Volume::recover(backing.clone(), options()).unwrap();
         for _ in 0..3 {
             assert_eq!(volume.read_ct(1).unwrap().unwrap().1, vec![7; CT]);
@@ -181,7 +139,7 @@ fn an_idle_checkpoint_stores_the_map_a_served_unlisted_slot_repaired() {
     drop(store);
 
     // Once listed, reads take the allocated path and log nothing.
-    let (_, text) = logged(|| {
+    let (_, text) = LOG.capture(|| {
         let volume = Volume::recover(backing, options()).unwrap();
         volume.read_ct(1).unwrap()
     });
