@@ -136,11 +136,17 @@ const SNAPSHOT_LOCK: &str = "snapshot.lock";
 /// directory refuses another snapshot: the snapshot is taken again into an
 /// empty directory either way.
 pub fn write_snapshot_descriptor(directory: &Path, descriptor: &Descriptor) -> io::Result<()> {
+    write_snapshot_descriptor_to(&FileBacking::new(directory)?, descriptor)
+}
+
+pub(crate) fn write_snapshot_descriptor_to(
+    disk: &FileBacking,
+    descriptor: &Descriptor,
+) -> io::Result<()> {
     let bytes = serde_json::to_vec(descriptor).map_err(io::Error::other)?;
     if bytes.len() as u64 > SNAPSHOT_DESCRIPTOR_LIMIT {
         return Err(invalid_data("snapshot descriptor exceeds bound"));
     }
-    let disk = FileBacking::new(directory)?;
     let _lock = disk.try_lock(SNAPSHOT_LOCK)?;
     if disk.exists(SNAPSHOT_DESCRIPTOR)? {
         return Err(io::Error::new(

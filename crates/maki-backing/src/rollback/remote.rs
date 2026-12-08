@@ -1262,29 +1262,38 @@ impl RollbackBacking {
         };
         let _source_guard = OperationGuard::acquire(source_root.as_ref())?;
         let source = state.disk.open(ARENA, false)?;
-        write_snapshot(target, &descriptor, &state.committed, source.as_ref())?;
-        state.check()?;
+        with_snapshot_destination(&source_root, target, |disk| {
+            write_snapshot(disk, &descriptor, &state.committed, source.as_ref())?;
+            state.check()
+        })?;
         Ok(descriptor)
     }
 }
 
-/// Copy the generation `descriptor` names, `manifest`, from the `source`
-/// arena into the snapshot root `target`, which is created if it is missing
-/// and must otherwise be empty, into the namespace the descriptor names.
-/// Every page is authenticated against the manifest before it is written,
-/// and the copy is durable when this returns. The caller keeps every
-/// operation that changes the source's root out meanwhile, and checks that
-/// the authority still selects the generation once it returns.
-pub(super) fn write_snapshot(
+/// Pin and lock one backup directory through the authenticated copy, the
+/// final authority check and any descriptor publication. Resolve the requested
+/// name again only to confirm it still names the directory we wrote.
+pub(super) fn with_snapshot_destination(
+    source_root: &FileBacking,
     target: &Path,
+    write: impl FnOnce(&Arc<FileBacking>) -> io::Result<()>,
+) -> io::Result<()> {
+    let disk = Arc::new(source_root.snapshot_destination(target)?);
+    let _target_guard = OperationGuard::acquire(disk.as_ref())?;
+    let _enrollment = disk.try_lock(super::ENROLL_LOCK)?;
+    initialize_remote_root(disk.as_ref(), None)?;
+    write(&disk)?;
+    disk.verify_snapshot_destination(target)
+}
+
+/// Authenticate each committed page as it is copied and make the data and
+/// manifest durable before the caller checks the authority again.
+pub(super) fn write_snapshot(
+    disk: &Arc<FileBacking>,
     descriptor: &Descriptor,
     manifest: &Manifest,
     source: &dyn BackingFile,
 ) -> io::Result<()> {
-    let disk = remote_root(target, true)?;
-    let _target_guard = OperationGuard::acquire(disk.as_ref())?;
-    let _enrollment = disk.try_lock(super::ENROLL_LOCK)?;
-    initialize_remote_root(disk.as_ref(), None)?;
     disk.create_dir_all(&descriptor.namespace)?;
     disk.sync_dir("")?;
     let scope = scope(disk.clone(), &descriptor.namespace)?;

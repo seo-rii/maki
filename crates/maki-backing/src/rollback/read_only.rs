@@ -69,7 +69,11 @@ enum Freshness {
     Local(FileWitness),
     /// The remote authority, and its record when the view was opened, asked
     /// again only when the view's user asks ([`Backing::check_freshness`]).
-    Remote { rpc: Arc<dyn Rpc>, record: Record },
+    Remote {
+        rpc: Arc<dyn Rpc>,
+        record: Record,
+        root: Arc<FileBacking>,
+    },
     /// Nothing to ask: the view reads the authority's current generation for
     /// a writable open that has not claimed a writer yet
     /// ([`RollbackBacking::open_remote_checked`]). That open holds the root's
@@ -92,7 +96,7 @@ impl Freshness {
     fn verify_current(&self) -> io::Result<()> {
         match self {
             Self::Local(witness) => witness.verify_current(),
-            Self::Remote { rpc, record } => {
+            Self::Remote { rpc, record, .. } => {
                 if remote::inspect(rpc.as_ref())? != *record {
                     return Err(invalid(
                         "the remote authority changed after the backing was opened read-only",
@@ -306,6 +310,14 @@ impl ReadOnlyRollbackBacking {
     /// is reported only after the authority has been asked once more, and a
     /// record that changed meanwhile is reported instead.
     pub fn open_remote(root: &Path, rpc: Arc<dyn Rpc>) -> io::Result<Self> {
+        Self::open_remote_with_page_check(root, rpc, true)
+    }
+
+    fn open_remote_with_page_check(
+        root: &Path,
+        rpc: Arc<dyn Rpc>,
+        check_pages: bool,
+    ) -> io::Result<Self> {
         let disk = remote::backup_root(root, remote::RootDirectory::Backing)?;
         let operation = disk
             .try_lock_shared_existing(OPERATION_LOCK)
@@ -353,7 +365,9 @@ impl ReadOnlyRollbackBacking {
         let opened = (|| {
             let manifest = remote::holds_current(&disk, &record)?;
             let arena = open_arena(namespace.as_ref(), &manifest)?;
-            authenticate_pages(arena.as_ref(), &manifest)?;
+            if check_pages {
+                authenticate_pages(arena.as_ref(), &manifest)?;
+            }
             Ok((manifest, arena))
         })();
         let (manifest, arena) =
@@ -361,7 +375,11 @@ impl ReadOnlyRollbackBacking {
         Ok(Self::assemble(
             manifest,
             arena,
-            Freshness::Remote { rpc, record },
+            Freshness::Remote {
+                rpc,
+                record,
+                root: disk,
+            },
             vec![operation, writer],
         ))
     }
@@ -426,8 +444,26 @@ impl ReadOnlyRollbackBacking {
     /// once the copy is durable, so a record that changed meanwhile is
     /// never reported as the copy's source.
     pub fn snapshot_remote(&self, target: &Path) -> io::Result<Descriptor> {
-        let record = match &*self.view.witness.lock() {
-            Freshness::Remote { record, .. } => record.clone(),
+        self.copy_remote_snapshot(target, false)
+    }
+
+    /// Publish a complete offline snapshot, including its canonical descriptor.
+    /// Opening and copying share the source locks; payload pages are checked
+    /// in the copy pass and the descriptor is published only after the
+    /// complete copy and a final matching answer from the authority.
+    pub fn publish_remote_snapshot(
+        root: &Path,
+        rpc: Arc<dyn Rpc>,
+        target: &Path,
+    ) -> io::Result<Descriptor> {
+        RollbackBacking::check_snapshot_destination(target)?;
+        let backing = Self::open_remote_with_page_check(root, rpc, false)?;
+        backing.copy_remote_snapshot(target, true)
+    }
+
+    fn copy_remote_snapshot(&self, target: &Path, publish: bool) -> io::Result<Descriptor> {
+        let (record, root, rpc) = match &*self.view.witness.lock() {
+            Freshness::Remote { record, root, rpc } => (record.clone(), root.clone(), rpc.clone()),
             _ => return Err(input("snapshot requires remote witness backing")),
         };
         self.view.ask(true)?;
@@ -441,15 +477,23 @@ impl ReadOnlyRollbackBacking {
         }
         let descriptor = record
             .current
+            .as_ref()
             .ok_or_else(|| invalid("uninitialized remote backing"))?;
-        remote::write_snapshot(
-            target,
-            &descriptor,
-            &self.view.manifest,
-            self.view.arena.as_ref(),
-        )?;
-        self.view.ask(true)?;
-        Ok(descriptor)
+        remote::with_snapshot_destination(&root, target, |disk| {
+            remote::write_snapshot(
+                disk,
+                descriptor,
+                &self.view.manifest,
+                self.view.arena.as_ref(),
+            )
+            .map_err(|error| asked_again(rpc.as_ref(), &record, error))?;
+            self.view.ask(true)?;
+            if publish {
+                crate::remote_witness::write_snapshot_descriptor_to(disk, descriptor)?;
+            }
+            Ok(())
+        })?;
+        Ok(descriptor.clone())
     }
 }
 
