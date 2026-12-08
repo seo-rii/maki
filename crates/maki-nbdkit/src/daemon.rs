@@ -613,6 +613,9 @@ pub async fn build_provider(config: &VolumeConfig) -> Result<Arc<dyn CryptoProvi
 pub async fn build_provider_with_endpoints(
     config: &VolumeConfig,
 ) -> Result<(Arc<dyn CryptoProvider>, Option<Arc<EndpointSet>>), DaemonError> {
+    config
+        .crypto
+        .check_provider_policy(&config.crypto.provider)?;
     prepare_provider(config)
         .await?
         .verify(config, None, None, Arc::new(SystemClock::new()))
@@ -2113,6 +2116,9 @@ pub(crate) async fn attach_from_config_with_progress(
     recovery: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
     probing: Option<Arc<ProbeProgress>>,
 ) -> Result<Attached, DaemonError> {
+    config
+        .crypto
+        .check_provider_policy(&config.crypto.provider)?;
     // Process hardening first (SPEC 36-37): nothing secret exists yet.
     crate::security::apply(config)?;
     attach_hardened(config, recovery, probing, None).await

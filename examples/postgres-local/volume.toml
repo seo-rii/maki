@@ -21,6 +21,7 @@ shard_logical_size = "16GiB"
 
 [crypto]
 provider = "local-aes-gcm-siv"
+provider_policy = "local-aead"
 crypto_compatibility_id = "local-aes-gcm-siv-v1"
 
 availability_policy = "stall"

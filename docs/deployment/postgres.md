@@ -16,7 +16,7 @@ production approval is still pending. Treat this guide as the qualified
 
 | Rule | Where it is defined |
 |---|---|
-| Authenticated, context-bound encryption: `local-aes-gcm-siv`, or a remote provider declaring `integrity` and `context_binding` | [configuration](../configuration.md#providers) |
+| `crypto.provider_policy = "local-aead"` with `local-aes-gcm-siv`, or explicitly trust a remote contract as described below | [configuration](../configuration.md#providers) |
 | Secrets only as credential references, delivered with systemd `LoadCredential=` | [configuration](../configuration.md#credentials-and-secrets), SPEC §9 |
 | `security.require_secure_swap_policy = true`, core dumps off, locked secret buffers | [configuration](../configuration.md#security-settings) |
 | Hibernation disabled on the host (Maki does not check it) | [operations](../operations.md#hibernation) |
@@ -34,8 +34,10 @@ needs no network, and gives authenticated, context-bound ciphertext.
 
 Move to `remote-http` only when key custody must leave the host. Then start
 from [`packaging/examples/postgres-prod.toml`](../../packaging/examples/postgres-prod.toml),
-keep `integrity = "contractual"` and `context_binding = "contractual"`, and
-qualify the vendor endpoint with the
+keep `provider_policy = "local-aead-or-remote-contract"` and declare both
+`integrity = "contractual"` and `context_binding = "contractual"`. The remote
+service receives plaintext. Compare its key-handling and algorithm guarantees
+with your requirements and qualify the vendor endpoint using the
 [credential rotation](../key-rotation.md) procedures before production. No
 commercial endpoint has been qualified.
 

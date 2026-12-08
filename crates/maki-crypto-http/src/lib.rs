@@ -1660,6 +1660,10 @@ impl HttpCryptoProvider {
         endpoint_url: &str,
         keys: &dyn maki_crypto_local::keysource::KeySource,
     ) -> Result<Self, CryptoError> {
+        config
+            .crypto
+            .check_provider_policy("remote-http")
+            .map_err(|error| fatal(error.to_string()))?;
         let http = config
             .crypto
             .http

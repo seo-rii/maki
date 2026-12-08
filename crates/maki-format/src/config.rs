@@ -338,10 +338,22 @@ impl AvailabilityPolicy {
     }
 }
 
+/// Provider trust boundary selected by the volume's trusted configuration.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderPolicy {
+    #[default]
+    Unrestricted,
+    LocalAead,
+    LocalAeadOrRemoteContract,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CryptoSection {
     pub provider: String,
+    #[serde(default)]
+    pub provider_policy: ProviderPolicy,
     pub crypto_compatibility_id: String,
     /// Random bytes prepended to each logical crypto unit before encryption.
     /// Zero preserves the original provider contract and compatibility id.
@@ -373,6 +385,33 @@ pub struct CryptoSection {
 }
 
 impl CryptoSection {
+    /// Enforce admission against the provider being constructed. Local
+    /// guarantees come from the algorithm. Remote declarations are contracts,
+    /// including their legacy `verified` spelling, and require endpoint probes.
+    pub fn check_provider_policy(&self, provider: &str) -> Result<(), ConfigError> {
+        match self.provider_policy {
+            ProviderPolicy::Unrestricted => Ok(()),
+            _ if provider == "local-aes-gcm-siv" => Ok(()),
+            ProviderPolicy::LocalAead => Err(invalid(
+                "crypto.provider_policy = \"local-aead\" requires local-aes-gcm-siv",
+            )),
+            ProviderPolicy::LocalAeadOrRemoteContract => {
+                let declared = |level: &str| matches!(level, "contractual" | "verified");
+                if matches!(provider, "remote-http" | "remote-websocket" | "remote-grpc")
+                    && declared(&self.capabilities.integrity)
+                    && declared(&self.capabilities.context_binding)
+                {
+                    Ok(())
+                } else {
+                    Err(invalid(
+                        "crypto.provider_policy = \"local-aead-or-remote-contract\" requires \
+                         local-aes-gcm-siv or a remote provider declaring both integrity and context_binding",
+                    ))
+                }
+            }
+        }
+    }
+
     /// The deadline a provider call is given: none under `stall`,
     /// `max_operation_time` under `bounded-error`, which requires it. A
     /// configuration that was never validated is refused here as validation
@@ -1524,6 +1563,7 @@ impl VolumeConfig {
                 self.crypto.provider
             )));
         }
+        self.crypto.check_provider_policy(&self.crypto.provider)?;
         self.validate_backing(host)?;
         if self.crypto.random_prefix_bytes != 0
             && (!(16..=256).contains(&self.crypto.random_prefix_bytes)
