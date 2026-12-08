@@ -323,6 +323,19 @@ def corpus_digest(hashes):
     return hashlib.sha256(b"".join(hashes)).hexdigest()
 
 
+def shard_corpus(directory, interrupted):
+    """Count and fingerprint the flat corpus a shard produced or the merge received."""
+    hashes = []
+    size = 0
+    for path in directory.iterdir():
+        if interrupted.is_set():
+            return None
+        if path.is_file():
+            hashes.append(bytes.fromhex(sha256(path)))
+            size += path.stat().st_size
+    return {"inputs": len(hashes), "bytes": size, "sha256": corpus_digest(sorted(hashes))}
+
+
 def asan_environment():
     """The environment `cargo fuzz run` gives an AddressSanitizer target."""
     environment = dict(os.environ)
@@ -568,7 +581,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
         everything = list(shard_temp.rglob("*"))
         left = sorted(str(path.relative_to(shard_temp)) for path in everything
                       if len(path.relative_to(shard_temp).parts) <= 2)
-        inputs, size = files_in(corpus)
+        evidence = shard_corpus(corpus, interrupted)
         record = {"target": target, "shard": shard, "cpu_seconds": cpu_seconds,
                   "wall_seconds": wall_seconds, "max_len": length,
                   "temporary_directory": str(shard_temp), "left_in_temporary_directory": left,
@@ -579,7 +592,7 @@ def run(binary, target, shard, cpu_seconds, wall_seconds, workers, seeds, out,
                   "binary_sha256": sha256(executable),
                   "seeds": {"inputs": seed_inputs, "bytes": seed_bytes},
                   "kept": {"inputs": kept_inputs, "bytes": kept_bytes},
-                  "corpus": {"inputs": inputs, "bytes": size}, "artifacts": found,
+                  "corpus": evidence, "artifacts": found,
                   "interrupted": interrupted.is_set(),
                   "workers": list(workers_records.values()), "host": host()}
         record["failures"] = shard_failures(record, cpu_seconds)
@@ -803,9 +816,10 @@ def shard_corpora(shards, target, planned, interrupted=None, receipts=None):
         if why is None and not corpus.is_dir():
             why = f"{artifact}/{SHARD_ARCHIVE} holds no shard/corpus"
         if why is None:
-            # 2.4 s for 405,750 inputs here, within the 10 s an interrupt
-            # leaves.
-            inputs, size = files_in(corpus)
+            evidence = shard_corpus(corpus, interrupted)
+            if evidence is None:
+                why = "the merge was interrupted while checking the corpus"
+        if why is None:
             if archive.exists():
                 # Keep a receipt so a failed launch can retry from this
                 # extraction while still freeing each large archive promptly.
@@ -813,8 +827,7 @@ def shard_corpora(shards, target, planned, interrupted=None, receipts=None):
                     receipts.mkdir(exist_ok=True)
                     receipt.write_text(str(directory.resolve()))
                 archive.unlink()
-            sources.append({"shard": shard, "artifact": artifact, "path": corpus,
-                            "inputs": inputs, "bytes": size})
+            sources.append({"shard": shard, "artifact": artifact, "path": corpus, **evidence})
         else:
             unmerged.append({"shard": shard, "artifact": artifact, "why": why})
     return sources, unmerged
@@ -891,7 +904,7 @@ def merge_and_record(binary, target, seeds, out, corpus, sources, unmerged, plan
     record = {"target": target, "max_len": length, "binary_sha256": sha256(binary),
               "seeds": seed_inputs, "kept": len(kept_hashes), "kept_sha256": corpus_digest(kept_hashes),
               "planned_shards": planned,
-              "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes")}
+              "sources": [{key: source[key] for key in ("shard", "artifact", "inputs", "bytes", "sha256")}
                           for source in sources],
               "unmerged": unmerged,
               "merge_exit": merged, "attempts": attempts,
@@ -1056,10 +1069,7 @@ def counted(inputs, size):
 
 
 def corpus_mismatches(result, records):
-    """Each merged source whose inputs and bytes are not those its shard's
-    record (in `records`, by shard) counted: both are files_in of the same
-    corpus, in the fuzz job once its processes ended and in the merge once
-    it unpacked the archive."""
+    """Compare a merged source with the independent receipt saved by its shard."""
     reasons = []
     for source in result.get("sources") or []:
         record = records.get(source["shard"]) if numbered(source) else None
@@ -1073,6 +1083,11 @@ def corpus_mismatches(result, records):
                       else f"counted {counted(*recorded)}")
             reasons.append(f"the merge's corpus of shard {source['shard']} held {counted(*held)}, "
                            f"its record {theirs}")
+            continue
+        digest = corpus.get("sha256")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or source.get("sha256") != digest):
+            reasons.append(f"the merge's corpus of shard {source['shard']} has no matching SHA-256 digest")
     return reasons
 
 

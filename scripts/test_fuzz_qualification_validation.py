@@ -244,6 +244,11 @@ class Fixture(unittest.TestCase):
 
 
 
+def corpus_digest(*inputs):
+    hashes = sorted(hashlib.sha256(data).digest() for data in inputs)
+    return hashlib.sha256(b"".join(hashes)).hexdigest()
+
+
 class Plan(unittest.TestCase):
     def test_a_targets_cpu_hours_are_split_into_equal_shares_of_equal_shards(self):
         plan = campaign().plan("all", "24", "5", "16")
@@ -584,6 +589,8 @@ class Run(Fixture):
                          ("witness_etcd", 2, 0.001, 30, 270000))
         self.assertEqual(record["seeds"], {"inputs": 2, "bytes": 12})
         self.assertEqual(record["corpus"]["inputs"], 3)
+        self.assertEqual(record["corpus"]["sha256"],
+                         corpus_digest(*(path.read_bytes() for path in (out / "corpus").iterdir())))
         self.assertEqual(len(record["binary_sha256"]), 64)
         self.assertEqual(sorted(worker["worker"] for worker in record["workers"]), [1, 2, 3])
         for worker in record["workers"]:
@@ -1008,8 +1015,10 @@ class Merge(Fixture):
         self.assertFalse(Path(merge["temp"]).exists())
         self.assertEqual(record["planned_shards"], 2)
         self.assertEqual(record["sources"], [
-            {"shard": 1, "artifact": "fuzz-shard-witness_etcd-1", "inputs": 2, "bytes": 6},
-            {"shard": 2, "artifact": "fuzz-shard-witness_etcd-2", "inputs": 2, "bytes": 8}])
+            {"shard": 1, "artifact": "fuzz-shard-witness_etcd-1", "inputs": 2, "bytes": 6,
+             "sha256": corpus_digest(b"one", b"two")},
+            {"shard": 2, "artifact": "fuzz-shard-witness_etcd-2", "inputs": 2, "bytes": 8,
+             "sha256": corpus_digest(b"two", b"three")}])
         self.assertEqual(record["unmerged"], [])
         # An archive it unpacked is removed: on the runner's disk, a shard of
         # 405,750 inputs takes 657 MB packed and 1.69 GB unpacked.
@@ -1089,7 +1098,7 @@ class Merge(Fixture):
         merge, _ = self.calls_made()[-2:]
         self.assertEqual(merge["arguments"][-2:], [str(self.seeds), str(self.unpacked(1))])
         self.assertEqual(record["sources"], [{"shard": 1, "artifact": "fuzz-shard-witness_etcd-1",
-                                              "inputs": 1, "bytes": 3}])
+                                              "inputs": 1, "bytes": 3, "sha256": corpus_digest(b"one")}])
         self.assertEqual([entry["shard"] for entry in record["unmerged"]], [2, 3, 4, 5, 6, 7, 8])
         # The archive of shard 1 was unpacked and removed; those it did not
         # unpack are kept, to be looked at.
@@ -1376,14 +1385,15 @@ class Merge(Fixture):
         digest = self.campaign.sha256(self.binary)
         (self.root / "build").mkdir()
         (self.root / "build" / "SHA256SUMS").write_text(f"{digest}  witness_etcd\n")
-        def recorded(shard, inputs, size):
+        def recorded(shard, inputs, size, contents=()):
             directory = self.root / "stats" / f"fuzz-stats-witness_etcd-{shard}"
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "shard.json").write_text(json.dumps({
                 "target": "witness_etcd", "shard": shard, "binary_sha256": digest,
                 "max_len": self.campaign.max_len("witness_etcd"), "seeds": {"inputs": 1, "bytes": 3},
                 "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
-                "artifacts": [], "corpus": {"inputs": inputs, "bytes": size},
+                "artifacts": [], "corpus": {"inputs": inputs, "bytes": size,
+                                            "sha256": corpus_digest(*contents)},
                 "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                              "cpu_seconds": plan["cpu_seconds"], "wall_seconds": 3,
                              "executions": 1000, "error": None, "rounds_run": 1,
@@ -1391,8 +1401,8 @@ class Merge(Fixture):
                                          "executions": 1000}]}
                             for worker in range(1, 5)]}))
 
-        recorded(1, 2, 6)
-        recorded(2, 1, 5)
+        recorded(1, 2, 6, [b"one", b"two"])
+        recorded(2, 1, 5, [b"three"])
         self.shard(1, b"one", b"two")
         coverage = self.root / "coverage"
 
@@ -1408,6 +1418,10 @@ class Merge(Fixture):
             "the merge had no corpus of shard 2 (no fuzz-shard-witness_etcd-2/shard.tar)"]))
         self.shard(2, b"three")
         self.assertEqual(verdict(), (True, []))
+        recorded(2, 1, 5, [b"THREE"])
+        qualified, reasons = verdict()
+        self.assertFalse(qualified)
+        self.assertTrue(any("SHA-256" in reason for reason in reasons), reasons)
         # The review's probe: shard 2's record counted 143,835 inputs, and
         # its archive's corpus is empty.
         shutil.rmtree(self.root / "shards" / "fuzz-shard-witness_etcd-2")
@@ -1761,7 +1775,7 @@ class StepCancellation(Fixture):
         self.assertTrue(record["interrupted"])
         self.assertEqual(record["failures"][0], "the merge was interrupted")
         self.assertEqual(record["sources"], [{"shard": 1, "artifact": f"fuzz-shard-{self.target}-1",
-                                              "inputs": 1, "bytes": 5}])
+                                              "inputs": 1, "bytes": 5, "sha256": corpus_digest(b"input")}])
 
 class Summary(unittest.TestCase):
     DIGEST = "ab" * 32
@@ -1786,7 +1800,7 @@ class Summary(unittest.TestCase):
         cpu = self.plan["cpu_seconds"] * 1.0 if cpu is None else cpu
         record = {"target": target, "shard": shard, "binary_sha256": self.DIGEST,
                   "cpu_seconds": self.plan["cpu_seconds"], "wall_seconds": self.plan["wall_seconds"],
-                  "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000},
+                  "max_len": campaign().max_len(target), "artifacts": [], "host": {"vcpus": 4}, "corpus": {"inputs": 20, "bytes": 2000, "sha256": self.DIGEST},
                   "seeds": {"inputs": 1, "bytes": 3},
                   "workers": [{"worker": worker, "exit": 0, "signal": None, "stopped": False,
                                "cpu_seconds": cpu, "wall_seconds": cpu + 1, "executions": 1000,
@@ -1806,7 +1820,7 @@ class Summary(unittest.TestCase):
                   "seeds": 30, "error": None, "attempts": 1, "artifacts": [],
                   "planned_shards": self.plan["shards"],
                   "sources": [{"shard": shard, "artifact": f"fuzz-shard-{target}-{shard}", "inputs": 20,
-                               "bytes": 2000} for shard in range(1, self.plan["shards"] + 1)],
+                               "bytes": 2000, "sha256": self.DIGEST} for shard in range(1, self.plan["shards"] + 1)],
                   "unmerged": []}
         record.update(changes)
         directory = self.root / "coverage" / f"fuzz-coverage-{target}"
@@ -2011,7 +2025,7 @@ class Summary(unittest.TestCase):
             self.coverage(target)
         self.assertEqual(self.verdicts(), {"format_decoders": [], "witness_etcd": []})
         self.coverage("witness_etcd", sources=[
-            {"shard": shard, "artifact": f"fuzz-shard-witness_etcd-{shard}", "inputs": 20, "bytes": 2000}
+            {"shard": shard, "artifact": f"fuzz-shard-witness_etcd-{shard}", "inputs": 20, "bytes": 2000, "sha256": self.DIGEST}
             for shard in (1, 3)],
             unmerged=[{"shard": 2, "artifact": "fuzz-shard-witness_etcd-2",
                        "why": "no fuzz-shard-witness_etcd-2/shard.tar"}])
@@ -2040,7 +2054,7 @@ class Summary(unittest.TestCase):
         # The review's probe: the shard's record counted 143,835 inputs, and
         # the merge had an empty corpus of it. The merge counts its sources
         # as `run` counts the shard's corpus (files_in), on the same files.
-        counted = {"inputs": 143835, "bytes": 519875759}
+        counted = {"inputs": 143835, "bytes": 519875759, "sha256": self.DIGEST}
         self.shard("witness_etcd", 1, corpus=counted)
         recorded = "its record counted 143,835 inputs of 519,875,759 bytes"
         for case, inputs, size, held in (("empty", 0, 0, "0 inputs of 0 bytes"),
@@ -2117,6 +2131,16 @@ class Summary(unittest.TestCase):
                       self.verdicts()["witness_etcd"])
         self.coverage("witness_etcd", binary_sha256="cd" * 32)
         self.assertEqual(self.verdicts()["witness_etcd"], ["a binary that is not the build job's"])
+
+    def test_missing_or_invalid_corpus_digests_do_not_qualify_matching_counts(self):
+        for digest in (None, "", "invalid"):
+            with self.subTest(digest=digest):
+                evidence = {"inputs": 20, "bytes": 2000}
+                if digest is not None:
+                    evidence["sha256"] = digest
+                self.shard("witness_etcd", 1, corpus=evidence)
+                self.coverage("witness_etcd", sources=[{"shard": 1, **evidence}])
+                self.assertTrue(any("SHA-256" in reason for reason in self.verdicts()["witness_etcd"]))
 
     def test_invalid_worker_measurements_preserve_the_other_target_report(self):
         path = self.root / "stats/fuzz-stats-witness_etcd-1/shard.json"
