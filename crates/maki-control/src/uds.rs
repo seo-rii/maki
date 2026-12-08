@@ -38,6 +38,16 @@ impl ControlListener {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Called under the directory lock so another publisher cannot replace
+    /// the inode between the identity check and unlink.
+    fn remove_owned_socket(&self, unlink: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(&self.path)?;
+        if metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == self.identity {
+            unlink(&self.path)?;
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for ControlListener {
@@ -60,20 +70,15 @@ impl Drop for ControlListener {
         // listener before it releases the volume, and anyone who can open
         // the directory can hold its lock. A drop that gives up leaves its
         // socket, which the next bind reclaims as a dead one.
-        match lock_socket_directory(&self.path, Instant::now() + self.lock_timeout) {
-            Ok(_directory) => {
-                if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
-                    if metadata.file_type().is_socket()
-                        && (metadata.dev(), metadata.ino()) == self.identity
-                    {
-                        let _ = std::fs::remove_file(&self.path);
-                    }
-                }
+        let cleanup = lock_socket_directory(&self.path, Instant::now() + self.lock_timeout)
+            .and_then(|_directory| self.remove_owned_socket(|path| std::fs::remove_file(path)));
+        if let Err(error) = cleanup {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "control socket {} left in place: {error}",
+                    self.path.display()
+                );
             }
-            Err(error) => tracing::warn!(
-                "control socket {} left in place: {error}",
-                self.path.display()
-            ),
         }
     }
 }
