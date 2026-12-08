@@ -2520,6 +2520,7 @@ class FuzzQualificationWorkflow(unittest.TestCase):
             shutil.copy(CAMPAIGN, root / "scripts" / "fuzz_campaign.py")
             temp = root / "temp"
             digest = "ab" * 32
+            corpus = {"inputs": 4, "bytes": 400, "sha256": "cd" * 32}
             revision = "f" * 40
             (temp / "build").mkdir(parents=True)
             (temp / "build" / "versions.txt").write_text(f"revision {revision}\n")
@@ -2531,15 +2532,14 @@ class FuzzQualificationWorkflow(unittest.TestCase):
                 "max_len": plan["matrix"][0]["max_len"],
                 "artifacts": [], "coverage_exit": 0, "cov": 169, "ft": 300, "inputs": 9, "bytes": 900,
                 "seeds": 7, "planned_shards": 1, "unmerged": [],
-                "sources": [{"shard": 1, "artifact": "fuzz-shard-journal_scan-1", "inputs": 4,
-                             "bytes": 400}]}))
+                "sources": [{"shard": 1, "artifact": "fuzz-shard-journal_scan-1", **corpus}]}))
             step_summary = temp / "step-summary.md"
             for cpu, status in ((plan["cpu_seconds"], 0), (0.5, 1)):
                 with self.subTest(cpu=cpu):
                     (temp / "stats" / "fuzz-stats-journal_scan-1" / "shard.json").write_text(json.dumps({
                         "target": "journal_scan", "shard": 1, "binary_sha256": digest, "artifacts": [],
                         "max_len": plan["matrix"][0]["max_len"],
-                        "corpus": {"inputs": 4, "bytes": 400}, "seeds": {"inputs": 1, "bytes": 3},
+                        "corpus": corpus, "seeds": {"inputs": 1, "bytes": 3},
                         "cpu_seconds": plan["cpu_seconds"], "wall_seconds": plan["wall_seconds"],
                         "workers": [{"worker": worker, "exit": 0, "stopped": False, "cpu_seconds": cpu,
                                      "wall_seconds": cpu, "executions": 10, "rounds_run": 1,
