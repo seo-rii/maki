@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::{storage_task, Engine, EngineInner, EngineState};
+use super::{storage_task, Engine, EngineInner, EngineState, FreeSpaceSample};
 use crate::error::CoreError;
 use crate::volume::Volume;
 
@@ -319,18 +319,18 @@ impl Engine {
             .as_ref()
             .map(|c| c.stats())
             .unwrap_or_default();
-        let backing_free_bytes = match self.inner.cached_free_bytes(FREE_SPACE_CACHE_TTL) {
-            Some(value) => value,
+        let free_space = match self.inner.cached_free_space(FREE_SPACE_CACHE_TTL) {
+            Some(sample) => Some(sample),
             None => {
                 let inner = self.inner.clone();
-                storage_task(move || inner.backing_free_bytes(FREE_SPACE_CACHE_TTL))
+                storage_task(move || inner.sample_free_space(FREE_SPACE_CACHE_TTL))
                     .await
-                    .unwrap_or(None)
+                    .ok()
             }
         };
         let volume = self.inner.volume.read().await;
         let snapshot = VolumeSnapshot::new(&volume, self.state(), self.inner.clock.now());
-        self.stats_from_snapshot(&snapshot, cache, backing_free_bytes)
+        self.stats_from_snapshot(&snapshot, cache, free_space)
     }
 
     /// Sample admission and storage occupancy without collecting latency histograms.
@@ -379,17 +379,16 @@ impl Engine {
             .as_ref()
             .map(|cache| cache.try_stats())
             .unwrap_or(Some(maki_cache::CacheStats::default()));
-        let free_space = *self.inner.observed_free_space.lock();
+        let free_space = self.inner.observed_free_space.lock().clone();
+        let backing_space_age = free_space
+            .as_ref()
+            .map(|sample| now.saturating_sub(sample.at));
         MonitoringSnapshot {
-            stats: self.stats_from_snapshot(
-                &volume,
-                cache.unwrap_or_default(),
-                free_space.and_then(|(bytes, _)| bytes),
-            ),
+            stats: self.stats_from_snapshot(&volume, cache.unwrap_or_default(), free_space),
             volume_busy,
             volume_snapshot_age: now.saturating_sub(volume.at),
             cache,
-            backing_space_age: free_space.map(|(_, at)| now.saturating_sub(at)),
+            backing_space_age,
         }
     }
 
@@ -397,8 +396,13 @@ impl Engine {
         &self,
         volume: &VolumeSnapshot,
         cache: maki_cache::CacheStats,
-        backing_free_bytes: Option<u64>,
+        free_space: Option<FreeSpaceSample>,
     ) -> EngineStats {
+        let (backing_free_bytes, backing_free_space_error) = match free_space.map(|s| s.result) {
+            Some(Ok(bytes)) => (bytes, None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        };
         let resources =
             self.resource_usage_from(volume.overlay_bytes, volume.journal_pending_bytes);
         let refusals = &self.inner.refusals;
@@ -441,7 +445,7 @@ impl Engine {
             backing_free_bytes,
             checkpoints_total: self.inner.checkpoints_total.load(Ordering::Relaxed),
             checkpoint_failures_total: self.inner.checkpoint_failures_total.load(Ordering::Relaxed),
-            backing_free_space_error: self.inner.free_space_error.lock().clone(),
+            backing_free_space_error,
             write_refusals_reserve_total: refusals.reserve.load(Ordering::Relaxed),
             write_refusals_space_unknown_total: refusals.space_unknown.load(Ordering::Relaxed),
             write_refusals_journal_limit_total: refusals.journal_limit.load(Ordering::Relaxed),

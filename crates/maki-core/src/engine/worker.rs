@@ -292,7 +292,7 @@ impl EngineInner {
         };
         let low_space = if query_space {
             let inner = self.clone();
-            storage_task(move || inner.backing_free_bytes(Duration::ZERO))
+            storage_task(move || inner.fresh_free_bytes().ok().flatten())
                 .await
                 .ok()
                 .flatten()
