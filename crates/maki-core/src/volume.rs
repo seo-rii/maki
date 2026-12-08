@@ -1323,8 +1323,10 @@ mod discard_tests {
 #[cfg(test)]
 mod reservation_barrier_tests {
     use super::{CompletedCheckpoint, Volume, VolumeOptions};
+    use maki_backing::{Backing, MemBacking};
     use maki_format::{geometry::Geometry, init, superblock::Superblock};
     use maki_test_support::crash_backing::FaultOp;
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
     use maki_test_support::CrashableBacking;
     use std::io;
     use std::sync::Arc;
@@ -1384,6 +1386,11 @@ mod reservation_barrier_tests {
 
     fn reservation_block(discard: bool) -> (Arc<CrashableBacking>, Volume) {
         let backing = Arc::new(CrashableBacking::new());
+        let volume = reservation_volume(backing.process(), discard);
+        (backing, volume)
+    }
+
+    fn reservation_volume(backing: Arc<dyn Backing>, discard: bool) -> Volume {
         let superblock = Superblock {
             generation: 0,
             volume_uuid: uuid::Uuid::from_u128(0xf0903),
@@ -1399,8 +1406,7 @@ mod reservation_barrier_tests {
         } else {
             init::create_volume(backing.as_ref(), superblock).unwrap();
         }
-        let volume = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
-        (backing, volume)
+        Volume::recover(backing, VolumeOptions::default()).unwrap()
     }
 
     /// A first-touch reservation of unit 1 whose shard sync fails, as a
@@ -1433,6 +1439,27 @@ mod reservation_barrier_tests {
             recovered.read_ct(8).unwrap().unwrap(),
             (sequence, vec![0x52; 520])
         );
+    }
+
+    #[test]
+    fn a_shared_sync_domain_retains_the_journal_after_a_failure_on_another_shard() {
+        let backing = Arc::new(InterceptBacking::<MemBacking>::default());
+        let mut volume = reservation_volume(backing.clone(), false);
+        volume.write_ct(0, &[0x41; 520], true).unwrap();
+        volume.checkpoint().unwrap();
+        let sequence = volume.write_ct(8, &[0x52; 520], true).unwrap();
+        let completed = volume.prepare_checkpoint().unwrap().execute().unwrap();
+        backing.set_file_hook(Some(Arc::new(|op| match op {
+            FileOp::SyncAll { path } if path.ends_with(".dat") => {
+                Err(io::Error::other("shared sync failed"))
+            }
+            _ => Ok(()),
+        })));
+        assert!(volume.write_ct(1, &[0x97; 520], false).is_err());
+        backing.set_file_hook(None);
+        assert!(volume.finish_checkpoint(completed, true).is_err());
+        assert!(volume.checkpoint_sequence() < sequence);
+        assert_eq!(volume.checkpoint().unwrap(), sequence);
     }
 
     #[test]

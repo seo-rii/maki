@@ -239,6 +239,9 @@ impl CheckpointSlotPlan {
 }
 
 pub struct SlotStore {
+    /// Used by every shard unless the backing guarantees independent file
+    /// syncs. A failed sync on a shared arena may discard another shard's writes.
+    shared_reservation_failures: Option<Arc<AtomicU64>>,
     backing: Arc<dyn Backing>,
     geometry: Geometry,
     catalog: ShardCatalog,
@@ -716,6 +719,8 @@ impl SlotStore {
         }
         progress();
 
+        let shared_reservation_failures =
+            (!backing.has_independent_file_syncs()).then(Arc::<AtomicU64>::default);
         let mut shards = BTreeMap::new();
         let mut repaired_units = 0u64;
         let mut damaged_units = 0u64;
@@ -873,7 +878,7 @@ impl SlotStore {
                 Some(ShortFile::Truncated)
             };
             let mut shard = Shard {
-                reservation_failures: Arc::default(),
+                reservation_failures: shared_reservation_failures.clone().unwrap_or_default(),
                 alloc,
                 reserved: AllocationMap::new(geometry.units_per_shard()),
                 alloc_ab,
@@ -933,6 +938,7 @@ impl SlotStore {
         }
 
         Ok(Self {
+            shared_reservation_failures,
             backing,
             geometry,
             catalog,
@@ -1431,7 +1437,7 @@ impl SlotStore {
         self.shards.insert(
             shard_idx,
             Shard {
-                reservation_failures: Arc::default(),
+                reservation_failures: self.shared_reservation_failures.clone().unwrap_or_default(),
                 alloc,
                 reserved: AllocationMap::new(self.geometry.units_per_shard()),
                 alloc_ab,

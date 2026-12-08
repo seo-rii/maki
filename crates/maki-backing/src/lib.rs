@@ -258,6 +258,14 @@ pub enum WitnessAnswer {
 
 /// A confined storage namespace for one volume.
 pub trait Backing: Send + Sync + 'static {
+    /// Whether syncing one data file can lose dirty writes only in that
+    /// file. Return true only when distinct shard names have independent
+    /// writeback domains. Backings with a shared arena or unknown writeback
+    /// behavior keep the default, so a failed sync protects every shard.
+    fn has_independent_file_syncs(&self) -> bool {
+        false
+    }
+
     /// Validate the independent freshness authority, if this backing has one.
     /// Callers serving cached data must also check this session guard.
     fn check_freshness(&self) -> io::Result<()> {

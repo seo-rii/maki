@@ -184,6 +184,10 @@ impl BackingFile for InterceptFile {
 }
 
 impl<B: Backing> Backing for InterceptBacking<B> {
+    fn has_independent_file_syncs(&self) -> bool {
+        self.inner.has_independent_file_syncs()
+    }
+
     fn check_freshness(&self) -> io::Result<()> {
         self.inner.check_freshness()
     }
@@ -330,6 +334,11 @@ mod tests {
     }
 
     impl Backing for Recording {
+        fn has_independent_file_syncs(&self) -> bool {
+            self.0.lock().push("has_independent_file_syncs");
+            true
+        }
+
         fn check_freshness(&self) -> io::Result<()> {
             self.0.lock().push("check_freshness");
             Err(odd())
@@ -417,6 +426,7 @@ mod tests {
 
         assert!(backing.check_freshness().is_err());
         assert!(!backing.has_freshness_authority());
+        assert!(backing.has_independent_file_syncs());
         assert!(backing.release_writer().is_err());
         assert_eq!(backing.session_stopped().as_deref(), Some("stopped"));
         assert!(matches!(
@@ -457,6 +467,7 @@ mod tests {
             [
                 "check_freshness",
                 "has_freshness_authority",
+                "has_independent_file_syncs",
                 "release_writer",
                 "session_stopped",
                 "ask_witness_again",
