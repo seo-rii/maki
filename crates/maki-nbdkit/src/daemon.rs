@@ -143,7 +143,7 @@ pub fn remote_witness_client(
 
 /// Open the configured backing for writing. A plain root that is missing is
 /// created, as `volume create` needs: an existing volume is opened through
-/// [`build_backing_to_attach`] or [`build_backing_to_read`], which never
+/// `build_backing_to_attach` or [`build_backing_to_read`], which never
 /// create one.
 pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
     open_backing(config, false)
@@ -568,7 +568,7 @@ pub fn volume_layout_present(config: &VolumeConfig) -> Result<bool, DaemonError>
 
 /// Build the configured crypto provider. A remote provider's endpoints are
 /// probed against the volume, which is recovered for them and compared with
-/// the configuration ([`configuration_mismatches`]) before any probe; a local
+/// the configuration (`configuration_mismatches`) before any probe; a local
 /// provider is only built, and attach compares the configuration before it
 /// builds one.
 ///
@@ -1760,7 +1760,7 @@ pub fn engine_options(config: &VolumeConfig) -> EngineOptions {
 /// configuration at the first one, before it loads any provider credential
 /// or builds a provider transport, and
 /// `maki check` reports every one: both go through
-/// [`configuration_mismatches`], so the check cannot pass a configuration
+/// `configuration_mismatches`, so the check cannot pass a configuration
 /// that attach refuses for its identity or geometry. The values are sizes,
 /// provider names, credential names and compatibility ids, which the
 /// configuration and the superblock hold in plain text; never key material.

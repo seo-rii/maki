@@ -1054,6 +1054,7 @@ class RunLimits(unittest.TestCase):
 
     HOST_JOBS = ("pr", "latest-stable")
     SHIPPED_CLIPPY = "shipped feature set clippy (release)"
+    RUSTDOC = "documentation builds without warnings (Linux)"
 
     def test_a_newer_push_to_a_pull_request_cancels_its_older_run_only(self):
         workflow = WORKFLOW.read_text()
@@ -1134,6 +1135,15 @@ class RunLimits(unittest.TestCase):
                 self.assertEqual(len(packages), 2 * len(shipped))
                 self.assertNotIn("fuzz", run)
 
+    def test_the_baseline_job_builds_the_documentation_without_warnings(self):
+        # rustdoc reports a broken or private intra-doc link and an unclosed
+        # HTML tag only as warnings, which `cargo doc` prints and exits 0
+        # on; nothing else in CI builds the documentation.
+        step = dict(fixtures.steps(jobs()["pr"]))[self.RUSTDOC]
+        self.assertEqual(step_condition(step), NOT_CANCELLED_LINUX)
+        self.assertIn("        env:\n          RUSTDOCFLAGS: -D warnings\n", step)
+        self.assertIn("        run: cargo doc --workspace --no-deps --locked\n", step)
+
 
 # Every step of every ci.yml job, in order, with its `if:` exactly (None: it
 # runs unless a step before it failed). A step's condition is part of the
@@ -1165,6 +1175,7 @@ STEP_CONDITIONS = {
         ("fmt (Linux)", LINUX),
         ("clippy", NOT_CANCELLED),
         ("shipped feature set clippy (release)", NOT_CANCELLED),
+        ("documentation builds without warnings (Linux)", NOT_CANCELLED_LINUX),
         ("native NBD test tools (Linux)", NOT_CANCELLED_LINUX),
         ("actions/setup-python", NOT_CANCELLED),
         ("workspace tests", NOT_CANCELLED),

@@ -228,7 +228,7 @@ fn run_command(step: &PlannedStep, mut command: std::process::Command) -> Result
 }
 
 /// Run `program` with `arguments` as the helper runs its own commands: in
-/// the clean environment of [`command::controlled`], in a process group of
+/// the clean environment of `command::controlled`, in a process group of
 /// its own that is ended with it, within `timeout` (output included) and
 /// with output bounded as a probe's. Returns what it wrote to stdout. A
 /// command that does not succeed fails as `step` with the end of its stderr;
@@ -2639,7 +2639,7 @@ pub fn recover(plan: &Plan) -> Result<(), ExecError> {
 
 /// Converge trusted storage state, deciding under the attach lock: the
 /// detach path lets go of it only for its wait after the disconnect and
-/// takes it again before it acts ([`Turn`]).
+/// takes it again before it acts (`Turn`).
 ///
 /// An absent record is already clean. A record whose backend still has the
 /// recorded connection identity follows the regular detach path; an absent

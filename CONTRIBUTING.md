@@ -11,6 +11,7 @@ cargo build --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --locked --release -p maki -p maki-attach -p maki-check -p maki-nbdkit -p maki-witness-cli -- -D warnings   # shipped features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked   # documentation
 python3 -B scripts/run_cargo_tests.py --workspace --locked
 cargo test --workspace --release --locked -- --ignored   # extended release gates
 python3 -B -m unittest scripts.test_docs_links -v         # link checker regressions

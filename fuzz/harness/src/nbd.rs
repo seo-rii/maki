@@ -48,7 +48,7 @@ const GREETING: usize = 18;
 /// leaks, and after 1,000 such checks it stops looking for leaks per
 /// input; under AddressSanitizer a thread per input grows the process's
 /// memory with every input. Only an input the socket cannot hold is written
-/// by a thread of the call's own ([`queue`]).
+/// by a thread of the call's own (`queue`).
 pub fn nbd_handshake(data: &[u8]) -> bool {
     let (client, mut server) = UnixStream::pair().expect("a socket pair");
     let queued = queue(&server, data);
