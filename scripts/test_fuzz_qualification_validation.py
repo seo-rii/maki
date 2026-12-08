@@ -995,6 +995,17 @@ class Merge(Fixture):
         self.assertEqual(record["binary_sha256"], expected)
         self.assertEqual(record["failures"], [])
 
+    def test_shard_receipt_counts_the_nested_files_libfuzzer_reads(self):
+        self.shard(1, b"top", extra=[
+            (tarfile.TarInfo("shard/corpus/round/next/input"), b"nested"),
+            (tarfile.TarInfo("shard/corpus/round/.sample"), b"hidden-file"),
+            (tarfile.TarInfo("shard/corpus/.cache/old"), b"ignored"),
+        ])
+        sources, missing = self.campaign.shard_corpora(self.root / "shards", "witness_etcd", 1)
+        self.assertEqual(missing, [])
+        self.assertEqual((sources[0]["inputs"], sources[0]["bytes"], sources[0]["sha256"]),
+                         (3, 20, corpus_digest(b"top", b"nested", b"hidden-file")))
+
     def test_the_seeds_and_every_shard_corpus_are_merged_and_measured(self):
         self.shard(1, b"one", b"two")
         self.shard(2, b"two", b"three")

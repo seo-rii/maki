@@ -324,15 +324,22 @@ def corpus_digest(hashes):
 
 
 def shard_corpus(directory, interrupted):
-    """Count and fingerprint the flat corpus a shard produced or the merge received."""
+    """Count and fingerprint the input files libFuzzer reads from a corpus."""
     hashes = []
     size = 0
-    for path in directory.iterdir():
-        if interrupted.is_set():
-            return None
-        if path.is_file():
-            hashes.append(bytes.fromhex(sha256(path)))
-            size += path.stat().st_size
+    pending = [directory]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if interrupted.is_set():
+                    return None
+                if entry.is_dir(follow_symlinks=False):
+                    # ListFilesInDirRecursive skips dot directories but reads dot files.
+                    if not entry.name.startswith("."):
+                        pending.append(entry.path)
+                elif entry.is_file():
+                    hashes.append(bytes.fromhex(sha256(Path(entry.path))))
+                    size += entry.stat().st_size
     return {"inputs": len(hashes), "bytes": size, "sha256": corpus_digest(sorted(hashes))}
 
 
