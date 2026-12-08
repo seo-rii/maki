@@ -1470,3 +1470,77 @@ fn a_local_view_stopped_by_a_page_reads_its_witness_again() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn attach_releases_its_claim_on_local_failure_but_never_after_activation() {
+    use maki_backing::remote_witness::{namespace, Phase};
+    struct FailOpen {
+        writer: Arc<RecordingRpc>,
+        root: PathBuf,
+        lose_activation: bool,
+    }
+    impl Rpc for FailOpen {
+        fn call(&self, request: &Request) -> io::Result<Record> {
+            let record = self.writer.call(request)?;
+            if self.lose_activation && matches!(request.action, Action::Activate { .. }) {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            if !self.lose_activation && request.action == Action::Claim {
+                std::fs::create_dir(self.root.join(namespace(record.fence, record.session)))?;
+            }
+            Ok(record)
+        }
+    }
+    for lose_activation in [false, true] {
+        let remote = Remote::new();
+        remote.clear();
+        let failure = RollbackBacking::open_remote(
+            remote.root(),
+            Arc::new(FailOpen {
+                writer: remote.writer.clone(),
+                root: remote.root().into(),
+                lose_activation,
+            }),
+        )
+        .err()
+        .unwrap();
+        let actions = remote.actions.lock().unwrap().clone();
+        if lose_activation {
+            assert_eq!(failure.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(actions, ["inspect", "claim", "activate", "activate"]);
+            assert_eq!(remote.record().phase, Phase::Active);
+        } else {
+            assert!(
+                failure.to_string().contains("namespace already exists"),
+                "{failure}"
+            );
+            assert_eq!(actions, ["inspect", "claim", "release"]);
+            assert_eq!(remote.record().phase, Phase::Released);
+            drop(RollbackBacking::open_remote(remote.root(), remote.writer.clone()).unwrap());
+        }
+    }
+}
+
+#[test]
+fn attach_never_releases_an_unconfirmed_claim() {
+    use maki_backing::remote_witness::Phase;
+    struct WrongClaim(Arc<RecordingRpc>);
+    impl Rpc for WrongClaim {
+        fn call(&self, request: &Request) -> io::Result<Record> {
+            let mut record = self.0.call(request)?;
+            if request.action == Action::Claim {
+                record.phase = Phase::Released;
+            }
+            Ok(record)
+        }
+    }
+    let remote = Remote::new();
+    remote.clear();
+    let error =
+        RollbackBacking::open_remote(remote.root(), Arc::new(WrongClaim(remote.writer.clone())))
+            .err()
+            .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(*remote.actions.lock().unwrap(), ["inspect", "claim"]);
+    assert_eq!(remote.record().phase, Phase::Claimed);
+}
