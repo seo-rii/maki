@@ -1,13 +1,13 @@
-//! Process hardening from the `[security]` section (SPEC §36–§37; review
-//! M-013): applied before the volume is attached, fail-closed on Linux,
-//! and reported in `status` so nothing is a placebo.
+//! The daemon applies the `[security]` settings before attach and reports
+//! its posture in `status` (SPEC §36–§37, review M-013). Offline commands
+//! apply the process controls before loading remote witness credentials.
 //!
 //! | Setting | Effect on Linux |
 //! |---|---|
 //! | `disable_core_dump` | `prctl(PR_SET_DUMPABLE, 0)` + `RLIMIT_CORE = 0`, verified |
 //! | `madv_dontdump` | Honoured through `disable_core_dump` (a non-dumpable process writes no core); validation refuses it without that flag |
 //! | `memory_lock_mode = "all"` | `mlockall(MCL_CURRENT \| MCL_FUTURE)`; failure refuses attach |
-//! | `memory_lock_mode = "secure-buffers"` | Every `SecretBuffer` is `mlock`ed for its lifetime (best effort, failures counted) |
+//! | `memory_lock_mode = "secure-buffers"` | Attempts to lock registered secret buffers for their lifetime. A failed lock is counted and the buffer remains usable. |
 //! | `require_secure_swap_policy` | `/proc/swaps` must be readable and list only RAM-only zram devices (`/dev/zramN` with no `backing_dev`) or dm-crypt devices with independent physical backing (the same rule applies to zram writeback); anything else, including an LVM volume above dm-crypt, an unreadable file, or an unparseable one refuses attach |
 //! | `cache.lock_memory` | Cache plaintext lives in `SecretBuffer`s, so it follows `memory_lock_mode` (validation refuses it with `off`) |
 //! | `memory_budget` | Requires matching finite cgroup-v2 ceiling, visible ancestor headroom and sufficient `RLIMIT_MEMLOCK`, before recovery and readiness |
@@ -598,9 +598,11 @@ mod linux {
     }
 }
 
-/// Apply the configured hardening and record the posture. Linux enforces
-/// every setting (fail closed); other hosts record that nothing was
-/// enforced.
+/// Apply the daemon's process controls and memory budget before attach,
+/// then record the resulting posture. On Linux, failure to enforce a
+/// required control refuses attach. Per-buffer locking is best effort.
+/// Other hosts refuse whole-process locking, required swap verification
+/// and measured memory budgets.
 pub fn apply(config: &VolumeConfig) -> Result<SecurityPosture, DaemonError> {
     *posture_slot().lock() = None;
     // Read before anything is applied: `apply` is public and does not
