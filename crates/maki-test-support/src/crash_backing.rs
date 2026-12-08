@@ -1032,6 +1032,11 @@ impl Drop for CrashLock {
 }
 
 impl Backing for CrashableBacking {
+    fn has_independent_file_syncs(&self) -> bool {
+        // CrashFile::sync_data moves only that inode's failed pages.
+        true
+    }
+
     fn release_writer(&self) -> io::Result<()> {
         self.live("release_writer", "")?
             .io

@@ -250,6 +250,12 @@ impl std::fmt::Debug for EngineOptions {
     }
 }
 
+#[derive(Clone)]
+struct FreeSpaceSample {
+    at: Duration,
+    result: Result<Option<u64>, String>,
+}
+
 struct EngineInner {
     volume: Arc<RwLock<Volume>>,
     backing: Arc<dyn Backing>,
@@ -299,13 +305,9 @@ struct EngineInner {
     /// reclaims and reclaim-queue waits of admission (metrics only).
     refusals: AdmissionCounters,
     free_space_refresh: parking_lot::Mutex<()>,
-    /// Published samples have their own memory-only locks: `free_space_refresh`
-    /// may be held across a stalled statvfs, and `volume` across storage I/O.
-    observed_free_space: parking_lot::Mutex<Option<(Option<u64>, Duration)>>,
-    /// The error of the last free-space query, `None` once a query answers
-    /// (with or without a reading). Kept for refusals and status; the first
-    /// failure after an answer is logged at WARN, repeats at DEBUG.
-    free_space_error: parking_lot::Mutex<Option<String>>,
+    /// A completed query's value, error and time are published together.
+    /// Readers of this lock never wait for a backing operation.
+    observed_free_space: parking_lot::Mutex<Option<FreeSpaceSample>>,
     observed_volume: parking_lot::Mutex<VolumeSnapshot>,
     /// Mirrors `Volume::journal_writeback_uncertain` after every journal
     /// operation, so [`Engine::state`] can report it without the volume
@@ -625,7 +627,6 @@ impl Engine {
             refusals: AdmissionCounters::default(),
             free_space_refresh: parking_lot::Mutex::new(()),
             observed_free_space: parking_lot::Mutex::new(None),
-            free_space_error: parking_lot::Mutex::new(None),
             observed_volume: parking_lot::Mutex::new(observed_volume),
             journal_uncertain: AtomicBool::new(false),
             failure: OnceLock::new(),
@@ -1504,57 +1505,46 @@ impl Engine {
 
 impl EngineInner {
     /// A fresh sample may itself report unknown free space.
-    fn cached_free_bytes(&self, max_age: Duration) -> Option<Option<u64>> {
+    fn cached_free_space(&self, max_age: Duration) -> Option<FreeSpaceSample> {
         self.observed_free_space
             .lock()
-            .filter(|(_, at)| self.clock.now().saturating_sub(*at) < max_age)
-            .map(|(value, _)| value)
+            .as_ref()
+            .filter(|sample| self.clock.now().saturating_sub(sample.at) < max_age)
+            .cloned()
     }
 
-    /// Backing free space (`None` = unknown), allowing samples younger than
-    /// `max_age`. A zero age forces a fresh sample for write admission; stats
-    /// retain their cache and monitoring reads only the published observation.
-    fn backing_free_bytes(&self, max_age: Duration) -> Option<u64> {
+    /// Use a recent observation if allowed. A zero age always refreshes it.
+    fn sample_free_space(&self, max_age: Duration) -> FreeSpaceSample {
         let _refresh = self.free_space_refresh.lock();
-        if let Some(value) = self.cached_free_bytes(max_age) {
-            return value;
-        }
-        self.query_free_bytes().unwrap_or(None)
+        self.cached_free_space(max_age)
+            .unwrap_or_else(|| self.query_free_space())
     }
 
-    /// A fresh free-space sample for write admission: the reading, `None`
-    /// when the backing has none, or the error of the failed query.
+    /// A fresh reading or its query error for write admission.
     fn fresh_free_bytes(&self) -> Result<Option<u64>, String> {
         let _refresh = self.free_space_refresh.lock();
-        self.query_free_bytes()
+        self.query_free_space().result
     }
 
-    /// Query the backing and publish the sample (a failed query publishes
-    /// "unknown"); the caller holds `free_space_refresh`. The first failure
-    /// after a query that answered is a warning: at the default level it is
-    /// the only place the cause of the refusals that follow is logged. A
-    /// backing whose session stopped refuses the query for that reason,
-    /// which it logged once at WARN and the engine reports as its degraded
-    /// state, so that failure is logged at DEBUG alone.
-    fn query_free_bytes(&self) -> Result<Option<u64>, String> {
+    /// The caller holds the refresh lock. An answered query re-arms the
+    /// warning; a stopped session already reported its cause.
+    fn query_free_space(&self) -> FreeSpaceSample {
         let result = self.backing.free_bytes().map_err(|e| e.to_string());
-        {
-            let mut last_error = self.free_space_error.lock();
-            match &result {
-                Ok(_) => *last_error = None,
-                Err(error) => {
-                    if last_error.is_none() && self.backing.session_stopped().is_none() {
-                        tracing::warn!("backing free-space query failed: {error}");
-                    } else {
-                        tracing::debug!("backing free-space query failed: {error}");
-                    }
-                    *last_error = Some(error.clone());
-                }
+        let sample = FreeSpaceSample {
+            result,
+            at: self.clock.now(),
+        };
+        let previous = self.observed_free_space.lock().replace(sample.clone());
+        if let Err(error) = &sample.result {
+            if previous.is_none_or(|previous| previous.result.is_ok())
+                && self.backing.session_stopped().is_none()
+            {
+                tracing::warn!("backing free-space query failed: {error}");
+            } else {
+                tracing::debug!("backing free-space query failed: {error}");
             }
         }
-        let now = self.clock.now();
-        *self.observed_free_space.lock() = Some((result.clone().unwrap_or(None), now));
-        result
+        sample
     }
 
     /// Record a plaintext hit or return ciphertext to decrypt. The caller

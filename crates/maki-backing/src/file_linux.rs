@@ -1146,6 +1146,12 @@ impl Directory {
 }
 
 impl Backing for FileBacking {
+    fn has_independent_file_syncs(&self) -> bool {
+        // Each regular file is opened with a single link, and its own
+        // descriptor is passed to fsync or fdatasync.
+        true
+    }
+
     /// The freshness check is the default `Ok(())`: there is no authority
     /// to ask.
     fn has_freshness_authority(&self) -> bool {
