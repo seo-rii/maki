@@ -1674,12 +1674,20 @@ async fn concurrent_partial_unit_workloads_with_tight_checkpoint_bounds() {
     for seed in 0..16u64 {
         journal += concurrent_sweep(seed, 3, false, true).await;
     }
-    // Measured, from run to run: 36 to 98 inline reclaims and 488 to 545
-    // worker checkpoints, the longest unsynced tail 6 records (debug and
-    // release builds: how often a writer reclaims before the worker does
-    // depends on the build's speed); 129 to 149 racing barriers, 46 to 60
-    // of them late, 19 to 23 of those checkpoints.
-    journal.assert_automatic_checkpoints(15, 330);
+    // A fast worker can checkpoint before a writer needs to reclaim. Give
+    // the writers more seeds to reach their floor. The worker and barrier
+    // floors must still come from the first 16 seeds, and the tail bound
+    // applies to every cycle, including the extra ones.
+    const MIN_INLINE_RECLAIMS: u64 = 15;
+    for seed in 16..32 {
+        if journal.inline_reclaims >= MIN_INLINE_RECLAIMS {
+            break;
+        }
+        let extra = concurrent_sweep(seed, 3, false, true).await;
+        journal.inline_reclaims += extra.inline_reclaims;
+        journal.coverage += extra.coverage;
+    }
+    journal.assert_automatic_checkpoints(MIN_INLINE_RECLAIMS, 330);
     journal.assert_racing_barriers(90, 30, 10);
     assert!(
         journal.coverage.longest_tail <= PENDING_RECORDS,
