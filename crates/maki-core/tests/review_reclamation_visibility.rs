@@ -4,8 +4,11 @@
 //! they start (not on every pass) and reported in the engine's stats, which
 //! `maki status` and `maki metrics` publish.
 
+#[path = "support/log_capture.rs"]
+mod log_capture;
+
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions, EngineState};
 use maki_core::volume::{Volume, VolumeOptions};
@@ -13,11 +16,14 @@ use maki_format::{geometry::Geometry, init, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::{CrashableBacking, FakeCryptoProvider};
 
+static LOG: log_capture::LogCapture = log_capture::LogCapture::new(tracing::Level::DEBUG);
+
 fn geometry() -> Geometry {
     Geometry::compute(512, 1024, 512, 1032, 16 * 1024, 8 * 1024).unwrap()
 }
 
 fn discard_backing() -> Arc<CrashableBacking> {
+    LOG.install();
     let backing = Arc::new(CrashableBacking::new().with_tearing(512));
     init::create_volume_with_discard(
         backing.as_ref(),
@@ -56,32 +62,6 @@ fn failed() -> io::Error {
     io::Error::other("punch failed")
 }
 
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Run `body` with a DEBUG subscriber on this thread; return its log.
-fn logged(body: impl FnOnce()) -> String {
-    let log = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || Log(writer.clone()))
-        .finish();
-    tracing::subscriber::with_default(subscriber, body);
-    let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-    text
-}
-
 fn count(log: &str, level: &str, text: &str) -> usize {
     log.lines()
         .filter(|line| line.contains(level) && line.contains(text))
@@ -98,12 +78,29 @@ fn written_volume(backing: &Arc<CrashableBacking>) -> Volume {
 }
 
 #[test]
+fn a_sibling_threads_first_unsupported_punch_does_not_hide_the_logged_warning() {
+    fn reclaim() {
+        let backing = discard_backing();
+        let mut volume = written_volume(&backing);
+        fail_punches(&backing, unsupported);
+        volume.discard_ct(1, true).unwrap();
+        volume.checkpoint().unwrap();
+        assert!(volume.hole_punch_unsupported());
+    }
+    let ((), log) = LOG.capture(|| {
+        std::thread::spawn(reclaim).join().unwrap();
+        reclaim();
+    });
+    assert_eq!(count(&log, "WARN", "cannot punch holes"), 1, "{log}");
+}
+
+#[test]
 fn unsupported_hole_punching_is_remembered_and_warned_once_per_attach() {
     let backing = discard_backing();
     let mut volume = written_volume(&backing);
     assert!(!volume.hole_punch_unsupported());
     fail_punches(&backing, unsupported);
-    let log = logged(|| {
+    let ((), log) = LOG.capture(|| {
         for unit in 0..3 {
             volume.discard_ct(unit, true).unwrap();
             volume.checkpoint().unwrap();
@@ -135,7 +132,7 @@ fn a_failing_punch_warns_when_it_starts_and_logs_when_release_catches_up() {
     let backing = discard_backing();
     let mut volume = written_volume(&backing);
     fail_punches(&backing, failed);
-    let log = logged(|| {
+    let ((), log) = LOG.capture(|| {
         volume.discard_ct(1, true).unwrap();
         for _ in 0..4 {
             volume.checkpoint().unwrap();
@@ -152,7 +149,7 @@ fn a_failing_punch_warns_when_it_starts_and_logs_when_release_catches_up() {
     );
 
     backing.set_fault_hook(None);
-    let log = logged(|| {
+    let ((), log) = LOG.capture(|| {
         volume.checkpoint().unwrap();
         // Released and nothing failed since: no further line.
         volume.checkpoint().unwrap();
@@ -168,7 +165,7 @@ fn a_failing_punch_warns_when_it_starts_and_logs_when_release_catches_up() {
 
     // A new failure after the recovery is a new state: it warns again.
     fail_punches(&backing, failed);
-    let log = logged(|| {
+    let ((), log) = LOG.capture(|| {
         volume.discard_ct(2, true).unwrap();
         volume.checkpoint().unwrap();
     });

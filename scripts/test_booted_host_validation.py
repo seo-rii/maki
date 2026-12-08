@@ -580,10 +580,10 @@ class Boot(unittest.TestCase):
         call = self.stubs.calls("ssh")[0]
         options = [call[index + 1] for index, word in enumerate(call) if word == "-o"]
         for option in ("BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes",
-                       f"UserKnownHostsFile={self.work / 'known_hosts'}", "GlobalKnownHostsFile=/dev/null",
+                       "UserKnownHostsFile=known_hosts", "GlobalKnownHostsFile=/dev/null",
                        "HostKeyAlgorithms=ssh-ed25519"):
             self.assertIn(option, options)
-        self.assertEqual(call[call.index("-i") + 1], str(self.work / "id_ed25519"))
+        self.assertEqual(call[call.index("-i") + 1], "id_ed25519")
         self.assertEqual(call[call.index("-p") + 1], str(port))
         self.assertEqual(call[call.index("-F") + 1], "none")
         self.assertIn("ci@127.0.0.1", call)
@@ -702,6 +702,20 @@ class RunAndFinish(unittest.TestCase):
         first, second = [shlex.split(call[-1]) for call in self.stubs.calls("ssh")]
         self.assertEqual(first, ["sudo", "timeout", "--kill-after=30", "42", "python3", "phase", "--guest", "el9"])
         self.assertEqual(second, ["sudo", "timeout", "--kill-after=30", "43", "python3", "phase"])
+
+    def test_ssh_uses_the_key_files_in_a_literal_percent_work_directory(self):
+        work = self.work.rename(self.work.with_name("guest %x"))
+        def check_paths(argv, *, cwd=None, **options):
+            base = Path(cwd or Path.cwd())
+            self.assertEqual(base, work)
+            identity = argv[argv.index("-i") + 1]
+            known_hosts, = (arg.partition("=")[2] for arg in argv if arg.startswith("UserKnownHostsFile="))
+            self.assertEqual((identity, known_hosts), ("id_ed25519", "known_hosts"))
+            self.assertTrue((base / identity).is_file())
+            self.assertTrue((base / known_hosts).is_file())
+            return subprocess.CompletedProcess(argv, 0)
+        with quiet(), mock.patch.object(self.driver.subprocess, "run", side_effect=check_paths):
+            self.assertEqual(self.driver.run(work, ["true"]), 0)
 
     def test_the_run_command_exits_with_the_guest_commands_status(self):
         # The workflow's step for each guest phase fails on this status.
@@ -1057,6 +1071,16 @@ class GuestPhases(unittest.TestCase):
                 return self.guest.leftovers(system, findmnt=str(binary / "findmnt"),
                                             systemctl=str(binary / "systemctl"))
         self.assertEqual(leftovers(), [])
+        pid = system / "sys/block/nbd0/pid"
+        for value in ("", "0\n", "81\n"):
+            pid.write_text(value)
+            with self.subTest(pid=value):
+                found = leftovers()
+                if value.startswith("81"):
+                    self.assertTrue(any(str(pid) in reason and "81" in reason for reason in found))
+                else:
+                    self.assertEqual(found, [])
+        pid.unlink()
         self.assertEqual(len(leftovers(MOUNTED="1")), 1)
         self.assertEqual(len(leftovers(ACTIVE_STATE="failed")), len(self.guest.UNITS))
         (system / "sys" / "block" / "nbd0" / "backend").write_text("maki-1234\n")
@@ -1238,6 +1262,10 @@ class GuestPhases(unittest.TestCase):
                     status = self.guest.extract_package(guest, package, root)
                 self.assertEqual(status == 0, succeeds, status)
                 expected = f"archive of {package}" if guest == "el9" else str(package)
+                if not succeeds:
+                    self.assertFalse(root.exists())
+                    with mock.patch.dict(os.environ, {"PATH": environment["PATH"]}), quiet():
+                        self.assertEqual(self.guest.extract_package(guest, package, root), 0)
                 self.assertEqual((root / "unpacked").read_text(), expected)
 
     def test_the_runners_artifacts_are_the_packages_own_files(self):

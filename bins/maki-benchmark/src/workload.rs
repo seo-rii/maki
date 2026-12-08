@@ -2,7 +2,7 @@ use crate::{latency::Latencies, Options};
 use maki_core::engine::Engine;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,11 +74,30 @@ struct Pending {
     barriers_ended: AtomicU64,
 }
 impl Pending {
-    async fn track<F: Future>(&self, operation: F) -> F::Output {
+    async fn track<F: Future>(
+        &self,
+        operation: F,
+        mut flush_requests: Option<&FlushRequests>,
+    ) -> (F::Output, Duration, bool) {
         let count = self.current.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(count, Ordering::SeqCst);
         let _guard = PendingGuard(self);
-        operation.await
+        let mark = self.barrier_mark();
+        let began = Instant::now();
+        let mut operation = std::pin::pin!(operation);
+        poll_fn(|cx| {
+            let polled = operation
+                .as_mut()
+                .poll(cx)
+                .map(|output| (output, began.elapsed(), self.overlapped(mark)));
+            // The first poll has submitted the operation to the engine. If
+            // it already finished, its sample was recorded before this FLUSH.
+            if let Some(requests) = flush_requests.take() {
+                requests.submitted();
+            }
+            polled
+        })
+        .await
     }
 
     async fn barrier<F: Future>(&self, flush: F) -> F::Output {
@@ -127,13 +146,25 @@ struct Samples {
 /// FLUSH runs at a time and at most one more waits: a request that arrives
 /// while one waits joins it, as a database's group commit would.
 struct ConcurrentFlusher {
-    requests: tokio::sync::mpsc::Sender<()>,
+    requests: Arc<FlushRequests>,
     task: JoinSet<Result<Latencies, String>>,
 }
 
 impl ConcurrentFlusher {
-    fn start(engine: &Engine, pending: &Arc<Pending>, mut latencies: Latencies) -> Self {
-        let (requests, mut received) = tokio::sync::mpsc::channel(1);
+    fn for_cohort(
+        engine: &Engine,
+        pending: &Arc<Pending>,
+        samples: &mut Latencies,
+        every: u64,
+        first: u64,
+        end: u64,
+    ) -> Option<Self> {
+        // Completed operation counts in this cohort are (first, end].
+        if first / every == end / every {
+            return None;
+        }
+        let mut latencies = std::mem::replace(samples, Latencies::new());
+        let (sender, mut received) = tokio::sync::mpsc::channel(1);
         let engine = engine.clone();
         let pending = pending.clone();
         let mut task = JoinSet::new();
@@ -148,13 +179,12 @@ impl ConcurrentFlusher {
             }
             Ok(latencies)
         });
-        Self { requests, task }
-    }
-
-    fn request(&self) {
-        // Full: a FLUSH is already waiting and will cover this request too.
-        // Closed: the task failed; `finish` reports why.
-        let _ = self.requests.try_send(());
+        let requests = Arc::new(FlushRequests {
+            sender,
+            submitted: AtomicU64::new(first),
+            every,
+        });
+        Some(Self { requests, task })
     }
 
     /// Wait for the requested FLUSHes and return their latencies.
@@ -165,6 +195,23 @@ impl ConcurrentFlusher {
             .await
             .expect("one flusher task")
             .map_err(|error| format!("flush worker failed: {error}"))?
+    }
+}
+
+struct FlushRequests {
+    sender: tokio::sync::mpsc::Sender<()>,
+    submitted: AtomicU64,
+    every: u64,
+}
+
+impl FlushRequests {
+    fn submitted(&self) {
+        let submitted = self.submitted.fetch_add(1, Ordering::Relaxed) + 1;
+        if submitted.is_multiple_of(self.every) {
+            // A full queue already has a FLUSH pending. A closed queue's
+            // worker error is returned by ConcurrentFlusher::finish.
+            let _ = self.sender.try_send(());
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -326,10 +373,15 @@ async fn phase(
         let flusher = options
             .concurrent_flush_every
             .filter(|_| flush)
-            .map(|every| {
-                let latencies =
-                    std::mem::replace(&mut samples.concurrent_flushes, Latencies::new());
-                (every, ConcurrentFlusher::start(engine, pending, latencies))
+            .and_then(|every| {
+                ConcurrentFlusher::for_cohort(
+                    engine,
+                    pending,
+                    &mut samples.concurrent_flushes,
+                    every,
+                    first,
+                    end,
+                )
             });
         while next < end || !jobs.is_empty() {
             let (slot, read, elapsed, overlapped) = if next < end
@@ -368,6 +420,7 @@ async fn phase(
                 };
                 let oracle = oracle.clone();
                 let pending = pending.clone();
+                let flush_requests = flusher.as_ref().map(|worker| worker.requests.clone());
                 let operation = async move {
                     let _sequence = sequence;
                     let state = oracle.state(slot);
@@ -376,14 +429,12 @@ async fn phase(
                     let elapsed;
                     let overlapped;
                     if read {
-                        let mark = pending.barrier_mark();
-                        let began = Instant::now();
-                        let actual = pending
-                            .track(engine.read(offset, size))
-                            .await
+                        let result;
+                        (result, elapsed, overlapped) = pending
+                            .track(engine.read(offset, size), flush_requests.as_deref())
+                            .await;
+                        let actual = result
                             .map_err(|error| format!("read at offset {offset} failed: {error}"))?;
-                        elapsed = began.elapsed();
-                        overlapped = pending.overlapped(mark);
                         if !matches_data(&actual, oracle.run_id, offset, generation, size) {
                             return Err(format!("read verification failed at offset {offset} (expected generation {generation})"));
                         }
@@ -392,35 +443,21 @@ async fn phase(
                         }
                     } else {
                         let data = data_for(oracle.run_id, offset, generation, size);
-                        let mark = pending.barrier_mark();
-                        let began = Instant::now();
-                        pending
-                            .track(engine.write(offset, &data, fua))
-                            .await
+                        let result;
+                        (result, elapsed, overlapped) = pending
+                            .track(engine.write(offset, &data, fua), flush_requests.as_deref())
+                            .await;
+                        result
                             .map_err(|error| format!("write at offset {offset} failed: {error}"))?;
-                        elapsed = began.elapsed();
-                        overlapped = pending.overlapped(mark);
                         // A rejected/cancelled write must not advance the
                         // expected value used by a later read.
                         state.fetch_add(1, Ordering::Release);
                     }
                     Ok::<_, String>((slot, read, elapsed, overlapped))
                 };
-                // Request the FLUSH once the request it follows is submitted,
-                // so it can overlap that request and the ones after it.
-                let request_flush = flusher
-                    .as_ref()
-                    .filter(|(every, _)| (index + 1) % every == 0)
-                    .map(|(_, flusher)| flusher);
                 if options.concurrency > 1 {
                     jobs.spawn(operation);
-                    if let Some(flusher) = request_flush {
-                        flusher.request();
-                    }
                     continue;
-                }
-                if let Some(flusher) = request_flush {
-                    flusher.request();
                 }
                 match operation.await {
                     Ok(done) => done,
@@ -467,12 +504,12 @@ async fn phase(
             // failure: dropping them would only detach their storage work,
             // and the writer is released once the run returns.
             while jobs.join_next().await.is_some() {}
-            if let Some((_, flusher)) = flusher {
+            if let Some(flusher) = flusher {
                 let _ = flusher.finish().await;
             }
             return Err(failure);
         }
-        if let Some((_, flusher)) = flusher {
+        if let Some(flusher) = flusher {
             samples.concurrent_flushes = flusher.finish().await?;
         }
         if flush {

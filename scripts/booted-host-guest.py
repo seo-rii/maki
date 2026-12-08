@@ -44,7 +44,6 @@ or maki* process with its systemd unit and security label
 (/proc/PID/attr/current) in results/contexts.jsonl.
 """
 import argparse
-import glob
 import json
 import os
 from pathlib import Path
@@ -326,14 +325,18 @@ def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
                                text=True).stdout.strip()
         if state != "inactive":
             left.append(f"{unit} is {state or 'unknown'}")
-    for attribute in sorted(glob.glob(str(root / "sys" / "block" / "nbd*" / "backend"))):
-        try:
-            backend = Path(attribute).read_text(encoding="utf-8").strip()
-        except OSError as error:
-            left.append(f"could not read {attribute}: {error}")
-            continue
-        if backend:
-            left.append(f"{attribute} shows a connection: {backend}")
+    for device in sorted((root / "sys/block").glob("nbd*")):
+        for name in ("backend", "pid"):
+            attribute = device / name
+            try:
+                value = attribute.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                left.append(f"could not read {attribute}: {error}")
+                continue
+            if value and (name == "backend" or re.fullmatch(r"[1-9][0-9]*", value)):
+                left.append(f"{attribute} shows a connection: {value}")
     return left
 
 
@@ -366,13 +369,22 @@ def guides(guest):
 
 def extract_package(guest, package, root):
     """The package's files below `root`, without installing it."""
-    root.mkdir(parents=True)
-    if guest == "debian12":
-        return step(["dpkg-deb", "-x", str(package), str(root)])
-    unpacked = subprocess.Popen(["rpm2cpio", str(package)], stdout=subprocess.PIPE)
-    status = step(["cpio", "-idm", "--quiet"], stdin=unpacked.stdout, cwd=root)
-    unpacked.stdout.close()
-    return unpacked.wait() or status
+    root.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(root):
+        raise FileExistsError(f"package destination already exists: {root}")
+    with tempfile.TemporaryDirectory(dir=root.parent) as temporary:
+        staged = Path(temporary) / "package"
+        staged.mkdir()
+        if guest == "debian12":
+            status = step(["dpkg-deb", "-x", str(package), str(staged)])
+        else:
+            with subprocess.Popen(["rpm2cpio", str(package)], stdout=subprocess.PIPE) as unpacked:
+                with unpacked.stdout:
+                    status = step(["cpio", "-idm", "--quiet"], stdin=unpacked.stdout, cwd=staged)
+                status = unpacked.wait() or status
+        if status == 0:
+            staged.rename(root)
+        return status
 
 
 def prebuilt_from(root, prebuilt):
