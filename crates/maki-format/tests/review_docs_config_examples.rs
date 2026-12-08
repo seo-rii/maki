@@ -150,11 +150,11 @@ fn declarations(text: &str) -> usize {
         .count()
 }
 
-/// The ```` ```toml ```` blocks of one document. A block inside a list item
-/// is indented with it; that indentation is removed.
+/// Fenced TOML and literal TOML here-documents in fenced Bash. A list item
+/// may indent its fence; remove that indentation from each line.
 fn toml_blocks(document: &str, text: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
-    let mut open: Option<(bool, usize, Block)> = None;
+    let mut open: Option<(&str, usize, Block)> = None;
     for (index, line) in text.lines().enumerate() {
         let content = line.trim_start();
         let fence = content.strip_prefix("```");
@@ -165,13 +165,15 @@ fn toml_blocks(document: &str, text: &str) -> Vec<Block> {
                     line: index + 1,
                     text: String::new(),
                 };
-                open = Some((info.trim() == "toml", line.len() - content.len(), block));
+                open = Some((info.trim(), line.len() - content.len(), block));
             }
             (None, None) => {}
             (Some(_), Some(_)) => {
-                let (toml, _, block) = open.take().unwrap();
-                if toml {
-                    blocks.push(block);
+                let (language, _, block) = open.take().unwrap();
+                match language {
+                    "toml" => blocks.push(block),
+                    "bash" => collect_toml_heredocs(&block, &mut blocks),
+                    _ => {}
                 }
             }
             (Some((_, indent, block)), None) => {
@@ -183,6 +185,28 @@ fn toml_blocks(document: &str, text: &str) -> Vec<Block> {
     }
     assert!(open.is_none(), "{document}: unterminated code block");
     blocks
+}
+
+/// Only a quoted delimiter keeps the documented bytes literal in Bash.
+fn collect_toml_heredocs(shell: &Block, blocks: &mut Vec<Block>) {
+    let mut lines = shell.text.lines().enumerate().peekable();
+    while let Some((offset, _)) = lines.find(|(_, line)| line.trim_end().ends_with("<<'TOML'")) {
+        let mut block = Block {
+            document: shell.document.clone(),
+            line: shell.line + offset + 1,
+            text: String::new(),
+        };
+        while let Some((_, line)) = lines.next_if(|(_, line)| *line != "TOML") {
+            block.text.push_str(line);
+            block.text.push('\n');
+        }
+        assert!(
+            lines.next().is_some(),
+            "{}: unterminated TOML here-document",
+            block.at()
+        );
+        blocks.push(block);
+    }
 }
 
 fn load(text: &str) -> Result<(), ConfigError> {
@@ -293,15 +317,14 @@ fn documented_volume_configurations_load() {
         let document = relative(&root, path);
         let text = std::fs::read_to_string(path).unwrap();
         let found = toml_blocks(&document, &text);
-        // A complete configuration in a shell here-document or an untagged
-        // block would not be checked below.
+        // Do not silently skip a complete configuration in an unrecognized block.
         assert_eq!(
             found
                 .iter()
                 .map(|block| declarations(&block.text))
                 .sum::<usize>(),
             declarations(&text),
-            "{document}: a complete configuration outside a ```toml block is not checked"
+            "{document}: a complete configuration is outside the checked TOML examples"
         );
         blocks.extend(found);
     }
@@ -312,7 +335,11 @@ fn documented_volume_configurations_load() {
         load(&block.text).unwrap_or_else(|error| panic!("{}: {error}", block.at()));
         complete_in.insert(block.document.as_str());
     }
-    for document in ["SPEC.md", "docs/getting-started/quickstart.md"] {
+    for document in [
+        "SPEC.md",
+        "docs/getting-started/quickstart.md",
+        "docs/ko/quickstart.md",
+    ] {
         assert!(
             complete_in.contains(document),
             "{document}: no complete example found"
