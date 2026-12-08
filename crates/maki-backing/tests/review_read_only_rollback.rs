@@ -136,6 +136,7 @@ struct Local {
 impl Local {
     /// A backing that holds the payload, closed again.
     fn new() -> Option<Self> {
+        install_log_subscriber();
         let root = tempfile::tempdir().unwrap();
         let witness = other_filesystem::tempdir(root.path())?;
         let backing = RollbackBacking::create(root.path(), witness.path(), 32 * PAGE).unwrap();
@@ -829,6 +830,7 @@ struct Remote {
 impl Remote {
     /// A remote backing that holds the payload, released again.
     fn new() -> Self {
+        install_log_subscriber();
         let root = tempfile::tempdir().unwrap();
         let state = private_dir::tempdir().unwrap();
         let store = Arc::new(Mutex::new(
@@ -1284,11 +1286,17 @@ impl tracing::Subscriber for Messages {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// A sibling test may register the same callsite first. Install the subscriber
-/// for the whole binary, and capture only this thread's events while `run` runs.
-fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+/// Each backing fixture waits here before it can register a rollback callsite.
+/// Otherwise a sibling test could cache that callsite as disabled while the
+/// subscriber is being registered but is not yet the global default.
+fn install_log_subscriber() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| tracing::subscriber::set_global_default(Messages).unwrap());
+}
+
+/// Capture only this thread's events while `run` runs.
+fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    install_log_subscriber();
     MESSAGES.set(Some(Vec::new()));
     let value = run();
     (value, MESSAGES.take().unwrap())
