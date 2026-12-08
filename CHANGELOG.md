@@ -15,13 +15,24 @@ and are in every later one, and the entries above a subsection's first such
 line in none yet. To see what a step from one candidate to another changes,
 read the entries between their two lines. An entry amended after its
 candidate keeps its place; the pull requests it links say when each part
-landed. The pull requests merged after `v0.1.0-rc.3` have no entries here
-yet, those of `v0.1.0-rc.4` (tagged 2026-12-02 at `e3274eb`) included:
-compare the tags on GitHub for them.
+landed. The entries for `v0.1.0-rc.6` cover changes since
+`v0.1.0-rc.5`. For changes first shipped in rc.4 and rc.5, see the
+[rc.3 to rc.4](https://github.com/seo-rii/maki/compare/v0.1.0-rc.3...v0.1.0-rc.4)
+and [rc.4 to rc.5](https://github.com/seo-rii/maki/compare/v0.1.0-rc.4...v0.1.0-rc.5)
+comparisons.
 
 ## Unreleased
 
 ### Breaking changes
+
+*First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
+
+- **Check the mount used for remote-witness snapshot backups.** A snapshot
+  on the source filesystem now requires a destination outside the source tree
+  on the same Linux mount. A bind-mounted alias can make it impossible to
+  establish that separation, so the command refuses it. A separate backup
+  filesystem is also supported. The command pins the destination directory
+  while copying and detects a replaced destination. [Remote snapshot guide](docs/remote-witness-service.md) · [#932](https://github.com/seo-rii/maki/pull/932)
 
 *First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
@@ -653,6 +664,19 @@ compare the tags on GitHub for them.
 
 ### Added
 
+*First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
+
+- **Require an authenticated crypto provider at attach.** Set
+  `crypto.provider_policy` to `local-aead` for the built-in AES-GCM-SIV
+  provider, or to `local-aead-or-remote-contract` to also admit remote
+  providers declaring integrity and context binding. Existing configurations
+  default to `unrestricted`. [Provider policies](docs/configuration.md#providers) · [#920](https://github.com/seo-rii/maki/pull/920)
+- **Verify a detached backing against its witness.** Run
+  `maki check <config> --require-witness` to authenticate the selected
+  manifest and its referenced pages without loading a payload key. The check
+  fails if the witness is unavailable or its selected state changes during
+  verification. [Witness verification](docs/rollback-protection.md#verify-the-current-backing-against-its-witness) · [#922](https://github.com/seo-rii/maki/pull/922)
+
 *First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
 - **CI boots Debian 12 and Rocky Linux 9 guests and runs the guides and the
@@ -979,6 +1003,15 @@ compare the tags on GitHub for them.
   checker in CI (2026-09-23).
 
 ### Changed
+
+*First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
+
+- **Offline commands apply the configured process memory policy before
+  loading remote witness credentials.** Hosts running these commands must
+  satisfy the configured locking and swap requirements. [Security settings](docs/configuration.md#security-settings) · [#923](https://github.com/seo-rii/maki/pull/923)
+- **Drain progress includes admitted control operations.** The count covers
+  checkpoint and cache reload requests as well as NBD callbacks. A delayed
+  warning reports the current count and elapsed time once. [Operations guide](docs/operations.md) · [#934](https://github.com/seo-rii/maki/pull/934)
 
 *First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
@@ -1535,6 +1568,13 @@ compare the tags on GitHub for them.
   every endpoint.
 
 ### Fixed
+
+*First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
+
+- A normal attach now releases its claim if local preparation fails before
+  activation. [#915](https://github.com/seo-rii/maki/pull/915)
+- Release assembly reads the staged Debian install data and verifies the RPM
+  and source archive contents before publishing. [#916](https://github.com/seo-rii/maki/pull/916) · [#926](https://github.com/seo-rii/maki/pull/926)
 
 *First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
@@ -2148,6 +2188,14 @@ observable behaviour:
   per-RPC deadlines cover gRPC readiness plus the call (BUG-017).
 
 ### Documentation
+
+*First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
+
+- The [Korean operator guides](docs/ko/README.md) cover the first volume,
+  configuration, recovery, backup and removal.
+- The [Debian 12 credential isolation guide](docs/deployment/isolated-credentials.md)
+  shows how to provision a new local AES-GCM-SIV volume with a per-volume
+  daemon identity and a TPM2-wrapped key. [#921](https://github.com/seo-rii/maki/pull/921)
 
 *First published in `v0.1.0-rc.3`, tagged 2026-11-28 at `dea5562`:*
 
