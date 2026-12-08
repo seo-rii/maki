@@ -12,7 +12,9 @@
 //! - [`intercept::InterceptBacking`] — a backing that forwards every method
 //!   to the one it wraps and runs a test's hook before each file operation
 //!   (gates, delays, read faults the crash model's fault hook cannot give),
-//! - [`clock::ManualClock`] — manually advanced `Clock`,
+//! - [`clock::ManualClock`] — manually advanced `Clock`, and
+//!   [`clock::ObservedClock`], which also tells when maki-core's checkpoint
+//!   worker has finished a pass and parked,
 //! - [`sched::DeterministicScheduler`] — seeded single-thread interleaving
 //!   executor,
 //! - [`failpoints`] — named failpoints injected at persistence boundaries,
@@ -36,7 +38,7 @@ pub mod paused_time;
 pub mod sched;
 pub mod seeds;
 
-pub use clock::ManualClock;
+pub use clock::{ManualClock, ObservedClock};
 pub use crash_backing::CrashableBacking;
 pub use fake_provider::FakeCryptoProvider;
 pub use model::{OracleViolation, ReferenceBlockModel};

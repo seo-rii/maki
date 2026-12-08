@@ -8,8 +8,6 @@
 //! FUA or FLUSH covers it. With sync faults, failed operations may or may
 //! not have landed until a newer acknowledged one is durable.
 
-#![allow(clippy::await_holding_lock)]
-
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -300,7 +298,6 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
 /// operations by anything but the workload.
 #[tokio::test]
 async fn a_sync_fault_sweep_without_the_worker_runs_the_same_way_twice_from_one_seed() {
-    let _serial = maki_test_support::failpoints::test_lock();
     for seed in 0..12 {
         let first = sweep_traced(1000 + seed, 6, 120, false).await.trace;
         let second = sweep_traced(1000 + seed, 6, 120, false).await.trace;
@@ -318,7 +315,6 @@ async fn a_sync_fault_sweep_without_the_worker_runs_the_same_way_twice_from_one_
 
 #[tokio::test]
 async fn writes_and_trims_survive_power_loss_and_restart_cycles() {
-    let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = JournalCoverage::default();
     for seed in 0..24 {
         let ran = sweep(seed, 6, 0).await;
@@ -335,7 +331,6 @@ async fn writes_and_trims_survive_power_loss_and_restart_cycles() {
 
 #[tokio::test]
 async fn writes_and_trims_with_sync_failures_never_show_foreign_data() {
-    let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = JournalCoverage::default();
     for seed in 0..24 {
         // A failed sync can stop a workload before its first roll, so only
@@ -351,7 +346,6 @@ async fn writes_and_trims_with_sync_failures_never_show_foreign_data() {
 #[tokio::test]
 #[ignore = "release gate: long randomized trim durability sweep"]
 async fn trim_power_loss_gate_full() {
-    let _serial = maki_test_support::failpoints::test_lock();
     let mut journal = JournalCoverage::default();
     for seed in maki_test_support::seeds::gate(400) {
         journal += sweep(seed, 10, if seed % 2 == 0 { 0 } else { 120 }).await;

@@ -3,13 +3,12 @@
 use maki_backing::Backing;
 use maki_core::engine::{AttachError, CheckpointPolicy, Engine, EngineOptions};
 use maki_core::volume::VolumeOptions;
-use maki_crypto::{clock::SleepFuture, Clock};
+use maki_crypto::Clock;
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
-use maki_test_support::{fake_provider::FakeCryptoProvider, CrashableBacking, ManualClock};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use maki_test_support::{
+    fake_provider::FakeCryptoProvider, CrashableBacking, ManualClock, ObservedClock,
 };
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 const UNIT: u32 = 1024;
@@ -65,50 +64,16 @@ async fn engine(p: CheckpointPolicy, clock: Option<Arc<dyn Clock>>) -> Result<En
     )
     .await
 }
-struct ObservedClock {
-    inner: ManualClock,
-    sleeps: AtomicUsize,
-}
-impl ObservedClock {
-    fn new() -> Self {
-        Self {
-            inner: ManualClock::new(),
-            sleeps: AtomicUsize::new(0),
-        }
-    }
-}
-impl Clock for ObservedClock {
-    fn now(&self) -> Duration {
-        self.inner.now()
-    }
-    fn sleep(&self, d: Duration) -> SleepFuture {
-        let f = self.inner.sleep(d);
-        self.sleeps.fetch_add(1, Ordering::SeqCst);
-        f
-    }
-}
-async fn parked(clock: &ObservedClock, count: usize) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if clock.sleeps.load(Ordering::SeqCst) >= count && clock.inner.sleeper_count() == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("worker did not finish pass and park");
-}
 #[tokio::test]
 async fn no_progress_admin_checkpoints_cannot_starve_periodic_sync() {
     let c = Arc::new(ObservedClock::new());
     let e = engine(policy(), Some(c.clone())).await.unwrap();
-    parked(&c, 1).await;
+    c.parked(1).await;
     e.write(0, &[9; 1024], false).await.unwrap();
     let mut passes = 0;
     let mut admins = 0;
     for time in [20, 30, 40, 60, 80, 90, 100, 120] {
-        c.inner.set(Duration::from_secs(time));
+        c.set(Duration::from_secs(time));
         if time % 20 == 0 {
             let s = e.checkpoint().await.unwrap();
             admins += 1;
@@ -116,7 +81,7 @@ async fn no_progress_admin_checkpoints_cannot_starve_periodic_sync() {
         }
         if time % 30 == 0 {
             passes += 1;
-            parked(&c, passes + 1).await;
+            c.parked(passes + 1).await;
         }
         let s = e.stats().await;
         println!(
@@ -138,10 +103,10 @@ async fn no_progress_admin_checkpoints_cannot_starve_periodic_sync() {
 async fn periodic_worker_without_admin_syncs_on_time() {
     let c = Arc::new(ObservedClock::new());
     let e = engine(policy(), Some(c.clone())).await.unwrap();
-    parked(&c, 1).await;
+    c.parked(1).await;
     e.write(0, &[9; 1024], false).await.unwrap();
-    c.inner.set(Duration::from_secs(30));
-    parked(&c, 2).await;
+    c.set(Duration::from_secs(30));
+    c.parked(2).await;
     let s = e.stats().await;
     println!(
         "control t=30 durable={} checkpoint={} pending={}",

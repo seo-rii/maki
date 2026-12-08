@@ -10,7 +10,7 @@ use maki_format::journal::SEGMENT_HEADER_SIZE;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -87,7 +87,6 @@ fn new_volume(backing: &PartialWriteBacking) -> Volume {
 
 #[test]
 fn shorter_retry_after_partial_append_does_not_seal_the_failed_suffix() {
-    let _guard = failpoints::test_lock();
     let backing = partial_write_backing();
     let mut volume = new_volume(&backing);
     let first = vec![1; 932];
@@ -113,7 +112,6 @@ fn shorter_retry_after_partial_append_does_not_seal_the_failed_suffix() {
 #[test]
 fn flush_and_roll_after_a_partial_append_make_tail_cleanup_durable() {
     for flush_before_roll in [false, true] {
-        let _guard = failpoints::test_lock();
         let backing = partial_write_backing();
         let mut volume = new_volume(&backing);
         let first = vec![1; 932];
@@ -142,7 +140,6 @@ fn flush_and_roll_after_a_partial_append_make_tail_cleanup_durable() {
 
 #[test]
 fn failed_tail_cleanup_blocks_appends_and_flush_until_retry_succeeds() {
-    let _guard = failpoints::test_lock();
     let backing = partial_write_backing();
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; 932], true).unwrap();

@@ -10,8 +10,6 @@
 
 use std::sync::Arc;
 
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 use uuid::Uuid;
 
 use maki_backing::Backing;
@@ -358,8 +356,6 @@ fn partially_resurrected_covered_prefix_is_accepted() {
         recover(&backing).unwrap_or_else(|e| panic!("resurrected covered segment refused: {e:?}"));
     assert_eq!(vol.read_ct(5).unwrap().unwrap().1, ct(100));
     assert_eq!(vol.journal_covered_segment_count(), 2);
-    // The genuine gap case still fails: an uncovered segment missing.
-    let _ = StdRng::seed_from_u64(0);
 }
 
 // ---------- K-08: decrypted plaintext is pinned to the volume's unit size ----------
@@ -467,7 +463,9 @@ mod wrong_size {
 }
 
 /// The relaxation must not hide a real gap: a missing *uncovered* segment
-/// is still corruption.
+/// is still corruption. No checkpoint is made, so the boundary is sequence
+/// 0 and every segment is uncovered; `recovery_rejects_gap_after_checkpoint_boundary`
+/// in review_storage.rs checkpoints first.
 #[test]
 fn gap_after_the_checkpoint_boundary_is_still_refused() {
     let _guard = failpoints::test_lock();

@@ -14,7 +14,7 @@ use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::{sweep, FaultOp};
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 use uuid::Uuid;
 
 /// Power-loss fates after the failed retries: seed 0 loses every volatile
@@ -23,7 +23,6 @@ const POWER_LOSS_SEEDS: u64 = 24;
 
 #[test]
 fn failed_allocation_checkpoint_retry_survives_crash_and_recovers_all_durable_units() {
-    let _guard = failpoints::test_lock();
     for seed in 0..=POWER_LOSS_SEEDS {
         failed_allocation_retries_then_power_loss(seed);
     }
@@ -138,7 +137,6 @@ fn fail_sync(backing: &CrashableBacking, failed: &'static str) {
 
 #[test]
 fn torn_checkpoint_state_restore_after_restart_keeps_a_bridging_checkpoint() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let geometry = Geometry::compute(512, 512, 512, 540, 512 * 4096, 512 * 4096).unwrap();
     init::create_volume(

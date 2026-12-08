@@ -22,7 +22,7 @@ use maki_format::journal::{encode_record, JournalRecord, SEGMENT_HEADER_SIZE};
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 use uuid::Uuid;
 
 const CIPHERTEXT_SIZE: usize = 540;
@@ -209,7 +209,6 @@ fn new_volume(backing: &Arc<WritebackBacking>) -> Volume {
 
 #[test]
 fn a_flush_retry_rewrites_failed_writeback_bytes_before_acknowledging_them() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(WritebackBacking::default());
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; CIPHERTEXT_SIZE], true).unwrap();
@@ -245,7 +244,6 @@ fn a_flush_retry_rewrites_failed_writeback_bytes_before_acknowledging_them() {
 /// and `review_writeback.rs` stop it part-way).
 #[test]
 fn process_recovery_rewrites_clean_cache_bytes_before_sealing_the_journal() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(WritebackBacking::default());
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; CIPHERTEXT_SIZE], true).unwrap();
@@ -276,7 +274,6 @@ fn process_recovery_rewrites_clean_cache_bytes_before_sealing_the_journal() {
 
 #[test]
 fn retry_does_not_acknowledge_changed_bytes_after_failed_writeback() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(WritebackBacking::default());
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; CIPHERTEXT_SIZE], true).unwrap();
@@ -305,7 +302,6 @@ fn retry_does_not_acknowledge_changed_bytes_after_failed_writeback() {
 
 #[test]
 fn recovery_refuses_bytes_that_changed_after_the_validated_scan() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(WritebackBacking::default());
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; CIPHERTEXT_SIZE], true).unwrap();
@@ -343,7 +339,6 @@ fn recovery_refuses_bytes_that_changed_after_the_validated_scan() {
 
 #[test]
 fn retry_rejects_a_changed_header_even_when_the_record_crc_residue_is_unchanged() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(WritebackBacking::default());
     let mut volume = new_volume(&backing);
     volume.write_ct(0, &[1; CIPHERTEXT_SIZE], true).unwrap();

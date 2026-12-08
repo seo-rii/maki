@@ -8,7 +8,7 @@ use std::sync::Arc;
 use maki_backing::Backing;
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
-use maki_test_support::{crash_backing::FaultOp, failpoints, CrashableBacking};
+use maki_test_support::{crash_backing::FaultOp, CrashableBacking};
 use uuid::Uuid;
 
 fn options() -> VolumeOptions {
@@ -90,7 +90,6 @@ fn assert_data(volume: &Volume) {
 
 #[test]
 fn flush_retry_after_shorter_append_must_republish_exact_length() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let backing = Arc::new(CrashableBacking::new().with_tearing(512));
         let mut volume = new_volume(&backing, discard);
@@ -123,7 +122,6 @@ fn flush_retry_after_shorter_append_must_republish_exact_length() {
 
 #[test]
 fn failed_recovery_truncate_then_restart_must_republish_exact_length() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let backing = Arc::new(CrashableBacking::new().with_tearing(512));
         let mut volume = new_volume(&backing, discard);
@@ -166,7 +164,6 @@ fn failed_recovery_truncate_then_restart_must_republish_exact_length() {
 
 #[test]
 fn cleanup_only_flush_retries_length_even_without_new_accepted_records() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let backing = Arc::new(CrashableBacking::new().with_tearing(512));
         let mut volume = new_volume(&backing, discard);
@@ -188,7 +185,6 @@ fn cleanup_only_flush_retries_length_even_without_new_accepted_records() {
 
 #[test]
 fn failed_length_reassertion_refuses_flush_and_keeps_retry_armed() {
-    let _guard = failpoints::test_lock();
     for discard in [false, true] {
         let backing = Arc::new(CrashableBacking::new().with_tearing(512));
         let mut volume = new_volume(&backing, discard);

@@ -15,7 +15,7 @@ use maki_format::ab::AbStore;
 use maki_format::allocation::AllocationMap;
 use maki_format::catalog::ShardCatalog;
 use maki_format::{checker, geometry::Geometry, init, layout, superblock::Superblock};
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 const UNITS_PER_SHARD: u64 = 16;
 
@@ -99,7 +99,6 @@ fn two_shard_history(backing: &Arc<CrashableBacking>) {
 /// and neither check reported anything but a fallback warning.
 #[test]
 fn allocation_copies_that_list_slots_without_a_data_file_refuse_attach() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         two_shard_history(&backing);
@@ -149,7 +148,6 @@ fn allocation_copies_that_list_slots_without_a_data_file_refuse_attach() {
 /// a write creates the shard.
 #[test]
 fn allocation_copies_that_list_nothing_without_a_data_file_stay_harmless() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         for torn_second_copy in [false, true] {
             let backing = fixture(discard);
@@ -215,7 +213,6 @@ fn allocation_copies_that_list_nothing_without_a_data_file_stay_harmless() {
 /// before and after a checkpoint and a restart.
 #[test]
 fn a_short_uncataloged_shard_with_a_written_slot_reads_eio_beyond_its_end() {
-    let _serial = failpoints::test_lock();
     let cuts = [
         (geometry().slot_offset(4) + 447, true),
         (geometry().slot_offset(1) + 20, false),

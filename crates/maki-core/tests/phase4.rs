@@ -340,7 +340,6 @@ async fn corrupted_ciphertext_with_valid_slot_crc_and_covered_journal_refuses_at
 
     // The slot's own checksum validates, so attach needs independent
     // evidence from the surviving journal to detect the mismatch.
-    let g = geometry();
     let f = backing.open(&layout::shard_data(0), false).unwrap();
     let mut header = vec![0u8; 64];
     f.read_at(0, &mut header).unwrap();
@@ -355,7 +354,6 @@ async fn corrupted_ciphertext_with_valid_slot_crc_and_covered_journal_refuses_at
     f.write_at(0, &fixed.encode()).unwrap();
     f.write_at(64, &ct).unwrap();
     f.sync_data().unwrap();
-    let _ = g;
 
     let result = attach(&backing).await;
     assert!(

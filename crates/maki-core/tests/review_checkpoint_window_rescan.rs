@@ -9,7 +9,7 @@ use maki_core::check::deep_check;
 use maki_core::store::SlotStore;
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 const SEGMENT_SIZE: u64 = 16 << 20;
 const WINDOW: u64 = 65_536;
@@ -67,7 +67,6 @@ fn covered_volume(unit: u64) -> (Arc<CrashableBacking>, u64) {
 
 #[test]
 fn every_evidence_window_of_a_large_covered_suffix_is_accepted() {
-    let _guard = failpoints::test_lock();
     let (backing, _) = covered_volume(0);
     let report = deep_check(backing.process(), SEGMENT_SIZE).unwrap();
     assert!(report.ok(), "{:?}", report.errors);
@@ -87,7 +86,6 @@ fn every_evidence_window_of_a_large_covered_suffix_is_accepted() {
 
 #[test]
 fn a_stale_slot_beyond_the_first_evidence_window_is_refused() {
-    let _guard = failpoints::test_lock();
     let unit = WINDOW + 100;
     let (backing, sequence) = covered_volume(unit);
     // Same sequence, other contents: valid slot metadata the covered record

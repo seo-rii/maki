@@ -17,16 +17,14 @@
 //! a pass that checkpoints for the active segment alone is observed
 //! deterministically, whatever the timing of the worker's own wake-ups.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use maki_core::engine::{CheckpointPolicy, Engine, EngineOptions, EngineStats};
 use maki_core::volume::VolumeOptions;
-use maki_crypto::{clock::SleepFuture, Clock};
+use maki_crypto::Clock;
 use maki_format::{geometry::Geometry, init, superblock::Superblock};
-use maki_test_support::{CrashableBacking, FakeCryptoProvider, ManualClock};
-use tokio::sync::Notify;
+use maki_test_support::{CrashableBacking, FakeCryptoProvider, ObservedClock};
 
 const UNIT: u64 = 1024;
 /// A journal record of one unit: 32-byte header plus `UNIT + 8` bytes of
@@ -42,87 +40,7 @@ const _: () = assert!(48 + (RECORDS_PER_SEGMENT + 1) * RECORD > SEGMENT);
 /// Far below one segment: four records in the active segment reach it.
 const WATERMARK: u64 = 4 * UNIT;
 
-/// A manual clock whose sleeps a test can also end at once ("kick"), so the
-/// worker runs one pass at the current time. It counts the sleeps (one per
-/// worker loop iteration) and remembers which sleep the last kick ended.
-struct KickClock {
-    inner: ManualClock,
-    sleeps: Arc<AtomicUsize>,
-    kick: Arc<Notify>,
-    kicks_taken: Arc<AtomicUsize>,
-    last_kicked: Arc<AtomicUsize>,
-}
-
-impl Clock for KickClock {
-    fn now(&self) -> Duration {
-        self.inner.now()
-    }
-
-    fn sleep(&self, duration: Duration) -> SleepFuture {
-        let sleep = self.inner.sleep(duration);
-        let index = self.sleeps.fetch_add(1, Ordering::SeqCst) + 1;
-        let kick = self.kick.clone();
-        let taken = self.kicks_taken.clone();
-        let last = self.last_kicked.clone();
-        Box::pin(async move {
-            tokio::select! {
-                _ = sleep => {}
-                _ = kick.notified() => {
-                    last.store(index, Ordering::SeqCst);
-                    taken.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        })
-    }
-}
-
-impl KickClock {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            inner: ManualClock::new(),
-            sleeps: Arc::new(AtomicUsize::new(0)),
-            kick: Arc::new(Notify::new()),
-            kicks_taken: Arc::new(AtomicUsize::new(0)),
-            last_kicked: Arc::new(AtomicUsize::new(0)),
-        })
-    }
-
-    /// Wait until the worker is parked in a sleep.
-    async fn parked(&self) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while self.sleeps.load(Ordering::SeqCst) == 0 || self.inner.sleeper_count() != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the checkpoint worker must park");
-    }
-
-    /// End the worker's sleep and wait until the pass that follows has
-    /// finished and the worker is parked again. That pass starts after
-    /// everything the caller did before; a pass the worker started on its
-    /// own may run before it, never after it without being waited for.
-    async fn kicked_pass(&self, kicks: &mut usize) {
-        *kicks += 1;
-        self.kick.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let last = self.last_kicked.load(Ordering::SeqCst);
-                if self.kicks_taken.load(Ordering::SeqCst) == *kicks
-                    && self.sleeps.load(Ordering::SeqCst) > last
-                    && self.inner.sleeper_count() == 1
-                {
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the checkpoint worker must finish the kicked pass and park");
-    }
-}
-
-async fn engine(backing: &Arc<CrashableBacking>, clock: &Arc<KickClock>) -> Engine {
+async fn engine(backing: &Arc<CrashableBacking>, clock: &Arc<ObservedClock>) -> Engine {
     init::create_volume(
         backing.as_ref(),
         Superblock {
@@ -168,7 +86,7 @@ async fn engine(backing: &Arc<CrashableBacking>, clock: &Arc<KickClock>) -> Engi
     )
     .await
     .unwrap();
-    clock.parked().await;
+    clock.parked(1).await;
     engine
 }
 
@@ -180,7 +98,7 @@ fn applied(stats: &EngineStats) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watermark_below_the_segment_size_checkpoints_once_per_sealed_segment() {
     let backing = Arc::new(CrashableBacking::new());
-    let clock = KickClock::new();
+    let clock = Arc::new(ObservedClock::new());
     let engine = engine(&backing, &clock).await;
 
     let mut kicks = 0;
@@ -231,7 +149,7 @@ async fn watermark_below_the_segment_size_checkpoints_once_per_sealed_segment() 
     // Every pass the worker ran was a kick or the wake-up of a write that
     // sealed a segment: writes that only fill the active segment do not
     // wake it.
-    let passes = clock.sleeps.load(Ordering::SeqCst) - 1;
+    let passes = clock.sleeps() - 1;
     assert!(
         passes as u64 <= kicks as u64 + rolls,
         "{passes} worker passes for {kicks} kicks and {rolls} sealed segments"

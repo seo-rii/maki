@@ -9,7 +9,6 @@
 //! a newer write changes the sequence and misses. What a hit no longer does
 //! is re-verify the on-disk payload CRC of an already validated version
 //! until the entry is evicted, which is documented.
-#![allow(clippy::await_holding_lock)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +23,7 @@ use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::fake_provider::FakeCryptoProvider;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 const UNIT: u32 = 1024;
 const UNITS: u64 = 64;
@@ -111,7 +110,6 @@ fn damage(backing: &CrashableBacking, unit: u64, header: bool) {
 
 #[tokio::test]
 async fn a_cache_hit_reads_only_the_slot_header_from_the_backing() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), true).await;
@@ -153,7 +151,6 @@ async fn a_cache_hit_reads_only_the_slot_header_from_the_backing() {
 
 #[tokio::test]
 async fn an_overlay_hit_reads_nothing_from_the_backing() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), true).await;
@@ -174,7 +171,6 @@ async fn an_overlay_hit_reads_nothing_from_the_backing() {
 
 #[tokio::test]
 async fn a_newer_version_misses_the_cache_and_is_decrypted_again() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), true).await;
@@ -209,7 +205,6 @@ async fn a_newer_version_misses_the_cache_and_is_decrypted_again() {
 
 #[tokio::test]
 async fn unwritten_units_and_zero_reads_do_not_touch_the_cache_version_path_incorrectly() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), true).await;
@@ -226,7 +221,6 @@ async fn unwritten_units_and_zero_reads_do_not_touch_the_cache_version_path_inco
 
 #[tokio::test]
 async fn a_damaged_slot_header_is_eio_even_with_a_cached_plaintext() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), true).await;
@@ -250,7 +244,6 @@ async fn a_damaged_slot_header_is_eio_even_with_a_cached_plaintext() {
 /// it, and eviction restores EIO.
 #[tokio::test]
 async fn payload_damage_under_a_valid_header_is_served_from_cache_until_eviction() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), true).await;
@@ -276,7 +269,6 @@ async fn payload_damage_under_a_valid_header_is_served_from_cache_until_eviction
 
 #[tokio::test]
 async fn without_a_cache_every_read_still_reads_and_verifies_the_payload() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider.clone(), false).await;
@@ -336,7 +328,6 @@ async fn verifying_engine(
 /// skips the provider call.
 #[tokio::test]
 async fn verify_on_hit_rereads_the_payload_but_skips_decryption() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = verifying_engine(&backing, provider.clone()).await;
@@ -374,7 +365,6 @@ async fn verify_on_hit_rereads_the_payload_but_skips_decryption() {
 
 #[tokio::test]
 async fn cache_smaller_than_a_unit_skips_the_extra_header_probe() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let provider = Arc::new(FakeCryptoProvider::new(UNIT));
     let engine = engine(&backing, provider, true).await;

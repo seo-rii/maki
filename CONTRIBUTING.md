@@ -88,7 +88,10 @@ SPEC §41 applies to every change:
 Rules the test infrastructure imposes:
 
 - Failpoint-using tests hold `maki_test_support::failpoints::test_lock()`
-  (failpoints are process-global).
+  (failpoints are process-global). So does every other test of a test
+  binary in which some test arms one, since an armed failpoint fails any
+  test that reaches its site meanwhile; a binary that arms none takes no
+  lock.
 - Time-dependent code uses the injectable `Clock` (`ManualClock` in tests);
   never real sleeps.
 - Crash tests use `CrashableBacking::with_tearing`, distinguish a restart

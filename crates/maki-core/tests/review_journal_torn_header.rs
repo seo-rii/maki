@@ -24,7 +24,7 @@ use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::journal::SEGMENT_HEADER_SIZE;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::{failpoints, CrashableBacking};
+use maki_test_support::CrashableBacking;
 
 const CT: usize = 1024;
 /// Bytes of the 48-byte header that reach the file before the write fails.
@@ -175,7 +175,6 @@ fn assert_recovered(backing: &Arc<CrashableBacking>, volume: Volume, successor: 
 
 #[test]
 fn torn_header_of_an_unfinished_segment_does_not_block_a_restart() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         for discard in [false, true] {
             let backing = backing(discard);
@@ -206,7 +205,6 @@ fn torn_header_of_an_unfinished_segment_does_not_block_a_restart() {
 /// fails and power is lost before anything retries it.
 #[test]
 fn durable_torn_header_of_an_unfinished_segment_does_not_block_power_loss_recovery() {
-    let _serial = failpoints::test_lock();
     for successor in [false, true] {
         for discard in [false, true] {
             let backing = backing(discard);
@@ -231,7 +229,6 @@ fn durable_torn_header_of_an_unfinished_segment_does_not_block_power_loss_recove
 /// whose cleanup did not finish, for both cleanup steps.
 #[test]
 fn torn_header_of_an_unfinished_segment_survives_random_power_loss() {
-    let _serial = failpoints::test_lock();
     let mut refused = Vec::new();
     for cleanup in [Cleanup::Remove, Cleanup::DirSync] {
         for successor in [false, true] {

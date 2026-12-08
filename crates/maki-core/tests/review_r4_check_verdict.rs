@@ -20,7 +20,6 @@ use maki_format::checker::CheckReport;
 use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
-use maki_test_support::failpoints;
 use maki_test_support::CrashableBacking;
 
 const UNIT: u32 = 512;
@@ -92,7 +91,6 @@ fn verdict(report: &CheckReport) -> String {
 /// Unit 1 and unit 5 are checkpointed; unit 5 then gets a newer, FUA-durable
 /// value that stays in the journal (no further checkpoint).
 fn volume_with_journaled_overwrite(backing: &Arc<CrashableBacking>) {
-    let _guard = failpoints::test_lock();
     let mut vol = new_volume(backing);
     vol.write_ct(1, &ct(0x11), true).unwrap();
     vol.write_ct(5, &ct(0xA5), true).unwrap();
@@ -198,7 +196,6 @@ fn a_healthy_volume_reports_a_clean_verdict() {
 fn damage_in_an_unlisted_slot_is_reported_like_the_read_path_refuses_it() {
     let backing = Arc::new(CrashableBacking::new());
     {
-        let _guard = failpoints::test_lock();
         let mut vol = new_volume(&backing);
         vol.write_ct(1, &ct(0x11), true).unwrap();
         vol.checkpoint().unwrap(); // shard 0 exists with both map copies valid
@@ -247,7 +244,6 @@ fn deep_check_with_damage(unrecoverable: u64, recoverable: u64) -> CheckReport {
     let lost = 0..unrecoverable;
     let replayed = 200..200 + recoverable;
     {
-        let _guard = failpoints::test_lock();
         let mut vol = new_volume(&backing);
         for unit in lost.clone().chain(replayed.clone()) {
             vol.write_ct(unit, &ct(0x11), true).unwrap();

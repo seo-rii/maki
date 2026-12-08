@@ -15,7 +15,6 @@ use maki_format::geometry::Geometry;
 use maki_format::superblock::Superblock;
 use maki_format::{init, layout};
 use maki_test_support::crash_backing::FaultOp;
-use maki_test_support::failpoints;
 use maki_test_support::CrashableBacking;
 
 const UNIT: u32 = 512;
@@ -68,7 +67,6 @@ fn errors(report: &CheckReport) -> String {
 
 #[test]
 fn deep_check_passes_on_a_healthy_volume_with_data_and_journal() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     for i in 0..12u8 {
@@ -99,7 +97,6 @@ fn deep_check_passes_on_a_healthy_volume_with_data_and_journal() {
 
 #[test]
 fn deep_check_finds_slot_damage_the_fast_check_misses() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(5, &ct(7), true).unwrap();
@@ -132,8 +129,6 @@ fn fast_check_flags_a_cataloged_shard_with_no_data_file() {
     use maki_format::ab::AbStore;
     use maki_format::allocation::AllocationMap;
     use maki_format::catalog::ShardCatalog;
-
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     init::create_volume(backing.as_ref(), superblock()).unwrap();
 
@@ -176,7 +171,6 @@ fn fast_check_flags_a_cataloged_shard_with_no_data_file() {
 
 #[test]
 fn deep_check_requires_checkpoint_state() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), true).unwrap();
@@ -210,7 +204,6 @@ fn deep_check_requires_checkpoint_state() {
 
 #[test]
 fn the_fast_check_warns_once_about_one_invalid_checkpoint_state_copy() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), true).unwrap();
@@ -247,7 +240,6 @@ fn the_fast_check_warns_once_about_one_invalid_checkpoint_state_copy() {
 
 #[test]
 fn deep_check_reports_journal_corruption_and_missing_segments() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     for i in 0..24u8 {
@@ -282,7 +274,6 @@ fn deep_check_reports_journal_corruption_and_missing_segments() {
 
 #[test]
 fn deep_check_tolerates_a_torn_tail_and_reports_the_repair() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), true).unwrap();
@@ -317,7 +308,6 @@ fn deep_check_tolerates_a_torn_tail_and_reports_the_repair() {
 /// a heuristic recovery no longer uses.
 #[test]
 fn deep_check_reports_the_rule_recovery_uses_without_a_durable_mark() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(0, &ct(1), true).unwrap();
@@ -338,7 +328,6 @@ fn deep_check_reports_the_rule_recovery_uses_without_a_durable_mark() {
 
 #[test]
 fn deep_check_refuses_to_race_an_attached_volume() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let vol = new_volume(&backing);
     let report = deep(&backing);
@@ -358,8 +347,6 @@ fn deep_check_refuses_to_race_an_attached_volume() {
 #[test]
 fn deep_check_never_passes_when_its_own_superblock_read_fails() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     let mut vol = new_volume(&backing);
     vol.write_ct(5, &ct(7), true).unwrap();
@@ -410,7 +397,6 @@ fn deep_check_never_passes_when_its_own_superblock_read_fails() {
 /// for recovery, so the checker must not report it as one either.
 #[test]
 fn fast_check_reports_the_shard_files_recovery_adopts() {
-    let _guard = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     drop(new_volume(&backing));
     assert!(geometry().num_shards() > 0xb && geometry().num_shards() <= 0x20);

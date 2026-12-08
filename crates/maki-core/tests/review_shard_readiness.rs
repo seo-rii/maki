@@ -13,7 +13,7 @@ use maki_format::ab::AbStore;
 use maki_format::allocation::AllocationMap;
 use maki_format::catalog::ShardCatalog;
 use maki_format::{geometry::Geometry, init, layout, superblock::Superblock};
-use maki_test_support::{crash_backing::FaultOp, failpoints, CrashableBacking};
+use maki_test_support::{crash_backing::FaultOp, CrashableBacking};
 
 fn geometry() -> Geometry {
     Geometry::compute(512, 512, 512, 520, 512 * 64, 512 * 16).unwrap()
@@ -141,7 +141,6 @@ fn complete_and_power_loss(backing: &Arc<CrashableBacking>, volume: Volume, expe
 
 #[test]
 fn interrupted_shard_direct_retry_prepares_metadata_before_fua() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -154,7 +153,6 @@ fn interrupted_shard_direct_retry_prepares_metadata_before_fua() {
 
 #[test]
 fn empty_checkpoint_before_fua_prepares_both_allocation_copies() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -167,7 +165,6 @@ fn empty_checkpoint_before_fua_prepares_both_allocation_copies() {
 
 #[test]
 fn cached_b_after_failed_sync_is_redirtied_before_fua() {
-    let _serial = failpoints::test_lock();
     let backing = fixture(false);
     interrupt_first_write(&backing, 0, layout::shard_alloc_b(0));
     let mut volume = recover(&backing);
@@ -206,7 +203,6 @@ fn cached_b_after_failed_sync_is_redirtied_before_fua() {
 /// a shard that no catalog copy names under data acknowledged as durable.
 #[test]
 fn cached_catalog_entry_after_failed_sync_is_stored_before_fua() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         let mut volume = recover(&backing);
@@ -240,7 +236,6 @@ fn cached_catalog_entry_after_failed_sync_is_stored_before_fua() {
 
 #[test]
 fn second_copy_sync_failure_denies_fua_and_same_process_retry_completes_it() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -267,7 +262,6 @@ fn second_copy_sync_failure_denies_fua_and_same_process_retry_completes_it() {
 
 #[test]
 fn allocation_directory_failure_denies_fua_and_retry_keeps_preparation_pending() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -301,7 +295,6 @@ fn allocation_directory_failure_denies_fua_and_retry_keeps_preparation_pending()
 
 #[test]
 fn empty_checkpoint_second_copy_failure_can_retry_without_cataloging_incomplete_maps() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -333,7 +326,6 @@ fn empty_checkpoint_second_copy_failure_can_retry_without_cataloging_incomplete_
 
 #[test]
 fn entire_adopted_catalog_waits_for_every_shards_two_copies() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -377,7 +369,6 @@ fn entire_adopted_catalog_waits_for_every_shards_two_copies() {
 
 #[test]
 fn reading_recovered_shards_defers_allocation_republication() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         let mut volume = recover(&backing);
@@ -411,7 +402,6 @@ fn reading_recovered_shards_defers_allocation_republication() {
 
 #[test]
 fn fresh_shard_prepares_metadata_before_fua_positive_control() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         let mut volume = recover(&backing);
@@ -444,7 +434,6 @@ fn fail_next_sync_of(backing: &Arc<CrashableBacking>, path: String) -> Arc<Atomi
 /// which was ever written, reads as EIO.
 #[test]
 fn adopted_shard_whose_size_proof_failed_is_sized_before_another_shard_catalogs_it() {
-    let _serial = failpoints::test_lock();
     let per_shard = geometry().units_per_shard();
     for discard in [false, true] {
         let backing = fixture(discard);
@@ -492,7 +481,6 @@ fn adopted_shard_whose_size_proof_failed_is_sized_before_another_shard_catalogs_
 
 #[test]
 fn creating_a_new_shard_completes_the_adopted_catalog_commit() {
-    let _serial = failpoints::test_lock();
     for discard in [false, true] {
         let backing = fixture(discard);
         interrupt_first_write(&backing, 0, layout::shard_alloc_a(0));
@@ -519,7 +507,6 @@ fn creating_a_new_shard_completes_the_adopted_catalog_commit() {
 
 #[test]
 fn failed_catalog_store_does_not_publish_the_abandoned_shard_with_the_next_one() {
-    let _serial = failpoints::test_lock();
     let backing = fixture(false);
     let mut volume = recover(&backing);
     let armed = Arc::new(AtomicBool::new(true));
