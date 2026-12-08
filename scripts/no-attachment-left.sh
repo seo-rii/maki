@@ -28,18 +28,16 @@ for volume in "$@"; do
         echo "$volume: its attach record $record remains, or could not be looked for" >&2
         left=1
     fi
-    findmnt "/srv/$volume"
-    case $? in
-        0)
-            echo "$volume: /srv/$volume is still mounted" >&2
-            left=1
-            ;;
-        1) ;;
-        *)
-            echo "$volume: could not check whether /srv/$volume is mounted" >&2
-            left=1
-            ;;
-    esac
+    mount_output="$(findmnt "/srv/$volume" 2>&1)"
+    mount_status=$?
+    if ((mount_status == 0)); then
+        echo "$mount_output"
+        echo "$volume: /srv/$volume is still mounted" >&2
+        left=1
+    elif ((mount_status != 1)) || [[ -n "$mount_output" ]]; then
+        echo "$volume: could not check whether /srv/$volume is mounted (findmnt $mount_status): $mount_output" >&2
+        left=1
+    fi
     for unit in "maki@$volume.service" "maki-attach@$volume.service" \
         "maki-recover@$volume.service" "maki-workload@$volume.target"; do
         if ! state="$(systemctl show -P ActiveState "$unit")"; then
@@ -61,5 +59,11 @@ for attribute in /sys/block/nbd*/backend; do
         echo "$attribute shows a connection: $backend" >&2
         left=1
     fi
+done
+# The kernel can expose a connection PID without a backend identifier.
+for pid in /sys/block/nbd*/pid; do
+    [ -e "$pid" ] || continue
+    echo "$pid shows a connection" >&2
+    left=1
 done
 exit "$left"
