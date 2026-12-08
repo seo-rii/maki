@@ -38,7 +38,7 @@ class DocumentedSteps(unittest.TestCase):
         expected = bash_blocks(section)
         self.assertEqual(len(expected), 3)
         self.assertEqual(self.blocks[:3], expected)
-        self.assertIn("apt install -y ./maki.deb\n", expected[0])
+        self.assertIn('apt install -y "./${maki_release_asset:-maki.deb}"\n', expected[0])
         self.assertIn("systemd-analyze verify maki@demo.service", expected[2])
 
     def test_every_quick_start_block_runs_in_order_with_the_bootstrap_at_step_4(self):
@@ -143,7 +143,7 @@ class RhelInstallation(unittest.TestCase):
         expected = bash_blocks(repositories) + bash_blocks(install)
         self.assertEqual(len(expected), 4)
         self.assertIn("dnf repolist", expected[0])
-        self.assertIn("dnf install -y ./maki.rpm\n", expected[1])
+        self.assertIn('dnf install -y "./${maki_release_asset:-maki.rpm}"\n', expected[1])
         self.assertIn("systemd-analyze verify maki@demo.service", expected[3])
         # Building the package is the build host's: not a step on the target.
         self.assertNotIn("build-rpm.py", "".join(expected))
@@ -159,12 +159,34 @@ class RhelInstallation(unittest.TestCase):
         self.assertEqual(self.driver.steps("debian"), debian)
 
     @unittest.skipUnless(shutil.which("bash"), "the writer reads each block with Bash")
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("sha256sum"), "the guides use bash and sha256sum")
+    def test_the_verified_release_asset_is_the_package_given_to_the_installer(self):
+        import hashlib
+        for distro, manager, package in (("debian", "apt", "maki.deb"), ("rhel", "dnf", "maki.rpm")):
+            with self.subTest(distro=distro), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                asset = "release-" + package
+                (root / asset).write_bytes(b"candidate")
+                (root / package).write_bytes(b"older local build")
+                (root / "SHA256SUMS").write_text(f"{hashlib.sha256(b'candidate').hexdigest()}  {asset}\n")
+                step = next(code for label, code in self.driver.steps(distro)
+                            if "Install the Maki package, block 1" in label)
+                script = f'{manager}() {{ printf "%s\n" "$@" > installed; }}\nrpm() {{ return 1; }}\n' + step
+                env = {**os.environ, "maki_release_asset": asset}
+                subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True, capture_output=True)
+                self.assertEqual((root / "installed").read_text().splitlines()[-1], "./" + asset)
+                (root / "installed").unlink()
+                (root / asset).write_bytes(b"changed")
+                result = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "installed").exists())
+
     def test_the_program_names_the_package_its_install_step_installs(self):
         for installation, package in (("debian", "maki.deb"), ("rhel", "maki.rpm")):
             with self.subTest(installation=installation):
                 program = self.driver.program(self.driver.steps(installation), installation)
                 self.assertIn(f"# in the directory that holds {package} and demo.toml", program)
-                self.assertIn(f"./{package}\n", program)
+                self.assertIn(f'./${{maki_release_asset:-{package}}}"\n', program)
 
     @unittest.skipUnless(shutil.which("bash"), "the writer reads each block with Bash")
     def test_main_writes_the_rhel_program_when_asked(self):
@@ -190,7 +212,7 @@ class RhelInstallation(unittest.TestCase):
         self.assertFalse([label for label, _ in self.driver.DEEPER_LISTS
                           if label.startswith("installation-")])
         program = self.driver.program(rhel, "rhel")
-        self.assertIn("dnf install -y ./maki.rpm\n", program)
+        self.assertIn('dnf install -y "./${maki_release_asset:-maki.rpm}"\n', program)
         for command in sorted(self.driver.STOP_ONCE):
             with self.subTest(stop_once=command), tempfile.TemporaryDirectory() as directory:
                 interrupted = self.driver.program(rhel, "rhel", stop_once=command)
