@@ -1390,7 +1390,7 @@ mod reservation_barrier_tests {
             provider_type: "fake".into(),
             crypto_compatibility_id: "reservation-empty-plan".into(),
             key_identity: "key".into(),
-            geometry: Geometry::compute(512, 512, 512, 520, 4096, 4096).unwrap(),
+            geometry: Geometry::compute(512, 512, 512, 520, 8192, 4096).unwrap(),
             format_version: 1,
             created_unix: 0,
         };
@@ -1414,6 +1414,25 @@ mod reservation_barrier_tests {
         })));
         assert!(volume.write_ct(1, &[0x97; 520], false).is_err());
         backing.set_fault_hook(None);
+    }
+
+    #[test]
+    fn a_reservation_failure_on_another_shard_preserves_a_completed_checkpoint() {
+        let (backing, mut volume) = reservation_block(false);
+        // Materialize both shards, leaving only a new write in shard 1 to checkpoint.
+        volume.write_ct(0, &[0x41; 520], true).unwrap();
+        volume.checkpoint().unwrap();
+        let sequence = volume.write_ct(8, &[0x52; 520], true).unwrap();
+        let completed = volume.prepare_checkpoint().unwrap().execute().unwrap();
+        fail_a_reservation(&backing, &mut volume); // unit 1, in shard 0
+        assert_eq!(volume.finish_checkpoint(completed, true).unwrap(), sequence);
+        drop(volume);
+        backing.crash_all_lost();
+        let recovered = Volume::recover(backing.process(), VolumeOptions::default()).unwrap();
+        assert_eq!(
+            recovered.read_ct(8).unwrap().unwrap(),
+            (sequence, vec![0x52; 520])
+        );
     }
 
     #[test]

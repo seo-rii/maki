@@ -99,6 +99,8 @@ enum ShortFile {
 }
 
 struct Shard {
+    /// Failed reservation syncs can clear checkpoint writes to this data file.
+    reservation_failures: Arc<AtomicU64>,
     alloc: AllocationMap,
     /// Complete slot extents reserved and synced in this open session.
     /// Logical allocation bits and loaded slot headers do not prove physical
@@ -131,12 +133,16 @@ pub(crate) struct CheckpointSlotTarget {
     data: Arc<dyn BackingFile>,
 }
 
-pub(crate) struct CheckpointSlotPlan {
-    targets: Vec<CheckpointSlotTarget>,
-    shards: Vec<Arc<dyn BackingFile>>,
-    max_ciphertext_size: usize,
+struct CheckpointShard {
+    data: Arc<dyn BackingFile>,
     reservation_failures: Arc<AtomicU64>,
     prepared_reservation_failures: u64,
+}
+
+pub(crate) struct CheckpointSlotPlan {
+    targets: Vec<CheckpointSlotTarget>,
+    shards: Vec<CheckpointShard>,
+    max_ciphertext_size: usize,
 }
 
 /// The header of a slot holding `ciphertext` as `unit`'s version
@@ -193,11 +199,10 @@ impl CheckpointSlotPlan {
     /// with no targets (idle, or v3 tombstones only) wrote no slot data,
     /// so an unrelated reservation failure cannot cost it anything.
     pub(crate) fn validate_reservation_barriers(&self) -> Result<(), CoreError> {
-        if self.targets.is_empty() {
-            return Ok(());
-        }
-        let failures = self.reservation_failures.load(Ordering::Acquire);
-        if failures == u64::MAX || failures != self.prepared_reservation_failures {
+        if self.shards.iter().any(|shard| {
+            let failures = shard.reservation_failures.load(Ordering::Acquire);
+            failures == u64::MAX || failures != shard.prepared_reservation_failures
+        }) {
             return Err(CoreError::Durability(
                 "reservation sync failed during checkpoint; retain journal and rewrite slots"
                     .into(),
@@ -227,7 +232,7 @@ impl CheckpointSlotPlan {
     pub(crate) fn sync_shards(&self) -> Result<(), CoreError> {
         for shard in &self.shards {
             fp("checkpoint.shard_sync")?;
-            shard.sync_data()?;
+            shard.data.sync_data()?;
         }
         Ok(())
     }
@@ -293,9 +298,6 @@ pub struct SlotStore {
     /// backing keeps discarded slots allocated (they still read as zeros).
     /// Reported in status and metrics; warned once per attach.
     punch_unsupported: bool,
-    /// Failed reservation fsync can clear another checkpoint's dirty pages.
-    /// Plans observe this counter before publication under the volume lock.
-    reservation_failures: Arc<AtomicU64>,
 }
 
 /// A/B store of one shard's allocation or discard map. A valid copy has
@@ -583,14 +585,18 @@ impl SlotStore {
             });
             shard_files
                 .entry(shard_idx)
-                .or_insert_with(|| shard.data.clone());
+                .or_insert_with(|| CheckpointShard {
+                    data: shard.data.clone(),
+                    reservation_failures: shard.reservation_failures.clone(),
+                    prepared_reservation_failures: shard
+                        .reservation_failures
+                        .load(Ordering::Acquire),
+                });
         }
         Ok(CheckpointSlotPlan {
             targets,
             shards: shard_files.into_values().collect(),
             max_ciphertext_size: self.geometry.max_ciphertext_size as usize,
-            reservation_failures: self.reservation_failures.clone(),
-            prepared_reservation_failures: self.reservation_failures.load(Ordering::Acquire),
         })
     }
 
@@ -867,6 +873,7 @@ impl SlotStore {
                 Some(ShortFile::Truncated)
             };
             let mut shard = Shard {
+                reservation_failures: Arc::default(),
                 alloc,
                 reserved: AllocationMap::new(geometry.units_per_shard()),
                 alloc_ab,
@@ -946,7 +953,6 @@ impl SlotStore {
             reclaim_hint_from: None,
             reclaim_stalled: false,
             punch_unsupported: false,
-            reservation_failures: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1293,8 +1299,9 @@ impl SlotStore {
             // The volume lock serializes counter writers, while immutable
             // checkpoint I/O proceeds independently. Saturation permanently
             // refuses publication rather than wrapping to an old generation.
-            let failures = self.reservation_failures.load(Ordering::Relaxed);
-            self.reservation_failures
+            let failures = shard.reservation_failures.load(Ordering::Relaxed);
+            shard
+                .reservation_failures
                 .store(failures.saturating_add(1), Ordering::Release);
             return Err(error.into());
         }
@@ -1424,6 +1431,7 @@ impl SlotStore {
         self.shards.insert(
             shard_idx,
             Shard {
+                reservation_failures: Arc::default(),
                 alloc,
                 reserved: AllocationMap::new(self.geometry.units_per_shard()),
                 alloc_ab,
