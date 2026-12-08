@@ -8,8 +8,9 @@
 //! and the next allocation persist (an idle checkpoint does one) sets the
 //! bit from the slot's header and stores the map.
 
+use std::cell::RefCell;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Once};
 
 use maki_backing::{Backing, MemBacking};
 use maki_core::store::SlotStore;
@@ -43,12 +44,19 @@ fn options() -> VolumeOptions {
     }
 }
 
-#[derive(Clone)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+struct Lines;
 
 impl Write for Lines {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        CAPTURE.with_borrow_mut(|buffer| {
+            if let Some(buffer) = buffer {
+                buffer.extend_from_slice(bytes);
+            }
+        });
         Ok(bytes.len())
     }
 
@@ -57,23 +65,33 @@ impl Write for Lines {
     }
 }
 
-/// Run `run` with an INFO subscriber on this thread; returns its log text.
+/// Every fixture waits for installation before any thread can register a
+/// slot warning's callsite with a disabled subscriber.
+fn install_log_subscriber() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(|| Lines)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+}
+
+/// Capture the INFO subscriber's output on this thread while `run` runs.
 fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
-    let buffer = Lines(Arc::new(Mutex::new(Vec::new())));
-    let writer = buffer.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone())
-        .finish();
-    let value = tracing::subscriber::with_default(subscriber, run);
-    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    (value, text)
+    install_log_subscriber();
+    let previous = CAPTURE.replace(Some(Vec::new()));
+    let value = run();
+    let bytes = CAPTURE.replace(previous).unwrap();
+    (value, String::from_utf8(bytes).unwrap())
 }
 
 /// Unit 1 checkpointed into shard 0, then both allocation copies replaced
 /// by valid empty maps: the slot is listed by neither.
 fn unlisted_fixture() -> Arc<MemBacking> {
+    install_log_subscriber();
     let backing = Arc::new(MemBacking::new());
     init::create_volume(backing.as_ref(), superblock()).unwrap();
     let mut volume = Volume::recover(backing.clone(), options()).unwrap();
@@ -95,6 +113,20 @@ fn served_lines(text: &str) -> usize {
     text.lines()
         .filter(|line| line.contains("allocation map copy does not list"))
         .count()
+}
+
+#[test]
+fn a_sibling_threads_slot_warning_does_not_hide_the_logged_warning() {
+    fn read_unlisted_slot() {
+        let backing = unlisted_fixture();
+        let store = SlotStore::open(backing as Arc<dyn Backing>, geometry()).unwrap();
+        assert!(store.slot_sequence(1).unwrap().is_some());
+    }
+    let ((), text) = logged(|| {
+        std::thread::spawn(read_unlisted_slot).join().unwrap();
+        read_unlisted_slot();
+    });
+    assert_eq!(served_lines(&text), 1, "{text}");
 }
 
 #[test]
