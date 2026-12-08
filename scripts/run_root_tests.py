@@ -260,14 +260,64 @@ def run_target(command, directory):
     """Run one test executable, forward its output, return its status, skip notices and executed count."""
     notices, test, executed = [], None, None
     live_output = any(arg in ("--nocapture", "--no-capture") for arg in command)
+    output_format = next((arg.partition("=")[2] if "=" in arg else command[i + 1]
+                          for i, arg in enumerate(command)
+                          if arg.startswith("--format=") or (arg == "--format" and i + 1 < len(command))), None)
+    xml = None
+    xml_failed = False
+
+    def inspect_output(name, output):
+        for message in output.splitlines():
+            if SKIP_NOTICE.search(message) or NEEDS_ROOT.search(message):
+                notices.append(f"{name}: {message.strip()}")
+
     with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace") as process:
         for line in process.stdout:
             print(line, end="", flush=True)
-            count = harness_count(line)
+            count = harness_count(line) if output_format != "junit" else None
             if count is not None:
                 executed = count
+            if output_format == "json" and line.startswith("{"):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    event = None
+                if isinstance(event, dict) and event.get("type") == "test":
+                    output = event.get("stdout")
+                    if isinstance(output, str):
+                        inspect_output(event.get("name", "?"), output)
+                    continue
+                if isinstance(event, dict) and event.get("type") == "suite":
+                    continue
+            if output_format == "junit" and xml is None:
+                # With --nocapture libtest writes the declaration before running
+                # the tests, then emits the document after their live output.
+                if line.startswith("<?xml "):
+                    line = line.partition("?>")[2]
+                if live_output and "<testsuites>" in line and not line.startswith("<testsuites>"):
+                    prefix, opening, rest = line.partition("<testsuites>")
+                    if SKIP_NOTICE.search(prefix) or NEEDS_ROOT.search(prefix):
+                        notices.append(prefix.strip())
+                    line = opening + rest
+            if output_format == "junit" and not xml_failed and (
+                    xml is not None or line.lstrip().startswith(("<testsuites", "<testsuite "))):
+                # Captured output can span lines and contain XML escaping or CDATA.
+                try:
+                    if xml is None:
+                        xml = ElementTree.XMLPullParser(events=("end",))
+                    xml.feed(line)
+                    for _, element in xml.read_events():
+                        if element.tag == "testcase":
+                            for tag in ("system-out", "system-err", "failure", "error"):
+                                inspect_output(element.get("name", "?"), element.findtext(tag) or "")
+                            element.clear()
+                        elif element.tag == "testsuite":
+                            executed = (executed or 0) + int(element.attrib["tests"]) - int(element.attrib["skipped"])
+                    continue
+                except (ElementTree.ParseError, ValueError, KeyError):
+                    xml_failed = True
             header = OUTPUT_HEADER.match(line)
             if header:
                 test = header.group(1)
@@ -281,6 +331,14 @@ def run_target(command, directory):
                 if not re.match(r"^test result:|^test \S+ \.\.\.", message) and (
                         SKIP_NOTICE.search(message) or NEEDS_ROOT.search(message)):
                     notices.append(message)
+        if output_format == "junit":
+            try:
+                if xml is not None and not xml_failed:
+                    xml.close()
+                else:
+                    executed = None
+            except ElementTree.ParseError:
+                executed = None
         return process.wait(), notices, executed
 
 

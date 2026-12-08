@@ -481,6 +481,39 @@ class RootRunner(unittest.TestCase):
         self.assertEqual(self.invoke(), 101)
         self.assertEqual(self.log("tests"), [])
 
+    def test_structured_output_attributes_privilege_skips_to_the_test(self):
+        message = "needs root to chown; skipping"
+        case = "skip_is_in_the_name_only"
+        outputs = {
+            "json": json.dumps({"type": "test", "event": "ok", "name": case, "stdout": "one\n" + message})
+                    + '\n{"type":"test","event":"ok","name":"needs root","stdout":"ok"}'
+                    + '\n{"type":"suite","event":"ok","passed":2,"failed":0}\n',
+            "junit": f'libtest preamble\n<testsuites><testsuite tests="2" skipped="0"><testcase name="{case}">'
+                     f'<system-out><![CDATA[one\n{message}]]></system-out></testcase>'
+                     '<testcase name="needs root"><system-out>ok</system-out></testcase>'
+                     '</testsuite></testsuites>\n',
+        }
+        for format_name, output in outputs.items():
+            with self.subTest(format=format_name), contextlib.redirect_stdout(io.StringIO()):
+                status, notices, count = runner.run_target(
+                    [sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", output,
+                     "--format", format_name], self.root)
+                self.assertEqual((status, count), (0, 2))
+                self.assertEqual(notices, [f"{case}: {message}"])
+
+    def test_live_output_before_structured_results_is_inspected(self):
+        message = "{needs root; skipping}"
+        outputs = {
+            "json": message + '\n{"type":"suite","event":"ok","passed":1,"failed":0}',
+            "junit": '<?xml version="1.0"?>' + message
+                     + '<testsuites><testsuite tests="1" skipped="0"></testsuite></testsuites>',
+        }
+        for fmt, output in outputs.items():
+            with self.subTest(fmt=fmt), contextlib.redirect_stdout(io.StringIO()):
+                result = runner.run_target([sys.executable, "-c", "import sys; print(sys.argv[1])",
+                                            output, "--nocapture", f"--format={fmt}"], self.root)
+                self.assertEqual(result, (0, [message], 1))
+
     def test_machine_readable_harness_counts_exclude_ignored_cases(self):
         self.assertEqual(runner.harness_count(
             '{ "type": "suite", "event": "ok", "passed": 0, "failed": 0, "ignored": 2 }'), 0)
