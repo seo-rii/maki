@@ -31,6 +31,7 @@ struct RecordingProvider {
     capability_calls: AtomicUsize,
     decrypt_allocations: Mutex<Vec<usize>>,
     deadline: Option<Duration>,
+    budget_lookup_delay: Duration,
     encrypt_error: bool,
     no_op: bool,
     encrypt_shape: Mutex<Option<&'static str>>,
@@ -60,6 +61,7 @@ impl RecordingProvider {
             capability_calls: AtomicUsize::new(0),
             decrypt_allocations: Mutex::new(Vec::new()),
             deadline: Some(Duration::from_secs(7)),
+            budget_lookup_delay: Duration::ZERO,
             encrypt_error: false,
             no_op: false,
             encrypt_shape: Mutex::new(None),
@@ -71,6 +73,9 @@ impl RecordingProvider {
 #[async_trait]
 impl CryptoProvider for RecordingProvider {
     fn max_operation_time(&self) -> Option<Duration> {
+        if !self.budget_lookup_delay.is_zero() {
+            std::thread::sleep(self.budget_lookup_delay);
+        }
         self.deadline
     }
     async fn capabilities(&self) -> Result<CryptoCapabilities, CryptoError> {
@@ -488,4 +493,24 @@ async fn checking_padded_input_does_not_exempt_the_logical_plaintext() {
         checked.encrypt_batch(&context("outer-v1"), &units()).await,
         Err(CryptoError::Contract(reason)) if reason.contains("carries its plaintext")
     ));
+}
+
+#[tokio::test]
+async fn a_slow_inner_budget_lookup_cannot_restart_the_prefix_call_deadline() {
+    let mut provider = RecordingProvider::new();
+    provider.deadline = Some(Duration::from_millis(5));
+    // This synchronous step lies inside the wrapper call but before the
+    // checked inner provider starts its own data-operation timer.
+    provider.budget_lookup_delay = Duration::from_millis(20);
+    let wrapper = RandomPrefixProvider::new(Arc::new(provider), LOGICAL, PREFIX, "outer-v1".into())
+        .await
+        .unwrap();
+    let error = wrapper
+        .encrypt_batch(&context("outer-v1"), &units())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("operation deadline exceeded"),
+        "{error}"
+    );
 }

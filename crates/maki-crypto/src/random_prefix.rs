@@ -6,8 +6,10 @@ use async_trait::async_trait;
 use rand::{rngs::OsRng, TryRngCore};
 
 use crate::{
-    checked::CheckedProvider, provider::private::SelfTestCaller, BatchCapability, CiphertextUnit,
-    CryptoCapabilities, CryptoContext, CryptoError, CryptoProvider, PlaintextUnit, SecretBuffer,
+    checked::{within_budget, CheckedProvider},
+    provider::private::SelfTestCaller,
+    BatchCapability, CiphertextUnit, CryptoCapabilities, CryptoContext, CryptoError,
+    CryptoProvider, PlaintextUnit, SecretBuffer,
 };
 
 /// Prepends fresh random bytes to every plaintext unit before encryption and
@@ -150,41 +152,44 @@ impl RandomPrefixProvider {
         items: &[CiphertextUnit],
         probe: Option<SelfTestCaller>,
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        let inner_context = self.inner_context(context)?;
-        let bytes = u64::try_from(items.len())
-            .ok()
-            .and_then(|count| count.checked_mul(u64::from(self.logical_unit_size)))
-            .ok_or_else(|| {
-                CryptoError::NonRetryableRequest("ciphertext batch size overflows".into())
-            })?;
-        self.validate_batch(items.len(), bytes)?;
-        if let Some(item) = items.iter().find(|item| {
-            item.data.is_empty() || item.data.len() > self.caps.max_ciphertext_size as usize
-        }) {
-            return Err(CryptoError::NonRetryableRequest(format!(
-                "unit {} has invalid ciphertext size {} (maximum {})",
-                item.unit_index,
-                item.data.len(),
-                self.caps.max_ciphertext_size
-            )));
-        }
-        let mut units = match probe {
-            None => self.inner.decrypt_batch(&inner_context, items).await?,
-            Some(caller) => {
-                self.inner
-                    .decrypt_compatibility_probe(caller, &inner_context, items)
-                    .await?
+        within_budget(self.max_operation_time, async {
+            let inner_context = self.inner_context(context)?;
+            let bytes = u64::try_from(items.len())
+                .ok()
+                .and_then(|count| count.checked_mul(u64::from(self.logical_unit_size)))
+                .ok_or_else(|| {
+                    CryptoError::NonRetryableRequest("ciphertext batch size overflows".into())
+                })?;
+            self.validate_batch(items.len(), bytes)?;
+            if let Some(item) = items.iter().find(|item| {
+                item.data.is_empty() || item.data.len() > self.caps.max_ciphertext_size as usize
+            }) {
+                return Err(CryptoError::NonRetryableRequest(format!(
+                    "unit {} has invalid ciphertext size {} (maximum {})",
+                    item.unit_index,
+                    item.data.len(),
+                    self.caps.max_ciphertext_size
+                )));
             }
-        };
-        for item in &mut units {
-            // The checked provider has pinned each expanded unit to the wire
-            // size. Keep its guarded allocation and erase the vacated tail.
-            item.data
-                .expose_mut()
-                .copy_within(self.prefix_bytes as usize.., 0);
-            item.data.truncate(self.logical_unit_size as usize);
-        }
-        Ok(units)
+            let mut units = match probe {
+                None => self.inner.decrypt_batch(&inner_context, items).await?,
+                Some(caller) => {
+                    self.inner
+                        .decrypt_compatibility_probe(caller, &inner_context, items)
+                        .await?
+                }
+            };
+            for item in &mut units {
+                // The checked provider has pinned each expanded unit to the wire
+                // size. Keep its guarded allocation and erase the vacated tail.
+                item.data
+                    .expose_mut()
+                    .copy_within(self.prefix_bytes as usize.., 0);
+                item.data.truncate(self.logical_unit_size as usize);
+            }
+            Ok(units)
+        })
+        .await
     }
 }
 
@@ -242,48 +247,58 @@ impl CryptoProvider for RandomPrefixProvider {
         context: &CryptoContext,
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
-        let inner_context = self.inner_context(context)?;
-        let bytes = u64::try_from(items.len())
-            .ok()
-            .and_then(|count| count.checked_mul(u64::from(self.logical_unit_size)))
-            .ok_or_else(|| {
-                CryptoError::NonRetryableRequest("plaintext batch size overflows".into())
-            })?;
-        self.validate_batch(items.len(), bytes)?;
-        if let Some(item) = items
-            .iter()
-            .find(|item| item.data.len() != self.logical_unit_size as usize)
-        {
-            return Err(CryptoError::NonRetryableRequest(format!(
-                "unit {} has plaintext size {}, expected {}",
-                item.unit_index,
-                item.data.len(),
-                self.logical_unit_size
-            )));
-        }
+        let started = tokio::time::Instant::now();
+        within_budget(self.max_operation_time, async {
+            let inner_context = self.inner_context(context)?;
+            let bytes = u64::try_from(items.len())
+                .ok()
+                .and_then(|count| count.checked_mul(u64::from(self.logical_unit_size)))
+                .ok_or_else(|| {
+                    CryptoError::NonRetryableRequest("plaintext batch size overflows".into())
+                })?;
+            self.validate_batch(items.len(), bytes)?;
+            if let Some(item) = items
+                .iter()
+                .find(|item| item.data.len() != self.logical_unit_size as usize)
+            {
+                return Err(CryptoError::NonRetryableRequest(format!(
+                    "unit {} has plaintext size {}, expected {}",
+                    item.unit_index,
+                    item.data.len(),
+                    self.logical_unit_size
+                )));
+            }
 
-        let expanded = expand_units(
-            items,
-            self.wire_unit_size as usize,
-            self.prefix_bytes as usize,
-            |bytes| {
-                OsRng.try_fill_bytes(bytes).map_err(|_| {
-                    CryptoError::ProviderFatal("operating-system random source failed".into())
-                })
-            },
-        )?;
-        // A no-op inner provider returns prefix || plaintext, which differs
-        // from the caller's logical unit. `self.inner` is a `CheckedProvider`,
-        // whose result check (`check_encrypt_result`, run by it or by the
-        // in-crate wrapper below it that reports doing so) has already
-        // refused, and erased, any ciphertext that carries its expanded
-        // plaintext (BUG-105).
-        let encrypted = self.inner.encrypt_batch(&inner_context, &expanded).await?;
-        debug_assert!(expanded
-            .iter()
-            .zip(&encrypted)
-            .all(|(plain, cipher)| plain.data.expose() != cipher.data));
-        Ok(encrypted)
+            let expanded = expand_units(
+                items,
+                self.wire_unit_size as usize,
+                self.prefix_bytes as usize,
+                |bytes| {
+                    OsRng.try_fill_bytes(bytes).map_err(|_| {
+                        CryptoError::ProviderFatal("operating-system random source failed".into())
+                    })
+                },
+            )?;
+            // A no-op inner provider returns prefix || plaintext, which differs
+            // from the caller's logical unit. `self.inner` is a `CheckedProvider`,
+            // whose result check (`check_encrypt_result`, run by it or by the
+            // in-crate wrapper below it that reports doing so) has already
+            // refused, and erased, any ciphertext that carries its expanded
+            // plaintext (BUG-105).
+            if self
+                .max_operation_time
+                .is_some_and(|limit| started.elapsed() >= limit)
+            {
+                return Err(crate::endpoint::deadline_error());
+            }
+            let encrypted = self.inner.encrypt_batch(&inner_context, &expanded).await?;
+            debug_assert!(expanded
+                .iter()
+                .zip(&encrypted)
+                .all(|(plain, cipher)| plain.data.expose() != cipher.data));
+            Ok(encrypted)
+        })
+        .await
     }
 
     async fn decrypt_batch(

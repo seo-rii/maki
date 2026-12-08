@@ -30,6 +30,25 @@ pub struct CheckedProvider {
     unit_size: Option<u32>,
 }
 
+/// Bound the complete wrapper call, including synchronous work in its final poll.
+pub(crate) async fn within_budget<T>(
+    limit: Option<std::time::Duration>,
+    operation: impl std::future::Future<Output = Result<T, CryptoError>>,
+) -> Result<T, CryptoError> {
+    let Some(limit) = limit else {
+        return operation.await;
+    };
+    if limit.is_zero() {
+        return Err(crate::endpoint::deadline_error());
+    }
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(limit, operation).await;
+    if start.elapsed() >= limit {
+        return Err(crate::endpoint::deadline_error());
+    }
+    result.map_err(|_| crate::endpoint::deadline_error())?
+}
+
 impl CheckedProvider {
     pub fn new(inner: Arc<dyn CryptoProvider>) -> Self {
         Self {
@@ -66,22 +85,6 @@ impl CheckedProvider {
                 Ok(caps)
             })
             .await
-    }
-
-    // An uncached capability lookup and the first data RPC share one caller budget.
-    async fn within_budget<T>(
-        &self,
-        operation: impl std::future::Future<Output = Result<T, CryptoError>>,
-    ) -> Result<T, CryptoError> {
-        let Some(limit) = self.max_operation_time() else {
-            return operation.await;
-        };
-        let start = tokio::time::Instant::now();
-        let result = tokio::time::timeout(limit, operation).await;
-        if start.elapsed() >= limit {
-            return Err(crate::endpoint::deadline_error());
-        }
-        result.map_err(|_| crate::endpoint::deadline_error())?
     }
 
     /// The checks every decrypt result passes, the self-test's probe included.
@@ -265,7 +268,7 @@ impl CryptoProvider for CheckedProvider {
         context: &CryptoContext,
         items: &[PlaintextUnit],
     ) -> Result<Vec<CiphertextUnit>, CryptoError> {
-        self.within_budget(async {
+        within_budget(self.max_operation_time(), async {
             let caps = self.caps().await?;
             if self
                 .unit_size
@@ -286,7 +289,7 @@ impl CryptoProvider for CheckedProvider {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        self.within_budget(async {
+        within_budget(self.max_operation_time(), async {
             let caps = self.caps().await?;
             let out = self.inner.decrypt_batch(context, items).await?;
             self.checked_decrypt(items, out, caps)
@@ -300,7 +303,7 @@ impl CryptoProvider for CheckedProvider {
         context: &CryptoContext,
         items: &[CiphertextUnit],
     ) -> Result<Vec<PlaintextUnit>, CryptoError> {
-        self.within_budget(async {
+        within_budget(self.max_operation_time(), async {
             let caps = self.caps().await?;
             let out = self
                 .inner
