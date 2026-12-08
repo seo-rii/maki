@@ -273,7 +273,7 @@ impl EtcdStore {
         let state = CanonicalState::initial(identity)?;
         let store = Self::configured(options)?;
         let deadline = Instant::now() + store.timeout;
-        let (current, endpoint) = store.load(deadline)?;
+        let (current, endpoint) = store.load(deadline, None)?;
         if current.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -295,7 +295,7 @@ impl EtcdStore {
     pub fn open(options: EtcdOptions) -> io::Result<Self> {
         let store = Self::configured(options)?;
         store
-            .load(Instant::now() + store.timeout)?
+            .load(Instant::now() + store.timeout, None)?
             .0
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key is not enrolled")
@@ -328,8 +328,9 @@ impl EtcdStore {
         let deadline = deadline.min(Instant::now() + self.timeout);
         let attempts = self.endpoints.len() * 2 + 2;
         let mut uncertain = None;
+        let mut retry_start = None;
         for attempt in 0..attempts {
-            let (current, endpoint) = self.load(deadline)?;
+            let (current, endpoint) = self.load(deadline, retry_start)?;
             let current = current.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "etcd witness key disappeared")
             })?;
@@ -365,8 +366,9 @@ impl EtcdStore {
                     // Commit may have occurred. The next fresh Range resolves the
                     // persisted operation digest before any mutation is retried.
                     uncertain = Some(error);
-                    self.cursor
-                        .store((endpoint + 1) % self.endpoints.len(), Ordering::Relaxed);
+                    let next = (endpoint + 1) % self.endpoints.len();
+                    retry_start = Some(next);
+                    self.cursor.store(next, Ordering::Relaxed);
                 }
                 Err(error) => return Err(error),
             }
@@ -432,8 +434,14 @@ impl EtcdStore {
         answer(&bytes, self.cluster_id)
     }
 
-    fn load(&self, deadline: Instant) -> io::Result<(Option<Snapshot>, usize)> {
-        let start = self.cursor.load(Ordering::Relaxed) % self.endpoints.len();
+    fn load(
+        &self,
+        deadline: Instant,
+        retry_start: Option<usize>,
+    ) -> io::Result<(Option<Snapshot>, usize)> {
+        // Concurrent reads may change the shared preference. An unresolved
+        // transaction must still start at its own next endpoint.
+        let start = retry_start.unwrap_or_else(|| self.cursor.load(Ordering::Relaxed));
         let body = json!({"key":self.key,"serializable":false,"limit":"1"});
         let mut last = None;
         for offset in 0..self.endpoints.len() {
