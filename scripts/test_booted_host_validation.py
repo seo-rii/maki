@@ -1248,6 +1248,10 @@ class GuestPhases(unittest.TestCase):
                     status = self.guest.extract_package(guest, package, root)
                 self.assertEqual(status == 0, succeeds, status)
                 expected = f"archive of {package}" if guest == "el9" else str(package)
+                if not succeeds:
+                    self.assertFalse(root.exists())
+                    with mock.patch.dict(os.environ, {"PATH": environment["PATH"]}), quiet():
+                        self.assertEqual(self.guest.extract_package(guest, package, root), 0)
                 self.assertEqual((root / "unpacked").read_text(), expected)
 
     def test_the_runners_artifacts_are_the_packages_own_files(self):

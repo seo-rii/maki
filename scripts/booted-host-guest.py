@@ -369,13 +369,22 @@ def guides(guest):
 
 def extract_package(guest, package, root):
     """The package's files below `root`, without installing it."""
-    root.mkdir(parents=True)
-    if guest == "debian12":
-        return step(["dpkg-deb", "-x", str(package), str(root)])
-    unpacked = subprocess.Popen(["rpm2cpio", str(package)], stdout=subprocess.PIPE)
-    status = step(["cpio", "-idm", "--quiet"], stdin=unpacked.stdout, cwd=root)
-    unpacked.stdout.close()
-    return unpacked.wait() or status
+    root.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(root):
+        raise FileExistsError(f"package destination already exists: {root}")
+    with tempfile.TemporaryDirectory(dir=root.parent) as temporary:
+        staged = Path(temporary) / "package"
+        staged.mkdir()
+        if guest == "debian12":
+            status = step(["dpkg-deb", "-x", str(package), str(staged)])
+        else:
+            with subprocess.Popen(["rpm2cpio", str(package)], stdout=subprocess.PIPE) as unpacked:
+                with unpacked.stdout:
+                    status = step(["cpio", "-idm", "--quiet"], stdin=unpacked.stdout, cwd=staged)
+                status = unpacked.wait() or status
+        if status == 0:
+            staged.rename(root)
+        return status
 
 
 def prebuilt_from(root, prebuilt):
