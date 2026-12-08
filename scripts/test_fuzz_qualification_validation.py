@@ -1038,13 +1038,16 @@ class Merge(Fixture):
         out = self.root / "merged"
         record = self.merge("merged", kept=kept)
         merge, _ = self.calls_made()
-        self.assertEqual(merge["arguments"][-4:],
-                         [str(out / "corpus"), str(self.seeds), str(kept), str(self.unpacked(1))])
+        self.assertEqual(merge["arguments"][-4:-2], [str(out / "corpus"), str(self.seeds)])
+        self.assertEqual(Path(merge["arguments"][-2]).name, "kept")
+        self.assertNotEqual(merge["arguments"][-2], str(kept))
+        self.assertEqual(merge["arguments"][-1], str(self.unpacked(1)))
+        self.assertEqual(record["kept_sha256"], campaign().corpus_digest(campaign().corpus_hashes(kept)))
         self.assertEqual((record["kept"], record["seeds"], record["inputs"]), (2, 2, 4))
         self.assertIn(b"earlier", {path.read_bytes() for path in (out / "corpus").iterdir()})
         self.assertEqual(record["failures"], [])
         self.assertEqual(self.main("again", kept=["--kept", str(kept)]), 0)
-        self.assertEqual(self.calls_made()[-2]["arguments"][-3:-1], [str(self.seeds), str(kept)])
+        self.assertEqual(self.calls_made()[-2]["arguments"][-3], str(self.seeds))
         # A target with none merges its seeds and shard corpora alone.
         record = self.merge("without", kept=self.root / "never-kept")
         self.assertEqual(self.calls_made()[-2]["arguments"][-2:], [str(self.seeds), str(self.unpacked(1))])
@@ -1459,7 +1462,8 @@ class Keep(unittest.TestCase):
         """merged.tar as the merge job packs it (`tar -C "$RUNNER_TEMP" -cf
         merged.tar merged`): the merged corpus, its record, its logs."""
         if record is None:
-            record = {"target": "witness_etcd", "failures": [], "interrupted": False}
+            record = {"target": "witness_etcd", "failures": [], "interrupted": False,
+                      "kept_sha256": self.campaign.corpus_digest(self.campaign.corpus_hashes(self.into / "witness_etcd"))}
         if isinstance(record, dict):
             # What the merge counted in its corpus, unless the test says otherwise.
             record = {"inputs": len(inputs), "bytes": sum(map(len, inputs)), **record}
@@ -1559,8 +1563,45 @@ class Keep(unittest.TestCase):
             with self.subTest(counts=counts), self.assertRaisesRegex(SystemExit, "recorded"):
                 self.keep(self.archive([b"found", b"found too"], {**passed, **counts}))
             self.assertEqual(self.held(), {"kept": b"kept"})
-        self.keep(self.archive([b"found", b"found too"], {**passed, "inputs": 2, "bytes": 14}))
+        self.keep(self.archive([b"found", b"found too"]))
         self.assertEqual(len(self.held()), 2)
+
+    def test_failed_publication_and_interrupted_rollback_preserve_the_previous_corpus(self):
+        directory = self.into / "witness_etcd"
+        directory.mkdir(parents=True)
+        (directory / "previous").write_bytes(b"previous")
+        archive = self.archive([b"new"])
+        rename = Path.rename
+
+        def fail_publication(source, destination):
+            if source.name.endswith(".next"):
+                raise OSError("cannot publish")
+            return rename(source, destination)
+
+        with unittest.mock.patch.object(Path, "rename", fail_publication), self.assertRaises(OSError):
+            self.keep(archive)
+        self.assertEqual(self.held(), {"previous": b"previous"})
+        directory.rename(self.into / ".witness_etcd.old")  # Interrupted before rollback.
+        with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.keep(archive)
+        self.assertEqual(self.held(), {"previous": b"previous"})
+
+    def test_parallel_campaigns_and_legacy_archives_preserve_unseen_inputs(self):
+        legacy = {"target": "witness_etcd", "failures": [], "interrupted": False}
+        later = self.root / "parallel.tar"
+        self.archive([b"parallel"]).rename(later)
+        self.keep(self.archive([b"first"], legacy))  # Earlier archives can initialize a corpus.
+        for archive in (later, self.archive([b"different"], legacy)):
+            with self.assertRaisesRegex(SystemExit, "current kept corpus"):
+                self.keep(archive)
+            self.assertEqual(list(self.held().values()), [b"first"])
+        self.keep(self.archive([b"first", b"more"], legacy))
+        self.assertEqual(set(self.held().values()), {b"first", b"more"})
+
+    def test_duplicate_inputs_cannot_satisfy_the_recorded_corpus_size(self):
+        with self.assertRaisesRegex(SystemExit, "repeats a corpus input"):
+            self.keep(self.archive([b"ab", b"ab"]))
+        self.assertIsNone(self.held())
 
     def test_an_input_longer_than_the_targets_max_len_is_refused(self):
         # libFuzzer cuts what it reads to -max_len: a merge of this target

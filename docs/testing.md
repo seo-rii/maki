@@ -1145,13 +1145,17 @@ it, in five jobs:
    target qualified.
 
 What a campaign found outlives its artifacts only once it is committed.
-After a campaign in which a target qualified, download that target's
-merged corpus and keep it:
+After a campaign in which a target qualified, set `run` to its run ID and
+`target` to the target name. Download and keep that target's merged corpus:
 
 ```bash
-gh run download <run> -n fuzz-corpus-<target> -D /tmp/fuzz-corpus-<target>
-python3 -B scripts/fuzz_campaign.py keep --archive /tmp/fuzz-corpus-<target>/merged.tar \
-  --target <target>
+(
+  set -eu
+  download="$(mktemp -d)"
+  trap 'rm -rf -- "$download"' EXIT
+  gh run download "${run:?set run to the campaign run ID}" -n "fuzz-corpus-${target:?set target}" -D "$download"
+  python3 -B scripts/fuzz_campaign.py keep --archive "$download/merged.tar" --target "$target"
+)
 ```
 
 A merge job before the archives (run 45983119347 among them) uploaded the
@@ -1159,8 +1163,14 @@ A merge job before the archives (run 45983119347 among them) uploaded the
 as the merge job now does first:
 
 ```bash
-gh run download <run> -n fuzz-corpus-<target> -D /tmp/fuzz-corpus-<target>/merged
-tar -C /tmp/fuzz-corpus-<target> -cf /tmp/fuzz-corpus-<target>/merged.tar merged
+(
+  set -eu
+  download="$(mktemp -d)"
+  trap 'rm -rf -- "$download"' EXIT
+  gh run download "${run:?set run to the campaign run ID}" -n "fuzz-corpus-${target:?set target}" -D "$download/merged"
+  tar -C "$download" -cf "$download/merged.tar" merged
+  python3 -B scripts/fuzz_campaign.py keep --archive "$download/merged.tar" --target "$target"
+)
 ```
 
 `keep` takes only a merge whose own record (`merged/coverage.json`) names
@@ -1169,7 +1179,12 @@ holds, and only files directly below
 `merged/corpus/`, none longer than the target's `-max_len`. It replaces
 `fuzz/corpus-min/<target>/` with those inputs, named by their SHA-1, less
 those equal to one of the target's seeds; as the merge read the kept corpus
-too, every kept input that still added coverage is among them. The
+too, every kept input that still added coverage is among them. The merge
+records a digest of its input corpus. If another campaign has updated the
+local corpus, `keep` requires every current input to be present in the
+archive. This also allows older archives without a digest to seed an empty
+corpus. To retain new discoveries from a divergent archive, merge its inputs
+with the current corpus first. The
 scheduled `fuzz` job, every later campaign and the default suite then read
 it ([Fuzzing](#fuzzing)). A `fuzz-corpus-*` artifact expires after 90 days:
 those of the 2026-11-27 campaigns (runs 45983119347 and 46062600943) on
