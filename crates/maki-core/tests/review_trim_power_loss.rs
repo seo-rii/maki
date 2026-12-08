@@ -10,7 +10,6 @@
 
 #![allow(clippy::await_holding_lock)]
 
-use std::io;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -23,116 +22,22 @@ use maki_core::engine::{AttachError, CheckpointPolicy, Engine, EngineOptions};
 use maki_core::volume::VolumeOptions;
 use maki_format::geometry::Geometry;
 use maki_format::init;
-use maki_format::journal::{RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE};
-use maki_format::layout;
 use maki_format::superblock::Superblock;
-use maki_test_support::crash_backing::{FaultHook, FaultOp};
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::{CrashableBacking, ReferenceBlockModel};
+
+#[path = "support/journal_sweep.rs"]
+mod journal_sweep;
+
+use journal_sweep::{
+    newest_segment, rolls_expected, segment_for, sync_fault_hook, JournalCoverage,
+};
 
 const UNIT: u32 = 512;
 const DEVICE_UNITS: u64 = 48;
 /// Tiny shards, eight units each: checkpoints and reclamation touch several
 /// of them, not only when asked.
 const SHARD_BYTES: u64 = 8 * UNIT as u64;
-
-/// A journal segment that holds `records` write records.
-fn segment_bytes(records: u64) -> u64 {
-    SEGMENT_HEADER_SIZE as u64 + records * (RECORD_HEADER_SIZE as u64 + UNIT as u64 + 8)
-}
-
-/// The journal segment a seed's workloads run with.
-///
-/// A small segment makes a workload roll the journal constantly. But a roll
-/// seals and syncs the segment it leaves, so with a segment of three records
-/// no more than three are ever appended and not yet synced. The default
-/// segment is never filled here: its workloads never roll, and their
-/// unsynced tail grows to tens of records, which is what a power loss has to
-/// cut and what a restart hands to recovery from the page cache alone. A
-/// sweep needs both, so the seeds take turns: no rolls and long tails,
-/// constant rolls and short tails, and a segment of sixteen records that
-/// gives some of each.
-fn segment_for(seed: u64) -> u64 {
-    match seed % 3 {
-        0 => VolumeOptions::default().journal_segment_size,
-        1 => segment_bytes(3),
-        _ => segment_bytes(16),
-    }
-}
-
-/// Whether `segment_for` gives the seed a segment its workloads fill.
-fn rolls_expected(seed: u64) -> bool {
-    !seed.is_multiple_of(3)
-}
-
-/// A tail of more records than this, appended and not yet synced when the
-/// workload ends, is a long one: more than the smallest segment can leave.
-const LONG_TAIL: u64 = 3;
-
-/// What a sweep's workloads did to the journal. A sweep that stops doing
-/// either still passes, and proves much less, so the tests that run the
-/// committed seeds hold their sweep to both.
-#[derive(Clone, Copy, Debug, Default)]
-struct Journal {
-    /// Automatic rolls.
-    rolls: u64,
-    /// Workloads that ended in a power loss with a long unsynced tail.
-    long_tail_power_losses: u64,
-    /// Workloads that ended in a restart with a long unsynced tail.
-    long_tail_restarts: u64,
-    /// The longest unsynced tail a workload ended with, in records.
-    longest_tail: u64,
-}
-
-impl Journal {
-    /// Record how a workload ended: `tail` records appended and not synced.
-    fn ended(&mut self, tail: u64, power_loss: bool) {
-        if tail > LONG_TAIL {
-            if power_loss {
-                self.long_tail_power_losses += 1;
-            } else {
-                self.long_tail_restarts += 1;
-            }
-        }
-        self.longest_tail = self.longest_tail.max(tail);
-    }
-
-    /// The sweep rolled the journal and ended workloads with long tails at
-    /// least this often.
-    fn assert_at_least(&self, rolls: u64, power_losses: u64, restarts: u64) {
-        assert!(
-            self.rolls >= rolls
-                && self.long_tail_power_losses >= power_losses
-                && self.long_tail_restarts >= restarts,
-            "the sweep no longer covers what it is meant to: {self:?}; expected at least {rolls} \
-             rolls, {power_losses} power losses and {restarts} restarts with more than \
-             {LONG_TAIL} unsynced records"
-        );
-    }
-}
-
-impl std::ops::AddAssign for Journal {
-    fn add_assign(&mut self, other: Self) {
-        self.rolls += other.rolls;
-        self.long_tail_power_losses += other.long_tail_power_losses;
-        self.long_tail_restarts += other.long_tail_restarts;
-        self.longest_tail = self.longest_tail.max(other.longest_tail);
-    }
-}
-
-/// The highest journal segment index on the backing: the active segment's,
-/// once a session has appended. A session numbers the segments it creates
-/// consecutively and a checkpoint never deletes the active one, so the
-/// difference between two readings within a session is the number of
-/// automatic rolls in between.
-fn newest_segment(backing: &CrashableBacking) -> Option<u64> {
-    backing
-        .list(layout::JOURNAL_DIR)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|name| layout::parse_journal_segment(name))
-        .max()
-}
 
 fn superblock() -> Superblock {
     Superblock {
@@ -180,12 +85,12 @@ fn off(unit: u64) -> u64 {
     unit * UNIT as u64
 }
 
-/// Unit-sized content unique to (unit, stamp).
+/// Unit-sized content unique to (unit, stamp), with no zero byte: a written
+/// unit never reads like a trimmed one.
 fn image(unit: u64, stamp: u32) -> Vec<u8> {
-    let mut v = vec![0u8; UNIT as usize];
-    let seed = (unit as u32).wrapping_mul(0x9E37_79B1) ^ stamp.wrapping_mul(0x85EB_CA6B);
-    for (i, b) in v.iter_mut().enumerate() {
-        *b = (seed.wrapping_add(i as u32).wrapping_mul(0x2545_F491) >> 24) as u8 | 1;
+    let mut v = journal_sweep::image(UNIT, unit, stamp);
+    for b in &mut v {
+        *b |= 1;
     }
     v
 }
@@ -194,28 +99,15 @@ fn zeros() -> Vec<u8> {
     vec![0; UNIT as usize]
 }
 
-fn sync_faults(seed: u64, permille: u32, log: Arc<Mutex<Vec<String>>>) -> FaultHook {
-    let rng = Mutex::new(StdRng::seed_from_u64(seed));
-    Arc::new(move |op| match op {
-        FaultOp::SyncData { .. } | FaultOp::SyncDir { .. }
-            if rng.lock().random_range(0..1000) < permille =>
-        {
-            log.lock().push(format!("INJECTED {op:?}"));
-            Some(io::Error::other("injected sync failure"))
-        }
-        _ => None,
-    })
-}
-
 /// What a sweep did, for the tests that hold the sweep itself to something.
 struct Ran {
-    journal: Journal,
+    journal: JournalCoverage,
     /// Every operation with its result, and every injected fault.
     trace: String,
 }
 
 /// Returns what the workloads did to the journal.
-async fn sweep(seed: u64, cycles: usize, fault_permille: u32) -> Journal {
+async fn sweep(seed: u64, cycles: usize, fault_permille: u32) -> JournalCoverage {
     sweep_traced(seed, cycles, fault_permille, true)
         .await
         .journal
@@ -233,20 +125,21 @@ async fn sweep_traced(seed: u64, cycles: usize, fault_permille: u32, worker: boo
     let mut model = ReferenceBlockModel::new(UNIT as usize, DEVICE_UNITS);
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut stamp = 0u32;
-    let segment = segment_for(seed);
+    let segment = segment_for(seed, UNIT);
     let mut engine = try_attach(&backing, segment).await.unwrap();
     if !worker {
         engine.stop_checkpoint_worker().await;
     }
     let history = |log: &Arc<Mutex<Vec<String>>>| log.lock().join("\n  ");
 
-    let mut journal = Journal::default();
+    let mut journal = JournalCoverage::default();
     for cycle in 0..cycles {
         if fault_permille > 0 {
-            backing.set_fault_hook(Some(sync_faults(
+            backing.set_fault_hook(Some(sync_fault_hook(
                 seed ^ cycle as u64,
                 fault_permille,
                 log.clone(),
+                None,
             )));
         }
         // The session's first segment, read after its first write.
@@ -426,7 +319,7 @@ async fn a_sync_fault_sweep_without_the_worker_runs_the_same_way_twice_from_one_
 #[tokio::test]
 async fn writes_and_trims_survive_power_loss_and_restart_cycles() {
     let _serial = maki_test_support::failpoints::test_lock();
-    let mut journal = Journal::default();
+    let mut journal = JournalCoverage::default();
     for seed in 0..24 {
         let ran = sweep(seed, 6, 0).await;
         assert!(
@@ -443,7 +336,7 @@ async fn writes_and_trims_survive_power_loss_and_restart_cycles() {
 #[tokio::test]
 async fn writes_and_trims_with_sync_failures_never_show_foreign_data() {
     let _serial = maki_test_support::failpoints::test_lock();
-    let mut journal = Journal::default();
+    let mut journal = JournalCoverage::default();
     for seed in 0..24 {
         // A failed sync can stop a workload before its first roll, so only
         // the sweep as a whole is held to it.
@@ -459,7 +352,7 @@ async fn writes_and_trims_with_sync_failures_never_show_foreign_data() {
 #[ignore = "release gate: long randomized trim durability sweep"]
 async fn trim_power_loss_gate_full() {
     let _serial = maki_test_support::failpoints::test_lock();
-    let mut journal = Journal::default();
+    let mut journal = JournalCoverage::default();
     for seed in maki_test_support::seeds::gate(400) {
         journal += sweep(seed, 10, if seed % 2 == 0 { 0 } else { 120 }).await;
     }

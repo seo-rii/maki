@@ -63,65 +63,30 @@ use maki_core::error::CoreError;
 use maki_core::volume::VolumeOptions;
 use maki_format::geometry::Geometry;
 use maki_format::init;
-use maki_format::journal::{RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE};
 use maki_format::layout;
 use maki_format::superblock::Superblock;
 use maki_test_support::crash_backing::FaultOp;
 use maki_test_support::fake_provider::FakeCryptoProvider;
 use maki_test_support::{CrashableBacking, ManualClock, ReferenceBlockModel};
 
+#[path = "support/journal_sweep.rs"]
+mod journal_sweep;
+
+use journal_sweep::{
+    newest_segment, rolls_expected, segment_for, sync_fault_hook, JournalCoverage,
+};
+
 const UNIT: u32 = 512;
 const DEVICE_UNITS: u64 = 48;
 /// Tiny shards: eight units each, so a workload spreads over six of them.
 const SHARD_BYTES: u64 = 8 * UNIT as u64;
 
-/// A journal segment that holds `records` records of a `unit`-sized write.
-fn segment_bytes(unit: u32, records: u64) -> u64 {
-    let record = RECORD_HEADER_SIZE as u64 + unit as u64 + 8;
-    SEGMENT_HEADER_SIZE as u64 + records * record
-}
-
-/// The journal segment a seed's workloads run with.
-///
-/// A small segment makes a workload roll the journal constantly, not only
-/// when a checkpoint is asked for. But a roll seals and syncs the segment it
-/// leaves, so with a segment of three records no more than three are ever
-/// appended and not yet synced. The default segment is never filled here:
-/// its workloads never roll, and their unsynced tail grows to tens of
-/// records, which is what a power loss has to cut and what a restart hands
-/// to recovery from the page cache alone. A sweep needs both, so the seeds
-/// take turns: no rolls and long tails, constant rolls and short tails, and
-/// a segment of sixteen records that gives some of each.
-fn segment_for(seed: u64, unit: u32) -> u64 {
-    match seed % 3 {
-        0 => VolumeOptions::default().journal_segment_size,
-        1 => segment_bytes(unit, 3),
-        _ => segment_bytes(unit, 16),
-    }
-}
-
-/// Whether `segment_for` gives the seed a segment its workloads fill.
-fn rolls_expected(seed: u64) -> bool {
-    !seed.is_multiple_of(3)
-}
-
-/// A tail of more records than this, appended and not yet synced when the
-/// workload ends, is a long one: more than the smallest segment can leave.
-const LONG_TAIL: u64 = 3;
-
-/// What a sweep's workloads did to the journal. A sweep that stops doing
-/// either still passes, and proves much less, so the tests that run the
-/// committed seeds hold their sweep to both.
+/// What a sweep's workloads did: to the journal, as every sweep counts it,
+/// and what only these sweeps do.
 #[derive(Clone, Copy, Debug, Default)]
 struct Journal {
-    /// Automatic rolls.
-    rolls: u64,
-    /// Workloads that ended in a power loss with a long unsynced tail.
-    long_tail_power_losses: u64,
-    /// Workloads that ended in a restart with a long unsynced tail.
-    long_tail_restarts: u64,
-    /// The longest unsynced tail a workload ended with, in records.
-    longest_tail: u64,
+    /// Automatic rolls and long unsynced tails.
+    coverage: JournalCoverage,
     /// Checkpoints a write ran inline at the journal or overlay bound.
     inline_reclaims: u64,
     /// Checkpoints the background worker ran: every checkpoint of a session
@@ -148,27 +113,13 @@ struct Journal {
 impl Journal {
     /// Record how a workload ended: `tail` records appended and not synced.
     fn ended(&mut self, tail: u64, power_loss: bool) {
-        if tail > LONG_TAIL {
-            if power_loss {
-                self.long_tail_power_losses += 1;
-            } else {
-                self.long_tail_restarts += 1;
-            }
-        }
-        self.longest_tail = self.longest_tail.max(tail);
+        self.coverage.ended(tail, power_loss);
     }
 
     /// The sweep rolled the journal and ended workloads with long tails at
     /// least this often.
     fn assert_at_least(&self, rolls: u64, power_losses: u64, restarts: u64) {
-        assert!(
-            self.rolls >= rolls
-                && self.long_tail_power_losses >= power_losses
-                && self.long_tail_restarts >= restarts,
-            "the sweep no longer covers what it is meant to: {self:?}; expected at least {rolls} \
-             rolls, {power_losses} power losses and {restarts} restarts with more than \
-             {LONG_TAIL} unsynced records"
-        );
+        self.coverage.assert_at_least(rolls, power_losses, restarts);
     }
 
     /// The sweep reclaimed inline and the worker checkpointed at least this
@@ -210,10 +161,7 @@ impl Journal {
 
 impl std::ops::AddAssign for Journal {
     fn add_assign(&mut self, other: Self) {
-        self.rolls += other.rolls;
-        self.long_tail_power_losses += other.long_tail_power_losses;
-        self.long_tail_restarts += other.long_tail_restarts;
-        self.longest_tail = self.longest_tail.max(other.longest_tail);
+        self.coverage += other.coverage;
         self.inline_reclaims += other.inline_reclaims;
         self.worker_checkpoints += other.worker_checkpoints;
         self.killed_writes += other.killed_writes;
@@ -224,20 +172,6 @@ impl std::ops::AddAssign for Journal {
         self.late_racing_barriers += other.late_racing_barriers;
         self.late_racing_checkpoints += other.late_racing_checkpoints;
     }
-}
-
-/// The highest journal segment index on the backing: the active segment's,
-/// once a session has appended. A session numbers the segments it creates
-/// consecutively and a checkpoint never deletes the active one, so the
-/// difference between two readings within a session is the number of
-/// automatic rolls in between.
-fn newest_segment(backing: &CrashableBacking) -> Option<u64> {
-    backing
-        .list(layout::JOURNAL_DIR)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|name| layout::parse_journal_segment(name))
-        .max()
 }
 
 /// The ciphertext the sweep's provider returns.
@@ -402,32 +336,6 @@ impl Trace {
     }
 }
 
-fn sync_fault_hook(
-    seed: u64,
-    permille: u32,
-    faults: Arc<Mutex<Vec<String>>>,
-    verbose: Option<&'static str>,
-) -> maki_test_support::crash_backing::FaultHook {
-    let fault_rng = Mutex::new(StdRng::seed_from_u64(seed));
-    Arc::new(move |op| {
-        let text = format!("{op:?}");
-        if verbose.is_some_and(|needle| {
-            text.contains(needle) || text.contains("catalog") || text.contains("alloc")
-        }) {
-            faults.lock().push(format!("  op {text}"));
-        }
-        match op {
-            FaultOp::SyncData { .. } | FaultOp::SyncDir { .. }
-                if fault_rng.lock().random_range(0..1000) < permille =>
-            {
-                faults.lock().push(format!("INJECTED {text}"));
-                Some(io::Error::other("injected sync failure"))
-            }
-            _ => None,
-        }
-    })
-}
-
 /// The backing operations of a cycle within which a kill is drawn. Most
 /// cycles run more, so a drawn kill usually falls inside the cycle's
 /// workload (in about six cycles of seven); the others end alive.
@@ -462,12 +370,7 @@ fn off(unit: u64) -> u64 {
 /// Unit-sized content unique to (unit, stamp) so a foreign or torn value is
 /// distinguishable from any legitimate one.
 fn image(unit: u64, stamp: u32) -> Vec<u8> {
-    let mut v = vec![0u8; UNIT as usize];
-    let seed = (unit as u32).wrapping_mul(0x9E37_79B1) ^ stamp.wrapping_mul(0x85EB_CA6B);
-    for (i, b) in v.iter_mut().enumerate() {
-        *b = (seed.wrapping_add(i as u32).wrapping_mul(0x2545_F491) >> 24) as u8;
-    }
-    v
+    journal_sweep::image(UNIT, unit, stamp)
 }
 
 /// Compare every unit after a recovery against the oracle and adopt what
@@ -806,7 +709,7 @@ async fn sweep_verbose(seed: u64, cycles: usize, mode: Mode) -> Ran {
             backing.set_fault_hook(None);
         }
         if let (Some(first), Some(last)) = (first_segment, newest_segment(&backing)) {
-            journal.rolls += last - first;
+            journal.coverage.rolls += last - first;
         }
         let stats = engine.stats().await;
         journal.ended(
@@ -888,7 +791,7 @@ async fn random_workloads_survive_power_loss_and_restart_cycles() {
     for seed in 0..120u64 {
         let ran = sweep(seed, 4, 0).await;
         assert!(
-            ran.rolls > 0 || !rolls_expected(seed),
+            ran.coverage.rolls > 0 || !rolls_expected(seed),
             "seed {seed}: the workload never rolled the journal"
         );
         journal += ran;
@@ -949,7 +852,7 @@ async fn random_workloads_with_tight_checkpoint_bounds_keep_the_oracle() {
     journal.assert_at_least(450, 20, 4);
     journal.assert_automatic_checkpoints(40, 250);
     assert!(
-        journal.longest_tail <= PENDING_RECORDS,
+        journal.coverage.longest_tail <= PENDING_RECORDS,
         "a write left more than {PENDING_RECORDS} records unsynced: {journal:?}"
     );
 }
@@ -1049,7 +952,10 @@ async fn phase_r3b_durability_gate_full() {
     // checkpoints.
     journal.assert_at_least(4500, 200, 70);
     journal.assert_automatic_checkpoints(900, 2700);
-    assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
+    assert!(
+        journal.coverage.longest_tail <= PENDING_RECORDS,
+        "{journal:?}"
+    );
     let mut journal = Journal::default();
     for seed in maki_test_support::seeds::gate(600) {
         let faults = if seed % 3 == 2 { 150 } else { 0 };
@@ -1643,7 +1549,7 @@ async fn concurrent_sweep_with(
         }
 
         backing.set_fault_hook(None);
-        journal.rolls += created
+        journal.coverage.rolls += created
             .load(std::sync::atomic::Ordering::Relaxed)
             .saturating_sub(1);
         let stats = engine.stats().await;
@@ -1753,7 +1659,10 @@ async fn phase_r3b_concurrent_gate_full() {
     // late, 196 of those checkpoints.
     journal.assert_automatic_checkpoints(1100, 4500);
     journal.assert_racing_barriers(1200, 400, 120);
-    assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
+    assert!(
+        journal.coverage.longest_tail <= PENDING_RECORDS,
+        "{journal:?}"
+    );
 }
 
 /// The concurrent writers under the bounds of `tighten`: inline reclaims
@@ -1772,7 +1681,10 @@ async fn concurrent_partial_unit_workloads_with_tight_checkpoint_bounds() {
     // of them late, 19 to 23 of those checkpoints.
     journal.assert_automatic_checkpoints(15, 330);
     journal.assert_racing_barriers(90, 30, 10);
-    assert!(journal.longest_tail <= PENDING_RECORDS, "{journal:?}");
+    assert!(
+        journal.coverage.longest_tail <= PENDING_RECORDS,
+        "{journal:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
