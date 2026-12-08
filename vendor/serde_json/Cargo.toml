@@ -13,11 +13,7 @@
 edition = "2021"
 rust-version = "1.71"
 name = "serde_json"
-version = "1.0.151"
-authors = [
-    "Erick Tryzelaar <erick.tryzelaar@gmail.com>",
-    "David Tolnay <dtolnay@gmail.com>",
-]
+version = "1.0.157"
 build = "build.rs"
 autolib = false
 autobins = false
@@ -69,7 +65,8 @@ default = ["std"]
 float_roundtrip = []
 preserve_order = [
     "indexmap",
-    "std",
+    "alloc",
+    "dep:foldhash",
 ]
 raw_value = []
 std = [
@@ -126,9 +123,15 @@ path = "tests/maki_number.rs"
 name = "maki_float"
 path = "tests/maki_float.rs"
 
+[dependencies.foldhash]
+version = "0.2"
+optional = true
+default-features = false
+
 [dependencies.indexmap]
 version = "2.2.3"
 optional = true
+default-features = false
 
 [dependencies.itoa]
 version = "1.0"
@@ -175,7 +178,7 @@ version = "1.0.166"
 version = "0.1.8"
 
 [dev-dependencies.trybuild]
-version = "1.0.108"
+version = "1.0.125"
 features = ["diff"]
 
 [target."cfg(any())".dependencies.serde]
