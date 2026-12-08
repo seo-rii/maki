@@ -450,6 +450,22 @@ class StopTogether(unittest.TestCase):
                             for name in ("stop1", "stop2", "stop3")))
         self.assertLessEqual(now[0], 60.001)
 
+    def test_an_inactive_daemon_that_restarts_while_another_stops_fails_the_report(self):
+        host = self.host
+        responses = {"maki@stop1.service": iter(["inactive", "failed"]),
+                     "maki@stop2.service": iter(["deactivating", "inactive"])}
+
+        def changing(argv, **options):
+            if argv[:2] == ["systemctl", "show"] and argv[-1] in responses:
+                state = next(responses[argv[-1]])
+                return subprocess.CompletedProcess(argv, 0, stdout=state)
+            return host(argv, **options)
+
+        with mock.patch.object(self, "host", changing), self.assertRaisesRegex(RuntimeError, "stop1.service is failed"):
+            self.stop()
+        report = json.loads((self.work / "stop-together.json").read_text())
+        self.assertFalse(report["passed"])
+
     def test_report_records_postcondition_failures(self):
         self.mounted = "stop2"
         with self.assertRaisesRegex(RuntimeError, "still mounted"):

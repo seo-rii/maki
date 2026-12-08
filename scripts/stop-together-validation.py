@@ -231,12 +231,12 @@ def await_stops(volumes, run, sleep, clock=time.monotonic):
 
 
 def settled_states(units, run, sleep, clock, looks, interval):
-    """Collect inactive and failed states within one budget shared by these units."""
-    stopping = list(units)
+    """Return units observed settled in the same poll, within one shared budget."""
     settled = {}
     deadline = clock() + looks * interval
     for _ in range(looks):
-        for unit in stopping.copy():
+        settled.clear()
+        for unit in units:
             remaining = deadline - clock()
             if remaining <= 0:
                 return settled
@@ -245,9 +245,8 @@ def settled_states(units, run, sleep, clock, looks, interval):
             except subprocess.TimeoutExpired:
                 continue
             if clock() <= deadline and state in ("inactive", "failed"):
-                stopping.remove(unit)
                 settled[unit] = state
-        if not stopping:
+        if len(settled) == len(units):
             break
         sleep(min(interval, max(0, deadline - clock())))
     return settled
