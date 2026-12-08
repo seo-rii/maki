@@ -194,7 +194,7 @@ class ForegroundInterrupt(unittest.TestCase):
     interrupted, also when the log's reader is gone by then.
     """
 
-    def run_interrupted(self, lose_reader):
+    def run_interrupted(self, lose_reader, interrupt=signal.SIGINT):
         launcher = SCRIPT[SCRIPT.index('    if [[ "$background" == false ]]; then\n'):
                           SCRIPT.index('    nohup "$snapshot_runner"')]
         logging = SCRIPT[SCRIPT.index("log() {\n"):SCRIPT.index("pass_count=0\n")]
@@ -248,13 +248,13 @@ class ForegroundInterrupt(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "the log's tee did not copy the worker's line")
             time.sleep(0.01)
 
-        os.killpg(process.pid, signal.SIGINT)
+        os.killpg(process.pid, interrupt)
         if lose_reader:
             os.kill(reader, signal.SIGKILL)
         # Once the group was signalled, the reader either is dying of it or
         # ignored it: release cleanup only after its fate is settled.
-        while not (process_state(reader) in (None, "Z") or ignores(reader, signal.SIGINT)):
-            self.assertLess(time.monotonic(), deadline, "the log's reader neither died nor ignored SIGINT")
+        while not (process_state(reader) in (None, "Z") or ignores(reader, interrupt)):
+            self.assertLess(time.monotonic(), deadline, f"the log's reader neither died nor ignored {interrupt.name}")
             time.sleep(0.01)
         # Opened without blocking, so a worker that never reaches cleanup
         # fails the test instead of hanging it.
@@ -280,15 +280,17 @@ class ForegroundInterrupt(unittest.TestCase):
             time.sleep(0.01)
         log = log_path.read_text()
         status = (run_dir / "status").read_text()
-        self.assertEqual(returncode, 130, f"{status}\n{log}")
-        self.assertIn("state=failed\nexit_code=130\n", status)
+        self.assertEqual(returncode, 128 + interrupt, f"{status}\n{log}")
+        self.assertIn(f"state=failed\nexit_code={returncode}\n", status)
         return log
 
     def test_an_interrupted_foreground_run_cleans_up_and_logs_the_result(self):
-        log = self.run_interrupted(lose_reader=False)
-        self.assertIn("cleanup begins", log)
-        self.assertIn("cleanup ends", log)
-        self.assertIn("RESULT: FAIL (exit 130 after 0 checks)", log)
+        for interrupt in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(interrupt=interrupt.name):
+                log = self.run_interrupted(lose_reader=False, interrupt=interrupt)
+                self.assertIn("cleanup begins", log)
+                self.assertIn("cleanup ends", log)
+                self.assertIn(f"RESULT: FAIL (exit {128 + interrupt} after 0 checks)", log)
 
     def test_cleanup_outlives_a_lost_log_reader(self):
         log = self.run_interrupted(lose_reader=True)
