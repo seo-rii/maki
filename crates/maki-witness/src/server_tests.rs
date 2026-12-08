@@ -19,6 +19,7 @@ impl Fixture {
     /// `listed` false, only another one: the client is trusted by the CA but
     /// has no role.
     fn listing(listed: bool) -> Self {
+        install_log_capture();
         let dir = tempfile::tempdir().unwrap();
         let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let client_cert = rcgen::generate_simple_self_signed(vec!["alice".into()]).unwrap();
@@ -365,29 +366,62 @@ fn failed_thread_spawn_releases_connection_and_serves_next_client() {
     assert_eq!(table.state.lock().unwrap().live, 0);
 }
 
-/// What the server logged while `action` ran on this thread.
-pub(super) fn logged<T>(action: impl FnOnce() -> T) -> (T, String) {
-    #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Install the subscriber before any fixture can serve requests. A callsite
+/// first reached on a thread without a subscriber can otherwise cache no
+/// interest and suppress the same event on the capturing thread.
+fn install_log_capture() {
+    struct Lines;
     impl Write for Lines {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            CAPTURED.with_borrow_mut(|capture| {
+                if let Some(lines) = capture {
+                    lines.extend_from_slice(bytes);
+                }
+            });
             Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let lines = Lines::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    let result = tracing::subscriber::with_default(subscriber, action);
-    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(|| Lines)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+}
+
+/// What the server logged while `action` ran on this thread.
+pub(super) fn logged<T>(action: impl FnOnce() -> T) -> (T, String) {
+    install_log_capture();
+    let previous = CAPTURED.replace(Some(Vec::new()));
+    let result = action();
+    let text = String::from_utf8(CAPTURED.replace(previous).unwrap()).unwrap();
     (result, text)
+}
+
+#[test]
+fn captures_a_callsite_first_used_by_another_thread() {
+    fn emit(label: &str) {
+        tracing::warn!(label);
+    }
+
+    let ((), text) = logged(|| {
+        std::thread::spawn(|| emit("uncaptured first use"))
+            .join()
+            .unwrap();
+        emit("captured second use");
+    });
+    assert!(text.contains("captured second use"), "{text}");
+    assert!(!text.contains("uncaptured first use"), "{text}");
 }
 
 /// Serve `connections` connections of the fixture's listener on this thread,
@@ -437,7 +471,7 @@ fn a_request_answered_as_unavailable_is_logged_with_its_role_action_and_cause() 
     let (answer, text) = serve_inline(fixture, 1, handler, |client| {
         client.call::<_, serde_json::Value>(&inspect_request())
     });
-    assert!(answer.is_err());
+    assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::Other);
     assert!(text.contains("WARN"), "{text}");
     assert!(
         text.contains("the state directory cannot be read"),
