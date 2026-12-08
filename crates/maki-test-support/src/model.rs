@@ -44,9 +44,6 @@ pub struct ReferenceBlockModel {
     /// Failed writes a crash may surface: until a newer acknowledged write
     /// to the unit is durable.
     failed_crash: HashMap<u64, Vec<Vec<u8>>>,
-    /// Units acknowledged after their last failed write but not yet
-    /// durable: the next FLUSH retires their `failed_crash` values.
-    superseded: HashSet<u64>,
     /// `crash` was declared and nothing was written or flushed since.
     crashed: bool,
 }
@@ -60,7 +57,6 @@ impl ReferenceBlockModel {
             pending: HashMap::new(),
             failed_live: HashMap::new(),
             failed_crash: HashMap::new(),
-            superseded: HashSet::new(),
             crashed: false,
         }
     }
@@ -89,9 +85,6 @@ impl ReferenceBlockModel {
         self.failed_live.remove(&unit);
         if fua {
             self.failed_crash.remove(&unit);
-            self.superseded.remove(&unit);
-        } else if self.failed_crash.contains_key(&unit) {
-            self.superseded.insert(unit);
         }
     }
 
@@ -122,7 +115,6 @@ impl ReferenceBlockModel {
                 set.push(data.to_vec());
             }
         }
-        self.superseded.remove(&unit);
     }
 
     /// Acknowledge a FLUSH: every acknowledged write becomes durable.
@@ -132,9 +124,16 @@ impl ReferenceBlockModel {
             if let Some(last) = versions.into_iter().last() {
                 self.durable.insert(unit, vec![last]);
             }
-        }
-        for unit in std::mem::take(&mut self.superseded) {
-            self.failed_crash.remove(&unit);
+            // This acknowledgement is durable. Only failures after it may
+            // still have landed, including when a newer failed write exists.
+            match self.failed_live.get(&unit) {
+                Some(later) => {
+                    self.failed_crash.insert(unit, later.clone());
+                }
+                None => {
+                    self.failed_crash.remove(&unit);
+                }
+            }
         }
     }
 
@@ -233,7 +232,6 @@ impl ReferenceBlockModel {
         self.pending.clear();
         self.failed_live.clear();
         self.failed_crash.clear();
-        self.superseded.clear();
         self.crashed = true;
     }
 
@@ -348,10 +346,10 @@ mod tests {
         model.write_failed(7, &newer);
         model.flush();
         let allowed = model.allowed_after_crash(7);
-        assert!(
-            allowed.contains(&failed.to_vec()) && allowed.contains(&newer.to_vec()),
-            "a failed write after the acknowledged one keeps both possible"
-        );
+        assert_eq!(allowed, vec![acked.to_vec(), newer.to_vec()]);
+        model.crash();
+        assert!(model.crash_adopt(7, &failed).is_err());
+        model.crash_adopt(7, &newer).unwrap();
 
         // A failed write that is not superseded survives a FLUSH and is
         // adopted like any other allowed value.
