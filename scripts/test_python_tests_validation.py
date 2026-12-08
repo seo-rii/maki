@@ -116,6 +116,36 @@ class PythonTestRunner(unittest.TestCase):
         self.assert_passes(result)
         self.assertIn("2 allowed", result.stderr)
 
+    def test_setup_class_skip_requires_its_scope_and_counts_no_executed_cases(self):
+        self.module("test_setup", """
+            import unittest
+            class Deferred(unittest.TestCase):
+                @classmethod
+                def setUpClass(cls):
+                    raise unittest.SkipTest("missing class fixture")
+                def test_first(self): pass
+                def test_second(self): pass
+            """)
+        scope = "fixture.test_setup.Deferred"
+        result = self.run_tests("--allow-skip", scope, scope)
+        self.assert_passes(result)
+        self.assertIn("0 tests ran, 1 skipped (1 allowed)", result.stderr)
+        self.assert_fails(self.run_tests("--allow-skip", scope + ".test_first", scope),
+                          "not allowed", "missing class fixture")
+
+    def test_setup_module_skip_is_allowed_by_module_id(self):
+        self.module("test_setup", """
+            import unittest
+            def setUpModule():
+                raise unittest.SkipTest("missing module fixture")
+            class Deferred(unittest.TestCase):
+                def test_one(self): pass
+            """)
+        scope = "fixture.test_setup"
+        result = self.run_tests("--allow-skip", scope, scope)
+        self.assert_passes(result)
+        self.assertIn("0 tests ran, 1 skipped (1 allowed)", result.stderr)
+
     def test_a_prefix_of_a_name_allows_nothing(self):
         self.module("test_suite", SUITE)
         result = self.run_tests("--allow-skip", "fixture.test_suite.Too",

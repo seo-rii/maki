@@ -58,7 +58,14 @@ def skipped_id(test):
     # A skipped subtest is reported with its parameters; the test it belongs
     # to is what an allowance names.
     case = getattr(test, "test_case", test)
-    return case.id()
+    identifier = case.id()
+    # unittest gives a skipped class/module fixture a synthetic id such as
+    # "setUpClass (package.TestClass)". Its allowance must cover that scope.
+    for fixture in ("setUpClass", "tearDownClass", "setUpModule", "tearDownModule"):
+        prefix = fixture + " ("
+        if identifier.startswith(prefix) and identifier.endswith(")"):
+            return identifier[len(prefix):-1]
+    return identifier
 
 
 def main(arguments):
@@ -83,13 +90,13 @@ def main(arguments):
     skips = [(skipped_id(test), test.id(), reason) for test, reason in result.skipped]
     refused = [skip for skip in skips if not any(covers(entry, skip[0]) for entry in allowed)]
     if skips:
-        print(f"python tests: {len(loaded)} tests ran, {len(skips)} skipped "
+        print(f"python tests: {result.testsRun} tests ran, {len(skips)} skipped "
               f"({len(skips) - len(refused)} allowed)", file=sys.stderr)
         for owner, test_id, reason in skips:
             verdict = "not allowed" if (owner, test_id, reason) in refused else "allowed"
             print(f"  {verdict}: {test_id}: {reason}", file=sys.stderr)
     else:
-        print(f"python tests: {len(loaded)} tests ran, none skipped", file=sys.stderr)
+        print(f"python tests: {result.testsRun} tests ran, none skipped", file=sys.stderr)
     if refused:
         problems.append(f"{len(refused)} skipped tests are not allowed to skip here: install "
                         "what they need, or run them where they can run")

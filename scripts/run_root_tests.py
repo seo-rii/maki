@@ -33,7 +33,8 @@ permission for others to such directories for the duration of the run.
 
 Anything a test still reports as skipped is listed at the end. A test that
 reports it needs root although it ran as root fails the run, and so does an
-entry owned by root left in the checkout or the build tree, which later
+execution that selects no runnable tests. It also rejects an entry owned
+by root left in the checkout or the build tree, which later
 unprivileged steps and the build cache could not replace.
 """
 
@@ -45,6 +46,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent.parent
 OWN_OPTION = "--open-build-tree"
@@ -110,6 +112,8 @@ ROOT_TARGETS = (
 # below a header naming the test.
 SKIP_NOTICE = re.compile(r"\bskip(?:s|ped|ping)?\b", re.IGNORECASE)
 NEEDS_ROOT = re.compile(r"\bneeds? root\b", re.IGNORECASE)
+TEST_RESULT = re.compile(r"^test result: (?:ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed\b")
+ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
 OUTPUT_HEADER = re.compile(r"^---- (\S+) stdout ----$")
 
 
@@ -227,15 +231,43 @@ def owned_by(uid, trees):
     return found
 
 
+def harness_count(line):
+    """Executed cases in a plain, terse, JSON or JUnit libtest result."""
+    summary = TEST_RESULT.match(ANSI_COLOR.sub("", line))
+    if summary:
+        return int(summary[1]) + int(summary[2])
+    if line.startswith("{"):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if isinstance(event, dict) and event.get("type") == "suite" and event.get("event") in ("ok", "failed"):
+            if all(type(event.get(key)) is int and event[key] >= 0 for key in ("passed", "failed")):
+                return event["passed"] + event["failed"]
+    if line.startswith("<?xml") or line.startswith("<testsuites>") or line.startswith("<testsuite "):
+        # Test output can span lines. All counts are in the suite's opening tag.
+        tag = re.search(r"<testsuite\s[^>]+>", line)
+        if tag:
+            try:
+                suite = ElementTree.fromstring(tag[0][:-1] + "/>")
+                return int(suite.attrib["tests"]) - int(suite.attrib["skipped"])
+            except (ElementTree.ParseError, ValueError, KeyError):
+                pass
+    return None
+
+
 def run_target(command, directory):
-    """Run one test executable, forward its output, return (status, skip notices)."""
-    notices, test = [], None
+    """Run one test executable, forward its output, return its status, skip notices and executed count."""
+    notices, test, executed = [], None, None
     live_output = any(arg in ("--nocapture", "--no-capture") for arg in command)
     with subprocess.Popen(command, cwd=directory, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace") as process:
         for line in process.stdout:
             print(line, end="", flush=True)
+            count = harness_count(line)
+            if count is not None:
+                executed = count
             header = OUTPUT_HEADER.match(line)
             if header:
                 test = header.group(1)
@@ -249,7 +281,7 @@ def run_target(command, directory):
                 if not re.match(r"^test result:|^test \S+ \.\.\.", message) and (
                         SKIP_NOTICE.search(message) or NEEDS_ROOT.search(message)):
                     notices.append(message)
-        return process.wait(), notices
+        return process.wait(), notices, executed
 
 
 def run(arguments):
@@ -284,6 +316,9 @@ def run(arguments):
     scratch = Path(tempfile.mkdtemp(prefix="maki-root-tests-", dir=SCRATCH_PARENT))
     scratch.chmod(0o755)
     opened, failed, skipped, left = [], [], [], []
+    counts = []
+    passed = 0
+    reporting_only = any(arg in ("--list", "--help", "-h") for arg in harness_arguments)
     try:
         closed = closed_to_others([scratch, *executables])
         if closed and not open_build_tree:
@@ -319,11 +354,14 @@ def run(arguments):
             executable, package = tests[target]
             library_path = os.pathsep.join(map(str, [executable.parent, executable.parent.parent, *libdirs]))
             print(f"\nroot: {target}", flush=True)
-            status, notices = run_target(
+            status, notices, executed = run_target(
                 [*sudo, "env", "-i", *environment, f"CARGO_MANIFEST_DIR={package}",
                  f"LD_LIBRARY_PATH={library_path}", str(executable), "--show-output", *harness_arguments], package)
+            counts.append(executed)
             if status:
                 failed.append(target)
+            elif executed:
+                passed += 1
             skipped += [f"{target}: {notice}" for notice in notices]
         left = sorted(owned_by(0, trees) - before)
     finally:
@@ -331,11 +369,20 @@ def run(arguments):
                     for entry, mode in reversed(opened)]
         removal = subprocess.call([*sudo, "rm", "-rf", "--", str(scratch)])
 
-    print(f"\nroot-only tests: {len(ROOT_TARGETS) - len(failed)} of {len(ROOT_TARGETS)} "
-          "targets passed as root", flush=True)
+    if None in counts:
+        # Listing tests and printing help do not execute any cases.
+        print(f"\nroot-only targets: {len(counts) - len(failed)} of {len(counts)} exited successfully",
+              flush=True)
+    else:
+        print(f"\nroot-only tests: {passed} of {len(counts)} targets passed as root "
+              f"({sum(counts)} tests ran)", flush=True)
     print("still reported as skipped (see docs/testing.md):\n  "
           + "\n  ".join(skipped or ["nothing"]), flush=True)
     status = 0
+    if None in counts and not failed and not reporting_only:
+        status = fail("a root test target printed no libtest result")
+    elif not reporting_only and not any(counts):
+        status = fail("no test ran as root; check the harness filter and ignored tests")
     if failed:
         status = fail("failed as root: " + ", ".join(failed))
     unprivileged = [notice for notice in skipped if NEEDS_ROOT.search(notice)]

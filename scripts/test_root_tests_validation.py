@@ -481,6 +481,26 @@ class RootRunner(unittest.TestCase):
         self.assertEqual(self.invoke(), 101)
         self.assertEqual(self.log("tests"), [])
 
+    def test_machine_readable_harness_counts_exclude_ignored_cases(self):
+        self.assertEqual(runner.harness_count(
+            '{ "type": "suite", "event": "ok", "passed": 0, "failed": 0, "ignored": 2 }'), 0)
+        self.assertIsNone(runner.harness_count('{ "type": "suite", "event": "started", "test_count": 2 }'))
+        self.assertEqual(runner.harness_count(
+            '<?xml version="1.0"?><testsuites><testsuite name="test" tests="3" skipped="2" >'), 1)
+
+    def test_a_filter_must_run_at_least_one_test_across_the_targets(self):
+        empty = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out;"
+        outputs = dict.fromkeys(runner.ROOT_TARGETS, empty)
+        self.compile(outputs=outputs)
+        self.assertEqual(self.invoke("--workspace", "--", "--exact", "renamed_test"), 1)
+        self.assertIn("no test ran as root", self.errors.getvalue())
+        self.assertIn("0 tests ran", self.output.getvalue())
+
+        outputs[runner.ROOT_TARGETS[-1]] = PASSED
+        self.compile(outputs=outputs)
+        self.assertEqual(self.invoke("--workspace", "--", "--exact", "case"), 0)
+        self.assertIn(f"1 of {len(outputs)} targets passed as root", self.output.getvalue())
+
     def test_one_failing_target_fails_the_run_without_hiding_the_others(self):
         failing = runner.ROOT_TARGETS[1]
         self.compile(statuses={failing: 101})
