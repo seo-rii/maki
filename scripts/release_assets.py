@@ -15,6 +15,7 @@ the standard library.
 
 import argparse
 from contextlib import ExitStack
+import gzip
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -145,6 +147,45 @@ def revision_count(checkout, commit):
         return git(directory, "rev-list", "--count", commit)
 
 
+def verify_source(path, checkout, commit, prefix):
+    """Compare the archived paths, executable bits and blob contents with the commit."""
+    listing = subprocess.check_output(["git", "--no-replace-objects", "-C", checkout,
+                                       "ls-tree", "-rz", "-t", commit])
+    expected = {prefix: (b"040000", None)}
+    for entry in listing.rstrip(b"\0").split(b"\0"):
+        metadata, name = entry.split(b"\t", 1)
+        mode, _, oid = metadata.split()
+        expected[prefix + "/" + name.decode("utf-8", "surrogateescape")] = mode, oid
+    try:
+        with gzip.open(path, "rb") as compressed, tarfile.open(fileobj=compressed, mode="r|") as archive:
+            if archive.pax_headers.get("comment") != commit:
+                fail("source archive does not identify the release commit")
+            for member in archive:
+                mode, oid = expected.pop(member.name, (None, None))
+                if mode == b"040000" and member.isdir():
+                    continue
+                if mode == b"120000" and member.issym():
+                    target = member.linkname.encode("utf-8", "surrogateescape")
+                    digest = hashlib.sha1(f"blob {len(target)}\0".encode() + target)
+                elif (mode in (b"100644", b"100755") and member.isfile()
+                      and bool(member.mode & 0o100) == (mode == b"100755")):
+                    digest = hashlib.sha1(f"blob {member.size}\0".encode())
+                    with archive.extractfile(member) as contents:
+                        for block in iter(lambda: contents.read(1 << 20), b""):
+                            digest.update(block)
+                else:
+                    fail(f"unexpected source archive member or mode: {member.name}")
+                if digest.hexdigest().encode() != oid:
+                    fail(f"source archive member differs from the commit: {member.name}")
+            # Consume the gzip trailer so a truncated checksum also fails.
+            while compressed.read(1 << 20):
+                pass
+    except (OSError, EOFError, tarfile.TarError) as error:
+        fail(f"invalid source archive: {error}")
+    if expected:
+        fail(f"source archive lacks {next(iter(expected))}")
+
+
 def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, notes, cargo_toml):
     if not COMMIT.fullmatch(commit):
         fail(f"{commit!r} is not a full commit id")
@@ -194,7 +235,11 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
     expected_version = rf"{re.escape(version)}~rc\+rev[1-9][0-9]*\.git{commit[:12]}"
     if not isinstance(package_version, str) or not re.fullmatch(expected_version, package_version):
         fail(f"package version {package_version!r} does not identify {version} at {commit}")
-    expected_revision = revision_count(cargo_toml.resolve().parent, commit)
+    checkout = cargo_toml.resolve().parent
+    tree = output_of(["git", "--no-replace-objects", "-C", str(checkout), "rev-parse", f"{commit}^{{tree}}"])
+    if deb_manifest["source"]["tree"] != tree:
+        fail("the manifest source tree differs from the release commit")
+    expected_revision = revision_count(checkout, commit)
     if package_version != f"{version}~rc+rev{expected_revision}.git{commit[:12]}":
         fail(f"package version {package_version!r} does not identify revision {expected_revision} of {commit}")
     if distribution.get("id") != "debian" or distribution.get("version_id") != "12":
@@ -251,6 +296,11 @@ def assemble(tag, commit, repository, deb_bundle, rpm_bundle, template, output, 
                             str(output / names["deb"])]).splitlines()
         if fields != ["maki", package_version, deb_architecture]:
             fail(f"Debian package header {fields!r} does not match maki {package_version} {deb_architecture}")
+        fields = output_of(["rpm", "-qp", "--queryformat", "%{NAME}\n%{VERSION}\n%{RELEASE}\n%{ARCH}\n",
+                            str(output / names["rpm"])]).splitlines()
+        if fields != ["maki", package_version, values["rpm_release"], rpm_architecture]:
+            fail(f"RPM package header {fields!r} does not match its release manifest")
+        verify_source(output / names["source"], checkout, commit, f"maki-{version}")
         sums = output / "SHA256SUMS"
         with sums.open("x", encoding="utf-8") as listing:
             rollback.callback(sums.unlink)

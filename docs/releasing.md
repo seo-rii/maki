@@ -304,8 +304,9 @@ tag.
   and `+` and orders candidates as dpkg does), and the job checks it with
   `sha256sum --check`.
 - `publish`, the only job with `contents: write`: checks both bundles against
-  their sums and manifests (one commit, one source tree, one version), copies the assets under
-  release names, writes one `SHA256SUMS` over them and renders the notes from
+  their sums and manifests (one commit, one source tree, one version), copies the assets
+  under release names, checks the copied package headers with `dpkg-deb` and
+  `rpm`, compares the archived files with the release commit’s Git tree, writes one `SHA256SUMS` over them and renders the notes from
   [`.github/release-notes.md`](../.github/release-notes.md). It then creates a
   draft pre-release and records the release ID returned by GitHub. It uploads
   the assets to that release, checks their names, sizes and SHA-256 digests, and publishes it.
