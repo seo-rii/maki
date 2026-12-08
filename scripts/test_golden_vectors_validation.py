@@ -128,7 +128,7 @@ class GoldenVectorStep(unittest.TestCase):
         self.assertIsNotNone(step, f"the pr job has no step {STEP!r}")
         body = step[1]
         self.assertIn("        if: ${{ !cancelled() && runner.os == 'Linux' }}\n", body)
-        self.assertIn("GOLDEN_BASE: ${{ github.event.before != '" + "0" * 40
+        self.assertIn("GOLDEN_BASE: ${{ github.event_name == 'push' && github.event.before != '" + "0" * 40
                       + "' && github.event.before || 'HEAD^1' }}", body)
         self.assertIn('run: python3 -B scripts/check_golden_vectors.py --base "$GOLDEN_BASE"', body)
 

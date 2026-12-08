@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use crate::scratch::{GuardedString, Scratch};
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
@@ -120,11 +120,27 @@ pub struct RawValue {
 }
 
 impl RawValue {
-    const fn from_borrowed(json: &str) -> &Self {
+    fn from_borrowed(json: &str) -> Result<&Self, Error> {
+        const WHITESPACE: [char; 4] = [' ', '\n', '\t', '\r'];
+        if json.starts_with(WHITESPACE) || json.ends_with(WHITESPACE) {
+            return Err(Error::syntax(ErrorCode::RawValueWhitespace, 0, 0));
+        }
+        let mut de = crate::Deserializer::from_str(json);
+        tri!(de.ignore_raw_value());
+        tri!(de.end());
+        Ok(Self::from_already_validated_borrowed(json))
+    }
+
+    const fn from_already_validated_borrowed(json: &str) -> &Self {
         unsafe { mem::transmute::<&str, &RawValue>(json) }
     }
 
-    fn from_owned(json: Box<str>) -> Box<Self> {
+    fn from_owned(json: GuardedString) -> Result<Box<Self>, Error> {
+        tri!(Self::from_borrowed(&json));
+        Ok(Self::from_already_validated_owned(json.into_boxed_str()))
+    }
+
+    fn from_already_validated_owned(json: Box<str>) -> Box<Self> {
         unsafe { mem::transmute::<Box<str>, Box<RawValue>>(json) }
     }
 
@@ -143,7 +159,7 @@ impl ToOwned for RawValue {
     type Owned = Box<RawValue>;
 
     fn to_owned(&self) -> Self::Owned {
-        RawValue::from_owned(Box::<str>::from(&self.json))
+        RawValue::from_already_validated_owned(Box::<str>::from(&self.json))
     }
 }
 
@@ -170,11 +186,11 @@ impl Display for RawValue {
 
 impl RawValue {
     /// A constant RawValue with the JSON value `null`.
-    pub const NULL: &'static RawValue = RawValue::from_borrowed("null");
+    pub const NULL: &'static RawValue = RawValue::from_already_validated_borrowed("null");
     /// A constant RawValue with the JSON value `true`.
-    pub const TRUE: &'static RawValue = RawValue::from_borrowed("true");
+    pub const TRUE: &'static RawValue = RawValue::from_already_validated_borrowed("true");
     /// A constant RawValue with the JSON value `false`.
-    pub const FALSE: &'static RawValue = RawValue::from_borrowed("false");
+    pub const FALSE: &'static RawValue = RawValue::from_already_validated_borrowed("false");
 
     /// Convert an owned `String` of JSON data to an owned `RawValue`.
     ///
@@ -190,7 +206,7 @@ impl RawValue {
         if borrowed.json.len() < json.len() {
             return Ok(borrowed.to_owned());
         }
-        Ok(Self::from_owned(json.into_boxed_str()))
+        Ok(Self::from_already_validated_owned(json.into_boxed_str()))
     }
 
     /// Convert an owned `String` of JSON data to an owned `RawValue` without
@@ -236,7 +252,7 @@ impl RawValue {
             "from_string_unchecked: input is not a single well-formed JSON value \
              with no leading or trailing whitespace",
         );
-        Self::from_owned(json.into_boxed_str())
+        Self::from_already_validated_owned(json.into_boxed_str())
     }
 
     /// Access the JSON text underlying a raw value.
@@ -344,9 +360,10 @@ where
     tri!(crate::ser::to_writer(&mut bytes, value));
     // The default serializer only emits UTF-8. Keep the complete write buffer
     // protected on serialization errors and until its public Box handoff.
-    let json_string =
-        GuardedString::from_utf8(bytes).expect("the JSON serializer emitted invalid UTF-8");
-    Ok(RawValue::from_owned(json_string.into_boxed_str()))
+    let json_string = GuardedString::from_utf8(bytes)
+        .map_err(|(error, _)| error)
+        .expect("the JSON serializer emitted invalid UTF-8");
+    RawValue::from_owned(json_string)
 }
 
 pub const TOKEN: &str = "$serde_json::private::RawValue";
@@ -479,7 +496,7 @@ impl<'de> Visitor<'de> for ReferenceFromString {
     where
         E: de::Error,
     {
-        Ok(RawValue::from_borrowed(s))
+        RawValue::from_borrowed(s).map_err(de::Error::custom)
     }
 
     /// Text that does not borrow from the input gets serde's default rejection.
@@ -526,7 +543,9 @@ impl<'de> Visitor<'de> for BoxedFromString {
     where
         E: de::Error,
     {
-        Ok(RawValue::from_owned(Box::<str>::from(s)))
+        RawValue::from_borrowed(s)
+            .map(ToOwned::to_owned)
+            .map_err(de::Error::custom)
     }
 
     #[cfg(any(feature = "std", feature = "alloc"))]
@@ -534,9 +553,7 @@ impl<'de> Visitor<'de> for BoxedFromString {
     where
         E: de::Error,
     {
-        Ok(RawValue::from_owned(
-            GuardedString::from_string(s).into_boxed_str(),
-        ))
+        RawValue::from_owned(GuardedString::from_string(s)).map_err(de::Error::custom)
     }
 }
 
@@ -551,7 +568,10 @@ impl<'de> DeserializeSeed<'de> for GuardedStringFromString {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_str(self)
+        let raw = tri!(deserializer.deserialize_str(self));
+        // Match BoxedFromString's validation while retaining the erasing owner.
+        tri!(RawValue::from_borrowed(&raw).map_err(de::Error::custom));
+        Ok(raw)
     }
 }
 

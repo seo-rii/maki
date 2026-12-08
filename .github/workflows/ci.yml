@@ -321,7 +321,7 @@ jobs:
       - name: frozen golden vectors unchanged (Linux)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
-          GOLDEN_BASE: ${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1' }}
+          GOLDEN_BASE: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || 'HEAD^1' }}
         run: python3 -B scripts/check_golden_vectors.py --base "$GOLDEN_BASE"
       # The script tests that need root: giving a fixture to another user, an
       # unprivileged mount namespace (which a runner may refuse). The steps
