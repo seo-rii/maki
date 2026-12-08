@@ -320,10 +320,11 @@ def read_state(work):
 
 
 def ssh_command(work, remote, connect_timeout=10):
+    """Run this argv from work so OpenSSH sees literal, fixed key filenames."""
     state = read_state(work)
-    return ["ssh", "-F", "none", "-p", str(state["port"]), "-i", str(work / "id_ed25519"),
+    return ["ssh", "-F", "none", "-p", str(state["port"]), "-i", "id_ed25519",
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-            "-o", f"UserKnownHostsFile={work / 'known_hosts'}",
+            "-o", "UserKnownHostsFile=known_hosts",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlgorithms=ssh-ed25519",
             "-o", f"ConnectTimeout={connect_timeout}", "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=8", "-o", "LogLevel=ERROR",
@@ -465,7 +466,7 @@ def boot(guest, images, work, *, accel="kvm", cpus=2, memory=4096, disk_size="30
             raise left_running(work, f"SSH did not answer within {timeout} s; the console's "
                                "last lines:\n" + console_tail(work))
         try:
-            probe = subprocess.run(ssh_command(work, "true"), capture_output=True, text=True,
+            probe = subprocess.run(ssh_command(work, "true"), cwd=work, capture_output=True, text=True,
                                    timeout=min(remaining, 60))
         except subprocess.TimeoutExpired:
             pass
@@ -513,7 +514,7 @@ def run(work, command, timeout=600, root=False, *, host_timeout=None):
     if host_timeout is None:
         host_timeout = timeout + CONNECTION_MARGIN
     try:
-        status = subprocess.run(argv, timeout=host_timeout).returncode
+        status = subprocess.run(argv, cwd=work, timeout=host_timeout).returncode
     except subprocess.TimeoutExpired:
         say(f"the guest did not answer within {host_timeout} s; "
             "gave up on the connection")
@@ -535,7 +536,7 @@ def copy_in(work, source, timeout=300):
     pack = subprocess.Popen(["tar", "-C", str(source), "-cf", "-", "."], stdout=subprocess.PIPE)
     try:
         with pack.stdout:
-            status = subprocess.run(ssh_command(work, remote), stdin=pack.stdout,
+            status = subprocess.run(ssh_command(work, remote), cwd=work, stdin=pack.stdout,
                                     timeout=max(0, deadline - time.monotonic())).returncode
         packed = pack.wait(timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
@@ -554,7 +555,7 @@ def copy_out(work, remote, local, timeout=180):
     with tempfile.NamedTemporaryFile(dir=local.parent, prefix=local.name + ".", delete=False) as output:
         temporary = Path(output.name)
         try:
-            status = subprocess.run(ssh_command(work, shlex.join(["cat", "--", remote])),
+            status = subprocess.run(ssh_command(work, shlex.join(["cat", "--", remote])), cwd=work,
                                     stdout=output, timeout=timeout).returncode
             output.close()
             if status == 0:
