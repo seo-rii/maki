@@ -706,6 +706,20 @@ class Assembly(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertFalse(notes.exists())
 
+    def test_debian_control_without_install_data_is_refused(self):
+        package = self.work / "fixture.deb"
+        members = subprocess.check_output(["ar", "t", package], text=True).splitlines()
+        [payload] = [name for name in members if name.startswith("data.tar")]
+        subprocess.run(["ar", "d", package, payload], check=True)
+        contents = package.read_bytes()
+        self.deb_files[self.deb_name] = contents
+        self.deb_manifest["package"]["sha256"] = hashlib.sha256(contents).hexdigest()
+        result, output, notes, *_ = self.assemble()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("dpkg-deb", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(notes.exists())
+
     def test_wrong_version_inside_the_debian_package_is_refused(self):
         contents = self.package_bytes("0.0.1")
         self.deb_files[self.deb_name] = contents
