@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import unittest.mock
 
@@ -1597,6 +1598,18 @@ class Keep(unittest.TestCase):
             self.assertEqual(list(self.held().values()), [b"first"])
         self.keep(self.archive([b"first", b"more"], legacy))
         self.assertEqual(set(self.held().values()), {b"first", b"more"})
+
+    def test_keep_memory_does_not_grow_with_total_payload_bytes(self):
+        inputs = [bytes([n]) * (128 * 1024) for n in range(48)]
+        archive = self.archive(inputs)
+        tracemalloc.start()
+        try:
+            result = self.keep(archive)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(result["bytes"], 6 * 1024 * 1024)
+        self.assertLess(peak, result["bytes"] // 2)
 
     def test_duplicate_inputs_cannot_satisfy_the_recorded_corpus_size(self):
         with self.assertRaisesRegex(SystemExit, "repeats a corpus input"):

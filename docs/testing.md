@@ -1175,7 +1175,8 @@ as the merge job now does first:
 
 `keep` takes only a merge whose own record (`merged/coverage.json`) names
 the target, lists no failure and counts the inputs and bytes the archive
-holds, and only files directly below
+holds. It stages one input at a time and checks the whole archive before
+replacing the previous corpus. It accepts only files directly below
 `merged/corpus/`, none longer than the target's `-max_len`. It replaces
 `fuzz/corpus-min/<target>/` with those inputs, named by their SHA-1, less
 those equal to one of the target's seeds; as the merge read the kept corpus
