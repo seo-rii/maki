@@ -1057,6 +1057,16 @@ class GuestPhases(unittest.TestCase):
                 return self.guest.leftovers(system, findmnt=str(binary / "findmnt"),
                                             systemctl=str(binary / "systemctl"))
         self.assertEqual(leftovers(), [])
+        pid = system / "sys/block/nbd0/pid"
+        for value in ("", "0\n", "81\n"):
+            pid.write_text(value)
+            with self.subTest(pid=value):
+                found = leftovers()
+                if value.startswith("81"):
+                    self.assertTrue(any(str(pid) in reason and "81" in reason for reason in found))
+                else:
+                    self.assertEqual(found, [])
+        pid.unlink()
         self.assertEqual(len(leftovers(MOUNTED="1")), 1)
         self.assertEqual(len(leftovers(ACTIVE_STATE="failed")), len(self.guest.UNITS))
         (system / "sys" / "block" / "nbd0" / "backend").write_text("maki-1234\n")

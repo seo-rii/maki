@@ -44,7 +44,6 @@ or maki* process with its systemd unit and security label
 (/proc/PID/attr/current) in results/contexts.jsonl.
 """
 import argparse
-import glob
 import json
 import os
 from pathlib import Path
@@ -326,14 +325,18 @@ def leftovers(root=Path("/"), findmnt="findmnt", systemctl="systemctl"):
                                text=True).stdout.strip()
         if state != "inactive":
             left.append(f"{unit} is {state or 'unknown'}")
-    for attribute in sorted(glob.glob(str(root / "sys" / "block" / "nbd*" / "backend"))):
-        try:
-            backend = Path(attribute).read_text(encoding="utf-8").strip()
-        except OSError as error:
-            left.append(f"could not read {attribute}: {error}")
-            continue
-        if backend:
-            left.append(f"{attribute} shows a connection: {backend}")
+    for device in sorted((root / "sys/block").glob("nbd*")):
+        for name in ("backend", "pid"):
+            attribute = device / name
+            try:
+                value = attribute.read_text(encoding="utf-8").strip()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                left.append(f"could not read {attribute}: {error}")
+                continue
+            if value and (name == "backend" or re.fullmatch(r"[1-9][0-9]*", value)):
+                left.append(f"{attribute} shows a connection: {value}")
     return left
 
 
