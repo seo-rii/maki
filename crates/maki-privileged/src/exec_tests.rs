@@ -2690,7 +2690,7 @@ fn assert_rollback_rechecks_backend_before_each_step(fault: BackendFault) {
         let clean = matches!(fault, BackendFault::Missing) && expected.len() == 2;
         assert!(
             matches!(error, ExecError::RolledBack { rollback_failed, .. }
-                if rollback_failed == !clean),
+                if rollback_failed != clean),
             "{fault:?} after {changed_after}: {error}"
         );
         assert_eq!(

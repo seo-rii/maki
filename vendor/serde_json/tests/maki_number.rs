@@ -5,6 +5,8 @@ mod maki_allocator;
 use maki_allocator::{assert_watched, assert_wiped, observe, watch};
 use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+include!(concat!(env!("OUT_DIR"), "/private_test.rs"));
+use crate::private_test::NumberTestingExt as _;
 use serde_json::{Number, Value};
 use std::fmt;
 use std::io;
@@ -421,22 +423,19 @@ fn borrowed_number_preserves_original_and_erases_only_private_map_copy() {
 }
 
 #[test]
-fn float_display_comparison_erases_temporary_and_keeps_exact_float_dispatch() {
+fn canonical_float_comparison_keeps_exact_float_dispatch() {
     let float = 7.777777777777777e100f64;
-    let wire = float.to_string();
-    assert!(wire.contains("7777777777777777"));
-    for owned in [false, true] {
-        let number = Number::from_string_unchecked(wire.clone());
-        let (numeric, inspection) = observe(|| {
-            if owned {
-                Numeric::deserialize(number)
-            } else {
-                Numeric::deserialize(&number)
-            }
-        });
-        assert_eq!(numeric.unwrap(), Numeric::F64(float.to_bits()));
-        assert_wiped(inspection);
-    }
+    let wire = zmij::Buffer::new().format_finite(float).to_owned();
+    let number = Number::from_string_unchecked(wire);
+    let (numeric, inspection) = observe(|| Numeric::deserialize(&number));
+    assert_eq!(numeric.unwrap(), Numeric::F64(float.to_bits()));
+    assert_eq!(inspection.allocations, 0);
+    let (numeric, inspection) = observe(|| {
+        watch(number.as_str().as_ptr());
+        Numeric::deserialize(number)
+    });
+    assert_eq!(numeric.unwrap(), Numeric::F64(float.to_bits()));
+    assert_watched(inspection);
 }
 
 struct OwnedNumberString(String);

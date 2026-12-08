@@ -365,8 +365,10 @@ fn replaying_old_valid_arena_bytes_under_current_witness_is_rejected() {
     let anchor = fs::read(&anchor_path).unwrap();
     let current_arena = fs::read(&arena_path).unwrap();
     let slot = current_arena
-        .chunks_exact(PAGE)
-        .position(|page| page == [0x91; PAGE])
+        .as_chunks::<PAGE>()
+        .0
+        .iter()
+        .position(|page| page == &[0x91; PAGE])
         .expect("the current page is present");
     let start = slot * PAGE;
     let old_page = &old_arena[start..start + PAGE];

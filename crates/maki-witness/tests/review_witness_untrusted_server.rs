@@ -112,9 +112,9 @@ impl Fixture {
 
     /// An authority whose handler counts its calls in `calls`.
     fn state(&self, name: &str, calls: &Arc<AtomicUsize>) -> Arc<Handler> {
-        let handler = maki_witness::state_handler(
+        let handler = maki_witness::state_handler(maki_witness::LocalAuthority::from(
             StateStore::create(&self.directory.path().join(name), IDENTITY).unwrap(),
-        );
+        ));
         let calls = calls.clone();
         Arc::new(move |role, request, deadline| {
             calls.fetch_add(1, Ordering::SeqCst);
