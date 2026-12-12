@@ -364,8 +364,11 @@ async fn phase(
         let mut jobs = JoinSet::new();
         // Only addresses with an outstanding job/result need a sequencer.
         // The map therefore contains at most `concurrency` entries.
-        // A single caller runs its I/O inline in submission order.
-        let mut sequencers = (options.concurrency > 1).then(HashMap::new);
+        // One caller runs inline. With several callers, a sequential
+        // cohort of at most `slots` operations visits each address at
+        // most once, even when index % slots wraps back to zero.
+        let mut sequencers =
+            (options.concurrency > 1 && (options.random || end - first > slots)).then(HashMap::new);
         let mut next = first;
         let mut failure = None;
         // A cohort's own FLUSHes end before its drained FLUSH below begins,
@@ -410,9 +413,11 @@ async fn phase(
                 // guard through I/O and the oracle update serializes an
                 // address's reads/writes even if task scheduling reorders.
                 let sequence = if let Some(sequencers) = &mut sequencers {
-                    let (lock, outstanding) = sequencers
-                        .entry(slot)
-                        .or_insert_with(|| (Arc::new(tokio::sync::Mutex::new(())), 0usize));
+                    let (lock, outstanding) = sequencers.entry(slot).or_insert_with(|| {
+                        #[cfg(test)]
+                        tests::SEQUENCERS.with(|n| n.set(n.get() + 1));
+                        (Arc::new(tokio::sync::Mutex::new(())), 0usize)
+                    });
                     *outstanding += 1;
                     Some(lock.clone().lock_owned().await)
                 } else {

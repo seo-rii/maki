@@ -825,6 +825,7 @@ async fn a_mixed_run_with_concurrent_flushes_verifies_and_accounts_every_request
 }
 
 thread_local! {
+    pub(super) static SEQUENCERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PATTERN_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1015,4 +1016,45 @@ async fn a_failed_run_releases_the_writer_only_after_its_requests_end() {
     assert!(error.starts_with("write at offset 0 failed"), "{error}");
     assert!(!error.contains("released"), "{error}");
     assert_eq!(*seen.lock().unwrap(), [true]);
+}
+
+#[tokio::test]
+async fn only_cohorts_that_can_repeat_an_address_allocate_sequencers() {
+    let mut options = options();
+    options.ops = 13;
+    let slots = 4;
+    // Short cohorts can straddle the end of the working set. No address
+    // recurs within the cohort until it exceeds a complete turn.
+    for (every, random, needs_locks) in [
+        (3, false, false),
+        (4, false, false),
+        (5, false, true),
+        (3, true, true),
+    ] {
+        options.random = random;
+        options.flush_every = Some(every);
+        let (engine, _) = fixture().await;
+        let oracle = Arc::new(Oracle::new(slots, &options).unwrap());
+        let mut samples = samples();
+        SEQUENCERS.set(0);
+        phase(
+            &engine,
+            &options,
+            slots,
+            Kind::Write,
+            &oracle,
+            &Arc::new(Pending::default()),
+            &mut samples,
+        )
+        .await
+        .unwrap();
+        assert_eq!(SEQUENCERS.get() > 0, needs_locks);
+        assert_eq!(samples.writes.report().samples, options.ops);
+        assert_eq!(
+            samples.flushes.report().samples,
+            options.ops.div_ceil(every)
+        );
+        let report = verify_final(&engine, &options, &oracle).await.unwrap();
+        assert_eq!(report.final_sweep_verified_slots, report.written_slots);
+    }
 }
