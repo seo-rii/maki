@@ -1887,10 +1887,7 @@ impl Backing for RollbackBacking {
         state.check()?;
         let id = state.open_file(name, true)?;
         if !state.locks.insert(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "volume already attached",
-            ));
+            return Err(crate::lock_held(name));
         }
         Ok(Box::new(CowLock {
             file: self.retain_file(&mut state, id),

@@ -122,6 +122,15 @@ pub mod layout {
         format!("{DATA_DIR}/shard-{shard:08x}.discard.b")
     }
 
+    /// Parse either canonical discard-map copy name in the data directory.
+    pub fn parse_shard_discard(name: &str) -> Option<u64> {
+        let rest = name.strip_prefix("shard-")?;
+        let hex = rest
+            .strip_suffix(".discard.a")
+            .or_else(|| rest.strip_suffix(".discard.b"))?;
+        parse_index(hex, 8)
+    }
+
     pub fn journal_segment(index: u64) -> String {
         format!("{JOURNAL_DIR}/seg-{index:016x}")
     }
