@@ -1,6 +1,7 @@
 //! Dynamic request mappings contain only borrowed payloads and metadata.
 //! Serialization counts first, then writes directly into fixed guarded storage.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
@@ -8,7 +9,7 @@ use std::io::{self, Write};
 use base64::display::Base64Display;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
-use serde::ser::{SerializeMap, SerializeSeq};
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use zeroize::Zeroize;
 
@@ -63,26 +64,53 @@ impl<'a> MappedValue<'a> {
     }
 }
 
-impl Serialize for MappedValue<'_> {
+/// Count only mappings that survived pointer replacements. During the
+/// length pass the serializer emits the same keys, metadata and quotes,
+/// with an empty string in place of each encoded payload. Neither base64
+/// alphabet, padding nor hexadecimal digits require JSON escaping.
+struct Wire<'a> {
+    value: &'a MappedValue<'a>,
+    payload_bytes: Option<&'a Cell<usize>>,
+}
+
+impl Serialize for Wire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Object(fields) => {
+        match self.value {
+            MappedValue::Object(fields) => {
                 // Match serde_json's default Value object key order, after
                 // decoding reference tokens rather than sorting raw pointers.
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (key, value) in fields {
-                    map.serialize_entry(&key.0, value)?;
+                    map.serialize_entry(&key.0, &Self { value, ..*self })?;
                 }
                 map.end()
             }
-            Self::Array(items) => {
+            MappedValue::Array(items) => {
                 let mut sequence = serializer.serialize_seq(Some(items.len()))?;
-                for item in items {
-                    sequence.serialize_element(item)?;
+                for value in items {
+                    sequence.serialize_element(&Self { value, ..*self })?;
                 }
                 sequence.end()
             }
-            Self::Scalar(value) => value.serialize(serializer),
+            MappedValue::Scalar(value) => {
+                if let (Some(total), Scalar::Payload(encoding, data)) = (self.payload_bytes, value)
+                {
+                    let length = match encoding {
+                        PayloadEncoding::Base64 => base64::encoded_len(data.len(), true),
+                        PayloadEncoding::Base64Url => base64::encoded_len(data.len(), false),
+                        PayloadEncoding::HexLower | PayloadEncoding::HexUpper => {
+                            data.len().checked_mul(2)
+                        }
+                    };
+                    let next = length
+                        .and_then(|n| total.get().checked_add(n))
+                        .ok_or_else(|| S::Error::custom("serialized request size overflow"))?;
+                    total.set(next);
+                    serializer.serialize_str("")
+                } else {
+                    value.serialize(serializer)
+                }
+            }
         }
     }
 }
@@ -113,8 +141,17 @@ impl<'a> Scalar<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PAYLOADS_ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Serialize for Scalar<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(test)]
+        if matches!(self, Self::Payload(..)) {
+            PAYLOADS_ENCODED.set(PAYLOADS_ENCODED.get() + 1);
+        }
         match self {
             Self::Payload(PayloadEncoding::Base64, payload) => {
                 serializer.collect_str(&Base64Display::new(payload, &STANDARD))
@@ -239,11 +276,31 @@ impl Write for LengthCounter {
     }
 }
 
-fn encode(value: &impl Serialize) -> Result<SecretBuffer, CryptoError> {
+fn encode(value: &MappedValue<'_>) -> Result<SecretBuffer, CryptoError> {
     let mut counter = LengthCounter { bytes: 0 };
-    serde_json::to_writer(&mut counter, value)
+    let payload_bytes = Cell::new(0);
+    let envelope = Wire {
+        value,
+        payload_bytes: Some(&payload_bytes),
+    };
+    serde_json::to_writer(&mut counter, &envelope)
         .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-    serialize_fixed(value, counter.bytes)
+    let length = counter
+        .bytes
+        .checked_add(payload_bytes.get())
+        .filter(|size| *size <= isize::MAX as usize)
+        .ok_or_else(|| {
+            CryptoError::NonRetryableRequest(
+                "request encode failed: serialized request size overflow".into(),
+            )
+        })?;
+    serialize_fixed(
+        &Wire {
+            value,
+            payload_bytes: None,
+        },
+        length,
+    )
 }
 
 pub(super) fn serialize_fixed(

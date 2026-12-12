@@ -355,3 +355,36 @@ fn http_request_length_counting_rejects_overflow_before_advancing() {
     counter.write_all(&[1, 2, 3]).unwrap();
     assert_eq!(counter.bytes, 3);
 }
+
+#[test]
+fn only_surviving_payload_mappings_are_encoded_once() {
+    let context = context("profile\n\"\\");
+    let bytes = [0xfc; 65];
+    let items = [(0, &bytes[..63]), (1, &bytes[..64]), (2, &bytes[..])];
+    for encoding in [
+        PayloadEncoding::Base64,
+        PayloadEncoding::Base64Url,
+        PayloadEncoding::HexLower,
+        PayloadEncoding::HexUpper,
+    ] {
+        let fields = [
+            ("/data".into(), FieldSource::Payload(encoding)),
+            ("/meta".into(), FieldSource::Payload(encoding)),
+            ("/meta/id".into(), FieldSource::CompatibilityId),
+        ];
+        request::PAYLOADS_ENCODED.set(0);
+        let batch = request::encode_batch(&[], "/items", &fields, &context, &items).unwrap();
+        assert_eq!(request::PAYLOADS_ENCODED.get(), items.len());
+        assert_eq!(
+            batch.expose(),
+            golden_batch(&[], "/items", &fields, &context, &items).unwrap()
+        );
+        request::PAYLOADS_ENCODED.set(0);
+        let single = request::encode_single(&fields, &context, 0, 0, &bytes).unwrap();
+        assert_eq!(request::PAYLOADS_ENCODED.get(), 1);
+        assert_eq!(
+            single.expose(),
+            golden_single(&fields, &context, 0, 0, &bytes).unwrap()
+        );
+    }
+}
