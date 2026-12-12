@@ -699,7 +699,7 @@ impl Engine {
         F: FnMut(std::ops::Range<usize>) -> Fut,
         Fut: std::future::Future<Output = Result<T, CryptoError>>,
     {
-        use futures_util::stream::{self, StreamExt, TryStreamExt};
+        use futures_util::stream::{self, StreamExt};
         let mut extra = Vec::new();
         while extra.len() + 1 < ranges.len() {
             match self.inner.admission.try_acquire(0) {
@@ -711,14 +711,20 @@ impl Engine {
         // Observe failures in completion order: an earlier stalled batch must
         // not hide a later permanent error. Index only the successful outputs
         // so callers still receive them in the original unit order.
-        let mut results = stream::iter(ranges.into_iter().enumerate().map(|(index, range)| {
+        let count = ranges.len();
+        let mut batches = stream::iter(ranges.into_iter().enumerate().map(|(index, range)| {
             let future = call(range);
             async move { future.await.map(|result| (index, result)) }
         }))
-        .buffer_unordered(width)
-        .try_collect::<Vec<_>>()
-        .await?;
-        drop(extra);
+        .buffer_unordered(width);
+        let mut results = Vec::with_capacity(count);
+        while let Some(result) = batches.next().await {
+            results.push(result?);
+            // The request's own slot covers one remaining batch. Queued
+            // ranges can reuse the others until fewer than width remain.
+            let remaining = count - results.len();
+            extra.truncate(remaining.saturating_sub(1));
+        }
         results.sort_unstable_by_key(|(index, _)| *index);
         Ok(results.into_iter().map(|(_, result)| result).collect())
     }

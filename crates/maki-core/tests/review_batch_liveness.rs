@@ -202,3 +202,32 @@ async fn out_of_order_success_keeps_unit_order() {
     assert_eq!(engine.read(0, data.len()).await.unwrap(), data);
     engine.stop_checkpoint_worker().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn bug_390_completed_batches_return_idle_callback_slots_before_the_last_finishes() {
+    for stalled in [0, 2] {
+        let provider = Arc::new(GatedProvider::new(Some(stalled)));
+        let engine = engine(provider.clone()).await;
+        provider.calls.store(0, Ordering::SeqCst);
+        provider.mode.store(3, Ordering::SeqCst);
+        let data = vec![0x39; 3 * UNIT as usize];
+        let mut request = Box::pin(engine.write(0, &data, false));
+        while provider.calls.load(Ordering::SeqCst) < 3 {
+            assert!(once(request.as_mut()).await.is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(engine.stats().await.active_callbacks, 1);
+        assert_eq!(engine.read(4 * UNIT as u64, 512).await.unwrap(), [0; 512]);
+        engine.flush().await.unwrap();
+        if stalled == 0 {
+            provider.release.notify_one();
+            request.await.unwrap();
+        } else {
+            drop(request);
+        }
+        let stats = engine.stats().await;
+        assert_eq!(stats.active_callbacks, 0);
+        assert_eq!(stats.plaintext_bytes_in_flight, 0);
+        engine.stop_checkpoint_worker().await;
+    }
+}
