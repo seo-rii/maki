@@ -447,6 +447,11 @@ fn verb_plan(
         "grow" => {
             let target = size_bytes(&flag(args, "--size-bytes").unwrap_or_default())
                 .map_err(Refusal::Invalid)?;
+            if target > i64::MAX as u64 {
+                return Err(Refusal::Invalid(format!(
+                    "--size-bytes {target} exceeds the signed 64-bit NBD export limit"
+                )));
+            }
             // LVM refuses a byte size that is not sector aligned, so such a
             // target would fail on every attempt, retries included.
             if target % 512 != 0 {
