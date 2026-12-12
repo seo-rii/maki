@@ -252,17 +252,26 @@ fn a_range_body_deadline_is_reported_as_a_read_timeout() {
 fn sequential_inspects_reuse_a_gateway_connection() {
     let credentials = Credentials::new();
     let state = CanonicalState::initial(IDENTITY).unwrap();
-    let (address, requests, worker) =
-        gateway_connections(&credentials, vec![vec![Some(range(&state, 1)); 3]]);
+    let claimed = state.apply(Role::Writer, &claim()).unwrap();
+    let (address, requests, worker) = gateway_connections(
+        &credentials,
+        vec![vec![
+            Some(range(&state, 1)),
+            Some(range(&state, 1)),
+            Some(range(&claimed, 2)),
+        ]],
+    );
     let store = EtcdStore::open(credentials.options(address)).unwrap();
-    for _ in 0..2 {
+    for expected in [&state, &claimed] {
         assert_eq!(
             store.handle(Role::Writer, &inspect()).unwrap(),
-            *state.record()
+            *expected.record()
         );
     }
+    let body = json!({"key": encode(b"/maki/witness/test"), "serializable": false, "limit": "1"});
+    assert_eq!(received(&requests, 3), vec![("range", body); 3]);
     worker.join().unwrap();
-    assert_eq!(requests.into_iter().count(), 3);
+    assert_eq!(requests.into_iter().count(), 0);
 }
 
 /// A gateway's session cache that counts the sessions a client resumed.

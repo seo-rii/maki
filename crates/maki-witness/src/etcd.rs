@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use bytes::Bytes;
 use maki_backing::remote_witness::{
     is_final_answer, Action, CanonicalState, Record, Request, Role,
 };
@@ -78,6 +79,8 @@ pub struct EtcdStore {
     cluster_id: u64,
     identity: [u8; 16],
     key: String,
+    // Only the linearizable Range request is constant. Every reply is fresh.
+    range_body: Bytes,
     timeout: Duration,
     cursor: AtomicUsize,
 }
@@ -282,11 +285,14 @@ impl EtcdStore {
                 .map_err(|_| invalid_input("invalid etcd TLS client configuration"))?;
             endpoints.push(Endpoint { client, base });
         }
+        let key = encoded(options.key.as_bytes());
+        let range_body = request_bytes(&json!({"key":key,"serializable":false,"limit":"1"}))?;
         Ok(Self {
             endpoints,
             cluster_id: options.cluster_id,
             identity: *options.storage_identity.as_bytes(),
-            key: encoded(options.key.as_bytes()),
+            key,
+            range_body,
             timeout,
             cursor: AtomicUsize::new(0),
         })
@@ -324,7 +330,12 @@ impl EtcdStore {
             "failure":[{"request_range":{"key":store.key,"serializable":false}}]
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
-        let response = store.post(endpoint, KvRequest::Transaction, &body, deadline)?;
+        let response = store.post(
+            endpoint,
+            KvRequest::Transaction,
+            request_bytes(&body)?,
+            deadline,
+        )?;
         created(&response, &store.key, &store.identity)?;
         Ok((store, state.record().clone()))
     }
@@ -402,7 +413,12 @@ impl EtcdStore {
                 deadline,
                 transaction_shares(attempts - attempt),
             )?;
-            match self.post(endpoint, KvRequest::Transaction, &body, until) {
+            match self.post(
+                endpoint,
+                KvRequest::Transaction,
+                request_bytes(&body)?,
+                until,
+            ) {
                 Ok(response) => {
                     return transacted(
                         &response,
@@ -432,13 +448,9 @@ impl EtcdStore {
         &self,
         endpoint: usize,
         operation: KvRequest,
-        body: &Value,
+        bytes: Bytes,
         deadline: Instant,
     ) -> io::Result<Value> {
-        let bytes = serde_json::to_vec(body).map_err(|_| invalid_input("invalid etcd request"))?;
-        if bytes.len() > MAX_JSON_BYTES {
-            return Err(invalid_input("etcd request exceeds size limit"));
-        }
         let endpoint = &self.endpoints[endpoint];
         let url = endpoint
             .base
@@ -485,12 +497,11 @@ impl EtcdStore {
         // Concurrent reads may change the shared preference. An unresolved
         // transaction must still start at its own next endpoint.
         let start = retry_start.unwrap_or_else(|| self.cursor.load(Ordering::Relaxed));
-        let body = json!({"key":self.key,"serializable":false,"limit":"1"});
         let mut last = None;
         for offset in 0..self.endpoints.len() {
             let endpoint = (start + offset) % self.endpoints.len();
             let until = attempt_deadline(Instant::now(), deadline, self.endpoints.len() - offset)?;
-            match self.post(endpoint, KvRequest::Range, &body, until) {
+            match self.post(endpoint, KvRequest::Range, self.range_body.clone(), until) {
                 Ok(response) => {
                     let state = self.snapshot(&response)?;
                     self.cursor.store(endpoint, Ordering::Relaxed);
@@ -506,6 +517,14 @@ impl EtcdStore {
     fn snapshot(&self, response: &Value) -> io::Result<Option<Snapshot>> {
         snapshot(response, &self.key, &self.identity)
     }
+}
+
+fn request_bytes(body: &Value) -> io::Result<Bytes> {
+    let bytes = serde_json::to_vec(body).map_err(|_| invalid_input("invalid etcd request"))?;
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(invalid_input("etcd request exceeds size limit"));
+    }
+    Ok(bytes.into())
 }
 
 /// The body of etcd's answer to a request: JSON, within the size limit,

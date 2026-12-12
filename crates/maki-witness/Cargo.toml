@@ -29,6 +29,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 sha2 = "0.10"
 base64.workspace = true
+bytes.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 tracing.workspace = true
 

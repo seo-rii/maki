@@ -1197,6 +1197,7 @@ name = "maki-witness"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
  "libc",
  "maki-backing",
  "maki-crypto",
