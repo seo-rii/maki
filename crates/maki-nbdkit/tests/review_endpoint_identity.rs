@@ -8,7 +8,7 @@ use maki_test_support::http_chaos::{Handler, RecordedRequest, ResponseSpec, Test
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 fn xts(seed: u8) -> AesXtsProvider {
@@ -691,4 +691,53 @@ async fn bounded_error_retries_a_transient_failure_while_time_remains() {
     fail_once.store(true, Ordering::SeqCst);
     engine.write(0, &[0x77; 512], true).await.unwrap();
     assert_eq!(endpoints.unwrap().metrics().retries_total(), 1);
+}
+
+// The first probe may defer to engine startup. A later circuit opening
+// still requires a real canary check before the first new write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_endpoint_rechecks_the_canary_even_when_the_engine_established_it() {
+    for initial_misses in [0, 3] {
+        let remaining = Arc::new(Mutex::new(initial_misses));
+        let misses = remaining.clone();
+        let normal = serve(gcm, 0x11, 0x11, Arc::new(AtomicBool::new(false)));
+        let checked = Arc::new(AtomicUsize::new(0));
+        let probes = checked.clone();
+        let server = TestServer::start(Arc::new(move |request| {
+            {
+                let mut left = misses.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return ResponseSpec::status(503);
+                }
+            }
+            if is_canary_decrypt(request) {
+                probes.fetch_add(1, Ordering::SeqCst);
+            }
+            normal(request)
+        }))
+        .await;
+        let d = tempfile::tempdir().unwrap();
+        let raw = authenticated(config(&d.path().join("vol"), &[server.url()]));
+        let cfg = maki_nbdkit::daemon::parse_and_validate(&raw).unwrap();
+        maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
+        let maki_nbdkit::daemon::Attached {
+            engine, endpoints, ..
+        } = maki_nbdkit::daemon::attach_from_config_with_stats(&cfg)
+            .await
+            .unwrap();
+        let eps = endpoints.unwrap();
+        let before = checked.load(Ordering::SeqCst);
+        *remaining.lock().unwrap() = 3;
+        engine.write(10 * 512, &[9; 512], true).await.unwrap();
+        let stats = eps.endpoint_status();
+        assert_eq!(stats[0].circuit_opened_total, 1);
+        assert!(stats[0].validated);
+        assert_eq!(
+            checked.load(Ordering::SeqCst) - before,
+            1,
+            "initial probe failures: {initial_misses}"
+        );
+        engine.stop_checkpoint_worker().await;
+    }
 }

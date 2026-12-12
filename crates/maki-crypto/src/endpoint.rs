@@ -176,7 +176,15 @@ pub type EndpointValidator = Arc<
         + Sync,
 >;
 
+#[derive(Clone, Copy, Default)]
+struct AttemptState {
+    tried: bool,
+    excluded: bool,
+    contract_failed: bool,
+}
+
 struct Endpoint {
+    index: usize,
     name: String,
     provider: Arc<dyn CryptoProvider>,
     breaker: CircuitBreaker,
@@ -780,26 +788,82 @@ struct ObservedDispatch {
     /// exit then changes nothing either: the caller's budget has run out
     /// and counts.
     deadline: Option<(Arc<dyn Clock>, Duration)>,
+    // An outer checked call can time out while this scheduler call is
+    // still pending. Its clock starts before the scheduler's, and may
+    // even be different, so keep its observations independently.
+    parent: Option<DispatchObserver>,
+    wrapper: Option<WrapperBudget>,
+}
+
+struct WrapperBudget {
+    start: tokio::time::Instant,
+    limit: Duration,
+    // The outer timer can cancel the scheduler before the latter gets a
+    // chance to count the expiry. Only the first timer takes this counter.
+    counter: parking_lot::Mutex<Option<Arc<AtomicU64>>>,
 }
 
 impl DispatchObserver {
     /// The observer of a caller whose budget ends at `deadline` on `clock`
     /// (`None`: no deadline).
-    pub(crate) fn until(clock: Arc<dyn Clock>, deadline: Option<Duration>) -> Self {
+    pub(crate) fn until(
+        clock: Arc<dyn Clock>,
+        deadline: Option<Duration>,
+        counter: &Arc<AtomicU64>,
+    ) -> Self {
+        let parent = Self::active().filter(|outer| outer.0.wrapper.is_some());
+        if let Some(budget) = parent.as_ref().and_then(|outer| outer.0.wrapper.as_ref()) {
+            *budget.counter.lock() = Some(counter.clone());
+        }
         Self(Arc::new(ObservedDispatch {
             report: parking_lot::Mutex::default(),
             deadline: deadline.map(|deadline| (clock, deadline)),
+            parent,
+            wrapper: None,
         }))
     }
 
-    /// The observer of the scheduler caller this task runs, or a fresh one
-    /// that nobody reads.
-    pub(crate) fn current() -> Self {
+    // Preserve an existing scheduler scope through prefix and checked
+    // layers. A nested dispatcher hides that scope at the RPC boundary.
+    pub(crate) fn wrapper(start: tokio::time::Instant, limit: Duration) -> Option<Self> {
+        if Self::active().is_some() {
+            return None;
+        }
+        Some(Self(Arc::new(ObservedDispatch {
+            wrapper: Some(WrapperBudget {
+                start,
+                limit,
+                counter: Default::default(),
+            }),
+            ..Default::default()
+        })))
+    }
+
+    pub(crate) fn wrapper_expired(&self) -> CryptoError {
+        if let Some(budget) = &self.0.wrapper {
+            if let Some(counter) = budget.counter.lock().take() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.take().last_error.unwrap_or_else(deadline_error)
+    }
+
+    pub(crate) fn count_expiry(&self, counter: &AtomicU64) {
+        if let Some(budget) = self.0.parent.as_ref().and_then(|p| p.0.wrapper.as_ref()) {
+            budget.counter.lock().take();
+        }
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn active() -> Option<Self> {
         DISPATCH_OBSERVERS
             .try_with(|observers| observers.as_ref().and_then(|all| all.first().cloned()))
             .ok()
             .flatten()
-            .unwrap_or_default()
+    }
+
+    pub(crate) fn current() -> Self {
+        Self::active().unwrap_or_default()
     }
 
     pub(crate) fn take(&self) -> DispatchReport {
@@ -810,14 +874,25 @@ impl DispatchObserver {
     /// caller's next one has not started: no RPC batch of its request is in
     /// progress, so no endpoint error is its answer until one starts.
     pub(crate) fn request_ended(&self) {
-        self.update(|report| report.last_error = None);
+        self.update(&|report| report.last_error = None);
     }
 
-    fn update(&self, update: impl Fn(&mut DispatchReport)) {
+    fn update(&self, update: &dyn Fn(&mut DispatchReport)) {
+        if self
+            .0
+            .wrapper
+            .as_ref()
+            .is_some_and(|budget| budget.start.elapsed() >= budget.limit)
+        {
+            return;
+        }
         if let Some((clock, deadline)) = &self.0.deadline {
             if clock.now() >= *deadline {
                 return;
             }
+        }
+        if let Some(parent) = &self.0.parent {
+            parent.update(update);
         }
         update(&mut self.0.report.lock());
     }
@@ -892,8 +967,10 @@ impl EndpointSet {
         );
         let endpoints = endpoints
             .into_iter()
-            .map(|(name, provider, validated)| {
+            .enumerate()
+            .map(|(index, (name, provider, validated))| {
                 Arc::new(Endpoint {
+                    index,
                     name,
                     // Validate each peer's own result contract inside the
                     // attempt, before dispatch charges a successful verdict.
@@ -1119,7 +1196,17 @@ impl EndpointSet {
     /// Every endpoint's state in one walk; the control plane builds both
     /// its status entries and its per-endpoint gauges from one call.
     pub fn endpoint_status(&self) -> Vec<EndpointStatus> {
-        let now = self.clock.now();
+        self.status_snapshot(Some(self.clock.now()))
+    }
+
+    /// Metrics need the same endpoint ordering and gauges as status,
+    /// without locking or cloning the diagnostic messages. The returned
+    /// entries always have `last_failure` set to `None`.
+    pub fn endpoint_gauges(&self) -> Vec<EndpointStatus> {
+        self.status_snapshot(None)
+    }
+
+    fn status_snapshot(&self, failure_time: Option<Duration>) -> Vec<EndpointStatus> {
         self.endpoints
             .iter()
             .map(|e| EndpointStatus {
@@ -1130,12 +1217,15 @@ impl EndpointSet {
                 rejected: e.rejected.load(Ordering::SeqCst),
                 inflight: e.inflight(),
                 retry_budget_tokens: e.budget.tokens(),
-                last_failure: e.last_failure.lock().as_ref().map(|(class, message, at)| {
-                    EndpointFailure {
-                        class: *class,
-                        message: message.clone(),
-                        age: now.saturating_sub(*at),
-                    }
+                last_failure: failure_time.and_then(|now| {
+                    e.last_failure
+                        .lock()
+                        .as_ref()
+                        .map(|(class, message, at)| EndpointFailure {
+                            class: *class,
+                            message: message.clone(),
+                            age: now.saturating_sub(*at),
+                        })
                 }),
             })
             .collect()
@@ -1336,7 +1426,7 @@ impl EndpointSet {
     /// endpoint could serve, while that endpoint is idle.
     async fn admit_endpoint(
         &self,
-        excluded: &[Arc<Endpoint>],
+        attempts: &[AttemptState],
         bytes: u64,
         deadline: Option<Duration>,
         first_rpc: bool,
@@ -1363,7 +1453,7 @@ impl EndpointSet {
                         if !self.serves(endpoint) {
                             return None;
                         }
-                        if excluded.iter().any(|e| Arc::ptr_eq(e, endpoint)) {
+                        if attempts[endpoint.index].excluded {
                             narrowed = true;
                             return None;
                         }
@@ -1426,6 +1516,48 @@ impl EndpointSet {
             }
         };
         self.until_deadline(deadline, admit).await
+    }
+
+    /// Wait for the first RPC without spending a retry pass on validation.
+    /// Arm before checking to avoid missing a concurrent completion.
+    async fn wait_for_validation(&self) {
+        let changed = self.capacity_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let mut serving_left = false;
+        let mut earliest = None;
+        for endpoint in &self.endpoints {
+            if self.serves(endpoint) {
+                return;
+            }
+            if !endpoint.validated.load(Ordering::SeqCst)
+                || endpoint.rejected.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            serving_left = true;
+            if endpoint.validating.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(ready) = endpoint.breaker.next_admission_time() {
+                let at = ready.max(endpoint.revalidation.lock().not_before);
+                earliest = Some(earliest.map_or(at, |prev: Duration| prev.min(at)));
+            }
+        }
+        if !serving_left {
+            return;
+        }
+        if let Some(when) = earliest {
+            let remaining = when.saturating_sub(self.clock.now());
+            if !remaining.is_zero() {
+                tokio::select! {
+                    _ = changed => {},
+                    _ = self.clock.sleep(remaining) => {},
+                }
+            }
+        } else {
+            changed.await;
+        }
     }
 
     /// Record a failed attempt as this request's latest endpoint error.
@@ -1568,13 +1700,9 @@ impl EndpointSet {
         // The previous actual RPC survives retry-pass boundaries. A newly
         // recovered endpoint is still a failover from the last peer called.
         let mut last_endpoint: Option<Arc<Endpoint>> = None;
-        // Endpoints this operation has already been sent to: a repeat
-        // attempt on one of them is a retry charged to *its* budget; a first
-        // attempt on another endpoint is a failover (a fresh request for it).
-        let mut tried: Vec<Arc<Endpoint>> = Vec::new();
-        // Endpoints whose response broke the contract for this operation:
-        // never sent it again, on any pass (R5-005).
-        let mut contract_failed: Vec<Arc<Endpoint>> = Vec::new();
+        // Stable ordinals keep failover, per-peer retry charging and
+        // permanent contract exclusions (R5-005) in a single table.
+        let mut attempts = vec![AttemptState::default(); self.endpoints.len()];
 
         loop {
             if let Some(max) = self.config.max_attempts {
@@ -1598,7 +1726,7 @@ impl EndpointSet {
             let serving_left = self.endpoints.iter().any(|e| {
                 e.validated.load(Ordering::SeqCst)
                     && !e.rejected.load(Ordering::SeqCst)
-                    && !contract_failed.iter().any(|f| Arc::ptr_eq(f, e))
+                    && !attempts[e.index].contract_failed
             });
             if !serving_left {
                 return Err(CryptoError::ProviderFatal(
@@ -1609,10 +1737,12 @@ impl EndpointSet {
             // One pass: try each admissible endpoint once, failing over
             // between them. Endpoints that broke the contract for this
             // operation stay excluded.
-            let mut excluded = contract_failed.clone();
+            for state in &mut attempts {
+                state.excluded = state.contract_failed;
+            }
             loop {
                 let admission = match self
-                    .admit_endpoint(&excluded, bytes, deadline, !attempted)
+                    .admit_endpoint(&attempts, bytes, deadline, !attempted)
                     .await
                 {
                     Ok(Some(admission)) => admission,
@@ -1621,12 +1751,16 @@ impl EndpointSet {
                     Err(Expired) => return Err(self.expire(last_error)),
                 };
                 let endpoint = admission.endpoint.clone();
-                let Some(probe) = endpoint.breaker.acquire() else {
+                let through = self
+                    .validator
+                    .as_ref()
+                    .map(|_| endpoint.validated_through.load(Ordering::SeqCst));
+                let Some(probe) = endpoint.breaker.acquire_validated(through) else {
                     // Readiness can change on another worker after admission.
                     // No RPC was attempted, so keep this peer eligible.
                     continue;
                 };
-                excluded.push(endpoint.clone());
+                attempts[endpoint.index].excluded = true;
                 let mut retry_admission = None;
                 if attempted {
                     // Another attempt. A request that may already have
@@ -1639,7 +1773,7 @@ impl EndpointSet {
                         retry_safe || !*sent,
                         "a request that may have been sent reached another attempt"
                     );
-                    let repeat = tried.iter().any(|t| Arc::ptr_eq(t, &endpoint));
+                    let repeat = attempts[endpoint.index].tried;
                     if repeat {
                         // Endpoint-local retry budget (SPEC §32).
                         retry_admission = endpoint.budget.admit_retry();
@@ -1659,9 +1793,7 @@ impl EndpointSet {
                 } else {
                     endpoint.budget.note_request();
                 }
-                if !tried.iter().any(|t| Arc::ptr_eq(t, &endpoint)) {
-                    tried.push(endpoint.clone());
-                }
+                attempts[endpoint.index].tried = true;
                 last_endpoint = Some(endpoint.clone());
                 attempted = true;
                 // A nested set reports to this one through its result only.
@@ -1722,7 +1854,7 @@ impl EndpointSet {
                                         .fetch_add(1, Ordering::SeqCst);
                                     return Err(err);
                                 }
-                                contract_failed.push(endpoint.clone());
+                                attempts[endpoint.index].contract_failed = true;
                                 // Final only once every validated endpoint
                                 // has broken the contract for this operation
                                 // (a single endpoint included); quarantined
@@ -1740,7 +1872,7 @@ impl EndpointSet {
                                 let peer_left = self.endpoints.iter().any(|e| {
                                     e.validated.load(Ordering::SeqCst)
                                         && !e.rejected.load(Ordering::SeqCst)
-                                        && !contract_failed.iter().any(|f| Arc::ptr_eq(f, e))
+                                        && !attempts[e.index].contract_failed
                                 });
                                 if !peer_left {
                                     return Err(err);
@@ -1759,6 +1891,17 @@ impl EndpointSet {
 
             // Backoff only separates permitted passes. Once the final pass
             // failed (or had nothing admissible), its result is already final.
+            if !attempted && self.validator.is_some() {
+                if self
+                    .until_deadline(deadline, self.wait_for_validation())
+                    .await
+                    .is_err()
+                {
+                    return Err(self.expire(last_error));
+                }
+                continue;
+            }
+
             if self
                 .config
                 .max_attempts
@@ -1974,6 +2117,23 @@ mod admission_order_tests {
     }
 
     #[test]
+    fn a_stale_admission_cannot_probe_a_new_circuit_before_validation() {
+        let config = BreakerConfig {
+            open_initial: Duration::ZERO,
+            ..Default::default()
+        };
+        let breaker = CircuitBreaker::new(config, Arc::new(SystemClock::new()));
+        let before = breaker.times_opened();
+        breaker.acquire().unwrap().on_endpoint_fatal();
+        assert!(breaker.would_allow());
+        assert!(breaker.acquire_validated(Some(before)).is_none());
+        assert_eq!(breaker.state(), CircuitState::Open);
+        assert!(breaker
+            .acquire_validated(Some(breaker.times_opened()))
+            .is_some());
+    }
+
+    #[test]
     fn candidates_are_ordered_least_inflight_first_ties_in_configuration_order() {
         let set = set_of(5);
         let mut held = Vec::new();
@@ -1988,7 +2148,15 @@ mod admission_order_tests {
     }
 
     async fn admitted(set: &EndpointSet) -> EndpointAdmission {
-        match set.admit_endpoint(&[], 1, None, true).await {
+        match set
+            .admit_endpoint(
+                &vec![AttemptState::default(); set.endpoints.len()],
+                1,
+                None,
+                true,
+            )
+            .await
+        {
             Ok(Some(admission)) => admission,
             _ => panic!("no endpoint admitted the request"),
         }
