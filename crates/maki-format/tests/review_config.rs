@@ -1403,3 +1403,36 @@ fn a_stateful_capability_declaration_draws_a_warning() {
         assert!(parse(&raw).warnings().is_empty());
     }
 }
+
+/// BUG-394: a marker, even a directory, changes how a backing is opened.
+#[test]
+fn review_plain_backing_reserves_the_rollback_marker() {
+    for relative in [
+        "rollback.format",
+        "rollback.format/child",
+        "rollback.format-backup",
+    ] {
+        let mut config = parse(&local());
+        config.backing.root = "/runtime-checks/volume".into();
+        let path = format!("/runtime-checks/volume/{relative}");
+        for field in ["crypto.key", "control.socket", "nbd.socket"] {
+            let mut cfg = config.clone();
+            match field {
+                "crypto.key" => {
+                    let key = cfg.crypto.key.as_mut().unwrap();
+                    key.source = "file".into();
+                    key.name = path.clone();
+                }
+                "control.socket" => cfg.control.socket = Some(path.clone()),
+                _ => cfg.nbd.socket = Some(path.clone()),
+            }
+            for result in [cfg.validate(), cfg.validate_document()] {
+                if relative.ends_with("-backup") {
+                    result.unwrap();
+                } else {
+                    assert!(result.expect_err(field).to_string().contains(field));
+                }
+            }
+        }
+    }
+}
