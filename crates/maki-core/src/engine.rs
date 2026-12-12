@@ -381,6 +381,11 @@ enum JournalBatch {
     Discards(Vec<(u64, DiscardProbe)>),
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl JournalBatch {
     /// Tombstones for the whole units `first..end`, none probed yet.
     fn discards(first: u64, end: u64) -> Self {
@@ -400,6 +405,8 @@ impl JournalBatch {
 
     /// Each record's unit and payload length, in append order.
     fn records(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        #[cfg(test)]
+        RECORD_SCANS.set(RECORD_SCANS.get() + 1);
         let (writes, discards) = match self {
             Self::Writes(cts) => (
                 Some(cts.iter().map(|ct| (ct.unit_index, ct.data.len()))),
