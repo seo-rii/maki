@@ -144,6 +144,11 @@ pub enum PlannedStep {
 }
 
 impl PlannedStep {
+    /// Upper layers may remain after the NBD backend is already gone.
+    pub fn applies_to_disconnected_recovery(&self) -> bool {
+        matches!(self, Self::Umount { .. } | Self::LvmDeactivate { .. })
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             PlannedStep::ModprobeNbd => "modprobe-nbd",

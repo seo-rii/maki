@@ -640,13 +640,18 @@ fn main() -> ExitCode {
         printed += &format!("# recover disconnected volume {}; require an absent backend and unchanged persisted kernel identities before each conditional cleanup step\n", request.volume);
         // Recovery consumes the detach identity but never disconnects NBD.
         // Print only the conditional upper-layer cleanup it can execute.
-        for (index, step) in plan.steps.iter().take(2).enumerate() {
+        for (index, step) in plan
+            .steps
+            .iter()
+            .filter(|step| step.applies_to_disconnected_recovery())
+            .enumerate()
+        {
             printed += &format!("{}. {step} (only if still present)\n", index + 1);
         }
     } else if verb == "cleanup" {
         printed += &format!("# cleanup volume {}; no trusted record is success; owned connected backend follows detach; known absent backend follows recovery; foreign or unreadable backend is preserved\n", request.volume);
         for (index, step) in plan.steps.iter().enumerate() {
-            let condition = if index < 2 {
+            let condition = if step.applies_to_disconnected_recovery() {
                 "only if still present in the selected detach or recovery path"
             } else {
                 "only for the owned connected backend detach path"

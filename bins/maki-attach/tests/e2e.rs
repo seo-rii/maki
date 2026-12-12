@@ -328,6 +328,15 @@ fn cleanup_plan_describes_idempotent_record_driven_storage_cleanup() {
         plan.contains("disconnect 'nbd<auto>' over netlink"),
         "{plan}"
     );
+    let steps = plan
+        .lines()
+        .filter(|line| line.contains("only if still present"))
+        .collect::<Vec<_>>();
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().any(|line| line.contains("umount ")));
+    assert!(steps.iter().any(|line| line.contains("vgchange ")));
+    assert!(plan.lines().any(|line| line.contains("disconnect ")
+        && line.contains("only for the owned connected backend")));
     assert!(!plan.contains("nbd-client"), "{plan}");
     assert!(!plan.contains("systemctl"), "{plan}");
 }
