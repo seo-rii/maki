@@ -99,7 +99,7 @@ pub struct SchedulerStats {
     batched_items: AtomicU64,
     coalesced_batches: AtomicU64,
     inflight_batches: AtomicU64,
-    deadline_exceeded: AtomicU64,
+    deadline_exceeded: Arc<AtomicU64>,
 }
 
 /// What both lanes hold queued, not yet dispatched.
@@ -965,7 +965,8 @@ impl BatchScheduler {
             .map(|limit| self.clock.now().saturating_add(limit));
         // The observer records nothing at or after the deadline: a failure
         // the dispatcher sees then arrived too late for this caller.
-        let observer = DispatchObserver::until(self.clock.clone(), deadline);
+        let observer =
+            DispatchObserver::until(self.clock.clone(), deadline, &self.stats.deadline_exceeded);
         let operation = observe_dispatch(vec![observer.clone()], operation);
         // `None`: the caller's own budget ran out first. The timer may wake
         // on a later tick: the race checks the clock after the operation's
@@ -977,7 +978,7 @@ impl BatchScheduler {
         // Ordinary cancellation never reaches this point and must not be
         // counted as a timeout (BUG-154).
         if result.is_none() || report.deadline_expired {
-            self.stats.deadline_exceeded.fetch_add(1, Ordering::SeqCst);
+            observer.count_expiry(&self.stats.deadline_exceeded);
         }
         // Leave as the dispatcher serving this request would have at the
         // deadline: with the last endpoint error of the request then in

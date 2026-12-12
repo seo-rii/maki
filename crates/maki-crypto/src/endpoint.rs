@@ -780,26 +780,82 @@ struct ObservedDispatch {
     /// exit then changes nothing either: the caller's budget has run out
     /// and counts.
     deadline: Option<(Arc<dyn Clock>, Duration)>,
+    // An outer checked call can time out while this scheduler call is
+    // still pending. Its clock starts before the scheduler's, and may
+    // even be different, so keep its observations independently.
+    parent: Option<DispatchObserver>,
+    wrapper: Option<WrapperBudget>,
+}
+
+struct WrapperBudget {
+    start: tokio::time::Instant,
+    limit: Duration,
+    // The outer timer can cancel the scheduler before the latter gets a
+    // chance to count the expiry. Only the first timer takes this counter.
+    counter: parking_lot::Mutex<Option<Arc<AtomicU64>>>,
 }
 
 impl DispatchObserver {
     /// The observer of a caller whose budget ends at `deadline` on `clock`
     /// (`None`: no deadline).
-    pub(crate) fn until(clock: Arc<dyn Clock>, deadline: Option<Duration>) -> Self {
+    pub(crate) fn until(
+        clock: Arc<dyn Clock>,
+        deadline: Option<Duration>,
+        counter: &Arc<AtomicU64>,
+    ) -> Self {
+        let parent = Self::active().filter(|outer| outer.0.wrapper.is_some());
+        if let Some(budget) = parent.as_ref().and_then(|outer| outer.0.wrapper.as_ref()) {
+            *budget.counter.lock() = Some(counter.clone());
+        }
         Self(Arc::new(ObservedDispatch {
             report: parking_lot::Mutex::default(),
             deadline: deadline.map(|deadline| (clock, deadline)),
+            parent,
+            wrapper: None,
         }))
     }
 
-    /// The observer of the scheduler caller this task runs, or a fresh one
-    /// that nobody reads.
-    pub(crate) fn current() -> Self {
+    // Preserve an existing scheduler scope through prefix and checked
+    // layers. A nested dispatcher hides that scope at the RPC boundary.
+    pub(crate) fn wrapper(start: tokio::time::Instant, limit: Duration) -> Option<Self> {
+        if Self::active().is_some() {
+            return None;
+        }
+        Some(Self(Arc::new(ObservedDispatch {
+            wrapper: Some(WrapperBudget {
+                start,
+                limit,
+                counter: Default::default(),
+            }),
+            ..Default::default()
+        })))
+    }
+
+    pub(crate) fn wrapper_expired(&self) -> CryptoError {
+        if let Some(budget) = &self.0.wrapper {
+            if let Some(counter) = budget.counter.lock().take() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.take().last_error.unwrap_or_else(deadline_error)
+    }
+
+    pub(crate) fn count_expiry(&self, counter: &AtomicU64) {
+        if let Some(budget) = self.0.parent.as_ref().and_then(|p| p.0.wrapper.as_ref()) {
+            budget.counter.lock().take();
+        }
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn active() -> Option<Self> {
         DISPATCH_OBSERVERS
             .try_with(|observers| observers.as_ref().and_then(|all| all.first().cloned()))
             .ok()
             .flatten()
-            .unwrap_or_default()
+    }
+
+    pub(crate) fn current() -> Self {
+        Self::active().unwrap_or_default()
     }
 
     pub(crate) fn take(&self) -> DispatchReport {
@@ -810,14 +866,25 @@ impl DispatchObserver {
     /// caller's next one has not started: no RPC batch of its request is in
     /// progress, so no endpoint error is its answer until one starts.
     pub(crate) fn request_ended(&self) {
-        self.update(|report| report.last_error = None);
+        self.update(&|report| report.last_error = None);
     }
 
-    fn update(&self, update: impl Fn(&mut DispatchReport)) {
+    fn update(&self, update: &dyn Fn(&mut DispatchReport)) {
+        if self
+            .0
+            .wrapper
+            .as_ref()
+            .is_some_and(|budget| budget.start.elapsed() >= budget.limit)
+        {
+            return;
+        }
         if let Some((clock, deadline)) = &self.0.deadline {
             if clock.now() >= *deadline {
                 return;
             }
+        }
+        if let Some(parent) = &self.0.parent {
+            parent.update(update);
         }
         update(&mut self.0.report.lock());
     }

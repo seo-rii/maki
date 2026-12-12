@@ -1062,3 +1062,37 @@ async fn a_nested_peer_deadline_is_not_a_scheduler_callers_deadline() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_checked_scheduler_preserves_the_last_failure_at_the_callers_deadline() {
+    for prefix in [false, true] {
+        for decrypt in [false, true] {
+            let stack = stack(
+                prefix,
+                true,
+                SchedulerConfig {
+                    target_items: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+            let root = Arc::new(maki_crypto::checked::CheckedProvider::pinned(
+                stack.scheduler.clone(),
+                UNIT,
+            ));
+            let task = if decrypt {
+                spawn_decrypt(root, stack.compat, 1, stack.ciphertext)
+            } else {
+                spawn_encrypt(root, stack.compat, 1, UNIT)
+            };
+            settle().await;
+            assert_eq!(stack.calls(), 1);
+            stack.clock.advance(DEADLINE);
+            tokio::time::advance(DEADLINE).await;
+            settle().await;
+            assert_endpoint_error(finished(task).await);
+            assert_eq!(stack.scheduler.stats().deadline_exceeded_total(), 1);
+        }
+    }
+}
