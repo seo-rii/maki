@@ -330,12 +330,14 @@ impl EtcdStore {
             "failure":[{"request_range":{"key":store.key,"serializable":false}}]
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
-        let response = store.post(
-            endpoint,
-            KvRequest::Transaction,
-            request_bytes(&body)?,
-            deadline,
-        )?;
+        let response = store
+            .prepare_post(
+                endpoint,
+                KvRequest::Transaction,
+                request_bytes(&body)?,
+                deadline,
+            )?
+            .send()?;
         created(&response, &store.key, &store.identity)?;
         Ok((store, state.record().clone()))
     }
@@ -413,12 +415,15 @@ impl EtcdStore {
                 deadline,
                 transaction_shares(attempts - attempt),
             )?;
-            match self.post(
+            // Only the send can leave a commit in doubt. In particular,
+            // expiry while preparing the request is an unsent timeout.
+            let prepared = self.prepare_post(
                 endpoint,
                 KvRequest::Transaction,
                 request_bytes(&body)?,
                 until,
-            ) {
+            )?;
+            match prepared.send() {
                 Ok(response) => {
                     return transacted(
                         &response,
@@ -444,26 +449,76 @@ impl EtcdStore {
             .unwrap_or_else(|| io::Error::other("etcd witness operation remains uncertain")))
     }
 
-    fn post(
+    fn prepare_post(
         &self,
         endpoint: usize,
         operation: KvRequest,
         bytes: Bytes,
         deadline: Instant,
-    ) -> io::Result<Value> {
+    ) -> io::Result<PreparedPost> {
         let endpoint = &self.endpoints[endpoint];
         let url = endpoint
             .base
             .join(operation.path())
             .map_err(|_| invalid_input("invalid etcd request path"))?;
-        let response = endpoint
+        let request = endpoint
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes)
-            .timeout(remaining(deadline, Instant::now())?)
+            .timeout(remaining(deadline, Instant::now())?);
+        Ok(PreparedPost {
+            request,
+            operation,
+            cluster_id: self.cluster_id,
+        })
+    }
+
+    fn load(
+        &self,
+        deadline: Instant,
+        retry_start: Option<usize>,
+    ) -> io::Result<(Option<Snapshot>, usize)> {
+        // Concurrent reads may change the shared preference. An unresolved
+        // transaction must still start at its own next endpoint.
+        let start = retry_start.unwrap_or_else(|| self.cursor.load(Ordering::Relaxed));
+        let mut last = None;
+        for offset in 0..self.endpoints.len() {
+            let endpoint = (start + offset) % self.endpoints.len();
+            let until = attempt_deadline(Instant::now(), deadline, self.endpoints.len() - offset)?;
+            match self
+                .prepare_post(endpoint, KvRequest::Range, self.range_body.clone(), until)
+                .and_then(PreparedPost::send)
+            {
+                Ok(response) => {
+                    let state = self.snapshot(&response)?;
+                    self.cursor.store(endpoint, Ordering::Relaxed);
+                    return Ok((state, endpoint));
+                }
+                Err(error) if retryable(&error) => last = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("etcd quorum is unavailable")))
+    }
+
+    fn snapshot(&self, response: &Value) -> io::Result<Option<Snapshot>> {
+        snapshot(response, &self.key, &self.identity)
+    }
+}
+
+struct PreparedPost {
+    request: reqwest::blocking::RequestBuilder,
+    operation: KvRequest,
+    cluster_id: u64,
+}
+
+impl PreparedPost {
+    fn send(self) -> io::Result<Value> {
+        let response = self
+            .request
             .send()
-            .map_err(|error| operation.network_error(&error))?;
+            .map_err(|error| self.operation.network_error(&error))?;
         if !response.status().is_success() {
             return Err(match response.status().as_u16() {
                 401 | 403 => io::Error::new(
@@ -485,37 +540,8 @@ impl EtcdStore {
         response
             .take((MAX_JSON_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|error| operation.network_error(&error))?;
+            .map_err(|error| self.operation.network_error(&error))?;
         answer(&bytes, self.cluster_id)
-    }
-
-    fn load(
-        &self,
-        deadline: Instant,
-        retry_start: Option<usize>,
-    ) -> io::Result<(Option<Snapshot>, usize)> {
-        // Concurrent reads may change the shared preference. An unresolved
-        // transaction must still start at its own next endpoint.
-        let start = retry_start.unwrap_or_else(|| self.cursor.load(Ordering::Relaxed));
-        let mut last = None;
-        for offset in 0..self.endpoints.len() {
-            let endpoint = (start + offset) % self.endpoints.len();
-            let until = attempt_deadline(Instant::now(), deadline, self.endpoints.len() - offset)?;
-            match self.post(endpoint, KvRequest::Range, self.range_body.clone(), until) {
-                Ok(response) => {
-                    let state = self.snapshot(&response)?;
-                    self.cursor.store(endpoint, Ordering::Relaxed);
-                    return Ok((state, endpoint));
-                }
-                Err(error) if retryable(&error) => last = Some(error),
-                Err(error) => return Err(error),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("etcd quorum is unavailable")))
-    }
-
-    fn snapshot(&self, response: &Value) -> io::Result<Option<Snapshot>> {
-        snapshot(response, &self.key, &self.identity)
     }
 }
 
@@ -1027,6 +1053,31 @@ pub(crate) mod fuzzing {
 #[cfg(test)]
 mod transaction_budget_tests {
     use super::*;
+
+    #[test]
+    fn an_expired_transaction_cannot_reach_the_send_step() {
+        let store = EtcdStore {
+            endpoints: vec![Endpoint {
+                client: reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
+                base: reqwest::Url::parse("https://localhost/").unwrap(),
+            }],
+            cluster_id: 1,
+            identity: [1; 16],
+            key: String::new(),
+            range_body: Bytes::new(),
+            timeout: Duration::from_secs(1),
+            cursor: AtomicUsize::new(0),
+        };
+        let error = store
+            .prepare_post(0, KvRequest::Transaction, Bytes::new(), Instant::now())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!error.to_string().contains("committed"));
+    }
 
     #[test]
     fn preparing_a_request_consumes_its_share_of_the_operation_deadline() {
