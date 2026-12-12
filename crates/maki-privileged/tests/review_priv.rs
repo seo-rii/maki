@@ -873,6 +873,34 @@ fn review_explicit_nbd_device_requires_a_separate_path() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn review_device_paths_are_reserved_through_socket_directory_aliases() {
+    let alias = std::env::temp_dir().join(format!("maki-dev-alias-{}", std::process::id()));
+    std::os::unix::fs::symlink("/dev", &alias).unwrap();
+    let mut results = Vec::new();
+    for (suffix, allowed) in [
+        ("nbd31", false),
+        ("nbd31-other", true),
+        ("vg_maki_pg/data", false),
+        ("mapper/vg_maki_pg-data", false),
+    ] {
+        let overrides = AttachOverrides {
+            nbd_device: Some("/dev/nbd31".into()),
+            nbd_socket: Some(alias.join(suffix).to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let result = parse(&config_text())
+            .unwrap()
+            .into_request("pg", overrides, true);
+        results.push((suffix, allowed, result));
+    }
+    std::fs::remove_file(alias).unwrap();
+    for (suffix, allowed, result) in results {
+        assert_eq!(result.is_ok(), allowed, "{suffix}: {result:?}");
+    }
+}
+
 /// BUG-401: the state files need their paths even before first attach.
 #[test]
 fn review_attachment_state_files_cannot_contain_mountpoints() {

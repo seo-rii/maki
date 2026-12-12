@@ -145,7 +145,7 @@ impl AttachConfig {
                 reserved |= is_state_file(part);
             },
         )?;
-        if reserved || state.starts_with(socket) {
+        if reserved || state.starts_with(&socket) {
             return Err(ConfigError::Invalid(
                 "nbd_socket conflicts with attachment state".into(),
             ));
@@ -197,15 +197,21 @@ impl AttachConfig {
         .into_iter()
         .chain(explicit)
         {
-            for (field, path) in [
-                ("mountpoint", &request.mountpoint),
-                ("nbd_socket", &request.nbd_socket),
-            ] {
-                if path_at_or_below(path, device) || path_at_or_below(device, path) {
-                    return Err(ConfigError::Invalid(format!(
-                        "{field} conflicts with the {kind} device path"
-                    )));
-                }
+            let overlaps =
+                |path: &str| path_at_or_below(path, device) || path_at_or_below(device, path);
+            if overlaps(&request.mountpoint) {
+                return Err(ConfigError::Invalid(format!(
+                    "mountpoint conflicts with the {kind} device path"
+                )));
+            }
+            // A socket directory can alias /dev before the device exists.
+            if overlaps(&request.nbd_socket)
+                || socket.starts_with(device)
+                || std::path::Path::new(device).starts_with(&socket)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "nbd_socket conflicts with the {kind} device path"
+                )));
             }
         }
         // LVM reserves these names and fragments for its internal LVs.
