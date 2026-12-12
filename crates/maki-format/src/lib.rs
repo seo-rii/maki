@@ -69,6 +69,50 @@ pub mod layout {
         KEY_CANARY_B,
     ];
 
+    /// Runtime files may coexist with a plain volume only outside its
+    /// reserved names. The rollback marker is special: even a directory
+    /// with this name would change how the backing is opened. It does
+    /// not belong in ROOT_METADATA, which describes actual volume files.
+    pub(crate) fn reserves_plain_path(relative: &std::path::Path) -> bool {
+        let mut entries = relative.iter();
+        let Some(entry) = entries.next().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        if ROOT_METADATA.contains(&entry)
+            || matches!(entry, VOLUME_LOCK | maki_backing::ROLLBACK_MARKER)
+        {
+            return true;
+        }
+        let Some(child) = entries.next().and_then(|s| s.to_str()) else {
+            return matches!(entry, CHECKPOINT_DIR | JOURNAL_DIR | DATA_DIR);
+        };
+        if [
+            CHECKPOINT_STATE_A,
+            CHECKPOINT_STATE_B,
+            DURABLE_PROOF_A,
+            DURABLE_PROOF_B,
+            JOURNAL_DURABLE_MARK,
+        ]
+        .iter()
+        .any(|path| relative.starts_with(path))
+        {
+            return true;
+        }
+        match entry {
+            JOURNAL_DIR => parse_journal_segment(child).is_some(),
+            DATA_DIR => child
+                .strip_prefix("shard-")
+                .and_then(|name| name.split_once('.'))
+                .is_some_and(|(hex, suffix)| {
+                    matches!(
+                        suffix,
+                        "dat" | "alloc.a" | "alloc.b" | "discard.a" | "discard.b"
+                    ) && parse_index(hex, 8).is_some()
+                }),
+            _ => false,
+        }
+    }
+
     // Layout numbers use lower-case hex, zero-padded only up to the minimum width.
     fn parse_index(hex: &str, width: usize) -> Option<u64> {
         if !(width..=16).contains(&hex.len()) || (hex.len() > width && hex.starts_with('0')) {
@@ -120,6 +164,15 @@ pub mod layout {
 
     pub fn shard_discard_b(shard: u64) -> String {
         format!("{DATA_DIR}/shard-{shard:08x}.discard.b")
+    }
+
+    /// Parse either canonical discard-map copy name in the data directory.
+    pub fn parse_shard_discard(name: &str) -> Option<u64> {
+        let rest = name.strip_prefix("shard-")?;
+        let hex = rest
+            .strip_suffix(".discard.a")
+            .or_else(|| rest.strip_suffix(".discard.b"))?;
+        parse_index(hex, 8)
     }
 
     pub fn journal_segment(index: u64) -> String {

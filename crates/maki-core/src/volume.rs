@@ -72,9 +72,10 @@ pub struct Volume {
     /// The key canary this volume's attach made durable, both copies and
     /// their directory, once a check has restored or established it: a
     /// later check that loads this exact record (several endpoints, then
-    /// the engine) has nothing left to restore. Only the canary check
-    /// reads or sets it, under this volume's exclusive lock.
-    key_canary_durable: parking_lot::Mutex<Option<KeyCanary>>,
+    /// the engine) has nothing left to restore. Endpoint revalidation
+    /// observes the record even when the engine publishes it after the
+    /// initial endpoint probes, without retaining the volume lock.
+    key_canary_durable: Arc<parking_lot::Mutex<Option<Arc<KeyCanary>>>>,
     /// Physical reclamation attempts (a checkpoint's own punch or a scan
     /// batch) that failed since attach.
     reclamation_failures: u64,
@@ -188,7 +189,7 @@ impl Volume {
             ck_ab: AbStore::new(CHECKPOINT_STATE_A, CHECKPOINT_STATE_B),
             ck_state: checkpoint_state,
             checkpoint_cleanup_pending: false,
-            key_canary_durable: parking_lot::Mutex::new(None),
+            key_canary_durable: Arc::default(),
             reclamation_failures: 0,
             reclamation_failing: false,
         };
@@ -205,13 +206,23 @@ impl Volume {
     /// Whether `canary` is the record a canary check of this volume has
     /// already made durable ([`Self::note_key_canary_durable`]).
     pub(crate) fn key_canary_is_durable(&self, canary: &KeyCanary) -> bool {
-        self.key_canary_durable.lock().as_ref() == Some(canary)
+        self.key_canary_durable.lock().as_deref() == Some(canary)
     }
 
     /// Remember `canary`, whose copies and directory entries were just
     /// stored and synced.
     pub(crate) fn note_key_canary_durable(&self, canary: KeyCanary) {
-        *self.key_canary_durable.lock() = Some(canary);
+        *self.key_canary_durable.lock() = Some(Arc::new(canary));
+    }
+
+    /// Observe the canary made durable by this attach, including a later
+    /// publication by the engine after a deferred single-endpoint probe.
+    /// The reader retains only the record, never the backing or its lock.
+    pub fn durable_canary_reader(
+        &self,
+    ) -> impl Fn() -> Option<Arc<KeyCanary>> + Send + Sync + 'static {
+        let current = self.key_canary_durable.clone();
+        move || current.lock().clone()
     }
 
     pub fn backing(&self) -> &Arc<dyn Backing> {
@@ -663,7 +674,10 @@ impl Volume {
                 self.sanitize();
                 return Ok(sequence);
             }
-        } else if self.reclaim_unwritten(unit)? == DiscardProbe::Unwritten {
+        } else if self.reclaim_unwritten(unit, &mut None)? == DiscardProbe::Unwritten {
+            // A session can expire while the probe reads the slot. There
+            // is no append on this path to check it again.
+            self.check_freshness()?;
             // Only a slot proving the unit unwritten skips the tombstone;
             // a damaged slot is retired by one rather than refused (R5-012).
             // There is no new record. A FUA result must not acknowledge
@@ -700,7 +714,11 @@ impl Volume {
     /// caller checks under the same exclusive lock, before it classifies
     /// and, when the classification leaves nothing to journal, again before
     /// the trim is answered ([`Self::discard_ct`], the engine's batch).
-    pub(crate) fn reclaim_unwritten(&mut self, unit: u64) -> Result<DiscardProbe, CoreError> {
+    pub(crate) fn reclaim_unwritten(
+        &mut self,
+        unit: u64,
+        shard_len: &mut Option<(u64, u64)>,
+    ) -> Result<DiscardProbe, CoreError> {
         if let Some(version) = self.overlay.get(unit) {
             return Ok(if version.ciphertext.is_empty() {
                 DiscardProbe::Unwritten
@@ -708,7 +726,7 @@ impl Volume {
                 DiscardProbe::Written
             });
         }
-        match self.store.slot_sequence(unit) {
+        match self.store.scan_slot_header(unit, shard_len) {
             Ok(Some(_)) => Ok(DiscardProbe::Written),
             Err(_) => Ok(DiscardProbe::Unreadable),
             Ok(None) => {
@@ -1681,7 +1699,7 @@ mod volume_tests {
         volume.write_ct(0, &[0x41; 520], true).unwrap();
         volume.discard_ct(0, false).unwrap();
         assert_eq!(
-            volume.reclaim_unwritten(0).unwrap(),
+            volume.reclaim_unwritten(0, &mut None).unwrap(),
             DiscardProbe::Unwritten
         );
 
@@ -1693,7 +1711,7 @@ mod volume_tests {
         backing.revoked.store(true, Ordering::SeqCst);
         assert!(volume.check_freshness().is_err());
         assert_eq!(
-            volume.reclaim_unwritten(0).unwrap(),
+            volume.reclaim_unwritten(0, &mut None).unwrap(),
             DiscardProbe::Unwritten
         );
         for unit in [0, 1] {

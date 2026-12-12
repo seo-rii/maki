@@ -490,18 +490,43 @@ fn verify_filesystem_probe(
 /// is not a sentinel (and must not be read into memory as root).
 pub const SENTINEL_MAX_BYTES: u64 = 4096;
 
+fn sentinel_directory(mountpoint: &str) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(mountpoint)
+}
+
+// Both paths use a relative name. A valid mountpoint can already be
+// PATH_MAX - 1 bytes long before appending the sentinel name.
+fn open_sentinel(directory: &File, access: libc::c_int) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(SENTINEL_FILE).expect("constant contains no NUL");
+    // SAFETY: the directory and name remain alive for the call. Neither
+    // access mode creates a file, so no mode argument is required.
+    let descriptor = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: openat returned a fresh owned descriptor.
+        Ok(unsafe { File::from_raw_fd(descriptor) })
+    }
+}
+
 /// Read the sentinel under `mountpoint`. The mount root belongs to the
 /// workload, so as root we never follow a symlink there (`O_NOFOLLOW`),
 /// never open anything but a regular file, and never read more than
 /// [`SENTINEL_MAX_BYTES`] (O-01).
 pub fn read_sentinel(mountpoint: &str) -> Option<String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = Path::new(mountpoint).join(SENTINEL_FILE);
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .ok()?;
+    let directory = sentinel_directory(mountpoint).ok()?;
+    let file = open_sentinel(&directory, libc::O_RDONLY).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > SENTINEL_MAX_BYTES {
         return None;
@@ -538,26 +563,10 @@ fn write_sentinel_with_boundary(
     use std::ffi::CString;
     use std::io::{Seek, SeekFrom};
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(mountpoint)?;
+    use std::os::unix::fs::MetadataExt;
+    let directory = sentinel_directory(mountpoint)?;
     let name = CString::new(SENTINEL_FILE).expect("constant contains no NUL");
-    let open_existing = || -> io::Result<File> {
-        let descriptor = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if descriptor < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(unsafe { File::from_raw_fd(descriptor) })
-        }
-    };
+    let open_existing = || open_sentinel(&directory, libc::O_RDWR);
     let payload = format!("{volume_uuid}\n");
     let persist = |file: &mut File,
                    boundary: &mut dyn FnMut(&'static str) -> io::Result<()>|

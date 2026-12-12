@@ -206,3 +206,50 @@ fn one_damaged_canary_copy_still_uses_the_valid_copy() {
     assert!(report.info.iter().any(|line| line == "key canary: present"));
     assert_clean_and_readable(backing);
 }
+
+#[test]
+fn deep_check_reports_the_single_mark_read_by_the_scanner() {
+    assert_open_failure_is_inconclusive(layout::JOURNAL_DURABLE_MARK, 1);
+    let backing = healthy_volume();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counter = opens.clone();
+    backing.set_fault_hook(Some(Arc::new(move |operation| {
+        if matches!(
+            operation,
+            FaultOp::Open {
+                path: layout::JOURNAL_DURABLE_MARK,
+                ..
+            }
+        ) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    })));
+    let report = deep_check(backing, SEGMENT_SIZE).unwrap();
+    assert!(report
+        .info
+        .iter()
+        .any(|line| line.starts_with("durable mark: segment ")));
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_busy_deep_check_does_not_read_metadata_outside_the_lock() {
+    let backing = healthy_volume();
+    let _lock = backing.try_lock(layout::VOLUME_LOCK).unwrap();
+    backing.set_fault_hook(Some(Arc::new(|op| {
+        matches!(
+            op,
+            FaultOp::Open {
+                path: CHECKPOINT_STATE_A,
+                ..
+            }
+        )
+        .then(|| io::Error::other("read checkpoint despite missing lock"))
+    })));
+    let report = deep_check(backing, SEGMENT_SIZE).unwrap();
+    assert!(report
+        .errors
+        .iter()
+        .any(|line| line.contains("lock is held")));
+}

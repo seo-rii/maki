@@ -136,8 +136,8 @@ pub fn minimum_journal_limit(
     Some(legacy_floor.max(retained.checked_add(append)?))
 }
 
-/// Largest segment file any configuration's writer can produce. Recovery
-/// bounds segment files by this, not by the currently configured size: a
+/// Compatibility limit for segment files across all valid configurations.
+/// Recovery applies this even at the smallest configured size: a
 /// checkpoint never deletes the active segment, so after a clean stop a
 /// segment of an earlier, larger size remains, and lowering the setting must
 /// not turn it into "corruption" (R5-033).
@@ -145,10 +145,9 @@ pub fn max_journal_segment_file_size() -> u64 {
     max_segment_file_size(MAX_JOURNAL_SEGMENT_SIZE)
 }
 
-/// Largest segment file the writer can produce for a configured segment
-/// size: a segment only exceeds its size by the single record that would
-/// not fit an empty segment. The generous multiple tolerates a segment size
-/// that was lowered in configuration after older segments were written.
+/// Recovery's length bound includes a compatibility allowance of four
+/// segment sizes and room for one largest framed record. A current writer
+/// only exceeds its segment size for a single record in an empty segment.
 pub fn max_segment_file_size(segment_size: u64) -> u64 {
     segment_size
         .saturating_mul(4)

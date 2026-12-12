@@ -11,6 +11,10 @@
 // which replaces the exit status with 101.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+#[path = "../../output.rs"]
+mod output;
+use output::{diagnostic, print_stdout};
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -41,17 +45,6 @@ const USAGE: &str = "usage:
     and --timeout <seconds> (default 60; 600 for checkpoint and drain)
   maki attach|detach|grow ...          not run here: prints the privileged maki-attach command to run (exit 3)
   maki --help | --version";
-
-/// `eprintln!` that cannot panic. The macro panics when the write fails,
-/// and stderr can be a pipe whose reader has gone: the panic would replace
-/// the command's exit status with 101. A diagnostic that cannot be
-/// delivered is dropped instead.
-macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
 
 /// Misuse: the usage on stderr, status 2.
 fn usage() -> ExitCode {
@@ -126,21 +119,6 @@ fn operands(args: &[OsString], by_socket: bool) -> Result<Operands<'_>, String> 
         }
     }
     Ok(parsed)
-}
-
-/// Write `text` to stdout and flush it.
-///
-/// `println!` panics when the write fails, and the panic replaces the
-/// command's exit status with 101. A reader that has gone (`| head -1`,
-/// `| grep -q`) has what it wanted, so a closed pipe is not an error and the
-/// command keeps its own verdict; any other failure is returned for the
-/// caller to report.
-fn print_stdout(text: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
-        _ => Ok(()),
-    }
 }
 
 /// Print the result of a command that produces nothing else: output that
@@ -486,21 +464,18 @@ fn main() -> ExitCode {
                     let name = &cfg.volume.name;
                     // Creation is already durable. Report output errors without
                     // making callers retry a successfully initialized volume.
-                    let summary = writeln!(
-                        io::stdout().lock(),
-                        "created volume {name} (provider {}, uuid {}, {} bytes virtual, slot size {})",
-                        sb.provider_type,
-                        sb.volume_uuid,
-                        sb.geometry.max_virtual_size,
-                        sb.geometry.slot_size
-                    );
+                    let summary = output::write_output(io::stdout().lock(), |out| {
+                        writeln!(
+                            out,
+                            "created volume {name} (provider {}, uuid {}, {} bytes virtual, slot size {})",
+                            sb.provider_type,
+                            sb.volume_uuid,
+                            sb.geometry.max_virtual_size,
+                            sb.geometry.slot_size
+                        )
+                    });
                     if let Err(error) = summary {
-                        if error.kind() != io::ErrorKind::BrokenPipe {
-                            let _ = writeln!(
-                                io::stderr().lock(),
-                                "warning: volume {name} was created, but writing the creation summary failed: {error}"
-                            );
-                        }
+                        diagnostic!("warning: volume {name} was created, but writing the creation summary failed: {error}");
                     }
                     if let Some(hint) = ownership_hint(running_as_root(), cfg) {
                         let _ = writeln!(io::stderr().lock(), "warning: {hint}");
@@ -1415,12 +1390,10 @@ fn control(
     match result {
         Ok(v) => {
             let ok = v["ok"] == serde_json::Value::Bool(true);
-            let mut out = io::stdout().lock();
-            let written = serde_json::to_writer_pretty(&mut out, &v)
-                .map_err(io::Error::from)
-                .and_then(|()| writeln!(out))
-                .and_then(|()| out.flush());
-            drop(out);
+            let written = output::write_output(io::stdout().lock(), |out| {
+                serde_json::to_writer_pretty(&mut *out, &v)?;
+                writeln!(out)
+            });
             // The JSON on stdout is for parsers; a refusal also says why on
             // stderr, where a caller discarding stdout or a journal keeping
             // only stderr still finds it.
@@ -1432,12 +1405,9 @@ fn control(
                 diagnostic!("error: {command}: daemon refused: {reason}");
             }
             if let Err(error) = written {
-                if error.kind() != io::ErrorKind::BrokenPipe {
-                    let verdict = if ok { "success" } else { "failure" };
-                    let _ = writeln!(io::stderr().lock(),
-                        "{command}: daemon reported {verdict}, but writing the response failed: {error}");
-                    return ExitCode::FAILURE;
-                }
+                let verdict = if ok { "success" } else { "failure" };
+                diagnostic!("{command}: daemon reported {verdict}, but writing the response failed: {error}");
+                return ExitCode::FAILURE;
             }
             if ok {
                 ExitCode::SUCCESS

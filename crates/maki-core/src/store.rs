@@ -310,6 +310,27 @@ fn map_store(a: String, b: String, geometry: &Geometry) -> AbStore {
     AbStore::new(a, b).with_max_len(AllocationMap::encoded_len(geometry.units_per_shard()))
 }
 
+fn check_map_generations(
+    backing: &dyn Backing,
+    idx: u64,
+    allocation: &AbStore,
+    discard: Option<&AbStore>,
+) -> Result<(), CoreError> {
+    use crate::recovery::check_generation_pair;
+
+    check_generation_pair(
+        format_args!("shard {idx} allocation map"),
+        allocation.raw_generations::<AllocationMap>(backing)?,
+    )?;
+    if let Some(discard) = discard {
+        check_generation_pair(
+            format_args!("shard {idx} discard map"),
+            discard.raw_generations::<AllocationMap>(backing)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// The shard catalog's A/B store, bounded by the volume's shard count.
 fn catalog_store(geometry: &Geometry) -> AbStore {
     AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B)
@@ -392,6 +413,7 @@ fn probe_slot(
     unit: u64,
     in_shard: u64,
     file_len: u64,
+    scratch: &mut Vec<u8>,
 ) -> Result<Probe, CoreError> {
     let offset = geometry.slot_offset(in_shard);
     if offset + u64::from(SLOT_HEADER_SIZE) > file_len {
@@ -410,10 +432,14 @@ fn probe_slot(
     // Bytes the end of the file cuts off are not read: a truncated file's
     // slots whose header lies beyond the end are marked allocated at open.
     let end = (offset + slot_extent(geometry)).min(file_len);
-    let mut buffer = vec![0u8; (end - offset).min(PROBE_CHUNK) as usize];
+    let len = (end - offset).min(PROBE_CHUNK) as usize;
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    let buffer = &mut scratch[..len];
     shard
         .data
-        .read_at(offset, &mut buffer)
+        .read_at(offset, buffer)
         .map_err(|error| slot_read_error(unit, "slot", error))?;
     let (header, body) = buffer.split_at(SLOT_HEADER_SIZE as usize);
     if !all_zero(header) {
@@ -423,7 +449,7 @@ fn probe_slot(
             .map_or(Probe::Damaged(DAMAGED_HEADER), Probe::Header));
     }
     let rest = offset + buffer.len() as u64;
-    if !all_zero(body) || !zero_range(shard.data.as_ref(), unit, rest, end, &mut buffer)? {
+    if !all_zero(body) || !zero_range(shard.data.as_ref(), unit, rest, end, buffer)? {
         return Ok(Probe::Damaged(ZEROED_HEADER));
     }
     Ok(Probe::Unwritten)
@@ -650,8 +676,7 @@ impl SlotStore {
         // catalog of a new volume names nothing and is left as created.
         let mut catalog_dirty = !catalog.is_empty();
         let mut orphans: Vec<u64> = Vec::new();
-        // Shards with an allocation-map copy, whether or not they have a
-        // data file (see below).
+        // A failed creation can leave either kind of map without a data file.
         let mut mapped: BTreeSet<u64> = BTreeSet::new();
         // Only shard file names matter here, and they are ASCII: any other
         // entry, one whose name is not UTF-8 included, is ignored.
@@ -671,6 +696,10 @@ impl SlotStore {
                 }
             } else if let Some(idx) = layout::parse_shard_alloc(&name) {
                 mapped.insert(idx);
+            } else if discard_enabled {
+                if let Some(idx) = layout::parse_shard_discard(&name) {
+                    mapped.insert(idx);
+                }
             }
         }
         orphans.sort_unstable();
@@ -702,6 +731,16 @@ impl SlotStore {
                 layout::shard_alloc_b(idx),
                 &geometry,
             );
+            // No loaded shard will check these pairs later. A retry of
+            // creation advances even a CRC-valid but undecodable side.
+            let discard_ab = discard_enabled.then(|| {
+                map_store(
+                    layout::shard_discard_a(idx),
+                    layout::shard_discard_b(idx),
+                    &geometry,
+                )
+            });
+            check_map_generations(backing.as_ref(), idx, &alloc_ab, discard_ab.as_ref())?;
             let Some(alloc) = alloc_ab.load::<AllocationMap>(backing.as_ref())? else {
                 continue;
             };
@@ -1197,16 +1236,7 @@ impl SlotStore {
             self.catalog_ab.raw_generations::<ShardCatalog>(backing)?,
         )?;
         for (idx, shard) in &self.shards {
-            check_generation_pair(
-                format_args!("shard {idx} allocation map"),
-                shard.alloc_ab.raw_generations::<AllocationMap>(backing)?,
-            )?;
-            if let Some(discard_ab) = &shard.discard_ab {
-                check_generation_pair(
-                    format_args!("shard {idx} discard map"),
-                    discard_ab.raw_generations::<AllocationMap>(backing)?,
-                )?;
-            }
+            check_map_generations(backing, *idx, &shard.alloc_ab, shard.discard_ab.as_ref())?;
         }
         Ok(())
     }
@@ -2018,7 +2048,7 @@ impl SlotStore {
     /// oversized headers and damaged unlisted slots exactly as a full read
     /// would.
     pub(crate) fn slot_header(&self, unit: u64) -> Result<Option<SlotHeader>, CoreError> {
-        self.slot_header_with_len(unit, |_, data| data.len())
+        self.scan_slot_header(unit, &mut None)
     }
 
     /// Reuse one observed file length across consecutive probes under the volume lock.
@@ -2027,22 +2057,14 @@ impl SlotStore {
         unit: u64,
         previous: &mut Option<(u64, u64)>,
     ) -> Result<Option<SlotHeader>, CoreError> {
-        self.slot_header_with_len(unit, |shard, data| {
-            if let Some((last_shard, len)) = *previous {
-                if last_shard == shard {
-                    return Ok(len);
-                }
-            }
-            let len = data.len()?;
-            *previous = Some((shard, len));
-            Ok(len)
-        })
+        self.scan_slot_header_with_buffer(unit, previous, &mut Vec::new())
     }
 
-    fn slot_header_with_len(
+    fn scan_slot_header_with_buffer(
         &self,
         unit: u64,
-        data_len: impl FnOnce(u64, &dyn BackingFile) -> std::io::Result<u64>,
+        previous: &mut Option<(u64, u64)>,
+        scratch: &mut Vec<u8>,
     ) -> Result<Option<SlotHeader>, CoreError> {
         self.validate_unit(unit)?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
@@ -2078,8 +2100,15 @@ impl SlotStore {
         } else {
             // Bit clear: unwritten unless the slot itself says otherwise
             // (allocation copy behind the data, see module docs).
-            let len = data_len(shard_idx, shard.data.as_ref())?;
-            match probe_slot(&self.geometry, shard, unit, in_shard, len)? {
+            let len = match *previous {
+                Some((last_shard, len)) if last_shard == shard_idx => len,
+                _ => {
+                    let len = shard.data.len()?;
+                    *previous = Some((shard_idx, len));
+                    len
+                }
+            };
+            match probe_slot(&self.geometry, shard, unit, in_shard, len, scratch)? {
                 Probe::Unwritten => return Ok(None),
                 Probe::Damaged(what) => {
                     return Err(CoreError::Corrupt(format!(
@@ -2127,15 +2156,17 @@ impl SlotStore {
         let listed = self.allocated_units().map(|unit| (unit, true));
         let unlisted = self.unlisted_units().map(|unit| (unit, false));
         let mut previous = None;
-        let mut scratch = None;
+        // The header owns its fields. The same scratch space can probe
+        // the next unlisted slot or stream a ciphertext through its CRC.
+        let mut scratch = Vec::new();
         listed.chain(unlisted).map(move |(unit, allocated)| {
-            let header = self.scan_slot_header(unit, &mut previous);
+            let header = self.scan_slot_header_with_buffer(unit, &mut previous, &mut scratch);
             let verified = header.and_then(|header| {
                 let Some(header) = header else {
                     return Ok(false);
                 };
-                let buffer = scratch.get_or_insert_with(|| vec![0; 64 * 1024]);
-                self.read_and_verify_ciphertext(&header, buffer)?;
+                scratch.resize(PROBE_CHUNK as usize, 0);
+                self.read_and_verify_ciphertext(&header, &mut scratch)?;
                 Ok(true)
             });
             (unit, allocated, verified)

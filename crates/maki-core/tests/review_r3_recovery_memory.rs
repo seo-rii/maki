@@ -808,3 +808,27 @@ fn bind_key_canary(backing: &dyn Backing, volume_uuid: uuid::Uuid) {
     ab.store(backing, &mut canary).unwrap();
     ab.store(backing, &mut canary).unwrap();
 }
+
+#[test]
+fn deep_check_retains_one_index_for_uncovered_writes() {
+    let records = 32_768;
+    let fixture = Fixture::with_units(records);
+    let mut body = Vec::new();
+    for sequence in 1..=records {
+        body.extend(
+            encode_record(&JournalRecord {
+                sequence,
+                unit_index: sequence - 1,
+                payload: vec![1],
+            })
+            .unwrap(),
+        );
+    }
+    fixture.segment(&body, Some(body.len()));
+    ALLOCATIONS.with(|cell| cell.set(Some(Allocations::default())));
+    let report = maki_core::check::deep_check(fixture.backing, 4096).unwrap();
+    let stats = ALLOCATIONS.with(|cell| cell.replace(None).unwrap());
+    assert!(report.ok(), "{report:?}");
+    // One B-tree node per six or more keys plus fixed scan buffers.
+    assert!(stats.peak < 24 * records as usize + 256 * 1024, "{stats:?}");
+}

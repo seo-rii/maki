@@ -235,3 +235,22 @@ fn relative_growth_is_refused_with_its_reason() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("unsupported argument \"--add-bytes\" for attach"));
 }
+
+/// BUG-269: the NBD export size is a signed 64-bit byte count.
+#[test]
+fn review_grow_refuses_targets_above_the_export_limit() {
+    let plan = |bytes: u64| {
+        Command::new(env!("CARGO_BIN_EXE_maki-attach"))
+            .args(["grow", "--volume", "strict-audit-missing-config", "--plan"])
+            .args(["--size-bytes", &bytes.to_string()])
+            .output()
+            .unwrap()
+    };
+    assert!(plan((1 << 63) - 512).status.success());
+    for bytes in [1 << 63, u64::MAX - 511] {
+        let output = plan(bytes);
+        assert_eq!(output.status.code(), Some(2), "{bytes}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("NBD"));
+    }
+}

@@ -847,3 +847,110 @@ fn attach_refuses_volume_groups_that_name_device_nodes() {
     }
     assert!(request("vg_maki_new_group").is_ok());
 }
+
+/// BUG-299: an absent block device still needs its own pathname.
+#[test]
+fn review_explicit_nbd_device_requires_a_separate_path() {
+    for path in ["/dev/nbd31", "/dev/nbd31/child", "/dev", "/dev/nbd31-other"] {
+        for socket in [false, true] {
+            let overrides = AttachOverrides {
+                nbd_device: Some("/dev/nbd31".to_owned()),
+                nbd_socket: socket.then(|| path.into()),
+                mountpoint: (!socket).then(|| path.into()),
+                ..Default::default()
+            };
+            let config = || parse(&config_text()).unwrap();
+            // Existing connections must still be detachable.
+            config()
+                .into_existing_request("pg", overrides.clone(), true)
+                .unwrap();
+            assert_eq!(
+                config().into_request("pg", overrides, true).is_ok(),
+                path.ends_with("-other"),
+                "{path}, socket={socket}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn review_device_paths_are_reserved_through_socket_directory_aliases() {
+    let alias = std::env::temp_dir().join(format!("maki-dev-alias-{}", std::process::id()));
+    std::os::unix::fs::symlink("/dev", &alias).unwrap();
+    let mut results = Vec::new();
+    for (suffix, allowed) in [
+        ("nbd31", false),
+        ("nbd31-other", true),
+        ("vg_maki_pg/data", false),
+        ("mapper/vg_maki_pg-data", false),
+    ] {
+        let overrides = AttachOverrides {
+            nbd_device: Some("/dev/nbd31".into()),
+            nbd_socket: Some(alias.join(suffix).to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let result = parse(&config_text())
+            .unwrap()
+            .into_request("pg", overrides, true);
+        results.push((suffix, allowed, result));
+    }
+    std::fs::remove_file(alias).unwrap();
+    for (suffix, allowed, result) in results {
+        assert_eq!(result.is_ok(), allowed, "{suffix}: {result:?}");
+    }
+}
+
+/// BUG-401: the state files need their paths even before first attach.
+#[test]
+fn review_attachment_state_files_cannot_contain_mountpoints() {
+    for (path, expected) in [
+        ("/run/maki-attach/attach.lock", false),
+        ("/run/maki-attach/attach.lock/subdir", false),
+        ("/run/maki-attach/pg.nbd", false),
+        ("/run/maki-attach/other.nbd/subdir", false),
+        ("/run/maki-attach/other.nbd-data", true),
+        ("/run/maki-attach/ordinary/data.nbd", true),
+        ("/run/maki-attach-alt/pg.nbd", true),
+    ] {
+        let overrides = AttachOverrides {
+            mountpoint: Some(path.into()),
+            ..Default::default()
+        };
+        let config = || parse(&config_text()).unwrap();
+        config()
+            .into_existing_request("pg", overrides.clone(), true)
+            .unwrap();
+        assert_eq!(
+            config().into_request("pg", overrides, true).is_ok(),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn attachment_equality_and_diagnostics_agree_on_case_and_order() {
+    let request = parse(&pinned_config_text())
+        .unwrap()
+        .into_request("pg", Default::default(), true)
+        .unwrap();
+    let configured = maki_privileged::plan::AttachmentIdentity::from(&request);
+    let mut recorded = configured.clone();
+    recorded.volume_uuid.make_ascii_uppercase();
+    assert_eq!(configured, recorded);
+    assert!(configured.differences(&recorded).is_empty());
+    recorded.mountpoint.make_ascii_uppercase();
+    recorded.vg_name.make_ascii_uppercase();
+    recorded
+        .lvm_identity
+        .as_mut()
+        .unwrap()
+        .vg_uuid
+        .make_ascii_uppercase();
+    assert_ne!(configured, recorded);
+    assert_eq!(
+        configured.differences(&recorded),
+        ["vg_name", "lvm_identity", "mountpoint"]
+    );
+}

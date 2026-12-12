@@ -36,6 +36,7 @@ struct Counting {
 #[derive(Default)]
 struct Counts {
     freshness: AtomicU64,
+    lengths: AtomicU64,
     /// Reads at the start of each of shard 0's slots, by unit.
     header_reads: [AtomicU64; UNITS_PER_SHARD as usize],
     /// One more than the unit of shard 0 whose slot-header read revokes
@@ -83,6 +84,9 @@ impl BackingFile for CountingFile {
         self.inner.punch_hole(offset, len)
     }
     fn len(&self) -> io::Result<u64> {
+        if self.shard_zero {
+            self.counts.lengths.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.len()
     }
     fn sync_data(&self) -> io::Result<()> {
@@ -293,7 +297,8 @@ async fn a_trim_of_holes_in_a_stored_shard_checks_freshness_per_chunk() {
         .unwrap();
     engine.checkpoint().await.unwrap();
 
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        backing.counts.lengths.store(0, Ordering::SeqCst);
         let before = engine.stats().await.appended_sequence;
         backing.counts.freshness.store(0, Ordering::SeqCst);
         engine
@@ -305,6 +310,8 @@ async fn a_trim_of_holes_in_a_stored_shard_checks_freshness_per_chunk() {
             checks <= 3,
             "{checks} freshness checks for one chunk of {written} holes"
         );
+        // The first pass probes seven holes. The next uses their discard bits.
+        assert_eq!(backing.counts.lengths.load(Ordering::SeqCst), 1 - attempt);
         assert_eq!(engine.stats().await.appended_sequence, before);
     }
     assert_eq!(
@@ -342,4 +349,24 @@ async fn a_session_revoked_during_the_probes_refuses_a_trim_of_holes() {
         .expect_err("a revoked session must not acknowledge a trim");
     assert!(error.to_string().contains("test writer revoked"), "{error}");
     assert!(backing.counts.revoked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn public_discard_rechecks_freshness_after_probing_a_hole() {
+    use maki_core::volume::{Volume, VolumeOptions};
+    for fua in [false, true] {
+        let (backing, engine) = fixture(EngineLimits::default()).await;
+        engine
+            .write(UNIT, &[0x31; UNIT as usize], true)
+            .await
+            .unwrap();
+        engine.checkpoint().await.unwrap();
+        drop(engine);
+        let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+        backing.counts.revoke_at_header.store(1, Ordering::SeqCst);
+        let error = volume
+            .discard_ct(0, fua)
+            .expect_err("revoked while reading slot 0");
+        assert!(error.to_string().contains("test writer revoked"), "{error}");
+    }
 }
