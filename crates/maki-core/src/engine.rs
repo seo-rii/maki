@@ -266,7 +266,6 @@ struct EngineInner {
     unit_locks: UnitLocks,
     /// Provider batch contract (SPEC §16): calls are chunked to fit.
     batch_max_items: usize,
-    batch_max_bytes: u64,
     /// Request-count + plaintext-byte admission (SPEC §30).
     admission: maki_crypto::flow::DualSemaphore,
     /// Hard bound on one request's length (F07).
@@ -583,10 +582,12 @@ impl Engine {
             AttachError::Config("canary verification retained the recovered volume".into())
         })?;
 
-        // Without batching every call carries one item, which the item
-        // limit alone enforces: the byte limit never splits a single item.
-        let batch_max_items = caps.batch.effective_max_items().max(1) as usize;
-        let batch_max_bytes = caps.batch.max_bytes.max(1);
+        // Both directions count original plaintext bytes. Every item is a
+        // full volume unit, even for a partial write or a short ciphertext.
+        // Always permit one item, including when batching is disabled.
+        let batch_max_items = u64::from(caps.batch.effective_max_items())
+            .min(caps.batch.max_bytes / u64::from(geometry.crypto_unit_size))
+            .max(1) as usize;
 
         let clock: Arc<dyn Clock> = options
             .clock
@@ -601,7 +602,6 @@ impl Engine {
             supports_discard,
             unit_locks: UnitLocks::new(),
             batch_max_items,
-            batch_max_bytes,
             admission: maki_crypto::flow::DualSemaphore::new(
                 options.limits.max_active_callbacks,
                 options.limits.max_plaintext_bytes,
@@ -663,52 +663,24 @@ impl Engine {
         Ok(())
     }
 
-    /// Split `count` items with `size_of(i)` bytes each into chunk ranges
-    /// respecting the provider's batch limits (at least one item per chunk).
-    fn batch_chunks(
-        &self,
-        count: usize,
-        mut size_of: impl FnMut(usize) -> usize,
-    ) -> Vec<std::ops::Range<usize>> {
-        let mut chunks = Vec::new();
-        let mut start = 0usize;
-        let mut bytes = 0u64;
-        for i in 0..count {
-            let sz = size_of(i) as u64;
-            let over_items = i - start >= self.inner.batch_max_items;
-            let over_bytes = i > start && bytes + sz > self.inner.batch_max_bytes;
-            if over_items || over_bytes {
-                chunks.push(start..i);
-                start = i;
-                bytes = 0;
-            }
-            bytes += sz;
-        }
-        if start < count {
-            chunks.push(start..count);
-        }
-        chunks
-    }
-
     /// Run one request's provider batches concurrently. The request's own
     /// admission permit covers its first batch; each further batch may run
     /// at the same time under an idle callback slot taken without waiting,
     /// so `max_active_callbacks` still bounds provider concurrency (SPEC
     /// §30) and a request never waits on, or starves, another one's slots.
-    /// Results keep the order of `ranges`; the first error cancels the rest
+    /// Results keep the input order; the first error cancels the rest
     /// (R5-039).
-    async fn run_batches<T, F, Fut>(
-        &self,
-        ranges: Vec<std::ops::Range<usize>>,
-        mut call: F,
-    ) -> Result<Vec<T>, CoreError>
+    async fn run_batches<T, F, Fut>(&self, items: usize, mut call: F) -> Result<Vec<T>, CoreError>
     where
         F: FnMut(std::ops::Range<usize>) -> Fut,
         Fut: std::future::Future<Output = Result<T, CryptoError>>,
     {
         use futures_util::stream::{self, StreamExt};
+        let batch = self.inner.batch_max_items;
+        let chunks = (0..items).step_by(batch);
+        let count = chunks.len();
         let mut extra = Vec::new();
-        while extra.len() + 1 < ranges.len() {
+        while extra.len() + 1 < count {
             match self.inner.admission.try_acquire(0) {
                 Some(permit) => extra.push(permit),
                 None => break,
@@ -718,9 +690,8 @@ impl Engine {
         // Observe failures in completion order: an earlier stalled batch must
         // not hide a later permanent error. Index only the successful outputs
         // so callers still receive them in the original unit order.
-        let count = ranges.len();
-        let mut batches = stream::iter(ranges.into_iter().enumerate().map(|(index, range)| {
-            let future = call(range);
+        let mut batches = stream::iter(chunks.enumerate().map(|(index, start)| {
+            let future = call(start..items.min(start.saturating_add(batch)));
             async move { future.await.map(|result| (index, result)) }
         }))
         .buffer_unordered(width);
@@ -728,7 +699,7 @@ impl Engine {
         while let Some(result) = batches.next().await {
             results.push(result?);
             // The request's own slot covers one remaining batch. Queued
-            // ranges can reuse the others until fewer than width remain.
+            // chunks can reuse the others until fewer than width remain.
             let remaining = count - results.len();
             extra.truncate(remaining.saturating_sub(1));
         }
@@ -851,17 +822,15 @@ impl Engine {
             return Ok(HashMap::new());
         }
         let unit_size = self.inner.geometry.crypto_unit_size as usize;
-        // BatchCapability counts original plaintext bytes. The scheduler
-        // separately charges the actual ciphertext bytes to its resident
-        // budget, including variable-length encodings smaller than a unit.
-        let ranges = self.batch_chunks(cts.len(), |_| unit_size);
-        let batches = self
-            .run_batches(ranges, |range| {
-                self.inner
-                    .provider
-                    .decrypt_batch(&self.inner.context, &cts[range])
-            })
-            .await?;
+        let decrypt = |range: std::ops::Range<usize>| {
+            self.inner
+                .provider
+                .decrypt_batch(&self.inner.context, &cts[range])
+        };
+        if cts.len() <= self.inner.batch_max_items {
+            return collect_plaintexts(&cts, [decrypt(0..cts.len()).await?], unit_size);
+        }
+        let batches = self.run_batches(cts.len(), decrypt).await?;
         collect_plaintexts(&cts, batches, unit_size)
     }
 
@@ -1100,18 +1069,20 @@ impl Engine {
         }
 
         // Encrypt outside the volume lock, chunked to the batch contract.
-        let ranges = self.batch_chunks(items.len(), |i| items[i].data.len());
-        let mut cts = Vec::with_capacity(items.len());
-        for batch in self
-            .run_batches(ranges, |range| {
-                self.inner
-                    .provider
-                    .encrypt_batch(&self.inner.context, &items[range])
-            })
-            .await?
-        {
-            cts.extend(batch);
-        }
+        let encrypt = |range: std::ops::Range<usize>| {
+            self.inner
+                .provider
+                .encrypt_batch(&self.inner.context, &items[range])
+        };
+        let cts = if items.len() <= self.inner.batch_max_items {
+            encrypt(0..items.len()).await?
+        } else {
+            let mut cts = Vec::with_capacity(items.len());
+            for batch in self.run_batches(items.len(), encrypt).await? {
+                cts.extend(batch);
+            }
+            cts
+        };
         // The plaintext is not needed past encryption: zeroize and free it
         // now rather than hold it through the journal append, a FUA sync,
         // the reclaim queue and an inline checkpoint.
@@ -1727,7 +1698,7 @@ impl EngineInner {
 /// the assembly of reads and partial writes relies on.
 fn collect_plaintexts(
     cts: &[CiphertextUnit],
-    batches: Vec<Vec<PlaintextUnit>>,
+    batches: impl IntoIterator<Item = Vec<PlaintextUnit>>,
     unit_size: usize,
 ) -> Result<HashMap<u64, SecretBuffer>, CoreError> {
     let mut out = HashMap::with_capacity(cts.len());

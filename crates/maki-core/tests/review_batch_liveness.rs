@@ -28,6 +28,7 @@ struct GatedProvider {
     errors: AtomicUsize,
     calls: AtomicUsize,
     gate_unit: Option<u64>,
+    caller: std::sync::OnceLock<std::task::Waker>,
 }
 impl GatedProvider {
     fn new(gate_unit: Option<u64>) -> Self {
@@ -39,9 +40,20 @@ impl GatedProvider {
             errors: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             gate_unit,
+            caller: std::sync::OnceLock::new(),
         }
     }
     async fn barrier(&self, unit: u64, phase: u8) -> Result<(), CryptoError> {
+        if let Some(caller) = self.caller.get() {
+            std::future::poll_fn(|cx| {
+                assert!(
+                    caller.will_wake(cx.waker()),
+                    "single batch still uses a child task"
+                );
+                Poll::Ready(())
+            })
+            .await;
+        }
         if self.gate_unit == Some(unit) && self.mode.load(Ordering::SeqCst) == 3 {
             self.release.notified().await;
         }
@@ -230,4 +242,18 @@ async fn bug_390_completed_batches_return_idle_callback_slots_before_the_last_fi
         assert_eq!(stats.plaintext_bytes_in_flight, 0);
         engine.stop_checkpoint_worker().await;
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn perf_146_a_single_batch_is_polled_directly_by_its_caller() {
+    let provider = Arc::new(GatedProvider::new(None));
+    let engine = engine(provider.clone()).await;
+    // FuturesUnordered creates a private waker per child. A single batch
+    // needs no subtask, for encryption or decryption.
+    let caller = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+    provider.caller.set(caller).unwrap();
+    let data = vec![7; UNIT as usize];
+    engine.write(0, &data, false).await.unwrap();
+    assert_eq!(engine.read(0, data.len()).await.unwrap(), data);
+    engine.stop_checkpoint_worker().await;
 }
