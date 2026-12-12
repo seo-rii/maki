@@ -3074,6 +3074,13 @@ impl VolumeConfig {
                 "control.socket {control_socket:?} and nbd.socket {nbd_socket:?} require separate socket filenames"
             )));
         }
+        if matches!(host, HostView::Live) {
+            for (field, path) in [("control.socket", &control), ("nbd.socket", &nbd)] {
+                if path.is_dir() {
+                    return Err(invalid(format!("{field} names a directory")));
+                }
+            }
+        }
         let root = host.resolve(self.backing.root.as_ref());
         let witness = self
             .backing

@@ -1436,3 +1436,32 @@ fn review_plain_backing_reserves_the_rollback_marker() {
         }
     }
 }
+
+/// BUG-403: document validation is independent of provisioning. A live
+/// configuration cannot bind its sockets to directories.
+#[cfg(unix)]
+#[test]
+fn review_live_socket_paths_cannot_name_directories() {
+    let tmp = short_dir::tempdir().unwrap();
+    let dir = tmp.path().join("socket");
+    for section in ["control", "nbd"] {
+        let cfg = parse(&format!(
+            "{}[{section}]\nsocket = {:?}\n",
+            local(),
+            dir.to_str().unwrap()
+        ));
+        cfg.validate().unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        cfg.validate_document().unwrap();
+        let reason = cfg.validate().unwrap_err().to_string();
+        assert!(
+            reason.contains(&format!("{section}.socket")) && reason.contains("directory"),
+            "{reason}"
+        );
+        std::fs::remove_dir(&dir).unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(&dir).unwrap();
+        drop(socket);
+        cfg.validate().unwrap();
+        std::fs::remove_file(&dir).unwrap();
+    }
+}
