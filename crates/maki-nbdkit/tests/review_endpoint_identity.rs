@@ -8,7 +8,7 @@ use maki_test_support::http_chaos::{Handler, RecordedRequest, ResponseSpec, Test
 use serde_json::json;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 fn xts(seed: u8) -> AesXtsProvider {
@@ -698,17 +698,18 @@ async fn bounded_error_retries_a_transient_failure_while_time_remains() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lone_endpoint_rechecks_the_canary_even_when_the_engine_established_it() {
     for initial_misses in [0, 3] {
-        let remaining = Arc::new(AtomicUsize::new(initial_misses));
+        let remaining = Arc::new(Mutex::new(initial_misses));
         let misses = remaining.clone();
         let normal = serve(gcm, 0x11, 0x11, Arc::new(AtomicBool::new(false)));
         let checked = Arc::new(AtomicUsize::new(0));
         let probes = checked.clone();
         let server = TestServer::start(Arc::new(move |request| {
-            if misses
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
             {
-                return ResponseSpec::status(503);
+                let mut left = misses.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return ResponseSpec::status(503);
+                }
             }
             if is_canary_decrypt(request) {
                 probes.fetch_add(1, Ordering::SeqCst);
@@ -727,7 +728,7 @@ async fn a_lone_endpoint_rechecks_the_canary_even_when_the_engine_established_it
             .unwrap();
         let eps = endpoints.unwrap();
         let before = checked.load(Ordering::SeqCst);
-        remaining.store(3, Ordering::SeqCst);
+        *remaining.lock().unwrap() = 3;
         engine.write(10 * 512, &[9; 512], true).await.unwrap();
         let stats = eps.endpoint_status();
         assert_eq!(stats[0].circuit_opened_total, 1);
