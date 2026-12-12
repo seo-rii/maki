@@ -847,3 +847,56 @@ fn attach_refuses_volume_groups_that_name_device_nodes() {
     }
     assert!(request("vg_maki_new_group").is_ok());
 }
+
+/// BUG-299: an absent block device still needs its own pathname.
+#[test]
+fn review_explicit_nbd_device_requires_a_separate_path() {
+    for path in ["/dev/nbd31", "/dev/nbd31/child", "/dev", "/dev/nbd31-other"] {
+        for socket in [false, true] {
+            let overrides = AttachOverrides {
+                nbd_device: Some("/dev/nbd31".to_owned()),
+                nbd_socket: socket.then(|| path.into()),
+                mountpoint: (!socket).then(|| path.into()),
+                ..Default::default()
+            };
+            let config = || parse(&config_text()).unwrap();
+            // Existing connections must still be detachable.
+            config()
+                .into_existing_request("pg", overrides.clone(), true)
+                .unwrap();
+            assert_eq!(
+                config().into_request("pg", overrides, true).is_ok(),
+                path.ends_with("-other"),
+                "{path}, socket={socket}"
+            );
+        }
+    }
+}
+
+/// BUG-401: the state files need their paths even before first attach.
+#[test]
+fn review_attachment_state_files_cannot_contain_mountpoints() {
+    for (path, expected) in [
+        ("/run/maki-attach/attach.lock", false),
+        ("/run/maki-attach/attach.lock/subdir", false),
+        ("/run/maki-attach/pg.nbd", false),
+        ("/run/maki-attach/other.nbd/subdir", false),
+        ("/run/maki-attach/other.nbd-data", true),
+        ("/run/maki-attach/ordinary/data.nbd", true),
+        ("/run/maki-attach-alt/pg.nbd", true),
+    ] {
+        let overrides = AttachOverrides {
+            mountpoint: Some(path.into()),
+            ..Default::default()
+        };
+        let config = || parse(&config_text()).unwrap();
+        config()
+            .into_existing_request("pg", overrides.clone(), true)
+            .unwrap();
+        assert_eq!(
+            config().into_request("pg", overrides, true).is_ok(),
+            expected,
+            "{path}"
+        );
+    }
+}

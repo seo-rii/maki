@@ -127,6 +127,14 @@ impl AttachConfig {
         }
         let state = resolve_path(std::path::Path::new(BOUND_DEVICE_RECORD_DIR), |_| {})
             .map_err(|e| ConfigError::Invalid(format!("cannot resolve attachment state: {e}")))?;
+        let is_state_file = |part: &std::path::Path| {
+            (part.parent() == Some(state.as_path())
+                || part.parent() == Some(std::path::Path::new(BOUND_DEVICE_RECORD_DIR)))
+                && part.file_name().is_some_and(|name| {
+                    name == crate::plan::ATTACH_LOCK_FILE
+                        || name.as_encoded_bytes().ends_with(b".nbd")
+                })
+        };
         let mut reserved = false;
         let socket = resolve_outside_mount(
             std::path::Path::new(&request.nbd_socket),
@@ -134,12 +142,7 @@ impl AttachConfig {
             "NBD socket",
             |part| {
                 // The state reader treats each direct <volume>.nbd entry as a record.
-                if part.parent() == Some(state.as_path()) {
-                    reserved |= part.file_name().is_some_and(|name| {
-                        name == crate::plan::ATTACH_LOCK_FILE
-                            || name.as_encoded_bytes().ends_with(b".nbd")
-                    });
-                }
+                reserved |= is_state_file(part);
             },
         )?;
         if reserved || state.starts_with(socket) {
@@ -151,6 +154,14 @@ impl AttachConfig {
             return Err(ConfigError::Invalid(format!(
                 "mountpoint would hide the attachment record directory {BOUND_DEVICE_RECORD_DIR}"
             )));
+        }
+        if std::path::Path::new(&request.mountpoint)
+            .ancestors()
+            .any(is_state_file)
+        {
+            return Err(ConfigError::Invalid(
+                "mountpoint conflicts with attachment state".into(),
+            ));
         }
         #[cfg(target_os = "linux")]
         check_mountpoint_path(&request.mountpoint)?;
@@ -175,17 +186,24 @@ impl AttachConfig {
         }
         // Both names refer to the LV once the VG is activated. A mount or
         // socket at an ancestor can also hide or prevent creation of the LV.
-        for device in [
-            format!("/dev/{vg}/{lv}"),
-            format!("/dev/mapper/{mapper_name}"),
-        ] {
+        let lv_path = format!("/dev/{vg}/{lv}");
+        let mapper_path = format!("/dev/mapper/{mapper_name}");
+        let explicit =
+            (request.nbd_device != AUTO_NBD_DEVICE).then_some(("NBD", request.nbd_device.as_str()));
+        for (kind, device) in [
+            ("logical volume", lv_path.as_str()),
+            ("logical volume", mapper_path.as_str()),
+        ]
+        .into_iter()
+        .chain(explicit)
+        {
             for (field, path) in [
                 ("mountpoint", &request.mountpoint),
                 ("nbd_socket", &request.nbd_socket),
             ] {
-                if path_at_or_below(path, &device) || path_at_or_below(&device, path) {
+                if path_at_or_below(path, device) || path_at_or_below(device, path) {
                     return Err(ConfigError::Invalid(format!(
-                        "{field} conflicts with the logical volume device path"
+                        "{field} conflicts with the {kind} device path"
                     )));
                 }
             }
