@@ -232,3 +232,24 @@ fn deep_check_reports_the_single_mark_read_by_the_scanner() {
         .any(|line| line.starts_with("durable mark: segment ")));
     assert_eq!(opens.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn a_busy_deep_check_does_not_read_metadata_outside_the_lock() {
+    let backing = healthy_volume();
+    let _lock = backing.try_lock(layout::VOLUME_LOCK).unwrap();
+    backing.set_fault_hook(Some(Arc::new(|op| {
+        matches!(
+            op,
+            FaultOp::Open {
+                path: CHECKPOINT_STATE_A,
+                ..
+            }
+        )
+        .then(|| io::Error::other("read checkpoint despite missing lock"))
+    })));
+    let report = deep_check(backing, SEGMENT_SIZE).unwrap();
+    assert!(report
+        .errors
+        .iter()
+        .any(|line| line.contains("lock is held")));
+}

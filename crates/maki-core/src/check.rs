@@ -48,13 +48,14 @@ const MAX_SLOT_ERRORS: usize = 64;
 /// and every allocated slot. I/O failures make the check inconclusive and
 /// return an error; they do not establish corruption in the report.
 pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckReport, CoreError> {
-    let mut report = maki_format::checker::check_volume(backing.as_ref())?;
+    // Only test for a volume before locking. Never create volume.lock in
+    // an unrelated directory (BUG-110) or diagnose a live writer's files.
+    let mut report = CheckReport::default();
     report.info.push("deep check: enabled".to_string());
-
-    // Not a volume (the fast check reported it): taking the lock would
-    // create `volume.lock` in whatever directory was named (BUG-110). A
-    // root with superblock files, however damaged, is still checked.
     if !backing.exists(layout::SUPERBLOCK_A)? && !backing.exists(layout::SUPERBLOCK_B)? {
+        report
+            .errors
+            .push("no valid superblock: neither copy exists".into());
         return Ok(report);
     }
 
@@ -99,6 +100,10 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         }
     };
 
+    let mut metadata = maki_format::checker::inspect_metadata(backing.as_ref())?;
+    metadata.report.info.extend(report.info);
+    let report = &mut metadata.report;
+
     // The fast check loaded the superblock a moment ago. A failure now
     // means the check cannot run (I/O) or the copy changed since; neither
     // may end in a report without errors, which would claim a pass for a
@@ -108,7 +113,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(FormatError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => {
             report.errors.push(format!("superblock: {e}"));
-            return Ok(report);
+            return Ok(metadata.finish(|_, _| false));
         }
     };
 
@@ -139,7 +144,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => {
             report.errors.push(e.to_string());
-            return Ok(report);
+            return Ok(metadata.finish(|_, _| false));
         }
     };
 
@@ -225,6 +230,20 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => report.errors.push(format!("journal: {e}")),
     }
+
+    // Count only addressable units, including a slot cut partway through.
+    // With no validated journal, latest is empty and truncation stays fatal.
+    let geometry = &superblock.geometry;
+    let mut repaired_length = false;
+    let mut report = metadata.finish(|shard, len| {
+        let base = shard * geometry.units_per_shard();
+        let first = base + len / geometry.slot_size;
+        let end = (base + geometry.units_per_shard()).min(geometry.num_units());
+        let covered =
+            store.is_ok() && first < end && latest.range(first..end).count() as u64 == end - first;
+        repaired_length |= covered;
+        covered
+    });
 
     // Every allocated slot must read back exactly as the engine would read
     // it: valid header, matching unit, intact ciphertext CRC. A slot that
@@ -378,7 +397,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         DeepVerdict::Legacy
     } else if read_only {
         DeepVerdict::Unproven
-    } else if recoverable > 0 {
+    } else if recoverable > 0 || repaired_length {
         DeepVerdict::Recoverable
     } else {
         DeepVerdict::Clean

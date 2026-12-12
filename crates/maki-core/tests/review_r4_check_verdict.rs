@@ -362,6 +362,44 @@ fn recoverable_slots_beyond_the_listing_cap_are_counted_as_warnings() {
 }
 
 #[test]
+fn truncation_needs_replay_for_every_lost_slot() {
+    use maki_format::checker::check_volume;
+
+    for discard in [false, true] {
+        for units in [1, 2] {
+            let backing = Arc::new(CrashableBacking::new());
+            let mut block = superblock();
+            let size = units * u64::from(UNIT);
+            block.geometry = Geometry::compute(512, UNIT, 512, 544, size, size).unwrap();
+            let physical = units * block.geometry.slot_size;
+            if discard {
+                init::create_volume_with_discard(backing.as_ref(), block).unwrap();
+            } else {
+                init::create_volume(backing.as_ref(), block).unwrap();
+            }
+            recover(&backing).write_ct(0, &ct(1), true).unwrap();
+            let data = backing.open(&layout::shard_data(0), false).unwrap();
+            data.set_len(0).unwrap();
+            let fast = check_volume(backing.as_ref()).unwrap();
+            assert!(joined(&fast.errors).contains("data file is truncated"));
+            let report = deep(&backing);
+            assert_eq!(data.len().unwrap(), 0, "checking cannot repair the file");
+            if units == 2 {
+                assert_eq!(verdict(&report), "unrecoverable");
+                assert!(joined(&report.errors).contains("data file is truncated"));
+                assert!(slot_totals(&report).contains("1 unrecoverable"));
+            } else {
+                assert_eq!(verdict(&report), "recoverable", "{report:?}");
+                assert!(joined(&report.warnings).contains("data file is truncated"));
+                assert_eq!(recover(&backing).read_ct(0).unwrap(), Some((1, ct(1))));
+                assert_eq!(data.len().unwrap(), physical);
+                assert_eq!(verdict(&deep(&backing)), "clean");
+            }
+        }
+    }
+}
+
+#[test]
 fn trim_replay_requires_an_existing_shard_or_a_write_that_creates_it() {
     use maki_format::ab::AbStore;
     use maki_format::canary::{key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
