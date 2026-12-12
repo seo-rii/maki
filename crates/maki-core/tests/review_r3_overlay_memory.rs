@@ -255,3 +255,32 @@ fn perf_147_warm_reservation_needs_only_the_sorted_slot_list() {
         "duplicate reservation lists: {stats:?}"
     );
 }
+
+#[test]
+fn perf_148_retiring_a_prefix_does_not_allocate_a_list_of_retired_units() {
+    let mut overlay = Overlay::new();
+    for unit in 0..UNITS {
+        overlay.publish(unit, unit + 1, vec![1; 20]);
+    }
+    overlay.promote(UNITS);
+    // The old durable version of unit zero retires. Its two newer versions
+    // still have to be promoted independently after the checkpoint.
+    overlay.publish(0, UNITS + 1, vec![2; 21]);
+    overlay.publish(0, UNITS + 2, vec![3; 22]);
+    ALLOCATIONS.with(|cell| cell.set(Some(Allocations::default())));
+    overlay.retire(UNITS);
+    let stats = ALLOCATIONS.with(|cell| cell.replace(None).unwrap());
+    assert_eq!(stats.largest, 0, "retirement allocated: {stats:?}");
+    assert_eq!(overlay.len(), 1);
+    assert_eq!((overlay.latest_bytes(), overlay.bytes()), (22, 43));
+    overlay.promote(UNITS + 1);
+    assert_eq!(
+        overlay.collect_durable(UNITS + 1)[0].1.ciphertext,
+        vec![2; 21]
+    );
+    overlay.promote(UNITS + 2);
+    assert_eq!(overlay.bytes(), 44);
+    overlay.retire(UNITS + 2);
+    assert!(overlay.is_empty());
+    assert_eq!(overlay.bytes(), 0);
+}
