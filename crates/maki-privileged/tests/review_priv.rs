@@ -900,3 +900,29 @@ fn review_attachment_state_files_cannot_contain_mountpoints() {
         );
     }
 }
+
+#[test]
+fn attachment_equality_and_diagnostics_agree_on_case_and_order() {
+    let request = parse(&pinned_config_text())
+        .unwrap()
+        .into_request("pg", Default::default(), true)
+        .unwrap();
+    let configured = maki_privileged::plan::AttachmentIdentity::from(&request);
+    let mut recorded = configured.clone();
+    recorded.volume_uuid.make_ascii_uppercase();
+    assert_eq!(configured, recorded);
+    assert!(configured.differences(&recorded).is_empty());
+    recorded.mountpoint.make_ascii_uppercase();
+    recorded.vg_name.make_ascii_uppercase();
+    recorded
+        .lvm_identity
+        .as_mut()
+        .unwrap()
+        .vg_uuid
+        .make_ascii_uppercase();
+    assert_ne!(configured, recorded);
+    assert_eq!(
+        configured.differences(&recorded),
+        ["vg_name", "lvm_identity", "mountpoint"]
+    );
+}
