@@ -562,6 +562,14 @@ enum Direction {
 pub struct HttpCryptoProvider {
     client: reqwest::Client,
     spec: HttpProviderSpec,
+    encrypt_target: RequestTarget,
+    decrypt_target: RequestTarget,
+}
+
+struct RequestTarget {
+    method: reqwest::Method,
+    url: reqwest::Url,
+    default_json_type: bool,
 }
 
 impl std::fmt::Debug for HttpCryptoProvider {
@@ -1219,13 +1227,17 @@ fn classify_status(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TARGET_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The method and URL of an operation's requests: the endpoint URL with the
 /// operation's path appended to its path and its query, before the
 /// operation's own query pairs, which each request adds.
-fn request_target(
-    base_url: &str,
-    op: &OpSpec,
-) -> Result<(reqwest::Method, reqwest::Url), CryptoError> {
+fn request_target(base_url: &str, op: &OpSpec) -> Result<RequestTarget, CryptoError> {
+    #[cfg(test)]
+    TARGET_BUILDS.set(TARGET_BUILDS.get() + 1);
     let method = reqwest::Method::from_bytes(op.method.as_bytes())
         .map_err(|_| fatal(format!("bad method {:?}", op.method)))?;
     let mut url = reqwest::Url::parse(base_url).map_err(|_| fatal("invalid HTTP endpoint URL"))?;
@@ -1246,7 +1258,18 @@ fn request_target(
     };
     url.set_query(combined_query.as_deref());
     url.set_fragment(None);
-    Ok((method, url))
+    // An explicit media type also applies to JSON, including vendor
+    // types. Appending the default would send two Content-Type fields.
+    let default_json_type = matches!(&op.body, BodySpec::Json { .. })
+        && !op
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    Ok(RequestTarget {
+        method,
+        url,
+        default_json_type,
+    })
 }
 
 /// A cleartext HTTP endpoint must be loopback.
@@ -1273,7 +1296,7 @@ impl HttpCryptoProvider {
         // request as a retryable transport error, and a response mapping
         // that cannot be read fails only after the plaintext was sent
         // (BUG-165).
-        for op in [&spec.encrypt, &spec.decrypt] {
+        let prepare = |op: &OpSpec| {
             let batch = matches!(
                 &op.body,
                 BodySpec::Json {
@@ -1312,7 +1335,8 @@ impl HttpCryptoProvider {
             // rather than sent elsewhere. Never quote it.
             maki_format::config::check_http_operation_path(&op.path)
                 .map_err(|reason| fatal(format!("HTTP operation path {reason}")))?;
-            let (_, url) = request_target(&spec.base_url, op)?;
+            let target = request_target(&spec.base_url, op)?;
+            let url = &target.url;
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(fatal("HTTP endpoint URL scheme must be http or https"));
             }
@@ -1325,7 +1349,10 @@ impl HttpCryptoProvider {
                     "plaintext http:// endpoints are permitted only on loopback",
                 ));
             }
-        }
+            Ok(target)
+        };
+        let encrypt_target = prepare(&spec.encrypt)?;
+        let decrypt_target = prepare(&spec.decrypt)?;
         // Never follow redirects: reqwest would replay the body (plaintext
         // on encrypt) to whatever `Location` the server names — possibly a
         // different host, possibly over plaintext HTTP — and turn a POST
@@ -1384,28 +1411,28 @@ impl HttpCryptoProvider {
         let client = adjust(client)
             .build()
             .map_err(|e| fatal(format!("http client build failed: {e}")))?;
-        Ok(Self { client, spec })
+        Ok(Self {
+            client,
+            spec,
+            encrypt_target,
+            decrypt_target,
+        })
     }
 
     async fn send(
         &self,
         op: &OpSpec,
+        target: &RequestTarget,
         body: reqwest::Body,
-        json: bool,
     ) -> Result<SecretBuffer, CryptoError> {
-        let (method, url) = request_target(&self.spec.base_url, op)?;
-        let mut request = self.client.request(method, url).query(&op.query);
+        let mut request = self
+            .client
+            .request(target.method.clone(), target.url.clone())
+            .query(&op.query);
         for (name, value) in &op.headers {
             request = request.header(name, value);
         }
-        // An explicit media type also applies to JSON, including vendor
-        // types. Appending the default would send two Content-Type fields.
-        if json
-            && !op
-                .headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        {
+        if target.default_json_type {
             request = request.header("content-type", "application/json");
         }
         let response = request
@@ -1517,6 +1544,7 @@ impl HttpCryptoProvider {
     async fn run_per_item(
         &self,
         op: &OpSpec,
+        target: &RequestTarget,
         direction: Direction,
         context: &CryptoContext,
         items: &[(u64, &[u8])],
@@ -1524,17 +1552,17 @@ impl HttpCryptoProvider {
         let mut out = Vec::with_capacity(items.len());
         for (position, &(unit_index, payload)) in items.iter().enumerate() {
             let payload_len = payload.len();
-            let (body, json): (reqwest::Body, bool) = match &op.body {
-                BodySpec::Raw => (body_from(SecretBuffer::from_slice(payload)), false),
+            let body = match &op.body {
+                BodySpec::Raw => body_from(SecretBuffer::from_slice(payload)),
                 BodySpec::Json { fields, .. } => {
                     // `batch_index` is the item's position in its request,
                     // and this request carries this item alone: 0, however
                     // the caller grouped the units of this call.
                     let encoded = request::encode_single(fields, context, unit_index, 0, payload)?;
-                    (body_from(encoded), true)
+                    body_from(encoded)
                 }
             };
-            let response = self.send(op, body, json).await.map_err(|error| {
+            let response = self.send(op, target, body).await.map_err(|error| {
                 // Earlier units of this call were sent: a later unit's
                 // unsent request does not make the call unsent.
                 if position > 0 {
@@ -1552,21 +1580,6 @@ impl HttpCryptoProvider {
             )?);
         }
         Ok(out)
-    }
-
-    /// Single request carrying the whole batch.
-    async fn run_batched(
-        &self,
-        op: &OpSpec,
-        context: &CryptoContext,
-        items: &[(u64, &[u8])],
-        items_path: &str,
-        fields: &[(String, FieldSource)],
-        item_fields: &[(String, FieldSource)],
-    ) -> Result<Vec<SecretBuffer>, CryptoError> {
-        let encoded = request::encode_batch(fields, items_path, item_fields, context, items)?;
-        let response = self.send(op, body_from(encoded), true).await?;
-        Self::parse_batch(op, response, items)
     }
 
     /// Every unit's result from the response to a batch request.
@@ -1636,9 +1649,9 @@ impl HttpCryptoProvider {
         context: &CryptoContext,
         items: &[(u64, &[u8])],
     ) -> Result<Vec<SecretBuffer>, CryptoError> {
-        let op = match direction {
-            Direction::Encrypt => &self.spec.encrypt,
-            Direction::Decrypt => &self.spec.decrypt,
+        let (op, target) = match direction {
+            Direction::Encrypt => (&self.spec.encrypt, &self.encrypt_target),
+            Direction::Decrypt => (&self.spec.decrypt, &self.decrypt_target),
         };
         match &op.body {
             BodySpec::Json {
@@ -1646,10 +1659,15 @@ impl HttpCryptoProvider {
                 items_path: Some(items_path),
                 item_fields,
             } => {
-                self.run_batched(op, context, items, items_path, fields, item_fields)
+                let encoded =
+                    request::encode_batch(fields, items_path, item_fields, context, items)?;
+                let response = self.send(op, target, body_from(encoded)).await?;
+                Self::parse_batch(op, response, items)
+            }
+            _ => {
+                self.run_per_item(op, target, direction, context, items)
                     .await
             }
-            _ => self.run_per_item(op, direction, context, items).await,
         }
     }
 
