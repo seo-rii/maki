@@ -341,6 +341,139 @@ fn matches_data(
             .all(|(chunk, pattern)| chunk == &pattern[..chunk.len()])
 }
 
+struct Operation {
+    slot: u64,
+    read: bool,
+    size: usize,
+    fua: bool,
+}
+
+struct Sample {
+    slot: u64,
+    read: bool,
+    elapsed: Duration,
+    overlapped: bool,
+}
+
+impl Operation {
+    fn at(index: u64, slots: u64, options: &Options, kind: Kind) -> Self {
+        let read = match kind {
+            Kind::Read => true,
+            Kind::Write => false,
+            Kind::Mixed => {
+                let percent = options.read_percent.expect("mixed has a ratio");
+                (index + 1) * percent / 100 > index * percent / 100
+            }
+        };
+        let slot = if options.random {
+            random_slot(index, options.seed, slots)
+        } else {
+            index % slots
+        };
+        Self {
+            slot,
+            read,
+            size: options.io_size,
+            fua: options.fua,
+        }
+    }
+
+    async fn run(
+        self,
+        engine: &Engine,
+        oracle: &Oracle,
+        pending: &Pending,
+        flush_requests: Option<&FlushRequests>,
+    ) -> Result<Sample, String> {
+        let Self {
+            slot,
+            read,
+            size,
+            fua,
+        } = self;
+        let offset = slot * size as u64;
+        let state = oracle.state(slot);
+        let previous = state.load(Ordering::Acquire) & !READ_AFTER_WRITE_FLAG;
+        let generation = if read { previous } else { previous + 1 };
+        let elapsed;
+        let overlapped;
+        if read {
+            let result;
+            (result, elapsed, overlapped) = pending
+                .track(engine.read(offset, size), flush_requests)
+                .await;
+            let actual =
+                result.map_err(|error| format!("read at offset {offset} failed: {error}"))?;
+            if !matches_data(&actual, oracle.run_id, offset, generation, size) {
+                return Err(format!("read verification failed at offset {offset} (expected generation {generation})"));
+            }
+            if generation > 0 {
+                state.fetch_or(READ_AFTER_WRITE_FLAG, Ordering::Release);
+            }
+        } else {
+            let data = data_for(oracle.run_id, offset, generation, size);
+            let result;
+            (result, elapsed, overlapped) = pending
+                .track(engine.write(offset, &data, fua), flush_requests)
+                .await;
+            result.map_err(|error| format!("write at offset {offset} failed: {error}"))?;
+            // A rejected/cancelled write must not advance the
+            // expected value used by a later read.
+            state.fetch_add(1, Ordering::Release);
+        }
+        Ok(Sample {
+            slot,
+            read,
+            elapsed,
+            overlapped,
+        })
+    }
+}
+
+impl Samples {
+    fn record(&mut self, sample: Sample) {
+        let Sample {
+            read,
+            elapsed,
+            overlapped,
+            ..
+        } = sample;
+        let (all, split) = match (read, overlapped) {
+            (true, true) => (&mut self.reads, &mut self.reads_during_flush),
+            (true, false) => (&mut self.reads, &mut self.reads_without_flush),
+            (false, true) => (&mut self.writes, &mut self.writes_during_flush),
+            (false, false) => (&mut self.writes, &mut self.writes_without_flush),
+        };
+        all.record(elapsed);
+        split.record(elapsed);
+    }
+
+    /// Even on error the writer must outlive every submitted request.
+    /// Drain the requests before waiting for FLUSH because each can own
+    /// a sender. Preserve the first I/O error if FLUSH also failed.
+    async fn finish_cohort(
+        &mut self,
+        mut jobs: JoinSet<Result<Sample, String>>,
+        flusher: Option<ConcurrentFlusher>,
+        failure: Option<String>,
+    ) -> Result<(), String> {
+        if failure.is_some() {
+            while jobs.join_next().await.is_some() {}
+        }
+        let flushed = match flusher {
+            Some(worker) => Some(worker.finish().await),
+            None => None,
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if let Some(result) = flushed {
+            self.concurrent_flushes = Some(result?);
+        }
+        Ok(())
+    }
+}
+
 /// At most `concurrency` jobs/results exist. Completion order drives refill;
 /// an occupied address delays submission until its preceding I/O ends.
 async fn phase(
@@ -388,27 +521,10 @@ async fn phase(
                 )
             });
         while next < end || !jobs.is_empty() {
-            let (slot, read, elapsed, overlapped) = if next < end
-                && jobs.len() < options.concurrency
-            {
-                let index = next;
+            let result = if next < end && jobs.len() < options.concurrency {
+                let request = Operation::at(next, slots, options, kind);
                 next += 1;
-                let read = match kind {
-                    Kind::Read => true,
-                    Kind::Write => false,
-                    Kind::Mixed => {
-                        let percent = options.read_percent.expect("mixed has a ratio");
-                        (index + 1) * percent / 100 > index * percent / 100
-                    }
-                };
-                let slot = if options.random {
-                    random_slot(index, options.seed, slots)
-                } else {
-                    index % slots
-                };
-                let offset = slot * options.io_size as u64;
-                let size = options.io_size;
-                let fua = options.fua;
+                let slot = request.slot;
                 let engine = engine.clone();
                 // Acquire in submission order, before spawning. Keeping the
                 // guard through I/O and the oracle update serializes an
@@ -429,95 +545,44 @@ async fn phase(
                 let flush_requests = flusher.as_ref().map(|worker| worker.requests.clone());
                 let operation = async move {
                     let _sequence = sequence;
-                    let state = oracle.state(slot);
-                    let previous = state.load(Ordering::Acquire) & !READ_AFTER_WRITE_FLAG;
-                    let generation = if read { previous } else { previous + 1 };
-                    let elapsed;
-                    let overlapped;
-                    if read {
-                        let result;
-                        (result, elapsed, overlapped) = pending
-                            .track(engine.read(offset, size), flush_requests.as_deref())
-                            .await;
-                        let actual = result
-                            .map_err(|error| format!("read at offset {offset} failed: {error}"))?;
-                        if !matches_data(&actual, oracle.run_id, offset, generation, size) {
-                            return Err(format!("read verification failed at offset {offset} (expected generation {generation})"));
-                        }
-                        if generation > 0 {
-                            state.fetch_or(READ_AFTER_WRITE_FLAG, Ordering::Release);
-                        }
-                    } else {
-                        let data = data_for(oracle.run_id, offset, generation, size);
-                        let result;
-                        (result, elapsed, overlapped) = pending
-                            .track(engine.write(offset, &data, fua), flush_requests.as_deref())
-                            .await;
-                        result
-                            .map_err(|error| format!("write at offset {offset} failed: {error}"))?;
-                        // A rejected/cancelled write must not advance the
-                        // expected value used by a later read.
-                        state.fetch_add(1, Ordering::Release);
-                    }
-                    Ok::<_, String>((slot, read, elapsed, overlapped))
+                    request
+                        .run(&engine, &oracle, &pending, flush_requests.as_deref())
+                        .await
                 };
                 if options.concurrency > 1 {
                     jobs.spawn(operation);
                     continue;
                 }
-                match operation.await {
-                    Ok(done) => done,
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
+                operation.await
             } else {
-                match jobs
-                    .join_next()
+                jobs.join_next()
                     .await
                     .expect("one pending job")
                     .map_err(|error| format!("I/O worker failed: {error}"))
                     .and_then(|done| done)
-                {
-                    Ok(done) => done,
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
+            };
+            let sample = match result {
+                Ok(done) => done,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
                 }
             };
             // Earlier completed results can share their address with newer
             // tasks or results; retain their common lock until all are joined.
             if let Some(sequencers) = &mut sequencers {
-                let outstanding = &mut sequencers.get_mut(&slot).expect("submitted address").1;
+                let outstanding = &mut sequencers
+                    .get_mut(&sample.slot)
+                    .expect("submitted address")
+                    .1;
                 *outstanding -= 1;
                 if *outstanding == 0 {
-                    sequencers.remove(&slot);
+                    sequencers.remove(&sample.slot);
                 }
             }
-            let (all, split) = match (read, overlapped) {
-                (true, true) => (&mut samples.reads, &mut samples.reads_during_flush),
-                (true, false) => (&mut samples.reads, &mut samples.reads_without_flush),
-                (false, true) => (&mut samples.writes, &mut samples.writes_during_flush),
-                (false, false) => (&mut samples.writes, &mut samples.writes_without_flush),
-            };
-            all.record(elapsed);
-            split.record(elapsed);
+            samples.record(sample);
         }
-        if let Some(failure) = failure {
-            // Let the requests already submitted end before reporting the
-            // failure: dropping them would only detach their storage work,
-            // and the writer is released once the run returns.
-            while jobs.join_next().await.is_some() {}
-            if let Some(flusher) = flusher {
-                let _ = flusher.finish().await;
-            }
-            return Err(failure);
-        }
-        if let Some(flusher) = flusher {
-            samples.concurrent_flushes = Some(flusher.finish().await?);
-        }
+        samples.finish_cohort(jobs, flusher, failure).await?;
         if flush {
             // A periodic FLUSH follows a drained cohort, so its watermark is
             // defined independently of request completion/reordering.

@@ -1079,3 +1079,41 @@ async fn only_cohorts_that_can_repeat_an_address_allocate_sequencers() {
         assert_eq!(report.final_sweep_verified_slots, report.written_slots);
     }
 }
+
+#[tokio::test]
+async fn a_failed_concurrent_flush_is_joined_even_after_an_io_failure() {
+    use maki_test_support::crash_backing::FaultOp;
+    for initial in [None, Some("earlier request failed".to_owned())] {
+        let backing = Arc::new(CrashableBacking::new());
+        let engine =
+            attach_with_backing(Arc::new(FakeCryptoProvider::new(4096)), backing.clone()).await;
+        engine.write(0, &[42; 4096], false).await.unwrap();
+        backing.set_fault_hook(Some(Arc::new(|op| {
+            matches!(op, FaultOp::SyncData { path } if path.starts_with("journal/seg-"))
+                .then(|| std::io::Error::other("concurrent sync refused"))
+        })));
+        let pending = Arc::new(Pending::default());
+        let mut samples = samples();
+        let worker = ConcurrentFlusher::for_cohort(
+            &engine,
+            &pending,
+            &mut samples.concurrent_flushes,
+            1,
+            0,
+            1,
+        )
+        .unwrap();
+        worker.requests.submitted();
+        let failure = samples
+            .finish_cohort(JoinSet::new(), Some(worker), initial.clone())
+            .await
+            .unwrap_err();
+        if let Some(first) = initial {
+            assert_eq!(failure, first);
+        } else {
+            assert!(failure.starts_with("concurrent flush failed"), "{failure}");
+        }
+        assert_eq!(pending.barriers_ended.load(Ordering::SeqCst), 1);
+        engine.stop_checkpoint_worker().await;
+    }
+}
