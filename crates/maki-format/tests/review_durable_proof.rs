@@ -800,3 +800,21 @@ fn a_disturbed_writer_session_never_loses_or_regresses_the_horizon() {
         failed[0]
     );
 }
+
+#[test]
+fn generic_store_refuses_an_invalid_proof_before_touching_either_copy() {
+    let (backing, mut proof) = setup();
+    let before = [read(&backing, A), read(&backing, B)];
+    let generation = proof.generation;
+    proof.durable_size = 1;
+    let store = maki_format::ab::AbStore::new(A, B);
+    assert!(matches!(
+        store.store(&backing, &mut proof),
+        Err(FormatError::Invalid(_))
+    ));
+    assert_eq!(proof.generation, generation);
+    assert_eq!([read(&backing, A), read(&backing, B)], before);
+    proof.durable_size = 0;
+    store.store(&backing, &mut proof).unwrap();
+    assert_eq!(store.load::<DurableProof>(&backing).unwrap(), Some(proof));
+}
