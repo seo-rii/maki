@@ -653,7 +653,7 @@ The scheduled `nightly-gates` job runs:
 | `phase5_gate_breaker_cycles_full` | 10,000 circuit-breaker lifecycles |
 | `phase11_gate_dbsim_full` | 500 database-simulation runs. Two seeds in three run with a journal segment of three or eight records, a quarter of the transactions run a checkpoint between two of their writes, and the gate asserts a minimum of rolls and of such live checkpoints. Measured: 15,670 rolls and 4,350 live checkpoints |
 | `phase12_gate_full` | 500 barrier and 500 FUA power-loss simulations. The requests are the SPEC's; two seeds in three run with a journal segment of one or two records, and most seeds checkpoint before one of the requests; the gate asserts a minimum of rolls and of live checkpoints. Measured: 1,334 rolls and 400 live checkpoints |
-| `phase_r3b_durability_gate_full` | Randomized workload → power loss or restart → oracle, with random sync failures. The seeds take turns between a journal segment of three records, one of sixteen and the default one, and the gate asserts a minimum of automatic rolls and of workloads that end with more than three unsynced journal records. Measured without faults (9,000 workloads): 40,249 rolls, 1,443 power losses and 631 restarts with such a tail, the longest 50 records; with sync failures (3,600): 2,738 rolls, 885 and 349, the longest 70. Then 400 seeds under checkpoint bounds the workloads reach (2,400 workloads, half with sync failures): 1,216 inline reclaims and 3,569 worker checkpoints, no workload ending with more than six unsynced records; and 600 seeds that kill the process inside a request (3,600 workloads, a third with sync failures, odd seeds under the tight bounds): 1,061 kills in a write, 126 in a FLUSH and 267 in a checkpoint |
+| `phase_r3b_durability_gate_full` | Random workloads end in power loss or restart and recovery is checked against the oracle. Seeds alternate among three-record, sixteen-record and default journal segments. The gate requires automatic rolls and workloads that end with more than three unsynced records. The 9,000 workloads without faults recorded 40,249 rolls, 1,443 power losses and 631 restarts with such a tail, with a longest tail of 50. The 3,600 workloads with sync failures recorded 2,738 rolls, 885 power losses and 349 restarts, with a longest tail of 70. Under tight checkpoint bounds the first 400 seeds (2,400 workloads, half with sync failures) recorded 1,216 inline reclaims and 3,569 worker checkpoints, with at most six unsynced records. Up to 400 additional seeds cover any shortfall in inline reclaims. The final 600 seeds (3,600 workloads, a third with sync failures, odd seeds under tight bounds) killed the process 1,061 times in a write, 126 in a FLUSH and 267 in a checkpoint. |
 | `phase_r3b_concurrent_gate_full` | Concurrent partial-unit writers under the same crash/restart oracle, with the same turns and assertions. The FLUSHes and checkpoints race the writers over the whole cycle, and the gate asserts a minimum of them that completed while a writer ran, also late in a cycle. Measured (1,800 workloads): 29,147 rolls, 364 power losses and 141 restarts with more than three unsynced records, the longest 35; the tails vary from run to run; 5,222 racing barriers, 1,901 of them late, 558 of those checkpoints. Then 150 seeds under the tight checkpoint bounds (600 workloads): 1,479 inline reclaims and 6,026 worker checkpoints; 1,805 racing barriers, 646 late, 196 late checkpoints |
 | `write_path_cut_gate_full` | The scripted write path of `review_write_path_cuts.rs` on v2 and v3, killed before each of its backing operations (306 and 409) in turn, then a restart followed by a power loss, a power loss that loses everything unsynced, and six torn power losses |
 | `phase_r3b_media_damage_gate_full` | 800 seeds of four cycles: power loss, then damage to one to three of the volume's files (superblock, shard catalog and allocation-map copies, shard data, checkpoint state, journal segments, the durable mark and proof), then every unit read against the oracle, with no exemption for journal damage; a refused attach ends a seed. The gate asserts a minimum of surviving seeds, cycles read back (also after journal damage) and unit reads that return content or EIO. Measured: 566 seeds survived, 2,604 cycles (511 after journal damage), 121,771 reads checked and 3,221 EIO |
@@ -712,7 +712,13 @@ and long tails force syncs. Each asserts a minimum of inline reclaims and of
 worker checkpoints (the checkpoints neither asked for nor run inline) and that
 no workload ended with more than six unsynced records. The worker runs on its
 own task, so the counts vary from run to run and such a sweep does not repeat
-its trace exactly. The kill sweep draws a kill for about half its cycles, and
+its trace exactly. If the first 400 tight seeds of
+`phase_r3b_durability_gate_full` exercise fewer than 900 inline reclaims,
+the gate runs up to 400 more seeds until it reaches that floor. The first
+400 seeds alone must meet the other coverage floors. Every additional
+cycle checks the same recovery oracle and six-record tail limit.
+
+The kill sweep draws a kill for about half its cycles, and
 most of those end with the process dead from a backing operation drawn from
 the seed on (a cut beyond the cycle's last operation leaves it alive): that
 operation and every later one fail, the request in flight counts as unacknowledged whatever it
@@ -781,7 +787,7 @@ ignored test, at the cost of linking every test binary.
 The randomized gates of `maki-core` (`phase3_gate_full`, `phase4_gate_full`,
 `phase11_gate_dbsim_full`, `phase12_gate_full`, the three
 `phase_r3b_*_gate_full` gates and `trim_power_loss_gate_full`) take their
-seeds from `maki_test_support::seeds::gate`: a fixed number of seeds from
+seeds from a bounded range that `maki_test_support::seeds::gate` starts at
 `MAKI_SWEEP_SEED_BASE`. The default base is 0, which is where the coverage
 floors were measured. The scheduled release step sets the base to its run
 number times a million, more than any gate's count, so each night's seeds
