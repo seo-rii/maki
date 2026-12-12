@@ -944,10 +944,11 @@ async fn phase_r3b_durability_gate_full() {
     journal.assert_at_least(4800, 300, 150);
     let mut journal = Journal::default();
     const MIN_INLINE_RECLAIMS: u64 = 900;
-    const TIGHT_SEEDS: u64 = 400;
-    let mut seeds = maki_test_support::seeds::gate(2 * TIGHT_SEEDS);
+    // The nightly seed-stride check reads the literal upper bound. Reserve
+    // 400 seeds for the measured sample and up to 400 more for reclaim.
+    let mut seeds = maki_test_support::seeds::gate(800);
     let tight = |seed| sweep_tight(seed, 6, if seed % 2 == 0 { 0 } else { 150 });
-    for seed in seeds.by_ref().take(TIGHT_SEEDS as usize) {
+    for seed in seeds.by_ref().take(400) {
         journal += tight(seed).await;
     }
     // Measured: 6094 rolls, 286 power losses and 99 restarts with a long
