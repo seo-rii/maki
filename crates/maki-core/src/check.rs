@@ -35,8 +35,8 @@ use maki_format::FormatError;
 use crate::error::CoreError;
 use crate::journal::effective_segment_size;
 use crate::recovery::{
-    acquire_lock, check_metadata_generations, load_checkpoint_state, load_durable_mark,
-    summarize_journal, JournalRepair, RecoveryError,
+    acquire_lock, check_metadata_generations, load_checkpoint_state, summarize_journal,
+    JournalRepair, RecoveryError,
 };
 use crate::store::SlotStore;
 
@@ -173,23 +173,6 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(e) => report.errors.push(format!("key canary: {e}")),
     }
 
-    // Durable mark. It is advisory; without it the scan never classifies
-    // damage by what follows it (M-007, S-04).
-    match load_durable_mark(&backing) {
-        Ok(Some(mark)) => report.info.push(format!(
-            "durable mark: segment {} durable to byte {}",
-            mark.segment_index, mark.durable_size
-        )),
-        Ok(None) => report.info.push(
-            "durable mark: absent (advisory; recovery proves the final segment as far as the \
-             durable proof names it, otherwise only its header, and treats a damaged record \
-             after that as a torn tail)"
-                .to_string(),
-        ),
-        Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
-        Err(e) => report.errors.push(format!("durable mark: {e}")),
-    }
-
     // Apply recovery's validation and repair policy without retaining the
     // replay payloads: this report needs counts, repair decisions and the
     // set of units a replay would rewrite.
@@ -206,6 +189,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         store.as_ref().ok(),
     ) {
         Ok(scan) => {
+            report.info.push(describe_mark(scan.mark));
             report.info.push(format!(
                 "journal: {} segment(s), {} record(s) newer than the checkpoint, durable sequence {}",
                 scan.segment_count,
@@ -407,6 +391,20 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     report.deep_verdict = Some(verdict);
 
     Ok(report)
+}
+
+/// Report the advisory mark used by this scan (M-007, S-04).
+fn describe_mark(mark: Option<maki_format::journal::DurableMark>) -> String {
+    match mark {
+        Some(mark) => format!(
+            "durable mark: segment {} durable to byte {}",
+            mark.segment_index, mark.durable_size
+        ),
+        None => "durable mark: absent (advisory; recovery proves the final segment as far as the \
+             durable proof names it, otherwise only its header, and treats a damaged record \
+             after that as a torn tail)"
+            .to_string(),
+    }
 }
 
 fn describe_side(generation: Option<u64>) -> String {

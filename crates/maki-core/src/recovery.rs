@@ -149,6 +149,7 @@ pub struct JournalScan {
     /// to the exact bytes this read-only scan accepted, with constant
     /// metadata per segment: one per entry of `segments`, in its order.
     verified_prefixes: Vec<VerifiedPrefix>,
+    mark: Option<DurableMark>,
     checkpoint_evidence: Option<CheckpointEvidence>,
 }
 
@@ -821,6 +822,7 @@ pub(crate) struct JournalSummary {
     pub uncovered_records: u64,
     pub durable_sequence: u64,
     pub repairs: Vec<JournalRepair>,
+    pub mark: Option<DurableMark>,
     /// Units recovery would rewrite (or discard) from a validated record:
     /// damage to their slots is recoverable (R4-004).
     pub replay_units: std::collections::BTreeSet<u64>,
@@ -871,6 +873,7 @@ pub(crate) fn summarize_journal(
         uncovered_records,
         durable_sequence: scan.durable_sequence,
         repairs: scan.repairs,
+        mark: scan.mark,
         replay_units: scan.replay_units,
         replay_written: scan.replay_written,
     })
@@ -1066,6 +1069,7 @@ fn scan_journal_with_proof(
         replay_written,
         repairs,
         verified_prefixes,
+        mark: context.mark,
         checkpoint_evidence,
     })
 }
