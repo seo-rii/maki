@@ -453,10 +453,16 @@ fn test_op(body: BodySpec) -> OpSpec {
 }
 
 fn test_provider(op: &OpSpec) -> HttpCryptoProvider {
+    test_provider_at(op, "http://127.0.0.1:1")
+}
+
+fn test_provider_at(op: &OpSpec, base_url: &str) -> HttpCryptoProvider {
     HttpCryptoProvider {
         client: reqwest::Client::new(),
+        encrypt_target: super::request_target(base_url, op).unwrap(),
+        decrypt_target: super::request_target(base_url, op).unwrap(),
         spec: HttpProviderSpec {
-            base_url: "http://127.0.0.1:1".to_string(),
+            base_url: base_url.to_string(),
             encrypt: op.clone(),
             decrypt: op.clone(),
             capabilities: CryptoCapabilities {
@@ -967,9 +973,7 @@ async fn per_item_build_error_does_not_copy_borrowed_request_metadata() {
     let items = [(0, &[0][..])];
 
     begin_inspection();
-    let result = provider
-        .run_per_item(&op, Direction::Encrypt, &context, &items)
-        .await;
+    let result = provider.run_op(Direction::Encrypt, &context, &items).await;
     assert!(result.is_err());
     drop(result);
     let inspection = finish_inspection();
@@ -993,16 +997,7 @@ async fn batch_build_error_does_not_copy_borrowed_item_metadata() {
     let items = vec![(0, &[0][..]), (1, &[0][..])];
 
     begin_inspection();
-    let result = provider
-        .run_batched(
-            &op,
-            &context,
-            &items,
-            "invalid",
-            &[],
-            &[("/secret".to_string(), FieldSource::CompatibilityId)],
-        )
-        .await;
+    let result = provider.run_op(Direction::Encrypt, &context, &items).await;
     assert!(result.is_err());
     drop(result);
     let inspection = finish_inspection();
@@ -1024,8 +1019,7 @@ async fn http_request_borrows_compatibility_id_without_an_owned_copy() {
     let provider = test_provider(&op);
     let context = test_context();
     let items = [(3, &[][..])];
-    let mut operation =
-        std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
+    let mut operation = std::pin::pin!(provider.run_op(Direction::Encrypt, &context, &items));
     begin_inspection_for_size(PAYLOAD_LEN);
     let result = operation.as_mut().poll(&mut Context::from_waker(
         futures_util::task::noop_waker_ref(),
@@ -1055,8 +1049,7 @@ async fn http_request_streams_payload_encoding_without_an_owned_string() {
         let context = test_context();
         let items = [(3, &[FILL; PAYLOAD_LEN][..])];
         let length = encoding.encode(items[0].1).len();
-        let mut operation =
-            std::pin::pin!(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
+        let mut operation = std::pin::pin!(provider.run_op(Direction::Encrypt, &context, &items));
         begin_inspection_for_size(length);
         let result = operation.as_mut().poll(&mut Context::from_waker(
             futures_util::task::noop_waker_ref(),
@@ -1120,7 +1113,7 @@ async fn http_request_cancellation_erases_the_guarded_wire_body() {
         PayloadEncoding::Base64.encode(items[0].1)
     )
     .len();
-    let mut operation = Box::pin(provider.run_per_item(&op, Direction::Encrypt, &context, &items));
+    let mut operation = Box::pin(provider.run_op(Direction::Encrypt, &context, &items));
     begin_inspection_for_size(wire_len);
     let result = operation.as_mut().poll(&mut Context::from_waker(
         futures_util::task::noop_waker_ref(),
@@ -1151,13 +1144,13 @@ async fn empty_per_item_request_does_not_evaluate_invalid_mapping() {
     });
     let provider = test_provider(&op);
     assert!(provider
-        .run_per_item(&op, Direction::Encrypt, &test_context(), &[])
+        .run_op(Direction::Encrypt, &test_context(), &[])
         .await
         .unwrap()
         .is_empty());
     assert!(matches!(
         provider
-            .run_per_item(&op, Direction::Encrypt, &test_context(), &[(1, &[])])
+            .run_op(Direction::Encrypt, &test_context(), &[(1, &[])])
             .await,
         Err(maki_crypto::CryptoError::ProviderFatal(_))
     ));
@@ -1235,8 +1228,7 @@ async fn inspect_raw_exchange(
         socket.write_all(&response).unwrap();
     });
     let op = test_op(BodySpec::Raw);
-    let mut provider = test_provider(&op);
-    provider.spec.base_url = format!("http://{address}");
+    let mut provider = test_provider_at(&op, &format!("http://{address}"));
     provider.spec.timeout = Duration::from_secs(2);
     provider.spec.max_response_bytes = PAYLOAD_LEN;
     provider.spec.capabilities.supported_plaintext_sizes = vec![PAYLOAD_LEN as u32];
@@ -1363,4 +1355,33 @@ fn zeroize_json_erases_object_key_allocations() {
     let inspection = finish_inspection();
 
     assert_sensitive_allocations_wiped(inspection, 1);
+}
+
+#[tokio::test]
+async fn each_operation_target_is_built_once_before_sending() {
+    let mut spec = test_provider(&test_op(BodySpec::Raw)).spec;
+    spec.base_url = "http://127.0.0.1:1/prefix?application=a".into();
+    spec.encrypt.path = "/enc?operation=1".into();
+    spec.decrypt.path = "/dec".into();
+    super::TARGET_BUILDS.set(0);
+    let provider = HttpCryptoProvider::new(spec).unwrap();
+    assert_eq!(super::TARGET_BUILDS.get(), 2);
+    assert_eq!(
+        provider.encrypt_target.url.as_str(),
+        "http://127.0.0.1:1/prefix/enc?application=a&operation=1"
+    );
+    assert_eq!(
+        provider.decrypt_target.url.as_str(),
+        "http://127.0.0.1:1/prefix/dec?application=a"
+    );
+    let context = test_context();
+    let items = [(3, &[FILL; PAYLOAD_LEN][..])];
+    for direction in [Direction::Encrypt, Direction::Decrypt, Direction::Encrypt] {
+        let mut operation = std::pin::pin!(provider.run_op(direction, &context, &items));
+        // The request reaches the send path on its first poll. No peer is needed.
+        let _ = operation.as_mut().poll(&mut Context::from_waker(
+            futures_util::task::noop_waker_ref(),
+        ));
+        assert_eq!(super::TARGET_BUILDS.get(), 2);
+    }
 }
