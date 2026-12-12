@@ -280,7 +280,10 @@ type LaneCall<I, O> = Arc<dyn Fn(CryptoContext, Vec<I>) -> CallFuture<I, O> + Se
 /// only on the failure path, before a coalesced batch is re-sent request by
 /// request (R5-004).
 type ResendSafe = Arc<
-    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    dyn Fn()
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CryptoError>> + Send>>
+        + Send
+        + Sync,
 >;
 
 struct RetryGroup<I, O> {
@@ -734,7 +737,16 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
                 tokio::select! {
                     biased;
                     _ = all_replies_closed(replies.iter_mut()) => return,
-                    safe = resend_safe() => safe,
+                    safe = resend_safe() => match safe {
+                        Ok(retry_safe) => retry_safe,
+                        Err(error) => {
+                            // A failed recheck cannot attribute the original
+                            // rejection to any single caller. Do not resend
+                            // or claim that the original batch was unsent.
+                            deliver(Err(error.maybe_sent()), items, lengths, replies);
+                            return;
+                        }
+                    },
                 }
             } else {
                 false
@@ -888,7 +900,7 @@ impl BatchScheduler {
         let caps_inner = inner.clone();
         let resend_safe: ResendSafe = Arc::new(move || {
             let inner = caps_inner.clone();
-            Box::pin(async move { inner.capabilities().await.is_ok_and(|caps| caps.retry_safe) })
+            Box::pin(async move { inner.capabilities().await.map(|caps| caps.retry_safe) })
         });
         let enc_inner = inner.clone();
         let encrypt = Lane::spawn(
@@ -1164,7 +1176,7 @@ mod tests {
                 Arc::new(crate::SystemClock::new()),
                 stats.clone(),
                 Arc::new(|_, items| Box::pin(async move { (items, Ok(vec![()])) })),
-                Arc::new(|| Box::pin(async { false })),
+                Arc::new(|| Box::pin(async { Ok(false) })),
             );
             let lookups = Arc::new(AtomicU64::new(0));
             let permit = lane.admission.acquire(64).await.unwrap();
