@@ -236,3 +236,22 @@ fn checkpoint_retry_preserves_old_durable_or_newly_flushed_overwrite() {
         );
     }
 }
+
+#[test]
+fn perf_147_warm_reservation_needs_only_the_sorted_slot_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let backing: Arc<dyn Backing> = Arc::new(FileBacking::new(directory.path()).unwrap());
+    init::create_volume(backing.as_ref(), superblock()).unwrap();
+    let mut volume = Volume::recover(backing, options()).unwrap();
+    let writes: Vec<_> = (0..UNITS).rev().map(|unit| (unit, PAYLOAD)).collect();
+    volume.reserve_writes(&writes).unwrap();
+
+    ALLOCATIONS.with(|cell| cell.set(Some(Allocations::default())));
+    volume.reserve_writes(&writes).unwrap();
+    let stats = ALLOCATIONS.with(|cell| cell.replace(None).unwrap());
+    let sorted_slots = writes.len() * std::mem::size_of::<(u64, u64)>();
+    assert!(
+        stats.peak <= sorted_slots + 128,
+        "duplicate reservation lists: {stats:?}"
+    );
+}

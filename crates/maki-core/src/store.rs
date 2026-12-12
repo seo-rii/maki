@@ -1237,7 +1237,7 @@ impl SlotStore {
     pub fn reserve_slot(&mut self, unit: u64) -> Result<(), CoreError> {
         self.validate_unit(unit)?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
-        self.reserve_in_shard(shard_idx, &[in_shard])
+        self.reserve_in_shard(shard_idx, std::iter::once(in_shard))
     }
 
     /// [`Self::reserve_slot`] for every unit of a request at once: each
@@ -1247,8 +1247,15 @@ impl SlotStore {
     /// reserved only once its barrier succeeded, so a failure leaves the
     /// slots of that shard and of every later one to be reserved again.
     pub fn reserve_slots(&mut self, units: &[u64]) -> Result<(), CoreError> {
+        self.reserve_slot_iter(units.iter().copied())
+    }
+
+    pub(crate) fn reserve_slot_iter(
+        &mut self,
+        units: impl ExactSizeIterator<Item = u64>,
+    ) -> Result<(), CoreError> {
         let mut slots = Vec::with_capacity(units.len());
-        for &unit in units {
+        for unit in units {
             self.validate_unit(unit)?;
             slots.push(self.geometry.shard_of_unit(unit));
         }
@@ -1257,15 +1264,18 @@ impl SlotStore {
         let mut slots = slots.as_slice();
         while let Some(&(shard_idx, _)) = slots.first() {
             let len = slots.partition_point(|&(shard, _)| shard == shard_idx);
-            let in_shard: Vec<u64> = slots[..len].iter().map(|&(_, slot)| slot).collect();
-            self.reserve_in_shard(shard_idx, &in_shard)?;
+            self.reserve_in_shard(shard_idx, slots[..len].iter().map(|&(_, slot)| slot))?;
             slots = &slots[len..];
         }
         Ok(())
     }
 
     /// Reserve `in_shard` (ascending, without duplicates) in one shard.
-    fn reserve_in_shard(&mut self, shard_idx: u64, in_shard: &[u64]) -> Result<(), CoreError> {
+    fn reserve_in_shard(
+        &mut self,
+        shard_idx: u64,
+        in_shard: impl Iterator<Item = u64> + Clone,
+    ) -> Result<(), CoreError> {
         // A metadata store's I/O failure arrives as `CoreError::Io` (the
         // `From<FormatError>` conversion), so this live write boundary
         // reports the storage error class (ENOSPC/EIO), not a format verdict.
@@ -1275,7 +1285,7 @@ impl SlotStore {
         let shard = self.shards.get_mut(&shard_idx).unwrap();
         // Allocate each run of consecutive slots not yet reserved together.
         let mut run: Option<(u64, u64)> = None;
-        for &slot in in_shard {
+        for slot in in_shard.clone() {
             if shard.reserved.get(slot) {
                 continue;
             }
@@ -1311,7 +1321,7 @@ impl SlotStore {
                 .store(failures.saturating_add(1), Ordering::Release);
             return Err(error.into());
         }
-        for &slot in in_shard {
+        for slot in in_shard {
             shard.reserved.set(slot, true);
         }
         Ok(())

@@ -1328,11 +1328,9 @@ impl Engine {
                 // append, with one barrier per touched shard instead of one
                 // per unit; each append below then finds its slot reserved.
                 if !cts.is_empty() {
-                    let writes: Vec<(u64, usize)> = cts
-                        .iter()
-                        .map(|ct| (ct.unit_index, ct.data.len()))
-                        .collect();
-                    volume.reserve_writes(&writes)?;
+                    volume.reserve_write_records(
+                        cts.iter().map(|ct| (ct.unit_index, ct.data.len())),
+                    )?;
                 }
                 for ct in cts {
                     self.make_room_for_record(volume, ct.data.len())?;
