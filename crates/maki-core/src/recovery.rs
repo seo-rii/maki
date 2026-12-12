@@ -23,8 +23,7 @@
 //!   durable damage;
 //! - the surviving journal must bridge from `checkpoint_sequence + 1` and
 //!   be contiguous — a missing segment is never silently skipped;
-//! - a segment larger than the writer can ever produce is rejected before
-//!   it is read into memory;
+//! - a segment above the compatibility limit is rejected before any read;
 //! - the selected checkpoint never lies above the required proof's horizon
 //!   (checkpoints only consume records the proof attests);
 //! - a surviving contiguous journal suffix through the checkpoint must
@@ -401,8 +400,8 @@ impl ReplayRecords {
 }
 
 /// Recover a volume. `segment_size` is the writer's effective segment size.
-/// A segment file may be as large as any configuration's writer can produce
-/// (`max_journal_segment_file_size`), so a segment written before the size
+/// The compatibility limit (`max_journal_segment_file_size`) is shared
+/// across valid configurations, so a segment written before the size
 /// was lowered stays readable (R5-033); a larger `segment_size` raises that
 /// bound.
 pub fn recover(backing: &Arc<dyn Backing>, segment_size: u64) -> Result<Recovered, RecoveryError> {
@@ -963,7 +962,7 @@ fn scan_journal_with_proof(
         superblock,
         checkpoint_sequence,
         after_checkpoint,
-        // Bounded by the largest size any configuration may use, so a
+        // Use the shared compatibility limit across configurations, so a
         // segment written before `journal_segment_size` was lowered stays
         // readable (R5-033); a library caller's larger size still counts.
         max_file_size: max_segment_file_size(segment_size)

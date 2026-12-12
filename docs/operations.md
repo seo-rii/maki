@@ -303,13 +303,25 @@ or copy can drop the empty file); run as root, it creates the file for the
 owner of the backing root, so the daemon can still take the lock and nothing
 has to be handed back unless a crash interrupted the run (above). On one it
 cannot write it creates nothing ([below](#checking-a-backing-that-cannot-be-written)).
-When checking a backing root directly, `maki-check` needs no segment size:
-like recovery, it bounds each journal segment file by the largest file a
-writer can produce under any valid `journal_segment_size` (at most 1 GiB), so
-segments written before the setting was lowered stay readable. Its
-`--journal-segment-size` flag is still accepted, but no value within that
-limit changes the verdict; a value outside 1 byte to 1 GiB, which would lift
-the bound, is refused as invalid usage (status 2).
+
+When checking a backing root directly, `maki-check` needs no segment size.
+Three limits govern journal segments.
+
+- The [configuration](../crates/maki-format/tests/review_r5_segment_limit.rs)
+  accepts `journal_segment_size` up to 1 GiB. The optional
+  `--journal-segment-size` flag accepts 1 byte through 1 GiB. Other values
+  are invalid usage (status 2). No accepted value changes the verdict.
+- A writer normally rolls to the next segment before exceeding its configured
+  size. An empty segment can take one oversized record. Its 48-byte segment
+  header, 32-byte record header and at most 16 MiB of payload still fit
+  within 1 GiB.
+- Recovery and the deep check use a separate
+  [compatibility limit](../crates/maki-format/src/journal.rs) so older
+  segments remain readable after the setting is lowered. For all valid
+  configurations it is `4 × 1 GiB + 16 MiB + 48 + 32` bytes (4,311,744,592).
+  The [length check](../crates/maki-core/tests/review_storage.rs) rejects
+  larger files before reading their contents. At or below the limit the
+  scanner still validates the header, records and durability evidence.
 
 A deep check that runs to its end states one of four verdicts as an
 `info: deep check verdict:` line, printed before any `warning:` and `ERROR:`
