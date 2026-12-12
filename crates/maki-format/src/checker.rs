@@ -92,17 +92,28 @@ impl CheckReport {
     /// `check passed` or `check FAILED`. Operators and scripts read these
     /// lines, so both commands print this text and nothing else.
     pub fn render(&self) -> String {
-        let mut text = String::new();
-        for info in &self.info {
-            text += &format!("info: {info}\n");
+        use std::fmt::Write;
+
+        let groups = [
+            ("info", &self.info),
+            ("warning", &self.warnings),
+            ("ERROR", &self.errors),
+        ];
+        let verdict = self.verdict();
+        let lines: usize = groups
+            .iter()
+            .map(|(label, messages)| {
+                (label.len() + ": \n".len()) * messages.len()
+                    + messages.iter().map(String::len).sum::<usize>()
+            })
+            .sum();
+        let mut text = String::with_capacity(lines + "check \n".len() + verdict.len());
+        for (label, messages) in groups {
+            for message in messages {
+                writeln!(text, "{label}: {message}").unwrap();
+            }
         }
-        for warning in &self.warnings {
-            text += &format!("warning: {warning}\n");
-        }
-        for error in &self.errors {
-            text += &format!("ERROR: {error}\n");
-        }
-        text += &format!("check {}\n", self.verdict());
+        writeln!(text, "check {verdict}").unwrap();
         text
     }
 }

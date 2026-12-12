@@ -253,3 +253,19 @@ fn sparse_deep_check_reuses_a_probe_buffer_for_unlisted_slots() {
     // The bitmap frames can grow, but not by a 1096-byte buffer for each hole.
     assert!(large < small + 65536, "small={small}, large={large}");
 }
+
+#[test]
+fn rendering_many_warnings_allocates_only_the_output() {
+    let report = maki_format::checker::CheckReport {
+        warnings: vec!["one warning".to_owned(); 4096],
+        ..Default::default()
+    };
+    ALLOCATION_BYTES.with(|counter| counter.set(Some(0)));
+    let rendered = report.render();
+    let allocated = ALLOCATION_BYTES.with(|counter| counter.replace(None).unwrap());
+    assert_eq!(
+        rendered,
+        "warning: one warning\n".repeat(4096) + "check passed\n"
+    );
+    assert_eq!(allocated, rendered.capacity());
+}
