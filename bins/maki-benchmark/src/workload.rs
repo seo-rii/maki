@@ -135,7 +135,8 @@ struct Samples {
     writes: Latencies,
     reads: Latencies,
     flushes: Latencies,
-    concurrent_flushes: Latencies,
+    // An active concurrent FLUSH worker owns the accumulated histogram.
+    concurrent_flushes: Option<Latencies>,
     writes_during_flush: Latencies,
     writes_without_flush: Latencies,
     reads_during_flush: Latencies,
@@ -154,7 +155,7 @@ impl ConcurrentFlusher {
     fn for_cohort(
         engine: &Engine,
         pending: &Arc<Pending>,
-        samples: &mut Latencies,
+        samples: &mut Option<Latencies>,
         every: u64,
         first: u64,
         end: u64,
@@ -163,7 +164,7 @@ impl ConcurrentFlusher {
         if first / every == end / every {
             return None;
         }
-        let mut latencies = std::mem::replace(samples, Latencies::new());
+        let mut latencies = samples.take().expect("the previous cohort drained");
         let (sender, mut received) = tokio::sync::mpsc::channel(1);
         let engine = engine.clone();
         let pending = pending.clone();
@@ -515,7 +516,7 @@ async fn phase(
             return Err(failure);
         }
         if let Some(flusher) = flusher {
-            samples.concurrent_flushes = flusher.finish().await?;
+            samples.concurrent_flushes = Some(flusher.finish().await?);
         }
         if flush {
             // A periodic FLUSH follows a drained cohort, so its watermark is
@@ -705,7 +706,7 @@ async fn measure(
         writes: Latencies::new(),
         reads: Latencies::new(),
         flushes: Latencies::new(),
-        concurrent_flushes: Latencies::new(),
+        concurrent_flushes: Some(Latencies::new()),
         writes_during_flush: Latencies::new(),
         writes_without_flush: Latencies::new(),
         reads_during_flush: Latencies::new(),
@@ -793,7 +794,7 @@ async fn measure(
         writes,
         reads,
         flushes,
-        concurrent_flushes,
+        concurrent_flushes: concurrent_flushes.expect("the final cohort drained"),
         writes_during_flush,
         writes_without_flush,
         reads_during_flush,

@@ -243,7 +243,7 @@ fn samples() -> Samples {
         writes: Latencies::new(),
         reads: Latencies::new(),
         flushes: Latencies::new(),
-        concurrent_flushes: Latencies::new(),
+        concurrent_flushes: Some(Latencies::new()),
         writes_during_flush: Latencies::new(),
         writes_without_flush: Latencies::new(),
         reads_during_flush: Latencies::new(),
@@ -562,6 +562,19 @@ async fn cohorts_without_a_threshold_do_not_start_a_flush_worker() {
 }
 
 #[tokio::test]
+async fn only_an_active_flusher_takes_the_accumulated_histogram() {
+    let (engine, _) = fixture().await;
+    let pending = Arc::new(Pending::default());
+    let mut histogram = Some(Latencies::new());
+    assert!(ConcurrentFlusher::for_cohort(&engine, &pending, &mut histogram, 2, 0, 1).is_none());
+    histogram.as_mut().unwrap().record(Duration::ZERO);
+    let worker = ConcurrentFlusher::for_cohort(&engine, &pending, &mut histogram, 2, 1, 2).unwrap();
+    assert!(histogram.is_none());
+    worker.requests.submitted();
+    assert_eq!(worker.finish().await.unwrap().report().samples, 2);
+}
+
+#[tokio::test]
 async fn flush_thresholds_continue_across_drained_cohorts() {
     let (engine, _) = fixture().await;
     let mut options = options();
@@ -691,7 +704,15 @@ async fn a_concurrent_flush_runs_while_writes_are_in_flight_and_marks_them() {
     };
     let (result, ()) = tokio::join!(writes, release);
     result.unwrap();
-    assert_eq!(samples.concurrent_flushes.report().samples, 1);
+    assert_eq!(
+        samples
+            .concurrent_flushes
+            .as_ref()
+            .unwrap()
+            .report()
+            .samples,
+        1
+    );
     assert_eq!(pending.barriers_begun.load(Ordering::SeqCst), 1);
     assert_eq!(pending.barriers_ended.load(Ordering::SeqCst), 1);
     // The write that waited through the FLUSH overlapped it; the one that
