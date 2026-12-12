@@ -1417,9 +1417,9 @@ async fn cross_validate_reachable(
 /// ([`EndpointProbe`]): endpoints that are unreachable right now are
 /// *quarantined* (review M-011) and enter the set unvalidated; they only
 /// start serving once the cross-endpoint check succeeds against a validated
-/// endpoint under the real volume context. Reachable endpoints are
-/// cross-checked against the first reachable one; proven
-/// non-interchangeability (or a misconfigured endpoint) refuses attach. At
+/// endpoint under the real volume context. At startup, every pair of
+/// endpoints that stays reachable must pass the cross-check. A proven
+/// mismatch or a misconfigured endpoint refuses attach. At
 /// least one endpoint must be reachable, and the refusal names each
 /// endpoint's failure. The one exception is a lone endpoint that failed
 /// only transiently and whose probe request may be sent again: it is
