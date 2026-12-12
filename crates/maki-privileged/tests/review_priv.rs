@@ -58,6 +58,38 @@ fn socket_accepted(socket: &std::path::Path) -> bool {
         .is_ok()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn new_attachments_require_a_socket_or_an_unprovisioned_path() {
+    let dir = std::env::temp_dir().join(format!("maki-socket-kind-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("file");
+    std::fs::write(&file, []).unwrap();
+    let socket = dir.join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let missing = dir.join("missing");
+    let results = [&dir, &file, &socket, &missing].map(|path| {
+        let overrides = AttachOverrides {
+            nbd_socket: Some(path.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        parse(&config_text())
+            .unwrap()
+            .into_existing_request("pg", overrides, true)
+            .unwrap();
+        let raw = maki_privileged::config::check_raw_connection_socket(
+            path.to_str().unwrap(),
+            "/dev/nbd31",
+        );
+        (socket_accepted(path), raw.is_ok())
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        results,
+        [(false, false), (false, false), (true, true), (true, true)]
+    );
+}
+
 #[test]
 fn attachment_state_names_cannot_be_socket_paths() {
     for (socket, allowed) in [
