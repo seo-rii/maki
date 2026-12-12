@@ -26,7 +26,7 @@ use crate::fp;
 use crate::journal::{effective_segment_size, JournalWriter};
 use crate::overlay::Overlay;
 use crate::recovery::{recover_bounded, Recovered, RecoveryError, RecoveryProgress};
-use crate::store::{CheckpointSlotPlan, SlotStore};
+use crate::store::{CheckpointSlotPlan, SlotScan, SlotStore};
 
 #[derive(Debug, Clone)]
 pub struct VolumeOptions {
@@ -514,7 +514,7 @@ impl Volume {
         // unit: it reads EIO either way, and any authenticated decrypt of
         // another unit proves the key just as well. I/O and freshness
         // errors still end the search.
-        let mut previous_shard = None;
+        let mut scan = SlotScan::default();
         let mut skipped = 0u64;
         let mut found = None;
         for unit in self
@@ -529,7 +529,7 @@ impl Volume {
             }
             let read = self
                 .store
-                .scan_slot_header(unit, &mut previous_shard)
+                .scan_slot_header(unit, &mut scan)
                 .and_then(|header| {
                     header
                         .map(|header| self.store.read_ciphertext(&header))
@@ -674,7 +674,8 @@ impl Volume {
                 self.sanitize();
                 return Ok(sequence);
             }
-        } else if self.reclaim_unwritten(unit, &mut None)? == DiscardProbe::Unwritten {
+        } else if self.reclaim_unwritten(unit, &mut SlotScan::default())? == DiscardProbe::Unwritten
+        {
             // A session can expire while the probe reads the slot. There
             // is no append on this path to check it again.
             self.check_freshness()?;
@@ -717,7 +718,7 @@ impl Volume {
     pub(crate) fn reclaim_unwritten(
         &mut self,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
     ) -> Result<DiscardProbe, CoreError> {
         if let Some(version) = self.overlay.get(unit) {
             return Ok(if version.ciphertext.is_empty() {
@@ -726,7 +727,7 @@ impl Volume {
                 DiscardProbe::Written
             });
         }
-        match self.store.scan_slot_header(unit, shard_len) {
+        match self.store.scan_slot_header(unit, scan) {
             Ok(Some(_)) => Ok(DiscardProbe::Written),
             Err(_) => Ok(DiscardProbe::Unreadable),
             Ok(None) => {
@@ -750,21 +751,37 @@ impl Volume {
         !self.store.has_shard_for_unit(unit) && self.overlay.get(unit).is_none()
     }
 
-    /// [`Self::is_unmaterialized`] for every unit of `first..end`, which lie
-    /// in one shard: one shard lookup and one overlay range query.
-    pub(crate) fn is_unmaterialized_span(&self, first: u64, end: u64) -> bool {
-        debug_assert!(first < end);
-        debug_assert_eq!(
-            self.superblock.geometry.shard_of_unit(first).0,
-            self.superblock.geometry.shard_of_unit(end - 1).0
-        );
-        !self.store.has_shard_for_unit(first) && !self.overlay.holds_any(first..end)
+    /// First shard of `first..end` with a data file or an overlay record
+    /// in the requested range. Clip both ends to the request. A gap before
+    /// the next file takes one overlay seek regardless of its shard count.
+    pub(crate) fn next_materialized_shard(&self, first: u64, end: u64) -> Option<(u64, u64)> {
+        if first >= end {
+            return None;
+        }
+        let per_shard = self.superblock.geometry.units_per_shard();
+        let mut start = self
+            .store
+            .first_shard_from(first / per_shard)
+            .map_or(end, |shard| (shard * per_shard).clamp(first, end));
+        if first < start {
+            if let Some(unit) = self.overlay.first_unit_in(first..start) {
+                start = (unit / per_shard * per_shard).max(first);
+            }
+        }
+        if start == end {
+            return None;
+        }
+        let stop = (start / per_shard)
+            .saturating_add(1)
+            .saturating_mul(per_shard)
+            .min(end);
+        Some((start, stop))
     }
 
     /// Read one unit's ciphertext: overlay first, then slots.
     /// `None` = unwritten zeros.
     pub fn read_ct(&self, unit: u64) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
-        self.read_ct_if(unit, &mut None, |_| Ok(true))
+        self.read_ct_if(unit, &mut SlotScan::default(), |_| Ok(true))
     }
 
     /// Read a present unit only if its version needs a payload. A skipped
@@ -773,7 +790,7 @@ impl Volume {
     pub(crate) fn read_ct_if(
         &self,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
         needs_payload: impl FnOnce(u64) -> Result<bool, CoreError>,
     ) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
         self.check_freshness()?;
@@ -783,7 +800,7 @@ impl Volume {
             }
             return Ok(Some((v.sequence, v.ciphertext.clone())));
         }
-        let Some(header) = self.store.scan_slot_header(unit, shard_len)? else {
+        let Some(header) = self.store.scan_slot_header(unit, scan)? else {
             return Ok(None);
         };
         if !needs_payload(header.write_sequence)? {
@@ -1584,7 +1601,7 @@ mod volume_tests {
     use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
     use maki_format::{geometry::Geometry, init, superblock::Superblock};
 
-    use super::{DiscardProbe, Volume, VolumeOptions};
+    use super::{DiscardProbe, SlotScan, Volume, VolumeOptions};
 
     #[derive(Default)]
     struct FreshnessGate {
@@ -1638,6 +1655,10 @@ mod volume_tests {
     }
 
     fn open_volume() -> (Arc<FreshnessGate>, Volume) {
+        open_volume_with_shards(1)
+    }
+
+    fn open_volume_with_shards(shards: u64) -> (Arc<FreshnessGate>, Volume) {
         let backing = Arc::new(FreshnessGate::default());
         init::create_volume_with_discard(
             backing.as_ref(),
@@ -1647,7 +1668,7 @@ mod volume_tests {
                 provider_type: "fake".into(),
                 crypto_compatibility_id: "zero-trim-freshness".into(),
                 key_identity: "key".into(),
-                geometry: Geometry::compute(512, 512, 512, 520, 4096, 4096).unwrap(),
+                geometry: Geometry::compute(512, 512, 512, 520, 4096 * shards, 4096).unwrap(),
                 format_version: 1,
                 created_unix: 0,
             },
@@ -1655,6 +1676,32 @@ mod volume_tests {
         .unwrap();
         let volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
         (backing, volume)
+    }
+
+    #[test]
+    fn trim_seeks_across_empty_shards_and_includes_only_in_range_records() {
+        let (_backing, mut volume) = open_volume_with_shards(4096);
+        let end = 4096 * 8;
+        assert_eq!(volume.next_materialized_shard(0, end), None);
+
+        // Eight units per shard. The first two hits have only an overlay
+        // record, including a tombstone. The last shard has a data file.
+        volume.overlay.publish(10, 1, vec![1]);
+        volume.overlay.publish(25, 2, Vec::new());
+        volume.store.write_slot(end - 1, 3, &[3]).unwrap();
+        assert_eq!(volume.next_materialized_shard(0, end), Some((8, 16)));
+        assert_eq!(volume.next_materialized_shard(9, 12), Some((9, 12)));
+        assert_eq!(volume.next_materialized_shard(11, 25), None);
+        assert_eq!(volume.next_materialized_shard(11, 26), Some((24, 26)));
+        assert_eq!(
+            volume.next_materialized_shard(32, end),
+            Some((end - 8, end))
+        );
+        assert_eq!(
+            volume.next_materialized_shard(end - 5, end - 2),
+            Some((end - 5, end - 2))
+        );
+        assert_eq!(volume.next_materialized_shard(32, end - 8), None);
     }
 
     #[test]
@@ -1699,7 +1746,9 @@ mod volume_tests {
         volume.write_ct(0, &[0x41; 520], true).unwrap();
         volume.discard_ct(0, false).unwrap();
         assert_eq!(
-            volume.reclaim_unwritten(0, &mut None).unwrap(),
+            volume
+                .reclaim_unwritten(0, &mut SlotScan::default())
+                .unwrap(),
             DiscardProbe::Unwritten
         );
 
@@ -1711,7 +1760,9 @@ mod volume_tests {
         backing.revoked.store(true, Ordering::SeqCst);
         assert!(volume.check_freshness().is_err());
         assert_eq!(
-            volume.reclaim_unwritten(0, &mut None).unwrap(),
+            volume
+                .reclaim_unwritten(0, &mut SlotScan::default())
+                .unwrap(),
             DiscardProbe::Unwritten
         );
         for unit in [0, 1] {

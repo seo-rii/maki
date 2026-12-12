@@ -369,6 +369,14 @@ fn slot_extent(geometry: &Geometry) -> u64 {
     u64::from(SLOT_HEADER_SIZE) + u64::from(geometry.max_ciphertext_size)
 }
 
+/// Per-pass state for probing slots under one volume lock. A retry after
+/// releasing the lock must observe the file length afresh.
+#[derive(Default)]
+pub(crate) struct SlotScan {
+    previous: Option<(u64, u64)>,
+    scratch: Vec<u8>,
+}
+
 /// Bytes of one slot read at once while it is checked for written bytes.
 const PROBE_CHUNK: u64 = 64 * 1024;
 
@@ -1217,6 +1225,11 @@ impl SlotStore {
             .contains_key(&self.geometry.shard_of_unit(unit).0)
     }
 
+    /// The next loaded data file, including a shard adopted at open.
+    pub(crate) fn first_shard_from(&self, shard: u64) -> Option<u64> {
+        self.shards.range(shard..).next().map(|(&index, _)| index)
+    }
+
     /// Number of loaded shards: those the catalog names and those adopted
     /// at open, whose data file no durable catalog copy lists yet.
     pub fn shard_count(&self) -> usize {
@@ -2048,23 +2061,14 @@ impl SlotStore {
     /// oversized headers and damaged unlisted slots exactly as a full read
     /// would.
     pub(crate) fn slot_header(&self, unit: u64) -> Result<Option<SlotHeader>, CoreError> {
-        self.scan_slot_header(unit, &mut None)
+        self.scan_slot_header(unit, &mut SlotScan::default())
     }
 
-    /// Reuse one observed file length across consecutive probes under the volume lock.
+    /// Share the last observed shard length and probe buffer across this scan.
     pub(crate) fn scan_slot_header(
         &self,
         unit: u64,
-        previous: &mut Option<(u64, u64)>,
-    ) -> Result<Option<SlotHeader>, CoreError> {
-        self.scan_slot_header_with_buffer(unit, previous, &mut Vec::new())
-    }
-
-    fn scan_slot_header_with_buffer(
-        &self,
-        unit: u64,
-        previous: &mut Option<(u64, u64)>,
-        scratch: &mut Vec<u8>,
+        scan: &mut SlotScan,
     ) -> Result<Option<SlotHeader>, CoreError> {
         self.validate_unit(unit)?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
@@ -2100,15 +2104,22 @@ impl SlotStore {
         } else {
             // Bit clear: unwritten unless the slot itself says otherwise
             // (allocation copy behind the data, see module docs).
-            let len = match *previous {
+            let len = match scan.previous {
                 Some((last_shard, len)) if last_shard == shard_idx => len,
                 _ => {
                     let len = shard.data.len()?;
-                    *previous = Some((shard_idx, len));
+                    scan.previous = Some((shard_idx, len));
                     len
                 }
             };
-            match probe_slot(&self.geometry, shard, unit, in_shard, len, scratch)? {
+            match probe_slot(
+                &self.geometry,
+                shard,
+                unit,
+                in_shard,
+                len,
+                &mut scan.scratch,
+            )? {
                 Probe::Unwritten => return Ok(None),
                 Probe::Damaged(what) => {
                     return Err(CoreError::Corrupt(format!(
@@ -2155,18 +2166,17 @@ impl SlotStore {
     ) -> impl Iterator<Item = (u64, bool, Result<bool, CoreError>)> + '_ {
         let listed = self.allocated_units().map(|unit| (unit, true));
         let unlisted = self.unlisted_units().map(|unit| (unit, false));
-        let mut previous = None;
         // The header owns its fields. The same scratch space can probe
         // the next unlisted slot or stream a ciphertext through its CRC.
-        let mut scratch = Vec::new();
+        let mut scan = SlotScan::default();
         listed.chain(unlisted).map(move |(unit, allocated)| {
-            let header = self.scan_slot_header_with_buffer(unit, &mut previous, &mut scratch);
+            let header = self.scan_slot_header(unit, &mut scan);
             let verified = header.and_then(|header| {
                 let Some(header) = header else {
                     return Ok(false);
                 };
-                scratch.resize(PROBE_CHUNK as usize, 0);
-                self.read_and_verify_ciphertext(&header, &mut scratch)?;
+                scan.scratch.resize(PROBE_CHUNK as usize, 0);
+                self.read_and_verify_ciphertext(&header, &mut scan.scratch)?;
                 Ok(true)
             });
             (unit, allocated, verified)
@@ -2248,6 +2258,48 @@ mod tests {
         .unwrap();
         let store = SlotStore::open(backing.clone(), geometry).unwrap();
         (backing, store)
+    }
+
+    #[test]
+    fn a_sparse_slot_scan_reuses_its_probe_buffer_across_holes() {
+        let bytes = 4096 * 512;
+        let geometry = Geometry::compute(512, 512, 512, 520, bytes, bytes).unwrap();
+        let (backing, mut store) = open_store(geometry);
+        store.write_slot(4095, 1, b"ciphertext").unwrap();
+        store.mark_allocated(4095).unwrap();
+
+        let mut scan = SlotScan::default();
+        assert!(store.scan_slot_header(0, &mut scan).unwrap().is_none());
+        assert!(!scan.scratch.is_empty());
+        let buffer = scan.scratch.as_ptr();
+        // A new probe must read the entire area even when it reuses storage.
+        scan.scratch.fill(0xab);
+        for unit in 1..4095 {
+            assert!(store.scan_slot_header(unit, &mut scan).unwrap().is_none());
+            assert_eq!(scan.scratch.as_ptr(), buffer);
+        }
+        assert!(scan.scratch.iter().all(|&byte| byte == 0));
+        assert_eq!(
+            store
+                .scan_slot_header(4095, &mut scan)
+                .unwrap()
+                .unwrap()
+                .unit_index,
+            4095
+        );
+
+        // A damaged unlisted slot remains distinguishable from a hole.
+        backing
+            .open(&layout::shard_data(0), false)
+            .unwrap()
+            .write_at(u64::from(SLOT_HEADER_SIZE), &[1])
+            .unwrap();
+        let mut scan = SlotScan::default();
+        assert!(store.scan_slot_header(1, &mut scan).unwrap().is_none());
+        assert!(matches!(
+            store.scan_slot_header(0, &mut scan),
+            Err(CoreError::Corrupt(_))
+        ));
     }
 
     #[test]

@@ -56,6 +56,7 @@ use maki_format::FormatError;
 use crate::error::CoreError;
 use crate::fp;
 use crate::recovery::RecoveryError;
+use crate::store::SlotScan;
 use crate::volume::{DiscardProbe, Volume, VolumeOptions};
 
 mod admission;
@@ -879,7 +880,7 @@ impl Engine {
                 .cache
                 .as_ref()
                 .filter(|cache| cache.can_hold(unit_size));
-            let mut shard_len = None;
+            let mut scan = SlotScan::default();
             let mut read_holes = false;
             for unit in first..=last {
                 if volume.is_unmaterialized(unit) {
@@ -887,7 +888,7 @@ impl Engine {
                     continue;
                 }
                 if let Some((seq, data)) =
-                    inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
+                    inner.read_unit(&volume, unit, &mut scan, cache, &mut cached)?
                 {
                     // A configured cache may grow while decryption is in flight.
                     if inner.cache.is_some() {
@@ -1022,10 +1023,10 @@ impl Engine {
                     .cache
                     .as_ref()
                     .filter(|cache| cache.can_hold(unit_size));
-                let mut shard_len = None;
+                let mut scan = SlotScan::default();
                 for unit in head.into_iter().chain(tail) {
                     if let Some((_, ct)) =
-                        inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
+                        inner.read_unit(&volume, unit, &mut scan, cache, &mut cached)?
                     {
                         rmw_cts.push(CiphertextUnit {
                             unit_index: unit,
@@ -1120,9 +1121,9 @@ impl Engine {
     /// Shards with no data file and no overlay record in the range hold
     /// only holes, which a trim leaves as they are: they are found under one
     /// volume read guard and skipped without unit locks, admission bytes or
-    /// a journal pass, so a trim of a mostly empty volume takes one step per
-    /// empty shard, not one per unit. When the range ends in such a shard,
-    /// FUA syncs the journal on its own.
+    /// a journal pass. The ordered shard and overlay indexes let a trim
+    /// skip a run of empty shards in one step. When the range ends in such
+    /// a shard, FUA syncs the journal on its own.
     pub async fn trim(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Trim, fua, self.trim_inner(offset, len, fua))
             .await
@@ -1180,27 +1181,21 @@ impl Engine {
     async fn trim_spans(&self, first: u64, end: u64) -> Result<Vec<(u64, u64)>, CoreError> {
         let admission = self.inner.admission.acquire(0).await?;
         let volume = self.inner.read_volume().await?;
-        let per_shard = self.inner.geometry.units_per_shard();
         storage_task(move || {
             let _admission = admission;
             let mut spans: Vec<(u64, u64)> = Vec::new();
-            let mut skipped = false;
-            let mut start = first;
-            while start < end {
-                let stop = (start / per_shard)
-                    .saturating_add(1)
-                    .saturating_mul(per_shard)
-                    .min(end);
-                if volume.is_unmaterialized_span(start, stop) {
-                    skipped = true;
-                } else if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
+            let mut next = first;
+            while let Some((start, stop)) = volume.next_materialized_shard(next, end) {
+                if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
                     span.1 = stop;
                 } else {
                     spans.push((start, stop));
                 }
-                start = stop;
+                next = stop;
             }
-            if skipped {
+            // Merging adjoining shards leaves one full span iff no unit
+            // was skipped. Every skipped gap shares this freshness check.
+            if spans.as_slice() != [(first, end)] {
                 volume.check_freshness()?;
             }
             Ok::<_, CoreError>(spans)
@@ -1312,10 +1307,9 @@ impl Engine {
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
-        let recheck = match batch {
-            JournalBatch::Discards(units) => Self::classify_tombstones(volume, units)?,
-            JournalBatch::Writes(_) => false,
-        };
+        if let JournalBatch::Discards(units) = batch {
+            Self::classify_tombstones(volume, units)?;
+        }
         if !batch.is_empty() {
             match self.admit_journal(volume, batch, ticket, reclaims)? {
                 Admission::Admit => {}
@@ -1346,9 +1340,9 @@ impl Engine {
                 }
             }
             JournalBatch::Discards(units) => {
-                for &(unit, _) in units.iter() {
+                for &(unit, ref class) in units.iter() {
                     self.make_room_for_record(volume, 0)?;
-                    if recheck {
+                    if *class == DiscardProbe::Unreadable {
                         volume.discard_ct(unit, false)?;
                     } else {
                         volume.check_freshness()?;
@@ -1399,8 +1393,8 @@ impl Engine {
     /// already-zero trim hint must not reserve storage or consume journal
     /// capacity. Only a slot that proves the unit unwritten skips it: no
     /// payload is verified, and a damaged unit is retired by its tombstone
-    /// instead of failing the discard with EIO (R5-012). Returns whether a
-    /// kept unit could not be read, so its records re-probe at append.
+    /// instead of failing the discard with EIO (R5-012). Only an unreadable
+    /// unit needs another probe at append.
     ///
     /// Each unit keeps its class in the batch, which lets a later pass of
     /// the same request (after [`Admission::Queue`] or
@@ -1417,28 +1411,26 @@ impl Engine {
     fn classify_tombstones(
         volume: &mut Volume,
         units: &mut Vec<(u64, DiscardProbe)>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(), CoreError> {
         let probing = units
             .iter()
             .any(|(_, class)| *class == DiscardProbe::Unreadable);
         if probing {
             volume.check_freshness()?;
         }
-        // Consecutive holes in this pass share one observed shard length.
+        // Consecutive holes share one observed shard length and probe buffer.
         // A retry under a new volume lock starts with a fresh observation.
-        let mut shard_len = None;
+        let mut scan = SlotScan::default();
         for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
-                *class = volume.reclaim_unwritten(*unit, &mut shard_len)?;
+                *class = volume.reclaim_unwritten(*unit, &mut scan)?;
             }
         }
         units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
         if probing && units.is_empty() {
             volume.check_freshness()?;
         }
-        Ok(units
-            .iter()
-            .any(|(_, class)| *class == DiscardProbe::Unreadable))
+        Ok(())
     }
 
     /// Hot-reconfigure the plaintext read cache (SPEC §20): apply an already
@@ -1538,12 +1530,12 @@ impl EngineInner {
         &self,
         volume: &Volume,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
         cache: Option<&maki_cache::VersionedLruCache>,
         cached: &mut HashMap<u64, Arc<SecretBuffer>>,
     ) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
         let Some(cache) = cache else {
-            return volume.read_ct_if(unit, shard_len, |_| Ok(true));
+            return volume.read_ct_if(unit, scan, |_| Ok(true));
         };
         let mut hit = |seq| {
             if let Some(buf) = cache.get(unit, seq) {
@@ -1555,10 +1547,10 @@ impl EngineInner {
         };
         if self.cache_verify_on_hit {
             return Ok(volume
-                .read_ct_if(unit, shard_len, |_| Ok(true))?
+                .read_ct_if(unit, scan, |_| Ok(true))?
                 .filter(|(seq, _)| !hit(*seq)));
         }
-        volume.read_ct_if(unit, shard_len, |seq| {
+        volume.read_ct_if(unit, scan, |seq| {
             if hit(seq) {
                 return Ok(false);
             }
