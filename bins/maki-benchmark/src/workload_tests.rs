@@ -846,6 +846,7 @@ async fn a_mixed_run_with_concurrent_flushes_verifies_and_accounts_every_request
 }
 
 thread_local! {
+    pub(super) static IO_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SEQUENCERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PATTERN_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1046,17 +1047,20 @@ async fn only_cohorts_that_can_repeat_an_address_allocate_sequencers() {
     let slots = 4;
     // Short cohorts can straddle the end of the working set. No address
     // recurs within the cohort until it exceeds a complete turn.
-    for (every, random, needs_locks) in [
-        (3, false, false),
-        (4, false, false),
-        (5, false, true),
-        (3, true, true),
+    for (every, random, needs_locks, tasks) in [
+        (1, true, false, 0),
+        (1, false, false, 0),
+        (3, false, false, 12),
+        (4, false, false, 12),
+        (5, false, true, 13),
+        (3, true, true, 12),
     ] {
         options.random = random;
         options.flush_every = Some(every);
         let (engine, _) = fixture().await;
         let oracle = Arc::new(Oracle::new(slots, &options).unwrap());
         let mut samples = samples();
+        IO_TASKS.set(0);
         SEQUENCERS.set(0);
         phase(
             &engine,
@@ -1069,6 +1073,8 @@ async fn only_cohorts_that_can_repeat_an_address_allocate_sequencers() {
         )
         .await
         .unwrap();
+        // A last cohort of one runs inline even after parallel cohorts.
+        assert_eq!(IO_TASKS.get(), tasks);
         assert_eq!(SEQUENCERS.get() > 0, needs_locks);
         assert_eq!(samples.writes.report().samples, options.ops);
         assert_eq!(

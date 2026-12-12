@@ -498,11 +498,13 @@ async fn phase(
         let mut jobs = JoinSet::new();
         // Only addresses with an outstanding job/result need a sequencer.
         // The map therefore contains at most `concurrency` entries.
-        // One caller runs inline. With several callers, a sequential
+        // A single operation runs inline even if the requested concurrency
+        // is higher. With several callers, a sequential
         // cohort of at most `slots` operations visits each address at
         // most once, even when index % slots wraps back to zero.
+        let parallel = options.concurrency > 1 && end - first > 1;
         let mut sequencers =
-            (options.concurrency > 1 && (options.random || end - first > slots)).then(HashMap::new);
+            (parallel && (options.random || end - first > slots)).then(HashMap::new);
         let mut next = first;
         let mut failure = None;
         // A cohort's own FLUSHes end before its drained FLUSH below begins,
@@ -549,7 +551,9 @@ async fn phase(
                         .run(&engine, &oracle, &pending, flush_requests.as_deref())
                         .await
                 };
-                if options.concurrency > 1 {
+                if parallel {
+                    #[cfg(test)]
+                    tests::IO_TASKS.with(|n| n.set(n.get() + 1));
                     jobs.spawn(operation);
                     continue;
                 }

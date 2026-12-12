@@ -113,12 +113,7 @@ impl AttachConfig {
     ) -> Result<AttachRequest, ConfigError> {
         check_volume_name(volume)?;
         let request = self.into_existing_request(volume, overrides, require_uuid)?;
-        // The canonical absolute path check also accepts the filesystem root.
-        if request.nbd_socket == "/" {
-            return Err(ConfigError::Invalid(
-                "nbd_socket must end with a socket filename".into(),
-            ));
-        }
+        check_new_socket("nbd_socket", &request.nbd_socket)?;
         // These paths describe the Linux host even when rendering a plan elsewhere.
         if path_at_or_below(&request.mountpoint, &request.nbd_socket) {
             return Err(ConfigError::Invalid(
@@ -197,22 +192,12 @@ impl AttachConfig {
         .into_iter()
         .chain(explicit)
         {
-            let overlaps =
-                |path: &str| path_at_or_below(path, device) || path_at_or_below(device, path);
-            if overlaps(&request.mountpoint) {
+            if paths_overlap(&request.mountpoint, device) {
                 return Err(ConfigError::Invalid(format!(
                     "mountpoint conflicts with the {kind} device path"
                 )));
             }
-            // A socket directory can alias /dev before the device exists.
-            if overlaps(&request.nbd_socket)
-                || socket.starts_with(device)
-                || std::path::Path::new(device).starts_with(&socket)
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "nbd_socket conflicts with the {kind} device path"
-                )));
-            }
+            check_socket_device("nbd_socket", &request.nbd_socket, &socket, kind, device)?;
         }
         // LVM reserves these names and fragments for its internal LVs.
         if lv.starts_with("snapshot")
@@ -330,6 +315,40 @@ pub(crate) fn check_vg_device(vg_name: &str, nbd_device: &str) -> Result<(), Con
 fn path_at_or_below(path: &str, ancestor: &str) -> bool {
     path.strip_prefix(ancestor)
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+fn paths_overlap(first: &str, second: &str) -> bool {
+    path_at_or_below(first, second) || path_at_or_below(second, first)
+}
+
+// A socket directory can alias /dev before the device exists. Neither
+// filename may be a directory needed to reach the other.
+fn check_socket_device(
+    name: &str,
+    socket: &str,
+    resolved: &std::path::Path,
+    kind: &str,
+    device: &str,
+) -> Result<(), ConfigError> {
+    if paths_overlap(socket, device)
+        || resolved.starts_with(device)
+        || std::path::Path::new(device).starts_with(resolved)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} conflicts with the {kind} device path"
+        )));
+    }
+    Ok(())
+}
+
+/// Provisioning has no attachment configuration, but its socket and
+/// explicit NBD device must still be usable together.
+pub fn check_raw_connection_socket(socket: &str, device: &str) -> Result<(), ConfigError> {
+    check_socket_path("--socket", socket)?;
+    check_new_socket("--socket", socket)?;
+    let resolved = resolve_path(std::path::Path::new(socket), |_| {})
+        .map_err(|e| ConfigError::Invalid(format!("cannot resolve --socket: {e}")))?;
+    check_socket_device("--socket", socket, &resolved, "NBD", device)
 }
 
 /// Follow the components needed to reach a host path, including intermediate
@@ -510,6 +529,27 @@ fn check_mountpoint_path(mountpoint: &str) -> Result<(), ConfigError> {
                     "cannot resolve mountpoint: {e}"
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+// A plan may precede provisioning or lack permission to inspect the socket.
+// An existing non-socket cannot serve a new connection. An older attachment
+// must remain detachable even after something else took the socket's place.
+fn check_new_socket(name: &str, value: &str) -> Result<(), ConfigError> {
+    if value == "/" {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must end with a socket filename"
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata(value).is_ok_and(|entry| !entry.file_type().is_socket()) {
+            return Err(ConfigError::Invalid(format!(
+                "{name} names an existing entry that is not a Unix socket"
+            )));
         }
     }
     Ok(())

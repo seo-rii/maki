@@ -12,7 +12,7 @@
 // which replaces the exit status with 101.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -60,15 +60,6 @@ fn print_plan(text: &str) -> Result<(), String> {
     print_stdout(text).map_err(|error| format!("writing the plan failed: {error}"))
 }
 
-fn flag_value<'a>(args: &'a [OsString], name: &str) -> Option<&'a OsStr> {
-    let index = args.iter().position(|argument| argument == name)?;
-    args.get(index + 1).map(OsString::as_os_str)
-}
-
-fn flag(args: &[OsString], name: &str) -> Option<String> {
-    flag_value(args, name)?.to_str().map(str::to_owned)
-}
-
 /// The target of `grow --size-bytes`: plain decimal digits only.
 /// `u64::from_str` accepts a leading `+`, which turned an intended relative
 /// "+N" into an absolute target that an existing larger LV already met
@@ -83,10 +74,24 @@ fn size_bytes(value: &str) -> Result<u64, String> {
         })
 }
 
-/// Validate the complete command before reading configuration or printing a
+struct VolumeCommand<'a> {
+    verb: &'a str,
+    volume: &'a str,
+    config: Option<&'a Path>,
+    plan: PlanOptions,
+}
+
+#[derive(Default)]
+struct PlanOptions {
+    overrides: AttachOverrides,
+    target_bytes: Option<u64>,
+    plan_only: bool,
+}
+
+/// Parse the complete command before reading configuration or printing a
 /// plan. Missing values, duplicates and flags belonging to another verb are
 /// usage errors; an omitted flag alone may select a default.
-fn validate_arguments(args: &[OsString]) -> Result<(), String> {
+fn parse_arguments(args: &[OsString]) -> Result<VolumeCommand<'_>, String> {
     let verb = args
         .first()
         .ok_or("missing command")?
@@ -98,6 +103,10 @@ fn validate_arguments(args: &[OsString]) -> Result<(), String> {
     ) {
         return Err(format!("unknown command {verb:?}"));
     }
+    let mut volume = None;
+    let mut config = None;
+    let mut plan = PlanOptions::default();
+    let allow_overrides = !matches!(verb, "verify" | "recover-failed-start");
     let mut seen = std::collections::HashSet::new();
     let mut arguments = args.iter().skip(1);
     while let Some(argument) = arguments.next() {
@@ -105,13 +114,49 @@ fn validate_arguments(args: &[OsString]) -> Result<(), String> {
         if !seen.insert(argument) {
             return Err(format!("duplicate option {argument}"));
         }
-        let takes_value = match argument {
-            "--volume" => true,
-            "--config" if verb != "recover-failed-start" => true,
-            "--plan" => false,
-            "--init-sentinel" if verb == "attach" => false,
-            "--fs-uuid" if matches!(verb, "attach" | "grow") => true,
-            "--size-bytes" if verb == "grow" => true,
+        let mut next_value = || {
+            arguments
+                .next()
+                .filter(|value| !value.as_encoded_bytes().starts_with(b"-"))
+                .ok_or_else(|| format!("missing value for {argument}"))
+        };
+        let mut text = || -> Result<&str, String> {
+            let value = next_value()?
+                .to_str()
+                .ok_or("option value must be valid UTF-8")?;
+            config::check_argument(argument, value).map_err(|error| error.to_string())?;
+            Ok(value)
+        };
+        let overrides = &mut plan.overrides;
+        match argument {
+            "--volume" => {
+                // The name selects the configuration, attachment state and
+                // units. Refuse malformed names before reading any of them.
+                let value = text()?;
+                if matches!(verb, "attach" | "verify") {
+                    config::check_volume_name(value)
+                } else {
+                    config::check_instance_name(value)
+                }
+                .map_err(|error| error.to_string())?;
+                volume = Some(value);
+            }
+            "--config" if verb != "recover-failed-start" => {
+                // Only syntax is checked through this display view. The filesystem
+                // receives the original OS pathname, including non-Unicode bytes.
+                let value = next_value()?;
+                config::check_argument(argument, &value.to_string_lossy())
+                    .map_err(|error| error.to_string())?;
+                config = Some(Path::new(value));
+            }
+            "--plan" => plan.plan_only = true,
+            "--init-sentinel" if verb == "attach" => overrides.init_sentinel = true,
+            "--fs-uuid" if matches!(verb, "attach" | "grow") => {
+                overrides.fs_uuid = Some(text()?.into())
+            }
+            // Validate syntax before reading configuration. LVM alignment
+            // and the export limit are checked when planning the growth.
+            "--size-bytes" if verb == "grow" => plan.target_bytes = Some(size_bytes(text()?)?),
             // The former relative option is refused with its reason: a retry
             // after a partial failure could not tell whether its increase
             // had already been applied.
@@ -120,52 +165,25 @@ fn validate_arguments(args: &[OsString]) -> Result<(), String> {
                             absolute desired LV size and reuse it on retry"
                     .into());
             }
-            "--nbd-device" | "--vg" | "--lv" | "--mountpoint" | "--socket" | "--uuid"
-                if !matches!(verb, "verify" | "recover-failed-start") =>
-            {
-                true
-            }
+            "--nbd-device" if allow_overrides => overrides.nbd_device = Some(text()?.into()),
+            "--vg" if allow_overrides => overrides.vg_name = Some(text()?.into()),
+            "--lv" if allow_overrides => overrides.lv_name = Some(text()?.into()),
+            "--mountpoint" if allow_overrides => overrides.mountpoint = Some(text()?.into()),
+            "--socket" if allow_overrides => overrides.nbd_socket = Some(text()?.into()),
+            "--uuid" if allow_overrides => overrides.volume_uuid = Some(text()?.into()),
             _ => return Err(format!("unsupported argument {argument:?} for {verb}")),
-        };
-        if takes_value {
-            let value = arguments
-                .next()
-                .filter(|value| !value.as_encoded_bytes().starts_with(b"-"))
-                .ok_or_else(|| format!("missing value for {argument}"))?;
-            if argument == "--config" {
-                // Only syntax is checked through this display view. The filesystem
-                // receives the original OS pathname, including non-Unicode bytes.
-                config::check_argument(argument, &value.to_string_lossy())
-                    .map_err(|error| error.to_string())?;
-            } else {
-                let value = value.to_str().ok_or("option value must be valid UTF-8")?;
-                config::check_argument(argument, value)
-                    .and_then(|()| match argument {
-                        // The name selects the configuration, the attachment
-                        // state and the units: a malformed one is misuse, refused
-                        // before any of them is read.
-                        "--volume" if matches!(verb, "attach" | "verify") => {
-                            config::check_volume_name(value)
-                        }
-                        "--volume" => config::check_instance_name(value),
-                        _ => Ok(()),
-                    })
-                    .map_err(|error| error.to_string())?;
-                // Its syntax is misuse too, refused before any configuration
-                // is read; the alignment LVM requires is checked with the plan.
-                if argument == "--size-bytes" {
-                    size_bytes(value)?;
-                }
-            }
         }
     }
-    if !seen.contains("--volume") {
-        return Err("missing --volume".into());
-    }
-    if verb == "grow" && !seen.contains("--size-bytes") {
+    let volume = volume.ok_or("missing --volume")?;
+    if verb == "grow" && plan.target_bytes.is_none() {
         return Err("missing --size-bytes".into());
     }
-    Ok(())
+    Ok(VolumeCommand {
+        verb,
+        volume,
+        config,
+        plan,
+    })
 }
 
 /// What `nbd-connect` and `nbd-disconnect` act on.
@@ -234,12 +252,7 @@ fn raw_connection(args: &[OsString], connect: bool) -> Result<RawConnection, Ref
     }
     config::check_raw_identifier(&identifier).map_err(invalid)?;
     if let Some(socket) = &socket {
-        config::check_socket_path("--socket", socket).map_err(invalid)?;
-        if socket == "/" {
-            return Err(Refusal::Invalid(
-                "--socket must end with a socket filename".into(),
-            ));
-        }
+        config::check_raw_connection_socket(socket, &device).map_err(invalid)?;
     }
     let block_size = match values.remove("--block-size") {
         None => 4096,
@@ -413,26 +426,20 @@ enum Refusal {
 }
 
 /// The request and plan of `attach`, `detach`, `recover`, `cleanup` or `grow`
-/// for `volume`: `config` with the command-line overrides in `args` applied.
+/// for `volume`: `config` with the parsed command-line overrides applied.
 /// The failed-start hook rolls back with the plan of `cleanup --volume
 /// <volume>`, which has no overrides.
 fn verb_plan(
     verb: &str,
     volume: &str,
     config: AttachConfig,
-    args: &[OsString],
-    plan_only: bool,
+    options: PlanOptions,
 ) -> Result<(AttachRequest, Plan), Refusal> {
-    let overrides = AttachOverrides {
-        nbd_device: flag(args, "--nbd-device"),
-        nbd_socket: flag(args, "--socket"),
-        vg_name: flag(args, "--vg"),
-        lv_name: flag(args, "--lv"),
-        mountpoint: flag(args, "--mountpoint"),
-        volume_uuid: flag(args, "--uuid"),
-        fs_uuid: flag(args, "--fs-uuid"),
-        init_sentinel: args.iter().any(|a| a == "--init-sentinel"),
-    };
+    let PlanOptions {
+        overrides,
+        target_bytes,
+        plan_only,
+    } = options;
     let require_uuid = verb == "attach" && !plan_only;
     let request = if verb == "attach" {
         config.into_request(volume, overrides, require_uuid)
@@ -445,8 +452,8 @@ fn verb_plan(
         "attach" => plan_attach(&request),
         "detach" | "recover" | "cleanup" => plan_detach(&request),
         "grow" => {
-            let target = size_bytes(&flag(args, "--size-bytes").unwrap_or_default())
-                .map_err(Refusal::Invalid)?;
+            let target =
+                target_bytes.ok_or_else(|| Refusal::Usage("missing --size-bytes".into()))?;
             if target > i64::MAX as u64 {
                 return Err(Refusal::Invalid(format!(
                     "--size-bytes {target} exceeds the signed 64-bit NBD export limit"
@@ -512,17 +519,19 @@ fn main() -> ExitCode {
     {
         return raw_nbd(verb, &args[1..]);
     }
-    if let Err(error) = validate_arguments(&args) {
-        diagnostic!("error: {error}");
-        return usage();
-    }
-    let Some(verb) = args.first().and_then(|verb| verb.to_str()) else {
-        return usage();
+    let VolumeCommand {
+        verb,
+        volume,
+        config: explicit_config,
+        plan: options,
+    } = match parse_arguments(&args) {
+        Ok(command) => command,
+        Err(error) => {
+            diagnostic!("error: {error}");
+            return usage();
+        }
     };
-    let Some(volume) = flag(&args, "--volume") else {
-        return usage();
-    };
-    let plan_only = args.iter().any(|a| a == "--plan");
+    let plan_only = options.plan_only;
 
     if verb == "recover-failed-start" {
         // Without Linux there is no systemd to run the hook and nothing it
@@ -531,7 +540,7 @@ fn main() -> ExitCode {
             diagnostic!("failed-start recovery requires Linux");
             return ExitCode::from(3);
         }
-        return match failed_start::run(&volume, plan_only) {
+        return match failed_start::run(volume, plan_only) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 diagnostic!("error: {error}");
@@ -540,15 +549,10 @@ fn main() -> ExitCode {
         };
     }
 
-    let explicit_config = flag_value(&args, "--config").map(Path::new);
     let config_path = explicit_config
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(config::default_path(&volume)));
+        .unwrap_or_else(|| PathBuf::from(config::default_path(volume)));
     if verb == "verify" {
-        if let Err(error) = config::check_volume_name(&volume) {
-            diagnostic!("error: {error}");
-            return ExitCode::from(2);
-        }
         // Workload gates use only the root-controlled config. An argument
         // cannot replace its filesystem pin or any stored attachment identity.
         if let Err(error) = config::check_abs_path("config", &config_path.to_string_lossy()) {
@@ -573,7 +577,7 @@ fn main() -> ExitCode {
         }
         #[cfg(target_os = "linux")]
         {
-            return match maki_privileged::exec::verify(&volume, &config_path) {
+            return match maki_privileged::exec::verify(volume, &config_path) {
                 Ok(()) => {
                     // The gate's answer is the exit status: a confirmation
                     // that cannot be written does not withdraw it.
@@ -606,13 +610,8 @@ fn main() -> ExitCode {
         }
     };
     let used_config_file = attach_config.is_some();
-    let (request, plan) = match verb_plan(
-        verb,
-        &volume,
-        attach_config.unwrap_or_default(),
-        &args,
-        plan_only,
-    ) {
+    let (request, plan) = match verb_plan(verb, volume, attach_config.unwrap_or_default(), options)
+    {
         Ok(planned) => planned,
         Err(Refusal::Usage(reason)) => {
             diagnostic!("error: {reason}");
@@ -713,6 +712,39 @@ fn main() -> ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::attach_config;
+
+    #[test]
+    fn parsed_options_keep_the_os_config_path_and_typed_growth_target() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args = [
+            "grow",
+            "--config",
+            "",
+            "--size-bytes",
+            "0004096",
+            "--volume",
+            "pg",
+            "--plan",
+            "--socket",
+            "/run/pg.sock",
+            "--vg",
+            "custom",
+        ]
+        .map(OsString::from);
+        args[2] = OsString::from_vec(b"/etc/maki/pg-\xff.toml".to_vec());
+        let parsed = super::parse_arguments(&args).unwrap();
+        assert_eq!(parsed.config, Some(std::path::Path::new(&args[2])));
+        assert_eq!(parsed.volume, "pg");
+        assert!(parsed.plan.plan_only);
+        assert_eq!(parsed.plan.target_bytes, Some(4096));
+        assert_eq!(
+            parsed.plan.overrides.nbd_socket.as_deref(),
+            Some("/run/pg.sock")
+        );
+        assert_eq!(parsed.plan.overrides.vg_name.as_deref(), Some("custom"));
+    }
 
     const CONFIG: &str =
         "volume_uuid = \"0f7c2b1a-3d4e-4f5a-8b6c-7d8e9f0a1b2c\"\nvg_name = \"vg_custom\"\n";
