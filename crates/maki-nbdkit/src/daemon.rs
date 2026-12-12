@@ -1522,16 +1522,29 @@ async fn dispatch_endpoint_set(
     // daemon started. Configuration validation makes the names unique.
     flagged.sort_by_key(|(name, _, _)| configured.iter().position(|each| each == name));
 
-    // Snapshot the canary for later endpoint revalidation without blocking
-    // the async dispatcher; cancellation retains the recovered volume lock.
-    let reading = volume.clone();
-    let canary = tokio::task::spawn_blocking(move || {
-        maki_format::canary::key_canary_store(&reading.superblock().geometry)
-            .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
-    })
-    .await
-    .map_err(|e| DaemonError::Internal(format!("canary storage worker failed: {e}")))??;
-    let validator = endpoint_validator(context, canary, unit, prefix_bytes);
+    // Successful probes already published the durable record. If a lone
+    // probe was deferred, keep any pre-existing canary for validation
+    // during startup. Once the engine establishes or restores one, always
+    // use its publication, even for a dispatcher built before it existed.
+    let current = volume.durable_canary_reader();
+    let fallback = if current().is_none() {
+        let reading = volume.clone();
+        tokio::task::spawn_blocking(move || {
+            maki_format::canary::key_canary_store(&reading.superblock().geometry)
+                .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
+        })
+        .await
+        .map_err(|e| DaemonError::Internal(format!("canary storage worker failed: {e}")))??
+        .map(Arc::new)
+    } else {
+        None
+    };
+    let validator = endpoint_validator(
+        context,
+        move || current().or_else(|| fallback.clone()),
+        unit,
+        prefix_bytes,
+    );
     Ok(Arc::new(
         EndpointSet::with_quarantine(flagged, Some(validator), dispatch, clock)
             .with_plaintext_size(config.provider_plaintext_size()?),
@@ -1636,7 +1649,7 @@ fn classify_probe_outcomes(
 /// that fails, fails every encrypt the volume serves as well.
 fn endpoint_validator(
     context: maki_crypto::CryptoContext,
-    canary: Option<maki_format::canary::KeyCanary>,
+    canary: impl Fn() -> Option<Arc<maki_format::canary::KeyCanary>> + Send + Sync + 'static,
     unit: usize,
     prefix_bytes: u32,
 ) -> maki_crypto::endpoint::EndpointValidator {
@@ -1646,7 +1659,7 @@ fn endpoint_validator(
 
     Arc::new(move |reference, candidate, _request_context| {
         let context = context.clone();
-        let canary = canary.clone();
+        let canary = canary();
         Box::pin(async move {
             let candidate = apply_random_prefix(
                 candidate,
