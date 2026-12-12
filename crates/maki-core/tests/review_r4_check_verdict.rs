@@ -360,3 +360,76 @@ fn recoverable_slots_beyond_the_listing_cap_are_counted_as_warnings() {
     );
     assert_eq!(verdict(&report), "unrecoverable");
 }
+
+#[test]
+fn trim_replay_requires_an_existing_shard_or_a_write_that_creates_it() {
+    use maki_format::ab::AbStore;
+    use maki_format::canary::{key_canary_store, KeyCanary, CANARY_UNIT_INDEX};
+    use maki_format::catalog::ShardCatalog;
+
+    // A write following the discard in the same replay batch can create
+    // the shard. An oversized record starts a new batch and comes too late.
+    for (checkpoint, rewrite, can_replay) in [
+        (true, None, false),
+        (false, None, true),
+        (true, Some(CT_LEN), true),
+        (true, Some(1 << 20), false),
+    ] {
+        let backing = Arc::new(CrashableBacking::new());
+        let mut block = superblock();
+        block.geometry = Geometry::compute(512, UNIT, 512, 1 << 20, 512, 512).unwrap();
+        init::create_volume_with_discard(backing.as_ref(), block.clone()).unwrap();
+        key_canary_store(&block.geometry)
+            .store(
+                backing.as_ref(),
+                &mut KeyCanary {
+                    generation: 0,
+                    volume_uuid: block.volume_uuid,
+                    unit_index: CANARY_UNIT_INDEX,
+                    ciphertext: ct(7),
+                },
+            )
+            .unwrap();
+        let mut volume = recover(&backing);
+        volume.write_ct(0, &ct(1), true).unwrap();
+        if checkpoint {
+            volume.checkpoint().unwrap();
+            drop(volume);
+            volume = recover(&backing);
+            volume.checkpoint().unwrap();
+        }
+        volume.discard_ct(0, true).unwrap();
+        if let Some(len) = rewrite {
+            volume.write_ct(0, &vec![3; len], true).unwrap();
+        }
+        drop(volume);
+
+        // An inconsistent restore brought just the shard directory and catalog
+        // back to their pristine state, retaining the checkpoint and journal.
+        for name in backing.list(layout::DATA_DIR).unwrap() {
+            backing
+                .remove(&format!("{}/{name}", layout::DATA_DIR))
+                .unwrap();
+        }
+        AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B)
+            .store(backing.as_ref(), &mut ShardCatalog::new())
+            .unwrap();
+        let report = deep(&backing);
+        assert!(!backing.exists(&layout::shard_data(0)).unwrap());
+        if !can_replay {
+            assert_eq!(verdict(&report), "unrecoverable", "{report:?}");
+            let missing = "discard unit 0 has no existing shard";
+            assert!(joined(&report.errors).contains(missing));
+            let error = Volume::recover(backing, VolumeOptions::default())
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains(missing), "{error}");
+        } else {
+            assert_eq!(verdict(&report), "clean", "{report:?}");
+            assert_eq!(
+                recover(&backing).read_ct(0).unwrap(),
+                rewrite.map(|len| (3, vec![3; len]))
+            );
+        }
+    }
+}

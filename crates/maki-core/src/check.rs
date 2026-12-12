@@ -177,10 +177,8 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     // replay payloads: this report needs counts, repair decisions and the
     // set of units a replay would rewrite.
     let store = SlotStore::open_from_superblock(backing.clone(), &envelope, &|| {});
-    let mut replay_units = std::collections::BTreeSet::new();
-    let mut replay_written = std::collections::BTreeSet::new();
+    let mut latest = std::collections::BTreeMap::new();
     let mut journal_durable = None;
-    let mut journal_ok = false;
     match summarize_journal(
         &backing,
         &envelope,
@@ -221,10 +219,8 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                     report.info.push(repair);
                 }
             }
-            replay_units = scan.replay_units;
-            replay_written = scan.replay_written;
+            latest = scan.latest;
             journal_durable = Some(scan.durable_sequence);
-            journal_ok = true;
         }
         Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => report.errors.push(format!("journal: {e}")),
@@ -264,7 +260,8 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                 } else {
                     probed += 1;
                 }
-                if !replay_units.contains(&unit) && matches!(read, Ok(true)) {
+                let replayed = latest.contains_key(&unit);
+                if !replayed && matches!(read, Ok(true)) {
                     stored_ciphertext = true;
                 }
                 if let Err(e) = read {
@@ -275,7 +272,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                         CoreError::Io(error) => return Err(CoreError::Io(error)),
                         error => error,
                     };
-                    if journal_ok && replay_units.contains(&unit) {
+                    if replayed {
                         recoverable += 1;
                         if recoverable as usize <= MAX_SLOT_ERRORS {
                             report.warnings.push(format!(
@@ -345,7 +342,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         let history = journal_durable
             .zip(shard_count)
             .map(|(durable, shards)| checkpoint_sequence > 0 || durable > 0 || shards > 0);
-        let ciphertext = stored_ciphertext || !replay_written.is_empty();
+        let ciphertext = stored_ciphertext || latest.values().any(|&written| written);
         match history {
             Some(false) => report.warnings.push(format!(
                 "{what} (the volume holds no data; the next attach binds a new canary)"
