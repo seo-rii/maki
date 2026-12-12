@@ -116,9 +116,29 @@ struct AdapterState {
     engine: Engine,
     /// (minimum, preferred, maximum) I/O sizes advertised to NBD.
     block_sizes: (u32, u32, u32),
+    #[cfg(unix)]
+    nbd_socket: Option<String>,
+    crypto_stats: Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
+    endpoints: Option<Arc<maki_crypto::endpoint::EndpointSet>>,
 }
 
 impl AdapterState {
+    // Socket and in-process observers share the engine's provider handles
+    // and the gate that stops NBD admission on drain.
+    fn control_backend(
+        &self,
+        admission: &Arc<crate::drain::DrainGate>,
+        volume_name: impl Into<String>,
+    ) -> crate::control::EngineControlBackend {
+        let backend = crate::control::EngineControlBackend::new(self.engine.clone(), volume_name)
+            .with_admission(admission.clone())
+            .with_crypto_stats(self.crypto_stats.clone())
+            .with_endpoints(self.endpoints.clone());
+        #[cfg(unix)]
+        let backend = backend.with_nbd_socket(self.nbd_socket.clone());
+        backend
+    }
+
     /// The advertised maximum request size: requests above it are served
     /// in chunks of at most this many bytes.
     fn maximum(&self) -> usize {
@@ -143,20 +163,10 @@ struct ControlServer {
 fn start_control_server(
     runtime: &tokio::runtime::Runtime,
     config: &maki_format::config::VolumeConfig,
-    engine: &Engine,
-    admission: &Arc<crate::drain::DrainGate>,
-    nbd_socket: Option<String>,
-    crypto_stats: Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
-    endpoints: Option<Arc<maki_crypto::endpoint::EndpointSet>>,
+    backend: crate::control::EngineControlBackend,
 ) -> Result<ControlServer, AdapterError> {
     let socket = daemon::control_socket_path(config);
-    let backend: Arc<dyn maki_control::server::ControlBackend> = Arc::new(
-        crate::control::EngineControlBackend::new(engine.clone(), config.volume.name.clone())
-            .with_admission(admission.clone())
-            .with_nbd_socket(nbd_socket)
-            .with_crypto_stats(crypto_stats)
-            .with_endpoints(endpoints),
-    );
+    let backend = Arc::new(backend);
     let group = config.control.group.clone();
     let listener = runtime
         .block_on(async {
@@ -206,6 +216,10 @@ impl NbdAdapter {
             state: parking_lot::RwLock::new(Some(Arc::new(AdapterState {
                 engine,
                 block_sizes,
+                #[cfg(unix)]
+                nbd_socket: None,
+                crypto_stats: None,
+                endpoints: None,
             }))),
             #[cfg(unix)]
             control: parking_lot::Mutex::new(None),
@@ -267,7 +281,7 @@ impl NbdAdapter {
             ))
             .map_err(|e| AdapterError::new(EIO, e.to_string()))?;
         #[cfg(not(unix))]
-        let _ = (&crypto_stats, &endpoints, &nbd_socket); // only the Unix control socket reports them
+        let _ = nbd_socket;
 
         // Configuration validates the admission cost at nbd.minimum_io,
         // which may align requests more strictly than the device block size.
@@ -278,25 +292,26 @@ impl NbdAdapter {
         );
 
         let admission = Arc::new(crate::drain::DrainGate::default());
+        let state = Arc::new(AdapterState {
+            engine,
+            block_sizes,
+            #[cfg(unix)]
+            nbd_socket,
+            crypto_stats,
+            endpoints,
+        });
         #[cfg(unix)]
         let control = Some(start_control_server(
             &runtime,
             &config,
-            &engine,
-            &admission,
-            nbd_socket,
-            crypto_stats,
-            endpoints,
+            state.control_backend(&admission, config.volume.name.clone()),
         )?);
 
         Ok(Self {
             runtime,
             admission,
             shutdown: parking_lot::Mutex::new(()),
-            state: parking_lot::RwLock::new(Some(Arc::new(AdapterState {
-                engine,
-                block_sizes,
-            }))),
+            state: parking_lot::RwLock::new(Some(state)),
             #[cfg(unix)]
             control: parking_lot::Mutex::new(control),
         })
@@ -313,10 +328,7 @@ impl NbdAdapter {
         volume_name: impl Into<String>,
     ) -> Option<crate::control::EngineControlBackend> {
         let state = self.state.read().clone()?;
-        Some(
-            crate::control::EngineControlBackend::new(state.engine.clone(), volume_name)
-                .with_admission(self.admission.clone()),
-        )
+        Some(state.control_backend(&self.admission, volume_name))
     }
 
     /// Path of the served control socket, if one is running.
