@@ -346,14 +346,14 @@ fn borrowed_batch_preserves_mapping_error_order_for_empty_and_nonempty_items() {
 
 #[test]
 fn http_request_length_counting_rejects_overflow_before_advancing() {
-    for initial in [usize::MAX - 1, isize::MAX as usize] {
-        let mut counter = request::LengthCounter { bytes: initial };
-        assert!(counter.write_all(&[1, 2]).is_err());
-        assert_eq!(counter.bytes, initial);
-    }
-    let mut counter = request::LengthCounter { bytes: 0 };
+    let mut counter = maki_crypto::remote::RequestLength::new(usize::MAX);
     counter.write_all(&[1, 2, 3]).unwrap();
-    assert_eq!(counter.bytes, 3);
+    assert_eq!(counter.bytes(), 3);
+    assert!(counter.add_bytes(usize::MAX).is_err());
+    assert_eq!(counter.bytes(), 3);
+    counter.add_bytes(isize::MAX as usize - 3).unwrap();
+    assert!(counter.write_all(&[1, 2]).is_err());
+    assert_eq!(counter.bytes(), isize::MAX as usize);
 }
 
 #[test]

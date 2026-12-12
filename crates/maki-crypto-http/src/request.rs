@@ -4,10 +4,10 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Write};
 
 use base64::display::Base64Display;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use maki_crypto::remote::{FixedRequestWriter, RequestLength};
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -256,28 +256,8 @@ pub(super) fn encode_batch(
     encode(&root)
 }
 
-pub(super) struct LengthCounter {
-    pub(super) bytes: usize,
-}
-
-impl Write for LengthCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let next = self
-            .bytes
-            .checked_add(bytes.len())
-            .filter(|length| *length <= isize::MAX as usize)
-            .ok_or_else(|| io::Error::other("serialized request size overflow"))?;
-        self.bytes = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn encode(value: &MappedValue<'_>) -> Result<SecretBuffer, CryptoError> {
-    let mut counter = LengthCounter { bytes: 0 };
+    let mut counter = RequestLength::new(usize::MAX);
     let payload_bytes = Cell::new(0);
     let envelope = Wire {
         value,
@@ -285,21 +265,15 @@ fn encode(value: &MappedValue<'_>) -> Result<SecretBuffer, CryptoError> {
     };
     serde_json::to_writer(&mut counter, &envelope)
         .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-    let length = counter
-        .bytes
-        .checked_add(payload_bytes.get())
-        .filter(|size| *size <= isize::MAX as usize)
-        .ok_or_else(|| {
-            CryptoError::NonRetryableRequest(
-                "request encode failed: serialized request size overflow".into(),
-            )
-        })?;
+    counter
+        .add_bytes(payload_bytes.get())
+        .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
     serialize_fixed(
         &Wire {
             value,
             payload_bytes: None,
         },
-        length,
+        counter.bytes(),
     )
 }
 
@@ -307,33 +281,12 @@ pub(super) fn serialize_fixed(
     value: &impl Serialize,
     length: usize,
 ) -> Result<SecretBuffer, CryptoError> {
-    struct GuardedWriter<'a>(&'a mut SecretBuffer);
-    impl Write for GuardedWriter<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
-                .try_extend_from_slice(bytes)
-                .map_err(|_| io::Error::other("serialized request size changed"))?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    // Guard the final allocation before the first encoded byte is written;
-    // fixed capacity prevents growth from abandoning a plaintext allocation.
-    let mut encoded = SecretBuffer::with_capacity(length).map_err(|_| {
-        CryptoError::NonRetryableRequest(format!(
-            "serialized request of {length} bytes cannot be allocated"
-        ))
-    })?;
-    serde_json::to_writer(GuardedWriter(&mut encoded), value)
+    let mut writer = FixedRequestWriter::new(length)?;
+    serde_json::to_writer(&mut writer, value)
         .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
-    if encoded.len() != length {
-        return Err(CryptoError::NonRetryableRequest(
+    writer.finish().ok_or_else(|| {
+        CryptoError::NonRetryableRequest(
             "request encode failed: serialized request size changed".into(),
-        ));
-    }
-    Ok(encoded)
+        )
+    })
 }
