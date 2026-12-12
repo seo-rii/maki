@@ -145,16 +145,27 @@ impl KvRequest {
     }
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
+fn remaining(deadline: Instant, now: Instant) -> io::Result<Duration> {
     deadline
-        .checked_duration_since(Instant::now())
+        .checked_duration_since(now)
         .filter(|d| !d.is_zero())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "etcd operation deadline expired"))
 }
 
-/// How long a compare-and-put waits for its answer, out of the `left` of
-/// the operation's deadline, with `attempts_left` attempts (this one
-/// included) still allowed.
+/// Reserve a share of the operation's remaining time, including preparing
+/// the request. Only convert back to a relative timeout just before send.
+fn attempt_deadline(start: Instant, deadline: Instant, shares: usize) -> io::Result<Instant> {
+    let budget = remaining(deadline, start)? / shares as u32;
+    if budget.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "etcd RPC budget exhausted",
+        ));
+    }
+    Ok(start + budget)
+}
+
+/// How many shares to divide the remaining time into before a compare-and-put.
 ///
 /// The range just read answered on the same endpoint, so the transaction is
 /// given half of what is left and the other half is kept for resolving an
@@ -163,8 +174,8 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 /// commit that was merely slow, such as one behind a WAL fsync stall, and
 /// proposed it again on another endpoint up to 2n+2 times. The last attempt
 /// has nothing left to keep time for and waits for all of it.
-fn transaction_budget(left: Duration, attempts_left: usize) -> Duration {
-    left / attempts_left.clamp(1, 2) as u32
+fn transaction_shares(attempts_left: usize) -> usize {
+    attempts_left.clamp(1, 2)
 }
 
 /// Whether a request that failed on one endpoint is asked of the next: every
@@ -313,12 +324,7 @@ impl EtcdStore {
             "failure":[{"request_range":{"key":store.key,"serializable":false}}]
         });
         // The preceding Range authenticated the cluster on this exact endpoint.
-        let response = store.post(
-            endpoint,
-            KvRequest::Transaction,
-            &body,
-            remaining(deadline)?,
-        )?;
+        let response = store.post(endpoint, KvRequest::Transaction, &body, deadline)?;
         created(&response, &store.key, &store.identity)?;
         Ok((store, state.record().clone()))
     }
@@ -391,8 +397,12 @@ impl EtcdStore {
                 "success":[{"request_put":{"key":self.key,"value":encoded(&bytes)}}],
                 "failure":[{"request_range":{"key":self.key,"serializable":false}}]
             });
-            let budget = transaction_budget(remaining(deadline)?, attempts - attempt);
-            match self.post(endpoint, KvRequest::Transaction, &body, budget) {
+            let until = attempt_deadline(
+                Instant::now(),
+                deadline,
+                transaction_shares(attempts - attempt),
+            )?;
+            match self.post(endpoint, KvRequest::Transaction, &body, until) {
                 Ok(response) => {
                     return transacted(
                         &response,
@@ -423,14 +433,8 @@ impl EtcdStore {
         endpoint: usize,
         operation: KvRequest,
         body: &Value,
-        budget: Duration,
+        deadline: Instant,
     ) -> io::Result<Value> {
-        if budget.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "etcd RPC budget exhausted",
-            ));
-        }
         let bytes = serde_json::to_vec(body).map_err(|_| invalid_input("invalid etcd request"))?;
         if bytes.len() > MAX_JSON_BYTES {
             return Err(invalid_input("etcd request exceeds size limit"));
@@ -445,7 +449,7 @@ impl EtcdStore {
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes)
-            .timeout(budget)
+            .timeout(remaining(deadline, Instant::now())?)
             .send()
             .map_err(|error| operation.network_error(&error))?;
         if !response.status().is_success() {
@@ -485,8 +489,8 @@ impl EtcdStore {
         let mut last = None;
         for offset in 0..self.endpoints.len() {
             let endpoint = (start + offset) % self.endpoints.len();
-            let budget = remaining(deadline)? / (self.endpoints.len() - offset) as u32;
-            match self.post(endpoint, KvRequest::Range, &body, budget) {
+            let until = attempt_deadline(Instant::now(), deadline, self.endpoints.len() - offset)?;
+            match self.post(endpoint, KvRequest::Range, &body, until) {
                 Ok(response) => {
                     let state = self.snapshot(&response)?;
                     self.cursor.store(endpoint, Ordering::Relaxed);
@@ -1005,6 +1009,25 @@ pub(crate) mod fuzzing {
 mod transaction_budget_tests {
     use super::*;
 
+    #[test]
+    fn preparing_a_request_consumes_its_share_of_the_operation_deadline() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(6);
+        let range = attempt_deadline(start, end, 3).unwrap();
+        let txn = attempt_deadline(start, end, 2).unwrap();
+        let ready = start + Duration::from_secs(1);
+        assert_eq!(remaining(range, ready).unwrap(), Duration::from_secs(1));
+        assert_eq!(remaining(txn, ready).unwrap(), Duration::from_secs(2));
+        for expired in [range, txn, end] {
+            assert_eq!(
+                remaining(expired, end).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        // There is no positive slice to give this endpoint.
+        assert!(attempt_deadline(start, start + Duration::from_nanos(1), 2).is_err());
+    }
+
     /// A transaction on the endpoint whose range just answered waits for
     /// half of what is left, not for an equal share of every attempt that
     /// could still follow: with three endpoints and 3000 ms (eight
@@ -1012,11 +1035,18 @@ mod transaction_budget_tests {
     /// proposed it again elsewhere. The last attempt waits for all of it.
     #[test]
     fn a_transaction_waits_for_half_of_the_time_left() {
-        let left = Duration::from_millis(3000);
-        assert_eq!(transaction_budget(left, 8), Duration::from_millis(1500));
-        assert_eq!(transaction_budget(left, 3), Duration::from_millis(1500));
-        assert_eq!(transaction_budget(left, 2), Duration::from_millis(1500));
-        assert_eq!(transaction_budget(left, 1), left);
+        let start = Instant::now();
+        let end = start + Duration::from_millis(3000);
+        for attempts in [8, 3, 2] {
+            assert_eq!(
+                attempt_deadline(start, end, transaction_shares(attempts)).unwrap(),
+                start + Duration::from_millis(1500)
+            );
+        }
+        assert_eq!(
+            attempt_deadline(start, end, transaction_shares(1)).unwrap(),
+            end
+        );
     }
 }
 
