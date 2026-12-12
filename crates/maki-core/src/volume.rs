@@ -655,7 +655,10 @@ impl Volume {
                 self.sanitize();
                 return Ok(sequence);
             }
-        } else if self.reclaim_unwritten(unit)? == DiscardProbe::Unwritten {
+        } else if self.reclaim_unwritten(unit, &mut None)? == DiscardProbe::Unwritten {
+            // A session can expire while the probe reads the slot. There
+            // is no append on this path to check it again.
+            self.check_freshness()?;
             // Only a slot proving the unit unwritten skips the tombstone;
             // a damaged slot is retired by one rather than refused (R5-012).
             // There is no new record. A FUA result must not acknowledge
@@ -692,7 +695,11 @@ impl Volume {
     /// caller checks under the same exclusive lock, before it classifies
     /// and, when the classification leaves nothing to journal, again before
     /// the trim is answered ([`Self::discard_ct`], the engine's batch).
-    pub(crate) fn reclaim_unwritten(&mut self, unit: u64) -> Result<DiscardProbe, CoreError> {
+    pub(crate) fn reclaim_unwritten(
+        &mut self,
+        unit: u64,
+        shard_len: &mut Option<(u64, u64)>,
+    ) -> Result<DiscardProbe, CoreError> {
         if let Some(version) = self.overlay.get(unit) {
             return Ok(if version.ciphertext.is_empty() {
                 DiscardProbe::Unwritten
@@ -700,7 +707,7 @@ impl Volume {
                 DiscardProbe::Written
             });
         }
-        match self.store.slot_sequence(unit) {
+        match self.store.scan_slot_header(unit, shard_len) {
             Ok(Some(_)) => Ok(DiscardProbe::Written),
             Err(_) => Ok(DiscardProbe::Unreadable),
             Ok(None) => {
@@ -1673,7 +1680,7 @@ mod volume_tests {
         volume.write_ct(0, &[0x41; 520], true).unwrap();
         volume.discard_ct(0, false).unwrap();
         assert_eq!(
-            volume.reclaim_unwritten(0).unwrap(),
+            volume.reclaim_unwritten(0, &mut None).unwrap(),
             DiscardProbe::Unwritten
         );
 
@@ -1685,7 +1692,7 @@ mod volume_tests {
         backing.revoked.store(true, Ordering::SeqCst);
         assert!(volume.check_freshness().is_err());
         assert_eq!(
-            volume.reclaim_unwritten(0).unwrap(),
+            volume.reclaim_unwritten(0, &mut None).unwrap(),
             DiscardProbe::Unwritten
         );
         for unit in [0, 1] {

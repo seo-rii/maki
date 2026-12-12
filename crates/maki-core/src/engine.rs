@@ -1442,9 +1442,12 @@ impl Engine {
         if probing {
             volume.check_freshness()?;
         }
+        // Consecutive holes in this pass share one observed shard length.
+        // A retry under a new volume lock starts with a fresh observation.
+        let mut shard_len = None;
         for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
-                *class = volume.reclaim_unwritten(*unit)?;
+                *class = volume.reclaim_unwritten(*unit, &mut shard_len)?;
             }
         }
         units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
