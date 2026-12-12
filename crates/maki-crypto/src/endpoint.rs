@@ -176,7 +176,15 @@ pub type EndpointValidator = Arc<
         + Sync,
 >;
 
+#[derive(Clone, Copy, Default)]
+struct AttemptState {
+    tried: bool,
+    excluded: bool,
+    contract_failed: bool,
+}
+
 struct Endpoint {
+    index: usize,
     name: String,
     provider: Arc<dyn CryptoProvider>,
     breaker: CircuitBreaker,
@@ -959,8 +967,10 @@ impl EndpointSet {
         );
         let endpoints = endpoints
             .into_iter()
-            .map(|(name, provider, validated)| {
+            .enumerate()
+            .map(|(index, (name, provider, validated))| {
                 Arc::new(Endpoint {
+                    index,
                     name,
                     // Validate each peer's own result contract inside the
                     // attempt, before dispatch charges a successful verdict.
@@ -1403,7 +1413,7 @@ impl EndpointSet {
     /// endpoint could serve, while that endpoint is idle.
     async fn admit_endpoint(
         &self,
-        excluded: &[Arc<Endpoint>],
+        attempts: &[AttemptState],
         bytes: u64,
         deadline: Option<Duration>,
         first_rpc: bool,
@@ -1430,7 +1440,7 @@ impl EndpointSet {
                         if !self.serves(endpoint) {
                             return None;
                         }
-                        if excluded.iter().any(|e| Arc::ptr_eq(e, endpoint)) {
+                        if attempts[endpoint.index].excluded {
                             narrowed = true;
                             return None;
                         }
@@ -1677,13 +1687,9 @@ impl EndpointSet {
         // The previous actual RPC survives retry-pass boundaries. A newly
         // recovered endpoint is still a failover from the last peer called.
         let mut last_endpoint: Option<Arc<Endpoint>> = None;
-        // Endpoints this operation has already been sent to: a repeat
-        // attempt on one of them is a retry charged to *its* budget; a first
-        // attempt on another endpoint is a failover (a fresh request for it).
-        let mut tried: Vec<Arc<Endpoint>> = Vec::new();
-        // Endpoints whose response broke the contract for this operation:
-        // never sent it again, on any pass (R5-005).
-        let mut contract_failed: Vec<Arc<Endpoint>> = Vec::new();
+        // Stable ordinals keep failover, per-peer retry charging and
+        // permanent contract exclusions (R5-005) in a single table.
+        let mut attempts = vec![AttemptState::default(); self.endpoints.len()];
 
         loop {
             if let Some(max) = self.config.max_attempts {
@@ -1707,7 +1713,7 @@ impl EndpointSet {
             let serving_left = self.endpoints.iter().any(|e| {
                 e.validated.load(Ordering::SeqCst)
                     && !e.rejected.load(Ordering::SeqCst)
-                    && !contract_failed.iter().any(|f| Arc::ptr_eq(f, e))
+                    && !attempts[e.index].contract_failed
             });
             if !serving_left {
                 return Err(CryptoError::ProviderFatal(
@@ -1718,10 +1724,12 @@ impl EndpointSet {
             // One pass: try each admissible endpoint once, failing over
             // between them. Endpoints that broke the contract for this
             // operation stay excluded.
-            let mut excluded = contract_failed.clone();
+            for state in &mut attempts {
+                state.excluded = state.contract_failed;
+            }
             loop {
                 let admission = match self
-                    .admit_endpoint(&excluded, bytes, deadline, !attempted)
+                    .admit_endpoint(&attempts, bytes, deadline, !attempted)
                     .await
                 {
                     Ok(Some(admission)) => admission,
@@ -1739,7 +1747,7 @@ impl EndpointSet {
                     // No RPC was attempted, so keep this peer eligible.
                     continue;
                 };
-                excluded.push(endpoint.clone());
+                attempts[endpoint.index].excluded = true;
                 let mut retry_admission = None;
                 if attempted {
                     // Another attempt. A request that may already have
@@ -1752,7 +1760,7 @@ impl EndpointSet {
                         retry_safe || !*sent,
                         "a request that may have been sent reached another attempt"
                     );
-                    let repeat = tried.iter().any(|t| Arc::ptr_eq(t, &endpoint));
+                    let repeat = attempts[endpoint.index].tried;
                     if repeat {
                         // Endpoint-local retry budget (SPEC §32).
                         retry_admission = endpoint.budget.admit_retry();
@@ -1772,9 +1780,7 @@ impl EndpointSet {
                 } else {
                     endpoint.budget.note_request();
                 }
-                if !tried.iter().any(|t| Arc::ptr_eq(t, &endpoint)) {
-                    tried.push(endpoint.clone());
-                }
+                attempts[endpoint.index].tried = true;
                 last_endpoint = Some(endpoint.clone());
                 attempted = true;
                 // A nested set reports to this one through its result only.
@@ -1835,7 +1841,7 @@ impl EndpointSet {
                                         .fetch_add(1, Ordering::SeqCst);
                                     return Err(err);
                                 }
-                                contract_failed.push(endpoint.clone());
+                                attempts[endpoint.index].contract_failed = true;
                                 // Final only once every validated endpoint
                                 // has broken the contract for this operation
                                 // (a single endpoint included); quarantined
@@ -1853,7 +1859,7 @@ impl EndpointSet {
                                 let peer_left = self.endpoints.iter().any(|e| {
                                     e.validated.load(Ordering::SeqCst)
                                         && !e.rejected.load(Ordering::SeqCst)
-                                        && !contract_failed.iter().any(|f| Arc::ptr_eq(f, e))
+                                        && !attempts[e.index].contract_failed
                                 });
                                 if !peer_left {
                                     return Err(err);
@@ -2129,7 +2135,15 @@ mod admission_order_tests {
     }
 
     async fn admitted(set: &EndpointSet) -> EndpointAdmission {
-        match set.admit_endpoint(&[], 1, None, true).await {
+        match set
+            .admit_endpoint(
+                &vec![AttemptState::default(); set.endpoints.len()],
+                1,
+                None,
+                true,
+            )
+            .await
+        {
             Ok(Some(admission)) => admission,
             _ => panic!("no endpoint admitted the request"),
         }
