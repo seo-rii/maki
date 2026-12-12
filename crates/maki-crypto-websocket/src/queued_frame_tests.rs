@@ -301,3 +301,44 @@ async fn a_send_to_a_writer_that_is_gone_fails_and_retires_the_generation() {
     assert!(dead_generation.load(Ordering::SeqCst) >= 1);
     assert!(provider.connection.lock().await.is_none());
 }
+
+/// BUG-411: the response and the timeout can both be ready when the
+/// request runs again. Polling the response first must not extend the
+/// attempt or keep its generation available for new requests.
+#[tokio::test(start_paused = true)]
+async fn a_ready_response_must_still_meet_the_attempt_deadline() {
+    let tick = Duration::from_millis(1);
+    for delay in [TIMEOUT - tick, TIMEOUT, TIMEOUT + tick] {
+        let mut harness = Harness::new().await;
+        let context = CryptoContext {
+            volume_uuid: uuid::Uuid::from_u128(0x0a1),
+            format_version: 1,
+            crypto_compatibility_id: "decoded-response-test".into(),
+        };
+        let id = harness.provider.next_id.load(Ordering::SeqCst);
+        let data = [0x42; UNIT];
+        let items = [(1, &data[..])];
+        let mut task = std::pin::pin!(harness.provider.request("encrypt", &context, &items));
+        assert!(futures_util::poll!(&mut task).is_pending());
+        let frame = harness.queue.try_recv().unwrap();
+        assert!(frame.lock().take().is_some());
+
+        tokio::time::advance(delay).await;
+        let body = serde_json::json!({"id":id,"items":[{"unit":1,"data":b64(&data)}]});
+        let reply = response::parse(&body.to_string(), 1).unwrap();
+        let sender = harness.pending.lock().remove(id).unwrap();
+        assert!(sender.send(Ok(reply)).is_ok());
+
+        let result = task.await;
+        if delay < TIMEOUT {
+            assert_eq!(result.unwrap()[0].expose(), data);
+            assert_eq!(harness.dead_generation.load(Ordering::SeqCst), 0);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.class(), ErrorClass::Retryable);
+            assert!(error.to_string().contains("websocket request timeout"));
+            assert!(!error.is_not_sent());
+            assert_eq!(harness.dead_generation.load(Ordering::SeqCst), 1);
+        }
+    }
+}

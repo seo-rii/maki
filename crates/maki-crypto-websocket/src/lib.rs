@@ -515,7 +515,14 @@ impl WsCryptoProvider {
         // The response wait, too, ends with the attempt's deadline: dropping
         // `pending_request` stops reusing this generation, allowing live
         // sibling requests to finish before its final owner closes it.
-        match rx.await {
+        let reply = rx.await;
+        // Tokio polls the inner future before its timer. When both are
+        // ready, enforce the same deadline before marking this generation
+        // reusable or treating a lost connection as an immediate retry.
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(retryable("websocket request timeout"));
+        }
+        match reply {
             Ok(result) => {
                 if result.is_ok() {
                     pending_request.completed = true;
