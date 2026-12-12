@@ -151,7 +151,14 @@ fn bounded_message(message: &str) -> String {
             _ => c.len_utf8(),
         }
     }
-    if message.chars().map(encoded).sum::<usize>() <= FAILURE_MESSAGE_BYTES {
+    if message
+        .chars()
+        .map(encoded)
+        .try_fold(0, |sum, size| {
+            (sum + size <= FAILURE_MESSAGE_BYTES).then_some(sum + size)
+        })
+        .is_some()
+    {
         return message.to_string();
     }
     let ellipsis = '…';
@@ -262,17 +269,17 @@ impl ControlBackend for EngineControlBackend {
         let (_, state_code, _) = state_label(&stats.state);
         let dispatch = self.endpoints.as_ref().map(|set| set.metrics());
         let (rpc_count, rpc_seconds) = dispatch.map(|m| m.rpc_latency()).unwrap_or_default();
-        let (pending_items, pending_bytes) = self
+        let (pending_items, pending_bytes, ciphertext_bytes) = self
             .crypto_stats
             .as_ref()
-            .map(|s| s.pending())
+            .map(|s| s.pending_with_ciphertext())
             .unwrap_or_default();
         let (inflight_rpcs, inflight_bytes) = self
             .endpoints
             .as_ref()
             .map(|set| set.global_inflight())
             .unwrap_or((0, 0));
-        let statuses = self.endpoints.as_ref().map(|set| set.endpoint_status());
+        let statuses = self.endpoints.as_ref().map(|set| set.endpoint_gauges());
         let statuses = statuses.as_deref();
         // SPEC §40 required gauges and counters (built as its own document:
         // one `json!` with every key exceeds the macro recursion limit).
@@ -282,7 +289,7 @@ impl ControlBackend for EngineControlBackend {
             // Ciphertext queued in the scheduler's decrypt lane, which
             // `limits.max_ciphertext_bytes` bounds. The overlay's ciphertext
             // is `maki_overlay_bytes`, bounded by `limits.max_overlay_bytes`.
-            "maki_ciphertext_bytes": self.crypto_stats.as_ref().map(|s| s.pending_ciphertext_bytes()).unwrap_or(0),
+            "maki_ciphertext_bytes": ciphertext_bytes,
             // Aliases of `maki_crypto_pending_items`/`_bytes`: the scheduler
             // is the submission queue.
             "maki_submission_queue_items": pending_items,

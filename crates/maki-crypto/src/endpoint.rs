@@ -1196,7 +1196,17 @@ impl EndpointSet {
     /// Every endpoint's state in one walk; the control plane builds both
     /// its status entries and its per-endpoint gauges from one call.
     pub fn endpoint_status(&self) -> Vec<EndpointStatus> {
-        let now = self.clock.now();
+        self.status_snapshot(Some(self.clock.now()))
+    }
+
+    /// Metrics need the same endpoint ordering and gauges as status,
+    /// without locking or cloning the diagnostic messages. The returned
+    /// entries always have `last_failure` set to `None`.
+    pub fn endpoint_gauges(&self) -> Vec<EndpointStatus> {
+        self.status_snapshot(None)
+    }
+
+    fn status_snapshot(&self, failure_time: Option<Duration>) -> Vec<EndpointStatus> {
         self.endpoints
             .iter()
             .map(|e| EndpointStatus {
@@ -1207,12 +1217,15 @@ impl EndpointSet {
                 rejected: e.rejected.load(Ordering::SeqCst),
                 inflight: e.inflight(),
                 retry_budget_tokens: e.budget.tokens(),
-                last_failure: e.last_failure.lock().as_ref().map(|(class, message, at)| {
-                    EndpointFailure {
-                        class: *class,
-                        message: message.clone(),
-                        age: now.saturating_sub(*at),
-                    }
+                last_failure: failure_time.and_then(|now| {
+                    e.last_failure
+                        .lock()
+                        .as_ref()
+                        .map(|(class, message, at)| EndpointFailure {
+                            class: *class,
+                            message: message.clone(),
+                            age: now.saturating_sub(*at),
+                        })
                 }),
             })
             .collect()

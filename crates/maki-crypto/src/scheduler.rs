@@ -116,8 +116,15 @@ impl SchedulerStats {
     /// Queued items and resident bytes, both lanes together, from the same
     /// observation.
     pub fn pending(&self) -> (u64, u64) {
+        let (items, bytes, _) = self.pending_with_ciphertext();
+        (items, bytes)
+    }
+
+    /// Queued items, their bytes and the decrypt lane's share of those
+    /// bytes, sampled under one lock for a consistent metrics response.
+    pub fn pending_with_ciphertext(&self) -> (u64, u64, u64) {
         let pending = self.pending.lock();
-        (pending.items, pending.bytes)
+        (pending.items, pending.bytes, pending.ciphertext_bytes)
     }
 
     /// Ciphertext queued in the decrypt lane: what
@@ -1185,6 +1192,20 @@ impl CryptoProvider for BatchScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_totals_and_their_ciphertext_share_are_one_snapshot() {
+        let stats = SchedulerStats::default();
+        *stats.pending.lock() = Pending {
+            items: 3,
+            bytes: 145,
+            ciphertext_bytes: 80,
+        };
+        let snapshot = stats.pending_with_ciphertext();
+        *stats.pending.lock() = Pending::default();
+        assert_eq!(snapshot, (3, 145, 80));
+        assert_eq!(stats.pending_with_ciphertext(), (0, 0, 0));
+    }
 
     #[test]
     fn a_single_caller_receives_the_provider_result_buffer() {
