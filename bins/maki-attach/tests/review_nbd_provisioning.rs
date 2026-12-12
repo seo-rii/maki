@@ -323,6 +323,54 @@ fn values_a_raw_connection_must_not_take_are_refused() {
 }
 
 #[test]
+fn raw_connection_requires_distinct_socket_and_device_paths() {
+    for (socket, code) in [
+        ("/dev/nbd31", 2),
+        ("/dev/nbd31/child", 2),
+        ("/dev", 2),
+        ("/dev/nbd310.sock", 0),
+    ] {
+        let out = run(&[
+            "nbd-connect",
+            "--nbd-device",
+            "/dev/nbd31",
+            "--socket",
+            socket,
+            "--identifier",
+            IDENTIFIER,
+            "--plan",
+        ]);
+        assert_eq!(out.status.code(), Some(code), "{socket}: {}", text(&out));
+        if code != 0 {
+            assert!(out.stdout.is_empty(), "{socket}");
+            assert!(text(&out).contains("--socket"), "{}", text(&out));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn raw_connection_checks_socket_directory_aliases_before_provisioning() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("devices");
+    std::os::unix::fs::symlink("/dev", &alias).unwrap();
+    for (suffix, code) in [("nbd31", 2), ("nbd31.sock", 0)] {
+        let socket = alias.join(suffix);
+        let out = run(&[
+            "nbd-connect",
+            "--nbd-device",
+            "/dev/nbd31",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--identifier",
+            IDENTIFIER,
+            "--plan",
+        ]);
+        assert_eq!(out.status.code(), Some(code), "{suffix}: {}", text(&out));
+    }
+}
+
+#[test]
 fn help_lists_the_provisioning_verbs() {
     let out = run(&["--help"]);
     let usage = String::from_utf8_lossy(&out.stdout);

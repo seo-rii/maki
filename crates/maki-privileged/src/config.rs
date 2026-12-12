@@ -197,22 +197,12 @@ impl AttachConfig {
         .into_iter()
         .chain(explicit)
         {
-            let overlaps =
-                |path: &str| path_at_or_below(path, device) || path_at_or_below(device, path);
-            if overlaps(&request.mountpoint) {
+            if paths_overlap(&request.mountpoint, device) {
                 return Err(ConfigError::Invalid(format!(
                     "mountpoint conflicts with the {kind} device path"
                 )));
             }
-            // A socket directory can alias /dev before the device exists.
-            if overlaps(&request.nbd_socket)
-                || socket.starts_with(device)
-                || std::path::Path::new(device).starts_with(&socket)
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "nbd_socket conflicts with the {kind} device path"
-                )));
-            }
+            check_socket_device("nbd_socket", &request.nbd_socket, &socket, kind, device)?;
         }
         // LVM reserves these names and fragments for its internal LVs.
         if lv.starts_with("snapshot")
@@ -330,6 +320,44 @@ pub(crate) fn check_vg_device(vg_name: &str, nbd_device: &str) -> Result<(), Con
 fn path_at_or_below(path: &str, ancestor: &str) -> bool {
     path.strip_prefix(ancestor)
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+fn paths_overlap(first: &str, second: &str) -> bool {
+    path_at_or_below(first, second) || path_at_or_below(second, first)
+}
+
+// A socket directory can alias /dev before the device exists. Neither
+// filename may be a directory needed to reach the other.
+fn check_socket_device(
+    name: &str,
+    socket: &str,
+    resolved: &std::path::Path,
+    kind: &str,
+    device: &str,
+) -> Result<(), ConfigError> {
+    if paths_overlap(socket, device)
+        || resolved.starts_with(device)
+        || std::path::Path::new(device).starts_with(resolved)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} conflicts with the {kind} device path"
+        )));
+    }
+    Ok(())
+}
+
+/// Provisioning has no attachment configuration, but its socket and
+/// explicit NBD device must still be usable together.
+pub fn check_raw_connection_socket(socket: &str, device: &str) -> Result<(), ConfigError> {
+    check_socket_path("--socket", socket)?;
+    if socket == "/" {
+        return Err(ConfigError::Invalid(
+            "--socket must end with a socket filename".into(),
+        ));
+    }
+    let resolved = resolve_path(std::path::Path::new(socket), |_| {})
+        .map_err(|e| ConfigError::Invalid(format!("cannot resolve --socket: {e}")))?;
+    check_socket_device("--socket", socket, &resolved, "NBD", device)
 }
 
 /// Follow the components needed to reach a host path, including intermediate
