@@ -56,6 +56,7 @@ use maki_format::FormatError;
 use crate::error::CoreError;
 use crate::fp;
 use crate::recovery::RecoveryError;
+use crate::store::SlotScan;
 use crate::volume::{DiscardProbe, Volume, VolumeOptions};
 
 mod admission;
@@ -879,7 +880,7 @@ impl Engine {
                 .cache
                 .as_ref()
                 .filter(|cache| cache.can_hold(unit_size));
-            let mut shard_len = None;
+            let mut scan = SlotScan::default();
             let mut read_holes = false;
             for unit in first..=last {
                 if volume.is_unmaterialized(unit) {
@@ -887,7 +888,7 @@ impl Engine {
                     continue;
                 }
                 if let Some((seq, data)) =
-                    inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
+                    inner.read_unit(&volume, unit, &mut scan, cache, &mut cached)?
                 {
                     // A configured cache may grow while decryption is in flight.
                     if inner.cache.is_some() {
@@ -1022,10 +1023,10 @@ impl Engine {
                     .cache
                     .as_ref()
                     .filter(|cache| cache.can_hold(unit_size));
-                let mut shard_len = None;
+                let mut scan = SlotScan::default();
                 for unit in head.into_iter().chain(tail) {
                     if let Some((_, ct)) =
-                        inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
+                        inner.read_unit(&volume, unit, &mut scan, cache, &mut cached)?
                     {
                         rmw_cts.push(CiphertextUnit {
                             unit_index: unit,
@@ -1423,12 +1424,12 @@ impl Engine {
         if probing {
             volume.check_freshness()?;
         }
-        // Consecutive holes in this pass share one observed shard length.
+        // Consecutive holes share one observed shard length and probe buffer.
         // A retry under a new volume lock starts with a fresh observation.
-        let mut shard_len = None;
+        let mut scan = SlotScan::default();
         for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
-                *class = volume.reclaim_unwritten(*unit, &mut shard_len)?;
+                *class = volume.reclaim_unwritten(*unit, &mut scan)?;
             }
         }
         units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
@@ -1535,12 +1536,12 @@ impl EngineInner {
         &self,
         volume: &Volume,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
         cache: Option<&maki_cache::VersionedLruCache>,
         cached: &mut HashMap<u64, Arc<SecretBuffer>>,
     ) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
         let Some(cache) = cache else {
-            return volume.read_ct_if(unit, shard_len, |_| Ok(true));
+            return volume.read_ct_if(unit, scan, |_| Ok(true));
         };
         let mut hit = |seq| {
             if let Some(buf) = cache.get(unit, seq) {
@@ -1552,10 +1553,10 @@ impl EngineInner {
         };
         if self.cache_verify_on_hit {
             return Ok(volume
-                .read_ct_if(unit, shard_len, |_| Ok(true))?
+                .read_ct_if(unit, scan, |_| Ok(true))?
                 .filter(|(seq, _)| !hit(*seq)));
         }
-        volume.read_ct_if(unit, shard_len, |seq| {
+        volume.read_ct_if(unit, scan, |seq| {
             if hit(seq) {
                 return Ok(false);
             }

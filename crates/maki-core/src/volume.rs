@@ -26,7 +26,7 @@ use crate::fp;
 use crate::journal::{effective_segment_size, JournalWriter};
 use crate::overlay::Overlay;
 use crate::recovery::{recover_bounded, Recovered, RecoveryError, RecoveryProgress};
-use crate::store::{CheckpointSlotPlan, SlotStore};
+use crate::store::{CheckpointSlotPlan, SlotScan, SlotStore};
 
 #[derive(Debug, Clone)]
 pub struct VolumeOptions {
@@ -514,7 +514,7 @@ impl Volume {
         // unit: it reads EIO either way, and any authenticated decrypt of
         // another unit proves the key just as well. I/O and freshness
         // errors still end the search.
-        let mut previous_shard = None;
+        let mut scan = SlotScan::default();
         let mut skipped = 0u64;
         let mut found = None;
         for unit in self
@@ -529,7 +529,7 @@ impl Volume {
             }
             let read = self
                 .store
-                .scan_slot_header(unit, &mut previous_shard)
+                .scan_slot_header(unit, &mut scan)
                 .and_then(|header| {
                     header
                         .map(|header| self.store.read_ciphertext(&header))
@@ -674,7 +674,8 @@ impl Volume {
                 self.sanitize();
                 return Ok(sequence);
             }
-        } else if self.reclaim_unwritten(unit, &mut None)? == DiscardProbe::Unwritten {
+        } else if self.reclaim_unwritten(unit, &mut SlotScan::default())? == DiscardProbe::Unwritten
+        {
             // A session can expire while the probe reads the slot. There
             // is no append on this path to check it again.
             self.check_freshness()?;
@@ -717,7 +718,7 @@ impl Volume {
     pub(crate) fn reclaim_unwritten(
         &mut self,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
     ) -> Result<DiscardProbe, CoreError> {
         if let Some(version) = self.overlay.get(unit) {
             return Ok(if version.ciphertext.is_empty() {
@@ -726,7 +727,7 @@ impl Volume {
                 DiscardProbe::Written
             });
         }
-        match self.store.scan_slot_header(unit, shard_len) {
+        match self.store.scan_slot_header(unit, scan) {
             Ok(Some(_)) => Ok(DiscardProbe::Written),
             Err(_) => Ok(DiscardProbe::Unreadable),
             Ok(None) => {
@@ -764,7 +765,7 @@ impl Volume {
     /// Read one unit's ciphertext: overlay first, then slots.
     /// `None` = unwritten zeros.
     pub fn read_ct(&self, unit: u64) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
-        self.read_ct_if(unit, &mut None, |_| Ok(true))
+        self.read_ct_if(unit, &mut SlotScan::default(), |_| Ok(true))
     }
 
     /// Read a present unit only if its version needs a payload. A skipped
@@ -773,7 +774,7 @@ impl Volume {
     pub(crate) fn read_ct_if(
         &self,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
         needs_payload: impl FnOnce(u64) -> Result<bool, CoreError>,
     ) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
         self.check_freshness()?;
@@ -783,7 +784,7 @@ impl Volume {
             }
             return Ok(Some((v.sequence, v.ciphertext.clone())));
         }
-        let Some(header) = self.store.scan_slot_header(unit, shard_len)? else {
+        let Some(header) = self.store.scan_slot_header(unit, scan)? else {
             return Ok(None);
         };
         if !needs_payload(header.write_sequence)? {
@@ -1584,7 +1585,7 @@ mod volume_tests {
     use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
     use maki_format::{geometry::Geometry, init, superblock::Superblock};
 
-    use super::{DiscardProbe, Volume, VolumeOptions};
+    use super::{DiscardProbe, SlotScan, Volume, VolumeOptions};
 
     #[derive(Default)]
     struct FreshnessGate {
@@ -1699,7 +1700,9 @@ mod volume_tests {
         volume.write_ct(0, &[0x41; 520], true).unwrap();
         volume.discard_ct(0, false).unwrap();
         assert_eq!(
-            volume.reclaim_unwritten(0, &mut None).unwrap(),
+            volume
+                .reclaim_unwritten(0, &mut SlotScan::default())
+                .unwrap(),
             DiscardProbe::Unwritten
         );
 
@@ -1711,7 +1714,9 @@ mod volume_tests {
         backing.revoked.store(true, Ordering::SeqCst);
         assert!(volume.check_freshness().is_err());
         assert_eq!(
-            volume.reclaim_unwritten(0, &mut None).unwrap(),
+            volume
+                .reclaim_unwritten(0, &mut SlotScan::default())
+                .unwrap(),
             DiscardProbe::Unwritten
         );
         for unit in [0, 1] {
