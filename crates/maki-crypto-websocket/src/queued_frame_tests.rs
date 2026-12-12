@@ -23,6 +23,14 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// The plaintext size of the shared test provider.
 const UNIT: usize = 257;
 
+fn test_context() -> CryptoContext {
+    CryptoContext {
+        volume_uuid: uuid::Uuid::from_u128(0x0a1),
+        format_version: 1,
+        crypto_compatibility_id: "decoded-response-test".into(),
+    }
+}
+
 struct Harness {
     provider: Arc<WsCryptoProvider>,
     /// The writer's end of the send queue.
@@ -76,11 +84,7 @@ impl Harness {
     ) {
         let provider = self.provider.clone();
         let request = tokio::spawn(async move {
-            let context = CryptoContext {
-                volume_uuid: uuid::Uuid::from_u128(0x0a1),
-                format_version: 1,
-                crypto_compatibility_id: "decoded-response-test".into(),
-            };
+            let context = test_context();
             let data = [0x42; UNIT];
             provider
                 .request("encrypt", &context, &[(unit, &data[..])])
@@ -186,11 +190,7 @@ async fn a_frame_still_queued_when_the_attempt_timeout_drops_its_request_is_unse
     let started = tokio::time::Instant::now();
     let provider = harness.provider.clone();
     let second = tokio::spawn(async move {
-        let context = CryptoContext {
-            volume_uuid: uuid::Uuid::from_u128(0x0a1),
-            format_version: 1,
-            crypto_compatibility_id: "decoded-response-test".into(),
-        };
+        let context = test_context();
         let data = [0x42; UNIT];
         provider
             .request("encrypt", &context, &[(2, &data[..])])
@@ -247,11 +247,7 @@ async fn a_request_waiting_for_a_full_send_queue_ends_with_its_attempt_timeout()
     let started = tokio::time::Instant::now();
     let provider = harness.provider.clone();
     let request = tokio::spawn(async move {
-        let context = CryptoContext {
-            volume_uuid: uuid::Uuid::from_u128(0x0a1),
-            format_version: 1,
-            crypto_compatibility_id: "decoded-response-test".into(),
-        };
+        let context = test_context();
         let data = [0x42; UNIT];
         provider
             .request("encrypt", &context, &[(1, &data[..])])
@@ -281,11 +277,7 @@ async fn a_send_to_a_writer_that_is_gone_fails_and_retires_the_generation() {
     } = Harness::new().await;
     drop(queue);
     let started = tokio::time::Instant::now();
-    let context = CryptoContext {
-        volume_uuid: uuid::Uuid::from_u128(0x0a1),
-        format_version: 1,
-        crypto_compatibility_id: "decoded-response-test".into(),
-    };
+    let context = test_context();
     let data = [0x42; UNIT];
     let error = provider
         .request("encrypt", &context, &[(1, &data[..])])
@@ -310,11 +302,7 @@ async fn a_ready_response_must_still_meet_the_attempt_deadline() {
     let tick = Duration::from_millis(1);
     for delay in [TIMEOUT - tick, TIMEOUT, TIMEOUT + tick] {
         let mut harness = Harness::new().await;
-        let context = CryptoContext {
-            volume_uuid: uuid::Uuid::from_u128(0x0a1),
-            format_version: 1,
-            crypto_compatibility_id: "decoded-response-test".into(),
-        };
+        let context = test_context();
         let id = harness.provider.next_id.load(Ordering::SeqCst);
         let data = [0x42; UNIT];
         let items = [(1, &data[..])];
@@ -341,4 +329,63 @@ async fn a_ready_response_must_still_meet_the_attempt_deadline() {
             assert_eq!(harness.dead_generation.load(Ordering::SeqCst), 1);
         }
     }
+}
+
+/// Once the deadline passes, neither fresh room in the queue nor the
+/// writer's disappearance may win over the attempt timer.
+#[tokio::test(start_paused = true)]
+async fn expiry_while_waiting_for_the_writer_never_enqueues_a_late_frame() {
+    for close in [false, true] {
+        let mut harness = Harness::new().await;
+        {
+            let connection = harness.provider.connection.lock().await;
+            let sender = &connection.as_ref().unwrap().sender;
+            while sender.capacity() > 0 {
+                sender
+                    .try_send(Arc::new(parking_lot::Mutex::new(None)))
+                    .unwrap();
+            }
+        }
+        let context = test_context();
+        let data = [0x42; UNIT];
+        let items = [(1, &data[..])];
+        let mut task = std::pin::pin!(harness.provider.request("encrypt", &context, &items));
+        assert!(futures_util::poll!(&mut task).is_pending());
+        tokio::time::advance(TIMEOUT).await;
+        if close {
+            harness.queue.close();
+        } else {
+            harness.queue.try_recv().unwrap();
+        }
+        let queued = harness.queue.len();
+        let error = task.await.unwrap_err();
+        assert!(error.is_not_sent());
+        assert!(
+            error.to_string().contains("websocket request timeout"),
+            "{error}"
+        );
+        assert_eq!(harness.queue.len(), queued);
+        assert_eq!(harness.dead_generation.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_while_waiting_for_the_connection_lock_leaves_the_generation_alone() {
+    let harness = Harness::new().await;
+    let guard = harness.provider.connection.lock().await;
+    let context = test_context();
+    let data = [0x42; UNIT];
+    let items = [(1, &data[..])];
+    let mut task = std::pin::pin!(harness.provider.request("encrypt", &context, &items));
+    assert!(futures_util::poll!(&mut task).is_pending());
+    tokio::time::advance(TIMEOUT).await;
+    drop(guard);
+    let error = task.await.unwrap_err();
+    assert!(error.is_not_sent());
+    assert!(
+        error.to_string().contains("websocket request timeout"),
+        "{error}"
+    );
+    assert!(harness.queue.is_empty());
+    assert_eq!(harness.dead_generation.load(Ordering::SeqCst), 0);
 }
