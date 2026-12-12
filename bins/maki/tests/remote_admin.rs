@@ -27,6 +27,9 @@ const KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbc
 /// The protected capacity of the fixture's volume: room for its 2 MiB journal
 /// bound, which a protected configuration must fit in.
 const CAPACITY: u64 = 2 << 20;
+// These tests inject outages explicitly. Allow the same headroom as the
+// witness server tests for TLS and durable state changes on busy runners.
+const WITNESS_TIMEOUT_MS: u64 = 20_000;
 
 struct Service {
     address: SocketAddr,
@@ -142,7 +145,7 @@ impl Fixture {
         let admin_files = save("admin", &admin_key, &server_key.cert.pem());
         let server = Server::new(ServerOptions {
             tls: server_files,
-            timeout_ms: 2000,
+            timeout_ms: WITNESS_TIMEOUT_MS,
             max_connections: 8,
             principals: vec![
                 Principal {
@@ -255,7 +258,7 @@ capacity="2MiB"
 [backing.rollback_protection.remote]
 address="{address}"
 server_name="localhost"
-timeout_ms=2000
+timeout_ms={WITNESS_TIMEOUT_MS}
 ca_file={ca:?}
 client_cert_file={cert:?}
 client_key_file={key:?}
@@ -280,7 +283,7 @@ client_key_file={key:?}
                 Client::new(ClientOptions {
                     address,
                     server_name: "localhost".into(),
-                    timeout_ms: 2000,
+                    timeout_ms: WITNESS_TIMEOUT_MS,
                     tls,
                 })
                 .unwrap(),
