@@ -310,6 +310,27 @@ fn map_store(a: String, b: String, geometry: &Geometry) -> AbStore {
     AbStore::new(a, b).with_max_len(AllocationMap::encoded_len(geometry.units_per_shard()))
 }
 
+fn check_map_generations(
+    backing: &dyn Backing,
+    idx: u64,
+    allocation: &AbStore,
+    discard: Option<&AbStore>,
+) -> Result<(), CoreError> {
+    use crate::recovery::check_generation_pair;
+
+    check_generation_pair(
+        format_args!("shard {idx} allocation map"),
+        allocation.raw_generations::<AllocationMap>(backing)?,
+    )?;
+    if let Some(discard) = discard {
+        check_generation_pair(
+            format_args!("shard {idx} discard map"),
+            discard.raw_generations::<AllocationMap>(backing)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// The shard catalog's A/B store, bounded by the volume's shard count.
 fn catalog_store(geometry: &Geometry) -> AbStore {
     AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B)
@@ -650,8 +671,7 @@ impl SlotStore {
         // catalog of a new volume names nothing and is left as created.
         let mut catalog_dirty = !catalog.is_empty();
         let mut orphans: Vec<u64> = Vec::new();
-        // Shards with an allocation-map copy, whether or not they have a
-        // data file (see below).
+        // A failed creation can leave either kind of map without a data file.
         let mut mapped: BTreeSet<u64> = BTreeSet::new();
         // Only shard file names matter here, and they are ASCII: any other
         // entry, one whose name is not UTF-8 included, is ignored.
@@ -671,6 +691,10 @@ impl SlotStore {
                 }
             } else if let Some(idx) = layout::parse_shard_alloc(&name) {
                 mapped.insert(idx);
+            } else if discard_enabled {
+                if let Some(idx) = layout::parse_shard_discard(&name) {
+                    mapped.insert(idx);
+                }
             }
         }
         orphans.sort_unstable();
@@ -702,6 +726,16 @@ impl SlotStore {
                 layout::shard_alloc_b(idx),
                 &geometry,
             );
+            // No loaded shard will check these pairs later. A retry of
+            // creation advances even a CRC-valid but undecodable side.
+            let discard_ab = discard_enabled.then(|| {
+                map_store(
+                    layout::shard_discard_a(idx),
+                    layout::shard_discard_b(idx),
+                    &geometry,
+                )
+            });
+            check_map_generations(backing.as_ref(), idx, &alloc_ab, discard_ab.as_ref())?;
             let Some(alloc) = alloc_ab.load::<AllocationMap>(backing.as_ref())? else {
                 continue;
             };
@@ -1197,16 +1231,7 @@ impl SlotStore {
             self.catalog_ab.raw_generations::<ShardCatalog>(backing)?,
         )?;
         for (idx, shard) in &self.shards {
-            check_generation_pair(
-                format_args!("shard {idx} allocation map"),
-                shard.alloc_ab.raw_generations::<AllocationMap>(backing)?,
-            )?;
-            if let Some(discard_ab) = &shard.discard_ab {
-                check_generation_pair(
-                    format_args!("shard {idx} discard map"),
-                    discard_ab.raw_generations::<AllocationMap>(backing)?,
-                )?;
-            }
+            check_map_generations(backing, *idx, &shard.alloc_ab, shard.discard_ab.as_ref())?;
         }
         Ok(())
     }

@@ -259,3 +259,46 @@ async fn invalid_superblock_generation_is_reported_before_reading_later_pairs() 
         .expect_err("the superblock requires refusal");
     assert!(error.contains("superblock: A/B generation"), "{error}");
 }
+
+#[tokio::test]
+async fn map_only_creation_artifacts_must_have_generation_headroom_before_attach() {
+    use maki_format::{ab::AbRecord, allocation::AllocationMap};
+
+    for (discard, paths) in [
+        (false, [layout::shard_alloc_a(0), layout::shard_alloc_b(0)]),
+        (
+            true,
+            [layout::shard_discard_a(0), layout::shard_discard_b(0)],
+        ),
+    ] {
+        for path in paths {
+            let backing = Arc::new(CrashableBacking::new());
+            if discard {
+                init::create_volume_with_discard(backing.as_ref(), superblock()).unwrap();
+            } else {
+                init::create_volume(backing.as_ref(), superblock()).unwrap();
+            }
+            let mut map = AllocationMap::new(superblock().geometry.units_per_shard());
+            map.set_generation(LIMIT + 1);
+            backing
+                .open(&path, true)
+                .unwrap()
+                .write_at(0, &map.encode())
+                .unwrap();
+            let mutations = observe_mutations(&backing);
+            let report = deep_check(backing.clone(), 256 << 20).unwrap();
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("generation")),
+                "{path}: {report:?}"
+            );
+            let error = attach(&backing)
+                .await
+                .expect_err("reject before creating the shard");
+            assert!(error.contains("generation"), "{error}");
+            assert!(mutations.lock().unwrap().is_empty());
+        }
+    }
+}

@@ -1512,9 +1512,9 @@ const MAX_METADATA_GENERATION: u64 = u64::MAX - (1 << 62);
 pub(crate) fn check_generation_pair(
     what: std::fmt::Arguments<'_>,
     (a, b): (Option<u64>, Option<u64>),
-) -> Result<(), RecoveryError> {
+) -> Result<(), crate::error::CoreError> {
     if let Some(generation) = a.max(b).filter(|g| *g > MAX_METADATA_GENERATION) {
-        return Err(RecoveryError::Corrupt(format!(
+        return Err(crate::error::CoreError::Corrupt(format!(
             "{what}: A/B generation {generation} is above {MAX_METADATA_GENERATION}; every store \
              advances it by one, so no writer produces it, and later stores could exhaust it"
         )));
