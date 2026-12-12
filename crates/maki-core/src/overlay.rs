@@ -160,7 +160,12 @@ impl Overlay {
 
     /// Whether any unit of `units` has a version, a tombstone included.
     pub fn holds_any(&self, units: std::ops::Range<u64>) -> bool {
-        self.units.range(units).next().is_some()
+        self.first_unit_in(units).is_some()
+    }
+
+    /// First record in this range, including a discard tombstone.
+    pub(crate) fn first_unit_in(&self, units: std::ops::Range<u64>) -> Option<u64> {
+        self.units.range(units).next().map(|(&unit, _)| unit)
     }
 
     /// Advance the durable boundary: versions with sequence <=

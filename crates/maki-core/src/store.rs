@@ -1225,6 +1225,11 @@ impl SlotStore {
             .contains_key(&self.geometry.shard_of_unit(unit).0)
     }
 
+    /// The next loaded data file, including a shard adopted at open.
+    pub(crate) fn first_shard_from(&self, shard: u64) -> Option<u64> {
+        self.shards.range(shard..).next().map(|(&index, _)| index)
+    }
+
     /// Number of loaded shards: those the catalog names and those adopted
     /// at open, whose data file no durable catalog copy lists yet.
     pub fn shard_count(&self) -> usize {

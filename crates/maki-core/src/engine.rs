@@ -1121,9 +1121,9 @@ impl Engine {
     /// Shards with no data file and no overlay record in the range hold
     /// only holes, which a trim leaves as they are: they are found under one
     /// volume read guard and skipped without unit locks, admission bytes or
-    /// a journal pass, so a trim of a mostly empty volume takes one step per
-    /// empty shard, not one per unit. When the range ends in such a shard,
-    /// FUA syncs the journal on its own.
+    /// a journal pass. The ordered shard and overlay indexes let a trim
+    /// skip a run of empty shards in one step. When the range ends in such
+    /// a shard, FUA syncs the journal on its own.
     pub async fn trim(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Trim, fua, self.trim_inner(offset, len, fua))
             .await
@@ -1181,27 +1181,21 @@ impl Engine {
     async fn trim_spans(&self, first: u64, end: u64) -> Result<Vec<(u64, u64)>, CoreError> {
         let admission = self.inner.admission.acquire(0).await?;
         let volume = self.inner.read_volume().await?;
-        let per_shard = self.inner.geometry.units_per_shard();
         storage_task(move || {
             let _admission = admission;
             let mut spans: Vec<(u64, u64)> = Vec::new();
-            let mut skipped = false;
-            let mut start = first;
-            while start < end {
-                let stop = (start / per_shard)
-                    .saturating_add(1)
-                    .saturating_mul(per_shard)
-                    .min(end);
-                if volume.is_unmaterialized_span(start, stop) {
-                    skipped = true;
-                } else if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
+            let mut next = first;
+            while let Some((start, stop)) = volume.next_materialized_shard(next, end) {
+                if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
                     span.1 = stop;
                 } else {
                     spans.push((start, stop));
                 }
-                start = stop;
+                next = stop;
             }
-            if skipped {
+            // Merging adjoining shards leaves one full span iff no unit
+            // was skipped. Every skipped gap shares this freshness check.
+            if spans.as_slice() != [(first, end)] {
                 volume.check_freshness()?;
             }
             Ok::<_, CoreError>(spans)

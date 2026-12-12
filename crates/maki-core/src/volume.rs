@@ -751,15 +751,31 @@ impl Volume {
         !self.store.has_shard_for_unit(unit) && self.overlay.get(unit).is_none()
     }
 
-    /// [`Self::is_unmaterialized`] for every unit of `first..end`, which lie
-    /// in one shard: one shard lookup and one overlay range query.
-    pub(crate) fn is_unmaterialized_span(&self, first: u64, end: u64) -> bool {
-        debug_assert!(first < end);
-        debug_assert_eq!(
-            self.superblock.geometry.shard_of_unit(first).0,
-            self.superblock.geometry.shard_of_unit(end - 1).0
-        );
-        !self.store.has_shard_for_unit(first) && !self.overlay.holds_any(first..end)
+    /// First shard of `first..end` with a data file or an overlay record
+    /// in the requested range. Clip both ends to the request. A gap before
+    /// the next file takes one overlay seek regardless of its shard count.
+    pub(crate) fn next_materialized_shard(&self, first: u64, end: u64) -> Option<(u64, u64)> {
+        if first >= end {
+            return None;
+        }
+        let per_shard = self.superblock.geometry.units_per_shard();
+        let mut start = self
+            .store
+            .first_shard_from(first / per_shard)
+            .map_or(end, |shard| (shard * per_shard).clamp(first, end));
+        if first < start {
+            if let Some(unit) = self.overlay.first_unit_in(first..start) {
+                start = (unit / per_shard * per_shard).max(first);
+            }
+        }
+        if start == end {
+            return None;
+        }
+        let stop = (start / per_shard)
+            .saturating_add(1)
+            .saturating_mul(per_shard)
+            .min(end);
+        Some((start, stop))
     }
 
     /// Read one unit's ciphertext: overlay first, then slots.
@@ -1639,6 +1655,10 @@ mod volume_tests {
     }
 
     fn open_volume() -> (Arc<FreshnessGate>, Volume) {
+        open_volume_with_shards(1)
+    }
+
+    fn open_volume_with_shards(shards: u64) -> (Arc<FreshnessGate>, Volume) {
         let backing = Arc::new(FreshnessGate::default());
         init::create_volume_with_discard(
             backing.as_ref(),
@@ -1648,7 +1668,7 @@ mod volume_tests {
                 provider_type: "fake".into(),
                 crypto_compatibility_id: "zero-trim-freshness".into(),
                 key_identity: "key".into(),
-                geometry: Geometry::compute(512, 512, 512, 520, 4096, 4096).unwrap(),
+                geometry: Geometry::compute(512, 512, 512, 520, 4096 * shards, 4096).unwrap(),
                 format_version: 1,
                 created_unix: 0,
             },
@@ -1656,6 +1676,32 @@ mod volume_tests {
         .unwrap();
         let volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
         (backing, volume)
+    }
+
+    #[test]
+    fn trim_seeks_across_empty_shards_and_includes_only_in_range_records() {
+        let (_backing, mut volume) = open_volume_with_shards(4096);
+        let end = 4096 * 8;
+        assert_eq!(volume.next_materialized_shard(0, end), None);
+
+        // Eight units per shard. The first two hits have only an overlay
+        // record, including a tombstone. The last shard has a data file.
+        volume.overlay.publish(10, 1, vec![1]);
+        volume.overlay.publish(25, 2, Vec::new());
+        volume.store.write_slot(end - 1, 3, &[3]).unwrap();
+        assert_eq!(volume.next_materialized_shard(0, end), Some((8, 16)));
+        assert_eq!(volume.next_materialized_shard(9, 12), Some((9, 12)));
+        assert_eq!(volume.next_materialized_shard(11, 25), None);
+        assert_eq!(volume.next_materialized_shard(11, 26), Some((24, 26)));
+        assert_eq!(
+            volume.next_materialized_shard(32, end),
+            Some((end - 8, end))
+        );
+        assert_eq!(
+            volume.next_materialized_shard(end - 5, end - 2),
+            Some((end - 5, end - 2))
+        );
+        assert_eq!(volume.next_materialized_shard(32, end - 8), None);
     }
 
     #[test]
