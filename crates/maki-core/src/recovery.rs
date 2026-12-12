@@ -890,10 +890,15 @@ fn scan_journal_with_replay(
             "journal scan superblock identity mismatch".into(),
         ));
     }
+    if envelope.superblock.geometry != superblock.geometry {
+        return Err(RecoveryError::Corrupt(
+            "journal scan geometry differs from the volume superblock".into(),
+        ));
+    }
     let proof = load_required_proof(backing, &envelope)?;
     scan_journal_with_proof(
         backing,
-        superblock,
+        &envelope.superblock,
         checkpoint_sequence,
         segment_size,
         proof.as_ref(),
