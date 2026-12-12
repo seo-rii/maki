@@ -16,6 +16,7 @@ tls-trust = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
 thiserror.workspace = true
 zeroize.workspace = true
 async-trait.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio.workspace = true
 uuid.workspace = true
 rand.workspace = true

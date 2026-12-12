@@ -68,8 +68,8 @@ impl EngineControlBackend {
     }
 
     fn crypto_json(&self) -> Value {
-        match &self.crypto_stats {
-            None => json!({ "batched": false, "endpoints": self.endpoints_json() }),
+        let mut crypto = match &self.crypto_stats {
+            None => json!({ "batched": false }),
             Some(s) => {
                 let (pending_items, pending_bytes) = s.pending();
                 json!({
@@ -80,10 +80,11 @@ impl EngineControlBackend {
                     "batches_total": s.batches_total(),
                     "batched_items_total": s.batched_items_total(),
                     "coalesced_batches_total": s.coalesced_batches_total(),
-                    "endpoints": self.endpoints_json(),
                 })
             }
-        }
+        };
+        crypto["endpoints"] = self.endpoints_json();
+        crypto
     }
 
     /// One entry per endpoint: circuit, validation, inflight, budget and
@@ -96,16 +97,18 @@ impl EngineControlBackend {
             set.endpoint_status()
                 .into_iter()
                 .map(|e| {
-                    json!({
-                        "name": e.name,
+                    let mut entry = json!({
                         "circuit": circuit_label(e.circuit),
                         "circuit_opened_total": e.circuit_opened_total,
                         "validated": e.validated,
                         "rejected": e.rejected,
                         "inflight": e.inflight,
                         "retry_budget_tokens": e.retry_budget_tokens,
-                        "last_failure": e.last_failure.as_ref().map(failure_json),
-                    })
+                    });
+                    entry["name"] = Value::String(e.name);
+                    entry["last_failure"] =
+                        e.last_failure.as_ref().map_or(Value::Null, failure_json);
+                    entry
                 })
                 .collect(),
         )
@@ -216,7 +219,7 @@ impl ControlBackend for EngineControlBackend {
         let stats = &observation.stats;
         let (label, _, reason) = state_label(&stats.state);
         let (io_state, drain_error, io_active_callbacks) = self.admission.status();
-        json!({
+        let mut status = json!({
             // The build of the running daemon: packages restart no service
             // on upgrade, so it can differ from the installed one.
             "version": env!("CARGO_PKG_VERSION"),
@@ -258,9 +261,10 @@ impl ControlBackend for EngineControlBackend {
             // Panics caught at the plugin's boundaries (engine calls, nbdkit
             // callbacks): each failed one request or callback with EIO.
             "panics_caught_total": crate::panic_report::caught_total(),
-            "security": crate::security::posture_json(),
-            "crypto": self.crypto_json(),
-        })
+        });
+        status["security"] = crate::security::posture_json();
+        status["crypto"] = self.crypto_json();
+        status
     }
 
     async fn metrics(&self) -> Value {
@@ -296,7 +300,6 @@ impl ControlBackend for EngineControlBackend {
             "maki_submission_queue_bytes": pending_bytes,
             "maki_crypto_inflight_batches": self.crypto_stats.as_ref().map(|s| s.inflight_batches()).unwrap_or(inflight_rpcs),
             "maki_crypto_inflight_bytes": inflight_bytes,
-            "maki_endpoint_inflight": per_endpoint(statuses, |e| json!(e.inflight)),
             "maki_crypto_latency_seconds_sum": rpc_seconds,
             "maki_crypto_latency_seconds_count": rpc_count,
             "maki_crypto_retries_total": dispatch.map(|m| m.retries_total()).unwrap_or(0),
@@ -306,9 +309,6 @@ impl ControlBackend for EngineControlBackend {
             "maki_crypto_deadline_exceeded_total": self.crypto_stats.as_ref()
                 .map(|s| s.deadline_exceeded_total())
                 .unwrap_or_else(|| dispatch.map(|m| m.deadline_exceeded_total()).unwrap_or(0)),
-            "maki_retry_budget_tokens": per_endpoint(statuses, |e| json!(e.retry_budget_tokens)),
-            "maki_circuit_state": per_endpoint(statuses, |e| json!(circuit_code(e.circuit))),
-            "maki_circuit_opened_total": per_endpoint(statuses, |e| json!(e.circuit_opened_total)),
             "maki_endpoint_failover_total": dispatch.map(|m| m.failovers_total()).unwrap_or(0),
             "maki_flush_seconds_sum": stats.flush_latency.seconds_sum,
             "maki_flush_seconds_count": stats.flush_latency.count,
@@ -360,6 +360,22 @@ impl ControlBackend for EngineControlBackend {
         });
         if let (Some(into), Value::Object(from)) = (doc.as_object_mut(), spec) {
             into.extend(from);
+            into.insert(
+                "maki_endpoint_inflight".into(),
+                per_endpoint(statuses, |e| json!(e.inflight)),
+            );
+            into.insert(
+                "maki_retry_budget_tokens".into(),
+                per_endpoint(statuses, |e| json!(e.retry_budget_tokens)),
+            );
+            into.insert(
+                "maki_circuit_state".into(),
+                per_endpoint(statuses, |e| json!(circuit_code(e.circuit))),
+            );
+            into.insert(
+                "maki_circuit_opened_total".into(),
+                per_endpoint(statuses, |e| json!(e.circuit_opened_total)),
+            );
         }
         if let Some(into) = doc.as_object_mut() {
             into.insert("maki_active_requests".into(), json!(stats.active_requests));

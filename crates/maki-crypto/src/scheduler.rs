@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot, Notify, OnceCell};
 
 use crate::clock::{deadline_race, Clock};
@@ -353,23 +354,23 @@ async fn run_retries<I: Send + 'static, O: Send + 'static>(
     inflight: Arc<tokio::sync::Semaphore>,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) {
-    type RetryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
-
     // A true result returns use of the original slot. Other futures own
     // their extra slot and release it on completion or cancellation.
-    let make_retry = |group: RetryGroup<I, O>, extra_slot, original| -> RetryFuture {
+    let make_retry = |group: RetryGroup<I, O>, extra_slot, original| {
         let context = context.clone();
         let call = call.clone();
         let stats = stats.clone();
-        Box::pin(async move {
+        async move {
             let _extra_slot: Option<tokio::sync::OwnedSemaphorePermit> = extra_slot;
             dispatch_one(context, group, call, stats).await;
             original
-        })
+        }
     };
     let mut original_slot = Some(slot);
     let mut original_available = true;
-    let mut active: Vec<RetryFuture> = Vec::new();
+    // Waiting for a slow sibling must not poll it again on every
+    // unrelated completion. Each retry registers its own waker.
+    let mut active = FuturesUnordered::new();
     let cancelled = Arc::new(RetryCancellation::default());
     cancelled.watch(&mut pending);
 
@@ -400,15 +401,7 @@ async fn run_retries<I: Send + 'static, O: Send + 'static>(
             _ = cancelled.0.notified(), if !pending.is_empty() => {
                 cancelled.watch(&mut pending);
             },
-            (index, original) = std::future::poll_fn(|cx| {
-                for (index, retry) in active.iter_mut().enumerate() {
-                    if let std::task::Poll::Ready(original) = retry.as_mut().poll(cx) {
-                        return std::task::Poll::Ready((index, original));
-                    }
-                }
-                std::task::Poll::Pending
-            }) => {
-                drop(active.swap_remove(index));
+            Some(original) = active.next() => {
                 if original { original_available = true; }
             },
             slot = inflight.clone().acquire_owned(), if !pending.is_empty() => {
@@ -1192,6 +1185,71 @@ impl CryptoProvider for BatchScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn completing_split_retries_do_not_repoll_sleeping_siblings() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        // The first half never wake. Each completion in the second half
+        // used to visit every one of them again.
+        const SLEEPERS: usize = 16;
+        let slots = Arc::new(tokio::sync::Semaphore::new(2 * SLEEPERS));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let polls = Arc::new(AtomicU64::new(0));
+        let mut replies = Vec::new();
+        let groups = (0..2 * SLEEPERS)
+            .map(|unit| {
+                let (reply, result) = oneshot::channel();
+                replies.push(result);
+                RetryGroup {
+                    items: vec![unit],
+                    reply,
+                    observer: DispatchObserver::current(),
+                }
+            })
+            .collect();
+        let counter = polls.clone();
+        let call: LaneCall<usize, usize> = Arc::new(move |_, items| {
+            let counter = counter.clone();
+            Box::pin(async move {
+                if items[0] < SLEEPERS {
+                    std::future::poll_fn(|_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Poll::<()>::Pending
+                    })
+                    .await;
+                }
+                let unit = items[0];
+                (items, Ok(vec![unit]))
+            })
+        });
+        let context = CryptoContext {
+            volume_uuid: uuid::Uuid::nil(),
+            format_version: 1,
+            crypto_compatibility_id: "test".into(),
+        };
+        let mut dispatch = std::pin::pin!(run_retries(
+            context,
+            groups,
+            call,
+            Arc::default(),
+            slots.clone(),
+            permit,
+        ));
+        assert!(dispatch
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        for (unit, reply) in replies.iter_mut().enumerate().skip(SLEEPERS) {
+            assert_eq!(reply.try_recv().unwrap().unwrap(), [unit]);
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), SLEEPERS as u64);
+        assert_eq!(slots.available_permits(), SLEEPERS);
+        drop(replies);
+        dispatch.await;
+        assert_eq!(slots.available_permits(), 2 * SLEEPERS);
+    }
 
     #[test]
     fn queue_totals_and_their_ciphertext_share_are_one_snapshot() {

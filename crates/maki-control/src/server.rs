@@ -118,10 +118,36 @@ const PRIVILEGED_VERBS: &[&str] = &[
     "lvm",
 ];
 
+fn success(data: Value) -> Value {
+    // Embedding a completed Value directly in json! serializes its whole
+    // tree into a second Value. Transfer ownership of the tree instead.
+    let mut response = json!({"ok": true});
+    response["data"] = data;
+    response
+}
+
+#[test]
+fn a_success_response_keeps_the_original_endpoint_names() {
+    let data = json!({"endpoints": [{"name": "primary"}]});
+    let original = data["endpoints"][0]["name"].as_str().unwrap().as_ptr();
+    let response = success(data);
+    assert_eq!(
+        response["data"]["endpoints"][0]["name"]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        original
+    );
+    assert_eq!(
+        response,
+        json!({"ok": true, "data":{"endpoints":[{"name":"primary"}]}})
+    );
+}
+
 async fn handle(backend: &Arc<dyn ControlBackend>, request: Request) -> Value {
     match request.command.as_str() {
-        "status" => json!({"ok": true, "data": backend.status().await}),
-        "metrics" => json!({"ok": true, "data": backend.metrics().await}),
+        "status" => success(backend.status().await),
+        "metrics" => success(backend.metrics().await),
         "checkpoint" => match backend.checkpoint().await {
             Ok(seq) => json!({"ok": true, "data": {"checkpoint_sequence": seq}}),
             Err(e) => json!({"ok": false, "error": e}),
