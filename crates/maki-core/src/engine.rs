@@ -1312,10 +1312,9 @@ impl Engine {
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
-        let recheck = match batch {
-            JournalBatch::Discards(units) => Self::classify_tombstones(volume, units)?,
-            JournalBatch::Writes(_) => false,
-        };
+        if let JournalBatch::Discards(units) = batch {
+            Self::classify_tombstones(volume, units)?;
+        }
         if !batch.is_empty() {
             match self.admit_journal(volume, batch, ticket, reclaims)? {
                 Admission::Admit => {}
@@ -1346,9 +1345,9 @@ impl Engine {
                 }
             }
             JournalBatch::Discards(units) => {
-                for &(unit, _) in units.iter() {
+                for &(unit, ref class) in units.iter() {
                     self.make_room_for_record(volume, 0)?;
-                    if recheck {
+                    if *class == DiscardProbe::Unreadable {
                         volume.discard_ct(unit, false)?;
                     } else {
                         volume.check_freshness()?;
@@ -1399,8 +1398,8 @@ impl Engine {
     /// already-zero trim hint must not reserve storage or consume journal
     /// capacity. Only a slot that proves the unit unwritten skips it: no
     /// payload is verified, and a damaged unit is retired by its tombstone
-    /// instead of failing the discard with EIO (R5-012). Returns whether a
-    /// kept unit could not be read, so its records re-probe at append.
+    /// instead of failing the discard with EIO (R5-012). Only an unreadable
+    /// unit needs another probe at append.
     ///
     /// Each unit keeps its class in the batch, which lets a later pass of
     /// the same request (after [`Admission::Queue`] or
@@ -1417,7 +1416,7 @@ impl Engine {
     fn classify_tombstones(
         volume: &mut Volume,
         units: &mut Vec<(u64, DiscardProbe)>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(), CoreError> {
         let probing = units
             .iter()
             .any(|(_, class)| *class == DiscardProbe::Unreadable);
@@ -1436,9 +1435,7 @@ impl Engine {
         if probing && units.is_empty() {
             volume.check_freshness()?;
         }
-        Ok(units
-            .iter()
-            .any(|(_, class)| *class == DiscardProbe::Unreadable))
+        Ok(())
     }
 
     /// Hot-reconfigure the plaintext read cache (SPEC §20): apply an already

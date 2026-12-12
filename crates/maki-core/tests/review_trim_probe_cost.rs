@@ -42,6 +42,7 @@ struct Counts {
     /// One more than the unit of shard 0 whose slot-header read revokes
     /// the session; 0 for none.
     revoke_at_header: AtomicU64,
+    fail_second_once: AtomicBool,
     revoked: AtomicBool,
 }
 
@@ -64,6 +65,11 @@ impl BackingFile for CountingFile {
                 .get((offset / slot_size()) as usize)
             {
                 reads.fetch_add(1, Ordering::SeqCst);
+                if offset == slot_size()
+                    && self.counts.fail_second_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::other("transient read failure"));
+                }
             }
             if self.counts.revoke_at_header.load(Ordering::SeqCst) == offset / slot_size() + 1 {
                 self.counts.revoked.store(true, Ordering::SeqCst);
@@ -368,5 +374,43 @@ async fn public_discard_rechecks_freshness_after_probing_a_hole() {
             .discard_ct(0, fua)
             .expect_err("revoked while reading slot 0");
         assert!(error.to_string().contains("test writer revoked"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn only_an_unreadable_slot_is_reprobed_at_trim_append() {
+    for transient in [false, true] {
+        let (backing, engine) = fixture(EngineLimits {
+            max_request_bytes: 4096,
+            ..Default::default()
+        })
+        .await;
+        engine.write(0, &[0x31; 4096], true).await.unwrap();
+        engine.checkpoint().await.unwrap();
+        for reads in &backing.counts.header_reads {
+            reads.store(0, Ordering::SeqCst);
+        }
+        backing
+            .counts
+            .fail_second_once
+            .store(transient, Ordering::SeqCst);
+        engine.trim(0, 4096, true).await.unwrap();
+        let reads: Vec<u64> = backing
+            .counts
+            .header_reads
+            .iter()
+            .map(|r| r.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(engine.read(0, 4096).await.unwrap(), vec![0; 4096]);
+        let stats = engine.stats().await;
+        assert_eq!(stats.durable_sequence, stats.appended_sequence);
+        assert_eq!(
+            reads,
+            if transient {
+                [1, 2, 1, 1, 0, 0, 0, 0]
+            } else {
+                [1, 1, 1, 1, 0, 0, 0, 0]
+            }
+        );
     }
 }
