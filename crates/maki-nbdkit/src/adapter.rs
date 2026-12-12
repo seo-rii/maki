@@ -116,14 +116,75 @@ struct AdapterState {
     engine: Engine,
     /// (minimum, preferred, maximum) I/O sizes advertised to NBD.
     block_sizes: (u32, u32, u32),
+    #[cfg(unix)]
+    nbd_socket: Option<String>,
+    crypto_stats: Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
+    endpoints: Option<Arc<maki_crypto::endpoint::EndpointSet>>,
 }
 
 impl AdapterState {
-    /// The advertised maximum request size: requests above it are served
-    /// in chunks of at most this many bytes.
-    fn maximum(&self) -> usize {
-        self.block_sizes.2 as usize
+    // Socket and in-process observers share the engine's provider handles
+    // and the gate that stops NBD admission on drain.
+    fn control_backend(
+        &self,
+        admission: &Arc<crate::drain::DrainGate>,
+        volume_name: impl Into<String>,
+    ) -> crate::control::EngineControlBackend {
+        let backend = crate::control::EngineControlBackend::new(self.engine.clone(), volume_name)
+            .with_admission(admission.clone())
+            .with_crypto_stats(self.crypto_stats.clone())
+            .with_endpoints(self.endpoints.clone());
+        #[cfg(unix)]
+        let backend = backend.with_nbd_socket(self.nbd_socket.clone());
+        backend
     }
+
+    /// Relative ranges for a validated request. Prefer a cut between
+    /// crypto units when the last chunk can absorb the shifted bytes.
+    fn chunks(&self, offset: u64, length: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let (minimum, _, maximum) = self.block_sizes;
+        let unit = self.engine.geometry().crypto_unit_size;
+        chunk_ranges(offset, length, minimum, maximum, unit)
+    }
+}
+
+/// `minimum` is a power of two. Crypto units and a standalone engine's
+/// maximum need only be multiples of the device block.
+fn chunk_ranges(
+    offset: u64,
+    length: usize,
+    minimum: u32,
+    maximum: u32,
+    unit: u32,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let maximum = maximum as usize;
+    let mut alignment = u64::from(unit);
+    if length > maximum {
+        // Least common multiple with the advertised minimum.
+        while !alignment.is_multiple_of(u64::from(minimum)) {
+            alignment *= 2;
+        }
+    }
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let remaining = length - start;
+        if remaining == 0 {
+            return None;
+        }
+        let mut end = start + remaining.min(maximum);
+        if remaining > maximum {
+            let shift = (offset + end as u64) % alignment;
+            // The final chunk is 1..=maximum bytes. Avoid rounding the
+            // full length up, which could overflow the address space.
+            let last = (remaining - 1) % maximum + 1;
+            if shift <= (maximum - last) as u64 {
+                end -= shift as usize;
+            }
+        }
+        let range = start..end;
+        start = end;
+        Some(range)
+    })
 }
 
 /// The running control-socket server (Unix only).
@@ -143,20 +204,10 @@ struct ControlServer {
 fn start_control_server(
     runtime: &tokio::runtime::Runtime,
     config: &maki_format::config::VolumeConfig,
-    engine: &Engine,
-    admission: &Arc<crate::drain::DrainGate>,
-    nbd_socket: Option<String>,
-    crypto_stats: Option<Arc<maki_crypto::scheduler::SchedulerStats>>,
-    endpoints: Option<Arc<maki_crypto::endpoint::EndpointSet>>,
+    backend: crate::control::EngineControlBackend,
 ) -> Result<ControlServer, AdapterError> {
     let socket = daemon::control_socket_path(config);
-    let backend: Arc<dyn maki_control::server::ControlBackend> = Arc::new(
-        crate::control::EngineControlBackend::new(engine.clone(), config.volume.name.clone())
-            .with_admission(admission.clone())
-            .with_nbd_socket(nbd_socket)
-            .with_crypto_stats(crypto_stats)
-            .with_endpoints(endpoints),
-    );
+    let backend = Arc::new(backend);
     let group = config.control.group.clone();
     let listener = runtime
         .block_on(async {
@@ -206,6 +257,10 @@ impl NbdAdapter {
             state: parking_lot::RwLock::new(Some(Arc::new(AdapterState {
                 engine,
                 block_sizes,
+                #[cfg(unix)]
+                nbd_socket: None,
+                crypto_stats: None,
+                endpoints: None,
             }))),
             #[cfg(unix)]
             control: parking_lot::Mutex::new(None),
@@ -267,7 +322,7 @@ impl NbdAdapter {
             ))
             .map_err(|e| AdapterError::new(EIO, e.to_string()))?;
         #[cfg(not(unix))]
-        let _ = (&crypto_stats, &endpoints, &nbd_socket); // only the Unix control socket reports them
+        let _ = nbd_socket;
 
         // Configuration validates the admission cost at nbd.minimum_io,
         // which may align requests more strictly than the device block size.
@@ -278,25 +333,26 @@ impl NbdAdapter {
         );
 
         let admission = Arc::new(crate::drain::DrainGate::default());
+        let state = Arc::new(AdapterState {
+            engine,
+            block_sizes,
+            #[cfg(unix)]
+            nbd_socket,
+            crypto_stats,
+            endpoints,
+        });
         #[cfg(unix)]
         let control = Some(start_control_server(
             &runtime,
             &config,
-            &engine,
-            &admission,
-            nbd_socket,
-            crypto_stats,
-            endpoints,
+            state.control_backend(&admission, config.volume.name.clone()),
         )?);
 
         Ok(Self {
             runtime,
             admission,
             shutdown: parking_lot::Mutex::new(()),
-            state: parking_lot::RwLock::new(Some(Arc::new(AdapterState {
-                engine,
-                block_sizes,
-            }))),
+            state: parking_lot::RwLock::new(Some(state)),
             #[cfg(unix)]
             control: parking_lot::Mutex::new(control),
         })
@@ -313,10 +369,7 @@ impl NbdAdapter {
         volume_name: impl Into<String>,
     ) -> Option<crate::control::EngineControlBackend> {
         let state = self.state.read().clone()?;
-        Some(
-            crate::control::EngineControlBackend::new(state.engine.clone(), volume_name)
-                .with_admission(self.admission.clone()),
-        )
+        Some(state.control_backend(&self.admission, volume_name))
     }
 
     /// Path of the served control socket, if one is running.
@@ -424,16 +477,15 @@ impl NbdAdapter {
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
         let state = self.state()?;
         Self::validate_extent(&state, offset, buf.len())?;
-        let maximum = state.maximum();
-        for (index, chunk) in buf.chunks_mut(maximum).enumerate() {
-            let at = offset + (index * maximum) as u64;
-            let len = chunk.len();
+        for range in state.chunks(offset, buf.len()) {
+            let at = offset + range.start as u64;
+            let len = range.len();
             // Plaintext stays in zeroizing buffers until it is copied into
             // the caller's (nbdkit's) buffer (SPEC §36).
             let data = self.run_on(&state, move |engine| {
                 Box::pin(async move { engine.read_secret(at, len).await })
             })?;
-            chunk.copy_from_slice(data.expose());
+            buf[range].copy_from_slice(data.expose());
         }
         Ok(())
     }
@@ -445,12 +497,11 @@ impl NbdAdapter {
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
         let state = self.state()?;
         Self::validate_extent(&state, offset, data.len())?;
-        let maximum = state.maximum();
-        let chunks = data.len().div_ceil(maximum);
-        for (index, chunk) in data.chunks(maximum).enumerate() {
-            let at = offset + (index * maximum) as u64;
+        for range in state.chunks(offset, data.len()) {
+            let at = offset + range.start as u64;
             // FUA on the last chunk: its journal sync covers the earlier ones.
-            let last = fua && index + 1 == chunks;
+            let last = fua && range.end == data.len();
+            let chunk = &data[range];
             // block_on completes before nbdkit reclaims its borrowed buffer.
             // The engine performs its first plaintext copy only after admission.
             self.run_on(&state, move |engine| {
@@ -499,7 +550,6 @@ impl NbdAdapter {
             .map_err(|e| AdapterError::new(ESHUTDOWN, e))?;
         let state = self.state()?;
         Self::validate_extent(&state, offset, len)?;
-        let maximum = state.maximum() as u64;
         let end = offset + len as u64;
         let (trim_start, trim_end) = if may_trim && state.engine.can_trim() {
             let unit = u64::from(state.engine.geometry().crypto_unit_size);
@@ -508,36 +558,34 @@ impl NbdAdapter {
             (end, end)
         };
         if trim_start >= trim_end {
-            return self.write_zeros(&state, offset, end, maximum, fua);
+            return self.write_zeros(&state, offset, end, fua);
         }
-        self.write_zeros(&state, offset, trim_start, maximum, false)?;
+        self.write_zeros(&state, offset, trim_start, false)?;
         let tail_fua = fua && trim_end < end;
         let trim_len = usize::try_from(trim_end - trim_start)
             .map_err(|_| AdapterError::new(EINVAL, "zero request exceeds the address space"))?;
         self.run_on(&state, move |engine| {
             Box::pin(async move { engine.trim(trim_start, trim_len, fua && !tail_fua).await })
         })?;
-        self.write_zeros(&state, trim_end, end, maximum, tail_fua)
+        self.write_zeros(&state, trim_end, end, tail_fua)
     }
 
-    /// Write zeros over `start..end` in requests of at most `maximum` bytes;
-    /// FUA on the last one.
+    /// Write zeros over `start..end`, with FUA on the last chunk.
     fn write_zeros(
         &self,
         state: &AdapterState,
         start: u64,
         end: u64,
-        maximum: u64,
         fua: bool,
     ) -> Result<(), AdapterError> {
-        let mut at = start;
-        while at < end {
-            let count = (end - at).min(maximum) as usize;
-            let last = at + count as u64 == end;
+        let length = (end - start) as usize;
+        for range in state.chunks(start, length) {
+            let at = start + range.start as u64;
+            let count = range.len();
+            let last = range.end == length;
             self.run_on(state, move |engine| {
                 Box::pin(async move { engine.write_zeroes(at, count, fua && last).await })
             })?;
-            at += count as u64;
         }
         Ok(())
     }
@@ -648,6 +696,33 @@ mod tests {
         }
         fn enter(&self, _: &tracing::span::Id) {}
         fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn chunking_preserves_the_minimum_and_never_adds_a_request() {
+        for minimum in [512, 1024, 2048] {
+            for unit in [512, 1536, 4096, 4608] {
+                for maximum in [minimum, 2 * minimum, 4 * minimum] {
+                    for first in 0..8 {
+                        for blocks in 1..=25 {
+                            let offset = u64::from(first * minimum);
+                            let len = (blocks * minimum) as usize;
+                            let mut next = 0;
+                            let mut count = 0;
+                            for range in chunk_ranges(offset, len, minimum, maximum, unit) {
+                                assert_eq!(range.start, next);
+                                assert!((1..=maximum as usize).contains(&range.len()));
+                                assert!(range.len().is_multiple_of(minimum as usize));
+                                next = range.end;
+                                count += 1;
+                            }
+                            assert_eq!(next, len);
+                            assert_eq!(count, len.div_ceil(maximum as usize));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A panic that repeats per request wrote one ERROR line each time,

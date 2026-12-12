@@ -573,20 +573,28 @@ impl Volume {
     /// storage. Each append still checks and reserves its own slot, which
     /// then finds it reserved; a failure here leaves nothing appended.
     pub fn reserve_writes(&mut self, writes: &[(u64, usize)]) -> Result<(), CoreError> {
+        self.reserve_write_records(writes.iter().copied())
+    }
+
+    /// Replay the same borrowed batch for each preflight check. Finish all
+    /// checks before passing any slots to the reservation barrier.
+    pub(crate) fn reserve_write_records(
+        &mut self,
+        writes: impl ExactSizeIterator<Item = (u64, usize)> + Clone,
+    ) -> Result<(), CoreError> {
         self.check_freshness()?;
-        if writes.iter().any(|&(_, len)| len == 0) {
+        if writes.clone().any(|(_, len)| len == 0) {
             self.refuse_empty_ciphertext()?;
         }
         let max = self.superblock.geometry.max_ciphertext_size;
-        if let Some(&(_, len)) = writes.iter().find(|&&(_, len)| len > max as usize) {
+        if let Some((_, len)) = writes.clone().find(|&(_, len)| len > max as usize) {
             return Err(CoreError::Corrupt(format!(
                 "ciphertext {len} exceeds max {max}"
             )));
         }
         self.journal
-            .check_appends(writes.iter().map(|&(_, len)| len))?;
-        let units: Vec<u64> = writes.iter().map(|&(unit, _)| unit).collect();
-        self.store.reserve_slots(&units)?;
+            .check_appends(writes.clone().map(|(_, len)| len))?;
+        self.store.reserve_slot_iter(writes.map(|(unit, _)| unit))?;
         self.sanitize();
         Ok(())
     }

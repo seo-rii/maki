@@ -246,40 +246,28 @@ impl Overlay {
 
     /// Retire state covered by a completed checkpoint.
     pub fn retire(&mut self, checkpoint_sequence: u64) {
-        let mut remove = Vec::new();
-        for (unit, entry) in self.units.iter_mut() {
-            if entry
-                .durable
-                .as_ref()
-                .map(|d| d.sequence <= checkpoint_sequence)
-                .unwrap_or(false)
-            {
-                if let Some(d) = entry.durable.take() {
-                    self.bytes = self.bytes.saturating_sub(d.ciphertext.len() as u64);
-                }
+        self.units.retain(|_, entry| {
+            if let Some(durable) = entry.durable.take_if(|d| d.sequence <= checkpoint_sequence) {
+                self.bytes -= durable.ciphertext.len() as u64;
             }
-            if entry.latest.sequence <= checkpoint_sequence {
-                self.bytes = self
-                    .bytes
-                    .saturating_sub(entry.latest.ciphertext.len() as u64);
-                self.latest_bytes = self
-                    .latest_bytes
-                    .saturating_sub(entry.latest.ciphertext.len() as u64);
-                remove.push(*unit);
-            }
-        }
-        for unit in remove {
-            self.units.remove(&unit);
-        }
-        self.pending_promotion.retain(|seq, (_, superseded)| {
-            if *seq > checkpoint_sequence {
+            if entry.latest.sequence > checkpoint_sequence {
                 return true;
             }
-            if let Some(version) = superseded {
-                self.bytes -= version.ciphertext.len() as u64;
-            }
+            let len = entry.latest.ciphertext.len() as u64;
+            self.bytes -= len;
+            self.latest_bytes -= len;
             false
         });
+        // Promotion usually consumed this entire prefix already. Leave
+        // newer writes alone, even on a busy volume with a long tail.
+        while let Some(entry) = self.pending_promotion.first_entry() {
+            if *entry.key() > checkpoint_sequence {
+                break;
+            }
+            if let (_, Some(version)) = entry.remove() {
+                self.bytes -= version.ciphertext.len() as u64;
+            }
+        }
         self.sanitize();
     }
 

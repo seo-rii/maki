@@ -243,3 +243,48 @@ fn a_long_trim_survives_power_loss() {
         &zeroed(start..end),
     );
 }
+
+#[test]
+fn perf_142_unaligned_chunks_visit_each_crypto_unit_once_when_possible() {
+    let volume = Volume::new(false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let provider = Arc::new(FakeCryptoProvider::new(UNIT as u32).with_max_batch(1, UNIT as u64));
+    let mut limits = options();
+    limits.limits.max_request_bytes = UNIT as u64;
+    let engine = runtime
+        .block_on(Engine::attach(
+            volume.backing.process(),
+            provider.clone(),
+            limits,
+        ))
+        .unwrap();
+    let adapter = NbdAdapter::from_engine(engine.clone(), runtime);
+    adapter.pwrite(&filled()[..2 * UNIT], 0, false).unwrap();
+    let offset = BLOCK as usize;
+    let payload = vec![0x39; 2 * UNIT - offset];
+    for zero in [false, true] {
+        let encrypt = provider.encrypt_calls();
+        let decrypt = provider.decrypt_calls();
+        let before = engine.monitoring_snapshot().stats;
+        if zero {
+            adapter
+                .zero(offset as u64, payload.len(), false, true)
+                .unwrap();
+        } else {
+            adapter.pwrite(&payload, offset as u64, true).unwrap();
+        }
+        let after = engine.monitoring_snapshot().stats;
+        assert_eq!(provider.encrypt_calls() - encrypt, 2);
+        assert_eq!(provider.decrypt_calls() - decrypt, 1);
+        assert_eq!(after.appended_sequence - before.appended_sequence, 2);
+        assert_eq!(after.fua_latency.count - before.fua_latency.count, 1);
+        assert_eq!(after.durable_sequence, after.appended_sequence);
+        let mut read = vec![0; payload.len()];
+        adapter.pread(&mut read, offset as u64).unwrap();
+        assert_eq!(provider.decrypt_calls() - decrypt, 3);
+        assert_eq!(read, vec![if zero { 0 } else { 0x39 }; payload.len()]);
+    }
+}
