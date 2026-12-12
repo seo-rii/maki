@@ -13,7 +13,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,16 +26,9 @@ use maki_privileged::plan::{
 
 mod failed_start;
 
-/// `eprintln!` that cannot panic. The macro panics when the write fails,
-/// and stderr can be a pipe whose reader has gone: the panic would replace
-/// the command's exit status with 101. A diagnostic that cannot be
-/// delivered is dropped instead.
-macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
+#[path = "../../output.rs"]
+mod output;
+use output::{diagnostic, print_stdout};
 
 const USAGE: &str = "usage:
   maki-attach attach --volume <v> [--config <attach.toml>] [--nbd-device /dev/nbdN]
@@ -59,20 +52,6 @@ requires the volume UUID (config or --uuid); --plan prints the plan without it."
 fn usage() -> ExitCode {
     diagnostic!("{USAGE}");
     ExitCode::from(2)
-}
-
-/// Write `text` to stdout and flush it.
-///
-/// `print!` panics when the write fails, and the panic replaces the
-/// helper's exit status with 101. A reader that has gone (`| head -3`) has
-/// what it wanted, so a closed pipe is not an error; any other failure is
-/// returned for the caller to report.
-fn print_stdout(text: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
-        _ => Ok(()),
-    }
 }
 
 /// Print a `--plan` preview, which is all that such a run produces: a plan
@@ -468,6 +447,11 @@ fn verb_plan(
         "grow" => {
             let target = size_bytes(&flag(args, "--size-bytes").unwrap_or_default())
                 .map_err(Refusal::Invalid)?;
+            if target > i64::MAX as u64 {
+                return Err(Refusal::Invalid(format!(
+                    "--size-bytes {target} exceeds the signed 64-bit NBD export limit"
+                )));
+            }
             // LVM refuses a byte size that is not sector aligned, so such a
             // target would fail on every attempt, retries included.
             if target % 512 != 0 {
@@ -656,13 +640,18 @@ fn main() -> ExitCode {
         printed += &format!("# recover disconnected volume {}; require an absent backend and unchanged persisted kernel identities before each conditional cleanup step\n", request.volume);
         // Recovery consumes the detach identity but never disconnects NBD.
         // Print only the conditional upper-layer cleanup it can execute.
-        for (index, step) in plan.steps.iter().take(2).enumerate() {
+        for (index, step) in plan
+            .steps
+            .iter()
+            .filter(|step| step.applies_to_disconnected_recovery())
+            .enumerate()
+        {
             printed += &format!("{}. {step} (only if still present)\n", index + 1);
         }
     } else if verb == "cleanup" {
         printed += &format!("# cleanup volume {}; no trusted record is success; owned connected backend follows detach; known absent backend follows recovery; foreign or unreadable backend is preserved\n", request.volume);
         for (index, step) in plan.steps.iter().enumerate() {
-            let condition = if index < 2 {
+            let condition = if step.applies_to_disconnected_recovery() {
                 "only if still present in the selected detach or recovery path"
             } else {
                 "only for the owned connected backend detach path"

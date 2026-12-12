@@ -243,7 +243,7 @@ fn samples() -> Samples {
         writes: Latencies::new(),
         reads: Latencies::new(),
         flushes: Latencies::new(),
-        concurrent_flushes: Latencies::new(),
+        concurrent_flushes: Some(Latencies::new()),
         writes_during_flush: Latencies::new(),
         writes_without_flush: Latencies::new(),
         reads_during_flush: Latencies::new(),
@@ -562,6 +562,19 @@ async fn cohorts_without_a_threshold_do_not_start_a_flush_worker() {
 }
 
 #[tokio::test]
+async fn only_an_active_flusher_takes_the_accumulated_histogram() {
+    let (engine, _) = fixture().await;
+    let pending = Arc::new(Pending::default());
+    let mut histogram = Some(Latencies::new());
+    assert!(ConcurrentFlusher::for_cohort(&engine, &pending, &mut histogram, 2, 0, 1).is_none());
+    histogram.as_mut().unwrap().record(Duration::ZERO);
+    let worker = ConcurrentFlusher::for_cohort(&engine, &pending, &mut histogram, 2, 1, 2).unwrap();
+    assert!(histogram.is_none());
+    worker.requests.submitted();
+    assert_eq!(worker.finish().await.unwrap().report().samples, 2);
+}
+
+#[tokio::test]
 async fn flush_thresholds_continue_across_drained_cohorts() {
     let (engine, _) = fixture().await;
     let mut options = options();
@@ -691,7 +704,15 @@ async fn a_concurrent_flush_runs_while_writes_are_in_flight_and_marks_them() {
     };
     let (result, ()) = tokio::join!(writes, release);
     result.unwrap();
-    assert_eq!(samples.concurrent_flushes.report().samples, 1);
+    assert_eq!(
+        samples
+            .concurrent_flushes
+            .as_ref()
+            .unwrap()
+            .report()
+            .samples,
+        1
+    );
     assert_eq!(pending.barriers_begun.load(Ordering::SeqCst), 1);
     assert_eq!(pending.barriers_ended.load(Ordering::SeqCst), 1);
     // The write that waited through the FLUSH overlapped it; the one that
@@ -825,6 +846,7 @@ async fn a_mixed_run_with_concurrent_flushes_verifies_and_accounts_every_request
 }
 
 thread_local! {
+    pub(super) static SEQUENCERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PATTERN_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1015,4 +1037,83 @@ async fn a_failed_run_releases_the_writer_only_after_its_requests_end() {
     assert!(error.starts_with("write at offset 0 failed"), "{error}");
     assert!(!error.contains("released"), "{error}");
     assert_eq!(*seen.lock().unwrap(), [true]);
+}
+
+#[tokio::test]
+async fn only_cohorts_that_can_repeat_an_address_allocate_sequencers() {
+    let mut options = options();
+    options.ops = 13;
+    let slots = 4;
+    // Short cohorts can straddle the end of the working set. No address
+    // recurs within the cohort until it exceeds a complete turn.
+    for (every, random, needs_locks) in [
+        (3, false, false),
+        (4, false, false),
+        (5, false, true),
+        (3, true, true),
+    ] {
+        options.random = random;
+        options.flush_every = Some(every);
+        let (engine, _) = fixture().await;
+        let oracle = Arc::new(Oracle::new(slots, &options).unwrap());
+        let mut samples = samples();
+        SEQUENCERS.set(0);
+        phase(
+            &engine,
+            &options,
+            slots,
+            Kind::Write,
+            &oracle,
+            &Arc::new(Pending::default()),
+            &mut samples,
+        )
+        .await
+        .unwrap();
+        assert_eq!(SEQUENCERS.get() > 0, needs_locks);
+        assert_eq!(samples.writes.report().samples, options.ops);
+        assert_eq!(
+            samples.flushes.report().samples,
+            options.ops.div_ceil(every)
+        );
+        let report = verify_final(&engine, &options, &oracle).await.unwrap();
+        assert_eq!(report.final_sweep_verified_slots, report.written_slots);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_concurrent_flush_is_joined_even_after_an_io_failure() {
+    use maki_test_support::crash_backing::FaultOp;
+    for initial in [None, Some("earlier request failed".to_owned())] {
+        let backing = Arc::new(CrashableBacking::new());
+        let engine =
+            attach_with_backing(Arc::new(FakeCryptoProvider::new(4096)), backing.clone()).await;
+        engine.write(0, &[42; 4096], false).await.unwrap();
+        backing.set_fault_hook(Some(Arc::new(|op| {
+            matches!(op, FaultOp::SyncData { path } if path.starts_with("journal/seg-"))
+                .then(|| std::io::Error::other("concurrent sync refused"))
+        })));
+        let pending = Arc::new(Pending::default());
+        let mut samples = samples();
+        let worker = ConcurrentFlusher::for_cohort(
+            &engine,
+            &pending,
+            &mut samples.concurrent_flushes,
+            1,
+            0,
+            1,
+        )
+        .unwrap();
+        worker.requests.submitted();
+        let failure = samples
+            .finish_cohort(JoinSet::new(), Some(worker), initial.clone())
+            .await
+            .unwrap_err();
+        if let Some(first) = initial {
+            assert_eq!(failure, first);
+        } else {
+            assert!(failure.starts_with("concurrent flush failed"), "{failure}");
+        }
+        assert_eq!(pending.barriers_ended.load(Ordering::SeqCst), 1);
+        engine.stop_checkpoint_worker().await;
+    }
 }

@@ -144,6 +144,11 @@ pub enum PlannedStep {
 }
 
 impl PlannedStep {
+    /// Upper layers may remain after the NBD backend is already gone.
+    pub fn applies_to_disconnected_recovery(&self) -> bool {
+        matches!(self, Self::Umount { .. } | Self::LvmDeactivate { .. })
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             PlannedStep::ModprobeNbd => "modprobe-nbd",
@@ -353,24 +358,14 @@ pub struct AttachmentIdentity {
 
 impl PartialEq for AttachmentIdentity {
     fn eq(&self, other: &Self) -> bool {
-        // Config and trusted records validate this hexadecimal UUID. Keep
-        // old record spellings compatible without folding LVM's distinct,
-        // case-sensitive alphanumeric identifiers or filesystem paths.
-        self.volume_uuid.eq_ignore_ascii_case(&other.volume_uuid)
-            && self.nbd_socket == other.nbd_socket
-            && self.mountpoint == other.mountpoint
-            && self.vg_name == other.vg_name
-            && self.lv_name == other.lv_name
-            && self.lvm_identity == other.lvm_identity
+        self.comparisons(other).into_iter().all(|(_, same)| same)
     }
 }
 
 impl AttachmentIdentity {
-    /// The settings in which `self`, configured, names another attachment
-    /// than `recorded`, by their names in the attach configuration file and
-    /// in its order. Values are never named: a refusal reaches logs, and
-    /// the operator has both sides to compare.
-    pub fn differences(&self, recorded: &Self) -> Vec<&'static str> {
+    // Only the volume UUID is case insensitive. Diagnostics follow the
+    // configuration order. Equality does not allocate a difference list.
+    fn comparisons(&self, recorded: &Self) -> [(&'static str, bool); 6] {
         [
             (
                 "volume_uuid",
@@ -382,9 +377,17 @@ impl AttachmentIdentity {
             ("lvm_identity", self.lvm_identity == recorded.lvm_identity),
             ("mountpoint", self.mountpoint == recorded.mountpoint),
         ]
-        .into_iter()
-        .filter_map(|(name, same)| (!same).then_some(name))
-        .collect()
+    }
+
+    /// The settings in which `self`, configured, names another attachment
+    /// than `recorded`, by their names in the attach configuration file and
+    /// in its order. Values are never named: a refusal reaches logs, and
+    /// the operator has both sides to compare.
+    pub fn differences(&self, recorded: &Self) -> Vec<&'static str> {
+        self.comparisons(recorded)
+            .into_iter()
+            .filter_map(|(name, same)| (!same).then_some(name))
+            .collect()
     }
 }
 

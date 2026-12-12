@@ -71,33 +71,42 @@ impl Latencies {
         self.buckets[exponent * SUBDIVISIONS + subdivision] += 1;
     }
 
-    fn percentile(&self, percent: u64) -> u64 {
-        let rank = (self.count as u128 * percent as u128).div_ceil(100) as u64;
+    /// Resolve ascending ranks in one pass. Consecutive ranks can share
+    /// the same bucket, including the separate count of zero durations.
+    fn percentiles<const N: usize>(&self, percentages: [u64; N]) -> [u64; N] {
+        debug_assert!(percentages.is_sorted());
+        let mut buckets = self.buckets.iter().enumerate();
         let mut count = self.zeroes;
-        if count >= rank {
-            return 0;
-        }
-        for (index, samples) in self.buckets.iter().enumerate() {
-            count += samples;
+        let mut bound = 0;
+        percentages.map(|percent| {
+            let rank = (self.count as u128 * percent as u128).div_ceil(100) as u64;
             if count >= rank {
-                let exponent = index / SUBDIVISIONS;
-                let subdivision = index % SUBDIVISIONS;
-                let upper = (1u128 << exponent)
-                    + (((subdivision + 1) as u128) << exponent.saturating_sub(5))
-                    - 1;
-                return upper.min(self.max_ns as u128) as u64;
+                return bound;
             }
-        }
-        self.max_ns
+            for (index, samples) in buckets.by_ref() {
+                count += samples;
+                if count >= rank {
+                    let exponent = index / SUBDIVISIONS;
+                    let subdivision = index % SUBDIVISIONS;
+                    let upper = (1u128 << exponent)
+                        + (((subdivision + 1) as u128) << exponent.saturating_sub(5))
+                        - 1;
+                    bound = upper.min(self.max_ns as u128) as u64;
+                    break;
+                }
+            }
+            bound
+        })
     }
 
     pub fn report(&self) -> LatencyReport {
+        let [p50, p95, p99] = self.percentiles([50, 95, 99]);
         LatencyReport {
             samples: self.count,
             mean_us: self.sum_ns as f64 / self.count.max(1) as f64 / 1000.0,
-            p50_upper_us: LatencyNs(self.percentile(50)),
-            p95_upper_us: LatencyNs(self.percentile(95)),
-            p99_upper_us: LatencyNs(self.percentile(99)),
+            p50_upper_us: LatencyNs(p50),
+            p95_upper_us: LatencyNs(p95),
+            p99_upper_us: LatencyNs(p99),
             max_us: LatencyNs(self.max_ns),
         }
     }
@@ -135,10 +144,10 @@ mod tests {
         for value in &values {
             histogram.record(Duration::from_nanos(*value));
         }
-        for percent in 1..=100 {
+        let ranks: [u64; 100] = std::array::from_fn(|i| i as u64 + 1);
+        for (percent, upper) in ranks.into_iter().zip(histogram.percentiles(ranks)) {
             let index = (values.len() * percent as usize).div_ceil(100) - 1;
             let exact = values[index];
-            let upper = histogram.percentile(percent);
             assert!(upper >= exact, "{percent}: {upper} < {exact}");
             assert!(
                 upper as u128 * 32 <= exact as u128 * 33,
@@ -148,10 +157,33 @@ mod tests {
     }
 
     #[test]
+    fn multiple_ranks_can_share_zero_or_a_capped_bucket() {
+        let mut histogram = Latencies::new();
+        for _ in 0..95 {
+            histogram.record(Duration::ZERO);
+        }
+        for ns in 128..133 {
+            histogram.record(Duration::from_nanos(ns));
+        }
+        let report = histogram.report();
+        assert_eq!(report.p50_upper_us, LatencyNs(0));
+        assert_eq!(report.p95_upper_us, LatencyNs(0));
+        assert_eq!(report.p99_upper_us, LatencyNs(131));
+
+        for _ in 0..100 {
+            histogram.record(Duration::from_nanos(132));
+        }
+        let report = histogram.report();
+        assert_eq!(report.p50_upper_us, LatencyNs(132));
+        assert_eq!(report.p95_upper_us, LatencyNs(132));
+        assert_eq!(report.p99_upper_us, LatencyNs(132));
+    }
+
+    #[test]
     fn empty_zero_and_repeated_samples_have_finite_consistent_reports() {
         let mut histogram = Latencies::new();
         assert_eq!(histogram.report().mean_us, 0.0);
-        assert_eq!(histogram.percentile(99), 0);
+        assert_eq!(histogram.percentiles([50, 95, 99]), [0; 3]);
         histogram.record(Duration::ZERO);
         for _ in 0..99 {
             histogram.record(Duration::from_micros(10));

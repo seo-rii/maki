@@ -4,8 +4,12 @@
 // `print!` family panics when a write fails (a closed pipe, a full disk),
 // which replaces the exit status with 101.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[path = "../../output.rs"]
+mod output;
+use output::{diagnostic, print_stdout};
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,17 +27,6 @@ use uuid::Uuid;
 
 const HELP: &str = "maki-witness init STATE_DIRECTORY VOLUME_UUID\nmaki-witness init-etcd ETCD_CONFIG.toml VOLUME_UUID\nmaki-witness serve SERVER_CONFIG.toml\nmaki-witness inspect CLIENT_CONFIG.toml\nmaki-witness fingerprint CERTIFICATE.pem\nmaki-witness --help | --version\n\ninit and init-etcd refuse existing state; serve never initializes missing state.\nserve requires exactly one state_dir or pinned etcd quorum configuration.\nTLS 1.3 and certificate allow-list authentication are mandatory.\n";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-
-/// `eprintln!` that cannot panic. The macro panics when the write fails,
-/// and stderr can be a pipe whose reader has gone: the panic would replace
-/// the command's exit status with 101. A diagnostic that cannot be
-/// delivered is dropped instead.
-macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,31 +133,19 @@ fn inspect_request() -> Request {
     }
 }
 
-/// Print what a command reports. A reader that has gone (`| head -1`) has
-/// what it wanted, so a closed pipe is not an error; `println!` would panic
-/// on it and replace the exit status with 101. Any other failure to write
-/// is the command's failure.
 fn print_result(text: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(io::Error::new(
-            error.kind(),
-            format!("writing the output failed: {error}"),
-        )),
-        _ => Ok(()),
-    }
+    print_stdout(text).map_err(|error| {
+        io::Error::new(error.kind(), format!("writing the output failed: {error}"))
+    })
 }
 
 fn report_initialization(record: &Record) -> io::Result<()> {
-    let json = serde_json::to_string(record)?;
-    let mut stdout = io::stdout().lock();
-    if let Err(error) = writeln!(stdout, "{json}").and_then(|()| stdout.flush()) {
-        if error.kind() != io::ErrorKind::BrokenPipe {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "maki-witness: warning: witness was initialized, but writing the record failed: {error}"
-            );
-        }
+    let mut json = serde_json::to_string(record)?;
+    json.push('\n');
+    if let Err(error) = print_stdout(&json) {
+        diagnostic!(
+            "maki-witness: warning: witness was initialized, but writing the record failed: {error}"
+        );
     }
     Ok(())
 }
