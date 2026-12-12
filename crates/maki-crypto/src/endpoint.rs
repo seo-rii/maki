@@ -1495,6 +1495,48 @@ impl EndpointSet {
         self.until_deadline(deadline, admit).await
     }
 
+    /// Wait for the first RPC without spending a retry pass on validation.
+    /// Arm before checking to avoid missing a concurrent completion.
+    async fn wait_for_validation(&self) {
+        let changed = self.capacity_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let mut serving_left = false;
+        let mut earliest = None;
+        for endpoint in &self.endpoints {
+            if self.serves(endpoint) {
+                return;
+            }
+            if !endpoint.validated.load(Ordering::SeqCst)
+                || endpoint.rejected.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            serving_left = true;
+            if endpoint.validating.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(ready) = endpoint.breaker.next_admission_time() {
+                let at = ready.max(endpoint.revalidation.lock().not_before);
+                earliest = Some(earliest.map_or(at, |prev: Duration| prev.min(at)));
+            }
+        }
+        if !serving_left {
+            return;
+        }
+        if let Some(when) = earliest {
+            let remaining = when.saturating_sub(self.clock.now());
+            if !remaining.is_zero() {
+                tokio::select! {
+                    _ = changed => {},
+                    _ = self.clock.sleep(remaining) => {},
+                }
+            }
+        } else {
+            changed.await;
+        }
+    }
+
     /// Record a failed attempt as this request's latest endpoint error.
     /// Once the deadline has passed, that ends the operation: the error is
     /// what [`Self::expire`] returns.
@@ -1688,7 +1730,11 @@ impl EndpointSet {
                     Err(Expired) => return Err(self.expire(last_error)),
                 };
                 let endpoint = admission.endpoint.clone();
-                let Some(probe) = endpoint.breaker.acquire() else {
+                let through = self
+                    .validator
+                    .as_ref()
+                    .map(|_| endpoint.validated_through.load(Ordering::SeqCst));
+                let Some(probe) = endpoint.breaker.acquire_validated(through) else {
                     // Readiness can change on another worker after admission.
                     // No RPC was attempted, so keep this peer eligible.
                     continue;
@@ -1826,6 +1872,17 @@ impl EndpointSet {
 
             // Backoff only separates permitted passes. Once the final pass
             // failed (or had nothing admissible), its result is already final.
+            if !attempted && self.validator.is_some() {
+                if self
+                    .until_deadline(deadline, self.wait_for_validation())
+                    .await
+                    .is_err()
+                {
+                    return Err(self.expire(last_error));
+                }
+                continue;
+            }
+
             if self
                 .config
                 .max_attempts
@@ -2038,6 +2095,23 @@ mod admission_order_tests {
 
     fn names(candidates: &[Arc<Endpoint>]) -> Vec<&str> {
         candidates.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_stale_admission_cannot_probe_a_new_circuit_before_validation() {
+        let config = BreakerConfig {
+            open_initial: Duration::ZERO,
+            ..Default::default()
+        };
+        let breaker = CircuitBreaker::new(config, Arc::new(SystemClock::new()));
+        let before = breaker.times_opened();
+        breaker.acquire().unwrap().on_endpoint_fatal();
+        assert!(breaker.would_allow());
+        assert!(breaker.acquire_validated(Some(before)).is_none());
+        assert_eq!(breaker.state(), CircuitState::Open);
+        assert!(breaker
+            .acquire_validated(Some(breaker.times_opened()))
+            .is_some());
     }
 
     #[test]
