@@ -13,7 +13,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,16 +26,9 @@ use maki_privileged::plan::{
 
 mod failed_start;
 
-/// `eprintln!` that cannot panic. The macro panics when the write fails,
-/// and stderr can be a pipe whose reader has gone: the panic would replace
-/// the command's exit status with 101. A diagnostic that cannot be
-/// delivered is dropped instead.
-macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
+#[path = "../../output.rs"]
+mod output;
+use output::{diagnostic, print_stdout};
 
 const USAGE: &str = "usage:
   maki-attach attach --volume <v> [--config <attach.toml>] [--nbd-device /dev/nbdN]
@@ -59,20 +52,6 @@ requires the volume UUID (config or --uuid); --plan prints the plan without it."
 fn usage() -> ExitCode {
     diagnostic!("{USAGE}");
     ExitCode::from(2)
-}
-
-/// Write `text` to stdout and flush it.
-///
-/// `print!` panics when the write fails, and the panic replaces the
-/// helper's exit status with 101. A reader that has gone (`| head -3`) has
-/// what it wanted, so a closed pipe is not an error; any other failure is
-/// returned for the caller to report.
-fn print_stdout(text: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
-        _ => Ok(()),
-    }
 }
 
 /// Print a `--plan` preview, which is all that such a run produces: a plan
