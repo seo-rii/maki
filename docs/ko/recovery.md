@@ -25,6 +25,8 @@ maki status /etc/maki/volumes/demo.toml
 
 | 증상 | 확인과 조치 |
 |---|---|
+| RHEL 9 계열에서 systemd가 nbdkit 실행을 거부한다 | `ls -Z /usr/sbin/nbdkit`에서 `bin_t` 레이블을 확인하고, `ausearch -m AVC,USER_AVC -ts recent`로 같은 시각의 거부 기록을 확인하세요. `ausearch`는 `audit` 패키지에 들어 있습니다. [SELinux 정책과 패키지 충돌](../getting-started/installation-rhel.md#selinux) |
+| RHEL 9 계열에서 연결한 볼륨 그룹이 `vgs`에 보이지 않는다 | LVM이 `system.devices`를 사용하면 기본 조회에서 목록 밖의 장치가 빠집니다. 연결된 장치가 `/dev/nbd0`임을 확인했다면 `vgs --readonly --devices /dev/nbd0`으로 조회하세요. 호스트의 자동 활성화를 피하려면 NBD 장치를 목록에 추가하지 마세요. [LVM 장치 목록](../getting-started/installation-rhel.md#the-lvm-devices-file) |
 | 첫 시작에서 attach 설정이 없다는 메시지가 나온다 | `/etc/maki/attach/demo.toml`은 새 볼륨을 처음 준비할 때 생성됩니다. 새 빈 볼륨인지 확인한 다음 [최초 구성 절차](../getting-started/first-volume.md)를 따르세요. 도중에 실패했다면 해당 절차의 [중단 후 복구](../getting-started/first-volume.md#recovering-from-a-failed-bootstrap)에서 이미 생성된 항목을 확인하세요. |
 | 키를 읽을 수 없거나 키 검증이 실패한다 | 원래 키 파일의 위치·소유자·권한과 서비스의 `LoadCredential=` 매핑을 [설정 안내](configuration.md)와 대조합니다. 오프라인 `maki check`가 성공해도 실제 키로 암호문을 여는 검증은 attach 때 수행됩니다. 기존 볼륨은 백업에 보관한 원래 자격증명을 복구하세요. |
 | `configuration mismatch` 또는 UUID 불일치가 나온다 | 쓰기 작업을 멈춥니다. 전자는 볼륨 TOML의 필드와 볼륨 생성 당시 값을, 후자는 attach TOML의 파일시스템·LVM 식별자와 최초 구성 기록을 비교합니다. 기대값을 현장에서 발견된 다른 장치 값으로 덮어쓰면 어떤 볼륨을 열고 있는지 확인할 수 없습니다. [식별자 검사](../storage-recovery.md#checking-storage-before-each-workload-start) |
