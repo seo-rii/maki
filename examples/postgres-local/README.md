@@ -4,6 +4,12 @@ A complete production-profile file set for one Debian PostgreSQL cluster
 (`postgresql@15-main.service`) whose data directory and WAL live on one Maki
 volume named `postgres`, encrypted with the local AES-256-GCM-SIV provider.
 
+For a [RHEL 9 RPM](../../docs/getting-started/installation-rhel.md)
+evaluation, review the [AppStream unit and data directory](../../docs/deployment/postgres.md#rhel-9-appstream)
+before using these files. The drop-in's installation comments and the
+checklist below name Debian's cluster service. PostgreSQL on EL9 has no
+Maki qualification results.
+
 | File | Installs as | Owner and mode |
 |---|---|---|
 | [`volume.toml`](volume.toml) | `/etc/maki/volumes/postgres.toml` | `root:maki 0640` |

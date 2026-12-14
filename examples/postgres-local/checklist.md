@@ -3,6 +3,13 @@
 Tick every box before handing the host to a workload. Each item links to the
 rule it enforces. Guide: [PostgreSQL deployment](../../docs/deployment/postgres.md).
 
+This checklist follows the Debian 12 example. For an EL9 evaluation,
+use the [RHEL 9 installation guide](../../docs/getting-started/installation-rhel.md)
+and [AppStream checks](../../docs/deployment/postgres.md#rhel-9-appstream).
+Use the installed database unit throughout, including for the drop-in,
+startup gate and stop wait. EL9 remains unqualified and does not meet the
+host criterion below.
+
 ## Host
 
 - [ ] Debian 12 with the kernel `nbd` module loaded at boot
