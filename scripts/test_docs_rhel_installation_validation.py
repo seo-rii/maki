@@ -22,7 +22,12 @@ GUIDE = ROOT / "docs/getting-started/installation-rhel.md"
 SPEC = ROOT / "packaging/rpm/maki.spec"
 BUILDER = ROOT / "packaging/rpm/build-rpm.py"
 RPM_README = ROOT / "packaging/rpm/README.md"
-LINKED_FROM = ("README.md", "docs/README.md", "docs/status.md", "docs/deployment/support-matrix.md")
+LINKED_FROM = (
+    "README.md", "docs/README.md", "docs/status.md", "docs/deployment/support-matrix.md",
+    "docs/getting-started/operator-guide.md", "docs/getting-started/quickstart.md",
+    "docs/getting-started/first-volume.md", "docs/operations.md",
+    "docs/ko/README.md", "docs/ko/quickstart.md",
+)
 
 
 def commands(path):
@@ -117,12 +122,18 @@ class RhelInstallationGuide(unittest.TestCase):
         self.assertEqual(len(rows), 1, rows)
         self.assertEqual(rows[0].split("|")[2].strip(), "Not qualified")
 
-    def test_guide_is_linked_where_installation_guides_are_listed(self):
+    def test_support_matrix_uses_the_packaged_nbdkit_minimum(self):
+        [minimum] = re.findall(r"^nbdkit-server >= ([0-9.]+)$", "\n".join(static_requires()), re.M)
+        matrix = (ROOT / "docs/deployment/support-matrix.md").read_text()
+        self.assertIn(f"nbdkit {minimum} or later", " ".join(matrix.split()))
+
+    def test_shared_guides_link_both_installation_paths(self):
         for name in LINKED_FROM:
             path = ROOT / name
-            target = os.path.relpath(GUIDE, path.parent).replace(os.sep, "/")
-            with self.subTest(page=name):
-                self.assertTrue(f"]({target})" in path.read_text(), f"{name} does not link {target}")
+            for guide in (GUIDE, GUIDE.with_name("installation-debian.md")):
+                target = os.path.relpath(guide, path.parent).replace(os.sep, "/")
+                with self.subTest(page=name, guide=guide.name):
+                    self.assertTrue(f"]({target})" in path.read_text(), f"{name} does not link {target}")
 
 
 if __name__ == "__main__":
