@@ -7,8 +7,9 @@ package with every dependency satisfied. It ends where the
 
 Debian 12 is the [primary platform](../deployment/support-matrix.md).
 On every change CI runs the
-[install steps](#install-the-maki-package), the quick start and its
-first-volume bootstrap as written in a booted Debian 12 cloud image, after
+[install steps](#install-the-maki-package) and the quick start, with its
+volume setup and provisioning commands, as written in a booted Debian 12
+cloud image, after
 refreshing its package lists ([testing](../testing.md#automated-ci)). That
 guest is a KVM virtual machine on a GitHub runner VM, on GitHub's hardware,
 not a bare-metal host.
@@ -172,8 +173,8 @@ sockets under `/run/maki`.
 
 - [Quick start](quickstart.md): create a key, a volume and a first
   filesystem, attach it, and survive a restart.
-- [Provisioning the first volume](first-volume.md): the LVM and XFS bootstrap
-  in detail.
+- [Provisioning the first volume](first-volume.md): what `maki volume setup`
+  and `maki-attach provision` do, in detail.
 - [Operations](../operations.md): the full lifecycle reference.
 
 ## Upgrading

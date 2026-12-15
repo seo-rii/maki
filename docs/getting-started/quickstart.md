@@ -3,7 +3,8 @@
 [한국어 빠른 시작](../ko/quickstart.md)
 
 Create one volume with local AES-256-GCM-SIV, write a file, stop the
-packaged services and read the file back after a restart. Run the steps in
+packaged services and read the file back after a restart. Two commands set
+the volume up; the rest starts it, uses it and stops it. Run the steps in
 order in a root Bash shell on a disposable 64-bit host.
 
 Remote crypto providers, pinned NBD devices, database workloads and
@@ -13,153 +14,88 @@ after this page.
 
 ## Choose your host
 
-| Host | Before creating the key |
+| Host | Before creating the volume |
 |---|---|
 | [Debian 12](installation-debian.md) | Install the `.deb` with `apt`. It pulls in `nbdkit`. |
 | [RHEL 9 or a related EL9 distribution](installation-rhel.md) | Install the `.rpm` with `dnf` using BaseOS and AppStream. Let the RPM pull in `nbdkit-server`. The `nbdkit` metapackage and `nbdkit-selinux` [conflict with Maki](installation-rhel.md#selinux). |
 
 Finish the installation guide, including `modprobe nbd` and the systemd
-unit check. Key creation needs `python3` (`apt install python3` on Debian
-or `dnf install python3` on EL9). Reserve at least 10 GiB under
-`/var/lib/maki`, an unused `/dev/nbd0` and an unused VG name `vg_maki_demo`.
-The mountpoint `/srv/demo` must not exist.
+unit check. Reserve at least 10 GiB under `/var/lib/maki` and an unused VG
+name `vg_maki_demo`. The mountpoint `/srv/demo` must not exist, or be an
+empty directory of root.
 
-Steps 1–9 are identical on both platforms. [CI](../testing.md#automated-ci)
+Steps 1–7 are identical on both platforms. [CI](../testing.md#automated-ci)
 runs them in Debian 12 and Rocky Linux 9 guests with SELinux enforcing on
 Rocky. RHEL 9 itself is untested. [Production approval](../status.md#release-state)
 is pending for all platforms.
 
-## 1. Create the key
-
-The packaged data-plane unit loads one credential named `crypto-token` from
-`/etc/maki/secrets/<volume>.token`. For the local provider that file *is*
-the 32-byte AES key (raw bytes or 64 hex characters).
+## 1. Create the volume
 
 ```bash
-bash <<'BASH'
-set -euo pipefail
-umask 077
-install -d -m 0700 -o root -g root /etc/maki/secrets
-python3 - <<'PY'
-import os
-import tempfile
-
-target = "/etc/maki/secrets/demo.token"
-directory = os.path.dirname(target)
-directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-try:
-    with tempfile.NamedTemporaryFile(dir=directory, prefix=".maki-key-") as key:
-        os.fchmod(key.fileno(), 0o400)
-        key.write(os.urandom(32))
-        key.flush()
-        os.fsync(key.fileno())
-        # Atomic publication refuses every existing path, including symlinks.
-        os.link(key.name, target, follow_symlinks=False)
-    os.fsync(directory_fd)
-finally:
-    os.close(directory_fd)
-PY
-BASH
+maki volume setup demo --size 8GiB
 ```
 
-Run the whole block and continue only if it succeeds. It publishes a complete
-key with mode `0400` and refuses to replace an existing file or symlink, even
-as root. If the name already exists, preserve it and inspect the existing
-volume instead of deleting it to retry. A failure before publication removes
-the temporary file; a failure after publication leaves the complete key in
-place for inspection. Never regenerate that key to bypass an error.
+One command, as root, makes everything the packaged units read for a volume
+named `demo`:
 
-Back this file up separately from the backing directory. Without it the
+| File | What it is |
+|---|---|
+| `/etc/maki/secrets/demo.token` | A new 32-byte AES key from the operating system's random source, `root`, mode `0400`. The data-plane unit loads it as the credential `crypto-token`. |
+| `/etc/maki/volumes/demo.toml` | The volume configuration, `root:maki`, mode `0640`: local AES-256-GCM-SIV, 4096-byte blocks, an 8 GiB export (fixed after creation). |
+| `/var/lib/maki/demo` | The backing directory, owned by the daemon user `maki`, holding the new volume. |
+
+It refuses, before it changes anything, a name whose key, configuration or
+backing directory already exists: it never replaces a key or a volume. If
+it stops later, it says which files it left and how to continue. Never
+regenerate a key to get past an error.
+
+Back the key file up separately from the backing directory. Without it the
 volume is unreadable; with it and the backing directory the volume is
 recoverable on any host.
 
-## 2. Write the volume configuration
-
-Save the following as `demo.toml` in your working directory. The command
-below installs it as `/etc/maki/volumes/demo.toml` with owner `root:maki`
-and mode `0640`.
-
-```toml
-config_schema_version = 1
-
-[volume]
-name = "demo"
-max_virtual_size = "8GiB"       # size of the exported block device; fixed after create
-device_block_size = 4096
-crypto_unit_size = 4096
-shard_logical_size = "1GiB"
-
-[crypto]
-provider = "local-aes-gcm-siv"
-crypto_compatibility_id = "local-aes-gcm-siv-v1"
-# The key arrives as the systemd credential `crypto-token`; never a literal.
-key = { source = "credential", name = "crypto-token" }
-
-[crypto.capabilities]
-supported_plaintext_sizes = [4096]
-max_ciphertext_size = 4384
-
-[backing]
-root = "/var/lib/maki/demo"
-journal_segment_size = "64MiB"
-journal_max_bytes = "512MiB"
-checkpoint_reserve_bytes = "512MiB"
-journal_emergency_reserve_bytes = "256MiB"
-
-[nbd]
-socket = "/run/maki/demo/nbd.sock"
-device_block_size = 4096
-
-[control]
-socket = "/run/maki-control/demo/control.sock"
-group = "maki-admin"
-```
+Look at what it made:
 
 ```bash
-install -m 0640 -o root -g maki demo.toml /etc/maki/volumes/demo.toml
-```
-
-Every loader refuses a configuration that its group or others can write, that
-a user other than root or the loading process's user owns, a symlink, or a file
-with a second hard link; `install` creates exactly the accepted file
-([configuration file](../configuration.md#configuration-file)).
-The [configuration reference](../configuration.md) explains every section.
-The `[security]` defaults (locked secret buffers, no core dumps) apply
-without being written; the production profile additionally sets
-`require_secure_swap_policy = true`.
-
-## 3. Create the volume
-
-The backing tree must be owned by the daemon user, so create it as `maki`:
-
-```bash
-install -d -o maki -g maki -m 0700 /var/lib/maki/demo &&
-    runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml &&
+cat /etc/maki/volumes/demo.toml &&
     maki volume inspect /etc/maki/volumes/demo.toml &&
     maki check /etc/maki/volumes/demo.toml
 ```
 
-`inspect` prints the volume UUID the bootstrap will pin and the format-file
-sizes at full allocation. Continue to provisioning only if the entire block
-succeeds.
+`inspect` prints the volume UUID and the format-file sizes at full
+allocation. The [configuration reference](../configuration.md) explains
+every section of the file; the `[security]` defaults (locked secret buffers,
+no core dumps) apply without being written, and the production profile
+additionally sets `require_secure_swap_policy = true`. For another provider,
+cipher or geometry, write the configuration yourself and create the volume
+from it: [creating a volume by hand](first-volume.md#creating-a-volume-by-hand).
 
-## 4. Provision LVM and XFS on the export
+## 2. Provision LVM and XFS on the export
 
-Follow [provisioning the first volume](first-volume.md#1-provision-and-record-the-layout)
-with the `demo` defaults. Run its entire Bash block, then return here only if
-it succeeds. It checks that the NBD device, VG/LV names and mountpoint are
-unused, stops on every failed command or size mismatch, and checks the live
-NBD and device-mapper identities immediately before creating XFS. It writes
-`/etc/maki/attach/demo.toml` with the observed UUIDs and releases the bootstrap
-layout.
+`maki-attach attach` mounts an existing XFS filesystem on an existing LVM
+logical volume, and a new volume exports an empty block device. Create the
+layout once:
 
-If it stops after printing its record (`/etc/maki/attach/demo.bootstrap`), it
-has changed the host: follow that guide's
-[recovery notes](first-volume.md#recovering-from-a-failed-bootstrap), which run
-the same block again to continue from the record. Do not continue at the
-formatting command or overwrite an existing filesystem.
+```bash
+maki-attach provision --volume demo
+```
 
-## 5. Review the attach configuration
+The helper starts the daemon, connects the export to a free NBD device,
+refuses an export that holds any signature, creates the PV, the VG
+`vg_maki_demo`, the LV `data` and XFS on it, writes the volume's sentinel,
+releases everything again and writes `/etc/maki/attach/demo.toml` with the
+UUIDs it observed. It prints each command before it runs it;
+`maki-attach provision --volume demo --plan` prints them without running
+anything. The first daemon start binds the configured key to the volume
+([key binding](../operations.md#key-binding-at-first-attach)).
+
+If it fails, it has released the export and says whether to run it again
+or to recreate the volume first; a run that could not release says to run
+the same command again. [Provisioning the first volume](first-volume.md)
+describes what it checks, its options and
+[how a failed run is continued](first-volume.md#recovering-from-a-failed-provisioning).
+Never format the logical volume by hand to get past a failure.
+
+## 3. Review the attach configuration
 
 ```bash
 cat /etc/maki/attach/demo.toml
@@ -168,7 +104,7 @@ maki-attach attach --volume demo --plan
 
 The plan lists every command the helper would run. Nothing has executed yet.
 
-## 6. Start the lifecycle and write data
+## 4. Start the lifecycle and write data
 
 ```bash
 (
@@ -179,7 +115,6 @@ systemctl is-active --quiet maki-attach@demo.service
 maki-attach verify --volume demo
 findmnt /srv/demo
 cat /srv/demo/.maki-sentinel                 # equals volume_uuid in the attach configuration
-sed -i 's/^init_sentinel = true/init_sentinel = false/' /etc/maki/attach/demo.toml
 
 echo "hello from maki $(date -u +%FT%TZ)" > /srv/demo/hello.txt
 sync
@@ -191,7 +126,7 @@ maki status /etc/maki/volumes/demo.toml
 before every start. The subshell stops at the first failure, and the identity
 gate runs before creating any workload data. `status` should report `state: ready`.
 
-## 7. Planned stop with a durability acknowledgement
+## 5. Planned stop with a durability acknowledgement
 
 `maki drain` closes I/O admission, flushes and checkpoints, and returns the
 checkpoint sequence as an explicit acknowledgement that everything written so
@@ -251,7 +186,7 @@ wait_stopped maki-attach@demo.service maki@demo.service &&
 `systemctl is-active` is not a stop test: it also fails while a unit is still
 `deactivating` or has `failed`, so `wait_stopped` polls for `inactive`.
 
-## 8. Start again and read the data back
+## 6. Start again and read the data back
 
 ```bash
 systemctl start maki-workload@demo.target &&
@@ -269,7 +204,7 @@ Do not enable `maki@demo.service` or `maki-attach@demo.service` directly;
 the target owns their ordering and the recovery unit
 ([why](../operations.md#privileged-helper)).
 
-## 9. Clean up
+## 7. Clean up
 
 ```bash
 systemctl disable --now maki-workload@demo.target &&
@@ -279,10 +214,10 @@ wait_stopped maki-attach@demo.service maki@demo.service &&
     shred -u /etc/maki/secrets/demo.token
 ```
 
-`rmdir` removes the empty mountpoint the bootstrap created, so this guide can
-run again: the bootstrap refuses an existing mountpoint. It refuses a
+`rmdir` removes the empty mountpoint that provisioning created. It refuses a
 directory that is still a mountpoint or not empty, which stops the cleanup
-before any volume file is deleted.
+before any volume file is deleted. With the key, the configuration and the
+backing directory gone, this guide can run again from step 1.
 
 ## What you have and have not seen
 

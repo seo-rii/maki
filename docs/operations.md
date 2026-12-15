@@ -82,9 +82,11 @@ volumes' helpers do not wait for this device, and take it again before they
 retire the record ([privileged helper](#privileged-helper)).
 
 A new volume exports an empty device. Before its first `maki-attach attach`,
-create the PV, VG, XFS data LV and record their identities as described in
-[provisioning the first volume](getting-started/first-volume.md); the
-[quick start](getting-started/quickstart.md) runs the whole sequence once.
+run `maki-attach provision --volume <volume>` once: it creates the PV, the
+VG and the XFS data LV and records their identities in the attach
+configuration ([provisioning the first volume](getting-started/first-volume.md));
+the [quick start](getting-started/quickstart.md) runs the whole sequence
+once.
 Which hosts, backing stores and storage topologies are covered is listed in
 the [support matrix](deployment/support-matrix.md).
 

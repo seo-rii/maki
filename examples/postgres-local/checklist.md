@@ -46,8 +46,8 @@ host criterion below.
 - [ ] `/etc/maki/attach/postgres.toml` is `root:root 0600`
 - [ ] `volume_uuid`, `fs_uuid` and the complete `[lvm_identity]` are pinned from
       an independent inventory ([identity rules](../../docs/configuration.md#privileged-attachment-identity))
-- [ ] `init_sentinel` is `false` after the first attach and
-      `<mountpoint>/.maki-sentinel` holds the volume UUID
+- [ ] `init_sentinel` is `false` and `<mountpoint>/.maki-sentinel` holds the
+      volume UUID
 - [ ] `maki-attach attach --volume postgres --plan` was reviewed
 - [ ] `maki-attach verify --volume postgres` exits 0
 

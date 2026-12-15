@@ -20,7 +20,7 @@ continues through a restore test and removal. [한국어 운영 안내](ko/READM
 | Install the Debian 12 package (`.deb`) | [Debian 12 installation](getting-started/installation-debian.md) |
 | Install the EL9 package (`.rpm`) for evaluation | [RHEL 9 installation](getting-started/installation-rhel.md), [SELinux](getting-started/installation-rhel.md#selinux), [LVM devices file](getting-started/installation-rhel.md#the-lvm-devices-file) |
 | Run one volume end to end and survive a restart | [Quick start](getting-started/quickstart.md) |
-| Create the first LVM/XFS layout on a new export | [Provisioning the first volume](getting-started/first-volume.md) |
+| Create a volume and its first LVM/XFS layout with `maki volume setup` and `maki-attach provision` | [Provisioning the first volume](getting-started/first-volume.md) |
 
 ## Deployment
 

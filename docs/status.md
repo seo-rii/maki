@@ -268,9 +268,10 @@ Each of these scoped campaigns is a dated record; the
   ([testing](testing.md#automated-ci)): the privileged runner's attach,
   detach while another process holds the device open, nbdkit killed under
   the mount and cleaned up on both of cleanup's paths, the Debian guide's
-  install steps, the quick start and its first-volume bootstrap as written
-  (also with the bootstrap stopped once, at `mkfs.xfs` or at `vgchange`, and
-  continued) under systemd with the installed units,
+  install steps and the quick start as written, whose volume `maki volume
+  setup` creates and `maki-attach provision` provisions (also with the
+  provisioning stopped once, at `mkfs.xfs` or at `vgchange`, and continued),
+  under systemd with the installed units,
   and three volumes stopped together while their devices are held open.
   These are local-provider volumes on GitHub's runner kernels, and nbdkit is
   killed only while the filesystem is idle after a sync. How often something
@@ -283,8 +284,9 @@ Each of these scoped campaigns is a dated record; the
   guest per suite, with images pinned by digest
   ([testing](testing.md#automated-ci)). In one guest per distribution, as
   root on its own kernel, systemd and udev, the installation guide's host
-  steps (the RHEL guide's on Rocky Linux), the quick start and the
-  first-volume bootstrap run as written with the package built from the
+  steps (the RHEL guide's on Rocky Linux) and the quick start, with its
+  `maki volume setup` and `maki-attach provision`, run as written with the
+  package built from the
   commit on that distribution; in another, as the guest's user `ci` with
   passwordless sudo, the privileged runner's lifecycle runs with that
   package's binaries. On Rocky Linux the job requires, after either suite,

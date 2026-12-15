@@ -102,37 +102,14 @@ metadata and PostgreSQL's own temporary space
 ## 3. Credential
 
 ```bash
-bash <<'BASH'
-set -euo pipefail
-umask 077
-install -d -m 0700 -o root -g root /etc/maki/secrets
-python3 - <<'PY'
-import os
-import tempfile
-
-target = "/etc/maki/secrets/postgres.token"
-directory = os.path.dirname(target)
-directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-try:
-    with tempfile.NamedTemporaryFile(dir=directory, prefix=".maki-key-") as key:
-        os.fchmod(key.fileno(), 0o400)
-        key.write(os.urandom(32))
-        key.flush()
-        os.fsync(key.fileno())
-        # Atomic publication refuses every existing path, including symlinks.
-        os.link(key.name, target, follow_symlinks=False)
-    os.fsync(directory_fd)
-finally:
-    os.close(directory_fd)
-PY
-BASH
+maki key generate /etc/maki/secrets/postgres.token
 ```
 
-Run the whole block and continue only on success. Existing files and symlinks
-are refused without changing their contents. Preserve an existing key; do not
-delete it to make initialization succeed. The complete `0400` key is published
-only after its bytes are synced. A later directory-sync failure leaves that
-key in place for inspection, rather than removing or regenerating it.
+The command writes 32 bytes from the operating system's random source,
+`root` with mode `0400`, and publishes the file only once its bytes are
+synced. It refuses every existing name, a symlink included, without changing
+it. Preserve an existing key; do not delete it to make initialization
+succeed.
 
 The packaged unit loads it as `crypto-token`. Store a copy in the
 deployment's secret store, never in the same backup as the backing directory.
@@ -141,34 +118,33 @@ not a file replacement.
 
 ## 4. Storage layout and attach configuration
 
-Provision the layout with the bootstrap block of
-[provisioning the first volume](../getting-started/first-volume.md#1-provision-and-record-the-layout).
-That block is written for `demo`; set its variables together for this volume
-before running it:
+Provision the layout once, as root:
 
-| Variable | Value for `postgres` |
-|---|---|
-| `volume` | `postgres` |
-| `dev` | an unused NBD device (`/dev/nbd0` when it is free) |
-| `expected_bytes` | `volume.max_virtual_size` in bytes: `1099511627776` for the example's `1TiB` |
-| `block_size` | `volume.device_block_size`: `4096` |
-| `vg`, `lv` | `vg_maki_postgres`, `data` |
-| `lv_size` | the data LV's size, which must fit the exported device (the `demo` block makes 6G of 8 GiB) |
-| `mountpoint` | `/srv/postgres` |
-| `config` | `/etc/maki/volumes/postgres.toml` |
-| `socket` | the configuration's `nbd.socket`: `/run/maki/postgres/nbd.sock` |
-| `attach_config` | `/etc/maki/attach/postgres.toml` |
-| `record` | `/etc/maki/attach/postgres.bootstrap` |
+```bash
+maki-attach provision --volume postgres
+```
 
-The bootstrap writes `/etc/maki/attach/postgres.toml` itself (`root:root
-0600`) from the identities it observed, with `init_sentinel = true`, and
-refuses to start when that file already exists. Keep the file it writes: do
-not install [`attach.toml`](../../examples/postgres-local/attach.toml) before
-it or over it. The example shows the same keys with placeholders and serves
-only to review the generated file. Review that file and the plan as the
-bootstrap page's step 2 describes, but skip its step 3, which starts the
-`demo` target: this volume's first attach is the target start in step 5
-below, after which `init_sentinel` is set to `false`.
+The helper's defaults are this guide's layout: the VG `vg_maki_postgres`, the
+LV `data` over the whole VG, XFS, the mountpoint `/srv/postgres`, the socket
+`/run/maki/postgres/nbd.sock` and 4096-byte blocks. Pass `--size-bytes` for
+a smaller LV that `maki-attach grow` can extend later; the export size itself
+is fixed. `--plan` prints every command without running one.
+[Provisioning the first volume](../getting-started/first-volume.md#2-provision-the-layout)
+describes what the run checks and how one that stopped
+[is continued](../getting-started/first-volume.md#recovering-from-a-failed-provisioning).
+
+The helper writes `/etc/maki/attach/postgres.toml` itself (`root:root
+0600`) from the identities it observed, with `init_sentinel = false`: it has
+written the sentinel already. It refuses to start when that file exists.
+Keep the file it writes: do not install
+[`attach.toml`](../../examples/postgres-local/attach.toml) before it or over
+it. The example shows the same keys with placeholders and serves only to
+review the generated file. Review that file and the plan:
+
+```bash
+cat /etc/maki/attach/postgres.toml
+maki-attach attach --volume postgres --plan
+```
 
 Mountpoint: `/srv/postgres`. The PostgreSQL data directory and `pg_wal` both
 live on this filesystem; do not split WAL onto unencrypted storage.
@@ -188,7 +164,8 @@ in its `/etc/postgresql-common/createcluster.conf` and only then install
 `postgresql-15`, or, after confirming that the default cluster holds no data,
 remove it with `pg_dropcluster --stop 15 main`.
 
-Create the cluster on the mounted volume once the first attach has succeeded:
+Create the cluster on the mounted volume. The target start in this block is
+the volume's first attach:
 
 ```bash
 (
@@ -208,15 +185,6 @@ cluster's files on the host filesystem. Afterwards `pg_lsclusters` must show
 `/srv/postgres/15/main` as the data directory of `15 main`; any other
 directory there means the next step would register a cluster that is not on
 the volume.
-
-That target start was the volume's first attach, which created the sentinel.
-Check it and turn sentinel creation off, so a later attach on a wrong or
-empty filesystem cannot plant a new one:
-
-```bash
-cat /srv/postgres/.maki-sentinel          # the volume UUID
-sed -i 's/^init_sentinel = true/init_sentinel = false/' /etc/maki/attach/postgres.toml
-```
 
 Then install the drop-in
 [`postgresql.service.d/10-maki.conf`](../../examples/postgres-local/postgresql.service.d/10-maki.conf)

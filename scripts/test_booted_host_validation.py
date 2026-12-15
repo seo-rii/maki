@@ -325,10 +325,11 @@ class Payload(unittest.TestCase):
                 with quiet():
                     self.driver.payload(guest, "guides", self.package(guest), output, self.checkout)
                 program = (output / "quickstart" / "quickstart.sh").read_text()
-                self.assertIn(f"holds {guest.package} and demo.toml", program)
+                self.assertIn(f"holds {guest.package}, on a disposable host", program)
                 self.assertIn("step='[1/", program)
                 self.assertIn(first_step, program.split("step='[2/", 1)[0])
-                self.assertTrue((output / "quickstart" / "demo.toml").is_file())
+                self.assertEqual(sorted(path.name for path in (output / "quickstart").iterdir()),
+                                 sorted(["quickstart.sh", guest.package]))
                 self.assertEqual((output / "quickstart" / guest.package).read_bytes(),
                                  b"package " + name.encode())
                 self.assertEqual((output / "booted-host-guest.py").read_bytes(), GUEST_SCRIPT.read_bytes())
@@ -1108,8 +1109,7 @@ class GuestPhases(unittest.TestCase):
         # own status must still fail the phase.
         quickstart = self.root / "quickstart"
         quickstart.mkdir()
-        for name in ("demo.toml", "maki.deb"):
-            (quickstart / name).write_text("fixture\n")
+        (quickstart / "maki.deb").write_text("fixture\n")
         # A program that ends with status 0 before its last step (a block
         # that replaced the shell) never prints the completion line.
         completion = f"echo done\nprintf '\\n%s\\n' '{self.guest.QUICKSTART_COMPLETION}'\n"
@@ -1288,7 +1288,7 @@ class GuestPhases(unittest.TestCase):
     def test_the_archive_leaves_out_the_package_the_snapshot_and_the_builds(self):
         quickstart = self.root / "quickstart"
         quickstart.mkdir()
-        for name in ("quickstart.sh", "quickstart.log", "demo.toml", "maki.deb", "maki.rpm"):
+        for name in ("quickstart.sh", "quickstart.log", "maki.deb", "maki.rpm"):
             (quickstart / name).write_text(name)
         run = self.root / "run"
         for name in ("source/scripts", "target/prebuilt", "build/debug", "sources-note"):
@@ -1303,7 +1303,7 @@ class GuestPhases(unittest.TestCase):
             names = sorted(member.name for member in members.getmembers())
         self.assertEqual(names, ["privileged-run", "privileged-run/run.log", "privileged-run/sources-note",
                                  "privileged-run/sources-note/file", "quickstart",
-                                 "quickstart/demo.toml", "quickstart/quickstart.log",
+                                 "quickstart/quickstart.log",
                                  "quickstart/quickstart.sh"])
         self.assertEqual(archive.stat().st_mode & 0o777, 0o644)
 

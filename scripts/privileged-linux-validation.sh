@@ -1479,8 +1479,8 @@ finish_opener
 require_released "detach with an opener of $device"
 pass "detach waited for the opener to close $device and completed in one run"
 
-# The sentinel exists now. Later attaches run with init_sentinel off, as the
-# first-volume guide has the operator set it after the first attach.
+# The sentinel exists now. Later attaches run with init_sentinel off, as
+# every attach of a volume that `maki-attach provision` provisioned does.
 sed 's/^init_sentinel = true$/init_sentinel = false/' "$run_dir/attach.toml" \
     >"$run_dir/attach-reattach.toml"
 grep -qx 'init_sentinel = false' "$run_dir/attach-reattach.toml" ||
