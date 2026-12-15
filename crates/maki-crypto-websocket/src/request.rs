@@ -3,10 +3,9 @@
 //! serializer/base64 scratch and tungstenite's framing buffers remain outside
 //! this owner's zeroization guarantee.
 
-use std::io::{self, Cursor, Write};
-
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
+use maki_crypto::remote::{FixedRequestWriter, RequestLength};
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -59,27 +58,6 @@ impl Serialize for EncodedPayload<'_> {
     }
 }
 
-pub(super) struct LengthCounter {
-    pub(super) bytes: usize,
-    pub(super) limit: usize,
-}
-
-impl Write for LengthCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let next = self
-            .bytes
-            .checked_add(bytes.len())
-            .filter(|next| *next <= self.limit && *next <= isize::MAX as usize)
-            .ok_or_else(|| io::Error::other("request exceeds frame limit"))?;
-        self.bytes = next;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn request<'a>(
     id: u64,
     op: &'a str,
@@ -119,20 +97,14 @@ pub(super) fn encoded_length(
     let too_large = || {
         CryptoError::NonRetryableRequest(format!("request exceeds frame limit {max_frame_bytes}"))
     };
-    let mut counter = LengthCounter {
-        bytes: 0,
-        limit: max_frame_bytes,
-    };
+    let mut counter = RequestLength::new(max_frame_bytes);
     serde_json::to_writer(&mut counter, &request(id, op, context, items, false))
         .map_err(|_| too_large())?;
-    items
-        .iter()
-        .try_fold(counter.bytes, |total, (_, data)| {
-            base64_length(data.len())
-                .and_then(|payload| total.checked_add(payload))
-                .filter(|total| *total <= max_frame_bytes && *total <= isize::MAX as usize)
-        })
-        .ok_or_else(too_large)
+    for (_, data) in items {
+        let length = base64_length(data.len()).ok_or_else(too_large)?;
+        counter.add_bytes(length).map_err(|_| too_large())?;
+    }
+    Ok(counter.bytes())
 }
 
 pub(super) fn encode_request(
@@ -155,19 +127,12 @@ pub(super) fn serialize_fixed<T: Serialize>(
     value: &T,
     length: usize,
 ) -> Result<SecretBuffer, CryptoError> {
-    // A growing Vec could free old plaintext allocations during reallocation.
-    // This initialized, fixed buffer is guarded before its first write and
-    // its Cursor refuses to grow, including on a partial serialization error.
-    let mut encoded = SecretBuffer::zeroed(length);
-    let mut writer = Cursor::new(encoded.expose_mut());
+    let mut writer = FixedRequestWriter::new(length)?;
     serde_json::to_writer(&mut writer, value)
         .map_err(|_| CryptoError::NonRetryableRequest("request serialization failed".into()))?;
-    if writer.position() != length as u64 {
-        return Err(CryptoError::NonRetryableRequest(
-            "request serialization length mismatch".into(),
-        ));
-    }
-    Ok(encoded)
+    writer.finish().ok_or_else(|| {
+        CryptoError::NonRetryableRequest("request serialization length mismatch".into())
+    })
 }
 
 struct FrameOwner(SecretBuffer);

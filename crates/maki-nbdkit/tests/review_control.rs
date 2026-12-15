@@ -16,6 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use serde_json::{json, Value};
 
 use maki_control::protocol::{read_response, send_command, Request};
+use maki_control::server::ControlBackend;
 use maki_nbdkit::adapter::NbdAdapter;
 
 fn config(root: &str, socket: &str) -> String {
@@ -119,6 +120,16 @@ mode = \"read\"
 
     let metrics = client.call("metrics", None, Value::Null);
     assert_eq!(metrics["data"]["maki_volume_state"], json!(1));
+    let public = adapter.control_backend("ctlvol").unwrap();
+    let direct = client.runtime.block_on(public.status());
+    assert_eq!(direct["crypto"], status["data"]["crypto"]);
+    assert_eq!(direct["crypto"]["batched"], false);
+    let count = "maki_crypto_latency_seconds_count";
+    assert_eq!(
+        client.runtime.block_on(public.metrics())[count],
+        metrics["data"][count]
+    );
+    drop(public);
     assert!(metrics["data"]["maki_checkpoints_total"].as_u64().unwrap() >= 1);
     // Write refusals by cause and admission's inline reclaims are counters
     // from attach on, zero while nothing was refused or reclaimed.

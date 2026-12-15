@@ -2,22 +2,32 @@
 
 [한국어 빠른 시작](../ko/quickstart.md)
 
-One volume, local AES-256-GCM-SIV, the packaged systemd lifecycle, a file
-written and read back across a full stop and start. Every command is meant
-to be pasted in order on a disposable Debian 12 host as root.
+Create one volume with local AES-256-GCM-SIV, write a file, stop the
+packaged services and read the file back after a restart. Run the steps in
+order in a root Bash shell on a disposable 64-bit host.
 
 Remote crypto providers, pinned NBD devices, database workloads and
 production hardening are deliberately left out; the
 [PostgreSQL deployment guide](../deployment/postgres.md) is the next step
 after this page.
 
-Before you start:
+## Choose your host
 
-- Maki is [installed](installation-debian.md).
-- `/srv/demo` and `/dev/nbd0` are unused. The host has at least 10 GiB free
-  under `/var/lib/maki`.
-- You have read the [status page](../status.md): nothing here is
-  production-qualified.
+| Host | Before creating the key |
+|---|---|
+| [Debian 12](installation-debian.md) | Install the `.deb` with `apt`. It pulls in `nbdkit`. |
+| [RHEL 9 or a related EL9 distribution](installation-rhel.md) | Install the `.rpm` with `dnf` using BaseOS and AppStream. Let the RPM pull in `nbdkit-server`. The `nbdkit` metapackage and `nbdkit-selinux` [conflict with Maki](installation-rhel.md#selinux). |
+
+Finish the installation guide, including `modprobe nbd` and the systemd
+unit check. Key creation needs `python3` (`apt install python3` on Debian
+or `dnf install python3` on EL9). Reserve at least 10 GiB under
+`/var/lib/maki`, an unused `/dev/nbd0` and an unused VG name `vg_maki_demo`.
+The mountpoint `/srv/demo` must not exist.
+
+Steps 1–9 are identical on both platforms. [CI](../testing.md#automated-ci)
+runs them in Debian 12 and Rocky Linux 9 guests with SELinux enforcing on
+Rocky. RHEL 9 itself is untested. [Production approval](../status.md#release-state)
+is pending for all platforms.
 
 ## 1. Create the key
 
@@ -65,7 +75,9 @@ recoverable on any host.
 
 ## 2. Write the volume configuration
 
-`/etc/maki/volumes/demo.toml`, owner `root:maki`, mode `0640`:
+Save the following as `demo.toml` in your working directory. The command
+below installs it as `/etc/maki/volumes/demo.toml` with owner `root:maki`
+and mode `0640`.
 
 ```toml
 config_schema_version = 1

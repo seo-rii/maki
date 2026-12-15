@@ -170,3 +170,20 @@ fn concurrent_publication_cannot_replace_foreign_sentinel() {
     );
     assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
 }
+
+/// BUG-402: the directory is addressable but the joined filename is longer
+/// than Linux allows in a single pathname argument.
+#[test]
+fn review_long_mountpoint_can_read_its_own_sentinel() {
+    let fixture = Fixture::new();
+    let mut mount = fixture.mountpoint().to_owned();
+    let limit = libc::PATH_MAX as usize - 1;
+    while mount.len() + 128 <= limit {
+        mount.push('/');
+        mount.push_str(&"a".repeat(127));
+    }
+    mount.push_str(&"b".repeat(limit - mount.len()));
+    std::fs::create_dir_all(&mount).unwrap();
+    write_sentinel(&fixture.step(), &mount, UUID).unwrap();
+    assert_eq!(read_sentinel(&mount).as_deref(), Some(UUID));
+}

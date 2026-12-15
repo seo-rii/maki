@@ -127,15 +127,20 @@ async fn validate(
     validator(endpoint(reference), endpoint(candidate), context()).await
 }
 
+fn fixed_canary(record: KeyCanary) -> impl Fn() -> Option<Arc<KeyCanary>> {
+    let record = Arc::new(record);
+    move || Some(record.clone())
+}
+
 #[tokio::test]
 async fn the_validator_accepts_a_candidate_with_the_volume_key() {
-    let validator = endpoint_validator(context(), Some(canary(1).await), UNIT, 0);
+    let validator = endpoint_validator(context(), fixed_canary(canary(1).await), UNIT, 0);
     validate(&validator, 1, 1).await.unwrap();
 }
 
 #[tokio::test]
 async fn the_validator_excludes_a_candidate_that_does_not_decrypt_the_canary() {
-    let validator = endpoint_validator(context(), Some(canary(1).await), UNIT, 0);
+    let validator = endpoint_validator(context(), fixed_canary(canary(1).await), UNIT, 0);
     // Its own reference: the canary alone tells that it holds another key.
     let error = validate(&validator, 2, 2).await.unwrap_err();
     assert_eq!(error.class(), ErrorClass::ProviderFatal, "{error}");
@@ -151,7 +156,7 @@ async fn the_validator_excludes_a_candidate_with_an_integrity_free_other_key() {
             .with_key(2)
             .with_integrity_check(false),
     ) as Arc<dyn CryptoProvider>;
-    let validator = endpoint_validator(context(), Some(canary(1).await), UNIT, 0);
+    let validator = endpoint_validator(context(), fixed_canary(canary(1).await), UNIT, 0);
     let error = validator(other.clone(), other, context())
         .await
         .unwrap_err();
@@ -173,7 +178,7 @@ async fn a_canary_record_of_another_volume_never_excludes_a_candidate() {
             ..canary(1).await
         },
     ] {
-        let validator = endpoint_validator(context(), Some(foreign), UNIT, 0);
+        let validator = endpoint_validator(context(), fixed_canary(foreign), UNIT, 0);
         let error = validate(&validator, 1, 1).await.unwrap_err();
         assert!(
             !matches!(
@@ -188,7 +193,7 @@ async fn a_canary_record_of_another_volume_never_excludes_a_candidate() {
 
 #[tokio::test]
 async fn without_a_canary_the_validator_compares_the_candidate_with_its_reference() {
-    let validator = endpoint_validator(context(), None, UNIT, 0);
+    let validator = endpoint_validator(context(), || None, UNIT, 0);
     validate(&validator, 2, 2).await.unwrap();
     let error = validate(&validator, 1, 2).await.unwrap_err();
     assert_eq!(error.class(), ErrorClass::ProviderFatal, "{error}");

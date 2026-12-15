@@ -440,6 +440,16 @@ impl WsCryptoProvider {
         lost_reused: &AtomicBool,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Value, CryptoError> {
+        // Tokio polls the inner future before its timer. Both can be
+        // ready after an await, so check before each handoff and before
+        // treating a lost connection as eligible for an immediate retry.
+        let check_deadline = || {
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                Err(retryable("websocket request timeout"))
+            } else {
+                Ok(())
+            }
+        };
         let queued = Arc::new(parking_lot::Mutex::new(Some(request::into_message(
             encoded,
         )?)));
@@ -450,6 +460,7 @@ impl WsCryptoProvider {
             let mut guard = self.connection.lock().await;
             let mut reused;
             loop {
+                check_deadline()?;
                 let connecting = guard.is_none();
                 reused = !connecting;
                 if connecting {
@@ -492,10 +503,11 @@ impl WsCryptoProvider {
                 _sender: conn.sender.clone(),
                 completed: false,
             };
-            // A send that waits for room in a full queue has no timer of its
-            // own: the attempt's deadline (`request`) drops it, and the
-            // generation drains as for any request that ends unanswered.
-            if conn.sender.send(queued).await.is_ok() {
+            // Reserve first. A direct send could let the writer take
+            // this frame before we noticed the attempt had expired.
+            let reservation = conn.sender.reserve().await;
+            check_deadline()?;
+            if reservation.map(|slot| slot.send(queued)).is_ok() {
                 handed_over.store(true, Ordering::SeqCst);
             } else {
                 // Writer gone: drop this connection if it's still the
@@ -515,7 +527,9 @@ impl WsCryptoProvider {
         // The response wait, too, ends with the attempt's deadline: dropping
         // `pending_request` stops reusing this generation, allowing live
         // sibling requests to finish before its final owner closes it.
-        match rx.await {
+        let reply = rx.await;
+        check_deadline()?;
+        match reply {
             Ok(result) => {
                 if result.is_ok() {
                     pending_request.completed = true;

@@ -56,6 +56,7 @@ use maki_format::FormatError;
 use crate::error::CoreError;
 use crate::fp;
 use crate::recovery::RecoveryError;
+use crate::store::SlotScan;
 use crate::volume::{DiscardProbe, Volume, VolumeOptions};
 
 mod admission;
@@ -266,7 +267,6 @@ struct EngineInner {
     unit_locks: UnitLocks,
     /// Provider batch contract (SPEC §16): calls are chunked to fit.
     batch_max_items: usize,
-    batch_max_bytes: u64,
     /// Request-count + plaintext-byte admission (SPEC §30).
     admission: maki_crypto::flow::DualSemaphore,
     /// Hard bound on one request's length (F07).
@@ -381,6 +381,11 @@ enum JournalBatch {
     Discards(Vec<(u64, DiscardProbe)>),
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORD_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl JournalBatch {
     /// Tombstones for the whole units `first..end`, none probed yet.
     fn discards(first: u64, end: u64) -> Self {
@@ -400,6 +405,8 @@ impl JournalBatch {
 
     /// Each record's unit and payload length, in append order.
     fn records(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        #[cfg(test)]
+        RECORD_SCANS.set(RECORD_SCANS.get() + 1);
         let (writes, discards) = match self {
             Self::Writes(cts) => (
                 Some(cts.iter().map(|ct| (ct.unit_index, ct.data.len()))),
@@ -576,10 +583,12 @@ impl Engine {
             AttachError::Config("canary verification retained the recovered volume".into())
         })?;
 
-        // Without batching every call carries one item, which the item
-        // limit alone enforces: the byte limit never splits a single item.
-        let batch_max_items = caps.batch.effective_max_items().max(1) as usize;
-        let batch_max_bytes = caps.batch.max_bytes.max(1);
+        // Both directions count original plaintext bytes. Every item is a
+        // full volume unit, even for a partial write or a short ciphertext.
+        // Always permit one item, including when batching is disabled.
+        let batch_max_items = u64::from(caps.batch.effective_max_items())
+            .min(caps.batch.max_bytes / u64::from(geometry.crypto_unit_size))
+            .max(1) as usize;
 
         let clock: Arc<dyn Clock> = options
             .clock
@@ -594,7 +603,6 @@ impl Engine {
             supports_discard,
             unit_locks: UnitLocks::new(),
             batch_max_items,
-            batch_max_bytes,
             admission: maki_crypto::flow::DualSemaphore::new(
                 options.limits.max_active_callbacks,
                 options.limits.max_plaintext_bytes,
@@ -656,52 +664,24 @@ impl Engine {
         Ok(())
     }
 
-    /// Split `count` items with `size_of(i)` bytes each into chunk ranges
-    /// respecting the provider's batch limits (at least one item per chunk).
-    fn batch_chunks(
-        &self,
-        count: usize,
-        mut size_of: impl FnMut(usize) -> usize,
-    ) -> Vec<std::ops::Range<usize>> {
-        let mut chunks = Vec::new();
-        let mut start = 0usize;
-        let mut bytes = 0u64;
-        for i in 0..count {
-            let sz = size_of(i) as u64;
-            let over_items = i - start >= self.inner.batch_max_items;
-            let over_bytes = i > start && bytes + sz > self.inner.batch_max_bytes;
-            if over_items || over_bytes {
-                chunks.push(start..i);
-                start = i;
-                bytes = 0;
-            }
-            bytes += sz;
-        }
-        if start < count {
-            chunks.push(start..count);
-        }
-        chunks
-    }
-
     /// Run one request's provider batches concurrently. The request's own
     /// admission permit covers its first batch; each further batch may run
     /// at the same time under an idle callback slot taken without waiting,
     /// so `max_active_callbacks` still bounds provider concurrency (SPEC
     /// §30) and a request never waits on, or starves, another one's slots.
-    /// Results keep the order of `ranges`; the first error cancels the rest
+    /// Results keep the input order; the first error cancels the rest
     /// (R5-039).
-    async fn run_batches<T, F, Fut>(
-        &self,
-        ranges: Vec<std::ops::Range<usize>>,
-        mut call: F,
-    ) -> Result<Vec<T>, CoreError>
+    async fn run_batches<T, F, Fut>(&self, items: usize, mut call: F) -> Result<Vec<T>, CoreError>
     where
         F: FnMut(std::ops::Range<usize>) -> Fut,
         Fut: std::future::Future<Output = Result<T, CryptoError>>,
     {
-        use futures_util::stream::{self, StreamExt, TryStreamExt};
+        use futures_util::stream::{self, StreamExt};
+        let batch = self.inner.batch_max_items;
+        let chunks = (0..items).step_by(batch);
+        let count = chunks.len();
         let mut extra = Vec::new();
-        while extra.len() + 1 < ranges.len() {
+        while extra.len() + 1 < count {
             match self.inner.admission.try_acquire(0) {
                 Some(permit) => extra.push(permit),
                 None => break,
@@ -711,14 +691,19 @@ impl Engine {
         // Observe failures in completion order: an earlier stalled batch must
         // not hide a later permanent error. Index only the successful outputs
         // so callers still receive them in the original unit order.
-        let mut results = stream::iter(ranges.into_iter().enumerate().map(|(index, range)| {
-            let future = call(range);
+        let mut batches = stream::iter(chunks.enumerate().map(|(index, start)| {
+            let future = call(start..items.min(start.saturating_add(batch)));
             async move { future.await.map(|result| (index, result)) }
         }))
-        .buffer_unordered(width)
-        .try_collect::<Vec<_>>()
-        .await?;
-        drop(extra);
+        .buffer_unordered(width);
+        let mut results = Vec::with_capacity(count);
+        while let Some(result) = batches.next().await {
+            results.push(result?);
+            // The request's own slot covers one remaining batch. Queued
+            // chunks can reuse the others until fewer than width remain.
+            let remaining = count - results.len();
+            extra.truncate(remaining.saturating_sub(1));
+        }
         results.sort_unstable_by_key(|(index, _)| *index);
         Ok(results.into_iter().map(|(_, result)| result).collect())
     }
@@ -838,17 +823,15 @@ impl Engine {
             return Ok(HashMap::new());
         }
         let unit_size = self.inner.geometry.crypto_unit_size as usize;
-        // BatchCapability counts original plaintext bytes. The scheduler
-        // separately charges the actual ciphertext bytes to its resident
-        // budget, including variable-length encodings smaller than a unit.
-        let ranges = self.batch_chunks(cts.len(), |_| unit_size);
-        let batches = self
-            .run_batches(ranges, |range| {
-                self.inner
-                    .provider
-                    .decrypt_batch(&self.inner.context, &cts[range])
-            })
-            .await?;
+        let decrypt = |range: std::ops::Range<usize>| {
+            self.inner
+                .provider
+                .decrypt_batch(&self.inner.context, &cts[range])
+        };
+        if cts.len() <= self.inner.batch_max_items {
+            return collect_plaintexts(&cts, [decrypt(0..cts.len()).await?], unit_size);
+        }
+        let batches = self.run_batches(cts.len(), decrypt).await?;
         collect_plaintexts(&cts, batches, unit_size)
     }
 
@@ -897,7 +880,7 @@ impl Engine {
                 .cache
                 .as_ref()
                 .filter(|cache| cache.can_hold(unit_size));
-            let mut shard_len = None;
+            let mut scan = SlotScan::default();
             let mut read_holes = false;
             for unit in first..=last {
                 if volume.is_unmaterialized(unit) {
@@ -905,7 +888,7 @@ impl Engine {
                     continue;
                 }
                 if let Some((seq, data)) =
-                    inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
+                    inner.read_unit(&volume, unit, &mut scan, cache, &mut cached)?
                 {
                     // A configured cache may grow while decryption is in flight.
                     if inner.cache.is_some() {
@@ -1040,10 +1023,10 @@ impl Engine {
                     .cache
                     .as_ref()
                     .filter(|cache| cache.can_hold(unit_size));
-                let mut shard_len = None;
+                let mut scan = SlotScan::default();
                 for unit in head.into_iter().chain(tail) {
                     if let Some((_, ct)) =
-                        inner.read_unit(&volume, unit, &mut shard_len, cache, &mut cached)?
+                        inner.read_unit(&volume, unit, &mut scan, cache, &mut cached)?
                     {
                         rmw_cts.push(CiphertextUnit {
                             unit_index: unit,
@@ -1087,18 +1070,20 @@ impl Engine {
         }
 
         // Encrypt outside the volume lock, chunked to the batch contract.
-        let ranges = self.batch_chunks(items.len(), |i| items[i].data.len());
-        let mut cts = Vec::with_capacity(items.len());
-        for batch in self
-            .run_batches(ranges, |range| {
-                self.inner
-                    .provider
-                    .encrypt_batch(&self.inner.context, &items[range])
-            })
-            .await?
-        {
-            cts.extend(batch);
-        }
+        let encrypt = |range: std::ops::Range<usize>| {
+            self.inner
+                .provider
+                .encrypt_batch(&self.inner.context, &items[range])
+        };
+        let cts = if items.len() <= self.inner.batch_max_items {
+            encrypt(0..items.len()).await?
+        } else {
+            let mut cts = Vec::with_capacity(items.len());
+            for batch in self.run_batches(items.len(), encrypt).await? {
+                cts.extend(batch);
+            }
+            cts
+        };
         // The plaintext is not needed past encryption: zeroize and free it
         // now rather than hold it through the journal append, a FUA sync,
         // the reclaim queue and an inline checkpoint.
@@ -1136,9 +1121,9 @@ impl Engine {
     /// Shards with no data file and no overlay record in the range hold
     /// only holes, which a trim leaves as they are: they are found under one
     /// volume read guard and skipped without unit locks, admission bytes or
-    /// a journal pass, so a trim of a mostly empty volume takes one step per
-    /// empty shard, not one per unit. When the range ends in such a shard,
-    /// FUA syncs the journal on its own.
+    /// a journal pass. The ordered shard and overlay indexes let a trim
+    /// skip a run of empty shards in one step. When the range ends in such
+    /// a shard, FUA syncs the journal on its own.
     pub async fn trim(&self, offset: u64, len: usize, fua: bool) -> Result<(), CoreError> {
         self.observe_request(RequestKind::Trim, fua, self.trim_inner(offset, len, fua))
             .await
@@ -1196,27 +1181,21 @@ impl Engine {
     async fn trim_spans(&self, first: u64, end: u64) -> Result<Vec<(u64, u64)>, CoreError> {
         let admission = self.inner.admission.acquire(0).await?;
         let volume = self.inner.read_volume().await?;
-        let per_shard = self.inner.geometry.units_per_shard();
         storage_task(move || {
             let _admission = admission;
             let mut spans: Vec<(u64, u64)> = Vec::new();
-            let mut skipped = false;
-            let mut start = first;
-            while start < end {
-                let stop = (start / per_shard)
-                    .saturating_add(1)
-                    .saturating_mul(per_shard)
-                    .min(end);
-                if volume.is_unmaterialized_span(start, stop) {
-                    skipped = true;
-                } else if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
+            let mut next = first;
+            while let Some((start, stop)) = volume.next_materialized_shard(next, end) {
+                if let Some(span) = spans.last_mut().filter(|span| span.1 == start) {
                     span.1 = stop;
                 } else {
                     spans.push((start, stop));
                 }
-                start = stop;
+                next = stop;
             }
-            if skipped {
+            // Merging adjoining shards leaves one full span iff no unit
+            // was skipped. Every skipped gap shares this freshness check.
+            if spans.as_slice() != [(first, end)] {
                 volume.check_freshness()?;
             }
             Ok::<_, CoreError>(spans)
@@ -1328,10 +1307,9 @@ impl Engine {
         ticket: &mut Option<ReclaimTicket>,
         reclaims: usize,
     ) -> Result<Admission, CoreError> {
-        let recheck = match batch {
-            JournalBatch::Discards(units) => Self::classify_tombstones(volume, units)?,
-            JournalBatch::Writes(_) => false,
-        };
+        if let JournalBatch::Discards(units) = batch {
+            Self::classify_tombstones(volume, units)?;
+        }
         if !batch.is_empty() {
             match self.admit_journal(volume, batch, ticket, reclaims)? {
                 Admission::Admit => {}
@@ -1344,11 +1322,9 @@ impl Engine {
                 // append, with one barrier per touched shard instead of one
                 // per unit; each append below then finds its slot reserved.
                 if !cts.is_empty() {
-                    let writes: Vec<(u64, usize)> = cts
-                        .iter()
-                        .map(|ct| (ct.unit_index, ct.data.len()))
-                        .collect();
-                    volume.reserve_writes(&writes)?;
+                    volume.reserve_write_records(
+                        cts.iter().map(|ct| (ct.unit_index, ct.data.len())),
+                    )?;
                 }
                 for ct in cts {
                     self.make_room_for_record(volume, ct.data.len())?;
@@ -1364,9 +1340,9 @@ impl Engine {
                 }
             }
             JournalBatch::Discards(units) => {
-                for &(unit, _) in units.iter() {
+                for &(unit, ref class) in units.iter() {
                     self.make_room_for_record(volume, 0)?;
-                    if recheck {
+                    if *class == DiscardProbe::Unreadable {
                         volume.discard_ct(unit, false)?;
                     } else {
                         volume.check_freshness()?;
@@ -1417,8 +1393,8 @@ impl Engine {
     /// already-zero trim hint must not reserve storage or consume journal
     /// capacity. Only a slot that proves the unit unwritten skips it: no
     /// payload is verified, and a damaged unit is retired by its tombstone
-    /// instead of failing the discard with EIO (R5-012). Returns whether a
-    /// kept unit could not be read, so its records re-probe at append.
+    /// instead of failing the discard with EIO (R5-012). Only an unreadable
+    /// unit needs another probe at append.
     ///
     /// Each unit keeps its class in the batch, which lets a later pass of
     /// the same request (after [`Admission::Queue`] or
@@ -1435,25 +1411,26 @@ impl Engine {
     fn classify_tombstones(
         volume: &mut Volume,
         units: &mut Vec<(u64, DiscardProbe)>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(), CoreError> {
         let probing = units
             .iter()
             .any(|(_, class)| *class == DiscardProbe::Unreadable);
         if probing {
             volume.check_freshness()?;
         }
+        // Consecutive holes share one observed shard length and probe buffer.
+        // A retry under a new volume lock starts with a fresh observation.
+        let mut scan = SlotScan::default();
         for (unit, class) in units.iter_mut() {
             if *class == DiscardProbe::Unreadable {
-                *class = volume.reclaim_unwritten(*unit)?;
+                *class = volume.reclaim_unwritten(*unit, &mut scan)?;
             }
         }
         units.retain(|(_, class)| *class != DiscardProbe::Unwritten);
         if probing && units.is_empty() {
             volume.check_freshness()?;
         }
-        Ok(units
-            .iter()
-            .any(|(_, class)| *class == DiscardProbe::Unreadable))
+        Ok(())
     }
 
     /// Hot-reconfigure the plaintext read cache (SPEC §20): apply an already
@@ -1553,12 +1530,12 @@ impl EngineInner {
         &self,
         volume: &Volume,
         unit: u64,
-        shard_len: &mut Option<(u64, u64)>,
+        scan: &mut SlotScan,
         cache: Option<&maki_cache::VersionedLruCache>,
         cached: &mut HashMap<u64, Arc<SecretBuffer>>,
     ) -> Result<Option<(u64, Vec<u8>)>, CoreError> {
         let Some(cache) = cache else {
-            return volume.read_ct_if(unit, shard_len, |_| Ok(true));
+            return volume.read_ct_if(unit, scan, |_| Ok(true));
         };
         let mut hit = |seq| {
             if let Some(buf) = cache.get(unit, seq) {
@@ -1570,10 +1547,10 @@ impl EngineInner {
         };
         if self.cache_verify_on_hit {
             return Ok(volume
-                .read_ct_if(unit, shard_len, |_| Ok(true))?
+                .read_ct_if(unit, scan, |_| Ok(true))?
                 .filter(|(seq, _)| !hit(*seq)));
         }
-        volume.read_ct_if(unit, shard_len, |seq| {
+        volume.read_ct_if(unit, scan, |seq| {
             if hit(seq) {
                 return Ok(false);
             }
@@ -1714,7 +1691,7 @@ impl EngineInner {
 /// the assembly of reads and partial writes relies on.
 fn collect_plaintexts(
     cts: &[CiphertextUnit],
-    batches: Vec<Vec<PlaintextUnit>>,
+    batches: impl IntoIterator<Item = Vec<PlaintextUnit>>,
     unit_size: usize,
 ) -> Result<HashMap<u64, SecretBuffer>, CoreError> {
     let mut out = HashMap::with_capacity(cts.len());

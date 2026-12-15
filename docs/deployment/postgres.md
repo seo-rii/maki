@@ -6,11 +6,38 @@ configuration, the credential, the registered workload unit and the checks
 around them. The profile is spread across several reference documents; this
 page puts it in one order and links to each rule.
 
-The complete file set is in [`examples/postgres-local/`](../../examples/postgres-local/README.md).
-Read the [status page](../status.md#databases-and-workloads) first: it lists
-the scoped PostgreSQL campaigns that passed and what none of them covered, and
-production approval is still pending. Treat this guide as the qualified
-*shape*, not as an approval.
+The worked example and [file set](../../examples/postgres-local/README.md)
+use PostgreSQL 15 on [Debian 12](../getting-started/installation-debian.md).
+For [RHEL 9](../getting-started/installation-rhel.md), review the
+[AppStream differences](#rhel-9-appstream) before provisioning anything.
+The [PostgreSQL campaigns](../status.md#databases-and-workloads) cover
+specific Debian deployments. Production approval is still pending.
+
+## RHEL 9 AppStream
+
+First run the [Maki quick start](../getting-started/quickstart.md) on a
+disposable host. EL9 CI exercises that storage lifecycle with the RPM.
+It does not exercise PostgreSQL. For an evaluation with
+[Red Hat's PostgreSQL packages](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_using_database_servers/using-postgresql_configuring-and-using-database-servers),
+use the Maki settings and storage layout in steps 1–4. Adapt the database
+steps below before running them.
+
+| Check | Debian 12 example | RHEL 9 AppStream |
+|---|---|---|
+| Cluster tools | `pg_lsclusters`, `pg_createcluster` | `postgresql-setup` for the selected stream |
+| Unit to register, verify and wait for | `postgresql@15-main.service` | `postgresql.service`. Inspect `systemctl cat postgresql.service` first. |
+| Workload drop-in directory | `/etc/systemd/system/postgresql@15-main.service.d/` | `/etc/systemd/system/postgresql.service.d/` |
+| Data directory | `/srv/postgres/15/main` on the Maki mount | The default `/var/lib/pgsql/data` lies outside the example mount. Configure the service and initialization tool to use the same directory under `/srv/postgres`. |
+
+Before initializing a new cluster, start `maki-workload@postgres.target`,
+check both Maki services and run `maki-attach verify --volume postgres`.
+Confirm that the selected data and WAL paths are on the verified filesystem,
+that the database account can use them under enforcing SELinux, and that
+initialization will enable data checksums. Stop if any check fails.
+Keep the Maki dependencies and identity gate from step 5 on the actual
+database unit. After startup, check `SHOW data_directory` and
+`SHOW data_checksums` in PostgreSQL and repeat the checks after a full stop
+and start. Record the result for [this deployment](qualification-profile.md).
 
 ## What "production profile" means
 
@@ -147,6 +174,9 @@ Mountpoint: `/srv/postgres`. The PostgreSQL data directory and `pg_wal` both
 live on this filesystem; do not split WAL onto unencrypted storage.
 
 ## 5. Register the PostgreSQL unit
+
+The commands in steps 5 and 6 use Debian's cluster tools and service name.
+For EL9, see [RHEL 9 AppStream](#rhel-9-appstream).
 
 Debian runs clusters as `postgresql@<version>-<cluster>.service`. Installing
 the `postgresql-15` package normally creates an empty default cluster

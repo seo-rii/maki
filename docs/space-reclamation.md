@@ -43,10 +43,10 @@ slot whose allocation bit is clear from its header and ciphertext area, which
 are all zero only in a hole. A unit whose payload or header is damaged is
 retired by its tombstone instead of failing the discard with EIO (R5-012).
 A shard with no data file and no journaled record in the range holds only
-holes: the engine skips it whole, under one freshness check, and chunks and
-classifies only the shards that hold data, so a discard of a mostly empty
-volume (`mkfs`, `blkdiscard`, `fstrim`) takes one step per empty shard, not
-one per unit of the range. A unit's slot is probed once per request, also when
+holes. For a discard of a mostly empty volume (`mkfs`, `blkdiscard`, `fstrim`),
+the engine uses the shard and overlay indexes to skip entire runs of empty
+shards under one freshness check. It chunks and classifies only the remaining
+shards. A unit's slot is probed once per request, also when
 the request has to wait for or run a journal reclaim before it is admitted;
 only a slot that could not be read is probed again.
 Discard admission needs only the emergency reserve, not the checkpoint

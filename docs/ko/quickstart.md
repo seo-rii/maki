@@ -1,32 +1,46 @@
 # 첫 번째 암호화 볼륨 만들기
 
-빈 Debian 12 시험 VM에 `demo`라는 8 GiB 볼륨을 만들고 그 안에 6 GiB XFS 파일시스템을 준비합니다. 성공 기준은 **파일 하나를 쓴 뒤 볼륨과 데몬을 완전히 정지하고, 다시 시작해 같은 내용을 읽는 것**입니다. 암호화는 호스트 안의 AES-256-GCM-SIV 공급자가 담당합니다.
+Debian 12 또는 RHEL 9 계열의 시험 VM에 `demo`라는 8 GiB 볼륨을 만들고 그 안에 6 GiB XFS 파일시스템을 준비합니다. 성공 기준은 **파일 하나를 쓴 뒤 볼륨과 데몬을 완전히 정지하고, 다시 시작해 같은 내용을 읽는 것**입니다. 암호화는 호스트 안의 AES-256-GCM-SIV 공급자가 담당합니다.
 
 ## 1. 시험 호스트와 패키지 준비
 
-64비트 Debian 12, systemd, 커널 NBD 모듈, Bash와 root 권한이 필요합니다. 호스트의 `/var/lib/maki` 아래에는 최소 10 GiB의 여유 공간이 있어야 합니다. 처음에는 다른 데이터나 워크로드가 없는 폐기 가능한 VM을 쓰세요. 이 절차로 운영 배포나 장애 복구 성능까지 검증되지는 않습니다. [프로젝트 상태](../status.md)
+다른 데이터나 워크로드가 없는 폐기 가능한 64비트 VM을 쓰세요. systemd, 커널 NBD 모듈, Bash와 root 권한이 필요하며 `/var/lib/maki` 아래에는 최소 10 GiB의 여유 공간이 있어야 합니다.
 
-**Debian 12 amd64 릴리스 후보로 시작하기.** 프로젝트의 [릴리스 목록](https://github.com/seo-rii/maki/releases)에서 같은 릴리스의 Debian 12 amd64 패키지와 `SHA256SUMS`를 빈 디렉터리에 받으세요. 후보 패키지는 서명되지 않으므로 출처를 확인하세요. 시험 VM에서 패키지 목록을 갱신한 뒤, 두 파일이 있는 디렉터리에서 root Bash로 다음 블록을 실행합니다. 패키지가 하나이고 그 파일의 체크섬이 일치할 때 설치를 시작합니다.
+자동 테스트에서는 SELinux가 Enforcing 모드인 Rocky Linux 9 VM에서 RPM 설치와 볼륨 연결을 확인합니다. RHEL 9 자체에서는 아직 시험하지 않았고 RHEL 8은 지원하지 않습니다. 어느 환경도 운영 배포 승인을 받지 않았습니다. [지원 범위](../deployment/support-matrix.md#host-platform)
+
+프로젝트의 [릴리스 목록](https://github.com/seo-rii/maki/releases)에서 아래 표에 맞는 **패키지 하나**와 같은 릴리스의 `SHA256SUMS`를 빈 디렉터리에 받으세요. 릴리스 후보에는 서명이 없으므로 파일 출처도 확인하세요.
+
+| 시험 VM | 받을 파일 | 설치 전 확인 |
+|---|---|---|
+| [Debian 12 amd64](../getting-started/installation-debian.md) | `maki-*-debian12-amd64.deb` | `apt update`로 패키지 목록을 갱신하세요. |
+| [RHEL 9 계열 x86_64](../getting-started/installation-rhel.md) | `maki-*-el9-x86_64.rpm` | `dnf repolist`에서 BaseOS와 AppStream이 활성화되어 있는지 확인하세요. |
+
+RHEL 9 계열에서는 Maki RPM이 `nbdkit-server`를 의존성으로 설치합니다. `nbdkit` 메타패키지나 `nbdkit-selinux`와는 함께 설치할 수 없습니다. 해당 패키지가 필요한 호스트라면 별도의 시험 VM을 쓰세요. [SELinux와 패키지 충돌](../getting-started/installation-rhel.md#selinux)
+
+두 파일이 있는 디렉터리에서 root Bash로 다음 블록을 실행합니다. 체크섬이 일치하면 Maki와 키 생성에 필요한 Python 3을 설치합니다.
 
 ```bash
 (
   set -euo pipefail
   shopt -s nullglob
-  packages=(maki-*-debian12-amd64.deb)
+  packages=(maki-*-debian12-amd64.deb maki-*-el9-x86_64.rpm)
   if (( ${#packages[@]} != 1 )); then
-    echo '같은 릴리스의 Debian 12 amd64 패키지 하나와 SHA256SUMS를 준비하세요.' >&2
+    echo '호스트에 맞는 패키지 하나와 같은 릴리스의 SHA256SUMS를 준비하세요.' >&2
     exit 1
   fi
   checksum=$(sha256sum -- "${packages[0]}")
   grep -Fx -- "$checksum" SHA256SUMS
-  apt install "./${packages[0]}"
+  case "${packages[0]}" in
+    *.deb) apt install "./${packages[0]}" python3 ;;
+    *.rpm) dnf install "./${packages[0]}" python3 ;;
+  esac
   modprobe nbd
   systemd-analyze verify maki@demo.service maki-attach@demo.service \
     maki-recover@demo.service maki-workload@demo.target
 )
 ```
 
-마지막 명령이 성공하면 이 부팅에서 실습할 준비가 되었습니다. `modprobe nbd`가 실패하면 시험 VM의 커널에 NBD 모듈이 있는지 확인하세요. 직접 만든 패키지의 설치 방법과 재부팅 후 모듈을 자동으로 로드하는 방법은 [Debian 설치 안내](../getting-started/installation-debian.md)에 있습니다. RHEL 9 계열에서는 해당 아키텍처의 RPM과 [RHEL 설치 안내](../getting-started/installation-rhel.md)를 사용하세요. 시험한 게스트와 지원 범위는 [지원 표](../deployment/support-matrix.md)에서 확인할 수 있습니다.
+마지막 명령이 성공하면 두 배포판 모두 아래 절차로 진행합니다. `modprobe nbd`가 실패하면 현재 커널에 NBD 모듈이 있는지 확인하세요. 패키지를 직접 빌드하거나 재부팅 후 모듈을 자동으로 로드하려면 위 표의 배포판별 설치 안내를 따르세요.
 
 이제부터 **시험 VM 안의 root Bash**에서 진행합니다. 데모에는 사용 중인 연결이 없는 `/dev/nbd0`, 사용하지 않는 볼륨 그룹 이름 `vg_maki_demo`, 아직 존재하지 않는 마운트 지점 `/srv/demo`가 필요합니다. 호스트의 디스크를 `/dev/nbd0` 대신 넣지 마세요. 우선 다음 표시를 확인합니다.
 
@@ -146,6 +160,8 @@ install -d -o maki -g maki -m 0700 /var/lib/maki/demo &&
 `inspect`에 나온 **볼륨 UUID**를 기록하세요. 다음 단계에서 장치의 신원을 확인할 값입니다. 지금은 Maki 볼륨만 생성되었고 내부 블록 장치는 비어 있습니다.
 
 ## 4. 빈 장치에 LVM과 XFS를 한 번만 준비하기
+
+RHEL 9 계열에서는 `/dev/nbd0`을 LVM 장치 목록(`/etc/lvm/devices/system.devices`)에 추가하지 마세요. 준비 스크립트와 `maki-attach`는 직접 확인한 장치를 `--devices`로 지정합니다. [LVM 장치 목록](../getting-started/installation-rhel.md#the-lvm-devices-file)
 
 [첫 볼륨 준비 문서의 1단계](../getting-started/first-volume.md#1-provision-and-record-the-layout)로 가서 **Bash 블록 전체를 그대로 한 번 실행**하세요. 이 데모에서는 기본값 `demo`, `/dev/nbd0`, `vg_maki_demo/data`, `/srv/demo`를 그대로 씁니다. 작업 중 다른 터미널에서 LVM이나 NBD 설정을 바꾸지 마세요. 이 단계는 빈 장치의 신원과 크기를 검사한 뒤 파일시스템을 실제로 생성합니다.
 

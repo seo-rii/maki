@@ -308,6 +308,9 @@ impl JournalWriter {
     }
 
     fn sync_active_steps(&mut self) -> Result<(), CoreError> {
+        // Removing a partial creation and syncing its directory are part
+        // of the same barrier, even when there is no active segment.
+        self.cleanup_failed_creation()?;
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -657,7 +660,6 @@ impl JournalWriter {
 
     /// Make all appended records durable (FLUSH barrier / FUA tail).
     pub fn sync(&mut self) -> Result<u64, CoreError> {
-        self.cleanup_failed_creation()?;
         // Every sealed segment was synced before it was sealed (a failed
         // seal keeps the segment active), so the active segment is the only
         // possible holder of pending records: its sync advances

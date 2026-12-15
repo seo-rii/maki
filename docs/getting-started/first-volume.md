@@ -9,13 +9,19 @@ their identities in the root-owned attach configuration.
 This page is that bootstrap. A dedicated `maki-attach provision` command does
 not exist yet. The [quick start](quickstart.md) uses this same procedure.
 
-Prerequisites: the package is [installed](installation-debian.md), the volume
-configuration exists at `/etc/maki/volumes/demo.toml` (`root:maki 0640`, as
-the [quick start](quickstart.md#2-write-the-volume-configuration) installs
-it), its credential is in place, and `maki volume create` has already run.
+Install the [Debian 12 package](installation-debian.md) or the
+[RHEL 9 RPM](installation-rhel.md), then complete
+[quick start steps 1–3](quickstart.md#1-create-the-key). That sets up the
+credential and `/etc/maki/volumes/demo.toml` (`root:maki 0640`) and runs
+`maki volume create`.
 This example exports 8 GiB with 4096-byte blocks and creates a 6 GiB LV. Edit
 the variables together if your configuration differs. The socket must be the
 one in that volume's configuration.
+
+On EL9, leave `/dev/nbd0` out of the host's
+[LVM devices file](installation-rhel.md#the-lvm-devices-file). The bootstrap
+and helper pass `--devices` when working on the export. Adding the device to
+the file would expose it to unrelated host LVM commands.
 
 Use a disposable host as root. The NBD device, VG name, attach configuration
 and mountpoint must be unused. Do not run other provisioning, LVM or NBD

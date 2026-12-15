@@ -241,3 +241,52 @@ fn daemon_roundtrips_over_mutual_wss() {
     let client = identity("maki-client");
     roundtrip(Some(&client));
 }
+
+#[cfg(unix)]
+#[test]
+fn bug_398_the_adapter_reports_the_remote_servers_status_and_rpc_count() {
+    use maki_control::protocol::{read_response, send_command, Request};
+    use maki_control::server::ControlBackend;
+
+    let server = WssServer::start(None);
+    let (_directory, raw, path) = config(&server, None);
+    maki_nbdkit::daemon::create_volume_from_config_str(&raw).unwrap();
+    let adapter = NbdAdapter::open_config(&path).unwrap();
+    let public = adapter.control_backend("wss-tls-daemon").unwrap();
+    adapter.pwrite(&[0x5a; UNIT], 0, true).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let call = |command: &str| {
+        runtime.block_on(async {
+            let mut stream =
+                tokio::net::UnixStream::connect(adapter.control_socket_path().unwrap())
+                    .await
+                    .unwrap();
+            send_command(&mut stream, &Request::new(command))
+                .await
+                .unwrap();
+            read_response(&mut stream).await.unwrap()["data"].take()
+        })
+    };
+    let status = call("status");
+    assert_eq!(status["crypto"]["batched"], true);
+    assert_eq!(status["crypto"]["endpoints"][0]["name"], "local-tls");
+    let direct = runtime.block_on(public.status());
+    assert_eq!(direct["crypto"]["endpoints"][0]["name"], "local-tls");
+    for field in ["batched", "batches_total"] {
+        assert_eq!(direct["crypto"][field], status["crypto"][field], "{field}");
+    }
+    let count = "maki_crypto_latency_seconds_count";
+    let metrics = call("metrics");
+    assert!(metrics[count].as_u64().unwrap() > 0);
+    assert_eq!(runtime.block_on(public.metrics())[count], metrics[count]);
+
+    adapter.shutdown().unwrap();
+    assert!(adapter.control_backend("wss-tls-daemon").is_none());
+    assert_eq!(runtime.block_on(public.metrics())[count], metrics[count]);
+    drop(public);
+    NbdAdapter::open_config(&path).unwrap().shutdown().unwrap();
+}

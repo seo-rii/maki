@@ -393,8 +393,15 @@ fn recovery_rejects_oversized_segment_before_allocation() {
     drop(vol);
 
     let f = backing.open(&seg, false).unwrap();
-    f.set_len(maki_format::journal::max_journal_segment_file_size() + 1)
-        .unwrap();
+    let limit = maki_format::journal::max_journal_segment_file_size();
+    assert_eq!(limit, 4_311_744_592);
+    // At the limit recovery checks the header. Use a damaged nonzero header
+    // so the scanner stops without reading gigabytes of sparse padding.
+    f.write_at(0, &[1]).unwrap();
+    f.set_len(limit).unwrap();
+    let error = Volume::recover(backing.clone(), options()).err().unwrap();
+    assert!(error.to_string().contains("header"), "{error}");
+    f.set_len(limit + 1).unwrap();
     f.sync_data().unwrap();
     let msg = match Volume::recover(backing, options()).map(|_| ()) {
         Err(RecoveryError::Corrupt(msg)) => msg,

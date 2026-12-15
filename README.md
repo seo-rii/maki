@@ -56,27 +56,28 @@ remain open.
 
 ## Installation
 
-Debian 12 is the primary platform. No NBD client package is needed (the
-privileged helper connects the kernel device itself), and the guide shows how
-to build and install the Maki package:
+Choose the guide for your host. Each covers both building from source and
+installing an unsigned [GitHub pre-release](https://github.com/seo-rii/maki/releases).
+For a prebuilt package, download its matching `SHA256SUMS` and follow the
+guide's verification step.
 
-- [Installing on Debian 12](docs/getting-started/installation-debian.md)
-- [Installing on RHEL 9](docs/getting-started/installation-rhel.md) and its
-  rebuilds: an RPM from BaseOS and AppStream packages; not qualified. CI
-  checks the userspace in a CentOS Stream 9 container and, on every change,
-  attaches through the kernel of a booted Rocky Linux 9 guest with SELinux
-  enforcing: a KVM virtual machine on a GitHub runner, on GitHub's hardware,
-  not a bare-metal host, and Rocky Linux, a rebuild of RHEL, not RHEL itself
+| Installation guide | Pre-release package | Runtime dependency |
+|---|---|---|
+| [Debian 12](docs/getting-started/installation-debian.md) | `maki-*-debian12-amd64.deb` | `apt` installs `nbdkit` |
+| [RHEL 9 and related EL9 distributions](docs/getting-started/installation-rhel.md) | `maki-*-el9-x86_64.rpm` | `dnf` installs `nbdkit-server`. The RPM conflicts with `nbdkit` and `nbdkit-selinux` |
 
-Release candidates are published only as unsigned GitHub pre-releases by the
-[release workflow](docs/releasing.md#publishing-a-pre-release); otherwise
-build the packages from source as the guides show.
+Debian 12 is the primary platform. [CI](docs/testing.md#automated-ci) checks
+EL9 userspace on CentOS Stream 9 and runs the quick start in a Rocky Linux 9
+VM with SELinux enforcing. RHEL 9 itself has not been tested or qualified.
 
 ## Quick start
 
-The [quick start](docs/getting-started/quickstart.md) runs one local-key volume
-through the packaged systemd lifecycle and a full stop/start round trip.
-First run its complete [key-creation procedure](docs/getting-started/quickstart.md#1-create-the-key)
+Both packages use the same [quick start](docs/getting-started/quickstart.md).
+It creates a local-key volume and reads back a file after a full systemd
+stop and start. The helper connects the kernel device itself, so neither
+host needs an NBD client package.
+
+First run the complete [key-creation procedure](docs/getting-started/quickstart.md#1-create-the-key)
 and continue only if it succeeds. It refuses to replace an existing file or
 symlink; preserve an existing key instead of deleting it to retry. The
 remaining steps, in outline:

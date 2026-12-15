@@ -1,35 +1,39 @@
 # Preparing a release candidate
 
-The first release scope is a Debian package for one native architecture and
-build distribution, together with the exact committed source, build metadata,
-and SHA-256 checksums. Candidate preparation is available locally; the current
-qualification and publication state remains in [status](status.md).
+Each [GitHub pre-release](#publishing-a-pre-release) pairs a Debian 12
+amd64 `.deb` and a RHEL 9 x86_64 `.rpm` built from the same commit. It
+includes one source archive, a build manifest for each package and SHA-256
+checksums. See [status](status.md) for the qualification limits of each
+platform. RHEL 9 remains unqualified.
 
-The package contains `maki`, `maki-attach`, `maki-check`, the nbdkit plugin,
+Both packages contain `maki`, `maki-attach`, `maki-check`, the nbdkit plugin,
 systemd units, and configuration examples. `maki-benchmark` is a development
 and qualification tool built separately from the included source. The remote
 witness server `maki-witness` (package `maki-witness-cli`) is not packaged
-either: the package holds only the client side of the experimental remote
+either. Both packages hold only the client side of the experimental remote
 rollback mode, and no service account, unit, example or manual page for the
 server. An operator who tries that mode builds the server from the release's
 source archive as the [remote witness guide](remote-witness-service.md)
-describes. Candidate
-preparation does not install packages, create Git tags, publish a GitHub
-Release, start services, or qualify a production deployment. The release
-workflow builds such a candidate, with an RPM beside it, and publishes it as a
-GitHub pre-release ([publishing a pre-release](#publishing-a-pre-release)).
-The RPM is prepared by the same command with `--package-format rpm`
-([RPM candidates](#rpm-candidates)).
+describes.
+
+Locally, `scripts/prepare_release.py` builds one bundle per invocation.
+It does not install packages, create Git tags, publish a GitHub Release,
+start services or qualify a production deployment.
 
 ## Build prerequisites and source boundary
 
-Use a native Debian build host for the intended deployment distribution, with
-Python 3.11 or newer, Git, Rust/Cargo 1.94.0 (the CI baseline), a native C toolchain,
-`dpkg-dev`, and the dependencies in the
-[Debian installation guide](getting-started/installation-debian.md). Packages
-inherit the build host's native library requirements; an ELF architecture
-match alone does not make a package compatible with an older distribution.
-The package needs no NBD client: the helper connects NBD devices itself.
+Use a native Debian 12 or EL9 build host with Git, Python 3.11 or
+newer, Rust/Cargo 1.94.0 (the CI baseline) and a native C toolchain.
+
+| Target and build instructions | Release build host | Packaging tools | Candidate option |
+|---|---|---|---|
+| [Debian 12](getting-started/installation-debian.md#build-the-maki-package) | Debian 12 | `dpkg-dev` | `--package-format deb` (default) |
+| [RHEL 9](getting-started/installation-rhel.md#build-the-maki-package) | CentOS Stream 9 | `rpm-build` and the host RPM database | [`--package-format rpm`](#rpm-candidates) |
+
+Packages inherit the build host's native library requirements. The RPM
+builder also checks which installed package owns the binaries' ELF loader.
+Use `python3.11` for `prepare_release.py` on EL9 because its default
+`python3` is 3.9. Neither package needs an NBD client.
 
 Prepare candidates after committing the intended changes. The command refuses
 staged or unstaged tracked changes and exports only `HEAD`; untracked files,
@@ -39,10 +43,11 @@ on the checkout filesystem. If its executable bit can be toggled, mode-only
 edits also require a commit. The source archive uses committed file bytes and executable modes,
 including files that local Git archive attributes would omit or transform.
 It builds in an isolated temporary directory with `--release
---locked --target <rustc host>` and always enables the package builder's
-[ELF and native dependency validation](../packaging/debian/README.md#artifact-validation).
-Source links are rejected during extraction. No cross-compilation or
-`--no-shlibdeps` escape hatch is provided.
+--locked --target <rustc host>` and always enables ELF and native dependency
+checks for [Debian](../packaging/debian/README.md#artifact-validation) and
+[RPM](../packaging/rpm/README.md#artifact-validation). Source links are
+rejected during extraction. Candidate preparation accepts neither
+cross-compilation nor the builders' `--no-shlibdeps` or `--no-autoreq` options.
 
 Cargo can download locked dependencies, so arrange registry access/cache before
 an offline build. An independent release build needs enough free temporary
@@ -70,9 +75,9 @@ For workspace version `0.1.0`, the package version is
 `git rev-list --count <commit>`: all commits reachable from the selected source,
 including merged ancestry. Local graft files and replacement refs are ignored.
 A descendant has a strictly larger count than its
-ancestor, so Debian orders it as an upgrade for the same workspace version even
-when its hash or commit timestamp sorts earlier. The numeric revision precedes
-the hash, so revision 10 also sorts above revision 9.
+ancestor, so dpkg and rpm order it as an upgrade for the same workspace
+version even when its hash or commit timestamp sorts earlier. The numeric
+revision precedes the hash, so revision 10 also sorts above revision 9.
 
 This ordering applies along ancestry with complete history. It does not define
 a chronological order between incomparable branches or across rebased or
@@ -83,15 +88,16 @@ fetch their complete history with `git fetch --unshallow` before retrying.
 New candidates sort above the previous `0.1.0~rc+git<commit>` candidates and
 below the final `0.1.0`. After publishing a final release, bump the workspace
 version before preparing its successor's candidates. Both source-build recipes
-and the bundle builder use the same command for the version:
+and the bundle builder use the same version. To print it on Debian 12 or
+EL9, run this command with Python 3.11.
 
 ```bash
-python3 -B scripts/prepare_release.py --print-version
+python3.11 -B scripts/prepare_release.py --print-version
 ```
 
 This mode checks committed source and complete history, prints one version,
 and creates no build or output directory. It needs Python and Git, without
-probing Rust or Debian packaging tools.
+probing Rust or either distribution's packaging tools.
 
 Both modes of the command refuse a source tree that is not the top level of
 its own Git checkout. Git looks for a repository in every parent directory,
@@ -118,20 +124,29 @@ the ordinary command without that flag.
 
 ## Prepare and inspect
 
-From the repository root, choose a new output directory. The following Bash
-commands keep the long build in the background with a private log and preserve
-its PID and exit status:
+From the repository root, run `candidate_format=deb` on Debian 12 or
+`candidate_format=rpm` on EL9 before pasting the block below. Use a new
+output directory for each build. This Bash example
+runs the build in the background with a private log and preserves its PID
+and exit status.
 
 ```bash
+candidate_format=${candidate_format:-deb}
+case "$candidate_format" in
+  deb) candidate_python=python3; candidate_arch="$(dpkg --print-architecture)" ;;
+  rpm) candidate_python=python3.11; candidate_arch="$(rpm --eval '%{_arch}')" ;;
+  *) echo "Expected deb or rpm" >&2; exit 1 ;;
+esac
 umask 077
 mkdir -p "$HOME/logs"
 chmod 700 "$HOME/logs"
-candidate_output="$HOME/maki-candidates/$(git rev-parse --short=12 HEAD)-$(dpkg --print-architecture)"
+candidate_output="$HOME/maki-candidates/$(git rev-parse --short=12 HEAD)-$candidate_format-$candidate_arch"
 candidate_log="$(mktemp "$HOME/logs/maki-candidate.XXXXXX.log")"
 candidate_status="${candidate_log%.log}.status"
 (
   candidate_rc=0
-  rustup run 1.94.0 python3 -B scripts/prepare_release.py --output "$candidate_output" || candidate_rc=$?
+  rustup run 1.94.0 "$candidate_python" -B scripts/prepare_release.py \
+    --package-format "$candidate_format" --output "$candidate_output" || candidate_rc=$?
   printf '%s\n' "$candidate_rc" > "$candidate_status"
   exit "$candidate_rc"
 ) > "$candidate_log" 2>&1 < /dev/null &
@@ -144,25 +159,34 @@ tail -n 40 "$candidate_log"       # inspect only after the process exits
 (exit "$candidate_rc")
 ```
 
-A successful directory contains:
+Each successful build produces one package and a record of its inputs.
 
 | File | Purpose |
 |---|---|
-| `maki_<candidate-version>_<architecture>.deb` | Runtime package with scanned native dependencies |
-| `maki-<candidate-version>-source.tar.gz` | Git archive of the exact committed source, including `Cargo.lock` |
-| `manifest.json` | Commit/tree IDs, source epoch, distro/version, architecture, Rust target, tool versions, build command, compiler and Debian compression environment overrides, Cargo configuration files outside the source, package dependencies and artifact hashes |
-| `SHA256SUMS` | Hashes of the package, source archive and manifest |
+| `maki_<candidate-version>_<architecture>.deb` | Debian bundle only. Runtime package with scanned native dependencies |
+| `maki-<candidate-version>-1.<architecture>.rpm` | EL9 bundle only. Runtime package with automatic requirements |
+| `maki-<candidate-version>-source.tar.gz` | Debian bundle only. Exact committed source for both builds, including `Cargo.lock` |
+| `manifest.json` | Commit/tree IDs, source epoch, distro/version, architecture, Rust target, tool versions, build command, compiler and packaging environment overrides, Cargo configuration files outside the source, package dependencies and artifact hashes |
+| `SHA256SUMS` | Hashes of every other file in this bundle |
 
 The output appears only after all build and packaging steps succeed. An
-existing output is refused; choose another directory for another build. Verify
-the bundle before transferring it to a qualification host:
+existing output is refused. After a zero exit status, verify the bundle in
+the same shell before transferring it to a qualification host.
 
 ```bash
 (set -e
-(cd "$candidate_output" && sha256sum --check SHA256SUMS)
-python3 -m json.tool "$candidate_output/manifest.json"
-dpkg-deb --info "$candidate_output"/*.deb
-dpkg-deb --contents "$candidate_output"/*.deb
+cd "$candidate_output"
+sha256sum --check --strict SHA256SUMS
+"$candidate_python" -m json.tool manifest.json
+case "$candidate_format" in
+  deb) dpkg-deb --info ./*.deb; dpkg-deb --contents ./*.deb ;;
+  rpm)
+    rpm -qip ./*.rpm
+    rpm -qlp ./*.rpm
+    rpm -qp --requires ./*.rpm
+    rpm -qp --conflicts ./*.rpm
+    ;;
+esac
 )
 ```
 
@@ -204,25 +228,22 @@ attestation policy.
 
 ### RPM candidates
 
-On a RHEL 9 family build host (Python 3.11, Git, Rust/Cargo 1.94.0, a native
-C toolchain and `rpm-build`), the same command builds an RPM instead:
+On an [EL9 build host](#build-prerequisites-and-source-boundary), use
+`candidate_format=rpm` in [Prepare and inspect](#prepare-and-inspect).
+The release workflow runs the equivalent command with Rust 1.94.0 active.
 
 ```bash
-python3.11 -B scripts/prepare_release.py --package-format rpm --output "$candidate_output"
+python3.11 -B scripts/prepare_release.py --package-format rpm --output dist/rpm
 ```
 
-Everything up to the packaging step is the Debian candidate's: the committed
-source is archived and extracted, the inputs in the table above are refused
-or recorded, Cargo builds the extraction with the same command, and the
-output appears only once every step has succeeded. The package is then built
-by [`packaging/rpm/build-rpm.py`](../packaging/rpm/README.md) with its
-automatic requirements, under the source epoch, and the bundle holds the RPM,
-`manifest.json` and `SHA256SUMS`, but no source archive: its manifest names
-the commit, tree and source epoch the Debian bundle's archive records. The
-manifest has the Debian manifest's fields, except that the package records
-the RPM release, `requires` and `conflicts` instead of `depends`, the build
-host also its `%{dist}` tag, the toolchain `rpmbuild` instead of `dpkg-deb`,
-and `package_environment` is empty.
+Both builds extract the committed tree and apply the same Cargo command
+and build-input checks. The [RPM builder](../packaging/rpm/README.md) keeps
+automatic requirements enabled. The RPM manifest records `package.release`,
+`requires` and `conflicts`, the host's `%{dist}` tag and the `rpmbuild`
+version. Its `package_environment` is empty. When pairing the bundles,
+compare `source.commit`, `source.tree`, `source.source_date_epoch` and
+`package.version` in both manifests. The Debian bundle supplies the shared
+source archive.
 
 ## Retain the complete deployment inputs
 
@@ -251,10 +272,11 @@ and immutable commit, reconcile [support](deployment/support-matrix.md),
 review redistribution/license notices for the packaged dependencies, and
 approve the target distribution/architecture and signing/attestation policy.
 Build final artifacts from that reviewed commit with the
-[Debian builder](../packaging/debian/README.md), retaining native dependency
-scanning and the same provenance/checksum evidence. Tagging, public upload and
-production approval are separate maintainer actions; this command intentionally
-produces candidate versions only.
+[Debian builder](../packaging/debian/README.md) or
+[RPM builder](../packaging/rpm/README.md) for each approved target.
+Retain native dependency scanning and the same provenance/checksum evidence.
+Tagging, public upload and production approval are separate maintainer
+actions. The preparation command produces candidate versions only.
 
 ## Publishing a pre-release
 
@@ -369,38 +391,56 @@ it: `--print-version` and `--output` stop with "is not a Git checkout" and
 name the manifest. A candidate bundle is prepared from a clone of the
 repository at the commit that `source.commit` names.
 
-To build a package from the archive itself, take the version and the source
-epoch from the Debian manifest published beside it (`package.version` and
-`source.source_date_epoch`), build the binaries as the
-[installation guide](getting-started/installation-debian.md#build-the-maki-package)
-does, and give both values to the package builder. With the release's assets
-in the current directory, on the build distribution the manifest names:
+To rebuild either package, download the source archive, `SHA256SUMS` and
+the manifest for that target from the **same release** to a fresh directory.
+Use the [native build host](#build-prerequisites-and-source-boundary) named
+in the manifest. Run `candidate_format=deb` on Debian 12 or
+`candidate_format=rpm` on EL9 and adjust the release name below.
+The block checks both inputs before extracting and
+takes `package.version` and `source.source_date_epoch` from that manifest.
 
 ```bash
 set -euo pipefail
-sha256sum --check --ignore-missing SHA256SUMS
-manifest="$PWD/maki-0.1.0-rc.1-debian12-amd64-manifest.json"
+candidate_format=${candidate_format:-deb}
+release=maki-0.1.0-rc.1
+case "$candidate_format" in
+  deb)
+    manifest="$release-debian12-amd64-manifest.json"
+    builder=packaging/debian/build-deb.py
+    arch="$(dpkg --print-architecture)"
+    ;;
+  rpm)
+    manifest="$release-el9-x86_64-manifest.json"
+    builder=packaging/rpm/build-rpm.py
+    arch="$(rpm --eval '%{_arch}')"
+    ;;
+  *) echo "Expected deb or rpm" >&2; exit 1 ;;
+esac
+for input in "$release-source.tar.gz" "$manifest"; do
+  sha256sum -- "$input" | grep -Fxf - SHA256SUMS
+done
+manifest="$PWD/$manifest"
 mkdir -- maki-0.1.0
-tar -xzf maki-0.1.0-rc.1-source.tar.gz
+tar -xzf "$release-source.tar.gz"
 cd maki-0.1.0
 maki_version="$(python3 -c 'import json, sys
 print(json.load(open(sys.argv[1]))["package"]["version"])' "$manifest")"
 SOURCE_DATE_EPOCH="$(python3 -c 'import json, sys
 print(json.load(open(sys.argv[1]))["source"]["source_date_epoch"])' "$manifest")"
-export SOURCE_DATE_EPOCH CARGO_TARGET_DIR="$PWD/target"
+export SOURCE_DATE_EPOCH CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_BUILD_DIR="$PWD/build"
 maki_host="$(rustc +1.94.0 -vV | sed -n 's/^host: //p')"
 cargo +1.94.0 build --release --locked --target "$maki_host" \
   -p maki -p maki-attach -p maki-check -p maki-nbdkit
-python3 packaging/debian/build-deb.py \
+python3 "$builder" \
   --release-dir "$CARGO_TARGET_DIR/$maki_host/release" \
   --version "$maki_version" \
-  --architecture "$(dpkg --print-architecture)" \
-  --output ../maki.deb
+  --architecture "$arch" \
+  --output "../maki.$candidate_format"
 ```
 
-[`packaging/rpm/build-rpm.py`](../packaging/rpm/README.md) takes the same
-`--version` and `SOURCE_DATE_EPOCH` on a RHEL 9 family build host. Cargo
-downloads the locked dependencies that `vendor/` does not hold.
+The RPM builder defaults to release `1`, matching the candidate's
+`package.release`. Cargo downloads the locked dependencies that `vendor/`
+does not hold.
 
 The package carries the release's version, and the package builder is
 deterministic: from the same binaries, version and epoch it writes the same
@@ -414,7 +454,7 @@ here signs or qualifies it.
 
 ```bash
 (set -e
-python3 -B -m unittest scripts.test_release_preparation scripts.test_debian_package -v
+python3 -B -m unittest scripts.test_release_preparation scripts.test_debian_package scripts.test_rpm_package -v
 python3 -B -m unittest scripts.test_release_workflow_validation -v
 python3 -B scripts/check_docs_links.py
 )

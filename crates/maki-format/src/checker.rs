@@ -92,17 +92,28 @@ impl CheckReport {
     /// `check passed` or `check FAILED`. Operators and scripts read these
     /// lines, so both commands print this text and nothing else.
     pub fn render(&self) -> String {
-        let mut text = String::new();
-        for info in &self.info {
-            text += &format!("info: {info}\n");
+        use std::fmt::Write;
+
+        let groups = [
+            ("info", &self.info),
+            ("warning", &self.warnings),
+            ("ERROR", &self.errors),
+        ];
+        let verdict = self.verdict();
+        let lines: usize = groups
+            .iter()
+            .map(|(label, messages)| {
+                (label.len() + ": \n".len()) * messages.len()
+                    + messages.iter().map(String::len).sum::<usize>()
+            })
+            .sum();
+        let mut text = String::with_capacity(lines + "check \n".len() + verdict.len());
+        for (label, messages) in groups {
+            for message in messages {
+                writeln!(text, "{label}: {message}").unwrap();
+            }
         }
-        for warning in &self.warnings {
-            text += &format!("warning: {warning}\n");
-        }
-        for error in &self.errors {
-            text += &format!("ERROR: {error}\n");
-        }
-        text += &format!("check {}\n", self.verdict());
+        writeln!(text, "check {verdict}").unwrap();
         text
     }
 }
@@ -120,8 +131,55 @@ pub const READ_ONLY_CHECK: &str = "read-only check: the backing was opened read-
      check cannot show that the disk holds it, nor make the rewrites and repairs recovery makes \
      before a writer resumes, so a deep check through this backing is never `clean`";
 
+/// Cataloged short files are errors unless a deep inspection can prove
+/// that replay covers every affected unit. Preserve observed lengths
+/// separately from the verdict until that evidence is available.
+#[derive(Default)]
+pub struct MetadataCheck {
+    /// Interim diagnostics only. Call [`Self::finish`] to include truncated
+    /// files in the result before inspecting the verdict.
+    pub report: CheckReport,
+    truncated: Vec<TruncatedShard>,
+}
+
+struct TruncatedShard {
+    shard: u64,
+    len: u64,
+    expected: u64,
+}
+
+impl MetadataCheck {
+    /// Finish the report with a replay decision for each (shard, file length).
+    pub fn finish(mut self, mut covered: impl FnMut(u64, u64) -> bool) -> CheckReport {
+        for TruncatedShard {
+            shard,
+            len,
+            expected,
+        } in self.truncated
+        {
+            let message =
+                format!("shard {shard}: data file is truncated ({len} bytes, expected {expected})");
+            if covered(shard, len) {
+                self.report.warnings.push(format!(
+                    "{message}; journal replay covers the affected slots"
+                ));
+            } else {
+                self.report.errors.push(message);
+            }
+        }
+        self.report
+    }
+}
+
 pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
-    let mut report = CheckReport::default();
+    Ok(inspect_metadata(backing)?.finish(|_, _| false))
+}
+
+/// Inspect the same metadata as the fast check. The deep checker holds the
+/// volume lock throughout inspection and the subsequent replay decision.
+pub fn inspect_metadata(backing: &dyn Backing) -> Result<MetadataCheck, FormatError> {
+    let mut check = MetadataCheck::default();
+    let report = &mut check.report;
     if backing.is_read_only() {
         report.warnings.push(READ_ONLY_CHECK.to_string());
     }
@@ -133,7 +191,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             report
                 .errors
                 .push(format!("no valid superblock policy: {error}"));
-            return Ok(report);
+            return Ok(check);
         }
     };
     if let Some(path) = invalid_copy {
@@ -223,7 +281,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         Some(c) => c,
         None => {
             report.errors.push("no valid shard catalog".to_string());
-            return Ok(report);
+            return Ok(check);
         }
     };
     // Creation intentionally publishes the empty generation-one catalog once.
@@ -244,15 +302,9 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
                 .push(format!("catalog shard {shard} out of range"));
             continue;
         }
-        check_allocation_map(
-            backing,
-            shard,
-            geometry.units_per_shard(),
-            true,
-            &mut report,
-        )?;
+        check_allocation_map(backing, shard, geometry.units_per_shard(), true, report)?;
         if envelope.metadata_envelope.has_discard_maps() {
-            check_discard_map(backing, shard, geometry.units_per_shard(), &mut report)?;
+            check_discard_map(backing, shard, geometry.units_per_shard(), report)?;
         }
 
         // A cataloged shard always has a data file: shard creation makes the
@@ -267,7 +319,8 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             backing,
             shard,
             Some(geometry.units_per_shard() * geometry.slot_size),
-            &mut report,
+            report,
+            &mut check.truncated,
         )?;
     }
 
@@ -283,7 +336,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             report
                 .errors
                 .push("required data directory is missing".into());
-            return Ok(report);
+            return Ok(check);
         }
         Err(error) => return Err(error.into()),
     };
@@ -304,13 +357,13 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
             continue;
         }
         let warning = if idx < geometry.num_shards() {
-            if !check_data_file(backing, idx, None, &mut report)? {
+            if !check_data_file(backing, idx, None, report, &mut check.truncated)? {
                 continue;
             }
             let allocation_ok =
-                check_allocation_map(backing, idx, geometry.units_per_shard(), false, &mut report)?;
+                check_allocation_map(backing, idx, geometry.units_per_shard(), false, report)?;
             let discard_ok = !envelope.metadata_envelope.has_discard_maps()
-                || check_discard_map(backing, idx, geometry.units_per_shard(), &mut report)?;
+                || check_discard_map(backing, idx, geometry.units_per_shard(), report)?;
             format!(
                 "shard data file {name} (index {idx}) is not in the catalog; {}",
                 match (allocation_ok, discard_ok) {
@@ -356,7 +409,7 @@ pub fn check_volume(backing: &dyn Backing) -> Result<CheckReport, FormatError> {
         }
     }
 
-    Ok(report)
+    Ok(check)
 }
 
 /// Recovery can start an uncataloged shard with an empty map if neither side
@@ -407,6 +460,7 @@ fn check_data_file(
     shard: u64,
     cataloged_size: Option<u64>,
     report: &mut CheckReport,
+    truncated: &mut Vec<TruncatedShard>,
 ) -> Result<bool, FormatError> {
     match backing.open(&layout::shard_data(shard), false) {
         Ok(file) => {
@@ -415,9 +469,11 @@ fn check_data_file(
             if let Some(expected) = cataloged_size {
                 let len = file.len()?;
                 if len < expected {
-                    report.errors.push(format!(
-                        "shard {shard}: data file is truncated ({len} bytes, expected {expected})"
-                    ));
+                    truncated.push(TruncatedShard {
+                        shard,
+                        len,
+                        expected,
+                    });
                     return Ok(false);
                 }
             }

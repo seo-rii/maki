@@ -151,6 +151,10 @@ impl AbRecord for DurableProof {
     fn encode(&self) -> Vec<u8> {
         DurableProof::encode(self)
     }
+    fn try_encode(&self) -> Result<Vec<u8>, FormatError> {
+        self.validate()?;
+        Ok(self.encode())
+    }
     fn decode(data: &[u8]) -> Result<Self, FormatError> {
         DurableProof::decode(data)
     }

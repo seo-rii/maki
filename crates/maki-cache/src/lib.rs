@@ -86,6 +86,9 @@ struct Entry {
 #[derive(Default)]
 #[must_use = "dropping released plaintext under the cache lock zeroizes it there"]
 struct Released {
+    // Replacing an existing entry or making room for one new unit
+    // commonly displaces exactly one buffer. Keep it inline.
+    first: Option<Arc<SecretBuffer>>,
     entries: Vec<Arc<SecretBuffer>>,
     /// An inserted buffer replaced by its compact copy.
     padded: Option<SecretBuffer>,
@@ -96,7 +99,15 @@ struct Released {
 impl Released {
     fn entry(&mut self, entry: Option<Entry>) {
         if let Some(entry) = entry {
-            self.entries.push(entry.data);
+            self.buffer(entry.data);
+        }
+    }
+
+    fn buffer(&mut self, data: Arc<SecretBuffer>) {
+        if self.first.is_none() {
+            self.first = Some(data);
+        } else {
+            self.entries.push(data);
         }
     }
 }
@@ -211,9 +222,7 @@ impl Inner {
         let compact = entry.data.duplicate();
         self.bytes = self.bytes - capacity as u64 + compact.capacity() as u64;
         self.padded_units.remove(&(capacity, unit));
-        released
-            .entries
-            .push(std::mem::replace(&mut entry.data, Arc::new(compact)));
+        released.buffer(std::mem::replace(&mut entry.data, Arc::new(compact)));
     }
 
     /// Keep the longest prefix of recent entries that can fit after reclaiming
@@ -505,12 +514,19 @@ impl VersionedLruCache {
         if let Some(ttl) = ttl {
             inner.ttl = ttl;
         }
+        let shrinking = max_bytes < inner.max_bytes;
         inner.max_bytes = max_bytes;
         self.max_bytes.store(max_bytes, Ordering::Relaxed);
         let cleared = if max_bytes == 0 {
             inner.clear()
         } else {
             inner.shrink_to_budget(&mut released);
+            // Keep room for ordinary churn, but return the high-water
+            // allocation after a large budget cut. TTL changes alone
+            // should never rebuild the table under the entries lock.
+            if shrinking && inner.map.capacity() / 4 > inner.map.len() {
+                inner.map.shrink_to_fit();
+            }
             HashMap::new()
         };
         drop(inner);
@@ -573,6 +589,35 @@ mod monitoring_tests {
         cache.reconfigure(11, None);
         assert!(cache.get(1, 1).is_none());
         assert!(cache.get(0, 1).is_some());
+    }
+
+    #[test]
+    fn perf_151_a_small_positive_budget_releases_the_large_index() {
+        let cache = VersionedLruCache::new(
+            CacheConfig {
+                max_bytes: 1024,
+                ttl: Duration::from_secs(60),
+                zeroize_on_evict: true,
+            },
+            Arc::new(maki_crypto::SystemClock::new()),
+        );
+        for unit in 0..1024 {
+            cache.put_read_unit(unit, 1, SecretBuffer::from_slice(&[1]));
+        }
+        let full = cache.inner.lock().map.capacity();
+        assert!(full >= 1024);
+        cache.reconfigure(1023, None);
+        // Deleting one entry may leave a tombstone. Do not rebuild a
+        // densely populated table on each small budget adjustment.
+        assert!(cache.inner.lock().map.capacity() >= full - 1);
+        cache.reconfigure(1, None);
+        let small = cache.inner.lock().map.capacity();
+        assert!(small < 16, "index capacity {full} -> {small}");
+        assert_eq!(cache.get(1023, 1).unwrap().expose(), &[1]);
+        assert!(cache.get(1022, 1).is_none());
+        cache.reconfigure(8, None);
+        cache.put_read_unit(1022, 2, SecretBuffer::from_slice(&[2]));
+        assert_eq!(cache.get(1022, 2).unwrap().expose(), &[2]);
     }
 
     #[test]
@@ -756,6 +801,26 @@ mod lock_hold_tests {
         insert();
         assert!(sampled.load(Ordering::SeqCst));
         alive.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn releasing_one_entry_keeps_the_spill_vector_unallocated() {
+        let cache = cache(2, Arc::new(InterleavingClock::default()));
+        for unit in [0, 1] {
+            cache.put_read_unit(unit, 1, SecretBuffer::from_slice(&[1]));
+        }
+        let owners = [observe(&cache, 0, 1), observe(&cache, 1, 1)];
+        let mut released = Released::default();
+        let mut inner = cache.inner.lock();
+        inner.make_room(1, &mut released);
+        assert_eq!(inner.map.len(), 1);
+        assert_eq!(released.entries.capacity(), 0);
+        inner.make_room(2, &mut released);
+        assert!(inner.map.is_empty());
+        assert!(owners.iter().all(|entry| entry.strong_count() == 1));
+        drop(inner);
+        drop(released);
+        assert!(owners.iter().all(|entry| entry.strong_count() == 0));
     }
 
     #[test]

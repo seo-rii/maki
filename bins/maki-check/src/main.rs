@@ -12,7 +12,10 @@
 // which replaces the exit status with 101.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use std::io::{self, Write};
+#[path = "../../output.rs"]
+mod output;
+use output::{diagnostic, print_stdout};
+
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -23,35 +26,9 @@ const USAGE: &str =
     "usage: maki-check <volume-backing-root> [--deep] [--journal-segment-size <bytes>]
        maki-check --help | --version";
 
-/// `eprintln!` that cannot panic. The macro panics when the write fails,
-/// and stderr can be a pipe whose reader has gone: the panic would replace
-/// the command's exit status with 101. A diagnostic that cannot be
-/// delivered is dropped instead.
-macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
-
 fn usage() -> ExitCode {
     diagnostic!("{USAGE}");
     ExitCode::from(2)
-}
-
-/// Write `text` to stdout and flush it.
-///
-/// `println!` panics when the write fails, and the panic replaces the
-/// command's exit status with 101. A reader that has gone (`| head -1`,
-/// `| grep -q`) has what it wanted, so a closed pipe is not an error and the
-/// command keeps its own verdict; any other failure is returned for the
-/// caller to report.
-fn print_stdout(text: &str) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
-        _ => Ok(()),
-    }
 }
 
 /// Print help or the version, which is all such a command produces.

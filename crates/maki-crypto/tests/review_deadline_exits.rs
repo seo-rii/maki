@@ -1062,3 +1062,89 @@ async fn a_nested_peer_deadline_is_not_a_scheduler_callers_deadline() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_checked_scheduler_preserves_the_last_failure_at_the_callers_deadline() {
+    for prefix in [false, true] {
+        for decrypt in [false, true] {
+            let stack = stack(
+                prefix,
+                true,
+                SchedulerConfig {
+                    target_items: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+            let root = Arc::new(maki_crypto::checked::CheckedProvider::pinned(
+                stack.scheduler.clone(),
+                UNIT,
+            ));
+            let task = if decrypt {
+                spawn_decrypt(root, stack.compat, 1, stack.ciphertext)
+            } else {
+                spawn_encrypt(root, stack.compat, 1, UNIT)
+            };
+            settle().await;
+            assert_eq!(stack.calls(), 1);
+            stack.clock.advance(DEADLINE);
+            tokio::time::advance(DEADLINE).await;
+            settle().await;
+            assert_endpoint_error(finished(task).await);
+            assert_eq!(stack.scheduler.stats().deadline_exceeded_total(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn validation_before_the_first_send_does_not_spend_an_attempt() {
+    let clock = Arc::new(ManualClock::new());
+    let a = Arc::new(FakeCryptoProvider::new(UNIT));
+    a.fail_next([failure()]);
+    let mut config = cfg();
+    config.max_attempts = Some(1);
+    config.breaker.failure_threshold = 1;
+    let set = Arc::new(EndpointSet::with_quarantine(
+        vec![("a".to_string(), a.clone(), true)],
+        Some(Arc::new(|_, _, _| Box::pin(async { Ok(()) }))),
+        config,
+        clock.clone(),
+    ));
+    assert_endpoint_error(spawn_encrypt(set.clone(), COMPAT, 1, UNIT).await.unwrap());
+    assert!(!set.endpoint_status()[0].validated);
+    clock.advance(Duration::from_secs(61));
+    let task = spawn_encrypt(set.clone(), COMPAT, 2, UNIT);
+    settle().await;
+    finished(task).await.unwrap();
+    assert_eq!(a.encrypt_calls(), 2);
+    assert_eq!(set.metrics().retries_total(), 0);
+    assert!(set.endpoint_status()[0].validated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checked_call_counts_expiry_even_when_the_scheduler_clock_is_behind() {
+    let stack = stack(
+        false,
+        true,
+        SchedulerConfig {
+            target_items: 1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let root = Arc::new(maki_crypto::checked::CheckedProvider::pinned(
+        stack.scheduler.clone(),
+        UNIT,
+    ));
+    let task = spawn_encrypt(root, stack.compat, 1, UNIT);
+    settle().await;
+    assert_eq!(stack.calls(), 1);
+    // Only the outer timer fires. Dropping the scheduler must preserve
+    // the prior endpoint failure and count this caller exactly once.
+    tokio::time::advance(DEADLINE).await;
+    settle().await;
+    assert_endpoint_error(finished(task).await);
+    assert_eq!(stack.scheduler.stats().deadline_exceeded_total(), 1);
+}

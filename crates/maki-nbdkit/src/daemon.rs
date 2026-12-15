@@ -1343,73 +1343,69 @@ async fn cross_validate_reachable(
     progress: &Arc<ProbeProgress>,
 ) -> Result<Vec<CheckedEndpoint>, maki_crypto::CryptoError> {
     use maki_crypto::selftest::{cross_endpoint_self_test_attributed, CrossCheckSide};
+    // Compatibility need not be transitive: a provider may read both
+    // peers' formats even when they cannot read each other's. Check each
+    // surviving pair exactly once, removing only an unreachable peer.
+    let mut verified: Vec<NamedEndpoint> = Vec::new();
     let mut quarantined = Vec::new();
-    let mut verified = Vec::new();
-    let mut remaining = std::collections::VecDeque::from(reachable);
-    let mut reference = remaining.pop_front().expect("at least one reachable peer");
-    while let Some(candidate) = remaining.pop_front() {
-        let a = apply_random_prefix(
-            reporting(reference.1.clone(), progress),
-            unit as u32,
-            prefix_bytes,
-            &context.crypto_compatibility_id,
-        )
-        .await?;
-        let b = apply_random_prefix(
-            reporting(candidate.1.clone(), progress),
-            unit as u32,
-            prefix_bytes,
-            &context.crypto_compatibility_id,
-        )
-        .await?;
-        match cross_endpoint_self_test_attributed(a.as_ref(), b.as_ref(), context, unit).await {
-            Ok(()) => verified.push(candidate),
-            Err((side, error)) if transport_failure(&error) => {
-                let unavailable = match side {
-                    CrossCheckSide::Candidate => candidate,
-                    CrossCheckSide::Reference => {
-                        // Compare the candidate with a surviving verified peer when one
-                        // exists. Otherwise use its successful individual check to start
-                        // a new reference and cross-check the remaining peers against it.
-                        let next = match verified.pop() {
-                            Some(peer) => {
-                                remaining.push_front(candidate);
-                                peer
-                            }
-                            None => candidate,
-                        };
-                        std::mem::replace(&mut reference, next)
+    'candidates: for candidate in reachable {
+        let mut index = 0;
+        while index < verified.len() {
+            let reference = &verified[index];
+            let a = apply_random_prefix(
+                reporting(reference.1.clone(), progress),
+                unit as u32,
+                prefix_bytes,
+                &context.crypto_compatibility_id,
+            )
+            .await?;
+            let b = apply_random_prefix(
+                reporting(candidate.1.clone(), progress),
+                unit as u32,
+                prefix_bytes,
+                &context.crypto_compatibility_id,
+            )
+            .await?;
+            match cross_endpoint_self_test_attributed(a.as_ref(), b.as_ref(), context, unit).await {
+                Ok(()) => index += 1,
+                Err((side, error)) if transport_failure(&error) => {
+                    let unavailable = match side {
+                        CrossCheckSide::Reference => &reference.0,
+                        CrossCheckSide::Candidate => &candidate.0,
+                    };
+                    tracing::warn!(endpoint = %unavailable, "quarantined: cross-endpoint self-test could not run ({error})");
+                    match side {
+                        CrossCheckSide::Candidate => {
+                            quarantined.push(candidate);
+                            continue 'candidates;
+                        }
+                        CrossCheckSide::Reference => {
+                            quarantined.push(verified.remove(index));
+                        }
                     }
-                };
-                tracing::warn!(endpoint = %unavailable.0, "quarantined: cross-endpoint self-test could not run ({error})");
-                quarantined.push(unavailable);
-            }
-            Err((side, error)) => {
-                // Name both endpoints, which of them the check's text calls
-                // A and B (the reference is not necessarily the first one
-                // configured), and the one whose reply refused the attach.
-                let refused = match side {
-                    CrossCheckSide::Reference => &reference.0,
-                    CrossCheckSide::Candidate => &candidate.0,
-                };
-                return Err(crypto_error_naming(error, |message| {
-                    format!(
-                        "cross-endpoint check of {:?} (A) and {:?} (B), refused by {refused:?}: \
-                         {message}",
-                        reference.0, candidate.0
-                    )
-                }));
+                }
+                Err((side, error)) => {
+                    let refused = match side {
+                        CrossCheckSide::Reference => &reference.0,
+                        CrossCheckSide::Candidate => &candidate.0,
+                    };
+                    return Err(crypto_error_naming(error, |message| {
+                        format!("cross-endpoint check of {:?} (A) and {:?} (B), refused by {refused:?}: {message}", reference.0, candidate.0)
+                    }));
+                }
             }
         }
+        verified.push(candidate);
     }
-    let mut flagged: Vec<_> = std::iter::once(reference)
-        .chain(verified)
+    let mut flagged: Vec<_> = verified
+        .into_iter()
         .map(|(name, provider)| (name, provider, true))
         .collect();
-    for (name, provider) in quarantined {
-        flagged.push((name, provider, false));
-    }
-
+    flagged.extend(
+        quarantined
+            .into_iter()
+            .map(|(name, provider)| (name, provider, false)),
+    );
     Ok(flagged)
 }
 
@@ -1421,9 +1417,9 @@ async fn cross_validate_reachable(
 /// ([`EndpointProbe`]): endpoints that are unreachable right now are
 /// *quarantined* (review M-011) and enter the set unvalidated; they only
 /// start serving once the cross-endpoint check succeeds against a validated
-/// endpoint under the real volume context. Reachable endpoints are
-/// cross-checked against the first reachable one; proven
-/// non-interchangeability (or a misconfigured endpoint) refuses attach. At
+/// endpoint under the real volume context. At startup, every pair of
+/// endpoints that stays reachable must pass the cross-check. A proven
+/// mismatch or a misconfigured endpoint refuses attach. At
 /// least one endpoint must be reachable, and the refusal names each
 /// endpoint's failure. The one exception is a lone endpoint that failed
 /// only transiently and whose probe request may be sent again: it is
@@ -1501,7 +1497,11 @@ async fn dispatch_endpoint_set(
             outcomes.push(outcome?);
         }
     }
-    let configured: Vec<String> = endpoints.iter().map(|(name, _)| name.clone()).collect();
+    let configured: std::collections::HashMap<_, _> = endpoints
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| (name.clone(), index))
+        .collect();
     let ProbedEndpoints {
         reachable,
         quarantined,
@@ -1520,18 +1520,31 @@ async fn dispatch_endpoint_set(
     // endpoints and orders status, which must not depend on which endpoint
     // was unreachable, or replaced as the cross-check's reference, when the
     // daemon started. Configuration validation makes the names unique.
-    flagged.sort_by_key(|(name, _, _)| configured.iter().position(|each| each == name));
+    flagged.sort_by_cached_key(|(name, _, _)| configured[name]);
 
-    // Snapshot the canary for later endpoint revalidation without blocking
-    // the async dispatcher; cancellation retains the recovered volume lock.
-    let reading = volume.clone();
-    let canary = tokio::task::spawn_blocking(move || {
-        maki_format::canary::key_canary_store(&reading.superblock().geometry)
-            .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
-    })
-    .await
-    .map_err(|e| DaemonError::Internal(format!("canary storage worker failed: {e}")))??;
-    let validator = endpoint_validator(context, canary, unit, prefix_bytes);
+    // Successful probes already published the durable record. If a lone
+    // probe was deferred, keep any pre-existing canary for validation
+    // during startup. Once the engine establishes or restores one, always
+    // use its publication, even for a dispatcher built before it existed.
+    let current = volume.durable_canary_reader();
+    let fallback = if current().is_none() {
+        let reading = volume.clone();
+        tokio::task::spawn_blocking(move || {
+            maki_format::canary::key_canary_store(&reading.superblock().geometry)
+                .load::<maki_format::canary::KeyCanary>(reading.backing().as_ref())
+        })
+        .await
+        .map_err(|e| DaemonError::Internal(format!("canary storage worker failed: {e}")))??
+        .map(Arc::new)
+    } else {
+        None
+    };
+    let validator = endpoint_validator(
+        context,
+        move || current().or_else(|| fallback.clone()),
+        unit,
+        prefix_bytes,
+    );
     Ok(Arc::new(
         EndpointSet::with_quarantine(flagged, Some(validator), dispatch, clock)
             .with_plaintext_size(config.provider_plaintext_size()?),
@@ -1636,7 +1649,7 @@ fn classify_probe_outcomes(
 /// that fails, fails every encrypt the volume serves as well.
 fn endpoint_validator(
     context: maki_crypto::CryptoContext,
-    canary: Option<maki_format::canary::KeyCanary>,
+    canary: impl Fn() -> Option<Arc<maki_format::canary::KeyCanary>> + Send + Sync + 'static,
     unit: usize,
     prefix_bytes: u32,
 ) -> maki_crypto::endpoint::EndpointValidator {
@@ -1646,7 +1659,7 @@ fn endpoint_validator(
 
     Arc::new(move |reference, candidate, _request_context| {
         let context = context.clone();
-        let canary = canary.clone();
+        let canary = canary();
         Box::pin(async move {
             let candidate = apply_random_prefix(
                 candidate,
@@ -2773,6 +2786,17 @@ mod startup_reference_tests {
         (reference, flags)
     }
 
+    #[tokio::test]
+    async fn every_reachable_pair_is_checked_even_when_the_reference_stays_online() {
+        let peers = ["a", "b", "c", "d"].map(|name| (name, Tripwire::new(Vec::new())));
+        let named = peers.each_ref().map(|(name, peer)| (*name, peer));
+        let (_, flags) = cross_validate(&named).await;
+        assert!(flags.values().all(|flag| *flag));
+        for (name, peer) in peers {
+            assert_eq!(peer.contacts(), 3, "cross-checks for {name}");
+        }
+    }
+
     /// The reference passes its check against `b` and goes offline at the
     /// start of the check against `c`: the verified `b` becomes the
     /// reference, and `c`, whose check proved nothing, is checked again,
@@ -2789,9 +2813,9 @@ mod startup_reference_tests {
         assert!(!flags["a"], "the failed reference is quarantined");
         assert!(flags["b"] && flags["c"] && flags["d"], "{flags:?}");
         // a: against b, then against c; b: against a, as the reference
-        // against c and against d; c: against a, then again against b.
+        // against c and against d; c: against a, b, then d.
         assert_eq!((a.contacts(), b.contacts()), (2, 3));
-        assert_eq!((c.contacts(), d.contacts()), (2, 1));
+        assert_eq!((c.contacts(), d.contacts()), (3, 2));
     }
 
     /// As above, but the new reference `b` goes offline too, at the same

@@ -2,10 +2,16 @@
 
 Maki는 리눅스에서 암호화된 블록 장치를 제공합니다. 예제 볼륨 `demo`에서
 응용 프로그램이 읽고 쓰는 곳은 `/srv/demo`이고, Maki가 암호문과 메타데이터를
-보관하는 곳은 `/var/lib/maki/demo`입니다. 처음이라면 폐기 가능한 Debian 12
-호스트에서 파일 하나를 쓰고, 서비스를 멈췄다가 다시 시작해 같은 파일을
-읽는 것부터 해 보세요. 배포 환경을 결정할 때는 프로젝트의 지원 현황을 확인하세요.
-[현재 지원 범위](../status.md) · [English operator guide](../getting-started/operator-guide.md)
+보관하는 곳은 `/var/lib/maki/demo`입니다. 처음이라면 폐기 가능한 시험 VM에서
+[빠른 시작](quickstart.md)을 따라 파일 하나를 쓰고, 서비스를 멈췄다가
+다시 시작해 같은 파일을 읽어 보세요.
+
+[Debian 12](../getting-started/installation-debian.md)에서는 DEB를,
+[RHEL 9 계열](../getting-started/installation-rhel.md)에서는 RPM을 설치합니다.
+설치 후에는 두 환경에서 같은 절차로 볼륨을 만들고 연결합니다.
+기준 플랫폼은 Debian 12입니다. EL9 자동 테스트는 CentOS Stream 9 컨테이너와
+Rocky Linux 9 가상 머신에서 실행하며, RHEL 9 자체에서는 아직 검증하지 않았습니다.
+[지원 범위](../deployment/support-matrix.md#host-platform) · [English operator guide](../getting-started/operator-guide.md)
 
 | 지금 하려는 일 | 안내 |
 |---|---|

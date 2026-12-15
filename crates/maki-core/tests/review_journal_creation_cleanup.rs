@@ -228,16 +228,19 @@ fn failed_cleanup_remove_blocks_flush_until_removal_and_directory_sync_succeed()
         backing.faults.remove.store(true, Ordering::SeqCst);
         fail_creation(&backing, &mut volume, successor);
         assert!(backing.exists(&backing.target).unwrap());
-        for _ in 0..2 {
+        let before = volume.journal_sync_failures();
+        for attempt in 1..=2 {
             let error = volume
                 .flush()
                 .expect_err("unfinished cleanup cannot acknowledge FLUSH");
             assert!(error.to_string().contains("segment cleanup remove failed"));
+            assert_eq!(volume.journal_sync_failures(), before + attempt);
         }
         assert!(volume.journal_writeback_uncertain());
         backing.faults.remove.store(false, Ordering::SeqCst);
         volume.flush().unwrap();
         assert!(!volume.journal_writeback_uncertain());
+        assert_eq!(volume.journal_sync_failures(), before + 2);
         assert!(!backing.exists(&backing.target).unwrap());
         // Completed cleanup must not be attempted by a later idle barrier.
         backing.faults.remove.store(true, Ordering::SeqCst);
@@ -253,16 +256,19 @@ fn failed_cleanup_directory_sync_is_retried_even_when_the_file_is_already_absent
         backing.faults.dirsync.store(true, Ordering::SeqCst);
         fail_creation(&backing, &mut volume, successor);
         assert!(!backing.exists(&backing.target).unwrap());
-        for _ in 0..2 {
+        let before = volume.journal_sync_failures();
+        for attempt in 1..=2 {
             let error = volume
                 .flush()
                 .expect_err("unsynced unlink cannot acknowledge FLUSH");
             assert!(error.to_string().contains("segment cleanup dirsync failed"));
+            assert_eq!(volume.journal_sync_failures(), before + attempt);
         }
         assert!(volume.journal_writeback_uncertain());
         backing.faults.dirsync.store(false, Ordering::SeqCst);
         volume.flush().unwrap();
         assert!(!volume.journal_writeback_uncertain());
+        assert_eq!(volume.journal_sync_failures(), before + 2);
         // The directory is clean: an idle barrier needs no redundant sync.
         backing.faults.dirsync.store(true, Ordering::SeqCst);
         volume.flush().unwrap();

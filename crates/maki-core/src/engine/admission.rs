@@ -156,14 +156,14 @@ impl Engine {
             return Ok(Admission::Queue);
         }
         let policy = &self.inner.policy;
-        let footprint = |volume: &Volume| {
-            volume.journal_append_footprint(batch.records().map(|(_, len)| record_len(len)))
-        };
+        // Both checks run under this volume lock. A pass after reclaim
+        // computes a fresh projection against the new active segment.
+        let append_footprint =
+            volume.journal_append_footprint(batch.records().map(|(_, len)| record_len(len)));
         if policy.emergency_reserve_bytes > 0 {
             // A recent observation cannot authorize a new write: another
             // filesystem user or an earlier operation may have consumed the
             // space. This remains a threshold check, not a physical reservation.
-            let append_footprint = footprint(volume);
             // Tombstones carry no payload and their checkpoint writes no slot
             // data, so they need no checkpoint headroom: discard is how the
             // workload gives space back and must work inside it (R5-011).
@@ -218,7 +218,7 @@ impl Engine {
         let over_overlay = self.inner.would_exceed_overlay_limit(volume, batch);
         let over_journal = volume
             .journal_total_bytes()
-            .saturating_add(footprint(volume))
+            .saturating_add(append_footprint)
             > policy.journal_max_bytes;
         if !over_overlay && !over_journal {
             return Ok(Admission::Admit);
@@ -312,7 +312,7 @@ impl EngineInner {
 #[cfg(test)]
 mod reclaim_gate_tests {
     use super::*;
-    use crate::engine::{CheckpointPolicy, EngineLimits, EngineOptions};
+    use crate::engine::{CheckpointPolicy, EngineLimits, EngineOptions, RECORD_SCANS};
     use maki_format::geometry::Geometry;
     use maki_format::{init, superblock::Superblock};
     use maki_test_support::{CrashableBacking, FakeCryptoProvider};
@@ -323,8 +323,44 @@ mod reclaim_gate_tests {
     /// at once unless a write waits for a ticket the test holds.
     const HANG: Duration = Duration::from_secs(10);
 
+    #[tokio::test]
+    async fn perf_145_reserve_and_hard_limit_share_one_projection_per_pass() {
+        // With both overlay bounds disabled only journal projection needs
+        // the record iterator, even when both free-space checks run.
+        let engine = engine_with_reserve(0, 1).await;
+        let batches = [
+            JournalBatch::Writes(
+                (0..3)
+                    .map(|unit| maki_crypto::CiphertextUnit {
+                        unit_index: unit,
+                        data: vec![1; 768],
+                    })
+                    .collect(),
+            ),
+            JournalBatch::discards(0, 3),
+        ];
+        for batch in batches {
+            RECORD_SCANS.set(0);
+            for pass in 1..=2 {
+                let mut volume = engine.inner.write_volume().await.unwrap();
+                assert!(matches!(
+                    engine
+                        .admit_journal(&mut volume, &batch, &mut None, pass - 1)
+                        .unwrap(),
+                    Admission::Admit
+                ));
+                assert_eq!(RECORD_SCANS.get(), pass);
+            }
+        }
+    }
+
     async fn engine(max_overlay_entries: u64) -> Engine {
+        engine_with_reserve(max_overlay_entries, 0).await
+    }
+
+    async fn engine_with_reserve(max_overlay_entries: u64, emergency_reserve_bytes: u64) -> Engine {
         let backing = Arc::new(CrashableBacking::new());
+        backing.set_free_bytes(Some(u64::MAX));
         init::create_volume(
             backing.as_ref(),
             Superblock {
@@ -359,7 +395,7 @@ mod reclaim_gate_tests {
                     max_overlay_entries,
                 },
                 checkpoint: CheckpointPolicy {
-                    emergency_reserve_bytes: 0,
+                    emergency_reserve_bytes,
                     low_space_checkpoint_bytes: 0,
                     interval: Duration::from_secs(3600),
                     ..Default::default()

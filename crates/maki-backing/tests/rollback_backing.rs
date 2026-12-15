@@ -296,9 +296,15 @@ fn locking_requires_and_creates_a_file_in_the_rollback_namespace() {
     let lock = backing.try_lock("sub/lock").unwrap();
     assert_eq!(backing.list("sub").unwrap(), ["lock"]);
     assert_eq!(backing.open("sub/lock", false).unwrap().len().unwrap(), 0);
+    let conflict = backing.try_lock("sub/lock").err().unwrap();
+    assert_eq!(conflict.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(conflict.to_string(), "sub/lock is held by another process");
+    let volume_conflict = maki_backing::try_lock_volume(&backing, "sub/lock")
+        .err()
+        .unwrap();
     assert_eq!(
-        backing.try_lock("sub/lock").err().unwrap().kind(),
-        io::ErrorKind::WouldBlock
+        volume_conflict.to_string(),
+        maki_backing::VOLUME_ALREADY_ATTACHED
     );
     drop(lock);
     backing.try_lock("sub/lock").unwrap();

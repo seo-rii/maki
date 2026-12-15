@@ -346,12 +346,45 @@ fn borrowed_batch_preserves_mapping_error_order_for_empty_and_nonempty_items() {
 
 #[test]
 fn http_request_length_counting_rejects_overflow_before_advancing() {
-    for initial in [usize::MAX - 1, isize::MAX as usize] {
-        let mut counter = request::LengthCounter { bytes: initial };
-        assert!(counter.write_all(&[1, 2]).is_err());
-        assert_eq!(counter.bytes, initial);
-    }
-    let mut counter = request::LengthCounter { bytes: 0 };
+    let mut counter = maki_crypto::remote::RequestLength::new(usize::MAX);
     counter.write_all(&[1, 2, 3]).unwrap();
-    assert_eq!(counter.bytes, 3);
+    assert_eq!(counter.bytes(), 3);
+    assert!(counter.add_bytes(usize::MAX).is_err());
+    assert_eq!(counter.bytes(), 3);
+    counter.add_bytes(isize::MAX as usize - 3).unwrap();
+    assert!(counter.write_all(&[1, 2]).is_err());
+    assert_eq!(counter.bytes(), isize::MAX as usize);
+}
+
+#[test]
+fn only_surviving_payload_mappings_are_encoded_once() {
+    let context = context("profile\n\"\\");
+    let bytes = [0xfc; 65];
+    let items = [(0, &bytes[..63]), (1, &bytes[..64]), (2, &bytes[..])];
+    for encoding in [
+        PayloadEncoding::Base64,
+        PayloadEncoding::Base64Url,
+        PayloadEncoding::HexLower,
+        PayloadEncoding::HexUpper,
+    ] {
+        let fields = [
+            ("/data".into(), FieldSource::Payload(encoding)),
+            ("/meta".into(), FieldSource::Payload(encoding)),
+            ("/meta/id".into(), FieldSource::CompatibilityId),
+        ];
+        request::PAYLOADS_ENCODED.set(0);
+        let batch = request::encode_batch(&[], "/items", &fields, &context, &items).unwrap();
+        assert_eq!(request::PAYLOADS_ENCODED.get(), items.len());
+        assert_eq!(
+            batch.expose(),
+            golden_batch(&[], "/items", &fields, &context, &items).unwrap()
+        );
+        request::PAYLOADS_ENCODED.set(0);
+        let single = request::encode_single(&fields, &context, 0, 0, &bytes).unwrap();
+        assert_eq!(request::PAYLOADS_ENCODED.get(), 1);
+        assert_eq!(
+            single.expose(),
+            golden_single(&fields, &context, 0, 0, &bytes).unwrap()
+        );
+    }
 }

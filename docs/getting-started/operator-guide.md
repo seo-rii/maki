@@ -41,6 +41,14 @@ findmnt --mountpoint /srv/demo
   mismatch, compare the reported field with the saved TOML. A different key
   with the same name can pass an offline check and still fail at attach.
   [Key binding](../operations.md#key-binding-at-first-attach)
+- **On EL9, systemd cannot execute nbdkit.** Check the label with
+  `ls -Z /usr/sbin/nbdkit` and look for denials from the same boot. The RPM
+  expects `nbdkit-server` with the `bin_t` label under the
+  [targeted SELinux policy](installation-rhel.md#selinux).
+- **On EL9, `vgs` omits an attached volume.** The host's
+  [LVM devices file](installation-rhel.md#the-lvm-devices-file) can hide it.
+  Once you have confirmed the attached device, scope the query to it, for
+  example `vgs --readonly --devices /dev/nbd0`. Leave the devices file alone.
 - **The helper refused a mount or its identity.** Keep writers stopped.
   Compare the mountpoint and the pinned UUIDs with the provisioning record.
   If the write probe reports `No space left on device`, determine whether

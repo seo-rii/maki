@@ -78,7 +78,7 @@
 
 4. 시험 호스트에서만 워크로드 target을 시작한 뒤 `maki-attach verify --volume demo`로 장치와 마운트 식별자를 확인합니다. 복원한 파일을 직접 읽어 예상 내용·권한·해시를 확인하고, DB는 자체 무결성 검사와 독립된 거래 기록을 대조합니다. 한 번 더 계획 정지·재시작한 뒤 같은 비교를 통과한 세대를 복원 가능하다고 기록합니다.
 
-새 호스트에서 같은 backing을 다시 연 검증 기록은 정상 정지한 v2, 로컬 provider, 단일 PV/LV, SQLite 조합입니다. v3의 discard 및 장애 시험 결과와 이 복원 시험의 범위는 다릅니다. v3나 다른 DB·스토리지 조합은 해당 배포에서 복원 연습을 마친 범위를 기록하세요. 이전 v1의 쓰기 복구에는 별도 마이그레이션 절차가 있습니다. [새 호스트 복원 범위](../operations.md#fresh-host-restore-of-an-unchanged-v2-backing) · [포맷 호환성](../durable-recovery.md#before-replacing-an-existing-installation)
+[새 호스트 복원 시험](../qualification/fresh-host-restore-validation-2026-09-17.md)에는 원본과 복원 대상 모두 Debian 12를 사용했습니다. 정상 정지한 v2, 로컬 provider, 단일 PV/LV, SQLite 조합을 검증했습니다. RHEL 9 계열이나 v3, 다른 DB·스토리지 조합은 해당 환경에서 복원 연습을 마친 범위를 기록하세요. 이전 v1의 쓰기 복구에는 별도 마이그레이션 절차가 있습니다. [새 호스트 복원 범위](../operations.md#fresh-host-restore-of-an-unchanged-v2-backing) · [포맷 호환성](../durable-recovery.md#before-replacing-an-existing-installation)
 
 ## 4. 롤백 보호 볼륨의 백업과 복원
 
@@ -113,8 +113,8 @@ runuser -u maki -- maki volume witness /etc/maki/volume-writer.toml &&
 
 | 배포판 | 모든 볼륨이 분리된 뒤의 패키지 제거 |
 | --- | --- |
-| Debian | `apt remove maki`를 사용합니다. 신뢰된 attach 기록, 활성 Maki 유닛 또는 실패한 systemd 상태 조회가 있으면 패키지 제거 스크립트가 중단합니다. [Debian 패키지 동작](../../packaging/debian/README.md#removal-and-upgrade-behaviour) |
-| RHEL 9 | `rpm -e maki`를 사용합니다. attach 기록이나 활성 유닛이 있으면 제거가 거부됩니다. 현재 패키지는 dnf 보호 대상으로 등록되어 `dnf remove maki`는 볼륨을 분리한 뒤에도 거부됩니다. [RHEL 제거 절차](../getting-started/installation-rhel.md#upgrading-and-removal) |
+| Debian 12 | `apt remove maki`를 사용합니다. 신뢰된 attach 기록, 활성 Maki 유닛 또는 실패한 systemd 상태 조회가 있으면 패키지 제거 스크립트가 중단합니다. [Debian 패키지 동작](../../packaging/debian/README.md#removal-and-upgrade-behaviour) |
+| RHEL 9 계열 | `rpm -e maki`를 사용합니다. attach 기록이나 활성 유닛이 있거나 systemd 상태 조회가 실패하면 제거가 거부됩니다. 현재 패키지는 dnf 보호 대상으로 등록되어 `dnf remove maki`는 볼륨을 분리한 뒤에도 거부됩니다. [RHEL 제거 절차](../getting-started/installation-rhel.md#upgrading-and-removal) |
 
 제거가 거부되면 해당 유닛의 정지 실패나 남은 연결을 조사합니다. `/run/maki-attach/`의 기록을 수동으로 지워 통과시키면 정상 분리에 필요한 상태를 잃습니다. 패키지 제거 후에도 운영자가 만든 backing, 볼륨·attach 설정, 키 원본, 백업과 독립 witness 기록은 보존 대상입니다.
 

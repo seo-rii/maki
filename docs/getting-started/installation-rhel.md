@@ -1,44 +1,34 @@
 # Installing Maki on RHEL 9
 
-This guide takes a RHEL 9 host, or one of its rebuilds (CentOS Stream 9,
-Rocky Linux 9, AlmaLinux 9), to an installed Maki RPM, using packages from
-the BaseOS and AppStream repositories only. It ends where the
-[quick start](quickstart.md) begins.
+Use this guide to evaluate the Maki RPM on RHEL 9 or a related EL9
+distribution (CentOS Stream 9, Rocky Linux 9 or AlmaLinux 9). Runtime
+dependencies come from BaseOS and AppStream. After installation, follow
+the same [quick start](quickstart.md) as on Debian 12.
+
+Let `dnf` install `nbdkit-server` with Maki. If the host needs the `nbdkit`
+metapackage or `nbdkit-selinux`, use a separate VM. Both packages
+[conflict with the RPM](#selinux).
 
 Everything here runs as root unless stated otherwise. Use a disposable host.
 
 ## Status: not qualified
 
-RHEL 9 is **not qualified** ([support matrix](../deployment/support-matrix.md)).
-No external campaign has run on RHEL 9 or a rebuild, and nothing has run on
-RHEL itself. Two CI jobs run on every change
-([testing](../testing.md#automated-ci)):
+RHEL 9 is **not qualified**. No external campaign has run on EL9, and
+RHEL itself and AlmaLinux remain untested. Two [CI jobs](../testing.md#automated-ci)
+use the RPM that `el9-package` builds on each change.
 
-- The `rhel9` job checks the userspace in a CentOS Stream 9 container: it
-  checks the nbdkit plugin ABI against EL9's header, runs the helper, attach
-  and plugin test suites (whose native tests load Maki's plugin into EL9's
-  nbdkit 1.38), and installs and removes the RPM built from the commit, the
-  one the guests below install. That container runs on the CI runner's
-  Ubuntu kernel.
-- The `el9-guest` job boots Rocky Linux 9.9's GenericCloud image as a KVM
-  guest on a GitHub runner VM, with SELinux enforcing as the image ships it,
-  and runs, as root on Rocky's kernel and its `nbd` driver, this guide's
-  "Repositories" and "Install the Maki package" steps, the quick start and
-  the first-volume bootstrap with an RPM built from the commit, so
-  `maki-attach` attaches and detaches under systemd; in another guest it runs
-  the privileged runner's attach lifecycle and workload with that RPM's
-  binaries, as the guest's user `ci` with passwordless sudo. It requires
-  SELinux still enforcing afterwards, auditd active and no AVC denial that
-  names Maki or an NBD device, and after the quick start the domain and the
-  labels the [SELinux section](#selinux) names.
+- `rhel9` installs and removes the RPM in a CentOS Stream 9 container on
+  Ubuntu's kernel. It checks the plugin ABI against EL9's nbdkit header
+  and runs the helper, attach and plugin suites with nbdkit 1.38.
+- `el9-guest` boots Rocky Linux 9.9 KVM guests with SELinux enforcing. One
+  runs the repository and installation steps below, then the quick start
+  and first-volume bootstrap on Rocky's kernel. The other runs the
+  privileged attach lifecycle and workload. The job checks auditd and
+  [SELinux denials, domains and labels](#selinux).
 
-Rocky Linux rebuilds RHEL's published sources unchanged; it is not RHEL, and
-its kernel is Rocky's build. The guest is a virtual machine on GitHub's
-hardware, not a bare-metal host. `maki-attach grow` has not run on any EL9
-kernel, and AlmaLinux has not been tested.
-
-RHEL 8 is outside the design: its systemd 239 lacks the `OnSuccess=` that the
-recovery unit needs.
+These tests leave bare metal and `maki-attach grow` on EL9 untested.
+[RHEL 8 is unsupported](../deployment/support-matrix.md#host-platform)
+because its systemd 239 lacks the recovery unit's `OnSuccess=`.
 
 ## What Maki needs on the host
 
@@ -59,8 +49,9 @@ The EL9 kernel's `nbd` driver sets the sysfs `backend` attribute from the
 identifier given when a device is connected (checked in the CentOS Stream 9
 kernel source). Maki does not use `nbd-client`, which RHEL 9 does not ship.
 
-The RPM declares these dependencies; rpm adds the binaries' shared-library
-requirements and the builder the owner of their ELF loader (`glibc`):
+The RPM declares the following requirements, conflicts and accounts. RPM
+also adds shared-library requirements, and the builder adds the package
+that owns the ELF loader (`glibc`).
 
 ```text
 Requires: nbdkit-server >= 1.32.5, lvm2, xfsprogs, util-linux, systemd >= 249, kmod
@@ -68,15 +59,11 @@ Conflicts: nbdkit-selinux, nbdkit
 Provides: user(maki), group(maki), group(maki-admin)
 ```
 
-so `dnf install ./maki.rpm` installs whatever of them is missing from
-BaseOS and AppStream. It requires `nbdkit-server`, not the `nbdkit`
-metapackage, and conflicts with the metapackage and with the SELinux module
-the metapackage installs, which by the policy's rules stops systemd from
-starting nbdkit ([SELinux](#selinux)). nbdkit's plugins and filters install
-beside Maki under their own names, such as `nbdkit-basic-plugins`. The
-package provides the user and the groups it creates, for packages that
-require them. dnf treats Maki as a protected package: it is removed with
-`rpm -e` ([removal](#upgrading-and-removal)).
+`dnf install ./maki.rpm` resolves missing dependencies from BaseOS and
+AppStream. Install any additional nbdkit plugins or filters by their
+individual package names, such as `nbdkit-basic-plugins`. Maki is a
+protected package in dnf. Use [`rpm -e maki`](#upgrading-and-removal)
+for removal after all volumes have detached.
 
 ## Repositories
 
@@ -95,13 +82,15 @@ Neither building nor installing Maki needs it.
 
 ## Build the Maki package
 
-Release candidates are published only as unsigned GitHub pre-releases
-([release workflow](../releasing.md#publishing-a-pre-release)); to install one,
-download the package and its `SHA256SUMS` into the same directory. In that
-directory set `maki_release_asset` to the exact downloaded filename (for example
-`maki_release_asset=maki-0.1.0-rc.1-el9-x86_64.rpm`), then continue with
-[Install the Maki package](#install-the-maki-package) in the same shell. Otherwise build the release binaries and the RPM on
-a RHEL 9 family build host, then copy the `.rpm` to the target. The binaries
+**Prebuilt package.** Download the EL9 x86_64 `.rpm` and `SHA256SUMS` from
+the same [GitHub pre-release](https://github.com/seo-rii/maki/releases).
+The files are unsigned. Verify their origin, then in the download directory
+set `maki_release_asset` to the exact filename (for example,
+`maki_release_asset=maki-0.1.0-rc.7-el9-x86_64.rpm`). Skip to
+[Install the Maki package](#install-the-maki-package) in the same shell.
+
+**Source build.** Build the release binaries and RPM on an EL9 build host,
+then copy the `.rpm` to the target. The binaries
 link against the build host's glibc, and the RPM builder requires that a
 package of the build host's RPM database owns their ELF loader, so do not
 build the RPM on another distribution. For a candidate bundle that also
@@ -123,7 +112,7 @@ sh rustup-init.sh -y --profile minimal --default-toolchain none
 rustup toolchain install 1.94.0 --profile minimal
 ```
 
-Then build, as in the [Debian guide](installation-debian.md#build-the-maki-package):
+Build the RPM from the selected revision.
 
 ```bash
 set -euo pipefail
@@ -211,9 +200,9 @@ asserts; [provisioning](first-volume.md) writes that file.
 `systemd-analyze condition --unit=maki-attach@demo.service` evaluates the
 assertion without starting anything.
 
-Grant administrators access to control sockets through the `maki-admin`
-group, never the `maki` group, exactly as the
-[Debian guide](installation-debian.md#install-the-maki-package) describes.
+Give administrators access through the `maki-admin` group. Members can query
+a running volume directly with `maki status --socket /run/maki-control/demo/control.sock`.
+Keep them out of the `maki` group, which also grants access to NBD sockets.
 
 ## The LVM devices file
 
@@ -299,9 +288,8 @@ files, processes or `/dev/nbd*` with the policy version
 
 ## Next steps
 
-- [Quick start](quickstart.md): create a key, a volume and a first
-  filesystem, attach it, and survive a restart. It is written for Debian 12;
-  its commands are the same here once the package is installed.
+- Follow the [quick start](quickstart.md) to create a key and volume, attach
+  the filesystem and read a file back after a restart.
 - [Provisioning the first volume](first-volume.md): the LVM and XFS bootstrap
   in detail.
 - [Operations](../operations.md): the full lifecycle reference.

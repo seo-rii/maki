@@ -429,3 +429,32 @@ fn fast_check_reports_the_shard_files_recovery_adopts() {
     );
     assert!(!warnings.contains("shard-0000000A.dat"), "{warnings}");
 }
+
+#[test]
+fn journal_scan_rejects_a_different_geometry_before_reading_records() {
+    use maki_core::recovery::scan_journal;
+
+    for discard in [false, true] {
+        let backing: Arc<dyn Backing> = Arc::new(CrashableBacking::new());
+        if discard {
+            init::create_volume_with_discard(backing.as_ref(), superblock()).unwrap();
+        } else {
+            init::create_volume(backing.as_ref(), superblock()).unwrap();
+        }
+        let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+        volume.write_ct(0, &ct(1), true).unwrap();
+        let mut block = volume.superblock().clone();
+        drop(volume);
+        assert_eq!(
+            scan_journal(&backing, &block, 0, SEGMENT)
+                .unwrap()
+                .replay
+                .len(),
+            1
+        );
+        block.geometry.crypto_unit_size = 0;
+        assert!(scan_journal(&backing, &block, 0, SEGMENT).is_err());
+        block.geometry = Geometry::compute(512, UNIT, 512, 544, 512 * 128, 512 * 64).unwrap();
+        assert!(scan_journal(&backing, &block, 0, SEGMENT).is_err());
+    }
+}

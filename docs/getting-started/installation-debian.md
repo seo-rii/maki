@@ -2,9 +2,11 @@
 
 This guide takes a clean Debian 12 (bookworm) host to an installed Maki
 package with every dependency satisfied. It ends where the
-[quick start](quickstart.md) begins. Debian 12 is the primary platform (see
-the [support matrix](../deployment/support-matrix.md)); other distributions
-need the same components but are not qualified. On every change CI runs the
+[quick start](quickstart.md) begins. For EL9, follow the
+[RHEL 9 RPM guide](installation-rhel.md) before joining that same quick start.
+
+Debian 12 is the [primary platform](../deployment/support-matrix.md).
+On every change CI runs the
 [install steps](#install-the-maki-package), the quick start and its
 first-volume bootstrap as written in a booted Debian 12 cloud image, after
 refreshing its package lists ([testing](../testing.md#automated-ci)). That
@@ -48,13 +50,15 @@ through the same netlink interface.
 
 ## Build the Maki package
 
-Release candidates are published only as unsigned GitHub pre-releases
-([release workflow](../releasing.md#publishing-a-pre-release)); to install one,
-download the package and its `SHA256SUMS` into the same directory. In that
-directory set `maki_release_asset` to the exact downloaded filename (for example
-`maki_release_asset=maki-0.1.0-rc.1-debian12-amd64.deb`), then continue with
-[Install the Maki package](#install-the-maki-package) in the same shell. Otherwise build the release binaries and the
-package on a native Debian 12 build host with Rust **1.94.0**, the pinned CI
+**Prebuilt package.** Download the Debian 12 amd64 `.deb` and `SHA256SUMS`
+from the same [GitHub pre-release](https://github.com/seo-rii/maki/releases).
+The files are unsigned. Verify their origin, then in the download directory
+set `maki_release_asset` to the exact filename (for example,
+`maki_release_asset=maki-0.1.0-rc.7-debian12-amd64.deb`). Skip to
+[Install the Maki package](#install-the-maki-package) in the same shell.
+
+**Source build.** Build the release binaries and the package on a native
+Debian 12 build host with Rust **1.94.0**, the pinned CI
 baseline (a separate job also checks latest stable), then copy the `.deb` to
 the target. For a candidate bundle that also records the exact committed
 source, tool versions and checksums, follow [release preparation](../releasing.md).

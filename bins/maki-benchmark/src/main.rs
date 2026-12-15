@@ -6,6 +6,10 @@
 // disk), which replaces the exit status with 101.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+#[path = "../../output.rs"]
+mod output;
+use output::{diagnostic, print_stdout};
+
 mod latency;
 mod workload;
 
@@ -21,17 +25,6 @@ use latency::{Latencies, LatencyReport};
 
 const USAGE: &str = "usage: maki-benchmark [--destroy-data] [--json] [--fua] [--concurrency 1..256]\n  [--access sequential|random] [--read-percent 0..100] [--working-set bytes]\n  [--flush-every operations] [--concurrent-flush-every operations]\n  [--seed integer] [--] <config.toml> [ops] [io-size]\n       maki-benchmark --help | --version";
 const MAX_OPERATIONS: u64 = 1_000_000_000;
-
-/// `eprintln!` that cannot panic. The macro panics when the write fails,
-/// and stderr can be a pipe whose reader has gone: the panic would replace
-/// the command's exit status with 101. A diagnostic that cannot be
-/// delivered is dropped instead.
-macro_rules! diagnostic {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
 
 struct Options {
     config_path: PathBuf,
@@ -261,17 +254,12 @@ fn main() -> ExitCode {
         _ => None,
     };
     if let Some(answer) = answer {
-        // `println!` panics when the write fails. As for the report below,
-        // a reader that has gone is not a failure; an answer that could not
-        // be written is.
-        let mut out = io::stdout().lock();
-        let written = out.write_all(answer.as_bytes()).and_then(|()| out.flush());
-        return match written {
-            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+        return match print_stdout(&answer) {
+            Err(error) => {
                 diagnostic!("error: writing the output failed: {error}");
                 ExitCode::FAILURE
             }
-            _ => ExitCode::SUCCESS,
+            Ok(()) => ExitCode::SUCCESS,
         };
     }
     let options = match parse_args() {
@@ -457,9 +445,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match write_report(&mut io::stdout().lock(), &report, options.json) {
+    match output::write_output(io::stdout().lock(), |out| {
+        write_report(out, &report, options.json)
+    }) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
             diagnostic!(
                 "error: benchmark I/O and verification completed, but writing the report \
@@ -570,5 +559,5 @@ fn write_report(out: &mut impl Write, report: &Report, json: bool) -> io::Result
             report.verification.final_sweep_elapsed_seconds,
         )?;
     }
-    out.flush()
+    Ok(())
 }

@@ -36,11 +36,13 @@ struct Counting {
 #[derive(Default)]
 struct Counts {
     freshness: AtomicU64,
+    lengths: AtomicU64,
     /// Reads at the start of each of shard 0's slots, by unit.
     header_reads: [AtomicU64; UNITS_PER_SHARD as usize],
     /// One more than the unit of shard 0 whose slot-header read revokes
     /// the session; 0 for none.
     revoke_at_header: AtomicU64,
+    fail_second_once: AtomicBool,
     revoked: AtomicBool,
 }
 
@@ -63,6 +65,11 @@ impl BackingFile for CountingFile {
                 .get((offset / slot_size()) as usize)
             {
                 reads.fetch_add(1, Ordering::SeqCst);
+                if offset == slot_size()
+                    && self.counts.fail_second_once.swap(false, Ordering::SeqCst)
+                {
+                    return Err(io::Error::other("transient read failure"));
+                }
             }
             if self.counts.revoke_at_header.load(Ordering::SeqCst) == offset / slot_size() + 1 {
                 self.counts.revoked.store(true, Ordering::SeqCst);
@@ -83,6 +90,9 @@ impl BackingFile for CountingFile {
         self.inner.punch_hole(offset, len)
     }
     fn len(&self) -> io::Result<u64> {
+        if self.shard_zero {
+            self.counts.lengths.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.len()
     }
     fn sync_data(&self) -> io::Result<()> {
@@ -293,7 +303,8 @@ async fn a_trim_of_holes_in_a_stored_shard_checks_freshness_per_chunk() {
         .unwrap();
     engine.checkpoint().await.unwrap();
 
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        backing.counts.lengths.store(0, Ordering::SeqCst);
         let before = engine.stats().await.appended_sequence;
         backing.counts.freshness.store(0, Ordering::SeqCst);
         engine
@@ -305,6 +316,8 @@ async fn a_trim_of_holes_in_a_stored_shard_checks_freshness_per_chunk() {
             checks <= 3,
             "{checks} freshness checks for one chunk of {written} holes"
         );
+        // The first pass probes seven holes. The next uses their discard bits.
+        assert_eq!(backing.counts.lengths.load(Ordering::SeqCst), 1 - attempt);
         assert_eq!(engine.stats().await.appended_sequence, before);
     }
     assert_eq!(
@@ -342,4 +355,62 @@ async fn a_session_revoked_during_the_probes_refuses_a_trim_of_holes() {
         .expect_err("a revoked session must not acknowledge a trim");
     assert!(error.to_string().contains("test writer revoked"), "{error}");
     assert!(backing.counts.revoked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn public_discard_rechecks_freshness_after_probing_a_hole() {
+    use maki_core::volume::{Volume, VolumeOptions};
+    for fua in [false, true] {
+        let (backing, engine) = fixture(EngineLimits::default()).await;
+        engine
+            .write(UNIT, &[0x31; UNIT as usize], true)
+            .await
+            .unwrap();
+        engine.checkpoint().await.unwrap();
+        drop(engine);
+        let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+        backing.counts.revoke_at_header.store(1, Ordering::SeqCst);
+        let error = volume
+            .discard_ct(0, fua)
+            .expect_err("revoked while reading slot 0");
+        assert!(error.to_string().contains("test writer revoked"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn only_an_unreadable_slot_is_reprobed_at_trim_append() {
+    for transient in [false, true] {
+        let (backing, engine) = fixture(EngineLimits {
+            max_request_bytes: 4096,
+            ..Default::default()
+        })
+        .await;
+        engine.write(0, &[0x31; 4096], true).await.unwrap();
+        engine.checkpoint().await.unwrap();
+        for reads in &backing.counts.header_reads {
+            reads.store(0, Ordering::SeqCst);
+        }
+        backing
+            .counts
+            .fail_second_once
+            .store(transient, Ordering::SeqCst);
+        engine.trim(0, 4096, true).await.unwrap();
+        let reads: Vec<u64> = backing
+            .counts
+            .header_reads
+            .iter()
+            .map(|r| r.load(Ordering::SeqCst))
+            .collect();
+        assert_eq!(engine.read(0, 4096).await.unwrap(), vec![0; 4096]);
+        let stats = engine.stats().await;
+        assert_eq!(stats.durable_sequence, stats.appended_sequence);
+        assert_eq!(
+            reads,
+            if transient {
+                [1, 2, 1, 1, 0, 0, 0, 0]
+            } else {
+                [1, 1, 1, 1, 0, 0, 0, 0]
+            }
+        );
+    }
 }

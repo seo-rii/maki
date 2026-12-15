@@ -11,13 +11,14 @@ hold everywhere:
 
 ## Getting started
 
-For a first installation, follow the volume from setup through a restore
-test and eventual removal. [Operator guide](getting-started/operator-guide.md) · [한국어 운영 안내](ko/README.md)
+Install the package for your host, then follow the same quick start on
+either platform. The [operator guide](getting-started/operator-guide.md)
+continues through a restore test and removal. [한국어 운영 안내](ko/README.md)
 
 | Task | Document |
 |---|---|
-| Install on Debian 12 | [Installation](getting-started/installation-debian.md) |
-| Install on RHEL 9 or a rebuild (RPM; not qualified) | [RHEL 9 installation](getting-started/installation-rhel.md) |
+| Install the Debian 12 package (`.deb`) | [Debian 12 installation](getting-started/installation-debian.md) |
+| Install the EL9 package (`.rpm`) for evaluation | [RHEL 9 installation](getting-started/installation-rhel.md), [SELinux](getting-started/installation-rhel.md#selinux), [LVM devices file](getting-started/installation-rhel.md#the-lvm-devices-file) |
 | Run one volume end to end and survive a restart | [Quick start](getting-started/quickstart.md) |
 | Create the first LVM/XFS layout on a new export | [Provisioning the first volume](getting-started/first-volume.md) |
 
@@ -27,7 +28,7 @@ test and eventual removal. [Operator guide](getting-started/operator-guide.md) �
 |---|---|
 | Find out whether a host, backing store or topology is supported | [Support matrix](deployment/support-matrix.md) |
 | Understand RAID below, across or above Maki | [RAID and Maki](deployment/raid.md) |
-| Deploy PostgreSQL with the production profile | [PostgreSQL deployment guide](deployment/postgres.md), [example bundle](../examples/postgres-local/README.md) |
+| Deploy PostgreSQL with the production profile | [PostgreSQL deployment guide](deployment/postgres.md), [Debian example bundle](../examples/postgres-local/README.md) |
 | Use a remote HTTP/WSS/gRPC crypto provider | [Configuration: providers](configuration.md#providers), [`postgres-prod.toml`](../packaging/examples/postgres-prod.toml) |
 | Define acceptance criteria for the actual host, provider and workload | [Deployment qualification profile](deployment/qualification-profile.md) |
 | Plan the first production candidate's campaign (results pending) | [First production candidate campaign](deployment/first-production-candidate.md) |

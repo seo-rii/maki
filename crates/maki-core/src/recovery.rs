@@ -23,8 +23,7 @@
 //!   durable damage;
 //! - the surviving journal must bridge from `checkpoint_sequence + 1` and
 //!   be contiguous — a missing segment is never silently skipped;
-//! - a segment larger than the writer can ever produce is rejected before
-//!   it is read into memory;
+//! - a segment above the compatibility limit is rejected before any read;
 //! - the selected checkpoint never lies above the required proof's horizon
 //!   (checkpoints only consume records the proof attests);
 //! - a surviving contiguous journal suffix through the checkpoint must
@@ -38,6 +37,7 @@
 //! offline deep checker uses the same validation with payload retention
 //! disabled; repair decisions and corruption checks remain shared.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use maki_backing::{Backing, BackingFile, VolumeLock};
@@ -138,8 +138,7 @@ pub struct JournalScan {
     pub segments: Vec<SegmentInfo>,
     /// Records with sequence > checkpoint_sequence, in sequence order.
     pub replay: Vec<JournalRecord>,
-    /// Units with at least one such record, when the scan was asked to
-    /// collect units instead of payloads (`summarize_journal`).
+    /// Empty on the public scan, which retains the records themselves.
     pub replay_units: std::collections::BTreeSet<u64>,
     /// The subset of `replay_units` whose newest such record carries
     /// ciphertext (not a v3 discard tombstone): after replay their slots
@@ -150,6 +149,7 @@ pub struct JournalScan {
     /// to the exact bytes this read-only scan accepted, with constant
     /// metadata per segment: one per entry of `segments`, in its order.
     verified_prefixes: Vec<VerifiedPrefix>,
+    mark: Option<DurableMark>,
     checkpoint_evidence: Option<CheckpointEvidence>,
 }
 
@@ -340,22 +340,21 @@ fn changed_after_validation(name: &str) -> RecoveryError {
 /// discards payloads during validation and reads them again through a bounded
 /// checkpoint batch. Select retention independently of validation so the
 /// public API and attach can share every durability check.
-enum ReplayRecords {
+enum ReplayRecords<'a> {
     All(Vec<JournalRecord>),
     /// The public journal-only API returns records without comparing slots.
     ScanOnly(Vec<JournalRecord>),
     Discard,
-    /// Only the units that have an uncovered replay record: what the deep
-    /// checker needs to tell recoverable slot damage from unrecoverable
-    /// damage (R4-004), and which of them hold ciphertext after replay (the
-    /// key-canary verdict). At most two `u64` per distinct unit, no payloads.
-    Units {
-        units: std::collections::BTreeSet<u64>,
-        written: std::collections::BTreeSet<u64>,
+    /// A checker records each unit's latest operation and the shards a
+    /// replay batch needs, without retaining ciphertext.
+    Inspect {
+        latest: &'a mut BTreeMap<u64, bool>,
+        shards: &'a mut ReplayShards,
+        store: Option<&'a SlotStore>,
     },
 }
 
-impl ReplayRecords {
+impl ReplayRecords<'_> {
     fn retain_payloads(&self) -> bool {
         matches!(self, Self::All(_) | Self::ScanOnly(_))
     }
@@ -368,41 +367,78 @@ impl ReplayRecords {
                 payload: payload.expect("uncovered replay payload requested"),
             }),
             Self::Discard => {}
-            Self::Units { units, written } => {
-                units.insert(header.unit_index);
-                // Records arrive in sequence order: the newest one decides.
-                if header.payload_len == 0 {
-                    written.remove(&header.unit_index);
-                } else {
-                    written.insert(header.unit_index);
+            Self::Inspect {
+                latest,
+                shards,
+                store,
+            } => {
+                latest.insert(header.unit_index, header.payload_len != 0);
+                if let Some(store) = store {
+                    shards.observe(store, header);
                 }
             }
         }
     }
 
-    /// (retained records, units with an uncovered record, those of them
-    /// whose newest record carries ciphertext). Only the mode that was
-    /// asked for is populated; the other parts are empty.
-    fn into_parts(
-        self,
-    ) -> (
-        Vec<JournalRecord>,
-        std::collections::BTreeSet<u64>,
-        std::collections::BTreeSet<u64>,
-    ) {
+    fn into_records(self) -> Vec<JournalRecord> {
         match self {
-            Self::All(records) | Self::ScanOnly(records) => {
-                (records, Default::default(), Default::default())
-            }
-            Self::Discard => Default::default(),
-            Self::Units { units, written } => (Vec::new(), units, written),
+            Self::All(records) | Self::ScanOnly(records) => records,
+            Self::Discard | Self::Inspect { .. } => Vec::new(),
         }
     }
 }
 
+/// For a shard missing at open, the first replay batch touching it must
+/// contain a write. Metadata publication creates shards for all writes
+/// before applying any discard in that batch, even for a superseded write.
+#[derive(Default)]
+struct ReplayShards {
+    created: BTreeSet<u64>,
+    pending: BTreeMap<u64, u64>,
+    batch_bytes: usize,
+    missing: Option<u64>,
+}
+
+impl ReplayShards {
+    fn observe(&mut self, store: &SlotStore, header: RecordHeader) {
+        if self.missing.is_some() {
+            return;
+        }
+        let bytes = RECORD_HEADER_SIZE + header.payload_len as usize;
+        if starts_replay_batch(self.batch_bytes, bytes) {
+            // A later batch cannot supply an earlier batch's missing shard.
+            if let Some(&unit) = self.pending.values().next() {
+                self.missing = Some(unit);
+                return;
+            }
+            self.batch_bytes = 0;
+        }
+        self.batch_bytes += bytes;
+        if store.has_shard_for_unit(header.unit_index) {
+            return;
+        }
+        let (shard, _) = store.geometry().shard_of_unit(header.unit_index);
+        if header.payload_len != 0 {
+            self.pending.remove(&shard);
+            self.created.insert(shard);
+        } else if !self.created.contains(&shard) {
+            self.pending.entry(shard).or_insert(header.unit_index);
+        }
+    }
+
+    fn verify(self) -> Result<(), RecoveryError> {
+        if let Some(unit) = self.missing.or_else(|| self.pending.into_values().next()) {
+            return Err(RecoveryError::Corrupt(format!(
+                "discard unit {unit} has no existing shard"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Recover a volume. `segment_size` is the writer's effective segment size.
-/// A segment file may be as large as any configuration's writer can produce
-/// (`max_journal_segment_file_size`), so a segment written before the size
+/// The compatibility limit (`max_journal_segment_file_size`) is shared
+/// across valid configurations, so a segment written before the size
 /// was lowered stays readable (R5-033); a larger `segment_size` raises that
 /// bound.
 pub fn recover(backing: &Arc<dyn Backing>, segment_size: u64) -> Result<Recovered, RecoveryError> {
@@ -436,7 +472,7 @@ pub(crate) fn recover_bounded(
 fn recover_with_replay(
     backing: &Arc<dyn Backing>,
     segment_size: u64,
-    replay: ReplayRecords,
+    replay: ReplayRecords<'_>,
     checkpoint_replay: bool,
     progress: &RecoveryProgress<'_>,
 ) -> Result<Recovered, RecoveryError> {
@@ -665,6 +701,10 @@ fn recover_with_replay(
 // A target for grouped records, not a cap on a geometry-valid single record.
 const REPLAY_BATCH_BYTES: usize = 1 << 20;
 
+fn starts_replay_batch(batch_bytes: usize, record_bytes: usize) -> bool {
+    batch_bytes != 0 && batch_bytes.saturating_add(record_bytes) > REPLAY_BATCH_BYTES
+}
+
 fn checkpoint_validated_replay(
     backing: &Arc<dyn Backing>,
     superblock: &Superblock,
@@ -686,9 +726,7 @@ fn checkpoint_validated_replay(
             progress,
             |record| {
                 let record_bytes = RECORD_HEADER_SIZE.saturating_add(record.payload.len());
-                if !batch.is_empty()
-                    && batch_bytes.saturating_add(record_bytes) > REPLAY_BATCH_BYTES
-                {
+                if starts_replay_batch(batch_bytes, record_bytes) {
                     apply_replay_batch(store, &mut batch, allow_discard, progress)?;
                     batch_bytes = 0;
                 }
@@ -822,11 +860,9 @@ pub(crate) struct JournalSummary {
     pub uncovered_records: u64,
     pub durable_sequence: u64,
     pub repairs: Vec<JournalRepair>,
-    /// Units recovery would rewrite (or discard) from a validated record:
-    /// damage to their slots is recoverable (R4-004).
-    pub replay_units: std::collections::BTreeSet<u64>,
-    /// Those of them whose newest record carries ciphertext.
-    pub replay_written: std::collections::BTreeSet<u64>,
+    pub mark: Option<DurableMark>,
+    /// All units with an uncovered record, true if the latest carries ciphertext.
+    pub latest: BTreeMap<u64, bool>,
 }
 
 pub(crate) fn summarize_journal(
@@ -843,18 +879,22 @@ pub(crate) fn summarize_journal(
     if let Some(proof) = &proof {
         check_checkpoint_horizon(checkpoint_sequence, proof)?;
     }
+    let mut latest = BTreeMap::new();
+    let mut shards = ReplayShards::default();
     let mut scan = scan_journal_with_proof(
         backing,
         superblock,
         checkpoint_sequence,
         segment_size,
         proof.as_ref(),
-        ReplayRecords::Units {
-            units: Default::default(),
-            written: Default::default(),
+        ReplayRecords::Inspect {
+            latest: &mut latest,
+            shards: &mut shards,
+            store: store.filter(|store| store.supports_discard()),
         },
         &|| {},
     )?;
+    shards.verify()?;
     if let Some(store) = store {
         scan.verify_checkpoint_slots(backing, superblock, store, checkpoint_sequence, &|| {})?;
     }
@@ -872,8 +912,8 @@ pub(crate) fn summarize_journal(
         uncovered_records,
         durable_sequence: scan.durable_sequence,
         repairs: scan.repairs,
-        replay_units: scan.replay_units,
-        replay_written: scan.replay_written,
+        mark: scan.mark,
+        latest,
     })
 }
 
@@ -882,7 +922,7 @@ fn scan_journal_with_replay(
     superblock: &Superblock,
     checkpoint_sequence: u64,
     segment_size: u64,
-    replay: ReplayRecords,
+    replay: ReplayRecords<'_>,
 ) -> Result<JournalScan, RecoveryError> {
     let envelope = load_volume_superblock(backing.as_ref())?;
     if envelope.superblock.volume_uuid != superblock.volume_uuid {
@@ -890,10 +930,15 @@ fn scan_journal_with_replay(
             "journal scan superblock identity mismatch".into(),
         ));
     }
+    if envelope.superblock.geometry != superblock.geometry {
+        return Err(RecoveryError::Corrupt(
+            "journal scan geometry differs from the volume superblock".into(),
+        ));
+    }
     let proof = load_required_proof(backing, &envelope)?;
     scan_journal_with_proof(
         backing,
-        superblock,
+        &envelope.superblock,
         checkpoint_sequence,
         segment_size,
         proof.as_ref(),
@@ -943,7 +988,7 @@ fn scan_journal_with_proof(
     checkpoint_sequence: u64,
     segment_size: u64,
     proof: Option<&DurableProof>,
-    mut replay: ReplayRecords,
+    mut replay: ReplayRecords<'_>,
     progress: &RecoveryProgress<'_>,
 ) -> Result<JournalScan, RecoveryError> {
     // A resumed writer must have a representable next sequence. Validate
@@ -958,7 +1003,7 @@ fn scan_journal_with_proof(
         superblock,
         checkpoint_sequence,
         after_checkpoint,
-        // Bounded by the largest size any configuration may use, so a
+        // Use the shared compatibility limit across configurations, so a
         // segment written before `journal_segment_size` was lowered stays
         // readable (R5-033); a library caller's larger size still counts.
         max_file_size: max_segment_file_size(segment_size)
@@ -1052,16 +1097,16 @@ fn scan_journal_with_proof(
     let next_segment_index = next_segment_index(&segments, context.mark, proof)?;
     check_resumable(durable_sequence, next_segment_index, proof, &segments)?;
 
-    let (replay, replay_units, replay_written) = replay.into_parts();
     Ok(JournalScan {
         durable_sequence,
         next_segment_index,
         segments,
-        replay,
-        replay_units,
-        replay_written,
+        replay: replay.into_records(),
+        replay_units: BTreeSet::new(),
+        replay_written: BTreeSet::new(),
         repairs,
         verified_prefixes,
+        mark: context.mark,
         checkpoint_evidence,
     })
 }
@@ -1507,9 +1552,9 @@ const MAX_METADATA_GENERATION: u64 = u64::MAX - (1 << 62);
 pub(crate) fn check_generation_pair(
     what: std::fmt::Arguments<'_>,
     (a, b): (Option<u64>, Option<u64>),
-) -> Result<(), RecoveryError> {
+) -> Result<(), crate::error::CoreError> {
     if let Some(generation) = a.max(b).filter(|g| *g > MAX_METADATA_GENERATION) {
-        return Err(RecoveryError::Corrupt(format!(
+        return Err(crate::error::CoreError::Corrupt(format!(
             "{what}: A/B generation {generation} is above {MAX_METADATA_GENERATION}; every store \
              advances it by one, so no writer produces it, and later stores could exhaust it"
         )));

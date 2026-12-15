@@ -15,8 +15,8 @@ and are in every later one, and the entries above a subsection's first such
 line in none yet. To see what a step from one candidate to another changes,
 read the entries between their two lines. An entry amended after its
 candidate keeps its place; the pull requests it links say when each part
-landed. The entries for `v0.1.0-rc.6` cover changes since
-`v0.1.0-rc.5`. For changes first shipped in rc.4 and rc.5, see the
+landed. The entries for rc.7 cover changes since rc.6, and those for rc.6
+cover changes since rc.5. For changes first shipped in rc.4 and rc.5, see the
 [rc.3 to rc.4](https://github.com/seo-rii/maki/compare/v0.1.0-rc.3...v0.1.0-rc.4)
 and [rc.4 to rc.5](https://github.com/seo-rii/maki/compare/v0.1.0-rc.4...v0.1.0-rc.5)
 comparisons.
@@ -24,6 +24,18 @@ comparisons.
 ## Unreleased
 
 ### Breaking changes
+
+*First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
+
+- **Check paths before attaching.** Keep the mountpoint clear of attachment
+  records and explicit NBD devices. Socket paths must stay clear of device
+  paths, including through directory aliases. On Linux, a new NBD connection
+  accepts an existing path only if it names a Unix socket. A plain volume
+  reserves `rollback.format` under its backing root, so keep key files and
+  sockets outside that path. [#938](https://github.com/seo-rii/maki/pull/938) · [#942](https://github.com/seo-rii/maki/pull/942)
+- **Check every pair of remote crypto endpoints.** Attach now refuses a
+  mismatch between any two endpoints that remain reachable, even when both
+  can read data from a third endpoint. [#939](https://github.com/seo-rii/maki/pull/939)
 
 *First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
 
@@ -664,6 +676,11 @@ comparisons.
 
 ### Added
 
+*First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
+
+- The deep check detects pending discards that would need a missing shard
+  during journal replay on a v3 volume. [#936](https://github.com/seo-rii/maki/pull/936)
+
 *First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
 
 - **Require an authenticated crypto provider at attach.** Set
@@ -1003,6 +1020,15 @@ comparisons.
   checker in CI (2026-09-23).
 
 ### Changed
+
+*First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
+
+- On sparse volumes, `fstrim` and `blkdiscard` skip entire runs of empty
+  shards. When trim retries a probe, it rereads only the slots it could
+  not read on the first pass. [Space reclamation](docs/space-reclamation.md) · [#943](https://github.com/seo-rii/maki/pull/943)
+- Completed crypto batches release their slots even when a sibling batch
+  stalls. HTTP requests avoid a second pass over the payload to encode
+  it, and the scheduler polls split retries only when woken. [#937](https://github.com/seo-rii/maki/pull/937) · [#944](https://github.com/seo-rii/maki/pull/944) · [#945](https://github.com/seo-rii/maki/pull/945)
 
 *First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
 
@@ -1568,6 +1594,21 @@ comparisons.
   every endpoint.
 
 ### Fixed
+
+*First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
+
+- `maki check --deep` reports a truncated shard as recoverable only when
+  journal replay covers every lost slot. The fast check still reports a
+  short file as an error. [#936](https://github.com/seo-rii/maki/pull/936)
+- A recovering crypto endpoint checks the volume's durable key canary even
+  if the engine established it after the initial probes. [#939](https://github.com/seo-rii/maki/pull/939)
+- `maki-attach grow` rejects sizes above the NBD export limit before
+  printing a plan. The control CLI detects a missing `--socket` value
+  even when a positional argument follows another option. [#938](https://github.com/seo-rii/maki/pull/938) · [#942](https://github.com/seo-rii/maki/pull/942)
+- WebSocket requests check their deadline before queuing a frame or
+  accepting a reply. The etcd witness counts request preparation against
+  each attempt's deadline and distinguishes an unsent timeout from an
+  uncertain commit. [#944](https://github.com/seo-rii/maki/pull/944) · [#945](https://github.com/seo-rii/maki/pull/945)
 
 *First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
 
@@ -2188,6 +2229,12 @@ observable behaviour:
   per-RPC deadlines cover gRPC readiness plus the call (BUG-017).
 
 ### Documentation
+
+*First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
+
+- The [operations guide](docs/operations.md) distinguishes the configured
+  journal segment size from the larger limit that recovery and the deep
+  check use to read older segments. [#936](https://github.com/seo-rii/maki/pull/936)
 
 *First published in `v0.1.0-rc.6`, tagged 2026-12-08 at `7a7d399`:*
 

@@ -213,3 +213,59 @@ fn quick_check_reads_map_frames_without_copying_the_bitmaps() {
         "quick check allocated {allocated} bytes for {frame_bytes} bytes of frames"
     );
 }
+
+#[test]
+fn sparse_deep_check_reuses_a_probe_buffer_for_unlisted_slots() {
+    use maki_core::volume::{Volume, VolumeOptions};
+    let allocations = |units| {
+        let size = units * 1024;
+        let backing = Arc::new(maki_backing::MemBacking::new());
+        maki_format::init::create_volume(
+            backing.as_ref(),
+            maki_format::superblock::Superblock {
+                generation: 0,
+                volume_uuid: uuid::Uuid::from_u128(143),
+                provider_type: "test".into(),
+                crypto_compatibility_id: "checker-memory".into(),
+                key_identity: "k".into(),
+                geometry: Geometry::compute(512, 1024, 512, 1032, size, size).unwrap(),
+                format_version: 1,
+                created_unix: 0,
+            },
+        )
+        .unwrap();
+        let mut volume = Volume::recover(backing.clone(), VolumeOptions::default()).unwrap();
+        volume.write_ct(0, &[3; 1032], true).unwrap();
+        volume.checkpoint().unwrap();
+        drop(volume);
+        ALLOCATION_BYTES.with(|counter| counter.set(Some(0)));
+        let report = maki_core::check::deep_check(backing, 4096).unwrap();
+        let allocated = ALLOCATION_BYTES.with(|counter| counter.replace(None).unwrap());
+        assert!(report.ok(), "{report:?}");
+        assert!(report
+            .info
+            .iter()
+            .any(|s| s.contains(&format!("{} unlisted slot(s) probed", units - 1))));
+        allocated
+    };
+    let small = allocations(16u64);
+    let large = allocations(4096);
+    // The bitmap frames can grow, but not by a 1096-byte buffer for each hole.
+    assert!(large < small + 65536, "small={small}, large={large}");
+}
+
+#[test]
+fn rendering_many_warnings_allocates_only_the_output() {
+    let report = maki_format::checker::CheckReport {
+        warnings: vec!["one warning".to_owned(); 4096],
+        ..Default::default()
+    };
+    ALLOCATION_BYTES.with(|counter| counter.set(Some(0)));
+    let rendered = report.render();
+    let allocated = ALLOCATION_BYTES.with(|counter| counter.replace(None).unwrap());
+    assert_eq!(
+        rendered,
+        "warning: one warning\n".repeat(4096) + "check passed\n"
+    );
+    assert_eq!(allocated, rendered.capacity());
+}

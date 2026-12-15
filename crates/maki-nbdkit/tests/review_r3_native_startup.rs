@@ -351,7 +351,7 @@ fn provider_selftest_failure_exits_without_ready() {
 }
 
 #[test]
-fn control_bind_failure_exits_without_ready() {
+fn control_socket_directory_fails_validation_without_ready() {
     if !native_available() {
         return;
     }
@@ -360,11 +360,32 @@ fn control_bind_failure_exits_without_ready() {
     let (notify, path) = fixture.notify();
     let mut server = Server::start(&fixture, Some(&path));
     server.wait_failure_without_ready(&notify);
+    let diagnostics = server.diagnostics();
     assert!(
-        server.diagnostics().contains("control socket"),
-        "{}",
-        server.diagnostics()
+        diagnostics.contains("config invalid: control.socket names a directory"),
+        "{diagnostics}"
     );
+    assert!(fixture.control.is_dir());
+}
+
+#[test]
+fn control_bind_failure_exits_without_ready() {
+    if !native_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    // A live listener passes path validation and blocks socket publication.
+    let _other_listener = std::os::unix::net::UnixListener::bind(&fixture.control).unwrap();
+    let (notify, path) = fixture.notify();
+    let mut server = Server::start(&fixture, Some(&path));
+    server.wait_failure_without_ready(&notify);
+    let diagnostics = server.diagnostics();
+    assert!(
+        diagnostics.contains("control socket")
+            && diagnostics.contains("already has a live listener"),
+        "{diagnostics}"
+    );
+    assert!(fixture.control.exists());
 }
 
 #[test]

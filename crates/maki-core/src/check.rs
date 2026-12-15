@@ -35,8 +35,8 @@ use maki_format::FormatError;
 use crate::error::CoreError;
 use crate::journal::effective_segment_size;
 use crate::recovery::{
-    acquire_lock, check_metadata_generations, load_checkpoint_state, load_durable_mark,
-    summarize_journal, JournalRepair, RecoveryError,
+    acquire_lock, check_metadata_generations, load_checkpoint_state, summarize_journal,
+    JournalRepair, RecoveryError,
 };
 use crate::store::SlotStore;
 
@@ -48,13 +48,14 @@ const MAX_SLOT_ERRORS: usize = 64;
 /// and every allocated slot. I/O failures make the check inconclusive and
 /// return an error; they do not establish corruption in the report.
 pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckReport, CoreError> {
-    let mut report = maki_format::checker::check_volume(backing.as_ref())?;
+    // Only test for a volume before locking. Never create volume.lock in
+    // an unrelated directory (BUG-110) or diagnose a live writer's files.
+    let mut report = CheckReport::default();
     report.info.push("deep check: enabled".to_string());
-
-    // Not a volume (the fast check reported it): taking the lock would
-    // create `volume.lock` in whatever directory was named (BUG-110). A
-    // root with superblock files, however damaged, is still checked.
     if !backing.exists(layout::SUPERBLOCK_A)? && !backing.exists(layout::SUPERBLOCK_B)? {
+        report
+            .errors
+            .push("no valid superblock: neither copy exists".into());
         return Ok(report);
     }
 
@@ -99,6 +100,10 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         }
     };
 
+    let mut metadata = maki_format::checker::inspect_metadata(backing.as_ref())?;
+    metadata.report.info.extend(report.info);
+    let report = &mut metadata.report;
+
     // The fast check loaded the superblock a moment ago. A failure now
     // means the check cannot run (I/O) or the copy changed since; neither
     // may end in a report without errors, which would claim a pass for a
@@ -108,7 +113,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(FormatError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => {
             report.errors.push(format!("superblock: {e}"));
-            return Ok(report);
+            return Ok(metadata.finish(|_, _| false));
         }
     };
 
@@ -139,7 +144,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => {
             report.errors.push(e.to_string());
-            return Ok(report);
+            return Ok(metadata.finish(|_, _| false));
         }
     };
 
@@ -173,31 +178,12 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         Err(e) => report.errors.push(format!("key canary: {e}")),
     }
 
-    // Durable mark. It is advisory; without it the scan never classifies
-    // damage by what follows it (M-007, S-04).
-    match load_durable_mark(&backing) {
-        Ok(Some(mark)) => report.info.push(format!(
-            "durable mark: segment {} durable to byte {}",
-            mark.segment_index, mark.durable_size
-        )),
-        Ok(None) => report.info.push(
-            "durable mark: absent (advisory; recovery proves the final segment as far as the \
-             durable proof names it, otherwise only its header, and treats a damaged record \
-             after that as a torn tail)"
-                .to_string(),
-        ),
-        Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
-        Err(e) => report.errors.push(format!("durable mark: {e}")),
-    }
-
     // Apply recovery's validation and repair policy without retaining the
     // replay payloads: this report needs counts, repair decisions and the
     // set of units a replay would rewrite.
     let store = SlotStore::open_from_superblock(backing.clone(), &envelope, &|| {});
-    let mut replay_units = std::collections::BTreeSet::new();
-    let mut replay_written = std::collections::BTreeSet::new();
+    let mut latest = std::collections::BTreeMap::new();
     let mut journal_durable = None;
-    let mut journal_ok = false;
     match summarize_journal(
         &backing,
         &envelope,
@@ -206,6 +192,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         store.as_ref().ok(),
     ) {
         Ok(scan) => {
+            report.info.push(describe_mark(scan.mark));
             report.info.push(format!(
                 "journal: {} segment(s), {} record(s) newer than the checkpoint, durable sequence {}",
                 scan.segment_count,
@@ -237,14 +224,26 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                     report.info.push(repair);
                 }
             }
-            replay_units = scan.replay_units;
-            replay_written = scan.replay_written;
+            latest = scan.latest;
             journal_durable = Some(scan.durable_sequence);
-            journal_ok = true;
         }
         Err(RecoveryError::Io(e)) => return Err(CoreError::Io(e)),
         Err(e) => report.errors.push(format!("journal: {e}")),
     }
+
+    // Count only addressable units, including a slot cut partway through.
+    // With no validated journal, latest is empty and truncation stays fatal.
+    let geometry = &superblock.geometry;
+    let mut repaired_length = false;
+    let mut report = metadata.finish(|shard, len| {
+        let base = shard * geometry.units_per_shard();
+        let first = base + len / geometry.slot_size;
+        let end = (base + geometry.units_per_shard()).min(geometry.num_units());
+        let covered =
+            store.is_ok() && first < end && latest.range(first..end).count() as u64 == end - first;
+        repaired_length |= covered;
+        covered
+    });
 
     // Every allocated slot must read back exactly as the engine would read
     // it: valid header, matching unit, intact ciphertext CRC. A slot that
@@ -280,7 +279,8 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                 } else {
                     probed += 1;
                 }
-                if !replay_units.contains(&unit) && matches!(read, Ok(true)) {
+                let replayed = latest.contains_key(&unit);
+                if !replayed && matches!(read, Ok(true)) {
                     stored_ciphertext = true;
                 }
                 if let Err(e) = read {
@@ -291,7 +291,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
                         CoreError::Io(error) => return Err(CoreError::Io(error)),
                         error => error,
                     };
-                    if journal_ok && replay_units.contains(&unit) {
+                    if replayed {
                         recoverable += 1;
                         if recoverable as usize <= MAX_SLOT_ERRORS {
                             report.warnings.push(format!(
@@ -361,7 +361,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         let history = journal_durable
             .zip(shard_count)
             .map(|(durable, shards)| checkpoint_sequence > 0 || durable > 0 || shards > 0);
-        let ciphertext = stored_ciphertext || !replay_written.is_empty();
+        let ciphertext = stored_ciphertext || latest.values().any(|&written| written);
         match history {
             Some(false) => report.warnings.push(format!(
                 "{what} (the volume holds no data; the next attach binds a new canary)"
@@ -397,7 +397,7 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
         DeepVerdict::Legacy
     } else if read_only {
         DeepVerdict::Unproven
-    } else if recoverable > 0 {
+    } else if recoverable > 0 || repaired_length {
         DeepVerdict::Recoverable
     } else {
         DeepVerdict::Clean
@@ -407,6 +407,20 @@ pub fn deep_check(backing: Arc<dyn Backing>, segment_size: u64) -> Result<CheckR
     report.deep_verdict = Some(verdict);
 
     Ok(report)
+}
+
+/// Report the advisory mark used by this scan (M-007, S-04).
+fn describe_mark(mark: Option<maki_format::journal::DurableMark>) -> String {
+    match mark {
+        Some(mark) => format!(
+            "durable mark: segment {} durable to byte {}",
+            mark.segment_index, mark.durable_size
+        ),
+        None => "durable mark: absent (advisory; recovery proves the final segment as far as the \
+             durable proof names it, otherwise only its header, and treats a damaged record \
+             after that as a torn tail)"
+            .to_string(),
+    }
 }
 
 fn describe_side(generation: Option<u64>) -> String {

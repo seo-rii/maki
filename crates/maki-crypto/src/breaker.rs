@@ -180,7 +180,19 @@ impl CircuitBreaker {
     /// Use the returned permit's completion methods even if the circuit has
     /// changed state while the operation was in flight.
     pub fn acquire(&self) -> Option<BreakerPermit<'_>> {
+        self.acquire_validated(None)
+    }
+
+    /// Check validation in the same circuit window as admission. A peer
+    /// may have opened and cooled down since candidate selection.
+    pub(crate) fn acquire_validated(
+        &self,
+        validated_through: Option<u64>,
+    ) -> Option<BreakerPermit<'_>> {
         let mut inner = self.inner.lock();
+        if validated_through.is_some_and(|opened| inner.opened != opened) {
+            return None;
+        }
         if self.admit(&mut inner) {
             Some(BreakerPermit {
                 breaker: self,

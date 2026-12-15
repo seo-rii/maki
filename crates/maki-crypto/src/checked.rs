@@ -42,11 +42,22 @@ pub(crate) async fn within_budget<T>(
         return Err(crate::endpoint::deadline_error());
     }
     let start = tokio::time::Instant::now();
-    let result = tokio::time::timeout(limit, operation).await;
-    if start.elapsed() >= limit {
-        return Err(crate::endpoint::deadline_error());
+    let observer = crate::endpoint::DispatchObserver::wrapper(start, limit);
+    let result = match &observer {
+        Some(caller) => {
+            let observed = crate::endpoint::observe_dispatch(vec![caller.clone()], operation);
+            tokio::time::timeout(limit, observed).await
+        }
+        None => tokio::time::timeout(limit, operation).await,
+    };
+    match result {
+        Ok(output) if start.elapsed() < limit => output,
+        _ => Err(
+            observer.map_or_else(crate::endpoint::deadline_error, |caller| {
+                caller.wrapper_expired()
+            }),
+        ),
     }
-    result.map_err(|_| crate::endpoint::deadline_error())?
 }
 
 impl CheckedProvider {

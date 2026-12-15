@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot, Notify, OnceCell};
 
 use crate::clock::{deadline_race, Clock};
@@ -99,7 +100,7 @@ pub struct SchedulerStats {
     batched_items: AtomicU64,
     coalesced_batches: AtomicU64,
     inflight_batches: AtomicU64,
-    deadline_exceeded: AtomicU64,
+    deadline_exceeded: Arc<AtomicU64>,
 }
 
 /// What both lanes hold queued, not yet dispatched.
@@ -116,8 +117,15 @@ impl SchedulerStats {
     /// Queued items and resident bytes, both lanes together, from the same
     /// observation.
     pub fn pending(&self) -> (u64, u64) {
+        let (items, bytes, _) = self.pending_with_ciphertext();
+        (items, bytes)
+    }
+
+    /// Queued items, their bytes and the decrypt lane's share of those
+    /// bytes, sampled under one lock for a consistent metrics response.
+    pub fn pending_with_ciphertext(&self) -> (u64, u64, u64) {
         let pending = self.pending.lock();
-        (pending.items, pending.bytes)
+        (pending.items, pending.bytes, pending.ciphertext_bytes)
     }
 
     /// Ciphertext queued in the decrypt lane: what
@@ -280,7 +288,10 @@ type LaneCall<I, O> = Arc<dyn Fn(CryptoContext, Vec<I>) -> CallFuture<I, O> + Se
 /// only on the failure path, before a coalesced batch is re-sent request by
 /// request (R5-004).
 type ResendSafe = Arc<
-    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    dyn Fn()
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, CryptoError>> + Send>>
+        + Send
+        + Sync,
 >;
 
 struct RetryGroup<I, O> {
@@ -289,16 +300,46 @@ struct RetryGroup<I, O> {
     observer: DispatchObserver,
 }
 
-async fn retry_caller_closed<I, O>(pending: &mut VecDeque<RetryGroup<I, O>>) {
-    std::future::poll_fn(|cx| {
-        for group in pending.iter_mut() {
-            if group.reply.poll_closed(cx).is_ready() {
-                return std::task::Poll::Ready(());
-            }
-        }
-        std::task::Poll::Pending
-    })
-    .await;
+/// A lone group and one retry after a split have identical accounting,
+/// cancellation and output validation. Both keep the input allocation.
+async fn dispatch_one<I: Send + 'static, O: Send + 'static>(
+    context: CryptoContext,
+    group: RetryGroup<I, O>,
+    call: LaneCall<I, O>,
+    stats: Arc<SchedulerStats>,
+) {
+    let len = group.items.len();
+    let mut reply = group.reply;
+    tokio::select! {
+        biased;
+        _ = reply.closed() => {},
+        (_, result) = async {
+            let _call = InflightCall::enter(stats, len, false);
+            observe_dispatch(vec![group.observer], call(context, group.items)).await
+        } => deliver_one(result, len, reply),
+    }
+}
+
+// A normal RPC completion must not
+// rescan every unstarted retry. The notify permit also covers a close
+// between registration and the first poll of the waiter.
+#[derive(Default)]
+struct RetryCancellation(Notify);
+
+impl std::task::Wake for RetryCancellation {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+impl RetryCancellation {
+    fn watch<I, O>(self: &Arc<Self>, pending: &mut VecDeque<RetryGroup<I, O>>) {
+        let waker = std::task::Waker::from(self.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        // Re-arm on notification. A cooperative yield can wake this
+        // waiter even before a sender registered its close notification.
+        pending.retain_mut(|group| group.reply.poll_closed(&mut cx).is_pending());
+    }
 }
 
 /// The failed batch's permit reserves its remaining input while one retry
@@ -313,43 +354,27 @@ async fn run_retries<I: Send + 'static, O: Send + 'static>(
     inflight: Arc<tokio::sync::Semaphore>,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) {
-    type RetryFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
-
     // A true result returns use of the original slot. Other futures own
     // their extra slot and release it on completion or cancellation.
-    let make_retry = |group: RetryGroup<I, O>, extra_slot, original| -> RetryFuture {
+    let make_retry = |group: RetryGroup<I, O>, extra_slot, original| {
         let context = context.clone();
         let call = call.clone();
         let stats = stats.clone();
-        Box::pin(async move {
+        async move {
             let _extra_slot: Option<tokio::sync::OwnedSemaphorePermit> = extra_slot;
-            let len = group.items.len();
-            let mut reply = group.reply;
-            if reply.is_closed() {
-                return original;
-            }
-            let result = tokio::select! {
-                biased;
-                _ = reply.closed() => None,
-                result = async {
-                    let _call = InflightCall::enter(stats, len, false);
-                    observe_dispatch(vec![group.observer], call(context, group.items)).await
-                } => Some(result),
-            };
-            if let Some((_, result)) = result {
-                deliver(result, len, vec![len], vec![reply]);
-            }
+            dispatch_one(context, group, call, stats).await;
             original
-        })
+        }
     };
     let mut original_slot = Some(slot);
     let mut original_available = true;
-    let mut active: Vec<RetryFuture> = Vec::new();
+    // Waiting for a slow sibling must not poll it again on every
+    // unrelated completion. Each retry registers its own waker.
+    let mut active = FuturesUnordered::new();
+    let cancelled = Arc::new(RetryCancellation::default());
+    cancelled.watch(&mut pending);
 
     loop {
-        // Observe every unstarted caller as well: its input must not stay
-        // resident behind an unrelated running retry after cancellation.
-        pending.retain(|group| !group.reply.is_closed());
         while !pending.is_empty() {
             let (extra_slot, original) = if original_available {
                 original_available = false;
@@ -373,16 +398,10 @@ async fn run_retries<I: Send + 'static, O: Send + 'static>(
 
         tokio::select! {
             biased;
-            _ = retry_caller_closed(&mut pending), if !pending.is_empty() => {},
-            (index, original) = std::future::poll_fn(|cx| {
-                for (index, retry) in active.iter_mut().enumerate() {
-                    if let std::task::Poll::Ready(original) = retry.as_mut().poll(cx) {
-                        return std::task::Poll::Ready((index, original));
-                    }
-                }
-                std::task::Poll::Pending
-            }) => {
-                drop(active.swap_remove(index));
+            _ = cancelled.0.notified(), if !pending.is_empty() => {
+                cancelled.watch(&mut pending);
+            },
+            Some(original) = active.next() => {
                 if original { original_available = true; }
             },
             slot = inflight.clone().acquire_owned(), if !pending.is_empty() => {
@@ -673,8 +692,33 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
         if batch.is_empty() {
             continue;
         }
+        if batch.len() == 1 {
+            let Group {
+                context,
+                items,
+                reply,
+                observer,
+                ..
+            } = batch.pop().unwrap();
+            let call = call.clone();
+            let stats = stats.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                dispatch_one(
+                    context,
+                    RetryGroup {
+                        items,
+                        reply,
+                        observer,
+                    },
+                    call,
+                    stats,
+                )
+                .await;
+            });
+            continue;
+        }
         let items = batch.iter().map(|g| g.items.len()).sum::<usize>();
-        let coalesced = batch.len() > 1;
         let context = batch[0].context.clone();
         let mut lengths = Vec::with_capacity(batch.len());
         let mut replies = Vec::with_capacity(batch.len());
@@ -701,7 +745,7 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
                 biased;
                 _ = all_replies_closed(replies.iter_mut()) => None,
                 result = async {
-                    let _call = InflightCall::enter(stats.clone(), items, coalesced);
+                    let _call = InflightCall::enter(stats.clone(), items, true);
                     observe_dispatch(observers.clone(), call(context.clone(), all_items)).await
                 } => Some(result),
             };
@@ -714,11 +758,10 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
             // Transport-class errors say nothing per request and fan out,
             // and a provider that is not retry-safe is never sent the same
             // request twice (M-010, R5-004).
-            let per_request = replies.len() > 1
-                && matches!(
-                    &result,
-                    Err(error) if error.class() == crate::error::ErrorClass::NonRetryableRequest
-                );
+            let per_request = matches!(
+                &result,
+                Err(error) if error.class() == crate::error::ErrorClass::NonRetryableRequest
+            );
             let per_request = if per_request {
                 // The batch call has ended, and a caller's re-send may wait
                 // for the capability call below or for a lane slot: until
@@ -734,7 +777,16 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
                 tokio::select! {
                     biased;
                     _ = all_replies_closed(replies.iter_mut()) => return,
-                    safe = resend_safe() => safe,
+                    safe = resend_safe() => match safe {
+                        Ok(retry_safe) => retry_safe,
+                        Err(error) => {
+                            // A failed recheck cannot attribute the original
+                            // rejection to any single caller. Do not resend
+                            // or claim that the original batch was unsent.
+                            deliver(Err(error.maybe_sent()), items, lengths, replies);
+                            return;
+                        }
+                    },
                 }
             } else {
                 false
@@ -761,6 +813,20 @@ async fn run_lane<I: UnitIndexed + Send + 'static, O: Send + 'static>(
 
 /// Split one provider result back into the groups that formed the batch;
 /// a provider error (or a wrong result count) reaches every waiter.
+fn deliver_one<O>(result: Result<Vec<O>, CryptoError>, items: usize, reply: Reply<O>) {
+    let result = result.and_then(|out| {
+        if out.len() == items {
+            Ok(out)
+        } else {
+            Err(CryptoError::Contract(format!(
+                "provider returned {} results for {items} items",
+                out.len()
+            )))
+        }
+    });
+    let _ = reply.send(result);
+}
+
 fn deliver<O>(
     result: Result<Vec<O>, CryptoError>,
     items: usize,
@@ -769,11 +835,6 @@ fn deliver<O>(
 ) {
     match result {
         Ok(out) if out.len() == items => {
-            if replies.len() == 1 {
-                let reply = replies.into_iter().next().expect("one caller");
-                let _ = reply.send(Ok(out));
-                return;
-            }
             let mut out = out.into_iter();
             for (len, reply) in lengths.into_iter().zip(replies) {
                 let part: Vec<O> = out.by_ref().take(len).collect();
@@ -888,7 +949,7 @@ impl BatchScheduler {
         let caps_inner = inner.clone();
         let resend_safe: ResendSafe = Arc::new(move || {
             let inner = caps_inner.clone();
-            Box::pin(async move { inner.capabilities().await.is_ok_and(|caps| caps.retry_safe) })
+            Box::pin(async move { inner.capabilities().await.map(|caps| caps.retry_safe) })
         });
         let enc_inner = inner.clone();
         let encrypt = Lane::spawn(
@@ -965,7 +1026,8 @@ impl BatchScheduler {
             .map(|limit| self.clock.now().saturating_add(limit));
         // The observer records nothing at or after the deadline: a failure
         // the dispatcher sees then arrived too late for this caller.
-        let observer = DispatchObserver::until(self.clock.clone(), deadline);
+        let observer =
+            DispatchObserver::until(self.clock.clone(), deadline, &self.stats.deadline_exceeded);
         let operation = observe_dispatch(vec![observer.clone()], operation);
         // `None`: the caller's own budget ran out first. The timer may wake
         // on a later tick: the race checks the clock after the operation's
@@ -977,7 +1039,7 @@ impl BatchScheduler {
         // Ordinary cancellation never reaches this point and must not be
         // counted as a timeout (BUG-154).
         if result.is_none() || report.deadline_expired {
-            self.stats.deadline_exceeded.fetch_add(1, Ordering::SeqCst);
+            observer.count_expiry(&self.stats.deadline_exceeded);
         }
         // Leave as the dispatcher serving this request would have at the
         // deadline: with the last endpoint error of the request then in
@@ -1124,12 +1186,91 @@ impl CryptoProvider for BatchScheduler {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn completing_split_retries_do_not_repoll_sleeping_siblings() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        // The first half never wake. Each completion in the second half
+        // used to visit every one of them again.
+        const SLEEPERS: usize = 16;
+        let slots = Arc::new(tokio::sync::Semaphore::new(2 * SLEEPERS));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let polls = Arc::new(AtomicU64::new(0));
+        let mut replies = Vec::new();
+        let groups = (0..2 * SLEEPERS)
+            .map(|unit| {
+                let (reply, result) = oneshot::channel();
+                replies.push(result);
+                RetryGroup {
+                    items: vec![unit],
+                    reply,
+                    observer: DispatchObserver::current(),
+                }
+            })
+            .collect();
+        let counter = polls.clone();
+        let call: LaneCall<usize, usize> = Arc::new(move |_, items| {
+            let counter = counter.clone();
+            Box::pin(async move {
+                if items[0] < SLEEPERS {
+                    std::future::poll_fn(|_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Poll::<()>::Pending
+                    })
+                    .await;
+                }
+                let unit = items[0];
+                (items, Ok(vec![unit]))
+            })
+        });
+        let context = CryptoContext {
+            volume_uuid: uuid::Uuid::nil(),
+            format_version: 1,
+            crypto_compatibility_id: "test".into(),
+        };
+        let mut dispatch = std::pin::pin!(run_retries(
+            context,
+            groups,
+            call,
+            Arc::default(),
+            slots.clone(),
+            permit,
+        ));
+        assert!(dispatch
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        for (unit, reply) in replies.iter_mut().enumerate().skip(SLEEPERS) {
+            assert_eq!(reply.try_recv().unwrap().unwrap(), [unit]);
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), SLEEPERS as u64);
+        assert_eq!(slots.available_permits(), SLEEPERS);
+        drop(replies);
+        dispatch.await;
+        assert_eq!(slots.available_permits(), 2 * SLEEPERS);
+    }
+
+    #[test]
+    fn queue_totals_and_their_ciphertext_share_are_one_snapshot() {
+        let stats = SchedulerStats::default();
+        *stats.pending.lock() = Pending {
+            items: 3,
+            bytes: 145,
+            ciphertext_bytes: 80,
+        };
+        let snapshot = stats.pending_with_ciphertext();
+        *stats.pending.lock() = Pending::default();
+        assert_eq!(snapshot, (3, 145, 80));
+        assert_eq!(stats.pending_with_ciphertext(), (0, 0, 0));
+    }
+
     #[test]
     fn a_single_caller_receives_the_provider_result_buffer() {
         let out: Vec<_> = (0..117u64).collect();
         let pointer = out.as_ptr();
         let (reply, mut receiver) = oneshot::channel();
-        deliver(Ok(out), 117, vec![117], vec![reply]);
+        deliver_one(Ok(out), 117, reply);
         let received = receiver.try_recv().unwrap().unwrap();
         assert_eq!(received.len(), 117);
         assert_eq!(received.as_ptr(), pointer);
@@ -1163,7 +1304,7 @@ mod tests {
                 Arc::new(crate::SystemClock::new()),
                 stats.clone(),
                 Arc::new(|_, items| Box::pin(async move { (items, Ok(vec![()])) })),
-                Arc::new(|| Box::pin(async { false })),
+                Arc::new(|| Box::pin(async { Ok(false) })),
             );
             let lookups = Arc::new(AtomicU64::new(0));
             let permit = lane.admission.acquire(64).await.unwrap();

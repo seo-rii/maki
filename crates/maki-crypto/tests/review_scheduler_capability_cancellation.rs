@@ -78,7 +78,11 @@ impl CryptoProvider for SlowCapabilities {
                 completed: false,
             };
             self.check_started.notify_one();
-            self.check_gate.acquire().await.unwrap().forget();
+            self.check_gate
+                .acquire()
+                .await
+                .map_err(|_| CryptoError::Retryable("recheck unavailable".into()))?
+                .forget();
             guard.completed = true;
         }
         Ok(capabilities)
@@ -291,4 +295,22 @@ async fn reported_capabilities_seed_data_admission() {
         result = request => assert_eq!(result.unwrap().unwrap().len(), 2),
         _ = f.provider.check_started.notified() => panic!("repeated capability discovery"),
     }
+}
+
+// A recheck can fail independently of the rejection. The caller whose
+// input was valid must never receive another unit's diagnosis.
+#[tokio::test]
+async fn a_failed_recheck_reports_its_own_error_without_resending() {
+    let fixture = Fixture::new(None);
+    fixture.provider.check_gate.close();
+    let a = request(&fixture.scheduler, 1, Direction::Encrypt);
+    let b = request(&fixture.scheduler, 2, Direction::Encrypt);
+    for task in [a, b] {
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&error,CryptoError::Retryable(msg) if msg == "recheck unavailable"),
+            "{error:?}"
+        );
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::SeqCst), 1);
 }

@@ -65,7 +65,6 @@ pub async fn check_key_canary(
         ));
     }
     let unit_size = superblock.geometry.crypto_unit_size as usize;
-    let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
     let canary_ab = key_canary_store(&superblock.geometry);
     let existing = storage_task({
         let loading = volume.clone();
@@ -131,6 +130,7 @@ pub async fn check_key_canary(
 
     // Establish: encrypt the fixed plaintext at the reserved index and make
     // both copies plus their dirents durable before the volume is exposed.
+    let expected = canary_plaintext(&superblock.volume_uuid, unit_size);
     let cts = provider
         .encrypt_batch(
             context,

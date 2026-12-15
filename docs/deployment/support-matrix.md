@@ -37,7 +37,7 @@ Current overall state is in [status](../status.md).
 | Debian 13 (trixie) on Google Compute Engine, Linux `6.12.*-cloud-amd64` | **Campaign passed** (scoped) | Remote HTTP/WebSocket/gRPC lifecycles under the shipped sandbox, netem latency and loss, NBD zeroing, with XFS directly on the NBD device ([record](../qualification/debian13-remote-transport-validation-2026-10-04.md)). Needs `fc8d697` or later (R5-037, R5-038). The campaigns ran with a source-built `nbd-client` 3.27, which the helper no longer uses. PostgreSQL 17 then passed its crash and lifecycle scenario under the packaged `maki-attach` LVM lifecycle ([record](../qualification/debian13-postgresql-http-validation-2026-10-05.md)) |
 | Later Debian releases | Not qualified | Check that systemd ≥ 249 is available |
 | Ubuntu 22.04 / 24.04 | Not qualified | Same requirements; the Debian packaging is not built for Ubuntu |
-| RHEL 9 (CentOS Stream 9, Rocky Linux 9, AlmaLinux 9) | Not qualified | RPM package and [installation guide](../getting-started/installation-rhel.md), BaseOS and AppStream only. On every change CI builds the packaged binaries in a CentOS Stream 9 container, checks the plugin ABI against EL9's nbdkit header, runs the helper, attach and plugin suites with EL9's nbdkit 1.38, and builds, installs and removes the RPM; that runs on Ubuntu's kernel. On every change CI also boots Rocky Linux 9.9's GenericCloud image, SELinux enforcing, as a KVM guest on a GitHub runner VM and runs the RHEL guide's repository and install steps, the quick start and the first-volume bootstrap with the RPM, and in another guest the privileged runner's lifecycle, on Rocky's kernel; it requires auditd active, no AVC naming Maki or NBD and `maki@`'s nbdkit in `unconfined_service_t` ([testing](../testing.md#automated-ci)). The guest is a virtual machine on GitHub's hardware, and Rocky Linux is a rebuild of RHEL, not RHEL: no RHEL host, RHEL's own kernel build, CentOS Stream or AlmaLinux kernel, bare-metal host or campaign. LVM2 2.03.33 enables its devices file, which Maki's `--devices` scoping overrides; the RPM conflicts with the `nbdkit` metapackage and with `nbdkit-selinux`, which it pulls in, and dnf protects the installed package: it is removed with `rpm -e` |
+| RHEL 9 and related EL9 distributions | Not qualified | [RPM installation](../getting-started/installation-rhel.md) with BaseOS and AppStream. CI checks CentOS Stream 9 userspace and the kernel attachment on Rocky Linux 9.9 with SELinux enforcing. No tests on RHEL itself or AlmaLinux, and no external EL9 campaign. See [EL9 coverage](#el9-coverage) |
 | Fedora | Not qualified | Not built or tested; the RHEL 9 RPM is built against EL9's glibc and package names |
 | RHEL 8 and its rebuilds | Unsupported | systemd 239 lacks the recovery unit's `OnSuccess=` |
 | Bare metal (any distribution) | Not qualified | Physical power-loss durability is an **open** gate; see [failure evidence](../status.md#failure-injection-evidence) |
@@ -49,12 +49,30 @@ Whole-process locking and the enforced swap check require Linux. This applies
 to attach and to offline commands using a remote witness identity.
 See [security settings](../configuration.md#security-settings).
 
-Host requirements common to every Linux target: the kernel's `nbd` module with
-its generic-netlink interface and the backend identifier in sysfs (the helper
-negotiates and connects NBD devices itself; no NBD client package is needed),
-nbdkit 1.30 or later, LVM2 with `fullreport`/`--devices` (2.03.16 tested),
-xfsprogs, systemd ≥ 249 for the recovery unit's `OnSuccess=`. Details are in the
-[installation guide](../getting-started/installation-debian.md).
+Both the [Debian 12 package](../getting-started/installation-debian.md) and
+the [RHEL 9 RPM](../getting-started/installation-rhel.md) require nbdkit
+1.32.5 or later, LVM2 with `fullreport` and `--devices`, xfsprogs, util-linux,
+kmod and systemd ≥ 249 for the recovery unit's `OnSuccess=`. The helper
+connects the device itself through the kernel's `nbd` module. It needs
+generic netlink and the sysfs backend identifier. No NBD client package is
+required.
+
+### EL9 coverage
+
+- In a CentOS Stream 9 container on Ubuntu's kernel, CI builds, installs
+  and removes the RPM, checks the nbdkit plugin ABI and runs the helper,
+  attach and plugin tests against nbdkit 1.38.
+- In Rocky Linux 9.9 KVM guests, CI runs the RPM installation, the
+  [quick start](../getting-started/quickstart.md) including LVM/XFS
+  provisioning, and the privileged attach lifecycle. Checks include auditd,
+  SELinux denials related to Maki or NBD and the daemon's
+  `unconfined_service_t` domain. Only Rocky's kernel runs these
+  [EL9 guest tests](../testing.md#automated-ci).
+
+Keep the host's [LVM devices file](../getting-started/installation-rhel.md#the-lvm-devices-file)
+unchanged. The RPM requires `nbdkit-server`, conflicts with `nbdkit` and
+`nbdkit-selinux`, and installs dnf protection. After detaching all volumes,
+use [`rpm -e maki`](../getting-started/installation-rhel.md#upgrading-and-removal).
 
 ## Explicit memory admission
 

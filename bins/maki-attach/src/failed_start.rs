@@ -201,7 +201,7 @@ fn settles(
 /// rollback acts on exactly the attachment the coordinator's cleanup would.
 #[cfg(any(target_os = "linux", test))]
 fn detach_plan(volume: &str, config: AttachConfig) -> Result<Plan, String> {
-    match crate::verb_plan("cleanup", volume, config, &[], false) {
+    match crate::verb_plan("cleanup", volume, config, Default::default()) {
         Ok((_, plan)) => Ok(plan),
         Err(crate::Refusal::Invalid(reason)) => Err(reason),
         Err(crate::Refusal::Usage(reason)) => {
@@ -540,7 +540,8 @@ mountpoint = "/srv/custom"
     /// The plan `maki-attach cleanup --volume pg` runs on `config`.
     fn cleanup_plan(config: AttachConfig) -> Plan {
         let args: Vec<OsString> = ["cleanup", "--volume", "pg"].map(OsString::from).into();
-        match crate::verb_plan("cleanup", "pg", config, &args, false) {
+        let command = crate::parse_arguments(&args).unwrap();
+        match crate::verb_plan(command.verb, command.volume, config, command.plan) {
             Ok((_, plan)) => plan,
             Err(_) => panic!("cleanup has a plan"),
         }

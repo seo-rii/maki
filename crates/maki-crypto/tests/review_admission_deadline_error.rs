@@ -189,7 +189,9 @@ async fn a_late_rpc_cannot_win_against_an_already_expired_deadline() {
     assert_eq!(set.metrics().rpc_count(), 0);
 }
 
-#[tokio::test]
+// The dispatcher is driven by ManualClock. Keep the checked wrapper's
+// Tokio timer from racing it when a busy machine deschedules the test.
+#[tokio::test(start_paused = true)]
 async fn nested_peer_deadline_obeys_the_outer_failover_policy() {
     for (budget, retry_safe) in [
         (Some(DEADLINE), true),

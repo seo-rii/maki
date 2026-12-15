@@ -310,6 +310,27 @@ fn map_store(a: String, b: String, geometry: &Geometry) -> AbStore {
     AbStore::new(a, b).with_max_len(AllocationMap::encoded_len(geometry.units_per_shard()))
 }
 
+fn check_map_generations(
+    backing: &dyn Backing,
+    idx: u64,
+    allocation: &AbStore,
+    discard: Option<&AbStore>,
+) -> Result<(), CoreError> {
+    use crate::recovery::check_generation_pair;
+
+    check_generation_pair(
+        format_args!("shard {idx} allocation map"),
+        allocation.raw_generations::<AllocationMap>(backing)?,
+    )?;
+    if let Some(discard) = discard {
+        check_generation_pair(
+            format_args!("shard {idx} discard map"),
+            discard.raw_generations::<AllocationMap>(backing)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// The shard catalog's A/B store, bounded by the volume's shard count.
 fn catalog_store(geometry: &Geometry) -> AbStore {
     AbStore::new(layout::SHARD_CATALOG_A, layout::SHARD_CATALOG_B)
@@ -346,6 +367,14 @@ fn slot_read_error(unit: u64, part: &str, error: std::io::Error) -> CoreError {
 /// largest ciphertext. The alignment padding after them is never written.
 fn slot_extent(geometry: &Geometry) -> u64 {
     u64::from(SLOT_HEADER_SIZE) + u64::from(geometry.max_ciphertext_size)
+}
+
+/// Per-pass state for probing slots under one volume lock. A retry after
+/// releasing the lock must observe the file length afresh.
+#[derive(Default)]
+pub(crate) struct SlotScan {
+    previous: Option<(u64, u64)>,
+    scratch: Vec<u8>,
 }
 
 /// Bytes of one slot read at once while it is checked for written bytes.
@@ -392,6 +421,7 @@ fn probe_slot(
     unit: u64,
     in_shard: u64,
     file_len: u64,
+    scratch: &mut Vec<u8>,
 ) -> Result<Probe, CoreError> {
     let offset = geometry.slot_offset(in_shard);
     if offset + u64::from(SLOT_HEADER_SIZE) > file_len {
@@ -410,10 +440,14 @@ fn probe_slot(
     // Bytes the end of the file cuts off are not read: a truncated file's
     // slots whose header lies beyond the end are marked allocated at open.
     let end = (offset + slot_extent(geometry)).min(file_len);
-    let mut buffer = vec![0u8; (end - offset).min(PROBE_CHUNK) as usize];
+    let len = (end - offset).min(PROBE_CHUNK) as usize;
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    let buffer = &mut scratch[..len];
     shard
         .data
-        .read_at(offset, &mut buffer)
+        .read_at(offset, buffer)
         .map_err(|error| slot_read_error(unit, "slot", error))?;
     let (header, body) = buffer.split_at(SLOT_HEADER_SIZE as usize);
     if !all_zero(header) {
@@ -423,7 +457,7 @@ fn probe_slot(
             .map_or(Probe::Damaged(DAMAGED_HEADER), Probe::Header));
     }
     let rest = offset + buffer.len() as u64;
-    if !all_zero(body) || !zero_range(shard.data.as_ref(), unit, rest, end, &mut buffer)? {
+    if !all_zero(body) || !zero_range(shard.data.as_ref(), unit, rest, end, buffer)? {
         return Ok(Probe::Damaged(ZEROED_HEADER));
     }
     Ok(Probe::Unwritten)
@@ -650,8 +684,7 @@ impl SlotStore {
         // catalog of a new volume names nothing and is left as created.
         let mut catalog_dirty = !catalog.is_empty();
         let mut orphans: Vec<u64> = Vec::new();
-        // Shards with an allocation-map copy, whether or not they have a
-        // data file (see below).
+        // A failed creation can leave either kind of map without a data file.
         let mut mapped: BTreeSet<u64> = BTreeSet::new();
         // Only shard file names matter here, and they are ASCII: any other
         // entry, one whose name is not UTF-8 included, is ignored.
@@ -671,6 +704,10 @@ impl SlotStore {
                 }
             } else if let Some(idx) = layout::parse_shard_alloc(&name) {
                 mapped.insert(idx);
+            } else if discard_enabled {
+                if let Some(idx) = layout::parse_shard_discard(&name) {
+                    mapped.insert(idx);
+                }
             }
         }
         orphans.sort_unstable();
@@ -702,6 +739,16 @@ impl SlotStore {
                 layout::shard_alloc_b(idx),
                 &geometry,
             );
+            // No loaded shard will check these pairs later. A retry of
+            // creation advances even a CRC-valid but undecodable side.
+            let discard_ab = discard_enabled.then(|| {
+                map_store(
+                    layout::shard_discard_a(idx),
+                    layout::shard_discard_b(idx),
+                    &geometry,
+                )
+            });
+            check_map_generations(backing.as_ref(), idx, &alloc_ab, discard_ab.as_ref())?;
             let Some(alloc) = alloc_ab.load::<AllocationMap>(backing.as_ref())? else {
                 continue;
             };
@@ -1178,6 +1225,11 @@ impl SlotStore {
             .contains_key(&self.geometry.shard_of_unit(unit).0)
     }
 
+    /// The next loaded data file, including a shard adopted at open.
+    pub(crate) fn first_shard_from(&self, shard: u64) -> Option<u64> {
+        self.shards.range(shard..).next().map(|(&index, _)| index)
+    }
+
     /// Number of loaded shards: those the catalog names and those adopted
     /// at open, whose data file no durable catalog copy lists yet.
     pub fn shard_count(&self) -> usize {
@@ -1197,16 +1249,7 @@ impl SlotStore {
             self.catalog_ab.raw_generations::<ShardCatalog>(backing)?,
         )?;
         for (idx, shard) in &self.shards {
-            check_generation_pair(
-                format_args!("shard {idx} allocation map"),
-                shard.alloc_ab.raw_generations::<AllocationMap>(backing)?,
-            )?;
-            if let Some(discard_ab) = &shard.discard_ab {
-                check_generation_pair(
-                    format_args!("shard {idx} discard map"),
-                    discard_ab.raw_generations::<AllocationMap>(backing)?,
-                )?;
-            }
+            check_map_generations(backing, *idx, &shard.alloc_ab, shard.discard_ab.as_ref())?;
         }
         Ok(())
     }
@@ -1237,7 +1280,7 @@ impl SlotStore {
     pub fn reserve_slot(&mut self, unit: u64) -> Result<(), CoreError> {
         self.validate_unit(unit)?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
-        self.reserve_in_shard(shard_idx, &[in_shard])
+        self.reserve_in_shard(shard_idx, std::iter::once(in_shard))
     }
 
     /// [`Self::reserve_slot`] for every unit of a request at once: each
@@ -1247,8 +1290,15 @@ impl SlotStore {
     /// reserved only once its barrier succeeded, so a failure leaves the
     /// slots of that shard and of every later one to be reserved again.
     pub fn reserve_slots(&mut self, units: &[u64]) -> Result<(), CoreError> {
+        self.reserve_slot_iter(units.iter().copied())
+    }
+
+    pub(crate) fn reserve_slot_iter(
+        &mut self,
+        units: impl ExactSizeIterator<Item = u64>,
+    ) -> Result<(), CoreError> {
         let mut slots = Vec::with_capacity(units.len());
-        for &unit in units {
+        for unit in units {
             self.validate_unit(unit)?;
             slots.push(self.geometry.shard_of_unit(unit));
         }
@@ -1257,15 +1307,18 @@ impl SlotStore {
         let mut slots = slots.as_slice();
         while let Some(&(shard_idx, _)) = slots.first() {
             let len = slots.partition_point(|&(shard, _)| shard == shard_idx);
-            let in_shard: Vec<u64> = slots[..len].iter().map(|&(_, slot)| slot).collect();
-            self.reserve_in_shard(shard_idx, &in_shard)?;
+            self.reserve_in_shard(shard_idx, slots[..len].iter().map(|&(_, slot)| slot))?;
             slots = &slots[len..];
         }
         Ok(())
     }
 
     /// Reserve `in_shard` (ascending, without duplicates) in one shard.
-    fn reserve_in_shard(&mut self, shard_idx: u64, in_shard: &[u64]) -> Result<(), CoreError> {
+    fn reserve_in_shard(
+        &mut self,
+        shard_idx: u64,
+        in_shard: impl Iterator<Item = u64> + Clone,
+    ) -> Result<(), CoreError> {
         // A metadata store's I/O failure arrives as `CoreError::Io` (the
         // `From<FormatError>` conversion), so this live write boundary
         // reports the storage error class (ENOSPC/EIO), not a format verdict.
@@ -1275,7 +1328,7 @@ impl SlotStore {
         let shard = self.shards.get_mut(&shard_idx).unwrap();
         // Allocate each run of consecutive slots not yet reserved together.
         let mut run: Option<(u64, u64)> = None;
-        for &slot in in_shard {
+        for slot in in_shard.clone() {
             if shard.reserved.get(slot) {
                 continue;
             }
@@ -1311,7 +1364,7 @@ impl SlotStore {
                 .store(failures.saturating_add(1), Ordering::Release);
             return Err(error.into());
         }
-        for &slot in in_shard {
+        for slot in in_shard {
             shard.reserved.set(slot, true);
         }
         Ok(())
@@ -2008,31 +2061,14 @@ impl SlotStore {
     /// oversized headers and damaged unlisted slots exactly as a full read
     /// would.
     pub(crate) fn slot_header(&self, unit: u64) -> Result<Option<SlotHeader>, CoreError> {
-        self.slot_header_with_len(unit, |_, data| data.len())
+        self.scan_slot_header(unit, &mut SlotScan::default())
     }
 
-    /// Reuse one observed file length across consecutive probes under the volume lock.
+    /// Share the last observed shard length and probe buffer across this scan.
     pub(crate) fn scan_slot_header(
         &self,
         unit: u64,
-        previous: &mut Option<(u64, u64)>,
-    ) -> Result<Option<SlotHeader>, CoreError> {
-        self.slot_header_with_len(unit, |shard, data| {
-            if let Some((last_shard, len)) = *previous {
-                if last_shard == shard {
-                    return Ok(len);
-                }
-            }
-            let len = data.len()?;
-            *previous = Some((shard, len));
-            Ok(len)
-        })
-    }
-
-    fn slot_header_with_len(
-        &self,
-        unit: u64,
-        data_len: impl FnOnce(u64, &dyn BackingFile) -> std::io::Result<u64>,
+        scan: &mut SlotScan,
     ) -> Result<Option<SlotHeader>, CoreError> {
         self.validate_unit(unit)?;
         let (shard_idx, in_shard) = self.geometry.shard_of_unit(unit);
@@ -2068,8 +2104,22 @@ impl SlotStore {
         } else {
             // Bit clear: unwritten unless the slot itself says otherwise
             // (allocation copy behind the data, see module docs).
-            let len = data_len(shard_idx, shard.data.as_ref())?;
-            match probe_slot(&self.geometry, shard, unit, in_shard, len)? {
+            let len = match scan.previous {
+                Some((last_shard, len)) if last_shard == shard_idx => len,
+                _ => {
+                    let len = shard.data.len()?;
+                    scan.previous = Some((shard_idx, len));
+                    len
+                }
+            };
+            match probe_slot(
+                &self.geometry,
+                shard,
+                unit,
+                in_shard,
+                len,
+                &mut scan.scratch,
+            )? {
                 Probe::Unwritten => return Ok(None),
                 Probe::Damaged(what) => {
                     return Err(CoreError::Corrupt(format!(
@@ -2116,16 +2166,17 @@ impl SlotStore {
     ) -> impl Iterator<Item = (u64, bool, Result<bool, CoreError>)> + '_ {
         let listed = self.allocated_units().map(|unit| (unit, true));
         let unlisted = self.unlisted_units().map(|unit| (unit, false));
-        let mut previous = None;
-        let mut scratch = None;
+        // The header owns its fields. The same scratch space can probe
+        // the next unlisted slot or stream a ciphertext through its CRC.
+        let mut scan = SlotScan::default();
         listed.chain(unlisted).map(move |(unit, allocated)| {
-            let header = self.scan_slot_header(unit, &mut previous);
+            let header = self.scan_slot_header(unit, &mut scan);
             let verified = header.and_then(|header| {
                 let Some(header) = header else {
                     return Ok(false);
                 };
-                let buffer = scratch.get_or_insert_with(|| vec![0; 64 * 1024]);
-                self.read_and_verify_ciphertext(&header, buffer)?;
+                scan.scratch.resize(PROBE_CHUNK as usize, 0);
+                self.read_and_verify_ciphertext(&header, &mut scan.scratch)?;
                 Ok(true)
             });
             (unit, allocated, verified)
@@ -2207,6 +2258,48 @@ mod tests {
         .unwrap();
         let store = SlotStore::open(backing.clone(), geometry).unwrap();
         (backing, store)
+    }
+
+    #[test]
+    fn a_sparse_slot_scan_reuses_its_probe_buffer_across_holes() {
+        let bytes = 4096 * 512;
+        let geometry = Geometry::compute(512, 512, 512, 520, bytes, bytes).unwrap();
+        let (backing, mut store) = open_store(geometry);
+        store.write_slot(4095, 1, b"ciphertext").unwrap();
+        store.mark_allocated(4095).unwrap();
+
+        let mut scan = SlotScan::default();
+        assert!(store.scan_slot_header(0, &mut scan).unwrap().is_none());
+        assert!(!scan.scratch.is_empty());
+        let buffer = scan.scratch.as_ptr();
+        // A new probe must read the entire area even when it reuses storage.
+        scan.scratch.fill(0xab);
+        for unit in 1..4095 {
+            assert!(store.scan_slot_header(unit, &mut scan).unwrap().is_none());
+            assert_eq!(scan.scratch.as_ptr(), buffer);
+        }
+        assert!(scan.scratch.iter().all(|&byte| byte == 0));
+        assert_eq!(
+            store
+                .scan_slot_header(4095, &mut scan)
+                .unwrap()
+                .unwrap()
+                .unit_index,
+            4095
+        );
+
+        // A damaged unlisted slot remains distinguishable from a hole.
+        backing
+            .open(&layout::shard_data(0), false)
+            .unwrap()
+            .write_at(u64::from(SLOT_HEADER_SIZE), &[1])
+            .unwrap();
+        let mut scan = SlotScan::default();
+        assert!(store.scan_slot_header(1, &mut scan).unwrap().is_none());
+        assert!(matches!(
+            store.scan_slot_header(0, &mut scan),
+            Err(CoreError::Corrupt(_))
+        ));
     }
 
     #[test]

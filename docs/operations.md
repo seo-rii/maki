@@ -28,14 +28,20 @@ context's `format_version` is unchanged by the envelope version.
 
 ## Prerequisites
 
-Building the Rust workspace requires a Rust toolchain. The Linux data path also
-uses nbdkit. Rootless userspace validation requires `nbdkit`, `nbdinfo`,
-`nbdcopy`, and fio with its NBD engine. Kernel attachment additionally requires
-the Linux NBD module and a disposable `/dev/nbdN`.
+Install the package for your host and load the kernel's `nbd` module. Both
+packages install the plugin at `/usr/lib/maki/maki-nbdkit.so` and use the
+same configuration paths and systemd unit names.
 
-On Debian-family systems the relevant packages are `nbdkit`,
-`nbdkit-plugin-dev`, `libnbd-bin`, and `fio`. Package and service installation
-remain distribution-specific.
+| Host | Package manager | Server used by `maki@.service` | Check installed versions |
+|---|---|---|---|
+| [Debian 12](getting-started/installation-debian.md) | `apt` | `nbdkit` at `/usr/bin/nbdkit` | `dpkg-query -W maki nbdkit` |
+| [RHEL 9 and related EL9 distributions](getting-started/installation-rhel.md) | `dnf` | `nbdkit-server` at `/usr/sbin/nbdkit` | `rpm -q maki nbdkit-server` |
+
+On EL9, the RPM conflicts with the `nbdkit` metapackage and
+`nbdkit-selinux`. If systemd cannot execute nbdkit, check the
+[SELinux labels and audit log](getting-started/installation-rhel.md#selinux).
+For manual LVM inspection, pass `--devices` with the verified NBD device.
+Leave it out of the host's [devices file](getting-started/installation-rhel.md#the-lvm-devices-file).
 
 Privileged attachment needs no NBD client package. The helper validates
 `/dev/nbdN` as the configured block path, negotiates with the volume daemon's
@@ -73,9 +79,7 @@ end, `nbd-disconnect` fails, and detach and cleanup keep the attachment record
 and fail; run them again once nothing holds the device open. When they have to
 wait, detach and cleanup let go of the attach lock for the wait, so other
 volumes' helpers do not wait for this device, and take it again before they
-retire the record ([privileged helper](#privileged-helper)). The
-[Debian installation guide](getting-started/installation-debian.md) shows how to
-build and install the Maki package.
+retire the record ([privileged helper](#privileged-helper)).
 
 A new volume exports an empty device. Before its first `maki-attach attach`,
 create the PV, VG, XFS data LV and record their identities as described in
@@ -85,6 +89,11 @@ Which hosts, backing stores and storage topologies are covered is listed in
 the [support matrix](deployment/support-matrix.md).
 
 ## Build the plugin
+
+Skip this step for a packaged installation. A source build needs Rust.
+The plugin ABI test also needs `nbdkit-plugin-dev` on Debian or
+[`nbdkit-devel` from CodeReady Linux Builder](getting-started/installation-rhel.md#repositories)
+on EL9.
 
 ```bash
 (
@@ -303,13 +312,25 @@ or copy can drop the empty file); run as root, it creates the file for the
 owner of the backing root, so the daemon can still take the lock and nothing
 has to be handed back unless a crash interrupted the run (above). On one it
 cannot write it creates nothing ([below](#checking-a-backing-that-cannot-be-written)).
-When checking a backing root directly, `maki-check` needs no segment size:
-like recovery, it bounds each journal segment file by the largest file a
-writer can produce under any valid `journal_segment_size` (at most 1 GiB), so
-segments written before the setting was lowered stay readable. Its
-`--journal-segment-size` flag is still accepted, but no value within that
-limit changes the verdict; a value outside 1 byte to 1 GiB, which would lift
-the bound, is refused as invalid usage (status 2).
+
+When checking a backing root directly, `maki-check` needs no segment size.
+Three limits govern journal segments.
+
+- The [configuration](../crates/maki-format/tests/review_r5_segment_limit.rs)
+  accepts `journal_segment_size` up to 1 GiB. The optional
+  `--journal-segment-size` flag accepts 1 byte through 1 GiB. Other values
+  are invalid usage (status 2). No accepted value changes the verdict.
+- A writer normally rolls to the next segment before exceeding its configured
+  size. An empty segment can take one oversized record. Its 48-byte segment
+  header, 32-byte record header and at most 16 MiB of payload still fit
+  within 1 GiB.
+- Recovery and the deep check use a separate
+  [compatibility limit](../crates/maki-format/src/journal.rs) so older
+  segments remain readable after the setting is lowered. For all valid
+  configurations it is `4 × 1 GiB + 16 MiB + 48 + 32` bytes (4,311,744,592).
+  The [length check](../crates/maki-core/tests/review_storage.rs) rejects
+  larger files before reading their contents. At or below the limit the
+  scanner still validates the header, records and durability evidence.
 
 A deep check that runs to its end states one of four verdicts as an
 `info: deep check verdict:` line, printed before any `warning:` and `ERROR:`
@@ -712,6 +733,12 @@ reason and reply frame. WebSocket handshake debug diagnostics remain available.
 Read the journal with `journalctl -u maki@<volume>.service`.
 
 ## Rootless userspace smoke test
+
+This optional test needs `nbdinfo` and `nbdcopy` (`libnbd-bin` on Debian,
+`libnbd` on EL9), fio with its NBD engine, and nbdkit's `nbd` plugin and
+`offset` filter. On EL9, check `dnf provides '*/nbdkit-nbd-plugin.so'`
+and `dnf provides '*/nbdkit-offset-filter.so'` for the individual packages.
+Make sure `/usr/sbin` is on the test user's `PATH`.
 
 Use a disposable export at least 8 MiB in size. This test overwrites its first
 8 MiB. The readback uses the nbdkit offset filter to copy exactly that range:
@@ -1837,26 +1864,27 @@ Review the copied contents before installing them. A listed file owned by the
 daemon user is still accepted by the daemon, but not by `maki` commands run as
 root.
 
-Removing the package (`apt remove maki`) is refused by its `prerm` while any
-trusted attachment record exists or a `maki@`, `maki-attach@`,
-`maki-recover@` or `maki-workload@` unit is active: the helper being removed is what the
-lifecycle needs to detach. A failed `systemctl` query refuses the removal too.
+On Debian, the package's `prerm` protects the helper needed for detach.
+Removing the package (`apt remove maki`) is refused while any trusted
+attachment record exists or a `maki@`, `maki-attach@`, `maki-recover@` or
+`maki-workload@` unit is active. A failed `systemctl` query refuses removal
+too. On EL9 the RPM's `%preun` applies the same checks to `rpm -e maki`.
+The RPM installs dnf protection to prevent removal of dependencies while
+Maki is still installed. Even after detach, `dnf remove maki` is refused
+([RHEL 9 removal](getting-started/installation-rhel.md#upgrading-and-removal)).
+
 Stop each volume's `maki-workload@<volume>.target` first and wait for its
 units to become inactive, as in the [planned stop](#privileged-helper). Do not
-drain before the unmount: the target stop unmounts while the daemon still
-accepts I/O, and daemon shutdown performs the final drain. Upgrades
-are not blocked and no maintainer script starts, stops or restarts a service
-([package behaviour](../packaging/debian/README.md#removal-and-upgrade-behaviour)),
-so every attached volume keeps running the plugin it started with until its
-`maki@` unit is restarted. The `version` field in `maki status` is the
-workspace software version. Package revisions can share that value. Record
-the installed package revision and confirm that each volume was stopped
-before the upgrade and started again afterwards.
-On RHEL 9 the RPM is removed with `rpm -e maki`, which its `%preun` refuses
-in the same cases. `dnf remove maki` is always refused: rpm cannot stop a
-transaction from `%preun`, so the package is protected from dnf, which would
-otherwise keep Maki and erase its dependencies
-([RHEL 9 removal](getting-started/installation-rhel.md#upgrading-and-removal)).
+drain before the unmount. The target stop unmounts while the daemon still
+accepts I/O, and daemon shutdown performs the final drain.
+
+Upgrades are not blocked by either package's removal checks. Neither
+[Debian](../packaging/debian/README.md#removal-and-upgrade-behaviour) nor
+[RPM](../packaging/rpm/README.md#scriptlets-and-removal) scripts start, stop
+or restart services. A running volume keeps its original plugin until its `maki@` unit
+restarts. Record the [installed package revision](#prerequisites) and confirm
+that each volume was stopped before the upgrade and started again afterwards.
+The `version` in `maki status` can be identical across package revisions.
 
 The [2026-09-19 package qualification](qualification/package-topology-migration-validation-2026-09-19.md)
 installed a generated pre-upgrade Debian package on a clean Debian 12 VM,
@@ -1913,6 +1941,8 @@ live/crash-time backup and production cutover remain separate qualifications.
 Maki allocates backing shards lazily within the configured virtual capacity.
 Growing the mounted filesystem is a privileged LVM and XFS operation exposed by
 `maki-attach grow`. The configured maximum virtual size does not change.
+[EL9 testing](getting-started/installation-rhel.md#status-not-qualified)
+has not covered `maki-attach grow` on an EL9 kernel.
 
 The read-cache size and TTL are runtime settings. Send the desired values
 through the control socket with `maki reload <config> cache --max-bytes SIZE

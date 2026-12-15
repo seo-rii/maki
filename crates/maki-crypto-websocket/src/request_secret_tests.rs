@@ -4,6 +4,8 @@
 use std::io::Write;
 use std::task::{Context, Poll};
 
+use maki_crypto::remote::RequestLength;
+
 use super::decoded_response_tests::{provider, Watch};
 use super::*;
 
@@ -50,7 +52,7 @@ async fn cancelling_a_request_waiting_for_connection_wipes_its_owned_encodings()
     // attempt timer; cancellation releases the encodings without network IO.
     let _connection = provider.connection.try_lock().unwrap();
     let mut future = provider.encrypt_batch(&context, &items);
-    let watch = Watch::sizes([UNIT.div_ceil(3) * 4, frame_len]);
+    let watch = Watch::plain_sizes([UNIT.div_ceil(3) * 4, frame_len]);
     assert!(matches!(
         future.as_mut().poll(&mut Context::from_waker(
             futures_util::task::noop_waker_ref()
@@ -78,7 +80,7 @@ fn oversized_request_is_rejected_before_allocating_its_owned_encoding() {
     let items = input();
     let frame_len = golden(&context, &items).len();
     let mut future = provider.encrypt_batch(&context, &items);
-    let watch = Watch::sizes([UNIT.div_ceil(3) * 4, frame_len]);
+    let watch = Watch::plain_sizes([UNIT.div_ceil(3) * 4, frame_len]);
     let result = future.as_mut().poll(&mut Context::from_waker(
         futures_util::task::noop_waker_ref(),
     ));
@@ -136,7 +138,7 @@ fn message_clones_retain_the_secret_owner_until_the_last_drop() {
     let items = input();
     let expected = golden(&context, &items);
     let payloads = [(items[0].unit_index, items[0].data.expose())];
-    let watch = Watch::sizes([expected.len(), 0]);
+    let watch = Watch::plain_sizes([expected.len(), 0]);
     let encoded =
         request::encode_request(1, "encrypt", &context, &payloads, expected.len()).unwrap();
     let message = request::into_message(encoded).unwrap();
@@ -167,11 +169,11 @@ fn partial_fixed_buffer_serialization_errors_wipe_the_written_prefix() {
 
     let encoded = b64(&[0xA5; UNIT]);
     for injected in [false, true] {
-        let watch = Watch::sizes([UNIT, 0]);
+        let watch = Watch::plain_sizes([UNIT, 0]);
         let result = if injected {
             request::serialize_fixed(&FailAfterSecret, UNIT)
         } else {
-            // The fixed cursor writes a prefix, then refuses to grow.
+            // The fixed writer accepts the prefix, then refuses to grow.
             request::serialize_fixed(&encoded, UNIT)
         };
         let inspection = watch.finish();
@@ -187,29 +189,25 @@ fn partial_fixed_buffer_serialization_errors_wipe_the_written_prefix() {
 
 #[test]
 fn length_counting_refuses_overflow_and_frame_limit_without_advancing() {
-    let mut counter = request::LengthCounter {
-        bytes: usize::MAX - 1,
-        limit: usize::MAX,
-    };
-    assert!(counter.write_all(&[1, 2]).is_err());
-    assert_eq!(counter.bytes, usize::MAX - 1);
-    let mut counter = request::LengthCounter { bytes: 0, limit: 3 };
+    let mut counter = RequestLength::new(3);
+    counter.write_all(&[1, 2]).unwrap();
+    assert!(counter.add_bytes(usize::MAX).is_err());
+    assert_eq!(counter.bytes(), 2);
+    let mut counter = RequestLength::new(3);
     counter.write_all(&[1, 2, 3]).unwrap();
     assert!(counter.write_all(&[4]).is_err());
-    assert_eq!(counter.bytes, 3);
+    assert_eq!(counter.bytes(), 3);
 }
 
 #[test]
 fn length_counting_refuses_unaddressable_vec_capacity() {
-    let mut counter = request::LengthCounter {
-        bytes: isize::MAX as usize,
-        limit: usize::MAX,
-    };
+    let mut counter = RequestLength::new(usize::MAX);
+    counter.add_bytes(isize::MAX as usize).unwrap();
     assert!(
         counter.write_all(&[1]).is_err(),
         "a permissive frame limit must not admit a capacity Vec cannot represent"
     );
-    assert_eq!(counter.bytes, isize::MAX as usize);
+    assert_eq!(counter.bytes(), isize::MAX as usize);
 }
 
 #[test]
