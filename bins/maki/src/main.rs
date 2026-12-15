@@ -1,7 +1,8 @@
 //! `maki` — administrative CLI (SPEC §7).
 //!
 //! Volume lifecycle (`volume create/inspect`, `check`) works everywhere;
-//! runtime commands (`status`, `metrics`, `checkpoint`, `drain`, `reload`) talk to
+//! `key generate` and `volume setup`, which prepare a new local-key volume
+//! on a host, need Unix; runtime commands (`status`, `metrics`, `checkpoint`, `drain`, `reload`) talk to
 //! the daemon control socket (Unix). `attach`/`detach`/`grow` are not run
 //! here: `maki` prints the command for the privileged helper `maki-attach`
 //! and exits 3.
@@ -15,6 +16,9 @@
 mod output;
 use output::{diagnostic, print_stdout};
 
+#[cfg(unix)]
+mod setup;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +26,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage:
+  maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]
+    as root: a new local-key volume in one step (key, configuration, backing
+    directory, create); then `maki-attach provision --volume <name>`
+  maki key generate <key-file> [--bytes 32|64]  create a local-provider key file; never replaces one
   maki volume create <config.toml> [--discard]  initialize a volume (opt-in v3 discard)
   maki volume inspect <config.toml>    print volume metadata
   maki volume witness <config.toml>    inspect remote authority without claiming a writer
@@ -62,6 +70,9 @@ fn misuse(message: String) -> ExitCode {
 
 struct Operands<'a> {
     words: Vec<&'a str>,
+    /// The operand after the command's own words: the volume configuration
+    /// for most commands, the key file of `key generate`, the volume name
+    /// of `volume setup`.
     config: Option<&'a Path>,
     backup: Option<&'a Path>,
 }
@@ -73,7 +84,7 @@ fn operands(args: &[OsString], by_socket: bool) -> Result<Operands<'_>, String> 
     let word = |index: usize| args.get(index).and_then(|arg| arg.to_str());
     let command = word(0);
     let config = match command {
-        Some("volume") => Some(2),
+        Some("volume" | "key") => Some(2),
         Some(command)
             if !by_socket && (command == "check" || control_timeout(command).is_some()) =>
         {
@@ -90,7 +101,11 @@ fn operands(args: &[OsString], by_socket: bool) -> Result<Operands<'_>, String> 
     for (index, arg) in args.iter().enumerate() {
         let what = if Some(index) == config {
             parsed.config = Some(Path::new(arg));
-            if command == Some("volume")
+            if command == Some("key") {
+                Some("the key file")
+            } else if command == Some("volume") && word(1) == Some("setup") {
+                Some("the volume name")
+            } else if command == Some("volume")
                 && matches!(word(1), Some("takeover" | "restore" | "resume-enrollment"))
             {
                 Some("the administrator configuration")
@@ -396,6 +411,8 @@ fn main() -> ExitCode {
             "maki {}\n",
             env!("CARGO_PKG_VERSION")
         ))),
+        (Some(key), ["key", "generate", options @ ..]) => key_generate(key, options),
+        (Some(name), ["volume", "setup", options @ ..]) => volume_setup(name, options),
         (Some(config), ["volume", "inspect"]) => finish(inspect(config)),
         (Some(config), ["volume", "create"] | ["volume", "create", "--discard"]) => {
             let raw = match read_config_text(config) {
@@ -516,6 +533,137 @@ fn main() -> ExitCode {
             run_control(&ControlTarget::Config(config), words, timeout).unwrap_or_else(usage)
         }
         _ => usage(),
+    }
+}
+
+/// `maki key generate <key-file> [--bytes 32|64]`.
+fn key_generate(path: &Path, options: &[&str]) -> ExitCode {
+    let length = match options {
+        [] => 32,
+        ["--bytes", "32"] => 32,
+        ["--bytes", "64"] => 64,
+        ["--bytes", other] => {
+            return misuse(format!(
+                "--bytes: {other:?} is not a key length; 32 (local-aes-gcm-siv, the default) \
+                 or 64 (local-aes-xts)"
+            ))
+        }
+        ["--bytes"] => return misuse("--bytes needs a key length: 32 or 64".into()),
+        _ => return usage(),
+    };
+    #[cfg(unix)]
+    {
+        match setup::generate_key(path, length) {
+            Ok(()) => {
+                // The key is published: an output error does not undo it.
+                if let Err(error) = print_stdout(&format!(
+                    "created key {} ({length} bytes, mode 0400). Back it up separately from the \
+                     volume's backing directory: without it the volume is unreadable.\n",
+                    path.display()
+                )) {
+                    diagnostic!(
+                        "warning: the key {} was created, but writing the confirmation failed: {error}",
+                        path.display()
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, length);
+        diagnostic!("key generate requires Linux");
+        ExitCode::from(3)
+    }
+}
+
+/// `maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]`.
+fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
+    let Some(name) = name.to_str() else {
+        return misuse("the volume name must be valid UTF-8".into());
+    };
+    let mut size = None;
+    let mut backing_root = None;
+    let mut discard = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let slot = match *option {
+            "--size" => &mut size,
+            "--backing-root" => &mut backing_root,
+            "--discard" if !discard => {
+                discard = true;
+                continue;
+            }
+            "--discard" => return misuse("duplicate option: --discard".into()),
+            other => return misuse(format!("volume setup: unknown option {other:?}\n{USAGE}")),
+        };
+        if slot.is_some() {
+            return misuse(format!("duplicate option: {option}"));
+        }
+        let Some(value) = options
+            .next()
+            .filter(|value| !value.is_empty() && !value.starts_with('-'))
+        else {
+            return misuse(format!("{option} needs a value"));
+        };
+        *slot = Some(*value);
+    }
+    let Some(size) = size else {
+        return misuse(
+            "volume setup needs --size <size>, the size of the block device the volume \
+             exports, such as 8GiB; it is fixed at creation"
+                .into(),
+        );
+    };
+    #[cfg(unix)]
+    {
+        let request = setup::Request {
+            volume: name,
+            size,
+            backing_root,
+            discard,
+        };
+        // What cannot be a volume is misuse, whoever runs the command.
+        if let Err(error) = setup::volume_configuration(name, size, backing_root.unwrap_or("/")) {
+            return misuse(error);
+        }
+        let created =
+            match setup::Layout::system().and_then(|layout| setup::setup(&layout, &request)) {
+                Ok(created) => created,
+                Err(error) => return fail(error),
+            };
+        // The volume is durable: like `volume create`, report an output
+        // error without making the caller retry a finished setup.
+        let sb = &created.superblock;
+        let summary = format!(
+            "created volume {name} (provider {}, uuid {}, {} bytes virtual) in {}\n\
+             configuration: {}\n\
+             key: {} (back it up separately from the backing directory: without it the volume is unreadable)\n\
+             next, as root, create its filesystem: maki-attach provision --volume {name}\n",
+            sb.provider_type,
+            sb.volume_uuid,
+            sb.geometry.max_virtual_size,
+            created.backing_root.display(),
+            created.config.display(),
+            created.key.display(),
+        );
+        if let Err(error) = print_stdout(&summary) {
+            diagnostic!(
+                "warning: volume {name} was set up, but writing the summary failed: {error}"
+            );
+        }
+        if let Some(warning) = created.warning() {
+            diagnostic!("warning: {warning}");
+        }
+        ExitCode::SUCCESS
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (name, size, backing_root, discard);
+        diagnostic!("volume setup requires Linux");
+        ExitCode::from(3)
     }
 }
 

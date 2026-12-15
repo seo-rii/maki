@@ -1,197 +1,97 @@
-"""Execute the documented key blocks against private synthetic credentials.
+"""The guides create a key with `maki`, never with commands of their own,
+and the wrapped-credential block runs against private synthetic credentials.
 
-Only the secret directory and, for unprivileged tests, install's requested
-owner are changed. No host credential or service is read or modified.
+A key written by a guide's own shell or Python block was the procedure of
+earlier releases: its contract (one complete `0400` file, published under a
+name that did not exist, never replacing a file or a symlink, one winner
+among concurrent runs) is now `maki key generate`'s and `maki volume
+setup`'s, tested in bins/maki. For the wrapped credential only the secret
+directory and, for unprivileged tests, install's requested owner are
+changed. No host credential or service is read or modified.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Each guide that creates a local-provider key, its key file and the one
+# command, on a line of its own in a bash block, that creates it.
 GUIDES = {
-    "quickstart": ("docs/getting-started/quickstart.md", "demo.token"),
-    "postgres": ("docs/deployment/postgres.md", "postgres.token"),
+    "docs/getting-started/quickstart.md": ("demo.token", "maki volume setup demo --size 8GiB"),
+    "docs/ko/quickstart.md": ("demo.token", "maki volume setup demo --size 8GiB"),
+    "docs/getting-started/first-volume.md":
+        ("demo.token", "maki key generate /etc/maki/secrets/demo.token"),
+    "docs/deployment/postgres.md":
+        ("postgres.token", "maki key generate /etc/maki/secrets/postgres.token"),
 }
 ENTRYPOINTS = {
-    "README.md": ("quickstart", "1-create-the-key"),
-    "examples/postgres-local/README.md": ("postgres", "3-credential"),
+    "README.md": ("docs/getting-started/first-volume.md", None, "maki volume setup demo --size 8GiB"),
+    "examples/postgres-local/README.md": ("docs/deployment/postgres.md", "3-credential",
+                                          "maki key generate"),
 }
+# What a block that makes key bytes itself would hold.
+OWN_KEY_BYTES = r"/dev/u?random|os\.urandom\s*\(|openssl\s+rand|head\s+-c\s*32|\bdd\s+if="
 SYNTHETIC_KEY = bytes(range(32))
 
-# The shell and the documentation's Python are unmodified. This private
-# interpreter shim injects failures at entropy and persistence boundaries.
-INJECTOR = r'''
-import errno
-import os
-import sys
 
-fault = os.environ["MAKI_KEY_TEST_FAULT"]
-real_fsync = os.fsync
-sync_calls = 0
-
-def sync(fd):
-    global sync_calls
-    sync_calls += 1
-    if sync_calls == (2 if fault == "directory-sync" else 1):
-        raise OSError(errno.EIO, "synthetic key sync failure")
-    return real_fsync(fd)
-
-def random_bytes(count):
-    raise OSError(errno.EIO, "synthetic key entropy failure")
-
-if fault == "entropy":
-    os.urandom = random_bytes
-else:
-    os.fsync = sync
-exec(compile(sys.stdin.read(), "documented-key-creation", "exec"))
-'''
+def bash_blocks(text):
+    return re.findall(r"```bash\n(.*?)```", text, re.S)
 
 
 class KeyCreationEntrypoints(unittest.TestCase):
-    def test_readmes_link_to_the_validated_key_creation_procedure(self):
-        for relative, (guide, anchor) in ENTRYPOINTS.items():
+    def test_readmes_name_the_command_and_link_to_its_guide(self):
+        for relative, (guide, anchor, command) in ENTRYPOINTS.items():
             with self.subTest(document=relative):
                 document = ROOT / relative
-                guide_path = ROOT / GUIDES[guide][0]
-                target = Path(os.path.relpath(guide_path, document.parent)).as_posix()
-                links = re.findall(r"\[[^\]]*\]\(([^)]+)\)", document.read_text())
-                self.assertIn(f"{target}#{anchor}", links)
-                headings = re.findall(r"^#+\s+(.+)$", guide_path.read_text(), re.M)
-                anchors = {re.sub(r"[^\w\s-]", "", heading).lower().replace(" ", "-")
-                           for heading in headings}
-                self.assertIn(anchor, anchors, "key creation link must resolve to a section")
+                text = document.read_text(encoding="utf-8")
+                self.assertIn(command, text)
+                target = Path(os.path.relpath(ROOT / guide, document.parent)).as_posix()
+                links = re.findall(r"\[[^\]]*\]\(([^)]+)\)", text)
+                self.assertIn(target if anchor is None else f"{target}#{anchor}", links)
+                if anchor is not None:
+                    headings = re.findall(r"^#+\s+(.+)$", (ROOT / guide).read_text(encoding="utf-8"),
+                                          re.M)
+                    anchors = {re.sub(r"[^\w\s-]", "", heading).lower().replace(" ", "-")
+                               for heading in headings}
+                    self.assertIn(anchor, anchors, "the link must resolve to a section")
 
-    def test_readmes_do_not_duplicate_key_generation_commands(self):
-        for relative in ENTRYPOINTS:
+    def test_no_document_makes_key_bytes_itself(self):
+        for relative in (*ENTRYPOINTS, *GUIDES):
             with self.subTest(document=relative):
                 self.assertNotRegex(
-                    (ROOT / relative).read_text(), r"/dev/u?random|os\.urandom\s*\(",
-                    "README entry points must use the validated key creation procedure",
-                )
+                    (ROOT / relative).read_text(encoding="utf-8"), OWN_KEY_BYTES,
+                    "a key is created with `maki key generate` or `maki volume setup`")
 
 
-@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires POSIX Bash")
-class KeyCreationContract(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="maki-key-contract-")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+class KeyCreationCommand(unittest.TestCase):
+    def test_each_guide_creates_its_key_with_one_maki_command(self):
+        for relative, (filename, command) in GUIDES.items():
+            with self.subTest(guide=relative):
+                blocks = bash_blocks((ROOT / relative).read_text(encoding="utf-8"))
+                lines = [line.strip() for block in blocks for line in block.splitlines()]
+                self.assertEqual(lines.count(command), 1)
+                # No other line that names the key file writes it.
+                for line in lines:
+                    if f"/etc/maki/secrets/{filename}" in line and line != command:
+                        self.assertNotRegex(line, r">|\b(install|cp|mv|tee|dd|ln|cat)\b", line)
 
-    def prepare(self, guide, variant="default"):
-        relative, filename = GUIDES[guide]
-        blocks = re.findall(r"```bash\n(.*?)```", (ROOT / relative).read_text(), re.S)
-        selected = [block for block in blocks
-                    if f"/etc/maki/secrets/{filename}" in block
-                    and ("head -c 32" in block or "os.urandom(32)" in block)]
-        self.assertEqual(len(selected), 1, "one self-contained key creation block")
-        directory = self.root / f"{guide}-{variant}" / "secrets"
-        directory.mkdir(parents=True, mode=0o700)
-        program = selected[0].replace("/etc/maki/secrets", str(directory))
-        if os.geteuid() != 0:
-            program = program.replace("-o root -g root ", "")
-        return directory, directory / filename, program
+    def test_the_commands_are_the_ones_maki_offers(self):
+        usage = (ROOT / "bins/maki/src/main.rs").read_text(encoding="utf-8")
+        self.assertIn("maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]", usage)
+        self.assertIn("maki key generate <key-file> [--bytes 32|64]", usage)
 
-    def run_block(self, program, fault=None):
-        environment = os.environ.copy()
-        if fault:
-            binaries = self.root / "bin"
-            binaries.mkdir(exist_ok=True)
-            interpreter = binaries / "python3"
-            interpreter.write_text(f"#!{sys.executable}\n" + INJECTOR)
-            interpreter.chmod(0o700)
-            environment["PATH"] = str(binaries) + os.pathsep + environment["PATH"]
-            environment["MAKI_KEY_TEST_FAULT"] = fault
-        return subprocess.run(["bash", "-c", program], env=environment,
-                              capture_output=True, text=True, timeout=15)
-
-    def test_first_creation_publishes_one_complete_read_only_key(self):
-        for guide in GUIDES:
-            with self.subTest(guide=guide):
-                directory, key, program = self.prepare(guide)
-                result = self.run_block(program)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(len(key.read_bytes()), 32)
-                self.assertEqual(key.stat().st_mode & 0o777, 0o400)
-                self.assertEqual(key.stat().st_nlink, 1)
-                self.assertEqual(set(directory.iterdir()), {key})
-
-    def test_existing_writable_and_read_only_keys_are_preserved(self):
-        for guide in GUIDES:
-            for mode in [0o600, 0o400]:
-                with self.subTest(guide=guide, mode=oct(mode)):
-                    directory, key, program = self.prepare(guide, str(mode))
-                    key.write_bytes(SYNTHETIC_KEY)
-                    key.chmod(mode)
-                    result = self.run_block(program)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(key.read_bytes(), SYNTHETIC_KEY)
-                    self.assertEqual(key.stat().st_mode & 0o777, mode)
-                    self.assertEqual(set(directory.iterdir()), {key})
-
-    def test_existing_and_dangling_symlinks_are_preserved(self):
-        for guide in GUIDES:
-            for exists in [True, False]:
-                with self.subTest(guide=guide, target_exists=exists):
-                    directory, key, program = self.prepare(guide, str(exists))
-                    target = directory.parent / "existing-key"
-                    if exists:
-                        target.write_bytes(SYNTHETIC_KEY)
-                        target.chmod(0o400)
-                    key.symlink_to(target)
-                    result = self.run_block(program)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertTrue(key.is_symlink())
-                    self.assertEqual(key.readlink(), target)
-                    self.assertEqual(target.exists(), exists)
-                    if exists:
-                        self.assertEqual(target.read_bytes(), SYNTHETIC_KEY)
-                        target.unlink()
-                    self.assertEqual(set(directory.iterdir()), {key})
-                    key.unlink()
-
-    def test_concurrent_creation_has_one_winner(self):
-        for guide in GUIDES:
-            with self.subTest(guide=guide):
-                directory, key, program = self.prepare(guide)
-                with ThreadPoolExecutor(max_workers=4) as executor:
-                    results = list(executor.map(self.run_block, [program] * 4))
-                self.assertEqual(sum(result.returncode == 0 for result in results), 1)
-                self.assertEqual(len(key.read_bytes()), 32)
-                self.assertEqual(key.stat().st_mode & 0o777, 0o400)
-                self.assertEqual(key.stat().st_nlink, 1)
-                self.assertEqual(set(directory.iterdir()), {key})
-
-    def test_entropy_and_file_sync_failures_do_not_publish_a_key(self):
-        for guide in GUIDES:
-            for fault in ["entropy", "file-sync"]:
-                with self.subTest(guide=guide, fault=fault):
-                    directory, key, program = self.prepare(guide, fault)
-                    result = self.run_block(program, fault)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(key.exists())
-                    self.assertEqual(list(directory.iterdir()), [])
-
-    def test_directory_sync_failure_preserves_the_complete_published_key(self):
-        for guide in GUIDES:
-            with self.subTest(guide=guide):
-                directory, key, program = self.prepare(guide)
-                result = self.run_block(program, "directory-sync")
-                self.assertNotEqual(result.returncode, 0)
-                contents = key.read_bytes()
-                self.assertEqual(len(contents), 32)
-                self.assertEqual(key.stat().st_mode & 0o777, 0o400)
-                self.assertEqual(set(directory.iterdir()), {key})
-                retry = self.run_block(program)
-                self.assertNotEqual(retry.returncode, 0)
-                self.assertEqual(key.read_bytes(), contents)
+    def test_the_documented_key_file_is_the_one_the_unit_loads_and_setup_writes(self):
+        unit = (ROOT / "packaging/systemd/maki@.service").read_text(encoding="utf-8")
+        self.assertIn("LoadCredential=crypto-token:/etc/maki/secrets/%i.token", unit)
+        setup = (ROOT / "bins/maki/src/setup.rs").read_text(encoding="utf-8")
+        self.assertIn('secrets: "/etc/maki/secrets".into()', setup)
+        self.assertIn('self.secrets.join(format!("{volume}.token"))', setup)
+        self.assertIn('key = {{ source = \\"credential\\", name = \\"crypto-token\\" }}', setup)
 
 
 class WrappedVolumeCredential(unittest.TestCase):

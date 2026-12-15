@@ -36,7 +36,7 @@ draft_dir=$(mktemp -d) &&
 
 ## 2. 키와 설정 파일 준비하기
 
-기본 서비스 유닛의 `LoadCredential=crypto-token:/etc/maki/secrets/%i.token`에서 `%i`는 인스턴스 이름입니다. `postgres`이면 root가 `/etc/maki/secrets/postgres.token`을 준비합니다. 키는 무작위 32바이트 또는 이를 표현한 64자리 16진수입니다. 새 키 생성에는 기존 파일이 있으면 중단하고 새 파일을 `0400`으로 게시하는 PostgreSQL 절차의 **전체 명령 블록**을 사용하세요. 기존 키가 발견되면 그 키가 어느 볼륨의 것인지 먼저 확인합니다. 키는 backing과 분리해서 백업하세요. [키 생성 절차](../deployment/postgres.md#3-credential)
+기본 서비스 유닛의 `LoadCredential=crypto-token:/etc/maki/secrets/%i.token`에서 `%i`는 인스턴스 이름입니다. `postgres`이면 root가 `/etc/maki/secrets/postgres.token`을 준비합니다. 키는 무작위 32바이트 또는 이를 표현한 64자리 16진수입니다. 새 키는 `maki key generate /etc/maki/secrets/postgres.token`으로 만드세요. 이 명령은 기존 파일이 있으면 중단하고 새 파일을 `0400`으로 게시합니다. 기존 키가 발견되면 그 키가 어느 볼륨의 것인지 먼저 확인합니다. 키는 backing과 분리해서 백업하세요. [키 생성 절차](../deployment/postgres.md#3-credential)
 
 다음은 기본 공유 계정 `maki`를 사용하는 **새 `postgres` 인스턴스**에 초안을 설치하는 예입니다. 앞 단계와 같은 호스트·셸에서 root로 실행하세요. 목적지에 파일이나 심볼릭 링크가 있으면 중단합니다.
 
@@ -62,9 +62,9 @@ draft_dir=$(mktemp -d) &&
 | TOML을 작성한 직후 | 아직 볼륨이 없습니다. `maki check`는 기존 backing을 열기 때문에 빈 디렉터리에서 설정 초안만 검사하는 용도로 사용할 수 없습니다. 시험 생성은 별도의 빈 backing과 새 이름으로 진행하세요. |
 | 새 볼륨 생성 | backing 디렉터리를 준비한 다음 `runuser -u maki -- maki volume create /etc/maki/volumes/postgres.toml`을 실행합니다. 이 명령은 디스크에 형식 메타데이터를 기록합니다. |
 | 생성한 볼륨 검사 | `maki volume inspect /etc/maki/volumes/postgres.toml`에서 볼륨 UUID와 저장된 크기를 기록하세요. `maki check /etc/maki/volumes/postgres.toml`은 설정과 저장된 형식의 일치 여부를 검사합니다. 공급자 접속과 실제 키 검증은 데몬을 기동할 때 이뤄집니다. |
-| LVM·XFS 최초 준비 | 새 장치를 초기화하는 절차가 실제 PV·VG·LV·XFS UUID를 읽고 attach TOML을 생성합니다. 저장소의 `examples/postgres-local/attach.toml`에는 자리표시자가 들어 있으므로 생성된 파일과 비교할 때 사용하세요. `postgres`용 변수와 실행 순서는 [배포 가이드](../deployment/postgres.md#4-storage-layout-and-attach-configuration)에 있습니다. |
+| LVM·XFS 최초 준비 | root로 `maki-attach provision --volume postgres`를 실행합니다. 이 명령이 새 장치에 PV·VG·LV·XFS를 만들고 실제 UUID를 읽어 attach TOML을 생성합니다. 저장소의 `examples/postgres-local/attach.toml`에는 자리표시자가 들어 있으므로 생성된 파일과 비교할 때 사용하세요. 옵션과 실행 순서는 [배포 가이드](../deployment/postgres.md#4-storage-layout-and-attach-configuration)에 있습니다. |
 | 실행 전 계획 확인 | root로 `maki-attach attach --volume postgres --plan`을 실행해 VG/LV와 마운트 경로를 검토합니다. 실제 연결과 마운트는 시작하지 않습니다. |
-| 첫 기동 후 확인 | 구성이 준비되면 `systemctl start maki-workload@postgres.target`을 실행합니다. `maki-attach verify --volume postgres`로 현재 마운트의 신원을 검사하고, `maki status /etc/maki/volumes/postgres.toml`로 데몬 상태를 확인합니다. 첫 attach에서 생긴 `/srv/postgres/.maki-sentinel`의 내용이 볼륨 UUID와 일치하면 attach TOML의 `init_sentinel`을 `false`로 돌려놓습니다. |
+| 첫 기동 후 확인 | 구성이 준비되면 `systemctl start maki-workload@postgres.target`을 실행합니다. `maki-attach verify --volume postgres`로 현재 마운트의 신원을 검사하고, `maki status /etc/maki/volumes/postgres.toml`로 데몬 상태를 확인합니다. 준비 단계에서 만들어진 `/srv/postgres/.maki-sentinel`의 내용이 볼륨 UUID와 일치하는지 확인합니다. |
 
 `volume_uuid`는 Maki 볼륨, `fs_uuid`는 그 위의 XFS, `[lvm_identity]`의 UUID는 PV·VG·LV를 식별합니다. 각 값은 자신이 만든 장치에서 얻어야 합니다. PostgreSQL처럼 자동 기동할 서비스는 해당 인스턴스에 등록하고 매번 시작 직전에 `maki-attach verify`가 성공해야 올라가도록 설정합니다. [attach 예시](../../examples/postgres-local/attach.toml) · [PostgreSQL 유닛 등록](../deployment/postgres.md#5-register-the-postgresql-unit)
 

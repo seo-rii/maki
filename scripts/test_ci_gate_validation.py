@@ -42,7 +42,7 @@ LINT_REQUIREMENTS = ROOT / "scripts" / "lint-requirements.txt"
 FAKE_STEP = 'release build refuses provider = "fake"'
 KERNEL_RUNNER_STEP = "attach lifecycle through the privileged runner"
 QUICKSTART_STEP = "documented quick start on the installed package"
-STOPPED_STEP = "documented quick start stopped once and continued from its record"
+STOPPED_STEP = "documented quick start with the provisioning stopped once and continued"
 TOGETHER_STEP = "several volumes stopping together on the installed package"
 RUNNER = ROOT / "scripts" / "privileged-linux-validation.sh"
 # What the kernel-lifecycle job requires after each quick start and the stop
@@ -823,7 +823,6 @@ elif name == "python3":
         directory = Path(args[-1])
         directory.mkdir(parents=True)
         (directory / "quickstart.sh").write_text("program\n")
-        (directory / "demo.toml").write_text("configuration\n")
     else:
         assert args[:2] == ["-B", "packaging/debian/build-deb.py"], args
         assert "--no-shlibdeps" not in args, args
@@ -1359,7 +1358,7 @@ class SystemdLifecycleJob(unittest.TestCase):
 class KernelLifecycleJob(unittest.TestCase):
     """A whole attachment on the runner's own kernel on every change: the
     privileged runner's lifecycle, then the package built from the commit
-    running the documented install steps, quick start and bootstrap."""
+    running the documented install steps and quick start."""
 
     def setUp(self):
         self.job = jobs().get("kernel-lifecycle")
@@ -1740,7 +1739,7 @@ BOOTED_PROBE_OVERRUN = 60
 
 class BootedHostJobs(unittest.TestCase):
     """A booted Debian 12 and a booted EL9 guest per suite, on every change:
-    the guides' install steps, the quick start and the first-volume bootstrap
+    the guides' install steps and the quick start (volume setup, provisioning)
     with the package from the commit, and the privileged runner's lifecycle
     with that package's binaries; on EL9 with SELinux enforcing. Both guest
     jobs call one workflow, booted-guest.yml, so their steps cannot drift."""

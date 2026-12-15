@@ -21,8 +21,9 @@ use the RPM that `el9-package` builds on each change.
   Ubuntu's kernel. It checks the plugin ABI against EL9's nbdkit header
   and runs the helper, attach and plugin suites with nbdkit 1.38.
 - `el9-guest` boots Rocky Linux 9.9 KVM guests with SELinux enforcing. One
-  runs the repository and installation steps below, then the quick start
-  and first-volume bootstrap on Rocky's kernel. The other runs the
+  runs the repository and installation steps below, then the quick start,
+  with its volume setup and provisioning commands, on Rocky's kernel. The
+  other runs the
   privileged attach lifecycle and workload. The job checks auditd and
   [SELinux denials, domains and labels](#selinux).
 
@@ -212,7 +213,8 @@ LVM uses only the devices listed there, and `pvcreate` and `vgcreate` add the
 PVs they create. Do not add `/dev/nbd*` to it (`lvmdevices --adddev`). Every
 LVM command the helper runs passes `--devices` with the NBD device and
 partitions it verified or recorded, which replaces the devices file for that
-command, and the [provisioning](first-volume.md) commands do the same. Listed
+command, `maki-attach provision` included
+([provisioning](first-volume.md)). Listed
 in the file, a Maki device would also be seen by the host's own LVM commands
 and autoactivation, outside the helper's identity checks. To inspect a volume
 by hand, pass `--devices /dev/nbdN` as well, for example
@@ -290,8 +292,8 @@ files, processes or `/dev/nbd*` with the policy version
 
 - Follow the [quick start](quickstart.md) to create a key and volume, attach
   the filesystem and read a file back after a restart.
-- [Provisioning the first volume](first-volume.md): the LVM and XFS bootstrap
-  in detail.
+- [Provisioning the first volume](first-volume.md): what `maki volume setup`
+  and `maki-attach provision` do, in detail.
 - [Operations](../operations.md): the full lifecycle reference.
 
 ## Upgrading and removal

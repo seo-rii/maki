@@ -8,12 +8,12 @@ start):
 
     sudo python3 -B scripts/stop-together-validation.py [--volumes 3] [--hold 10] DIRECTORY
 
-Each volume `stopN` is provisioned with the quick start's blocks and the
-first-volume bootstrap, their `demo` replaced by its name, as an operator
-edits the variables for another volume: the key, the configuration (written
-to DIRECTORY), the creation and the bootstrap, which uses /dev/nbd8 (its
-`dev` edited too) for one volume after the other. The quick start's start block then starts each
-volume's target, whose attach takes the lowest free device. With every
+Each volume `stopN` is set up with the quick start's own blocks, their
+`demo` replaced by its name, as an operator runs them for another volume:
+`maki volume setup` and `maki-attach provision`, which takes the lowest free
+device for one volume after the other and releases it again. The quick
+start's start block then starts each volume's target, whose attach takes
+the lowest free device. With every
 target started, scripts/privileged_validation_opener.py holds each volume's
 device open, and keeps it `--hold` seconds after its disconnect; one
 `systemctl stop` then stops every target. Each attach unit's stop runs
@@ -53,11 +53,7 @@ HERE = Path(__file__).resolve().parent
 OPENER = HERE / "privileged_validation_opener.py"
 STATE = Path("/run/maki-attach")
 SYSFS = Path("/sys/block")
-PROVISION = ("1. Create the key", "2. Write the volume configuration", "3. Create the volume")
-# The device the bootstraps use, one after the other: not the quick start's
-# /dev/nbd0, which an earlier run on the host may have left attached.
-PROVISIONING_DEVICE = "/dev/nbd8"
-START = "6. Start the lifecycle and write data"
+START = "4. Start the lifecycle and write data"
 BLOCK_TIMEOUT = 600
 # Above every unit's TimeoutStopSec=120.
 STOP_TIMEOUT = 600
@@ -96,37 +92,29 @@ def names(count):
 
 
 def documented(heading):
-    """(label, block) of each block of the quick start's step `heading`
-    (the bootstrap for its step 4)."""
-    prefix = f"{QUICKSTART.QUICKSTART.name}, {heading}"
-    found = [(label, block) for label, block in QUICKSTART.steps()
-             if label == prefix or label.startswith(prefix + ",") or label.startswith(prefix + ":")]
+    """(label, block) of each block of the quick start's step `heading`."""
+    prefix = f"{QUICKSTART.QUICKSTART.name}, {heading},"
+    found = [(label, block) for label, block in QUICKSTART.steps() if label.startswith(prefix)]
     if not found:
         raise ValueError(f"the quick start has no step {heading!r}")
     return found
 
 
 def provision_blocks(name):
-    """The blocks that provision the volume `name`: the quick start's key,
-    configuration and creation blocks and the bootstrap, `demo` replaced,
-    and the bootstrap's device /dev/nbd0 by PROVISIONING_DEVICE."""
+    """The blocks that set up the volume `name`: the quick start's creation
+    and provisioning steps, `demo` replaced."""
     found = [(label, block.replace("demo", name))
-             for heading in (*PROVISION, QUICKSTART.PROVISION_STEP)
+             for heading in (QUICKSTART.CREATION_STEP, QUICKSTART.PROVISION_STEP)
              for label, block in documented(heading)]
-    label, block = found[-1]
-    if block.count("\ndev=/dev/nbd0\n") != 1:
-        raise ValueError("the bootstrap no longer provisions on dev=/dev/nbd0")
-    found[-1] = (label, block.replace("\ndev=/dev/nbd0\n", f"\ndev={PROVISIONING_DEVICE}\n"))
+    # The volume the provisioning block names is the one asked for.
+    if QUICKSTART.provisioned_volume(found[-1][1]) != name:
+        raise ValueError(f"the quick start's provisioning block does not provision {name}")
     return found
 
 
 def start_block(name):
     [(label, block)] = documented(START)
     return label, block.replace("demo", name)
-
-
-def configuration(name):
-    return QUICKSTART.configuration().replace("demo", name)
 
 
 def announce(message):
@@ -449,12 +437,12 @@ def main(argv=None):
     volumes = names(args.volumes)
     for name in volumes:
         for path in (STATE / f"{name}.nbd", Path(f"/etc/maki/volumes/{name}.toml"),
+                     Path(f"/etc/maki/secrets/{name}.token"), Path(f"/etc/maki/attach/{name}.toml"),
                      Path(f"/var/lib/maki/{name}"), Path(f"/srv/{name}")):
             if path.exists() or path.is_symlink():
                 parser.error(f"{path} exists: the volumes {', '.join(volumes)} must be new")
     args.directory.mkdir(parents=True, exist_ok=True)
     for name in volumes:
-        (args.directory / f"{name}.toml").write_text(configuration(name), encoding="utf-8")
         for label, block in provision_blocks(name):
             run_block(name, label, block, args.directory, subprocess.run)
     for name in volumes:

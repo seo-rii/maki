@@ -226,6 +226,7 @@ verify mount identity
 grow LVM
 run xfs_growfs
 disconnect the kernel NBD device
+provision a new volume once: its LVM layout, XFS, sentinel and attach configuration
 ```
 
 The helper MUST NOT handle:
@@ -372,11 +373,31 @@ The helper MUST:
   nothing changed.
 
 Provisioning a new volume connects its export once outside any attachment
-(`maki-attach nbd-connect`, then `nbd-disconnect`), with the same handshake and
-request. Such a connection MUST NOT use an identifier of the form attach records
-use (`maki-` and a UUID), MUST NOT take a device that shows a connection or that
-a trusted record names, and its disconnect MUST touch only a device connected
-under its own identifier.
+(`maki-attach provision`, which creates the LVM layout and the filesystem; or
+`maki-attach nbd-connect`, then `nbd-disconnect`, for maintenance by hand), with
+the same handshake and request. Such a connection MUST NOT use an identifier of
+the form attach records use (`maki-` and a UUID), MUST NOT take a device that
+shows a connection or that a trusted record names, and its disconnect MUST touch
+only a device connected under its own identifier.
+
+`maki-attach provision` runs under the attach lock and MUST refuse, before it
+changes the host, a volume that has an attach configuration, a trusted record
+or a provisioning record it cannot continue from, a device, volume group,
+logical volume path or mount point that is in use, a mount point below a
+directory that is not root's alone, and a volume whose daemon unit is running
+(the run starts the daemon and stops it at its end). It MUST publish its record
+(`/etc/maki/attach/<volume>.provision`) before its first change and save each
+identity ahead of the step that needs it; MUST NOT write to an export that
+holds a signature, or whose volume group cannot hold the logical volume, or
+whose logical volume would be smaller than the smallest XFS filesystem
+(300 MiB); MUST create the filesystem only on the mapping of its own
+volume group and logical volume on its own device; and on every ending MUST
+release only what the record or the kernel shows to be its own. A run that
+cannot release keeps its record, and the same command continues from it
+without creating anything again. The attach configuration it writes pins the
+volume, volume group, logical volume, physical volume and filesystem
+identities and leaves `init_sentinel` off, since the run plants the sentinel
+itself.
 
 When anything holds `/dev/nbdN` open at the disconnect (a probe of an earlier
 event, a monitoring tool, multipathd, an operator's `blkid`), the kernel
@@ -472,6 +493,8 @@ for privilege, deadline and lifecycle limits.
 Administrative CLI:
 
 ```text
+maki volume setup
+maki key generate
 maki volume create
 maki volume inspect
 maki volume witness
@@ -503,6 +526,16 @@ the requests in progress, then flushes and checkpoints. `maki attach`,
 `maki-attach` command to run (the same verb and arguments) on standard error
 and exits with status 3. The operation runs only when the operator runs that
 privileged helper (§6).
+
+`maki volume setup` and `maki key generate` need Linux and use no control
+socket. `setup`, run as root, prepares a new volume whose key is on the
+host: the backing root for the daemon user, the volume configuration, a new
+key file readable by root alone, and the volume, which it creates as the
+daemon user. `key generate` creates one key file of 32 or 64 random bytes.
+Both MUST publish a file only whole and only under a name that did not
+exist: a key or a configuration is never replaced, and the key is never
+printed (§9). The first LVM layout and filesystem on the new volume's export
+are the helper's (`maki-attach provision`, §6).
 
 The `maki volume` commands after `inspect` administer a backing protected by
 a remote witness (§21) and, except `witness`, need Linux. They do not use the
@@ -3322,13 +3355,14 @@ real DB/XFS, weekly and release qualification require separate runners and
 recorded results; a green push or nightly run does not certify those targets.
 Every change also drives whole attachments through a disposable runner VM's
 kernel NBD, device-mapper, LVM, XFS and systemd (the privileged validation
-runner, then the documented installation, quick start and first-volume
-bootstrap on the built package); that is one Ubuntu host and the local
+runner, then the documented installation and quick start, with its volume
+setup and provisioning commands, on the built package); that is one Ubuntu
+host and the local
 provider, not the qualification of a target platform. It also boots cloud
 images of Debian 12 and of Rocky Linux 9, the latter with SELinux enforcing,
 as KVM guests on runner VMs and runs in each, on the guest's kernel, the
-installation guide's host steps, the quick start and the first-volume
-bootstrap with the package built from the commit for that distribution, and
+installation guide's host steps and the quick start with the package built
+from the commit for that distribution, and
 the privileged runner's lifecycle with that package's binaries. Those are
 virtual machines on GitHub's hardware, not bare-metal hosts, and Rocky Linux
 is a rebuild of RHEL, not RHEL; they qualify no target platform either.

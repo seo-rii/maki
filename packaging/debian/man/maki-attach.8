@@ -2,6 +2,27 @@
 .SH NAME
 maki-attach \- manage the NBD, LVM and XFS attachment for a Maki volume
 .SH SYNOPSIS
+.B maki-attach provision
+.B \-\-volume
+.I name
+.RB [ \-\-uuid
+.IR volume-uuid ]
+.RB [ \-\-size-bytes
+.IR bytes ]
+.RB [ \-\-nbd-device
+.IR device ]
+.RB [ \-\-vg
+.IR vg ]
+.RB [ \-\-lv
+.IR lv ]
+.RB [ \-\-mountpoint
+.IR dir ]
+.RB [ \-\-socket
+.IR path ]
+.RB [ \-\-block-size
+.IR bytes ]
+.RB [ \-\-plan ]
+.br
 .B maki-attach attach
 .B \-\-volume
 .I name
@@ -61,6 +82,35 @@ maki-attach \- manage the NBD, LVM and XFS attachment for a Maki volume
 .br
 .BR "maki-attach \-\-help" " | " \-\-version
 .SH DESCRIPTION
+.B provision
+prepares a new volume once, before its first attach: it starts
+.BR maki@name.service ,
+connects the export, requires the device to carry no signature, creates the
+physical volume, the volume group (with LVM's autoactivation off) and the
+logical volume, makes the XFS filesystem, plants the volume sentinel,
+releases everything again and writes
+.IR /etc/maki/attach/name.toml .
+It refuses a volume that already has that file, an attachment record or a
+device, volume group or mount point in use, a mount point below a directory
+that is not root's alone, and a volume whose
+.B maki@name.service
+is running, before it changes anything. Once the export is connected and
+before it writes to it, it stops when the logical volume does not fit in the
+volume group (the export less 1 MiB, in whole 4 MiB extents) or would hold
+less than 300 MiB, the smallest XFS filesystem
+.BR mkfs.xfs (8)
+makes. It holds the attach lock for the whole run, so every other volume's
+attach, detach, cleanup and grow waits until it ends.
+From its first change on it keeps a record,
+.IR /etc/maki/attach/name.provision ,
+of what it created. A run that fails either releases what it holds and
+removes the record, and then says whether the volume must be created again
+before the next run, or keeps the record and says what still holds the
+device; the same command then continues from the record and creates nothing
+a second time. Without
+.BR \-\-size-bytes ,
+the logical volume takes the whole volume group.
+.PP
 .B attach
 connects the NBD device and mounts the configured filesystem.
 .B verify
@@ -124,10 +174,11 @@ then shows.
 .B nbd-connect
 and
 .B nbd-disconnect
-connect a new volume's export outside any attachment, to provision its LVM
-and XFS layout. They take no lock: run them while holding the attach lock
-.IR /run/maki-attach/attach.lock ,
-as the provisioning guide does.
+connect a new volume's export outside any attachment, for a layout made by
+hand;
+.B provision
+needs neither. They take no lock: run them while holding the attach lock
+.IR /run/maki-attach/attach.lock .
 .B nbd-connect
 refuses a device that shows a connection or that an attachment record names,
 and an identifier of the form attachment records use
@@ -168,16 +219,24 @@ Print the planned steps. Execution requires Linux and the volume identity.
 .TP
 .BI \-\-size-bytes " bytes"
 Required by
-.B grow
+.BR grow ,
+accepted by
+.B provision
 and refused by the other actions: the absolute minimum size of the logical
-volume, in plain decimal digits and a multiple of 512.
+volume for
+.BR grow ,
+its size for
+.BR provision ,
+in plain decimal digits and a multiple of 512.
 .TP
 .B \-\-init-sentinel
 Accepted by
 .B attach
 only: create the volume sentinel on the mounted filesystem, as the setting
 .B init_sentinel = true
-does. The option cannot turn that setting off.
+does. The option cannot turn that setting off. A volume that
+.B provision
+prepared has its sentinel already and needs neither.
 .TP
 .BI \-\-identifier " id"
 Required by
@@ -188,7 +247,7 @@ characters, such as
 .TP
 .BI \-\-block-size " bytes"
 Accepted by
-.B nbd-connect
+.BR nbd-connect " and " provision
 only: the device's logical block size, a power of two from 512 up to the
 kernel's page size (4096 on x86_64); 4096 by default.
 .SS Overrides

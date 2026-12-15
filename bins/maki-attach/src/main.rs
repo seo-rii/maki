@@ -1,5 +1,9 @@
 //! `maki-attach` — the privileged one-shot helper (SPEC §6).
 //!
+//! A new volume is provisioned once (`provision`): the helper creates its
+//! LVM layout and XFS filesystem and writes the attach configuration that
+//! every later verb reads.
+//!
 //! Attach parameters come from the root-owned configuration
 //! `/etc/maki/attach/<volume>.toml` (review M-016), optionally overridden
 //! on the command line; every value is hygiene-checked before it reaches a
@@ -31,6 +35,10 @@ mod output;
 use output::{diagnostic, print_stdout};
 
 const USAGE: &str = "usage:
+  maki-attach provision --volume <v> [--uuid <volume-uuid>] [--size-bytes <n>]
+                     [--nbd-device /dev/nbdN] [--vg <vg>] [--lv <lv>] [--mountpoint <dir>]
+                     [--socket <path>] [--block-size <n>] [--plan]
+                     (once, for a new volume: its LVM layout, XFS and attach configuration)
   maki-attach attach --volume <v> [--config <attach.toml>] [--nbd-device /dev/nbdN]
                      [--vg <vg>] [--lv <lv>] [--mountpoint <dir>] [--socket <path>]
                      [--uuid <volume-uuid>] [--fs-uuid <xfs-uuid>] [--init-sentinel] [--plan]
@@ -41,7 +49,7 @@ const USAGE: &str = "usage:
   maki-attach verify --volume <v> [--config <attach.toml>] [--plan]
   maki-attach grow   --volume <v> --size-bytes <n> [...]
   maki-attach nbd-connect --nbd-device /dev/nbdN --socket <path> --identifier <id>
-                     [--block-size <n>] [--plan] (provisioning: outside any attachment)
+                     [--block-size <n>] [--plan] (a connection outside any attachment)
   maki-attach nbd-disconnect --nbd-device /dev/nbdN --identifier <id> [--plan]
   maki-attach --help | --version
 
@@ -84,8 +92,22 @@ struct VolumeCommand<'a> {
 #[derive(Default)]
 struct PlanOptions {
     overrides: AttachOverrides,
+    /// `--size-bytes`: the target of a grow, the logical volume's size for
+    /// provisioning.
     target_bytes: Option<u64>,
+    /// `--block-size` of `provision`.
+    block_size: Option<u32>,
     plan_only: bool,
+}
+
+/// A device block size: plain decimal digits only, as `--size-bytes` takes
+/// them. Whether the kernel accepts the size is checked with the request.
+fn block_size(value: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| format!("--block-size {value:?} is not a block size"))
 }
 
 /// Parse the complete command before reading configuration or printing a
@@ -99,7 +121,14 @@ fn parse_arguments(args: &[OsString]) -> Result<VolumeCommand<'_>, String> {
         .ok_or("command must be valid UTF-8")?;
     if !matches!(
         verb,
-        "attach" | "detach" | "recover" | "cleanup" | "grow" | "verify" | "recover-failed-start"
+        "provision"
+            | "attach"
+            | "detach"
+            | "recover"
+            | "cleanup"
+            | "grow"
+            | "verify"
+            | "recover-failed-start"
     ) {
         return Err(format!("unknown command {verb:?}"));
     }
@@ -133,7 +162,7 @@ fn parse_arguments(args: &[OsString]) -> Result<VolumeCommand<'_>, String> {
                 // The name selects the configuration, attachment state and
                 // units. Refuse malformed names before reading any of them.
                 let value = text()?;
-                if matches!(verb, "attach" | "verify") {
+                if matches!(verb, "provision" | "attach" | "verify") {
                     config::check_volume_name(value)
                 } else {
                     config::check_instance_name(value)
@@ -141,7 +170,9 @@ fn parse_arguments(args: &[OsString]) -> Result<VolumeCommand<'_>, String> {
                 .map_err(|error| error.to_string())?;
                 volume = Some(value);
             }
-            "--config" if verb != "recover-failed-start" => {
+            // Provisioning writes the volume's own configuration,
+            // /etc/maki/attach/<volume>.toml, and reads none.
+            "--config" if !matches!(verb, "recover-failed-start" | "provision") => {
                 // Only syntax is checked through this display view. The filesystem
                 // receives the original OS pathname, including non-Unicode bytes.
                 let value = next_value()?;
@@ -156,7 +187,10 @@ fn parse_arguments(args: &[OsString]) -> Result<VolumeCommand<'_>, String> {
             }
             // Validate syntax before reading configuration. LVM alignment
             // and the export limit are checked when planning the growth.
-            "--size-bytes" if verb == "grow" => plan.target_bytes = Some(size_bytes(text()?)?),
+            "--size-bytes" if matches!(verb, "grow" | "provision") => {
+                plan.target_bytes = Some(size_bytes(text()?)?)
+            }
+            "--block-size" if verb == "provision" => plan.block_size = Some(block_size(text()?)?),
             // The former relative option is refused with its reason: a retry
             // after a partial failure could not tell whether its increase
             // had already been applied.
@@ -256,14 +290,7 @@ fn raw_connection(args: &[OsString], connect: bool) -> Result<RawConnection, Ref
     }
     let block_size = match values.remove("--block-size") {
         None => 4096,
-        // Plain decimal digits only, as --size-bytes takes them.
-        Some(text) => text
-            .parse::<u32>()
-            .ok()
-            .filter(|_| text.bytes().all(|byte| byte.is_ascii_digit()))
-            .ok_or_else(|| {
-                Refusal::Invalid(format!("--block-size {text:?} is not a block size"))
-            })?,
+        Some(text) => block_size(&text).map_err(Refusal::Invalid)?,
     };
     config::check_device_block_size("--block-size", block_size)
         .map_err(|error| Refusal::Invalid(format!("block size: {error}")))?;
@@ -439,6 +466,7 @@ fn verb_plan(
         overrides,
         target_bytes,
         plan_only,
+        block_size: _,
     } = options;
     let require_uuid = verb == "attach" && !plan_only;
     let request = if verb == "attach" {
@@ -483,6 +511,75 @@ fn verb_plan(
         _ => return Err(Refusal::Usage(format!("unknown command {verb:?}"))),
     };
     Ok((request, plan))
+}
+
+/// `provision`: the first provisioning of a new volume. The request is the
+/// volume's attach defaults with the command's options, checked like an
+/// attach request's; the plan is printed before anything runs.
+fn provision(volume: &str, options: PlanOptions) -> ExitCode {
+    use maki_privileged::provision::ProvisionRequest;
+
+    let PlanOptions {
+        mut overrides,
+        target_bytes,
+        block_size,
+        plan_only,
+    } = options;
+    let volume_uuid = overrides.volume_uuid.take();
+    let defaults = AttachConfig {
+        device_block_size: block_size,
+        ..AttachConfig::default()
+    };
+    let request = defaults
+        .into_request(volume, overrides, false)
+        .map_err(|error| error.to_string())
+        .and_then(|attach| ProvisionRequest::new(&attach, volume_uuid, target_bytes));
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            diagnostic!("error: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let plan = maki_privileged::provision::plan(&request);
+    if plan_only {
+        return match print_plan(&plan) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                diagnostic!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // An audit copy of what follows, as for the other verbs: whether it
+    // could be written does not decide whether the volume is provisioned.
+    if let Err(error) = print_stdout(&plan) {
+        diagnostic!("warning: writing the plan failed: {error}; continuing with provision");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match maki_privileged::exec::provision::provision(&request) {
+            Ok(done) => {
+                if let Err(error) = print_stdout(&done.summary()) {
+                    diagnostic!(
+                        "warning: volume {volume} was provisioned ({}), but writing the summary \
+                         failed: {error}",
+                        done.attach_config
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                diagnostic!("error: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        diagnostic!("provisioning requires Linux; plan printed above (--plan)");
+        ExitCode::from(3)
+    }
 }
 
 fn main() -> ExitCode {
@@ -533,6 +630,9 @@ fn main() -> ExitCode {
     };
     let plan_only = options.plan_only;
 
+    if verb == "provision" {
+        return provision(volume, options);
+    }
     if verb == "recover-failed-start" {
         // Without Linux there is no systemd to run the hook and nothing it
         // could schedule: like every other action, it executes only on Linux.

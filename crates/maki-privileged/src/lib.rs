@@ -8,6 +8,8 @@
 //! - [`config`]: the root-owned attach configuration and argument hygiene;
 //! - [`probe`]: pure parsers for mountinfo and sysfs device names;
 //! - [`verify`]: the secure-mount verifier;
+//! - [`provision`]: the record, plan and commands of a new volume's first
+//!   provisioning (its Linux executor is `exec::provision`);
 //! - `exec` (Linux): command execution, observation, allocation, rollback;
 //! - `nbd_kernel` (Linux): the NBD handshake with the volume daemon and the
 //!   generic netlink requests that connect and disconnect the kernel device;
@@ -27,6 +29,7 @@ pub mod config;
 pub mod logging;
 pub mod plan;
 pub mod probe;
+pub mod provision;
 pub mod verify;
 
 #[cfg(target_os = "linux")]

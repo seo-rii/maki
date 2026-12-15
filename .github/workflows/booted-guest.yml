@@ -4,9 +4,9 @@
 # cloud image, pinned by name and digest, booted under QEMU with KVM on the
 # runner and set up by cloud-init (scripts/booted-host-validation.py). It is
 # a KVM virtual machine on GitHub's hardware, not a bare-metal host. Each
-# suite gets a fresh guest. guides: the guide's install steps, the quick
-# start and the first-volume bootstrap, written by documented_quickstart.py,
-# run as root with the package. runner: the privileged runner's lifecycle
+# suite gets a fresh guest. guides: the guide's install steps and the quick
+# start (maki volume setup, maki-attach provision), written by
+# documented_quickstart.py, run as root with the package. runner: the privileged runner's lifecycle
 # (--kill-daemon) on /dev/nbd15, with the binaries taken from that package.
 # Every step of the guest runs scripts/booted-host-guest.py under a time
 # limit. On EL9 the SELinux record follows either suite: getenforce, every

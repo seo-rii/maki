@@ -15,8 +15,9 @@ and what it found, and keeps it below /var/tmp/maki-ci/results.
 - prepare: stops the package manager's timers, which could hold its lock
   while a guide's step runs, and refreshes the package lists (apt) or the
   metadata (dnf), as on a maintained host. Nothing is installed.
-- guides: runs quickstart.sh (the guide's install steps, the quick start and
-  the first-volume bootstrap) from /var/tmp/maki-ci/quickstart as root,
+- guides: runs quickstart.sh (the guide's install steps and the quick start,
+  whose volume `maki volume setup` creates and `maki-attach provision`
+  provisions) from /var/tmp/maki-ci/quickstart as root,
   keeps its output in quickstart.log, and then requires that no attach
   record, mount, active unit or NBD connection of the volume remains.
 - runner: installs what the privileged runner needs that the guest lacks,
@@ -344,7 +345,7 @@ def guides(guest):
     require_guest(guest)
     RESULTS.mkdir(parents=True, exist_ok=True)
     package = QUICKSTART / PACKAGES[guest]
-    for needed in (QUICKSTART / "quickstart.sh", QUICKSTART / "demo.toml", package):
+    for needed in (QUICKSTART / "quickstart.sh", package):
         if not needed.is_file():
             raise SystemExit(f"{needed} is missing from the payload")
     sampler = Sampler(RESULTS / "contexts.jsonl")

@@ -1,10 +1,9 @@
 # Root-owned attach configuration for the `postgres` volume: a reference.
 #
-# The bootstrap in docs/getting-started/first-volume.md, run with its
-# variables set for `postgres` (docs/deployment/postgres.md, step 4), writes
-# /etc/maki/attach/postgres.toml (root:root 0600) with the identities it
-# observed and refuses to run when that file exists. Do not install this file
-# before it or over it; compare the generated file with it.
+# `maki-attach provision --volume postgres` (docs/deployment/postgres.md,
+# step 4) writes /etc/maki/attach/postgres.toml (root:root 0600) with the
+# identities it observed and refuses to run when that file exists. Do not
+# install this file before it or over it; compare the generated file with it.
 # The helper never receives crypto credentials; this file contains no secrets.
 
 # `maki volume inspect /etc/maki/volumes/postgres.toml` → uuid:
@@ -23,8 +22,8 @@ mountpoint = "/srv/postgres"
 # Production profile: pin the XFS UUID (`blkid` on the data LV).
 fs_uuid = "<xfs-uuid>"
 
-# true for the very first attach only (creates <mountpoint>/.maki-sentinel),
-# then set it back to false.
+# false: `maki-attach provision` wrote <mountpoint>/.maki-sentinel when it
+# created the filesystem, and no attach is asked to create one.
 init_sentinel = false
 
 # Production profile: the complete PV set, the VG and the data LV, taken from

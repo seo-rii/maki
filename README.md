@@ -77,17 +77,15 @@ It creates a local-key volume and reads back a file after a full systemd
 stop and start. The helper connects the kernel device itself, so neither
 host needs an NBD client package.
 
-First run the complete [key-creation procedure](docs/getting-started/quickstart.md#1-create-the-key)
-and continue only if it succeeds. It refuses to replace an existing file or
-symlink; preserve an existing key instead of deleting it to retry. The
-remaining steps, in outline:
+Two commands set a volume up, as root. Neither replaces anything that
+exists: preserve an existing key instead of deleting it to retry
+([what each does](docs/getting-started/first-volume.md)).
 
 ```bash
-install -m 0640 -o root -g maki demo.toml /etc/maki/volumes/demo.toml
-install -d -o maki -g maki -m 0700 /var/lib/maki/demo
-runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml
-# one-time: pvcreate / vgcreate / lvcreate / mkfs.xfs on the export,
-# then pin the UUIDs in /etc/maki/attach/demo.toml  (docs/getting-started/first-volume.md)
+# Key, configuration, backing directory and volume.
+maki volume setup demo --size 8GiB
+# One time: LVM and XFS on the export, UUIDs pinned in /etc/maki/attach/demo.toml.
+maki-attach provision --volume demo
 systemctl start maki-workload@demo.target
 maki-attach verify --volume demo && echo hello > /srv/demo/hello.txt
 # Keep I/O admission open for filesystem unmount; daemon unload drains afterward.

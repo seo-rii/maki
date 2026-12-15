@@ -676,6 +676,30 @@ comparisons.
 
 ### Added
 
+- **Set a new volume up with two commands.** `maki volume setup <name>
+  --size <size>`, run as root, creates the backing directory, the volume
+  configuration, a local key and the volume; `maki-attach provision --volume
+  <name>` then creates the LVM layout and the XFS filesystem on the export,
+  plants the sentinel and writes the attach configuration with every identity
+  pinned. They replace the shell and Python blocks of the quick start and the
+  provisioning guide. Neither replaces anything that exists, a key least of
+  all; a new filesystem mounted at `/var/lib/maki/<name>` beforehand keeps
+  the volume on a partition of its own; a provisioning run that stops says
+  whether the volume must be created again, and one that cannot release the
+  device is continued by the same command. Provisioning refuses, before it
+  changes anything, a volume whose `maki@<name>.service` is running and a
+  mountpoint below a directory that is not root's alone, and stops before
+  its first write when the logical volume does not fit the export or would
+  hold less than 300 MiB, the smallest XFS filesystem (an export of 301 MiB
+  without `--size-bytes`). It holds the attach lock for its whole run, so
+  other volumes' attach, detach and cleanup wait for it. `maki key generate <key-file>` creates a key for a configuration
+  written by hand. A volume provisioned this way starts with `init_sentinel =
+  false`, so the first start needs no edit afterwards. A bootstrap record of
+  the earlier procedure (`/etc/maki/attach/<name>.bootstrap`) is refused, not
+  continued: identify what that run left by hand, as the provisioning guide
+  says. [Quick start](docs/getting-started/quickstart.md) ·
+  [Provisioning](docs/getting-started/first-volume.md) · [#946](https://github.com/seo-rii/maki/pull/946)
+
 *First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
 
 - The deep check detects pending discards that would need a missing shard
@@ -2287,7 +2311,7 @@ observable behaviour:
   descriptor 9, which the LVM commands it runs inherit, so they no longer
   print `File descriptor 9 (/run/maki-attach/attach.lock) leaked on …
   invocation` each; what the block runs and records is unchanged ([first
-  volume](docs/getting-started/first-volume.md#1-provision-and-record-the-layout)).
+  volume](docs/getting-started/first-volume.md#2-provision-the-layout)).
   The records change corrects the operations guide on where a writable open
   of a pair whose witness directory cannot be written, beside a backing root
   that can, fails (it creates a missing `rollback.lock` before it fails at the
@@ -2306,7 +2330,7 @@ observable behaviour:
   filesystem was recorded, releases the export, removes the record and fails.
   While a record exists, keep it, leave the daemon as it is and run nothing
   else on the device or the VG ([recovering from a failed
-  bootstrap](docs/getting-started/first-volume.md#recovering-from-a-failed-bootstrap)).
+  bootstrap](docs/getting-started/first-volume.md#recovering-from-a-failed-provisioning)).
   The records change says on the status page that only Linux checks a backing
   root it may not write read-only. When this entry was written, no release
   candidate had been tagged since `v0.1.0-rc.1`, which predates this round,

@@ -51,32 +51,22 @@ class DocumentedVolumes(unittest.TestCase):
     def test_a_volume_is_provisioned_and_started_with_the_documented_blocks(self):
         provision = self.driver.provision_blocks("stop2")
         labels = [label for label, _ in provision]
-        self.assertEqual([label.split(", ", 1)[1].split(",")[0].split(":")[0] for label in labels],
-                         ["1. Create the key", "2. Write the volume configuration",
-                          "3. Create the volume", self.quickstart.PROVISION_STEP])
+        self.assertEqual([label.split(", ", 1)[1] for label in labels],
+                         ["1. Create the volume, block 1", "1. Create the volume, block 2",
+                          "2. Provision LVM and XFS on the export, block 1"])
         for label, block in provision + [self.driver.start_block("stop2")]:
             with self.subTest(label=label):
-                expected = self.steps[label].replace("demo", "stop2")
-                if label == provision[-1][0]:
-                    expected = expected.replace("\ndev=/dev/nbd0\n", "\ndev=/dev/nbd8\n")
-                self.assertEqual(block, expected)
+                self.assertEqual(block, self.steps[label].replace("demo", "stop2"))
                 self.assertNotIn("demo", block)
                 self.assertIn("stop2", block)
         self.assertTrue(self.driver.start_block("stop2")[0].startswith(
-            "quickstart.md, 6. Start the lifecycle and write data"))
-        bootstrap = provision[-1][1]
-        self.assertEqual(self.quickstart.bootstrap_values(bootstrap),
-                         {"volume": "stop2", "dev": "/dev/nbd8",
-                          "record": "/etc/maki/attach/stop2.bootstrap"})
-        for line in ("vg=vg_maki_stop2", "mountpoint=/srv/stop2",
-                     "attach_config=/etc/maki/attach/stop2.toml"):
-            self.assertIn("\n" + line + "\n", bootstrap)
-        configuration = self.driver.configuration("stop2")
-        for line in ('name = "stop2"', 'root = "/var/lib/maki/stop2"',
-                     'socket = "/run/maki/stop2/nbd.sock"',
-                     'socket = "/run/maki-control/stop2/control.sock"'):
-            self.assertIn("\n" + line + "\n", configuration)
-        self.assertNotIn("demo", configuration)
+            "quickstart.md, 4. Start the lifecycle and write data"))
+        # The two commands, for this volume: the helper's defaults then give
+        # it a VG, a mountpoint and an attach configuration of its own, and
+        # the lowest free device, so no block names a device.
+        self.assertEqual(provision[0][1], "maki volume setup stop2 --size 8GiB\n")
+        self.assertEqual(provision[-1][1], "maki-attach provision --volume stop2\n")
+        self.assertNotIn("/dev/nbd", "".join(block for _, block in provision))
 
     def test_the_volumes_are_named_and_counted_within_bounds(self):
         self.assertEqual(self.driver.names(3), ["stop1", "stop2", "stop3"])

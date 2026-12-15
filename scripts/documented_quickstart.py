@@ -1,29 +1,32 @@
-"""Write the documented installation, quick start and first-volume bootstrap
-as one Bash program, as an operator pastes them in order into one root shell.
+"""Write the documented installation and quick start as one Bash program, as
+an operator pastes them in order into one root shell.
 
 The steps are the guides' own blocks, read the way the documentation tests
-read them (each ```bash fence; the bootstrap is the first-volume guide's block
-in its section 1): the Debian guide's "Install the Maki package" section, then
-the quick start, whose step 4 is the bootstrap. The quick start's ```toml
-block is the volume configuration that its step 2 installs from `demo.toml`.
-With `--installation rhel` the RHEL 9 guide's "Repositories" and "Install the
+read them (each ```bash fence): the Debian guide's "Install the Maki
+package" section, then every step of the quick start, whose first two
+blocks are `maki volume setup` and `maki-attach provision`. With
+`--installation rhel` the RHEL 9 guide's "Repositories" and "Install the
 Maki package" sections come first instead; that guide sends its reader on to
 the same quick start.
 
     python3 -B scripts/documented_quickstart.py [--installation rhel] [--stop-once COMMAND] DIRECTORY
 
-writes DIRECTORY/demo.toml and DIRECTORY/quickstart.sh. Run the program as
-root in DIRECTORY, beside the package as `maki.deb` (`maki.rpm` for RHEL), on
-a disposable host: `sudo bash quickstart.sh`. With `--stop-once mkfs.xfs` or `--stop-once
-vgchange`, the bootstrap's first run has a shim first on PATH that fails
-that command, and the program requires that the run stopped there: that the
-shim ran (it leaves a mark the program reads), and that the run failed and
-left its record with the device showing its connection. It then runs the
-same block again as the first-volume guide's recovery notes say: after
-`mkfs.xfs`, the next run must release the export, stop the daemon, remove
-the record and fail; the volume is reset (its backing directory removed
-while the daemon is stopped, the creation block run again) and a third run
-starts over. After `vgchange`, the next run must finish. It sets
+writes DIRECTORY/quickstart.sh. Run the program as root in DIRECTORY, beside
+the package as `maki.deb` (`maki.rpm` for RHEL), on a disposable host:
+`sudo bash quickstart.sh`. With `--stop-once mkfs.xfs` or `--stop-once
+vgchange`, the first run of the provisioning command finds a shim that
+fails that command. The helper runs its commands with a fixed PATH, which a
+directory put first on the caller's PATH does not reach, so the shim is a
+file in the first directory of that PATH, /usr/local/sbin, for that one run
+(the program refuses a host that has the command there already). The
+program requires that the run stopped there: that the shim ran (it leaves a
+mark the program reads) and that the run failed, and then that the run left
+what the first-volume guide's recovery section says. After `mkfs.xfs` the
+run must have released the export, stopped the daemon and removed its
+record; the volume is then reset with that section's block and the command
+run again, which must finish. After `vgchange`, which fails the release, the
+run must have kept its record, naming the whole layout, with the device
+showing the recorded connection; the same command run again must finish. It sets
 `set -e -o pipefail` again before each block and checks
 each block's status after it, so it stops at a failed command that `set -e`
 stops at (a pipeline included, whichever of its commands failed) and at a
@@ -67,8 +70,9 @@ INSTALL_SECTION = "Install the Maki package"
 # install step names; building the package belongs to the build host.
 INSTALLATIONS = {"debian": ((INSTALL_SECTION,), "maki.deb"),
                  "rhel": (("Repositories", INSTALL_SECTION), "maki.rpm")}
-PROVISION_STEP = "4. Provision LVM and XFS on the export"
-BOOTSTRAP_SECTION = "1. Provision and record the layout"
+CREATION_STEP = "1. Create the volume"
+PROVISION_STEP = "2. Provision LVM and XFS on the export"
+RECOVERY_SECTION = "Recovering from a failed provisioning"
 
 # The program's last line, and only once every step has run: a block that
 # replaces the shell (`exec`) ends the program without its EXIT trap and with
@@ -76,7 +80,7 @@ BOOTSTRAP_SECTION = "1. Provision and record the layout"
 COMPLETION = "==> every documented step succeeded"
 PRELUDE = """\
 # Written by scripts/documented_quickstart.py from the guides. Run it as root
-# in the directory that holds @PACKAGE@ and demo.toml, on a disposable host.
+# in the directory that holds @PACKAGE@, on a disposable host.
 set -e -o pipefail
 step=''
 documented_stop() {
@@ -119,31 +123,13 @@ def steps(installation="debian"):
     found = [(f"{guide.name}, {heading}, block {index}", block)
              for heading in INSTALLATIONS[installation][0]
              for index, block in enumerate(fenced(section(guide, heading), "bash"), 1)]
-    bootstrap = fenced(section(FIRST_VOLUME, BOOTSTRAP_SECTION), "bash")
-    if len(bootstrap) != 1:
-        raise ValueError(f"{FIRST_VOLUME.name} section 1 has {len(bootstrap)} bash blocks")
-    provisioned = False
-    for heading, body in sections(QUICKSTART):
-        blocks = fenced(body, "bash")
-        if heading == PROVISION_STEP:
-            if blocks:
-                raise ValueError(f"{QUICKSTART.name} step 4 has a block of its own")
-            found.append((f"{QUICKSTART.name}, {heading}: {FIRST_VOLUME.name}, "
-                          f"{BOOTSTRAP_SECTION}", bootstrap[0]))
-            provisioned = True
-        found.extend((f"{QUICKSTART.name}, {heading}, block {index}", block)
-                     for index, block in enumerate(blocks, 1))
-    if not provisioned:
-        raise ValueError(f"{QUICKSTART.name} has no section {PROVISION_STEP!r}")
+    found.extend((f"{QUICKSTART.name}, {heading}, block {index}", block)
+                 for heading, body in sections(QUICKSTART)
+                 for index, block in enumerate(fenced(body, "bash"), 1))
+    for heading in (CREATION_STEP, PROVISION_STEP):
+        if not fenced(section(QUICKSTART, heading), "bash"):
+            raise ValueError(f"{QUICKSTART.name} step {heading!r} has no bash block")
     return found
-
-
-def configuration():
-    """The quick start's volume configuration, installed from demo.toml."""
-    blocks = fenced(QUICKSTART.read_text(encoding="utf-8"), "toml")
-    if len(blocks) != 1:
-        raise ValueError(f"{QUICKSTART.name} has {len(blocks)} toml blocks")
-    return blocks[0]
 
 
 def pending_heredocs(source):
@@ -176,9 +162,9 @@ def without_heredoc_bodies(block):
 # give the function's status to its caller. Any other list below a block's
 # level is refused: read a new one and add it here, or reword the block.
 DEEPER_LISTS = {
-    ("quickstart.md, 7. Planned stop with a durability acknowledgement, block 1",
+    ("quickstart.md, 5. Planned stop with a durability acknowledgement, block 1",
      'state=$(systemctl show -P ActiveState "$unit") || return 1;'),
-    ("quickstart.md, 7. Planned stop with a durability acknowledgement, block 1",
+    ("quickstart.md, 5. Planned stop with a durability acknowledgement, block 1",
      '[ -n "$pending" ] || return 0;'),
 }
 
@@ -227,166 +213,181 @@ def deeper_lists(lines):
             if line.startswith(" ") and ("&&" in line or "||" in line)]
 
 
-# A command of the bootstrap that a shim on PATH fails in the bootstrap's
-# first run (`--stop-once`), by what the first-volume guide's recovery notes
-# say the next run of the same block does then.
+# A command of the provisioning helper that a shim fails in the helper's
+# first run (`--stop-once`), by what the first-volume guide's recovery
+# section says that run leaves.
 STOP_ONCE = {
-    # The run stops before it records the filesystem: the next run releases
-    # the export, stops the daemon, removes the record and fails. The volume
-    # is reset as the notes say, created again, and a third run starts over.
-    "mkfs.xfs": "unfinished",
-    # The run stops after it, at the release: the next run finishes.
-    "vgchange": "finished",
+    # The run stops before it has a filesystem: it releases the export, stops
+    # the daemon, removes its record and fails, and since it had written to
+    # the export, the volume is reset with the section's block before the
+    # command is run again.
+    "mkfs.xfs": "released",
+    # The run stops at the release, with the whole layout recorded: it keeps
+    # the record, and the same command run again finishes.
+    "vgchange": "kept",
 }
-# Where the program looks for the device's backend identifier.
+# Where the program looks for a device's backend identifier.
 SYSFS = "/sys/block"
-# The recovery notes' reset of a volume that never held data.
-RESET = re.compile(r"remove `(/var/lib/maki/[^`\s]+)` while `(maki@[^`\s]+\.service)` is stopped "
-                   r"and run its \[creation block\]\(quickstart\.md#3-create-the-volume\) again")
-CREATION_STEP = "3. Create the volume"
+# The first directory of the fixed PATH the helper gives its commands
+# (`command::controlled` in crates/maki-privileged), which the packages put
+# nothing in.
+SHIM_DIRECTORY = "/usr/local/sbin"
+# What the helper names its connection, and where it records a run
+# (`CONNECTION_PREFIX`, `ATTACH_DIRECTORY` and `record_name` in
+# crates/maki-privileged/src/provision.rs).
+CONNECTION_PREFIX = "maki-provision-"
+ATTACH_DIRECTORY = "/etc/maki/attach"
+PROVISION = re.compile(r"maki-attach provision --volume ([a-z0-9][a-z0-9_-]*)")
 
 
-def recovery_reset():
-    """The backing directory and the daemon's unit of the first-volume
-    guide's reset of a volume that never held data."""
-    found = RESET.search(" ".join(FIRST_VOLUME.read_text(encoding="utf-8").split()))
+def record_of(volume):
+    return f"{ATTACH_DIRECTORY}/{volume}.provision"
+
+
+def provisioned_volume(block):
+    """The volume the quick start's provisioning block provisions: the block
+    is that one command."""
+    found = PROVISION.fullmatch(block.strip())
     if found is None:
-        raise ValueError(f"{FIRST_VOLUME.name} no longer says how to reset a volume that never held "
-                         "data (remove its backing directory while its daemon is stopped and run "
-                         "the creation block again)")
-    return found.group(1), found.group(2)
+        raise ValueError(f"{QUICKSTART.name} step {PROVISION_STEP!r} is no longer the one command "
+                         "`maki-attach provision --volume <name>`")
+    return found.group(1)
 
 
-def bootstrap_values(block):
-    """The bootstrap's volume, device and record, as the block sets them."""
-    values = {}
-    for name, pattern in (("volume", r"[a-z0-9][a-z0-9_-]*"), ("dev", r"/dev/nbd[0-9]+"),
-                          ("record", r"/[A-Za-z0-9_./-]+")):
-        found = re.search(rf"(?m)^{name}=({pattern})$", block)
-        if found is None:
-            raise ValueError(f"the bootstrap block sets no plain {name}")
-        values[name] = found.group(1)
-    return values
+def recovery_reset(volume):
+    """The first-volume guide's reset of a volume that never held data: the
+    one bash block of its recovery section, which removes the backing
+    directory and creates the volume again."""
+    blocks = fenced(section(FIRST_VOLUME, RECOVERY_SECTION), "bash")
+    if len(blocks) != 1:
+        raise ValueError(f"{FIRST_VOLUME.name}, {RECOVERY_SECTION} has {len(blocks)} bash blocks: "
+                         "its one block resets a volume that never held data")
+    [block] = blocks
+    for needed in (f"rm -rf /var/lib/maki/{volume}",
+                   f"maki volume create /etc/maki/volumes/{volume}.toml"):
+        if needed not in block:
+            raise ValueError(f"{FIRST_VOLUME.name}, {RECOVERY_SECTION}: the reset block no longer "
+                             f"runs `{needed}`")
+    return block
+
+
+def shim(command):
+    return f"{SHIM_DIRECTORY}/{command}"
 
 
 def shimmed(command):
-    """Program text that puts a `command` that fails first on PATH. When it
-    runs, it leaves a mark beside itself (`mark`), which `stopped` reads."""
-    quoted = shlex.quote(command)
-    return (f"documented_shim=$(mktemp -d)\n"
+    """Program text that puts a `command` that fails where the helper's
+    fixed PATH finds it first. When it runs, it leaves a mark beside itself
+    (`mark`), which `stopped` reads."""
+    path = shlex.quote(shim(command))
+    return (f"if [ -e {path} ] || [ -L {path} ]; then\n"
+            f"    echo '{shim(command)} exists: this host is not the disposable one the run needs' >&2\n"
+            "    exit 1\nfi\n"
+            f"install -d -m 0755 {shlex.quote(SHIM_DIRECTORY)}\n"
             "printf '#!/bin/sh\\n: > \"$0.ran\"\\n"
             f"echo \"%s: failed once by documented_quickstart.py\" >&2\\n"
-            f"exit 97\\n' {quoted} >\"$documented_shim\"/{quoted}\n"
-            f"chmod 0755 \"$documented_shim\"/{quoted}\n"
-            "documented_path=$PATH\n"
-            'export PATH="$documented_shim:$PATH"\n'
+            f"exit 97\\n' {shlex.quote(command)} >{path}\n"
+            f"chmod 0755 {path}\n"
             "set +e\n")
 
 
 def mark(command):
     """Where the shim of `command` leaves its mark: beside itself, as the
     path it runs from ($0 of a script found on PATH) with `.ran` added."""
-    return f'"$documented_shim"/{shlex.quote(command + ".ran")}'
+    return shlex.quote(shim(command) + ".ran")
 
 
-def backend_of(dev):
-    return shlex.quote(f"{SYSFS}/{dev.removeprefix('/dev/')}/backend")
-
-
-def stopped(command, values, formatted):
-    """Program text that judges the first run: it stopped at `command`,
-    whose shim ran (its mark is read before the shim's directory goes), and
-    left the record of a run that had (`formatted`) or had not recorded the
-    filesystem, with the device showing its connection."""
-    record = shlex.quote(values["record"])
-    must = "name" if formatted else "not name"
+def stopped(command):
+    """Program text that judges, first of all, that the first run stopped at
+    `command`: it failed, and the shim ran (its mark is read before the shim
+    goes)."""
     return ("documented_status=$?\nset -e\n"
-            'export PATH="$documented_path"\n'
             f"if [ -e {mark(command)} ]; then documented_shimmed=yes; "
             "else documented_shimmed=no; fi\n"
-            'rm -rf -- "$documented_shim"\n'
+            f"rm -f -- {shlex.quote(shim(command))} {mark(command)}\n"
             'if [ "$documented_status" -eq 0 ]; then\n'
-            f"    echo 'the bootstrap did not stop where {command} failed' >&2\n    exit 1\nfi\n"
+            f"    echo 'the provisioning did not stop where {command} failed' >&2\n    exit 1\nfi\n"
             'if [ "$documented_shimmed" != yes ]; then\n'
-            f'    echo "the bootstrap stopped with status $documented_status before it ran {command}: '
-            'the shim that fails it never ran" >&2\n    exit 1\nfi\n'
-            f"if [ ! -f {record} ]; then\n"
-            f"    echo 'the stopped bootstrap left no record {values['record']}' >&2\n    exit 1\nfi\n"
-            f"echo 'the stopped bootstrap'\"'\"'s record {values['record']}:'\ncat {record}\n"
-            f"if grep -q '^fs_uuid=' {record}; then documented_formatted=yes; "
-            "else documented_formatted=no; fi\n"
-            f'if [ "$documented_formatted" != {"yes" if formatted else "no"} ]; then\n'
-            f"    echo 'the record of a bootstrap stopped at {command} must {must} a filesystem' >&2\n"
-            "    exit 1\nfi\n"
-            f"documented_backend=$(cat {backend_of(values['dev'])} 2>/dev/null || true)\n"
-            'case "$documented_backend" in\n'
-            f"    maki-bootstrap-*) echo \"{values['dev']} shows the stopped bootstrap's connection "
-            '$documented_backend" ;;\n'
-            f"    *) echo \"{values['dev']} does not show the stopped bootstrap's connection "
-            '(${documented_backend:-none})" >&2\n       exit 1 ;;\nesac\n')
+            f'    echo "the provisioning stopped with status $documented_status before it ran {command}: '
+            'the shim that fails it never ran" >&2\n    exit 1\nfi\n')
 
 
-def released(values):
-    """Program text that judges the run after a stop that recorded no
-    filesystem: it failed once it had released the export, stopped the
-    daemon and removed the record."""
-    record = shlex.quote(values["record"])
-    unit = f"maki@{values['volume']}.service"
-    return ("documented_status=$?\nset -e\n"
-            'if [ "$documented_status" -eq 0 ]; then\n'
-            "    echo 'the run after a stop that recorded no filesystem must fail once it has "
-            "released the export' >&2\n    exit 1\nfi\n"
-            f"if [ -e {record} ] || [ -L {record} ]; then\n"
-            f"    echo 'the run that released the export kept its record {values['record']}' >&2\n"
-            "    exit 1\nfi\n"
-            f"documented_backend=$(cat {backend_of(values['dev'])} 2>/dev/null || true)\n"
-            'if [ -n "$documented_backend" ]; then\n'
-            f"    echo \"{values['dev']} still shows the connection $documented_backend\" >&2\n"
-            "    exit 1\nfi\n"
+def released(volume):
+    """Program text that judges what a run that stopped before it had a
+    filesystem left: no record, no device showing a connection of a
+    provisioning run, and a stopped daemon."""
+    record = shlex.quote(record_of(volume))
+    unit = f"maki@{volume}.service"
+    return (f"if [ -e {record} ] || [ -L {record} ]; then\n"
+            f"    echo 'the run that stopped before it had a filesystem kept its record' >&2\n"
+            f"    cat {record} >&2\n    exit 1\nfi\n"
+            f"for documented_backend in {SYSFS}/nbd*/backend; do\n"
+            '    if [ -e "$documented_backend" ]; then\n'
+            '        case "$(cat "$documented_backend")" in\n'
+            f"            {CONNECTION_PREFIX}*) echo \"$documented_backend still shows the run's "
+            'connection" >&2\n               exit 1 ;;\n'
+            "        esac\n    fi\ndone\n"
             f"documented_state=$(systemctl show -P ActiveState {unit})\n"
             'if [ "$documented_state" != inactive ]; then\n'
             f'    echo "{unit} is $documented_state, not stopped" >&2\n    exit 1\nfi\n'
             f"echo 'the run released the export, stopped {unit} and removed its record'\n")
 
 
-def reset(directory, unit):
-    """Program text for the recovery notes' reset: remove the backing
-    directory while the daemon is stopped."""
-    return (f"documented_state=$(systemctl show -P ActiveState {unit})\n"
-            'if [ "$documented_state" != inactive ]; then\n'
-            f'    echo "{unit} is $documented_state: the volume is reset only while it is stopped" >&2\n'
+def kept(volume):
+    """Program text that judges what a run that could not release left: its
+    record, naming the whole layout, and the recorded device showing the
+    recorded connection."""
+    path = record_of(volume)
+    record = shlex.quote(path)
+    # The record is JSON, one member a line (`Record::encode`).
+    member = "sed -n 's/^ *\"{name}\": \"\\([^\"]*\\)\",\\{{0,1\\}}$/\\1/p' " + record
+    return (f"if [ ! -f {record} ]; then\n"
+            f"    echo 'the run that could not release left no record {path}' >&2\n    exit 1\nfi\n"
+            f"echo 'the record of the run that could not release, {path}:'\ncat {record}\n"
+            f"if ! grep -q '^ *\"sentinel\": true,\\{{0,1\\}}$' {record}; then\n"
+            "    echo 'the record of a run stopped at its release must name the whole layout' >&2\n"
             "    exit 1\nfi\n"
-            f"rm -rf -- {shlex.quote(directory)}\n")
+            f"documented_device=$({member.format(name='device')})\n"
+            f"documented_connection=$({member.format(name='connection_id')})\n"
+            'case "$documented_device" in\n'
+            "    /dev/nbd[0-9]*) ;;\n"
+            '    *) echo "the record names no device ($documented_device)" >&2\n       exit 1 ;;\nesac\n'
+            'case "$documented_connection" in\n'
+            f"    {CONNECTION_PREFIX}?*) ;;\n"
+            '    *) echo "the record names no connection ($documented_connection)" >&2\n'
+            "       exit 1 ;;\nesac\n"
+            f'documented_backend=$(cat "{SYSFS}/${{documented_device#/dev/}}/backend" 2>/dev/null '
+            "|| true)\n"
+            'if [ "$documented_backend" != "$documented_connection" ]; then\n'
+            '    echo "$documented_device does not show the recorded connection '
+            '(${documented_backend:-none})" >&2\n    exit 1\nfi\n'
+            'echo "$documented_device shows the recorded connection $documented_backend"\n')
 
 
 def interrupted(found, command):
-    """(label, text) of each step of `found` with the bootstrap stopped once,
-    in its first run, by a failure of `command`, and continued as the
-    first-volume guide's recovery notes say. A block keeps its label, or has
-    the run it is added to it; `text` is what the program runs for it. The
-    text of a run that must fail judges its status itself and ends with a
-    status of 0 once it has, so that the program's usual check after each
-    step holds for every step."""
-    provision = f"{QUICKSTART.name}, {PROVISION_STEP}: "
-    creation = f"{QUICKSTART.name}, {CREATION_STEP}, block 1"
-    [index] = [index for index, (label, _) in enumerate(found) if label.startswith(provision)]
-    [(creation_label, creation_block)] = [step for step in found if step[0].startswith(creation)]
+    """(label, text) of each step of `found` with the provisioning stopped
+    once, in its first run, by a failure of `command`, and continued as the
+    first-volume guide's recovery section says. A block keeps its label, or
+    has the run it is added to it; `text` is what the program runs for it.
+    The text of the run that must fail judges its status itself and ends
+    with a status of 0 once it has, so that the program's usual check after
+    each step holds for every step."""
+    provision = f"{QUICKSTART.name}, {PROVISION_STEP}, block 1"
+    [index] = [index for index, (label, _) in enumerate(found) if label == provision]
     label, block = found[index]
-    values = bootstrap_values(block)
+    volume = provisioned_volume(block)
     outcome = STOP_ONCE[command]
-    runs = 3 if outcome == "unfinished" else 2
+    judge = released if outcome == "released" else kept
     block = block if block.endswith("\n") else block + "\n"
     steps = list(found[:index])
-    steps.append((f"{label} (run 1 of {runs}: {command} fails)",
-                  shimmed(command) + block + stopped(command, values, outcome == "finished")))
-    steps.append((f"{label} (run 2 of {runs}: continues from the record)",
-                  block if outcome == "finished" else "set +e\n" + block + released(values)))
-    if outcome == "unfinished":
-        directory, unit = recovery_reset()
-        steps.append((f"{FIRST_VOLUME.name}, Recovering from a failed bootstrap: remove {directory} "
-                      f"while {unit} is stopped", reset(directory, unit)))
-        steps.append((f"{creation_label} (again)", creation_block))
-        steps.append((f"{label} (run 3 of 3)", block))
+    steps.append((f"{label} (run 1 of 2: {command} fails)",
+                  shimmed(command) + block + stopped(command) + judge(volume)))
+    if outcome == "released":
+        steps.append((f"{FIRST_VOLUME.name}, {RECOVERY_SECTION}: reset the volume, which never "
+                      "held data", recovery_reset(volume)))
+        steps.append((f"{label} (run 2 of 2: starts over)", block))
+    else:
+        steps.append((f"{label} (run 2 of 2: continues from the record)", block))
     steps.extend(found[index + 1:])
     return steps
 
@@ -401,11 +402,11 @@ def program(found, installation="debian", stop_once=None):
     with a list below its level (in a compound command's body, a brace group
     or a function, at any depth) that `DEEPER_LISTS` does not name for it.
 
-    With `stop_once`, a command of `STOP_ONCE`, the bootstrap's first run
-    has a shim on PATH that fails that command, and the program checks
-    that the shim ran and the run stopped there, and that the next runs of
-    the same block do what the first-volume guide's recovery notes say
-    (`interrupted`)."""
+    With `stop_once`, a command of `STOP_ONCE`, the provisioning's first
+    run finds a shim that fails that command, and the program checks that
+    the shim ran and the run stopped there, that it left what the
+    first-volume guide's recovery section says, and that the command run
+    again finishes (`interrupted`)."""
     for label, block in found:
         lines = printed_lines(label, block)
         if has_unguarded_list(lines):
@@ -438,19 +439,16 @@ def main(argv=None):
     parser.add_argument("--installation", choices=sorted(INSTALLATIONS), default="debian",
                         help="the installation guide whose host steps come first (default debian)")
     parser.add_argument("--stop-once", choices=sorted(STOP_ONCE),
-                        help="fail this command in the bootstrap's first run, and continue as "
-                             "the first-volume guide's recovery notes say")
+                        help="fail this command in the provisioning's first run, and continue "
+                             "as the first-volume guide's recovery section says")
     parser.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
-    # Both texts first: a refused block leaves no file a person could run.
-    texts = {"demo.toml": configuration(),
-             "quickstart.sh": program(steps(args.installation), args.installation,
-                                      stop_once=args.stop_once)}
+    # The text first: a refused block leaves no file a person could run.
+    text = program(steps(args.installation), args.installation, stop_once=args.stop_once)
     args.directory.mkdir(parents=True, exist_ok=True)
     # Never replace what an earlier run left: it is evidence of that run.
-    for name, text in texts.items():
-        with open(args.directory / name, "x", encoding="utf-8") as output:
-            output.write(text)
+    with open(args.directory / "quickstart.sh", "x", encoding="utf-8") as output:
+        output.write(text)
     print(args.directory / "quickstart.sh")
     return 0
 

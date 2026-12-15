@@ -293,7 +293,6 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           python3 -B scripts/run_python_tests.py \
-            --allow-skip test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
             discover -s scripts -p 'test_*validation.py' -v
       - name: Debian package contract (Linux)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -330,7 +329,6 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           sudo python3 -B scripts/run_python_tests.py -v \
-            scripts.test_docs_provisioning_validation.ProvisioningContract.test_a_record_another_user_owns_is_refused \
             scripts.test_debian_package.DebianPackageTests.test_output_cannot_replace_input_through_a_bind_mount
       # Every suite above runs with -B. An interpreter that one of them
       # starts without it compiles scripts/*.py into the checkout.
@@ -548,10 +546,11 @@ jobs:
     # device is disconnected and released by hand so that cleanup takes its
     # disconnected recovery (AUD-203), a fourth attach and a final detach. The
     # package built from the same commit then runs the Debian guide's install
-    # steps, the quick start and its first-volume bootstrap (AUD-199) as
-    # written, under systemd with the installed units; then twice more with
-    # the bootstrap stopped once by a failed command and continued as its
-    # recovery notes say; then three volumes stop together, each device held
+    # steps and the quick start (AUD-199), with its `maki volume setup` and
+    # `maki-attach provision`, as written, under systemd with the installed
+    # units; then twice more with the provisioning stopped once by a failed
+    # command and continued as the first-volume guide's recovery section
+    # says; then three volumes stop together, each device held
     # open, and each stop's duration is recorded (AUD-197). The runner is
     # Ubuntu, not the Debian 12 primary platform.
     runs-on: ubuntu-latest
@@ -638,11 +637,12 @@ jobs:
           # The quick start's clean-up leaves no attachment behind.
           "$GITHUB_WORKSPACE/scripts/no-attachment-left.sh" demo
       # The quick start's clean-up leaves the host as it found it, so the
-      # program runs again, with the bootstrap's first run stopped where a
-      # shim fails one command: at mkfs.xfs (the next run releases the export
-      # and fails, the volume is reset and created again, a third run starts
-      # over) and at the release's vgchange (the next run finishes).
-      - name: documented quick start stopped once and continued from its record
+      # program runs again, with the provisioning's first run stopped where
+      # a shim fails one command: at mkfs.xfs (the run releases the export,
+      # removes its record and fails; the volume is reset and the command
+      # run again) and at the release's vgchange (the run keeps its record,
+      # and the same command finishes from it).
+      - name: documented quick start with the provisioning stopped once and continued
         if: ${{ !cancelled() && steps.quickstart.outcome == 'success' }}
         timeout-minutes: 30
         run: |

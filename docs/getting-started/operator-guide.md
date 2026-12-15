@@ -13,9 +13,9 @@ a host or workload.
 | Step | What to do | What to check before continuing |
 |---|---|---|
 | 1. Install the package | Follow the [Debian 12](installation-debian.md) or [RHEL 9](installation-rhel.md) instructions, using the package you verified. | The kernel NBD module loads and systemd can verify the packaged unit files. |
-| 2. Create a new volume | Follow [quick start steps 1–3](quickstart.md#1-create-the-key) as root. Keep the original key. The volume TOML names the backing, geometry and crypto provider. | `maki volume inspect` prints the new volume's identity. `maki check` succeeds with this configuration. |
-| 3. Prepare its filesystem once | Use the [first-volume procedure](first-volume.md) on the new, empty Maki export. It records the filesystem and LVM UUIDs in the root-owned attach TOML. | Review the generated config and the attach plan. On a retry after a partial run, use the [bootstrap recovery steps](first-volume.md#recovering-from-a-failed-bootstrap). |
-| 4. Start and verify | Start `maki-workload@demo.target`. Run `maki-attach verify --volume demo` before writing. | The helper verifies the mounted storage's identity. Follow [steps 6–8](quickstart.md#6-start-the-lifecycle-and-write-data) to write a file, stop, restart and read the same contents. |
+| 2. Create a new volume | Run `maki volume setup` as root ([quick start step 1](quickstart.md#1-create-the-volume)), or [create the volume by hand](first-volume.md#creating-a-volume-by-hand) for another provider or geometry. Keep the original key. The volume TOML names the backing, geometry and crypto provider. | `maki volume inspect` prints the new volume's identity. `maki check` succeeds with this configuration. |
+| 3. Prepare its filesystem once | Run `maki-attach provision` on the new, empty Maki export ([what it does](first-volume.md#2-provision-the-layout)). It records the filesystem and LVM UUIDs in the root-owned attach TOML. | Review the generated config and the attach plan. After a run that stopped, follow its last message and the [recovery section](first-volume.md#recovering-from-a-failed-provisioning). |
+| 4. Start and verify | Start `maki-workload@demo.target`. Run `maki-attach verify --volume demo` before writing. | The helper verifies the mounted storage's identity. Follow [steps 4–6](quickstart.md#4-start-the-lifecycle-and-write-data) to write a file, stop, restart and read the same contents. |
 
 The daemon reads `/etc/maki/volumes/demo.toml`. The privileged helper reads
 `/etc/maki/attach/demo.toml`. The mounted application files are under
@@ -81,7 +81,7 @@ inactive and confirm detach before removing the package. Debian uses
 remaining units and attachment records with the helper still installed.
 [Debian package removal](../../packaging/debian/README.md#removal-and-upgrade-behaviour) · [RHEL package removal](installation-rhel.md#upgrading-and-removal)
 
-The quick start's [cleanup step](quickstart.md#9-clean-up) deliberately
+The quick start's [cleanup step](quickstart.md#7-clean-up) deliberately
 destroys the disposable demo, including its key. Use it only after deciding
 to discard that volume. For retained data, keep the backing, configs and
 credential together in the recovery inventory.

@@ -2,6 +2,9 @@
 #   /etc/maki/attach/<volume>.toml   (mode 0600, owner root)
 # Read by `maki-attach attach --volume <volume>` (maki-attach@.service).
 # Contains no secrets; the helper never receives crypto credentials.
+# `maki-attach provision --volume <volume>` writes this file, with every
+# identity pinned, for a new volume whose layout it creates; write it by hand
+# only for a layout created some other way.
 
 # The Maki volume UUID (`maki volume inspect`). Required for execution: the
 # mount identity check compares it with <mountpoint>/.maki-sentinel.
@@ -26,9 +29,10 @@ device_block_size = 4096
 # other filesystem at the mountpoint then refuses attach.
 # fs_uuid = "11111111-2222-3333-4444-555555555555"
 
-# First boot only: create the sentinel on an empty filesystem. Remove after
-# the first successful attach. A matching UUID is rewritten and synced on retry.
-# A different UUID is refused.
+# Only for a layout `maki-attach provision` did not create (it writes the
+# sentinel itself): first attach only, create the sentinel on an empty
+# filesystem. Remove after the first successful attach. A matching UUID is
+# rewritten and synced on retry. A different UUID is refused.
 init_sentinel = false
 
 # Production profile: pin the complete PV set, VG and configured target LV
