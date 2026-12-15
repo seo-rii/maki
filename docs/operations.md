@@ -1549,6 +1549,12 @@ of another volume can hold the attach lock for up to its 180-second start
 timeout, longer than any lock wait these timeouts leave room for: contention of
 that length is one way into
 [the state below](#interrupted-activation-after-the-daemon-stopped).
+`maki-attach provision` holds the lock for its whole run, the daemon start (up
+to 600 seconds) and `mkfs.xfs` (which discards the whole logical volume, up to
+six hours) included, and every other volume's attach, detach, cleanup and grow
+waits for it: provision a new volume while no other volume on the host is being
+started or stopped
+([what a run does](getting-started/first-volume.md#what-a-run-does)).
 
 The planned stop's `cleanup` (`ExecStop`) runs under the same
 `TimeoutStopSec=120`. Its wait for the device after the disconnect, up to 15

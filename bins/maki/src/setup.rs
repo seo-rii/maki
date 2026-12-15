@@ -418,6 +418,31 @@ fn holds_nothing(directory: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Make the empty directory `backing_root` the daemon user's, mode `0700`,
+/// through a descriptor of the directory itself: a path can come to name a
+/// link, or another directory, after the checks (its parent may be another
+/// user's), and a mode set by path follows a link. Whose the open
+/// directory is, is checked again before it is changed.
+fn hand_over(backing_root: &Path, daemon: Option<Account>) -> io::Result<()> {
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(backing_root)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || !may_take_from(metadata.uid(), daemon) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is no longer a directory of root or the daemon user",
+        ));
+    }
+    if let Some(daemon) = daemon {
+        std::os::unix::fs::fchown(&directory, Some(daemon.uid), Some(daemon.gid))?;
+    }
+    directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    directory.sync_all()?;
+    sync_directory(parent_of(backing_root)?)
+}
+
 /// `maki volume setup`: see the module documentation. Everything is checked
 /// before the first change; a failure after it says what now exists and how
 /// to go on, and removes nothing.
@@ -486,14 +511,7 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
             .create(&backing_root)
             .map_err(|error| format!("creating {backing_text} failed: {error}"))?;
     }
-    let prepared = (|| {
-        if let Some(daemon) = layout.daemon {
-            std::os::unix::fs::lchown(&backing_root, Some(daemon.uid), Some(daemon.gid))?;
-        }
-        std::fs::set_permissions(&backing_root, std::fs::Permissions::from_mode(0o700))?;
-        sync_directory(parent_of(&backing_root)?)
-    })();
-    prepared.map_err(|error: io::Error| {
+    hand_over(&backing_root, layout.daemon).map_err(|error: io::Error| {
         format!(
             "preparing {backing_text} for the daemon user failed: {error}. The directory is \
              left empty; fix the cause and run the command again"

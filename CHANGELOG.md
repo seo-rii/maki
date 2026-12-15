@@ -684,9 +684,15 @@ comparisons.
   pinned. They replace the shell and Python blocks of the quick start and the
   provisioning guide. Neither replaces anything that exists, a key least of
   all; a new filesystem mounted at `/var/lib/maki/<name>` beforehand keeps
-  the volume on a partition of its own; a provisioning run that stops says whether the volume must be created
-  again, and one that cannot release the device is continued by the same
-  command. `maki key generate <key-file>` creates a key for a configuration
+  the volume on a partition of its own; a provisioning run that stops says
+  whether the volume must be created again, and one that cannot release the
+  device is continued by the same command. Provisioning refuses, before it
+  changes anything, a volume whose `maki@<name>.service` is running and a
+  mountpoint below a directory that is not root's alone, and stops before
+  its first write when the logical volume does not fit the export or would
+  hold less than 300 MiB, the smallest XFS filesystem (an export of 301 MiB
+  without `--size-bytes`). It holds the attach lock for its whole run, so
+  other volumes' attach, detach and cleanup wait for it. `maki key generate <key-file>` creates a key for a configuration
   written by hand. A volume provisioned this way starts with `init_sentinel =
   false`, so the first start needs no edit afterwards. A bootstrap record of
   the earlier procedure (`/etc/maki/attach/<name>.bootstrap`) is refused, not

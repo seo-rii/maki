@@ -382,11 +382,15 @@ only a device connected under its own identifier.
 
 `maki-attach provision` runs under the attach lock and MUST refuse, before it
 changes the host, a volume that has an attach configuration, a trusted record
-or a provisioning record it cannot continue from, and a device, volume group,
-logical volume path or mount point that is in use. It MUST publish its record
+or a provisioning record it cannot continue from, a device, volume group,
+logical volume path or mount point that is in use, a mount point below a
+directory that is not root's alone, and a volume whose daemon unit is running
+(the run starts the daemon and stops it at its end). It MUST publish its record
 (`/etc/maki/attach/<volume>.provision`) before its first change and save each
 identity ahead of the step that needs it; MUST NOT write to an export that
-holds a signature; MUST create the filesystem only on the mapping of its own
+holds a signature, or whose volume group cannot hold the logical volume, or
+whose logical volume would be smaller than the smallest XFS filesystem
+(300 MiB); MUST create the filesystem only on the mapping of its own
 volume group and logical volume on its own device; and on every ending MUST
 release only what the record or the kernel shows to be its own. A run that
 cannot release keeps its record, and the same command continues from it

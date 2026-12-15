@@ -428,6 +428,14 @@ pub mod commands {
         Invocation::new(SYSTEMCTL, &["stop", unit])
     }
 
+    /// The unit's `ActiveState`, alone on a line.
+    pub fn daemon_state(unit: &str) -> Invocation {
+        Invocation::new(
+            SYSTEMCTL,
+            &["show", "--property", "ActiveState", "--value", unit],
+        )
+    }
+
     /// Every VG name the host's own LVM scan shows.
     pub fn volume_groups() -> Invocation {
         Invocation::new("vgs", &["--readonly", "--noheadings", "-o", "vg_name"])
@@ -528,6 +536,33 @@ pub mod commands {
     }
 }
 
+/// The smallest filesystem `mkfs.xfs` makes (xfsprogs 5.19 and later refuse
+/// a smaller one: "Filesystem must be larger than 300MB").
+pub const XFS_MIN_BYTES: u64 = 300 << 20;
+
+/// LVM's default extent size, and the room its metadata takes at the start
+/// of a physical volume (the default data alignment).
+const LVM_EXTENT_BYTES: u64 = 4 << 20;
+const LVM_METADATA_BYTES: u64 = 1 << 20;
+
+/// The smallest export whose volume group holds an XFS filesystem.
+pub const SMALLEST_EXPORT_BYTES: u64 = XFS_MIN_BYTES + LVM_METADATA_BYTES;
+
+/// The largest logical volume a new volume group on one physical volume of
+/// `export_bytes` holds with LVM's defaults: whole extents after the
+/// metadata.
+pub fn largest_lv_bytes(export_bytes: u64) -> u64 {
+    export_bytes.saturating_sub(LVM_METADATA_BYTES) / LVM_EXTENT_BYTES * LVM_EXTENT_BYTES
+}
+
+/// The size LVM gives a logical volume asked for with `bytes`: rounded up
+/// to whole extents.
+pub fn allocated_lv_bytes(bytes: u64) -> u64 {
+    bytes
+        .div_ceil(LVM_EXTENT_BYTES)
+        .saturating_mul(LVM_EXTENT_BYTES)
+}
+
 /// What a run of `request` does, for `--plan`: nothing is read or changed.
 pub fn plan(request: &ProvisionRequest) -> String {
     let volume = &request.volume;
@@ -552,16 +587,30 @@ pub fn plan(request: &ProvisionRequest) -> String {
     let steps = [
         format!(
             "under the attach lock, refuse unless {attach_config}, the mountpoint {} (or an \
-             empty root-owned directory there), {lv_device}, the VG name {} and {device} are \
-             unused and volume {volume} has no attach record ({})",
+             empty root-owned directory there, below directories of root that only root can \
+             write to), {lv_device}, the VG name {} and {device} are unused and volume {volume} \
+             has no attach record ({})",
             request.mountpoint,
             request.vg,
             commands::volume_groups()
         ),
         uuid,
+        format!(
+            "refuse unless {unit} is not running: {}",
+            commands::daemon_state(&unit)
+        ),
         format!("record the run in {record}, before the first change to the host"),
         commands::start(&unit).to_string(),
         connect,
+        format!(
+            "stop, with nothing written, unless the export holds the logical volume ({}) and \
+             that is at least {} MiB, the smallest XFS `mkfs.xfs` makes",
+            match request.lv_bytes {
+                Some(bytes) => format!("{bytes} bytes"),
+                None => "all of the volume group".into(),
+            },
+            XFS_MIN_BYTES >> 20
+        ),
         format!(
             "refuse an export that holds any signature: {}",
             commands::signatures(device)

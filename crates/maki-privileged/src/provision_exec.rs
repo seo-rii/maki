@@ -36,8 +36,9 @@ use crate::config;
 use crate::plan::PlannedStep;
 use crate::probe::parse_mountinfo;
 use crate::provision::{
-    commands, config_name, daemon_unit, earlier_record_name, mapping_prefix, record_name,
-    volume_config_path, Invocation, ProvisionRequest, Record, ATTACH_DIRECTORY,
+    allocated_lv_bytes, commands, config_name, daemon_unit, earlier_record_name, largest_lv_bytes,
+    mapping_prefix, record_name, volume_config_path, Invocation, ProvisionRequest, Record,
+    ATTACH_DIRECTORY, SMALLEST_EXPORT_BYTES, XFS_MIN_BYTES,
 };
 use crate::state::{openat, trusted_walk, TrustedState};
 
@@ -300,6 +301,18 @@ fn run(
             )))
         }
     }
+    // A run killed between linking its first record and removing the staged
+    // name left the record with two names. A staged name is never read and
+    // is removed before every write, so it goes here too, before the record
+    // is required to have one name.
+    directory
+        .discard_staged(&record_name(volume))
+        .map_err(|error| {
+            ProvisionError::Refused(format!(
+                "{record_path}.next, the staged name of the run's record, cannot be removed: \
+                 {error}"
+            ))
+        })?;
     let stored = directory.read(&record_name(volume)).map_err(|error| {
         ProvisionError::Refused(format!(
             "{record_path} cannot be continued from: {error}. Leave it and the host as they \
@@ -410,6 +423,15 @@ impl<H: Host, C: Clock> Run<'_, H, C> {
              run released what it left"
                 .to_string()
         });
+        // After a restart the host has no NBD device to look at until the
+        // module is loaded, and the release reads the recorded one.
+        if let Err(error) = self.host.step(&PlannedStep::ModprobeNbd) {
+            return Err(ProvisionError::Kept {
+                cause,
+                release: reason(error),
+                record: self.record_path.clone(),
+            });
+        }
         self.conclude(&record, cause)
     }
 
@@ -505,6 +527,7 @@ impl<H: Host, C: Clock> Run<'_, H, C> {
             Some(uuid) => uuid.clone(),
             None => self.inspect(volume)?,
         };
+        self.daemon_not_running(volume)?;
         self.host.step(&PlannedStep::ModprobeNbd)?;
         let device = match &request.nbd_device {
             Some(device) => {
@@ -553,9 +576,76 @@ impl<H: Host, C: Clock> Run<'_, H, C> {
         Ok(uuid)
     }
 
+    /// The daemon of a volume that was never attached is not running. A run
+    /// starts it and stops it at its end, so one that runs already (started
+    /// by hand, or serving something) is refused, not stopped: only
+    /// `inactive` and `failed` are states a start may follow.
+    fn daemon_not_running(&mut self, volume: &str) -> Result<(), ExecError> {
+        let unit = daemon_unit(volume);
+        let state = printed(
+            &self
+                .host
+                .run(&commands::daemon_state(&unit), COMMAND_TIMEOUT)?,
+        );
+        if state != "inactive" && state != "failed" {
+            let state: String = state.chars().filter(char::is_ascii_graphic).collect();
+            return Err(stop(format!(
+                "{unit} is {state}: provisioning starts the daemon itself and stops it at its \
+                 end. Stop it first (`systemctl stop {unit}`) and make sure nothing uses the \
+                 volume"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The directories above a mountpoint, as far as they exist: each a
+    /// directory of root, not a link, that only root can write to. The
+    /// mount refuses anything else (`check_mount_target`), and by then the
+    /// export has been written to.
+    fn trusted_ancestors(&self, mountpoint: &str) -> Result<(), ExecError> {
+        let mut shown = PathBuf::from("/");
+        let ancestors = Path::new(mountpoint).parent().unwrap_or(Path::new("/"));
+        for component in ancestors.components() {
+            let std::path::Component::Normal(name) = component else {
+                continue;
+            };
+            shown.push(name);
+            let ancestor = shown.display();
+            let metadata = match std::fs::symlink_metadata(self.layout.at(&shown.to_string_lossy()))
+            {
+                Ok(metadata) => metadata,
+                // The run creates what is missing from here on.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let refusal = if metadata.file_type().is_symlink() {
+                format!("{ancestor} is a symbolic link")
+            } else if !metadata.is_dir() {
+                format!("{ancestor} is not a directory")
+            } else if metadata.uid() != self.layout.owner {
+                format!("{ancestor} is owned by uid {}, not by root", metadata.uid())
+            } else if metadata.mode() & 0o022 != 0 {
+                format!(
+                    "{ancestor} is writable by group or others (mode {:04o})",
+                    metadata.mode() & 0o7777
+                )
+            } else {
+                continue;
+            };
+            return Err(stop(format!(
+                "{refusal}: every directory above the mountpoint {mountpoint} must be a \
+                 directory of root that only root can write to. Choose another mountpoint with \
+                 --mountpoint, or correct the directory"
+            )));
+        }
+        Ok(())
+    }
+
     /// A mountpoint a run may use: none yet, or an empty directory of root
-    /// that only root can write to, with nothing mounted on it.
+    /// that only root can write to, with nothing mounted on it, below
+    /// directories of root that only root can write to.
     fn free_mountpoint(&mut self, mountpoint: &str) -> Result<(), ExecError> {
+        self.trusted_ancestors(mountpoint)?;
         let path = self.layout.at(mountpoint);
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -706,6 +796,36 @@ impl<H: Host, C: Clock> Run<'_, H, C> {
         record.export_bytes = Some(bytes);
         self.save(record)?;
         self.verify_backend(record)?;
+        // What `lvcreate` or `mkfs.xfs` would refuse is known here, while
+        // the volume is still new: after the first write a stopped run
+        // means creating the volume again.
+        let largest = largest_lv_bytes(bytes);
+        let lv_bytes = match record.lv_bytes {
+            Some(asked) if allocated_lv_bytes(asked) > largest => {
+                return Err(stop(format!(
+                    "--size-bytes {asked} is more than the {largest} bytes a volume group on \
+                     this export of {bytes} bytes holds (LVM keeps 1 MiB for its metadata and \
+                     allocates whole 4 MiB extents). Nothing was written to the export"
+                )))
+            }
+            Some(asked) => allocated_lv_bytes(asked),
+            None => largest,
+        };
+        if lv_bytes < XFS_MIN_BYTES {
+            return Err(stop(format!(
+                "the logical volume would hold {lv_bytes} bytes, smaller than the {} MiB of the \
+                 smallest XFS filesystem `mkfs.xfs` makes: {}. Nothing was written to the export",
+                XFS_MIN_BYTES >> 20,
+                match record.lv_bytes {
+                    Some(_) => "choose a larger --size-bytes".to_string(),
+                    None => format!(
+                        "the volume needs at least {} MiB (`max_virtual_size` in {})",
+                        SMALLEST_EXPORT_BYTES >> 20,
+                        volume_config_path(&record.volume)
+                    ),
+                }
+            )));
+        }
         // Neither the PV nor the filesystem creation uses force: an export
         // that holds anything is not a new volume's.
         let signatures = printed(
@@ -1032,6 +1152,11 @@ impl AttachDirectory {
             return Err(error);
         }
         Ok(staged)
+    }
+
+    /// Remove the staged name of `name`, if there is one.
+    fn discard_staged(&self, name: &str) -> io::Result<()> {
+        self.unlink(&Self::name(&format!("{name}.next"))?)
     }
 
     /// Give `name` the staged file's content with `publish` and sync the

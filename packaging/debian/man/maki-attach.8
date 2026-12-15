@@ -91,7 +91,16 @@ logical volume, makes the XFS filesystem, plants the volume sentinel,
 releases everything again and writes
 .IR /etc/maki/attach/name.toml .
 It refuses a volume that already has that file, an attachment record or a
-device, volume group or mount point in use, before it changes anything.
+device, volume group or mount point in use, a mount point below a directory
+that is not root's alone, and a volume whose
+.B maki@name.service
+is running, before it changes anything. Once the export is connected and
+before it writes to it, it stops when the logical volume does not fit in the
+volume group (the export less 1 MiB, in whole 4 MiB extents) or would hold
+less than 300 MiB, the smallest XFS filesystem
+.BR mkfs.xfs (8)
+makes. It holds the attach lock for the whole run, so every other volume's
+attach, detach, cleanup and grow waits until it ends.
 From its first change on it keeps a record,
 .IR /etc/maki/attach/name.provision ,
 of what it created. A run that fails either releases what it holds and

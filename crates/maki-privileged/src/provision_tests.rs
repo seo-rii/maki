@@ -283,6 +283,30 @@ fn the_commands_are_scoped_to_the_export() {
     }
 }
 
+/// What a new volume group holds, as LVM's defaults give it: measured with
+/// `vgs -o vg_free` on loop devices of 300, 304, 1024 and 1025 MiB.
+#[test]
+fn the_largest_logical_volume_is_whole_extents_after_the_metadata() {
+    const MIB: u64 = 1 << 20;
+    for (export, largest) in [
+        (300, 296),
+        (304, 300),
+        (1024, 1020),
+        (1025, 1024),
+        (1, 0),
+        (0, 0),
+    ] {
+        assert_eq!(largest_lv_bytes(export * MIB), largest * MIB, "{export}");
+    }
+    assert_eq!(largest_lv_bytes(SMALLEST_EXPORT_BYTES), XFS_MIN_BYTES);
+    assert!(largest_lv_bytes(SMALLEST_EXPORT_BYTES - 1) < XFS_MIN_BYTES);
+    for (asked, allocated) in [(1, 4 * MIB), (4 * MIB, 4 * MIB), (4 * MIB + 1, 8 * MIB)] {
+        assert_eq!(allocated_lv_bytes(asked), allocated, "{asked}");
+    }
+    // More than any export holds, so such a size is refused, not wrapped.
+    assert_eq!(allocated_lv_bytes(u64::MAX), u64::MAX);
+}
+
 #[test]
 fn the_plan_lists_the_run_in_order() {
     let text = plan(&request("demo"));
@@ -290,9 +314,11 @@ fn the_plan_lists_the_run_in_order() {
         "# provision volume demo",
         "refuse unless /etc/maki/attach/demo.toml",
         "maki volume inspect /etc/maki/volumes/demo.toml",
+        "systemctl show --property ActiveState --value maki@demo.service",
         "record the run in /etc/maki/attach/demo.provision",
         "systemctl start maki@demo.service",
         "connect 'nbd<auto>' to /run/maki/demo/nbd.sock",
+        "is at least 300 MiB",
         "wipefs --no-act",
         "pvcreate --devices",
         "vgcreate --devices",

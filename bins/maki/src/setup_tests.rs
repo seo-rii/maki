@@ -414,6 +414,35 @@ fn an_existing_backing_root_is_taken_only_from_root_or_the_daemon_user() {
     );
 }
 
+/// The backing root is handed over through a descriptor of the directory
+/// itself. Where its parent is another user's, that user can put a link in
+/// its place after the checks, and a mode set by path would follow it and
+/// close whatever it names.
+#[test]
+fn the_backing_root_is_never_handed_over_through_a_link() {
+    let host = host();
+    let elsewhere = host.directory.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = host.layout.state.join("demo");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    hand_over(&link, None).unwrap_err();
+    assert_eq!(mode(&elsewhere), 0o755);
+
+    // A file in its place is not a backing root either.
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, b"").unwrap();
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o644)).unwrap();
+    hand_over(&link, None).unwrap_err();
+    assert_eq!(mode(&link), 0o644);
+
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir(&link).unwrap();
+    std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
+    hand_over(&link, None).unwrap();
+    assert_eq!(mode(&link), 0o700);
+}
+
 /// The packaged data-plane unit may write only below the default backing
 /// root (`ReadWritePaths=/var/lib/maki/%i` under `ProtectSystem=strict`),
 /// so a volume set up anywhere else says what the unit needs before

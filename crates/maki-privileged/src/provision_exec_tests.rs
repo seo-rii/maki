@@ -102,7 +102,9 @@ impl World {
     fn connect(&self, identifier: &str) {
         self.write("sys/block/nbd0/pid", "4242\n");
         self.write("sys/block/nbd0/backend", &format!("{identifier}\n"));
-        self.write("sys/block/nbd0/size", &format!("{SECTORS}\n"));
+        let sectors = std::fs::read_to_string(self.path("fake/sectors"))
+            .unwrap_or_else(|_| format!("{SECTORS}\n"));
+        self.write("sys/block/nbd0/size", &sectors);
     }
 
     /// The active mapping of the run's logical volume on the device.
@@ -233,6 +235,16 @@ impl Host for FakeHost<'_> {
                     world.write("fake/daemon", "");
                     Vec::new()
                 }
+                ("systemctl", _) if command.arguments[0] == "show" => {
+                    let state = std::fs::read_to_string(world.path("fake/daemon")).map_or(
+                        "inactive".to_string(),
+                        |state| match state.as_str() {
+                            "" => "active".to_string(),
+                            state => state.to_string(),
+                        },
+                    );
+                    format!("{state}\n").into_bytes()
+                }
                 ("systemctl", _) => {
                     let _ = std::fs::remove_file(world.path("fake/daemon"));
                     Vec::new()
@@ -291,6 +303,19 @@ impl Host for FakeHost<'_> {
         let step = step.clone();
         self.call(line, move |world| {
             match step {
+                // The module creates its devices when it is loaded, and a
+                // loaded one changes nothing.
+                PlannedStep::ModprobeNbd => {
+                    let devices = ["nbd0", "nbd1"];
+                    let loaded = devices
+                        .iter()
+                        .any(|device| world.exists(&format!("sys/block/{device}")));
+                    for device in devices.iter().filter(|_| !loaded) {
+                        std::fs::create_dir_all(world.path(&format!("sys/block/{device}/holders")))
+                            .unwrap();
+                        world.write(&format!("sys/block/{device}/size"), "0\n");
+                    }
+                }
                 PlannedStep::MountXfs { .. } => world.write("fake/mounted", "device\n"),
                 PlannedStep::Umount { .. } => {
                     std::fs::remove_file(world.path("fake/mounted")).unwrap()
@@ -379,6 +404,7 @@ fn a_new_volume_is_provisioned_in_one_run() {
         [
             "vgs --readonly --noheadings -o vg_name",
             "maki volume inspect /etc/maki/volumes/demo.toml",
+            "systemctl show --property ActiveState --value maki@demo.service",
             "modprobe nbd",
             "allocate /dev/nbd0",
             "systemctl start maki@demo.service",
@@ -539,6 +565,27 @@ fn a_new_run_refuses_what_is_in_use_before_it_changes_the_host() {
             "/srv/demo exists and is not an empty",
         ),
         (
+            "an ancestor of the mountpoint that others can write to",
+            Box::new(|world| world.chmod("srv", 0o775)),
+            "/srv is writable by group or others",
+        ),
+        (
+            "an ancestor of the mountpoint that is a link",
+            Box::new(|world| {
+                std::fs::remove_dir(world.path("srv")).unwrap();
+                symlink(world.path("etc"), world.path("srv")).unwrap();
+            }),
+            "/srv is a symbolic link",
+        ),
+        (
+            "an ancestor of the mountpoint that is a file",
+            Box::new(|world| {
+                std::fs::remove_dir(world.path("srv")).unwrap();
+                world.write("srv", "");
+            }),
+            "/srv is not a directory",
+        ),
+        (
             "the earlier procedure's record",
             Box::new(|world| world.write("etc/maki/attach/demo.bootstrap", "volume=demo\n")),
             "earlier releases documented",
@@ -575,10 +622,46 @@ fn a_new_run_refuses_what_is_in_use_before_it_changes_the_host() {
             "{failing}: {error}"
         );
         assert!(
-            !host.called("systemctl") && world.record().is_none(),
+            !host.called("systemctl start") && world.record().is_none(),
             "{failing}"
         );
     }
+
+    // The daemon of a new volume is not running. One that is serves
+    // something else, and the end of a run would stop it.
+    for state in ["", "activating", "deactivating", "reloading"] {
+        let world = World::new();
+        world.write("fake/daemon", state);
+        let mut host = FakeHost::new(&world);
+        let error = provision_on(&mut host).unwrap_err();
+        let shown = if state.is_empty() { "active" } else { state };
+        assert!(
+            matches!(&error, ProvisionError::Refused(reason)
+                if reason.contains(&format!("maki@demo.service is {shown}"))),
+            "{state}: {error}"
+        );
+        for change in ["systemctl st", "connect", "modprobe", "allocate"] {
+            assert!(!host.called(change), "{state}: {:?}", host.calls());
+        }
+        assert!(
+            world.exists("fake/daemon"),
+            "{state}: the daemon was stopped"
+        );
+        assert!(world.record().is_none(), "{state}");
+    }
+    // A unit that failed earlier is started again; a state that cannot be
+    // read proves nothing.
+    let world = World::new();
+    world.write("fake/daemon", "failed");
+    provision_on(&mut FakeHost::new(&world)).unwrap();
+    let world = World::new();
+    let mut host = FakeHost::failing(&world, &["systemctl show"]);
+    let error = provision_on(&mut host).unwrap_err();
+    assert!(
+        matches!(&error, ProvisionError::Refused(reason) if reason.contains("systemctl show")),
+        "{error}"
+    );
+    assert!(!host.called("systemctl start") && world.record().is_none());
 
     // A volume with an attach record is attached, or was.
     let world = World::new();
@@ -714,7 +797,7 @@ fn only_a_free_device_no_attach_record_names_is_used() {
             "{what}: {error}"
         );
         assert!(
-            !host.called("systemctl") && world.record().is_none(),
+            !host.called("systemctl start") && world.record().is_none(),
             "{what}"
         );
     }
@@ -816,6 +899,73 @@ fn a_run_that_stops_releases_the_export_and_removes_its_record() {
                 "{failing}: {programs:?}"
             );
         }
+    }
+}
+
+/// The export's size is known before the first write, and so is whether
+/// the logical volume fits on it and is large enough for XFS: a run that
+/// would fail at `lvcreate` or `mkfs.xfs` stops while the volume is still
+/// new and need not be created again.
+#[test]
+fn what_cannot_fit_is_refused_before_the_export_is_written() {
+    let cases: [(&str, u64, Option<u64>, &str); 4] = [
+        (
+            "a logical volume larger than the export",
+            8 << 30,
+            Some(9 << 30),
+            "--size-bytes 9663676416 is more than",
+        ),
+        (
+            // The physical volume's metadata takes room too.
+            "a logical volume the size of the export",
+            8 << 30,
+            Some(8 << 30),
+            "--size-bytes 8589934592 is more than",
+        ),
+        (
+            "a logical volume too small for XFS",
+            8 << 30,
+            Some(128 << 20),
+            "smaller than the 300 MiB",
+        ),
+        (
+            "an export too small for XFS",
+            300 << 20,
+            None,
+            "smaller than the 300 MiB",
+        ),
+    ];
+    for (what, export, lv_bytes, expected) in cases {
+        let world = World::new();
+        world.write("fake/sectors", &format!("{}\n", export / 512));
+        let mut host = FakeHost::new(&world);
+        let mut request = request("demo");
+        request.lv_bytes = lv_bytes;
+        let error = provision_with(&mut host, &request).unwrap_err();
+        assert!(
+            matches!(&error, ProvisionError::Released { cause, wrote: false, .. }
+                if cause.contains(expected)),
+            "{what}: {error}"
+        );
+        for write in ["wipefs", "pvcreate", "vgcreate", "lvcreate", "mkfs.xfs"] {
+            assert!(!host.called(write), "{what}: {:?}", host.calls());
+        }
+        world.assert_released();
+        assert!(world.record().is_none(), "{what}");
+    }
+
+    // The largest logical volume an export gives, and the smallest XFS.
+    for (export, lv_bytes) in [
+        (8u64 << 30, Some((8u64 << 30) - (4 << 20))),
+        (304 << 20, None),
+        (8 << 30, Some(300 << 20)),
+    ] {
+        let world = World::new();
+        world.write("fake/sectors", &format!("{}\n", export / 512));
+        let mut request = request("demo");
+        request.lv_bytes = lv_bytes;
+        provision_with(&mut FakeHost::new(&world), &request)
+            .unwrap_or_else(|error| panic!("{export} {lv_bytes:?}: {error}"));
     }
 }
 
@@ -944,6 +1094,7 @@ fn a_run_that_cannot_release_is_continued_from_its_record() {
     assert_eq!(
         again.calls(),
         [
+            "modprobe nbd",
             "vgs --readonly --devices /dev/nbd0 --noheadings -o vg_uuid vg_maki_demo",
             "vgchange --devices /dev/nbd0 -an vg_maki_demo",
             "disconnect /dev/nbd0",
@@ -985,7 +1136,11 @@ fn a_run_that_cannot_release_is_continued_from_its_record() {
     );
     assert_eq!(
         again.calls(),
-        ["disconnect /dev/nbd0", "systemctl stop maki@demo.service"]
+        [
+            "modprobe nbd",
+            "disconnect /dev/nbd0",
+            "systemctl stop maki@demo.service"
+        ]
     );
     world.assert_released();
     assert!(world.record().is_none() && !world.exists("etc/maki/attach/demo.toml"));
@@ -1012,21 +1167,35 @@ fn a_killed_run_is_continued_from_what_its_record_names() {
     );
     assert_eq!(
         host.programs(),
-        ["umount", "vgs", "vgchange", "disconnect", "systemctl"]
+        [
+            "modprobe",
+            "umount",
+            "vgs",
+            "vgchange",
+            "disconnect",
+            "systemctl"
+        ]
     );
     world.assert_released();
 
     // Killed after the sentinel, and the host restarted since: nothing is
-    // connected or mapped any more, and the layout is complete.
+    // connected or mapped any more, the layout is complete, and until the
+    // run loads the nbd module the host has no NBD device to look at.
     let world = World::new();
     world.store(&finished("demo"));
     world.write(
         "proc/sys/kernel/random/boot_id",
         "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee\n",
     );
+    for device in ["nbd0", "nbd1"] {
+        std::fs::remove_dir_all(world.path(&format!("sys/block/{device}"))).unwrap();
+    }
     let mut host = FakeHost::new(&world);
     provision_on(&mut host).unwrap();
-    assert_eq!(host.calls(), ["systemctl stop maki@demo.service"]);
+    assert_eq!(
+        host.calls(),
+        ["modprobe nbd", "systemctl stop maki@demo.service"]
+    );
     assert_eq!(
         world.read("etc/maki/attach/demo.toml"),
         expected_configuration()
@@ -1145,6 +1314,57 @@ fn a_continued_run_releases_only_what_is_shown_to_be_its_own() {
         "{error}"
     );
     assert!(!host.called("vgchange") && !host.called("disconnect"));
+}
+
+/// A continued run that cannot load the module has looked at nothing: it
+/// keeps the record for the next run.
+#[test]
+fn a_continued_run_that_cannot_load_the_module_keeps_its_record() {
+    let world = World::new();
+    provision_on(&mut FakeHost::failing(&world, &["vgchange"])).unwrap_err();
+    let record = world.record().unwrap();
+    let mut host = FakeHost::failing(&world, &["modprobe"]);
+    let error = provision_on(&mut host).unwrap_err();
+    assert!(
+        matches!(&error, ProvisionError::Kept { cause: None, release, .. }
+            if release.contains("modprobe")),
+        "{error}"
+    );
+    assert_eq!(host.calls(), ["modprobe nbd"]);
+    assert_eq!(world.record().unwrap(), record);
+}
+
+/// A run killed between linking its first record and removing the staged
+/// name leaves the record with two names. That is the run's own doing and
+/// the record is whole: the next run removes the staged name and continues,
+/// where any other second name is refused.
+#[test]
+fn a_record_whose_first_publication_was_cut_is_continued_from() {
+    let world = World::new();
+    let record = Record::new(
+        &request("demo"),
+        VOLUME_UUID.into(),
+        DEVICE.into(),
+        NONCE,
+        BOOT_ID.into(),
+    );
+    world.store(&record);
+    std::fs::hard_link(
+        world.path("etc/maki/attach/demo.provision"),
+        world.path("etc/maki/attach/demo.provision.next"),
+    )
+    .unwrap();
+    let mut host = FakeHost::new(&world);
+    let error = provision_on(&mut host).unwrap_err();
+    assert!(
+        matches!(error, ProvisionError::Released { wrote: false, .. }),
+        "{error}"
+    );
+    for change in ["connect", "pvcreate", "systemctl start"] {
+        assert!(!host.called(change), "{:?}", host.calls());
+    }
+    assert!(world.record().is_none());
+    assert!(!world.exists("etc/maki/attach/demo.provision.next"));
 }
 
 /// A record that is not what a run wrote, or that another command line

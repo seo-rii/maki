@@ -28,7 +28,7 @@ volume exports and is fixed at creation.
 
 | Option | Meaning |
 |---|---|
-| `--size <size>` | Required. The export size, such as `8GiB` or `500GiB`. |
+| `--size <size>` | Required. The export size, such as `8GiB` or `500GiB`. `maki-attach provision` needs at least 301 MiB ([what a run does](#what-a-run-does), step 4). |
 | `--backing-root <dir>` | Where the volume's files go; `/var/lib/maki/<name>` by default, the only tree the packaged `maki@<name>.service` may write to. For another directory the command prints the drop-in that unit needs before `maki-attach provision` ([unit layout](../operations.md#volume-lifecycle)). |
 | `--discard` | Create the volume with discard support, as `maki volume create --discard` does. |
 
@@ -36,7 +36,9 @@ Everything is checked before the first change: the name, the size, that the
 command runs as root, that the user `maki` exists, and that none of the
 three results exists yet. Then, in this order:
 
-1. The backing directory is created for the daemon user, mode `0700`.
+1. The backing directory is created for the daemon user, mode `0700`. An
+   existing one is handed over through a descriptor of the directory
+   itself, never through a path that could have come to name a link.
 2. `/etc/maki/volumes/<name>.toml` is written, `root:maki`, mode `0640`: what
    every loader requires of a configuration
    ([configuration file](../configuration.md#configuration-file)).
@@ -124,8 +126,8 @@ identities in `/etc/maki/attach/<name>.toml`.
 |---|---|---|
 | `--vg <vg>` | `vg_maki_<name>` | The volume group to create. The name must be unused on the host. |
 | `--lv <lv>` | `data` | The logical volume to create. |
-| `--mountpoint <dir>` | `/srv/<name>` | Where the volume will be mounted. It must not exist, or be an empty directory of root that only root can write to. |
-| `--size-bytes <n>` | the whole VG | The logical volume's size, a multiple of 512. A smaller LV leaves room for `maki-attach grow`; the export size itself is fixed. |
+| `--mountpoint <dir>` | `/srv/<name>` | Where the volume will be mounted. It must not exist, or be an empty directory of root that only root can write to, and every directory above it that exists must be a directory of root, not a link, that only root can write to. |
+| `--size-bytes <n>` | the whole VG | The logical volume's size, a multiple of 512, at least 300 MiB and at most what the volume group holds: the export less 1 MiB for LVM's metadata, in whole 4 MiB extents. A smaller LV leaves room for `maki-attach grow`; the export size itself is fixed. |
 | `--nbd-device /dev/nbdN` | the lowest free one | The NBD device to work on. It is not written to the attach configuration: every attach allocates a free device. |
 | `--uuid <volume-uuid>` | from `maki volume inspect` | The volume UUID to pin, when the volume configuration is not at `/etc/maki/volumes/<name>.toml`. |
 | `--socket <path>` | `/run/maki/<name>/nbd.sock` | The daemon's NBD socket, when the volume configuration sets another. |
@@ -140,14 +142,25 @@ the file would be exposed to unrelated host LVM commands.
 ### What a run does
 
 The helper prints each command before it runs it, and `--plan` prints the
-whole list. Under the attach lock:
+whole list. The run holds the attach lock from its first check to its last
+step, so every other volume's attach, detach, cleanup and grow waits for it
+to end: seconds to minutes for a small volume, and as long as `mkfs.xfs`
+takes to discard a large one. Provision while no other volume on the host
+is being started or stopped
+([what waits on the lock](../operations.md#systemd-deployment)). Under the
+attach lock:
 
 1. **Refuse what is in use.** The attach configuration must not exist, the
    volume must have no attach record, the VG name must be unknown to
    `vgs`, `/dev/<vg>/<lv>` must not exist, and the mountpoint must be free
-   as above. A named NBD device must exist, show no connection, have no
-   holders and belong to no attach record. A query that fails stops the
-   run: absence is never inferred from an error.
+   as above, below directories of root that only root can write to (the
+   mount in step 7 refuses any other path, and by then the export has been
+   written to). `maki@<name>.service` must not be running: the run starts
+   the daemon itself and stops it at its end, so a unit that is active, or
+   starting or stopping, is refused and not stopped; one that is inactive
+   or failed is started. A named NBD device must exist, show no connection,
+   have no holders and belong to no attach record. A query that fails stops
+   the run: absence is never inferred from an error.
 2. **Record the run.** `/etc/maki/attach/<name>.provision` (root, mode
    `0600`) is published before the first change to the host. It holds the
    run's options, the volume UUID, a new connection identifier
@@ -160,8 +173,15 @@ whole list. Under the attach lock:
    binds the configured key through the key canary. Make sure it is the
    intended key: an empty volume bound to the wrong key must be recreated
    ([key binding](../operations.md#key-binding-at-first-attach)).
-4. **Refuse an export that holds anything.** `wipefs --no-act` must report
-   no signature. Neither `pvcreate` nor `mkfs.xfs` is run with force.
+4. **Refuse what cannot fit, and an export that holds anything.** The
+   export's size is read from the connected device. The logical volume
+   must fit in the volume group (`--size-bytes`, rounded up to whole 4 MiB
+   extents, against the export less 1 MiB) and hold at least 300 MiB, the
+   smallest filesystem `mkfs.xfs` makes (xfsprogs 5.19 and later; the
+   helper refuses a smaller one with any version): without `--size-bytes`
+   that is an export of at least 301 MiB. A run that stops here has written
+   nothing. Then `wipefs --no-act` must report no signature. Neither
+   `pvcreate` nor `mkfs.xfs` is run with force.
 5. **Create the PV, the VG and the LV**, each restricted to the one device
    with `--devices`. Before each command that writes, the device must still
    show the run's connection and the export size the run recorded.
@@ -257,7 +277,11 @@ does, removed its record and failed. Its message says which of two states
 the volume is in:
 
 - *Nothing was written to the export.* Resolve the cause and run the
-  command again. An export that already holds a signature is this case, and
+  command again. A `--size-bytes` the export does not hold, or a logical
+  volume under 300 MiB, is this case (for an export that is itself too
+  small, raise `max_virtual_size` in `/etc/maki/volumes/demo.toml` and
+  recreate the volume as below). An export that already holds a signature
+  is this case too, and
   it may hold data: confirm the configuration, the socket and the volume
   UUID before anything else. Never erase signatures to get past the check.
 - *The run had started writing to the export.* It reached `pvcreate`, so the
