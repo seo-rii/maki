@@ -187,7 +187,7 @@ fn trusted_directory(file: &File, owner: u32, path: &Path) -> io::Result<()> {
 /// `create`, only the last component may be created. The attach state and
 /// the attach configuration's directories are both walked so; errors name
 /// the component, and the caller says which walk it was.
-fn trusted_walk(
+pub(crate) fn trusted_walk(
     mut directory: File,
     relative: &Path,
     owner: u32,
@@ -244,7 +244,7 @@ fn private_regular_file(file: &File, owner: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn openat(directory: &File, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
+pub(crate) fn openat(directory: &File, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
     // SAFETY: the directory descriptor and NUL-terminated name are valid;
     // a successful open returns a new descriptor owned by the File.
     let fd = unsafe {

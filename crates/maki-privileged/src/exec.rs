@@ -30,6 +30,9 @@ mod allocation;
 #[path = "displaced.rs"]
 mod displaced;
 
+#[path = "provision_exec.rs"]
+pub mod provision;
+
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 #[path = "exec_fuzzing.rs"]
