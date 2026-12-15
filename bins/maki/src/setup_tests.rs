@@ -173,6 +173,50 @@ fn the_configuration_is_the_documented_local_key_profile() {
     .expect("the daemon refuses the written configuration for a new volume");
 }
 
+/// Both quick starts show the reader the file the command wrote, and the
+/// examples of the other documents are completed from the English one
+/// (`review_docs_config_examples.rs`): what they show is what the command
+/// writes for the volume they set up.
+#[test]
+fn the_quick_starts_show_the_configuration_setup_writes() {
+    let written = volume_configuration("demo", "8GiB", "/var/lib/maki/demo").unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for document in [
+        "docs/getting-started/quickstart.md",
+        "docs/ko/quickstart.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(document)).unwrap();
+        // A checkout may have CRLF line ends.
+        let mut blocks: Vec<Vec<&str>> = Vec::new();
+        let mut open = false;
+        for line in text.lines().map(str::trim_end) {
+            if open && line == "```" {
+                open = false;
+            } else if open {
+                blocks.last_mut().unwrap().push(line);
+            } else if line == "```toml" {
+                open = true;
+                blocks.push(Vec::new());
+            }
+        }
+        let shown: Vec<_> = blocks
+            .iter()
+            .filter(|block| {
+                block
+                    .iter()
+                    .any(|line| line.starts_with("config_schema_version"))
+            })
+            .collect();
+        assert_eq!(shown.len(), 1, "{document}: one volume configuration");
+        assert_eq!(
+            *shown[0],
+            written.lines().collect::<Vec<_>>(),
+            "{document} shows another configuration than `maki volume setup demo --size 8GiB` \
+             writes"
+        );
+    }
+}
+
 #[test]
 fn a_name_or_size_that_gives_no_volume_is_refused() {
     for name in ["", "-demo", "a/b", "a b", "dé", "a\"b", &"x".repeat(65)] {

@@ -87,8 +87,51 @@ maki volume setup demo --size 8GiB
 같은 볼륨을 다시 열 때도 같은 키가 필요합니다. 보관할 데이터라면 키와 볼륨 데이터를 분리하여 백업하세요. [백업·제거 안내](./backup-removal.md)
 
 ```bash
-maki volume inspect /etc/maki/volumes/demo.toml &&
+cat /etc/maki/volumes/demo.toml &&
+    maki volume inspect /etc/maki/volumes/demo.toml &&
     maki check /etc/maki/volumes/demo.toml
+```
+
+첫 명령은 `volume setup`이 작성한 설정을 그대로 보여 줍니다.
+
+```toml
+# Written by `maki volume setup demo`. docs/configuration.md describes every
+# section and the settings left at their defaults here.
+config_schema_version = 1
+
+[volume]
+name = "demo"
+# The size of the exported block device (8589934592 bytes); fixed at creation.
+max_virtual_size = "8GiB"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "1GiB"
+
+[crypto]
+provider = "local-aes-gcm-siv"
+crypto_compatibility_id = "local-aes-gcm-siv-v1"
+# The key arrives as the systemd credential `crypto-token`, which
+# maki@demo.service loads from /etc/maki/secrets/demo.token.
+key = { source = "credential", name = "crypto-token" }
+
+[crypto.capabilities]
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+
+[backing]
+root = "/var/lib/maki/demo"
+journal_segment_size = "64MiB"
+journal_max_bytes = "512MiB"
+checkpoint_reserve_bytes = "512MiB"
+journal_emergency_reserve_bytes = "256MiB"
+
+[nbd]
+socket = "/run/maki/demo/nbd.sock"
+device_block_size = 4096
+
+[control]
+socket = "/run/maki-control/demo/control.sock"
+group = "maki-admin"
 ```
 
 `inspect`에 나온 **볼륨 UUID**를 확인해 두세요. 지금은 Maki 볼륨만 생성되었고 내부 블록 장치는 비어 있습니다. 다른 암호화 공급자나 블록 크기를 쓰려면 설정을 직접 작성해 [수동으로 볼륨을 생성](../getting-started/first-volume.md#creating-a-volume-by-hand)하세요.

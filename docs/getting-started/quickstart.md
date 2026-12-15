@@ -61,6 +61,48 @@ cat /etc/maki/volumes/demo.toml &&
     maki check /etc/maki/volumes/demo.toml
 ```
 
+The first command prints the configuration as `volume setup` wrote it:
+
+```toml
+# Written by `maki volume setup demo`. docs/configuration.md describes every
+# section and the settings left at their defaults here.
+config_schema_version = 1
+
+[volume]
+name = "demo"
+# The size of the exported block device (8589934592 bytes); fixed at creation.
+max_virtual_size = "8GiB"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "1GiB"
+
+[crypto]
+provider = "local-aes-gcm-siv"
+crypto_compatibility_id = "local-aes-gcm-siv-v1"
+# The key arrives as the systemd credential `crypto-token`, which
+# maki@demo.service loads from /etc/maki/secrets/demo.token.
+key = { source = "credential", name = "crypto-token" }
+
+[crypto.capabilities]
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+
+[backing]
+root = "/var/lib/maki/demo"
+journal_segment_size = "64MiB"
+journal_max_bytes = "512MiB"
+checkpoint_reserve_bytes = "512MiB"
+journal_emergency_reserve_bytes = "256MiB"
+
+[nbd]
+socket = "/run/maki/demo/nbd.sock"
+device_block_size = 4096
+
+[control]
+socket = "/run/maki-control/demo/control.sock"
+group = "maki-admin"
+```
+
 `inspect` prints the volume UUID and the format-file sizes at full
 allocation. The [configuration reference](../configuration.md) explains
 every section of the file; the `[security]` defaults (locked secret buffers,
