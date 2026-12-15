@@ -390,6 +390,20 @@ pub fn systemd_credential_source() -> Option<FileKeySource> {
     std::env::var_os("CREDENTIALS_DIRECTORY").map(FileKeySource::credentials_directory)
 }
 
+/// New key material for a local provider: `len` bytes from the operating
+/// system's random source, in a [`SecretBuffer`] from the first byte on
+/// (`maki key generate`). A local provider reads its key as these raw
+/// bytes: 32 for AES-256-GCM-SIV, 64 for AES-256-XTS. A random source that
+/// fails gives no key, never a partly filled or zero buffer.
+pub fn generate_key(len: usize) -> Result<SecretBuffer, CryptoError> {
+    use rand::{rngs::OsRng, TryRngCore};
+    let mut key = SecretBuffer::zeroed(len);
+    OsRng
+        .try_fill_bytes(key.expose_mut())
+        .map_err(|_| CryptoError::ProviderFatal("operating-system random source failed".into()))?;
+    Ok(key)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
