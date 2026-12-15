@@ -365,10 +365,57 @@ fn unfinished(key: &Path, config: &Path, error: &str) -> String {
 /// What a finished `volume setup` reports.
 #[derive(Debug)]
 pub(crate) struct Created {
+    pub(crate) volume: String,
     pub(crate) key: PathBuf,
     pub(crate) config: PathBuf,
     pub(crate) backing_root: PathBuf,
+    /// `<state>/<volume>`: the one tree the packaged data-plane unit may
+    /// write to.
+    pub(crate) unit_root: PathBuf,
     pub(crate) superblock: maki_format::superblock::Superblock,
+}
+
+impl Created {
+    /// What a volume outside the packaged unit's tree needs before the unit
+    /// can serve it: `maki@<volume>.service` runs under
+    /// `ProtectSystem=strict` with `ReadWritePaths=/var/lib/maki/%i`, so it
+    /// could not open any other backing root for writing.
+    pub(crate) fn warning(&self) -> Option<String> {
+        (self.backing_root != self.unit_root).then(|| {
+            format!(
+                "maki@{volume}.service may write only below {}: before `maki-attach provision`, \
+                 give it this backing root with a drop-in in \
+                 /etc/systemd/system/maki@{volume}.service.d/ that holds `[Service]` and \
+                 `ReadWritePaths={}`, then run `systemctl daemon-reload`. To keep a volume on \
+                 storage of its own without a drop-in, mount that storage at the default \
+                 backing root before setup instead",
+                self.unit_root.display(),
+                self.backing_root.display(),
+                volume = self.volume,
+            )
+        })
+    }
+}
+
+/// Whether an existing empty backing root of `owner` may become the
+/// daemon's: its own, or root's, as the root directory of a new filesystem
+/// and a directory an administrator made are. Another user's is not
+/// touched.
+fn may_take_from(owner: u32, daemon: Option<Account>) -> bool {
+    daemon.is_none_or(|daemon| owner == daemon.uid || owner == 0)
+}
+
+/// Whether `directory` holds no volume and nothing else: no entry at all,
+/// or only the `lost+found` directory of a new ext4 filesystem mounted
+/// there.
+fn holds_nothing(directory: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name() != "lost+found" || !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `maki volume setup`: see the module documentation. Everything is checked
@@ -403,23 +450,20 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
     }
     let reuse_backing_root = match existing(&backing_root)? {
         None => false,
-        // A directory prepared for the volume, such as a mounted disk:
-        // empty, and the daemon's already.
+        // A directory prepared for the volume, such as the mountpoint of a
+        // new filesystem for it: it holds nothing, and is the daemon's or
+        // root's.
         Some(metadata)
             if metadata.is_dir()
-                && layout
-                    .daemon
-                    .is_none_or(|daemon| metadata.uid() == daemon.uid)
-                && std::fs::read_dir(&backing_root)
-                    .map_err(|error| format!("{backing_text}: {error}"))?
-                    .next()
-                    .is_none() =>
+                && may_take_from(metadata.uid(), layout.daemon)
+                && holds_nothing(&backing_root)
+                    .map_err(|error| format!("{backing_text}: {error}"))? =>
         {
             true
         }
         Some(_) => {
             taken.push(format!(
-                "{backing_text} (not an empty directory of the daemon user)"
+                "{backing_text} (not an empty directory of root or the daemon user)"
             ));
             false
         }
@@ -485,8 +529,10 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
         .create(request.discard)
         .map_err(|error| finish_by_hand(format!("creating the volume failed: {error}")))?;
     Ok(Created {
+        volume: volume.to_string(),
         key,
         config,
+        unit_root: layout.state.join(volume),
         backing_root,
         superblock,
     })

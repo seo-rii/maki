@@ -357,6 +357,106 @@ fn an_empty_backing_root_is_used_and_any_other_is_refused() {
     }
 }
 
+/// A partition of the volume's own: its new filesystem is mounted at the
+/// default backing root before setup. ext4 puts a root-only `lost+found`
+/// there and the root of a new filesystem is root's, and neither is a
+/// volume. Anything else in the directory is.
+#[test]
+fn a_new_filesystem_mounted_at_the_backing_root_is_used() {
+    let host = host();
+    let mounted = host.layout.state.join("demo");
+    std::fs::create_dir(&mounted).unwrap();
+    std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(mounted.join("lost+found")).unwrap();
+    let created = setup(&host.layout, &request("demo", "64MiB")).unwrap();
+    assert_eq!(created.backing_root, mounted);
+    assert_eq!(mode(&mounted), 0o700);
+    assert!(mounted.join("lost+found").is_dir());
+    assert!(mounted.join("superblock.a").is_file());
+    assert_eq!(created.warning(), None);
+
+    for (name, prepare) in [
+        (
+            "a file named lost+found",
+            Box::new(|root: &Path| std::fs::write(root.join("lost+found"), b"").unwrap())
+                as Box<dyn Fn(&Path)>,
+        ),
+        (
+            "an entry beside lost+found",
+            Box::new(|root: &Path| {
+                std::fs::create_dir(root.join("lost+found")).unwrap();
+                std::fs::create_dir(root.join("data")).unwrap();
+            }),
+        ),
+    ] {
+        let host = self::host();
+        let root = host.layout.state.join("demo");
+        std::fs::create_dir(&root).unwrap();
+        prepare(&root);
+        let before = tree(host.directory.path());
+        let error = setup(&host.layout, &request("demo", "64MiB")).unwrap_err();
+        assert!(error.contains("not an empty directory"), "{name}: {error}");
+        assert_eq!(tree(host.directory.path()), before, "{name}");
+    }
+}
+
+/// An existing backing root is taken only from the daemon user, whose it
+/// will be, or from root, whose the root of a new filesystem is.
+#[test]
+fn an_existing_backing_root_is_taken_only_from_root_or_the_daemon_user() {
+    let daemon = Account { uid: 990, gid: 990 };
+    assert!(may_take_from(0, Some(daemon)));
+    assert!(may_take_from(990, Some(daemon)));
+    assert!(!may_take_from(1000, Some(daemon)));
+    assert!(
+        may_take_from(1000, None),
+        "tests leave everything with the caller"
+    );
+}
+
+/// The packaged data-plane unit may write only below the default backing
+/// root (`ReadWritePaths=/var/lib/maki/%i` under `ProtectSystem=strict`),
+/// so a volume set up anywhere else says what the unit needs before
+/// provisioning starts it.
+#[test]
+fn a_backing_root_the_packaged_unit_cannot_write_is_pointed_out() {
+    let host = host();
+    let elsewhere = host.directory.path().join("disk");
+    let created = setup(
+        &host.layout,
+        &Request {
+            backing_root: Some(elsewhere.to_str().unwrap()),
+            ..request("demo", "64MiB")
+        },
+    )
+    .unwrap();
+    let warning = created.warning().expect("no warning");
+    let default = host.layout.state.join("demo");
+    for part in [
+        "maki@demo.service",
+        default.to_str().unwrap(),
+        &format!("ReadWritePaths={}", elsewhere.display()),
+        "/etc/systemd/system/maki@demo.service.d/",
+        "before `maki-attach provision`",
+    ] {
+        assert!(warning.contains(part), "{part}: {warning}");
+    }
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+
+    // Naming the default root is not another root.
+    let host = self::host();
+    let default = host.layout.state.join("demo");
+    let created = setup(
+        &host.layout,
+        &Request {
+            backing_root: Some(default.to_str().unwrap()),
+            ..request("demo", "64MiB")
+        },
+    )
+    .unwrap();
+    assert_eq!(created.warning(), None);
+}
+
 /// Everything that can be checked is checked before the first change: a
 /// size the format refuses, a missing package directory.
 #[test]

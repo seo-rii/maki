@@ -654,6 +654,9 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
                 "warning: volume {name} was set up, but writing the summary failed: {error}"
             );
         }
+        if let Some(warning) = created.warning() {
+            diagnostic!("warning: {warning}");
+        }
         ExitCode::SUCCESS
     }
     #[cfg(not(unix))]

@@ -29,7 +29,7 @@ volume exports and is fixed at creation.
 | Option | Meaning |
 |---|---|
 | `--size <size>` | Required. The export size, such as `8GiB` or `500GiB`. |
-| `--backing-root <dir>` | Where the volume's files go; `/var/lib/maki/<name>` by default. The directory may already exist only as an empty directory of the user `maki`, such as a disk mounted for it. |
+| `--backing-root <dir>` | Where the volume's files go; `/var/lib/maki/<name>` by default, the only tree the packaged `maki@<name>.service` may write to. For another directory the command prints the drop-in that unit needs before `maki-attach provision` ([unit layout](../operations.md#volume-lifecycle)). |
 | `--discard` | Create the volume with discard support, as `maki volume create --discard` does. |
 
 Everything is checked before the first change: the name, the size, that the
@@ -58,6 +58,36 @@ command it prints. Never delete a key to retry.
 
 Back the key file up separately from the backing directory. A volume cannot
 be read without the key it was created with.
+
+### Keeping the volume on a partition of its own
+
+A volume does not take a disk: it is ordinary files in its backing
+directory, and it needs no more of a filesystem than those files (`maki
+volume inspect` prints their sizes at full allocation;
+[capacity](../configuration.md#capacity-and-limits)). To keep them on a
+partition or a logical volume of their own, make a filesystem on it and
+mount it at the default backing directory before `volume setup`, with an
+`/etc/fstab` entry so that it is mounted again at boot:
+
+```bash
+mkfs.ext4 /dev/disk/by-partlabel/maki-demo &&
+    install -d -m 0700 /var/lib/maki/demo &&
+    mount /dev/disk/by-partlabel/maki-demo /var/lib/maki/demo &&
+    maki volume setup demo --size 8GiB
+```
+
+The device name is an example, and `mkfs.ext4` erases what it names.
+`volume setup` uses a backing directory that already exists only when it
+holds nothing, or nothing but the `lost+found` of a new ext4 filesystem,
+and belongs to root or to the user `maki`; it gives the directory to `maki`
+with mode `0700`. The [support matrix](../deployment/support-matrix.md#backing-store-below-maki)
+says which filesystems and devices below the backing directory are
+qualified.
+
+The partition bounds the volume's files. The device the volume exports is
+a separate thing: its size is `--size`, `maki-attach provision` makes the
+whole of it one LVM physical volume, and `--size-bytes` there makes the
+logical volume smaller than the volume group.
 
 ### Creating a volume by hand
 

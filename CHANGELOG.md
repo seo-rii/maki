@@ -683,7 +683,8 @@ comparisons.
   plants the sentinel and writes the attach configuration with every identity
   pinned. They replace the shell and Python blocks of the quick start and the
   provisioning guide. Neither replaces anything that exists, a key least of
-  all; a provisioning run that stops says whether the volume must be created
+  all; a new filesystem mounted at `/var/lib/maki/<name>` beforehand keeps
+  the volume on a partition of its own; a provisioning run that stops says whether the volume must be created
   again, and one that cannot release the device is continued by the same
   command. `maki key generate <key-file>` creates a key for a configuration
   written by hand. A volume provisioned this way starts with `init_sentinel =

@@ -53,6 +53,11 @@ Back the key file up separately from the backing directory. Without it the
 volume is unreadable; with it and the backing directory the volume is
 recoverable on any host.
 
+The volume is ordinary files in `/var/lib/maki/demo` and takes no disk of
+its own. To keep it on a separate partition, mount that partition's
+filesystem there before this command:
+[a partition of its own](first-volume.md#keeping-the-volume-on-a-partition-of-its-own).
+
 Look at what it made:
 
 ```bash

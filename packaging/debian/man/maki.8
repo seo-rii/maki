@@ -38,7 +38,7 @@ prepares a new volume with a key on this host, in one command run as root:
 the backing directory
 .IR /var/lib/maki/name
 (or
-.IR dir/name ),
+.IR dir ),
 owned by the daemon account
 .B maki
 with mode 0700; the configuration
@@ -53,8 +53,18 @@ a new 32-byte key in
 .IR /etc/maki/secrets/name.token ,
 readable by root alone; and the volume itself, created as the daemon
 account. It refuses a name whose key or configuration exists, or whose
-backing directory is anything but an empty directory of the daemon account,
-before it changes anything, and never replaces a key. A run that fails
+backing directory exists and is not a directory of root or of the daemon
+account that holds nothing (or only the
+.I lost+found
+of a new filesystem mounted there), before it changes anything, and never
+replaces a key. The packaged
+.B maki@name.service
+may write only below
+.IR /var/lib/maki/name :
+to keep a volume on a partition of its own, mount its filesystem there
+before this command; for another
+.B \-\-backing-root
+the command prints the drop-in the unit needs. A run that fails
 after its first change removes nothing: it says what now exists and how to
 go on. The next step is
 .B maki-attach provision
