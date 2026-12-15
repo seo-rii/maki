@@ -70,7 +70,19 @@ lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS
 
 ## 2. 볼륨 만들기
 
-명령 하나가 키, 설정, 저장 디렉터리, 볼륨을 모두 만듭니다.
+볼륨은 디스크 전체를 차지하지 않습니다. `/var/lib/maki/demo` 안의 일반 파일로 저장됩니다. `/var/lib/maki`가 있는 파일시스템을 그대로 쓰려면 아래 예시를 건너뛰고 바로 `maki volume setup`을 실행하세요.
+
+전용 파티션에 두려면 먼저 그 파티션에 파일시스템을 만들고 `/var/lib/maki/demo`에 마운트하세요. 장치 이름은 예시이며, `mkfs.ext4`는 지정한 파티션의 내용을 지웁니다.
+
+```text
+mkfs.ext4 /dev/disk/by-partlabel/maki-demo
+install -d -m 0700 /var/lib/maki/demo
+mount /dev/disk/by-partlabel/maki-demo /var/lib/maki/demo
+```
+
+재부팅 후에도 마운트되도록 `/etc/fstab`에 항목을 추가하세요. [전용 파티션에 볼륨 두기](../getting-started/first-volume.md#keeping-the-volume-on-a-partition-of-its-own)
+
+이제 명령 하나가 키, 설정, 저장 디렉터리, 볼륨을 모두 만듭니다. 전용 파티션을 쓰든 안 쓰든 같습니다.
 
 ```bash
 maki volume setup demo --size 8GiB
@@ -82,9 +94,7 @@ maki volume setup demo --size 8GiB
 | `/etc/maki/volumes/demo.toml` | 볼륨 설정입니다(`root:maki`, 권한 `0640`). 호스트 안의 AES-256-GCM-SIV 공급자, 4096바이트 블록, 8 GiB 장치로 설정합니다. [설정 안내](./configuration.md) |
 | `/var/lib/maki/demo` | 암호화된 볼륨 데이터를 보관하는 디렉터리입니다. 서비스 계정 `maki`가 소유합니다. |
 
-`--size`는 볼륨이 내보내는 블록 장치의 크기이며 생성 후에는 바꿀 수 없습니다. 이 명령은 기존 파일을 덮어쓰지 않습니다. 키, 설정, 저장 디렉터리 중 하나라도 이미 있으면 아무것도 바꾸지 않고 멈춥니다. 도중에 실패하면 무엇이 남았고 어떻게 이어 가는지 메시지로 알려 줍니다. 오류를 넘기려고 키를 지우거나 재생성하지 마세요.
-
-볼륨은 디스크 전체를 차지하지 않습니다. `/var/lib/maki/demo` 안의 일반 파일로 저장됩니다. 별도 파티션에 두려면 이 명령을 실행하기 전에 그 파티션의 파일시스템을 `/var/lib/maki/demo`에 마운트하세요. [전용 파티션에 볼륨 두기](../getting-started/first-volume.md#keeping-the-volume-on-a-partition-of-its-own)
+`--size`는 볼륨이 내보내는 블록 장치의 크기이며 생성 후에는 바꿀 수 없습니다. 이 명령은 기존 파일을 덮어쓰지 않습니다. 키나 설정이 이미 있거나, 저장 디렉터리에 새 파일시스템의 `lost+found` 외에 다른 것이 있으면 아무것도 바꾸지 않고 멈춥니다. 도중에 실패하면 무엇이 남았고 어떻게 이어 가는지 메시지로 알려 줍니다. 오류를 넘기려고 키를 지우거나 재생성하지 마세요.
 
 같은 볼륨을 다시 열 때도 같은 키가 필요합니다. 보관할 데이터라면 키와 볼륨 데이터를 분리하여 백업하세요. [백업·제거 안내](./backup-removal.md)
 

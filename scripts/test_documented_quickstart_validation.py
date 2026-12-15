@@ -71,6 +71,28 @@ class DocumentedSteps(unittest.TestCase):
             with self.subTest(command=command.strip()):
                 self.assertEqual(sum(command.strip() in block.splitlines() for block in blocks), 1)
 
+    def test_the_partition_example_is_shown_and_never_run(self):
+        # Both quick starts show how to put the volume on a partition of its
+        # own before the setup command, with the commands of the provisioning
+        # guide. The example formats a device, so it is no Bash block: the
+        # program, which runs every Bash block, must never hold it.
+        guide = (GUIDES / "first-volume.md").read_text(encoding="utf-8")
+        heading = "### Keeping the volume on a partition of its own\n"
+        section = guide[guide.index(heading) + len(heading):]
+        [block] = self.driver.fenced(section[:section.index("\n#")], "bash")
+        commands = [line.strip().removesuffix("&&").strip() for line in block.splitlines()]
+        self.assertEqual(commands[-1], self.blocks[3].strip())
+        self.assertTrue(commands[0].startswith("mkfs.ext4 "), commands)
+        for name in ("quickstart.md", "../ko/quickstart.md"):
+            with self.subTest(guide=name):
+                text = (GUIDES / name).read_text(encoding="utf-8")
+                shown = [example for example in self.driver.fenced(text, "text") if "mkfs" in example]
+                self.assertEqual(len(shown), 1, "one partition example")
+                self.assertEqual([line.strip() for line in shown[0].splitlines()], commands[:-1])
+                self.assertLess(text.index(shown[0]), text.index(self.blocks[3]),
+                                "the partition is prepared before the volume is set up")
+                self.assertNotIn("mkfs", "".join(self.driver.fenced(text, "bash")))
+
     def test_the_helpers_names_are_the_ones_the_program_reads(self):
         # The program finds the run's record and connection by the helper's
         # own names, and puts its shim first on the PATH the helper gives

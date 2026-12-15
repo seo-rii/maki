@@ -31,6 +31,22 @@ is pending for all platforms.
 
 ## 1. Create the volume
 
+The volume is ordinary files in `/var/lib/maki/demo` and takes no disk of
+its own. To use the filesystem `/var/lib/maki` is on, go straight to the
+command below. To keep the volume on a partition of its own instead, make a
+filesystem on that partition and mount it there first. The device name is
+an example, and `mkfs.ext4` erases what it names:
+
+```text
+mkfs.ext4 /dev/disk/by-partlabel/maki-demo
+install -d -m 0700 /var/lib/maki/demo
+mount /dev/disk/by-partlabel/maki-demo /var/lib/maki/demo
+```
+
+Add an `/etc/fstab` entry so that it is mounted again at boot
+([details](first-volume.md#keeping-the-volume-on-a-partition-of-its-own)).
+Then, with or without a partition of its own:
+
 ```bash
 maki volume setup demo --size 8GiB
 ```
@@ -44,19 +60,15 @@ named `demo`:
 | `/etc/maki/volumes/demo.toml` | The volume configuration, `root:maki`, mode `0640`: local AES-256-GCM-SIV, 4096-byte blocks, an 8 GiB export (fixed after creation). |
 | `/var/lib/maki/demo` | The backing directory, owned by the daemon user `maki`, holding the new volume. |
 
-It refuses, before it changes anything, a name whose key, configuration or
-backing directory already exists: it never replaces a key or a volume. If
+It refuses, before it changes anything, a name whose key or configuration
+already exists, or whose backing directory holds anything but the
+`lost+found` of a new filesystem: it never replaces a key or a volume. If
 it stops later, it says which files it left and how to continue. Never
 regenerate a key to get past an error.
 
 Back the key file up separately from the backing directory. Without it the
 volume is unreadable; with it and the backing directory the volume is
 recoverable on any host.
-
-The volume is ordinary files in `/var/lib/maki/demo` and takes no disk of
-its own. To keep it on a separate partition, mount that partition's
-filesystem there before this command:
-[a partition of its own](first-volume.md#keeping-the-volume-on-a-partition-of-its-own).
 
 Look at what it made:
 
