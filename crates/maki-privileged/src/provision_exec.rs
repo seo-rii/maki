@@ -173,6 +173,19 @@ pub struct Provisioned {
     pub lv_path: String,
 }
 
+impl Provisioned {
+    /// What the command prints for a finished run: what exists now and the
+    /// command that starts the volume, one per line.
+    pub fn summary(&self) -> String {
+        format!(
+            "provisioned volume {}: XFS on {}, for {}\n\
+             created {}\n\
+             next, start it: systemctl start maki-workload@{}.target\n",
+            self.volume, self.lv_path, self.mountpoint, self.attach_config, self.volume
+        )
+    }
+}
+
 /// Why a run did not finish, by what it left.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProvisionError {

@@ -560,14 +560,7 @@ fn provision(volume: &str, options: PlanOptions) -> ExitCode {
     {
         match maki_privileged::exec::provision::provision(&request) {
             Ok(done) => {
-                let summary = format!(
-                    "provisioned volume {}: XFS on {}, for {}
-                     created {}
-                     next, start it: systemctl start maki-workload@{}.target
-",
-                    done.volume, done.lv_path, done.mountpoint, done.attach_config, done.volume
-                );
-                if let Err(error) = print_stdout(&summary) {
+                if let Err(error) = print_stdout(&done.summary()) {
                     diagnostic!(
                         "warning: volume {volume} was provisioned ({}), but writing the summary \
                          failed: {error}",

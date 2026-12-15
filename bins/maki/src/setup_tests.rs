@@ -105,6 +105,30 @@ fn a_key_is_never_replaced() {
 }
 
 #[test]
+fn concurrent_generation_has_one_winner_and_leaves_one_whole_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("demo.token");
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| generate_key(&key, 32)))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    assert_eq!(std::fs::read(&key).unwrap().len(), 32);
+    assert_eq!(mode(&key), 0o400);
+    assert_eq!(
+        tree(directory.path()),
+        std::slice::from_ref(&key),
+        "a staged file was left"
+    );
+}
+
+#[test]
 fn a_key_needs_a_local_provider_length_and_an_existing_directory() {
     let directory = tempfile::tempdir().unwrap();
     let error = generate_key(&directory.path().join("k"), 16).unwrap_err();

@@ -432,6 +432,33 @@ fn a_new_volume_is_provisioned_in_one_run() {
     assert!(again.calls().is_empty(), "{:?}", again.calls());
 }
 
+/// What a finished run prints is three whole lines, the last one the
+/// command that starts the volume: a continued string literal once left the
+/// second and third 21 columns in.
+#[test]
+fn a_finished_run_is_summarized_in_three_lines() {
+    let done = Provisioned {
+        volume: "demo".into(),
+        attach_config: "/etc/maki/attach/demo.toml".into(),
+        mountpoint: "/srv/demo".into(),
+        lv_path: "/dev/vg_maki_demo/data".into(),
+    };
+    assert_eq!(
+        done.summary(),
+        "provisioned volume demo: XFS on /dev/vg_maki_demo/data, for /srv/demo\n\
+         created /etc/maki/attach/demo.toml\n\
+         next, start it: systemctl start maki-workload@demo.target\n"
+    );
+    assert_eq!(
+        done.summary().lines().collect::<Vec<_>>(),
+        [
+            "provisioned volume demo: XFS on /dev/vg_maki_demo/data, for /srv/demo",
+            "created /etc/maki/attach/demo.toml",
+            "next, start it: systemctl start maki-workload@demo.target",
+        ]
+    );
+}
+
 /// The options reach the commands: a named device is not allocated, a
 /// named UUID not read, and a size is the logical volume's.
 #[test]
@@ -1229,6 +1256,37 @@ fn a_record_that_cannot_be_continued_from_changes_nothing() {
 /// The record exists, with the connection identifier, before the daemon is
 /// started, and names each identity before the next command runs: a run
 /// killed anywhere leaves a record of everything it had done.
+/// The attach directory is root's, and so is everything the helper wrote
+/// into it: a record another user owns is not one of this helper's runs.
+#[test]
+fn a_record_of_another_owner_is_refused() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: a record owned by another user needs root");
+        return;
+    }
+    let world = World::new();
+    world.store(&finished("demo"));
+    std::os::unix::fs::chown(
+        world.path("etc/maki/attach/demo.provision"),
+        Some(65534),
+        Some(65534),
+    )
+    .unwrap();
+    world.connect(CONNECTION);
+    world.activate(&mapping_uuid());
+    let mut host = FakeHost::new(&world);
+    let error = provision_on(&mut host).unwrap_err();
+    assert!(
+        matches!(&error, ProvisionError::Refused(reason)
+            if reason.contains("not a regular file of root with mode 0600")
+                && reason.contains("Leave it and the host as they are")),
+        "{error}"
+    );
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+    assert_eq!(world.record().unwrap(), finished("demo"));
+}
+
 #[test]
 fn the_record_is_ahead_of_every_change() {
     let world = World::new();

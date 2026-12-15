@@ -150,36 +150,48 @@ fn misuse_of_the_new_commands_is_refused_before_anything_is_created() {
 
 /// Setup writes below `/etc/maki` and `/var/lib/maki` and creates the
 /// volume for the daemon user, which only root can do. An unprivileged
-/// caller is told so, with the failure status, and nothing is attempted. As
-/// root the test host has no `maki` account unless the package is
-/// installed: then the command names the missing account instead.
+/// caller is told so, with the failure status, and nothing is attempted.
+/// Root is refused here too, whatever the host has installed, and before
+/// anything is created: without the package there is no `maki` account or
+/// no `/etc/maki`, and with it the backing root asked for has no parent
+/// directory. The test never sets a volume up on the host it runs on.
 #[test]
 fn volume_setup_needs_root_and_the_daemon_account() {
     let name = format!("review-setup-{}", std::process::id());
-    let output = maki(&["volume", "setup", &name, "--size", "64MiB"]);
+    let nowhere = format!("/nonexistent-maki-review-{}/backing", std::process::id());
+    let output = maki(&[
+        "volume",
+        "setup",
+        &name,
+        "--size",
+        "64MiB",
+        "--backing-root",
+        &nowhere,
+    ]);
     let error = stderr(&output);
+    assert_eq!(status(&output), 1, "{error}");
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
-        assert_eq!(status(&output), 1, "{error}");
         assert!(error.contains("run it as root"), "{error}");
-    } else if status(&output) == 0 {
-        // A host with the package installed: the volume was really set up.
-        // Remove what this test made; the key never held data.
-        for path in [
-            format!("/etc/maki/secrets/{name}.token"),
-            format!("/etc/maki/volumes/{name}.toml"),
-        ] {
-            std::fs::remove_file(path).unwrap();
-        }
-        std::fs::remove_dir_all(format!("/var/lib/maki/{name}")).unwrap();
     } else {
-        assert_eq!(status(&output), 1, "{error}");
         assert!(
-            error.contains("does not exist") || error.contains("/etc/maki"),
+            error.contains("does not exist")
+                || error.contains("/etc/maki")
+                || error.contains("the backing root's parent directory"),
             "{error}"
         );
     }
-    assert!(stdout(&output).is_empty() || status(&output) == 0);
+    for left in [
+        format!("/etc/maki/secrets/{name}.token"),
+        format!("/etc/maki/volumes/{name}.toml"),
+        nowhere,
+    ] {
+        assert!(
+            std::fs::symlink_metadata(&left).is_err(),
+            "{left} was created"
+        );
+    }
 }
 
 #[test]
