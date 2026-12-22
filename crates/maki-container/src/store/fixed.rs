@@ -98,7 +98,7 @@ impl Fixed {
         let find = |commit| group::find(&*file, &*cipher, &shape, commit);
         let expected = Group {
             id: root.group,
-            pages: root.group_pages,
+            pages: root.group_size,
         };
         let last = match find(root.commit)? {
             Found::Complete(group, pages) if group == expected => pages,
@@ -123,7 +123,7 @@ impl Fixed {
         };
         let store = Self::new(file, root_cipher, cipher, root);
         if writable {
-            store.repeat_root(&root)?;
+            root::repeat(&*store.file, &*store.root_cipher, &root)?;
             store.place(&last)?;
         }
         *store.unsettled.write() = Arc::new(last);
@@ -131,7 +131,7 @@ impl Fixed {
             let root = Root {
                 commit: root.commit + 1,
                 group: group.id,
-                group_pages: group.pages,
+                group_size: group.pages,
                 ..root
             };
             if writable {
@@ -153,33 +153,9 @@ impl Fixed {
         Ok(store)
     }
 
-    /// Write both copies of `root`, unchanged where they are valid.
-    fn repeat_root(&self, root: &Root) -> io::Result<()> {
-        let sealed = root.seal(&*self.root_cipher)?;
-        for (place, sealed) in root::places(root.commit, self.shape.total_pages)
-            .into_iter()
-            .zip(sealed)
-        {
-            let valid = root::read(&*self.file, &*self.root_cipher, place)?;
-            let bytes = match valid {
-                Some((bytes, found)) if found == *root => bytes,
-                _ => sealed,
-            };
-            self.file.write_at(place * PAGE as u64, &bytes)?;
-        }
-        self.file.sync_data()
-    }
-
     /// Make `root` the current one, durably.
     fn publish(&self, root: &Root) -> io::Result<()> {
-        let sealed = root.seal(&*self.root_cipher)?;
-        for (place, bytes) in root::places(root.commit, self.shape.total_pages)
-            .into_iter()
-            .zip(sealed)
-        {
-            self.file.write_at(place * PAGE as u64, &bytes)?;
-        }
-        self.file.sync_data()
+        root::publish(&*self.file, &*self.root_cipher, root)
     }
 
     /// Write `pages` to their places, without a sync.
@@ -191,6 +167,7 @@ impl Fixed {
                 kind: Kind::Data,
                 id: *id,
                 sequence,
+                origin: [0; 16],
             };
             writer.put(self.shape.homes() + id, label, &data.0)?;
         }
@@ -257,7 +234,7 @@ impl Store for Fixed {
         let root = Root {
             commit,
             group: group.id,
-            group_pages: group.pages,
+            group_size: group.pages,
             ..progress.root
         };
         progress.publishing = Some(root);

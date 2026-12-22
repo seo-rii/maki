@@ -880,15 +880,17 @@ impl BackingSection {
 #[serde(rename_all = "kebab-case")]
 pub enum ContainerLayout {
     Fixed,
+    WriteOblivious,
 }
 
 impl ContainerLayout {
-    pub const ALL: [Self; 1] = [Self::Fixed];
+    pub const ALL: [Self; 2] = [Self::Fixed, Self::WriteOblivious];
 
     /// The layout as `layout` spells it in the configuration.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fixed => "fixed",
+            Self::WriteOblivious => "write-oblivious",
         }
     }
 }
@@ -905,6 +907,17 @@ pub struct ContainerSection {
     /// container's layout and fixed at creation.
     #[serde(default = "d_container_buffer")]
     pub write_buffer_bytes: ByteSize,
+    /// Pages with new content in each batch of the write-oblivious layout,
+    /// one of [`CONTAINER_BATCH_PAGES`]; fixed at creation.
+    #[serde(default)]
+    pub batch_pages: Option<u32>,
+}
+
+impl ContainerSection {
+    /// `batch_pages` or its default.
+    pub fn batch_pages(&self) -> u32 {
+        self.batch_pages.unwrap_or(16)
+    }
 }
 
 fn d_container_buffer() -> ByteSize {
@@ -913,6 +926,8 @@ fn d_container_buffer() -> ByteSize {
 
 /// Bounds of `backing.container.write_buffer_bytes`.
 pub const CONTAINER_BUFFER_BYTES: std::ops::RangeInclusive<u64> = 1 << 20..=1 << 30;
+/// Values of `backing.container.batch_pages`.
+pub const CONTAINER_BATCH_PAGES: [u32; 4] = [8, 16, 32, 64];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1813,6 +1828,17 @@ impl VolumeConfig {
                     "backing.container.write_buffer_bytes {buffer} must be between {} and {}",
                     CONTAINER_BUFFER_BYTES.start(),
                     CONTAINER_BUFFER_BYTES.end()
+                )));
+            }
+            if container.batch_pages.is_some() && container.layout == ContainerLayout::Fixed {
+                return Err(invalid(
+                    "backing.container.batch_pages belongs to layout \"write-oblivious\"",
+                ));
+            }
+            if !CONTAINER_BATCH_PAGES.contains(&container.batch_pages()) {
+                return Err(invalid(format!(
+                    "backing.container.batch_pages {} must be one of {CONTAINER_BATCH_PAGES:?}",
+                    container.batch_pages()
                 )));
             }
         }

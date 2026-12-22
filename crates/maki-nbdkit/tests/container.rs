@@ -10,6 +10,9 @@ use maki_nbdkit::daemon::{
 };
 
 const CONTAINER: &str = "[backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"";
+const WRITE_OBLIVIOUS: &str = "[backing.container]\nlayout = \"write-oblivious\"\n\
+                               batch_pages = 8\nwrite_buffer_bytes = \"1MiB\"";
+const LAYOUTS: [&str; 2] = [CONTAINER, WRITE_OBLIVIOUS];
 
 fn configuration(dir: &Path, container: &str) -> String {
     let key = dir.join("data.key");
@@ -86,9 +89,9 @@ fn refusal<T, E: std::fmt::Display>(result: Result<T, E>) -> String {
 
 #[tokio::test]
 async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
-    for discard in [false, true] {
+    for (discard, container) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
         let dir = tempfile::tempdir().unwrap();
-        let raw = configuration(dir.path(), CONTAINER);
+        let raw = configuration(dir.path(), LAYOUTS[container]);
         create(&raw, discard);
         let config = parse_and_validate(&raw).unwrap();
         let root = Path::new(&config.backing.root);
@@ -126,28 +129,30 @@ async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
 /// container set aside for the slots and the journal is enough.
 #[tokio::test]
 async fn a_full_volume_and_its_journal_fit() {
-    let dir = tempfile::tempdir().unwrap();
-    let raw = configuration(dir.path(), CONTAINER);
-    create(&raw, true);
-    let config = parse_and_validate(&raw).unwrap();
-    for round in 1..=4u8 {
+    for container in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = configuration(dir.path(), container);
+        create(&raw, true);
+        let config = parse_and_validate(&raw).unwrap();
+        for round in 1..=4u8 {
+            let engine = attach_from_config(&config).await.unwrap();
+            for at in 0..8u64 {
+                let data = vec![round * 16 + at as u8; 128 << 10];
+                engine
+                    .write(at * (128 << 10), &data, at % 2 == 0)
+                    .await
+                    .unwrap();
+            }
+            engine.flush().await.unwrap();
+            detach(engine).await;
+        }
         let engine = attach_from_config(&config).await.unwrap();
         for at in 0..8u64 {
-            let data = vec![round * 16 + at as u8; 128 << 10];
-            engine
-                .write(at * (128 << 10), &data, at % 2 == 0)
-                .await
-                .unwrap();
+            assert_eq!(
+                engine.read(at * (128 << 10), 4096).await.unwrap(),
+                vec![64 + at as u8; 4096]
+            );
         }
-        engine.flush().await.unwrap();
-        detach(engine).await;
-    }
-    let engine = attach_from_config(&config).await.unwrap();
-    for at in 0..8u64 {
-        assert_eq!(
-            engine.read(at * (128 << 10), 4096).await.unwrap(),
-            vec![64 + at as u8; 4096]
-        );
     }
 }
 
@@ -156,20 +161,22 @@ async fn a_full_volume_and_its_journal_fit() {
 /// on attach replaying and deleting the ones an earlier run left.
 #[tokio::test]
 async fn attaches_do_not_accumulate_journal_segments() {
-    let dir = tempfile::tempdir().unwrap();
-    let raw = configuration(dir.path(), CONTAINER);
-    create(&raw, true);
-    let config = parse_and_validate(&raw).unwrap();
-    for round in 0..3u64 {
-        let engine = attach_from_config(&config).await.unwrap();
-        engine.write(round * 512, &[7; 512], true).await.unwrap();
-        detach(engine).await;
-        let journal = build_backing_to_read(&config)
-            .unwrap()
-            .list("journal")
-            .unwrap();
-        let segments = journal.iter().filter(|name| name.starts_with("seg-"));
-        assert_eq!(segments.count(), 1, "{journal:?}");
+    for container in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = configuration(dir.path(), container);
+        create(&raw, true);
+        let config = parse_and_validate(&raw).unwrap();
+        for round in 0..3u64 {
+            let engine = attach_from_config(&config).await.unwrap();
+            engine.write(round * 512, &[7; 512], true).await.unwrap();
+            detach(engine).await;
+            let journal = build_backing_to_read(&config)
+                .unwrap()
+                .list("journal")
+                .unwrap();
+            let segments = journal.iter().filter(|name| name.starts_with("seg-"));
+            assert_eq!(segments.count(), 1, "{journal:?}");
+        }
     }
 }
 
@@ -209,19 +216,21 @@ fn the_containers_size_does_not_show_what_the_volume_supports() {
 
 #[tokio::test]
 async fn an_attached_container_is_refused_to_others_and_a_detached_one_is_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let raw = configuration(dir.path(), CONTAINER);
-    create(&raw, true);
-    let config = parse_and_validate(&raw).unwrap();
-    assert!(volume_layout_present(&config).unwrap());
-    let engine = attach_from_config(&config).await.unwrap();
-    engine.write(0, &[1; 4096], true).await.unwrap();
-    let second = refusal(attach_from_config(&config).await);
-    assert!(second.contains("VOLUME_ALREADY_ATTACHED"), "{second}");
-    detach(engine).await;
-    let backing = build_backing_to_read(&config).unwrap();
-    let report = maki_format::checker::check_volume(backing.as_ref()).unwrap();
-    assert!(report.ok(), "{}", report.render());
+    for container in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = configuration(dir.path(), container);
+        create(&raw, true);
+        let config = parse_and_validate(&raw).unwrap();
+        assert!(volume_layout_present(&config).unwrap());
+        let engine = attach_from_config(&config).await.unwrap();
+        engine.write(0, &[1; 4096], true).await.unwrap();
+        let second = refusal(attach_from_config(&config).await);
+        assert!(second.contains("VOLUME_ALREADY_ATTACHED"), "{second}");
+        detach(engine).await;
+        let backing = build_backing_to_read(&config).unwrap();
+        let report = maki_format::checker::check_volume(backing.as_ref()).unwrap();
+        assert!(report.ok(), "{}", report.render());
+    }
 }
 
 /// An inspection writes nothing, although an attach would have the last
@@ -229,24 +238,26 @@ async fn an_attached_container_is_refused_to_others_and_a_detached_one_is_read()
 /// attached its container changes, so it is refused then.
 #[tokio::test]
 async fn an_inspection_leaves_the_container_as_it_is() {
-    let dir = tempfile::tempdir().unwrap();
-    let raw = configuration(dir.path(), CONTAINER);
-    create(&raw, false);
-    let config = parse_and_validate(&raw).unwrap();
-    let engine = attach_from_config(&config).await.unwrap();
-    engine.write(0, &[1; 4096], true).await.unwrap();
-    let error = refusal(build_backing_to_inspect(&config));
-    assert!(error.contains("VOLUME_ALREADY_ATTACHED"), "{error}");
-    detach(engine).await;
-    let file = dir.path().join("volume/container");
-    let before = fs::read(&file).unwrap();
-    let first = build_backing_to_inspect(&config).unwrap();
-    let second = build_backing_to_inspect(&config).unwrap();
-    for backing in [first, second] {
-        assert!(backing.is_read_only());
-        maki_format::superblock::load_volume_superblock(backing.as_ref()).unwrap();
+    for container in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = configuration(dir.path(), container);
+        create(&raw, false);
+        let config = parse_and_validate(&raw).unwrap();
+        let engine = attach_from_config(&config).await.unwrap();
+        engine.write(0, &[1; 4096], true).await.unwrap();
+        let error = refusal(build_backing_to_inspect(&config));
+        assert!(error.contains("VOLUME_ALREADY_ATTACHED"), "{error}");
+        detach(engine).await;
+        let file = dir.path().join("volume/container");
+        let before = fs::read(&file).unwrap();
+        let first = build_backing_to_inspect(&config).unwrap();
+        let second = build_backing_to_inspect(&config).unwrap();
+        for backing in [first, second] {
+            assert!(backing.is_read_only());
+            maki_format::superblock::load_volume_superblock(backing.as_ref()).unwrap();
+        }
+        assert!(fs::read(&file).unwrap() == before, "an inspection wrote");
     }
-    assert!(fs::read(&file).unwrap() == before, "an inspection wrote");
 }
 
 #[tokio::test]
@@ -293,6 +304,36 @@ async fn a_configuration_that_does_not_match_the_container_is_refused() {
                 .len(),
             len
         );
+    }
+    // What only the other layout has.
+    let dir_oblivious = tempfile::tempdir().unwrap();
+    let oblivious = configuration(dir_oblivious.path(), WRITE_OBLIVIOUS);
+    create(&oblivious, false);
+    for (raw, to, words) in [
+        (
+            &oblivious,
+            CONTAINER,
+            "backing.container.layout is \"fixed\"",
+        ),
+        (
+            &raw,
+            WRITE_OBLIVIOUS,
+            "backing.container.layout is \"write-oblivious\"",
+        ),
+        (
+            &oblivious,
+            &WRITE_OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 16"),
+            "backing.container.batch_pages is 16, but the volume's container was created with 8",
+        ),
+    ] {
+        let from = if raw.contains(CONTAINER) {
+            CONTAINER
+        } else {
+            WRITE_OBLIVIOUS
+        };
+        let config = parse_and_validate(&raw.replace(from, to)).unwrap();
+        let error = refusal(attach_from_config(&config).await);
+        assert!(error.contains(words), "{to}: {error}");
     }
     // Another key.
     fs::remove_file(dir.path().join("data.key")).unwrap();
@@ -376,6 +417,16 @@ fn container_settings_are_checked_before_anything_is_created() {
             "3000000 is not a size class",
         ),
         ("layout", "size = \"2MiB\"\nlayout", "too small"),
+        (
+            "layout",
+            "batch_pages = 8\nlayout",
+            "batch_pages belongs to layout",
+        ),
+        (
+            CONTAINER,
+            &WRITE_OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 9"),
+            "batch_pages 9 must be one of [8, 16, 32, 64]",
+        ),
         (
             "[backing]\n",
             &format!("{inside}[backing]\n"),

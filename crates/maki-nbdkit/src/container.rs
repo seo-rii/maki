@@ -59,6 +59,9 @@ fn need(config: &VolumeConfig) -> Result<Need, ConfigError> {
 fn layout(section: &ContainerSection) -> Layout {
     match section.layout {
         ContainerLayout::Fixed => Layout::Fixed,
+        ContainerLayout::WriteOblivious => Layout::WriteOblivious {
+            batch_pages: section.batch_pages(),
+        },
     }
 }
 
@@ -88,7 +91,19 @@ fn check_configured(
              with {stored}; it is fixed at creation"
         )))
     };
-    if layout(section) != shape.layout {
+    if let (
+        Layout::WriteOblivious {
+            batch_pages: configured,
+        },
+        Layout::WriteOblivious {
+            batch_pages: stored,
+        },
+    ) = (layout(section), shape.layout)
+    {
+        if configured != stored {
+            return refuse("batch_pages", configured.to_string(), stored.to_string());
+        }
+    } else if layout(section) != shape.layout {
         return refuse(
             "layout",
             format!("{:?}", section.layout.as_str()),
@@ -128,6 +143,7 @@ fn check_configured(
 pub(crate) fn layout_name(layout: Layout) -> &'static str {
     match layout {
         Layout::Fixed => ContainerLayout::Fixed.as_str(),
+        Layout::WriteOblivious { .. } => ContainerLayout::WriteOblivious.as_str(),
     }
 }
 

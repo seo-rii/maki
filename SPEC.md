@@ -1733,14 +1733,18 @@ page contents.
   ciphertext of a 36-byte header and 4032 bytes of data, and the 16-byte tag.
   Associated data is ASCII `maki-container-v1` followed by the page's number
   in the file as a little-endian u64. The header holds an identifier (u64),
-  the sealing commit (u64), the kind (u32: 1 data, 2 descriptor) and 16 zero
-  bytes. All integers are little-endian.
+  the sealing commit, in layout 2 the batch (u64), the kind (u32: 1 data,
+  2 descriptor, in layout 2 also 3 dummy and 4 lost) and 16 bytes that are
+  zero in layout 1 and the origin in layout 2. All integers are
+  little-endian.
 - **Root.** The public bytes `MAKICTR1` followed by one frame of the same
   form over the rest of the page, under the root key: version (u32, 1),
   layout (u32), identity (16 bytes), pages of the file (u64), write buffer
   pages, inode pages, chunk pages and chunks (u32 each), commit number (u64),
-  the identity (16 bytes) and page count (u32) of the commit's group, and
-  zeros. The root of commit `n` is stored in pages `n mod 2` and
+  the identity (16 bytes) and page count (u32) of the commit's group, in
+  layout 2 batches instead of pages and then the new pages of a batch (u32)
+  and the number of the last batch (u64), and zeros. An opener MUST refuse
+  a non-zero byte that its layout does not define. The root of commit `n` is stored in pages `n mod 2` and
   `pages - 2 + n mod 2`.
 - **Files.** The first logical pages hold a table of 128-byte file records,
   31 to a page, and one of 16-byte chunk records, 252 to a page. A chunk is
@@ -1753,20 +1757,53 @@ page contents.
   in order. A descriptor (kind 2) holds the group's identity, its page count
   and, for each of up to 166 pages, the logical page and its tag.
 
+- **Layout 2, `write-oblivious`.** Between the root pages lie `B` extents of
+  `1 + 2a` pages, `a` being 8, 16, 32 or 64: as many as fit, but no more than
+  `(2^32 - 1) / 2a`. A last remainder stays unused. Batches are numbered from
+  1 on, and batch `b` is written, as one write, to extent `b mod B`. With `N`
+  logical pages, `R = ceil(N / a)`, `M = ceil(N / 900)` and `K` the batches
+  that the largest commit takes, `B` MUST be at least `R + 2K`. The pages of
+  batch `b` are its descriptor, `a` new pages, and the logical pages
+  `(b mod R) * a` to `(b mod R) * a + a - 1` with the content the last commit
+  left them. A new page that the commit does not need, and a moved one that
+  does not exist or was never written, is a dummy: kind 3, identifier
+  `2^64 - 1`, data zero. A moved page that no longer authenticates becomes
+  kind 4 with its own identifier, and stays damage until it is written again.
+- **Origin.** 8 random bytes chosen for each attempt at a commit, the batch's
+  index in the commit and the commit's number of batches (u32 each). The
+  first 8 bytes of the root's group identity repeat the random bytes; its
+  other 8 are zero.
+- **Descriptor of layout 2.** Kind 2, its batch as identifier. Bytes 0 to 7
+  of the data are the commit number; from byte 32 come the `a` logical page
+  numbers (u32) of the new pages; from byte 432 come the places (u32) of the
+  logical pages from `(b mod M) * 900` on, at most 900. All else is zero. A
+  place is `(b mod B) * 2a + i` for page `i` after the descriptor of batch
+  `b`, and `2^32 - 1` stands for none. The places are those of the last
+  commit, with the moves of the earlier batches of the same commit applied.
+
 A page that does not authenticate, or is not the one its place should hold, is
 damage. A read of an inner file reports it as missing bytes, never as content
 or zeros, so that the volume's redundant copies and repairs apply. A write of
 a part of it MUST leave the rest of the page as non-zero bytes that no
 checksum of the volume format accepts.
 
-A commit takes everything written to any file so far. It MUST (1) write the
-group of commit `n + 1` to half `(n + 1) mod 2` of the log and sync, (2) write
-both copies of the root of `n + 1` and sync, and only then (3) write the pages
-to their places. The pages of commit `n` MUST be durable in their places
-before the half that holds them is written again. After a failed sync, or a
-failed write of a place, those pages MUST be served from memory and written
-again before a later sync counts for them. Every `sync` of an inner file or
-directory is a commit, so all of SPEC §12 holds above it.
+A commit takes everything written to any file so far. In layout 1 it MUST (1)
+write the group of commit `n + 1` to half `(n + 1) mod 2` of the log and sync,
+(2) write both copies of the root of `n + 1` and sync, and only then (3) write
+the pages to their places. The pages of commit `n` MUST be durable in their
+places before the half that holds them is written again. After a failed sync,
+or a failed write of a place, those pages MUST be served from memory and
+written again before a later sync counts for them. Every `sync` of an inner
+file or directory is a commit, so all of SPEC §12 holds above it.
+
+In layout 2 a commit takes the fewest batches that hold its new pages, at
+least one. It MUST (1) write its batches in order and sync, (2) write both
+copies of the root of `n + 1` and sync, and only then (3) let its pages be
+found in their new places, moved ones first and new ones over them. After a
+failure in step 1 the same batches are written again from the first. After
+one in step 2 that root MUST be published before any other batch is written.
+Which places a commit writes, in which order and in what sizes MUST follow
+from the number of its first batch and the number of its batches alone.
 
 An opener selects the newest root that authenticates, and requires both
 copies of one generation that authenticate to be equal. It MUST load that
@@ -1776,6 +1813,15 @@ generation's root is unreadable beside an incomplete next group. A writable
 open MUST write both root copies and the last group's places again and sync
 them, with the directory, before the first new commit. A read-only open
 writes nothing and completes the last group in memory.
+
+In layout 2 the group is the commit's batches, all with one origin but for
+the index. The opener rebuilds the map of places from the last `M`
+descriptors, beginning with the first batch of a commit. For a damaged
+descriptor it MUST take the new pages from their own headers and the slice
+from the descriptors of an earlier turn, and refuse the container when one of
+those new pages is damaged too. A page whose batch is not the last one
+written to its extent is damage. A writable open MUST write the batches of an
+adopted commit again and sync them before it publishes their root.
 
 ## Directory layout
 

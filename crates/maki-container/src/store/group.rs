@@ -18,7 +18,7 @@ use rand::TryRngCore;
 use crate::page::{self, corrupt, Data, Kind, Label, DATA, PAGE, TAG};
 use crate::plan::{Shape, BATCH_PAGES, DESCRIPTOR_ENTRIES, ROOT_PAGES};
 
-use super::{Pages, Writer};
+use super::{undamaged, Pages, Writer};
 
 const PREFIX: usize = 48;
 const ENTRY: usize = 8 + TAG;
@@ -77,6 +77,7 @@ pub(super) fn write(
             kind: Kind::Data,
             id: *id,
             sequence: commit,
+            origin: [0; 16],
         };
         let tag = writer.put(first + at as u64, label, &data.0)?;
         entries.extend_from_slice(&id.to_le_bytes());
@@ -95,20 +96,12 @@ pub(super) fn write(
             kind: Kind::Descriptor,
             id: at as u64,
             sequence: commit,
+            origin: [0; 16],
         };
         writer.put(start(shape, commit) + at as u64, label, &data.0)?;
     }
     writer.flush()?;
     Ok(group)
-}
-
-/// `Err` of [`corrupt`] kinds as `None`; a failed read stays an error.
-fn undamaged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 /// Read what the half of commit `commit` holds.

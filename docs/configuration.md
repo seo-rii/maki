@@ -1252,15 +1252,15 @@ one encrypted file of a fixed size, so that the backing directory shows
 neither the volume's structure nor how much of it is in use. It needs
 `backing.metadata_key`, whose secret then protects the container's pages
 instead of single metadata files, and is refused together with
-`rollback_protection`. `maki volume setup --container fixed` writes the
-section. [What it hides from whom, its costs and its
-limits](access-pattern-protection.md) come first: the `fixed` layout is no
-protection against someone who compares several copies of the disk or watches
-its I/O.
+`rollback_protection`. `maki volume setup --container <layout>` writes the
+section. [What each layout hides from whom, its costs and its
+limits](access-pattern-protection.md) come first: `fixed` is no protection
+against someone who compares several copies of the disk or watches its I/O,
+and `write-oblivious` none against someone who watches reads.
 
 Attach and the offline commands refuse a container without the section, the
-section without a container, and a `layout`, `size` or `write_buffer_bytes`
-other than the container's. The container holds the volume and its journal at
+section without a container, and a `layout`, `size`, `write_buffer_bytes` or
+`batch_pages` other than the container's. The container holds the volume and its journal at
 their largest, so `checkpoint_reserve_bytes` and
 `journal_emergency_reserve_bytes` have no effect in it. A `journal_max_bytes`
 raised, or a `journal_segment_size` lowered, beyond what the container was
@@ -2061,9 +2061,10 @@ None of the other limits may be `0`.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `layout` | string | required | `fixed` ([what it hides](access-pattern-protection.md#what-each-observer-learns)). Fixed at creation |
+| `layout` | string | required | `fixed` or `write-oblivious` ([what each hides](access-pattern-protection.md#what-each-observer-learns)). Fixed at creation |
 | `size` | byte size | unset | A size class: 4, 5, 6 or 7 times a power of two, at least `"1MiB"`. Unset takes the smallest that holds the volume and its journal. Fixed at creation |
-| `write_buffer_bytes` | byte size | `"8MiB"` | Written data held in memory until a sync commits it, `"1MiB"` to `"1GiB"`. Twice this much memory and log space is used. Fixed at creation |
+| `write_buffer_bytes` | byte size | `"8MiB"` | Written data held in memory until a sync commits it, `"1MiB"` to `"1GiB"`. `fixed` uses twice this much memory and log space, `write-oblivious` four times as much space. Fixed at creation |
+| `batch_pages` | integer | `16` | `write-oblivious` only: new pages, and as many moved ones, in each batch; `8`, `16`, `32` or `64` ([costs](access-pattern-protection.md#costs)). Fixed at creation |
 
 ### `[backing.rollback_protection]`
 

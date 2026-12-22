@@ -12,6 +12,7 @@ use crate::plan::BATCH_PAGES;
 
 pub(crate) mod fixed;
 mod group;
+pub(crate) mod rolling;
 
 /// New content by logical page.
 pub(crate) type Pages = BTreeMap<u64, Arc<Data>>;
@@ -32,6 +33,15 @@ pub(crate) trait Store: Send + Sync {
     /// include the pages, or newer ones, in its next commit. Callers do not
     /// commit concurrently.
     fn commit(&self, pages: &Arc<Pages>) -> io::Result<()>;
+}
+
+/// `Err` of damage as `None`; a failed read stays an error.
+fn undamaged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Writes sealed pages at rising positions, adjacent ones in one call.

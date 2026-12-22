@@ -141,7 +141,7 @@ impl Fixture {
     }
 
     /// The volume in a container; its key is in the fixture's directory.
-    fn contained() -> Self {
+    fn contained(layout: &str) -> Self {
         Self::with_backing(|directory| {
             use std::os::unix::fs::OpenOptionsExt;
             let key = directory.join("metadata.key");
@@ -157,7 +157,7 @@ impl Fixture {
                  journal_max_bytes = \"2MiB\"\n\
                  metadata_key = {{ source = \"file\", name = {key:?} }}\n\
                  [backing.container]\n\
-                 layout = \"fixed\"\n\
+                 layout = {layout:?}\n\
                  write_buffer_bytes = \"1MiB\"\n"
             )
         })
@@ -485,9 +485,15 @@ fn acknowledged_fua_survives_repeated_sigkill_restart() {
 /// what was written, whenever the daemon was killed.
 #[test]
 fn a_container_keeps_acknowledged_writes_across_repeated_sigkill_restart() {
-    for barrier in ["flush", "fua"] {
+    for (barrier, layout) in [
+        ("flush", "fixed"),
+        ("fua", "fixed"),
+        ("flush", "write-oblivious"),
+        ("fua", "write-oblivious"),
+    ] {
         let size = std::cell::Cell::new(None);
-        repeated_crash(barrier, Fixture::contained, |fixture| {
+        let fixture = || Fixture::contained(layout);
+        repeated_crash(barrier, fixture, |fixture| {
             use std::os::unix::fs::MetadataExt;
             let mut names: Vec<_> = std::fs::read_dir(&fixture.root)
                 .unwrap()

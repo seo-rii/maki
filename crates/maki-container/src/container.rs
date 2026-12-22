@@ -17,6 +17,7 @@ use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
 use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
+use crate::store::rolling::Rolling;
 use crate::store::{Pages, Store};
 
 /// The container file.
@@ -506,6 +507,9 @@ fn attach(
     }
     let store: Box<dyn Store> = match root.shape.layout {
         Layout::Fixed => Box::new(Fixed::open(file, root_cipher, cipher, roots, writable)?),
+        Layout::WriteOblivious { .. } => {
+            Box::new(Rolling::open(file, root_cipher, cipher, roots, writable)?)
+        }
     };
     let fs = Fs::decode(root.shape, |page| {
         let mut data = Data::zeroed();
@@ -624,10 +628,14 @@ impl ContainerBacking {
             shape,
             commit: 0,
             group: [0; 16],
-            group_pages: 0,
+            group_size: 0,
+            written: 0,
         };
         let store: Box<dyn Store> = match shape.layout {
             Layout::Fixed => Box::new(Fixed::create(file, root_cipher, cipher, root)?),
+            Layout::WriteOblivious { .. } => {
+                Box::new(Rolling::create(file, root_cipher, cipher, root)?)
+            }
         };
         // The first commit writes every table.
         let mut state = State::new(Fs::new(shape));

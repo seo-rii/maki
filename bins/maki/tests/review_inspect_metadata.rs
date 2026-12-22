@@ -181,6 +181,11 @@ fn offline_inspection_and_checks_use_only_the_configured_metadata_key() {
 /// and say what the container is; without its section they refuse it.
 #[test]
 fn a_volume_in_a_container_is_inspected_and_checked_offline() {
+    contained_volume_is_read_offline("fixed", None);
+    contained_volume_is_read_offline("write-oblivious", Some(16));
+}
+
+fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("volume");
     let config_path = directory.path().join("volume.toml");
@@ -198,9 +203,10 @@ fn a_volume_in_a_container_is_inspected_and_checked_offline() {
         config("contained", &root),
         serde_json::to_string(key.to_str().unwrap()).unwrap()
     );
+    let batches = batch_pages.map_or(String::new(), |pages| format!("batch_pages = {pages}\n"));
     let contained = format!(
-        "{sealed}[backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"\n\
-         [limits]\nmax_plaintext_bytes = \"4MiB\"\n[nbd]\nmaximum_io = \"128KiB\"\n"
+        "{sealed}[backing.container]\nlayout = {layout:?}\nwrite_buffer_bytes = \"1MiB\"\n\
+         {batches}[limits]\nmax_plaintext_bytes = \"4MiB\"\n[nbd]\nmaximum_io = \"128KiB\"\n"
     );
     volume_config::write(&config_path, &contained).unwrap();
     let maki = |args: &[&str]| {
@@ -221,7 +227,11 @@ fn a_volume_in_a_container_is_inspected_and_checked_offline() {
         field(&printed, "metadata encryption"),
         "AES-256-GCM-SIV (container)"
     );
-    assert_eq!(field(&printed, "container layout"), "fixed");
+    assert_eq!(field(&printed, "container layout"), layout);
+    match batch_pages {
+        Some(pages) => assert_eq!(field(&printed, "container batch pages"), pages.to_string()),
+        None => assert!(!printed.contains("batch pages")),
+    }
     assert_eq!(
         field(&printed, "container file bytes"),
         before.len().to_string()

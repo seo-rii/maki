@@ -7,10 +7,16 @@ that: the whole volume, journal and metadata included, lives in one file of a
 fixed, coarse size, and every byte of it is authenticated ciphertext or random
 bytes that look the same.
 
-A container of the `fixed` layout hides a volume's structure and use from
-someone who sees the disk **once**. It does not hide which parts change over
-time, and it is no protection of access patterns. The tables below say what
-each observer still learns.
+A container has one of two layouts, chosen at creation:
+
+- `fixed` hides the volume's structure and use from someone who sees the disk
+  **once**. It does not hide which parts change over time.
+- `write-oblivious` also hides **which** data was written from someone who
+  compares copies or watches every write. How much was written, and when,
+  still shows.
+
+Neither hides reads. No layout is complete protection of access patterns, and
+the tables below say what each observer still learns.
 
 ## Which observer do you have?
 
@@ -35,21 +41,50 @@ older copy back is a different attack ([below](#rollback)).
 AES-256-GCM-SIV under a secret, random 32-byte key and on the operating
 system's random number generator.
 
-| Information | Sealed directory | `fixed` container |
-|---|---|---|
-| Contents, exact geometry, maps, sequence numbers | Hidden from all | Hidden from all |
-| That Maki is used, and in which format | Visible | Visible: the eight bytes `MAKICTR1` at both ends |
-| Names, number and sizes of the volume's files | Visible | Hidden from all: one file `container` and an empty `container.lock` |
-| Block size, discard support | Often follows from file sizes | Hidden from all, except as far as A3 and A4 can infer it from the pattern |
-| Logical capacity | Follows from file sizes and shard numbers | Only the size class: steps of 14 to 25 % |
-| Space in use, free space, holes, growth | Visible as extents | A1: hidden. A2 to A4: see the next row |
-| Which places changed, and how many | A2 to A4 | A2 to A4: every changed page. The places are fixed, so repeated changes of one place, regions never written so far and growth into new regions show |
-| Order and time of writes | A3, A4 | A3, A4: when each commit happened and how many pages it carried |
-| What is read, and when | A4 | A4: the places read. One place always holds the same part of the volume |
-| Discards | Visible as holes | A1: hidden, no hole is ever made. A2 to A4: a discard changes journal and map pages, and the pages at both ends of the discarded range, like small writes there |
+| Information | Sealed directory | `fixed` container | `write-oblivious` container |
+|---|---|---|---|
+| Contents, exact geometry, maps, sequence numbers | Hidden from all | Hidden from all | Hidden from all |
+| That Maki is used, and in which format | Visible | Visible: the eight bytes `MAKICTR1` at both ends | As `fixed`; A2 to A4 also tell the layout and its batch size |
+| Names, number and sizes of the volume's files | Visible | Hidden from all: one file `container` and an empty `container.lock` | As `fixed` |
+| Block size, discard support | Often follows from file sizes | Hidden from all, except as far as A3 and A4 can infer it from the pattern | Hidden from A1 and A2. A3 and A4: only through the number and time of batches, and A4 through reads |
+| Logical capacity | Follows from file sizes and shard numbers | Only the size class: steps of 14 to 25 % | As `fixed` |
+| Space in use, free space, holes, growth | Visible as extents | A1: hidden. A2 to A4: see the next row | Hidden from A1 to A3 |
+| Which places changed | A2 to A4 | A2 to A4: every changed page. The places are fixed, so repeated changes of one place, regions never written so far and growth into new regions show | The places that changed are the next ones in turn, whatever was written. A1 to A3 cannot link them to data or to each other |
+| How much was written | A2 to A4 | A2 to A4: the number of changed pages | A2 to A4: the number of batches |
+| Order and time of writes | A3, A4 | A3, A4: when each commit happened and how many pages it carried | A3, A4: when each commit happened and how many batches it took. Not the order inside it |
+| What is read, and when | A4 | A4: the places read. One place always holds the same part of the volume | A4: the places read, and from them which data was written: [see below](#why-watching-reads-undoes-it) |
+| Discards | Visible as holes | A1: hidden, no hole is ever made. A2 to A4: a discard changes journal and map pages, and the pages at both ends of the discarded range, like small writes there | A discard is a small write like any other |
 
 In a `fixed` container the first places hold the container's own tables. A2
 to A4 can tell changes of those tables from changes of data.
+
+### What `write-oblivious` still tells
+
+Every commit is a run of batches of one size. Each holds `batch_pages` places
+for new content and moves as many pages that nobody wrote; what is not needed
+is a dummy. The batches go around the container in order. Two workloads that
+commit equally often and need equally many batches leave exactly the same
+trace of writes, byte for byte in place and size (tested:
+`write_oblivious.rs`). What remains:
+
+- **Time.** Each FLUSH, FUA write and journal roll is a commit, so a busy
+  moment differs from an idle one, and a workload's rhythm shows.
+- **Volume.** A commit takes one batch for every `batch_pages` changed pages.
+  A checkpoint, a large sequential write and a single small write therefore
+  look different. Larger batches make steps coarser: below one batch, all
+  commits look the same.
+- **A crash.** The first commit after a crash repeats places that an
+  interrupted one wrote before.
+
+### Why watching reads undoes it
+
+A read goes to the page's current place, which the observer saw being written,
+so they learn when that content was written. And before a batch is written,
+its moved pages are read from where they were. Which logical page moves when
+is public, so these reads tell, for each place, which page it holds. After one
+turn, A4 can follow every page. Take `write-oblivious` for protection against
+A2 and A3 only: where the observer sees reads too, it hides no more than
+`fixed`.
 
 What no layout hides: that a volume exists, its size class, the timestamps of
 the container file, whether the daemon runs, and everything visible above
@@ -57,32 +92,40 @@ the backing, such as the NBD export, the filesystem on it, logs and metrics.
 
 ## Costs
 
-| | `fixed` container |
-|---|---|
-| Disk space | All of it from the start: every unit's slot (1.125 times the volume at 4 KiB units with the local GCM-SIV provider), the journal at its limit, 1.6 % framing, the redo log, rounded up to a size class |
-| Space back from a discard | None on the disk. The freed blocks are reused inside the volume |
-| Time to create | One write of the whole container, about 1 GiB/s on the machine measured below |
-| Memory | At most 2 × (write buffer + tables) + 1 MiB of pages, 64 bytes for every 252 KiB of capacity and 512 bytes for every file slot. `maki volume inspect` prints the bound as `container memory bound` |
-| Writes | Every changed page is written twice, to the log and to its place, and each FLUSH, FUA write and journal roll adds two syncs, descriptors and a root pair |
+| | `fixed` container | `write-oblivious` container |
+|---|---|---|
+| Disk space | All of it from the start: every unit's slot (1.125 times the volume at 4 KiB units with the local GCM-SIV provider), the journal at its limit, 1.6 % framing, the redo log, rounded up to a size class | About twice that: two places for every page, 1.5 to 6 % for descriptors, and room for two of the largest commits |
+| Largest container | 16 TiB of slots and journal | 4 TiB |
+| Space back from a discard | None on the disk. The freed blocks are reused inside the volume | None |
+| Time to create | One write of the whole container, about 1 GiB/s on the machine measured below | The same for its size |
+| Memory | At most 2 × (write buffer + tables) + 1 MiB of pages, 64 bytes for every 252 KiB of capacity and 512 bytes for every file slot. `maki volume inspect` prints the bound as `container memory bound` | Half of the first part, and 4 bytes for each 4032-byte page: 1 MiB for each GiB of capacity |
+| Writes | Every changed page is written twice, to the log and to its place, and each FLUSH, FUA write and journal roll adds two syncs, descriptors and a root pair | Each batch writes `1 + 2 × batch_pages` pages, however few of them are needed, and reads those it moves. The same two syncs and root pair |
+| Time to attach | Reads the tables and the last commit | Also reads one page for every 900 pages of capacity, 16 at a time: about 34,000 for a 100 GiB volume |
 
 `maki-benchmark` on one 4-vCPU cloud VM with one virtio disk, December 2026:
 a 256 MiB volume, 4 KiB units, local GCM-SIV, 256 MiB journal limit. The
 bytes written are the disk's own count, divided by the bytes the benchmark
-wrote. Take the ratios, not the numbers.
+wrote. Take the ratios, not the numbers. The last three
+columns are `write-oblivious`.
 
-| Workload | Sealed directory | `fixed` container |
-|---|---|---|
-| 4 KiB random write, FUA, 1 at a time | 1207/s, p99 2.9 ms, 5.6 × written | 954/s, p99 2.4 ms, 17 × written |
-| 4 KiB random write, FUA, 16 at a time | 1772/s, p99 12 ms, 5.5 × written | 1140/s, p99 19 ms, 17 × written |
-| 4 KiB random write, FLUSH every 64 | 12650/s, p99 1.4 ms, 2.1 × written | 9962/s, p99 1.4 ms, 6.8 × written |
-| 128 KiB sequential write, FLUSH every 16 | 131 MiB/s, p99 4.9 ms, 1.9 × written | 79 MiB/s, p99 32 ms, 4 × written |
-| 4 KiB random read, 16 at a time | 33582/s | 37539/s |
-| Disk space after creation | 0.04 MiB | 640 MiB |
+| Workload | Sealed directory | `fixed` | Batches of 8 | Batches of 16 | Batches of 64 |
+|---|---|---|---|---|---|
+| 4 KiB random write, FUA, 1 at a time | 1622/s, p99 2.4 ms, 5.5 × | 1109/s, p99 2.5 ms, 17 × | 922/s, p99 2.5 ms, 38 × | 718/s, p99 3.4 ms, 71 × | 275/s, p99 6.4 ms, 264 × |
+| 4 KiB random write, FUA, 16 at a time | 1680/s, p99 16 ms, 5.5 × | 1111/s, p99 24 ms, 17 × | 1066/s, p99 22 ms, 38 × | 837/s, p99 28 ms, 70 × | 301/s, p99 75 ms, 263 × |
+| 4 KiB random write, FLUSH every 64 | 11302/s, p99 1.6 ms, 2.1 × | 9536/s, p99 1.4 ms, 6.8 × | 10610/s, p99 1.5 ms, 11 × | 11741/s, p99 1.5 ms, 20 × | 6882/s, p99 1.3 ms, 70 × |
+| 128 KiB sequential write, FLUSH every 16 | 138 MiB/s, p99 6 ms, 1.9 × | 77 MiB/s, p99 30 ms, 4 × | 74 MiB/s, p99 35 ms, 4.4 × | 78 MiB/s, p99 32 ms, 4.6 × | 65 MiB/s, p99 33 ms, 5.3 × |
+| 4 KiB random read, 16 at a time | 39916/s | 35578/s | 35653/s | 37330/s | 46673/s |
+| Disk space after creation | 0.035 MiB | 640 MiB | 1280 MiB | 1280 MiB | 1280 MiB |
+
+A FUA write or FLUSH of the volume is three commits, for the journal and the
+two copies of its durable proof, and each of them takes at least one batch.
+Small synchronous writes therefore cost the most, and they cost in proportion
+to the batch size; large ones cost little more than in `fixed`.
 
 ## Create a volume in a container
 
 ```bash
-maki volume setup demo --size 8GiB --container fixed
+maki volume setup demo --size 8GiB --container write-oblivious
 ```
 
 or, for `maki volume create`, before the first creation:
@@ -96,7 +139,8 @@ journal_segment_size = "64MiB"
 journal_max_bytes = "512MiB"
 
 [backing.container]
-layout = "fixed"
+layout = "write-oblivious"
+batch_pages = 16
 ```
 
 - The directory must be empty (`lost+found` aside), and its filesystem needs
@@ -110,8 +154,11 @@ layout = "fixed"
   tell even less about the capacity.
 - An interrupted creation leaves `container.next`, which the next
   `maki volume create` with the same configuration removes and starts over.
-- Layout, size and write buffer are fixed at creation, and attach refuses a
-  configuration that differs.
+- `batch_pages` belongs to `write-oblivious` alone. Small batches cost less
+  for each small FLUSH, large ones less for each byte of a large one and tell
+  less about its size.
+- Layout, size, write buffer and batch size are fixed at creation, and attach
+  refuses a configuration that differs.
 - An existing volume is never converted. Create a new volume and
   [restore the data into it](durable-recovery.md#sealed-metadata-v1).
 
@@ -128,9 +175,11 @@ writes nothing where the directory is read-only for the user.
 
 ## What a crash leaves
 
-Every sync commits all files of the volume at once: the changed pages go to
-the redo log, then a root page names them, and only then are they written to
-their places. After a crash the volume's files are exactly as they were at
+Every sync commits all files of the volume at once. In `fixed`, the changed
+pages go to the redo log, then a root page names them, and only then are they
+written to their places. In `write-oblivious`, the batches go to places that
+nothing current occupies, and then a root page names the last of them. After a
+crash the volume's files are exactly as they were at
 some moment no earlier than the last acknowledged FLUSH or FUA write. The
 journal, checkpoint and recovery rules of the
 [volume format](durable-recovery.md) run unchanged above that. Two details
@@ -146,12 +195,23 @@ differ from a directory:
   container's own tables, which are not stored twice, makes the volume
   unreadable unless the redo log still repeats them.
 
+In `write-oblivious`, a damaged page that nobody rewrites is also moved again
+and again. The first move logs `a damaged container page is given up` and
+keeps the loss as such, so the page stays an error and never becomes older
+content. A page the disk cannot **read** at all is different: the commit that
+would move it fails, with it every write from then on, until the file is
+copied to a sound disk with the unreadable pages replaced by anything, for
+example with `ddrescue`. A damaged descriptor is made up for from the rest of
+its batch and from its repetition a turn earlier.
+
 ## Rollback
 
 A container authenticates every page in its place, not its age. Putting the
-whole container back to an earlier copy, or single places back to earlier
-contents, passes authentication as it does for a sealed directory. Only an
-independent witness detects that. The
+whole container back to an earlier copy passes authentication as it does for
+a sealed directory. So does putting single places of a `fixed` container back
+to earlier contents; in `write-oblivious` the place of a page names the batch
+it must be from, and an older one is damage. Only an independent witness
+detects the rollback of the whole. The
 [rollback-protected backing](rollback-protection.md) keeps its own on-disk
 format and is not available together with a container; the configuration is
 refused.
@@ -161,14 +221,14 @@ refused.
 | Approach | Hides | Cost | Decision |
 |---|---|---|---|
 | Pad and preallocate the existing files | Holes; sizes in part | Space | Not enough: names, number and roles of the files stay |
-| One fixed container, pages in fixed places | Structure and use, from A1 | Space in full; writes twice | This layout. Every later one needs its fixed file, page format and atomic commits |
+| One fixed container, pages in fixed places | Structure and use, from A1 | Space in full; writes twice | `fixed`. Every other layout needs its fixed file, page format and atomic commits |
 | Relocate each written block to a random free place | Little: the new places show how much was written, and the old ones what became free | A map, garbage collection | Rejected. Random relocation alone is not access-pattern protection |
-| Write-only ORAM: the places written follow a public schedule | Which data was written, from A2 and A3 | A constant factor in writes and space | Suits a log-structured container |
+| Write-only ORAM: the places written follow a public schedule | Which data was written, from A2 and A3 | A constant factor in writes and space | `write-oblivious`: the deterministic kind ([DetWoORAM](https://arxiv.org/abs/1706.03827)), which needs no search for free places, no garbage collection and no stash |
 | Constant-rate I/O with dummy batches | When and how much was written | Bandwidth spent while idle | Combines with the previous one |
 | Full ORAM ([Path ORAM](https://arxiv.org/abs/1202.5150)) | Reads as well, from A4 | A logarithmic factor in every access, memory for a stash and position map | For small volumes at most |
 
-`fixed` is the only layout this release has. The rows below it are not
-implemented; choose a volume's storage for what the tables above say today.
+Constant-rate I/O and full ORAM are not implemented. Choose a volume's storage
+for what the tables above say today.
 
 The container sits below the volume format, at the `Backing` trait, so the
 journal, checkpoint, recovery and every codec stay as they are, and a volume

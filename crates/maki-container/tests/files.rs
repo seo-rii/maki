@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::{create, open, process, KEYS};
 use maki_backing::{Backing, BackingFile, FileBacking, MemBacking, VOLUME_ALREADY_ATTACHED};
-use maki_container::{ContainerBacking, CHUNK_BYTES, CONTAINER, DATA, LOCK, STAGED};
+use maki_container::{ContainerBacking, Layout, CHUNK_BYTES, CONTAINER, DATA, LOCK, STAGED};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -23,11 +23,10 @@ fn directory(dir: &tempfile::TempDir) -> Arc<dyn Backing> {
     Arc::new(FileBacking::new(dir.path()).unwrap())
 }
 
-#[test]
-fn the_namespace_answers_as_a_linux_directory_does() {
+fn the_namespace_answers_as_a_linux_directory_does(layout: Layout) {
     namespace_parity::check("ContainerBacking", || {
         let disk = memory();
-        create(&disk, 8);
+        create(layout, &disk, 8);
         Box::new(open(&disk).unwrap())
     });
 }
@@ -59,20 +58,19 @@ fn contents(backing: &dyn Backing, dir: &str) -> Vec<(String, Option<Vec<u8>>)> 
 
 /// Random operations have the same results and leave the same contents as
 /// on the in-memory backing, across syncs and re-attaches.
-#[test]
-fn random_operations_match_the_in_memory_backing() {
+fn random_operations_match_the_in_memory_backing(layout: Layout) {
     std::thread::scope(|scope| {
         for seed in 0..8 {
-            scope.spawn(move || random_operations(seed));
+            scope.spawn(move || random_operations(layout, seed));
         }
     });
 }
 
-fn random_operations(seed: u64) {
+fn random_operations(layout: Layout, seed: u64) {
     const NAMES: [&str; 5] = ["a", "b", "dir/a", "dir/b", "dir/deep/c"];
     let mut rng = StdRng::seed_from_u64(seed);
     let disk = memory();
-    create(&disk, 20);
+    create(layout, &disk, 20);
     let mut container = open(&disk).unwrap();
     let model = MemBacking::new();
     for backing in [&container as &dyn Backing, &model] {
@@ -139,10 +137,9 @@ fn random_operations(seed: u64) {
     drop(container);
 }
 
-#[test]
-fn an_open_file_outlives_its_name_and_frees_its_space_afterwards() {
+fn an_open_file_outlives_its_name_and_frees_its_space_afterwards(layout: Layout) {
     let disk = memory();
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let container = open(&disk).unwrap();
     let free = container.free_bytes().unwrap();
     let file = container.open("f", true).unwrap();
@@ -170,10 +167,9 @@ fn an_open_file_outlives_its_name_and_frees_its_space_afterwards() {
     assert!(!container.exists("f").unwrap());
 }
 
-#[test]
-fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space() {
+fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space(layout: Layout) {
     let disk = memory();
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let container = open(&disk).unwrap();
     let free = container.free_bytes().unwrap().unwrap();
     let reserved = container.open("reserved", true).unwrap();
@@ -201,10 +197,9 @@ fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space() {
     container.sync_dir("").unwrap();
 }
 
-#[test]
-fn locks_exclude_like_flock_and_one_attach_excludes_another() {
+fn locks_exclude_like_flock_and_one_attach_excludes_another(layout: Layout) {
     let disk = memory();
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let container = open(&disk).unwrap();
     let kind = |result: io::Result<Box<dyn maki_backing::VolumeLock>>| {
         result.err().map(|error| error.kind())
@@ -229,7 +224,7 @@ fn locks_exclude_like_flock_and_one_attach_excludes_another() {
 
     let dir = tempfile::tempdir().unwrap();
     let disk = directory(&dir);
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let first = open(&disk).unwrap();
     for held in [
         open(&directory(&dir)),
@@ -247,11 +242,10 @@ fn locks_exclude_like_flock_and_one_attach_excludes_another() {
     open(&directory(&dir)).unwrap();
 }
 
-#[test]
-fn a_read_only_container_answers_reads_and_refuses_every_change() {
+fn a_read_only_container_answers_reads_and_refuses_every_change(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let disk = directory(&dir);
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let container = open(&disk).unwrap();
     container.create_dir_all("dir").unwrap();
     let file = container.open("dir/f", true).unwrap();
@@ -288,12 +282,11 @@ fn a_read_only_container_answers_reads_and_refuses_every_change() {
     assert!(common::image(&*disk) == before, "a read changed the disk");
 }
 
-#[test]
-fn only_an_empty_directory_becomes_a_container() {
+fn only_an_empty_directory_becomes_a_container(layout: Layout) {
     let disk = memory();
     disk.open("superblock.a", true).unwrap();
     let refused = |disk: &Arc<dyn Backing>| {
-        ContainerBacking::create(disk, &KEYS, common::shape(8), common::ID, |_| {
+        ContainerBacking::create(disk, &KEYS, common::shape(layout, 8), common::ID, |_| {
             Ok::<_, io::Error>(())
         })
         .err()
@@ -311,16 +304,22 @@ fn only_an_empty_directory_becomes_a_container() {
     assert!(maki_container::is_container(&*disk).unwrap());
     let unfinished = open(&disk).err().unwrap();
     assert!(unfinished.to_string().contains("did not finish"));
-    create(&disk, 8);
+    create(layout, &disk, 8);
     assert_eq!(disk.list("").unwrap(), [CONTAINER, LOCK]);
     assert!(refused(&disk).unwrap().contains("it holds container"));
 
     // Content that fails leaves nothing behind.
     let disk = memory();
-    let failed = ContainerBacking::create(&disk, &KEYS, common::shape(8), common::ID, |inner| {
-        inner.open("f", true).unwrap();
-        Err::<(), _>("no")
-    });
+    let failed = ContainerBacking::create(
+        &disk,
+        &KEYS,
+        common::shape(layout, 8),
+        common::ID,
+        |inner| {
+            inner.open("f", true).unwrap();
+            Err::<(), _>("no")
+        },
+    );
     assert!(matches!(
         failed,
         Err(maki_container::CreateError::Content("no"))
@@ -328,10 +327,9 @@ fn only_an_empty_directory_becomes_a_container() {
     assert_eq!(disk.list("").unwrap(), [LOCK]);
 }
 
-#[test]
-fn another_key_and_a_foreign_file_are_told_apart() {
+fn another_key_and_a_foreign_file_are_told_apart(layout: Layout) {
     let disk = memory();
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let error = ContainerBacking::open(&disk, &maki_test_support::FakeContainerKeys(8))
         .err()
         .unwrap();
@@ -353,10 +351,9 @@ fn another_key_and_a_foreign_file_are_told_apart() {
 
 /// Writers keep changing one
 /// chunk while readers, syncs and discards run over it.
-#[test]
-fn concurrent_readers_never_see_a_mixed_or_failed_page() {
+fn concurrent_readers_never_see_a_mixed_or_failed_page(layout: Layout) {
     let disk = memory();
-    create(&disk, 16);
+    create(layout, &disk, 16);
     let container = open(&disk).unwrap();
     let file = container.open("f", true).unwrap();
     file.set_len(CHUNK_BYTES).unwrap();
@@ -401,4 +398,16 @@ fn concurrent_readers_never_see_a_mixed_or_failed_page() {
         file.read_at((at * block) as u64, &mut bytes).unwrap();
         assert!(bytes.iter().all(|byte| *byte == bytes[0]), "block {at}");
     }
+}
+
+for_each_layout! {
+    fn the_namespace_answers_as_a_linux_directory_does;
+    fn random_operations_match_the_in_memory_backing;
+    fn an_open_file_outlives_its_name_and_frees_its_space_afterwards;
+    fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space;
+    fn locks_exclude_like_flock_and_one_attach_excludes_another;
+    fn a_read_only_container_answers_reads_and_refuses_every_change;
+    fn only_an_empty_directory_becomes_a_container;
+    fn another_key_and_a_foreign_file_are_told_apart;
+    fn concurrent_readers_never_see_a_mixed_or_failed_page;
 }
