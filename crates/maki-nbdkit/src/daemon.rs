@@ -253,7 +253,7 @@ fn unlock_directory(
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     if let Some(section) = &config.backing.container {
         let key = load_metadata_key(config, offline)?;
-        return crate::container::open(config, section, backing, &key, progress);
+        return crate::container::open(config, section, backing, &key, offline, progress);
     }
     let sealed = has_sealed_superblock(backing.as_ref())?;
     match (sealed, config.backing.metadata_key.is_some()) {

@@ -1815,13 +1815,41 @@ one in step 2 that root MUST be published before any other batch is written.
 Which places a commit writes, in which order and in what sizes MUST follow
 from the number of its first batch and the number of its batches alone.
 
+A commit of layout 2 MAY be made in `T` steps of `k` batches each, `k` being 1
+to 8. It then has `T * k` batches, the last ones filled with dummies, and its
+number is that of the last commit plus `T`. Each step does (1) and (2) for its
+own batches; the commit number of its root is one more than that of the root
+before. The roots of all steps but the last repeat the group and the number
+of the last batch of the last finished commit, so an opener finds that one.
+Only the last step makes anything durable, and only after it are the commit's
+pages found in their new places.
+
+A container MAY be written at a steady pace: one step of the same `k` at every
+beat of a clock, a commit of dummies when nothing was written, and no write in
+between. Then the writes of an attached container MUST be the same whatever is
+done with it, except after an error of the disk or a damaged page. A beat that
+is missed MUST be left out, never made up for between two others. A sync waits
+for the step that makes its changes durable, and MUST fail if a commit that
+had them fails after the sync began.
+
+A container of layout 2 MAY be held in memory: the sealed frame of every
+logical page, read when it is attached and replaced as pages are written. Each
+read of a page still authenticates the frame, as the page of its present
+place. One that does not authenticate MUST be read again from the disk before
+it counts as damage. Apart from that, no read and no move reads the disk, and
+the reads of the attach MUST NOT depend on what the container holds, except
+after damage or an interrupted commit.
+
 An opener selects the newest root that authenticates, and requires both
 copies of one generation that authenticate to be equal. It MUST load that
 commit's group in full, adopt a complete group of the next commit whose root
 was not published, and refuse the container as damaged when the other
 generation's root is unreadable beside an incomplete next group. In layout 2
 a next place in which nothing authenticates, not even the batch of a turn ago,
-counts as an incomplete group. A writable open MUST write both root copies and
+counts as an incomplete group. One whose first descriptor carries a commit
+number of two or more above the root's had steps to go, and says nothing about
+the unreadable root. A complete next group is adopted with the number after
+the root's, whatever its descriptors say. A writable open MUST write both root copies and
 the last group's places again, replace a damaged copy of the other
 generation's root from its sound one, and sync them, with the directory,
 before the first new commit. A read-only open

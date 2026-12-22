@@ -2,23 +2,25 @@
 //! namespace of [`Fs`] and the pages of a [`Store`].
 
 use std::io;
-use std::ops::Range;
+use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use maki_backing::{
     lock_held, try_lock_volume, Backing, BackingFile, ContainerKeys, VolumeLock, WitnessAnswer,
 };
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use rand::rngs::{OsRng, StdRng};
 use rand::{RngCore, SeedableRng};
 
 use crate::fs::{page_of, Fs, Place};
+use crate::pace::{Beat, Cover, Pace, Pacer, MOST_BATCHES};
 use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
 use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
 use crate::store::rolling::Rolling;
-use crate::store::{AttachProgress, Failed, Pages, Store};
+use crate::store::{AttachProgress, Failed, Pages, Steps, Store};
 
 /// The container file.
 pub const CONTAINER: &str = "container";
@@ -53,7 +55,23 @@ pub fn is_container(disk: &dyn Backing) -> io::Result<bool> {
 
 /// A volume namespace inside one container file.
 pub struct ContainerBacking {
+    shared: Arc<Attached>,
+}
+
+/// What the backing, its files and its locks hold. The thread of a paced
+/// container holds [`Shared`] alone, and has ended before that, and with it
+/// the lock on the container, is let go here.
+struct Attached {
+    pacer: Option<Pacer>,
     shared: Arc<Shared>,
+}
+
+impl Deref for Attached {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
 }
 
 struct Shared {
@@ -61,9 +79,15 @@ struct Shared {
     store: Box<dyn Store>,
     root: Root,
     read_only: bool,
-    /// Held by the one commit under way; taken before `state`.
+    /// The one commit under way holds it; taken before `state`.
     turn: Mutex<()>,
     state: Mutex<State>,
+    /// Only the pacer's thread commits.
+    paced: bool,
+    /// Notified after each attempt of that thread, and when it ends.
+    attempted: Condvar,
+    /// [`Backing::release_writer`] succeeded.
+    released: AtomicBool,
     /// Released last, once no handle can use the container any more.
     _lock: Arc<dyn VolumeLock>,
 }
@@ -79,6 +103,20 @@ struct State {
     /// Changes made, and how many of them are durable.
     changes: u64,
     durable: u64,
+    /// The last failed commit of a paced container.
+    failure: Option<Failure>,
+    /// A paced container commits nothing any more.
+    ended: bool,
+}
+
+struct Failure {
+    /// Which one it was, counted from 1.
+    number: u64,
+    /// The changes that the commit had, and all before them.
+    changes: u64,
+    error: io::Error,
+    /// No commit succeeded since.
+    lasts: bool,
 }
 
 impl State {
@@ -90,7 +128,13 @@ impl State {
             committing_data: 0,
             changes: 0,
             durable: 0,
+            failure: None,
+            ended: false,
         }
+    }
+
+    fn failures(&self) -> u64 {
+        self.failure.as_ref().map_or(0, |failure| failure.number)
     }
 
     /// The content of a present page that is not on disk yet.
@@ -173,18 +217,98 @@ fn pieces(offset: u64, len: usize) -> impl Iterator<Item = (u64, Range<usize>, u
     })
 }
 
+/// The same error for one more caller.
+fn copy_of(error: &io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
+}
+
+/// Lets nobody wait for commits that will not come, however their thread
+/// ends.
+struct End<'a>(&'a Shared);
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().ended = true;
+        self.0.attempted.notify_all();
+    }
+}
+
 impl Shared {
     fn writable(&self) -> io::Result<()> {
         if self.read_only {
             Err(read_only())
+        } else if self.released.load(Ordering::Acquire) {
+            Err(io::Error::other("the container was released"))
         } else {
             Ok(())
+        }
+    }
+
+    /// Commit at every beat until there is none.
+    fn keep_pace(&self, beat: &dyn Beat, batches: u32) {
+        let _end = End(self);
+        let due = || beat.due();
+        while beat.prepare() {
+            let changes = self.state.lock().changes;
+            let result = self.commit(&Steps::Paced { batches, due: &due });
+            let mut state = self.state.lock();
+            let failed = state.failure.as_ref().is_some_and(|last| last.lasts);
+            match result {
+                Ok(_) => {
+                    if let Some(last) = &mut state.failure {
+                        last.lasts = false;
+                    }
+                    if failed {
+                        tracing::info!("the container is written again");
+                    }
+                }
+                Err(error) => {
+                    if !failed {
+                        tracing::error!(%error, "a paced container commit failed");
+                    }
+                    state.failure = Some(Failure {
+                        number: state.failures() + 1,
+                        changes,
+                        error,
+                        lasts: true,
+                    });
+                }
+            }
+            drop(state);
+            self.attempted.notify_all();
+        }
+    }
+
+    /// Wait for the commits of [`Self::keep_pace`] until `done`, or until
+    /// one fails that had every change made before the call.
+    fn wait(&self, done: impl Fn(&State, u64) -> bool) -> io::Result<()> {
+        let mut state = self.state.lock();
+        let (changes, failures) = (state.changes, state.failures());
+        loop {
+            if done(&state, changes) {
+                return Ok(());
+            }
+            let failure = state.failure.as_ref();
+            let failure = failure.filter(|last| last.number > failures && last.changes >= changes);
+            if let Some(last) = failure {
+                return Err(copy_of(&last.error));
+            }
+            if state.ended {
+                return Err(io::Error::other("the container is written no more"));
+            }
+            self.attempted.wait(&mut state);
         }
     }
 
     /// Commit every change made before the call, if any is not durable.
     fn sync(&self) -> io::Result<()> {
         self.writable()?;
+        if self.paced {
+            return self.wait(|state, changes| state.durable >= changes);
+        }
         let wanted = self.state.lock().changes;
         let _turn = self.turn.lock();
         // Another caller's commit may have carried them while this one
@@ -192,27 +316,32 @@ impl Shared {
         if self.state.lock().durable >= wanted {
             return Ok(());
         }
-        self.commit()
+        self.commit(&Steps::One).map(|_| ())
     }
 
     /// Wait until another page fits into the write buffer.
     fn make_room(&self) -> io::Result<()> {
+        if self.paced {
+            return self.wait(|state, _| self.has_room(state));
+        }
         let _turn = self.turn.lock();
         if self.has_room(&self.state.lock()) {
             return Ok(());
         }
-        self.commit()
+        self.commit(&Steps::One).map(|_| ())
     }
 
     fn has_room(&self, state: &State) -> bool {
         state.dirty.len() + state.committing_data < self.root.shape.write_buffer_pages as usize
     }
 
-    /// Commit everything written so far. The caller holds `turn`.
-    fn commit(&self) -> io::Result<()> {
+    /// Commit everything written so far. The caller holds `turn`, or is the
+    /// one thread that commits. `false`: told to stop, it did not.
+    fn commit(&self, steps: &Steps<'_>) -> io::Result<bool> {
         loop {
-            match self.try_commit() {
-                Ok(()) => return Ok(()),
+            match self.try_commit(steps) {
+                Ok(()) => return Ok(true),
+                Err(Failed::Stopped) => return Ok(false),
                 Err(Failed::Io(error)) => return Err(error),
                 // Now they count as changed, so the next attempt has them.
                 Err(Failed::Needs(tables)) => {
@@ -223,7 +352,7 @@ impl Shared {
         }
     }
 
-    fn try_commit(&self) -> Result<(), Failed> {
+    fn try_commit(&self, steps: &Steps<'_>) -> Result<(), Failed> {
         let (pages, tables, changes) = {
             let mut state = self.state.lock();
             let tables = state.fs.take_changed();
@@ -235,10 +364,10 @@ impl Shared {
             state.committing = Arc::new(pages);
             (state.committing.clone(), tables, state.changes)
         };
-        let result = if pages.is_empty() {
+        let result = if pages.is_empty() && matches!(steps, Steps::One) {
             Ok(())
         } else {
-            self.store.commit(&pages)
+            self.store.commit(&pages, steps)
         };
         let mut state = self.state.lock();
         state.committing = Arc::default();
@@ -508,12 +637,24 @@ fn attach(
     name: &str,
     writable: bool,
     lock: Arc<dyn VolumeLock>,
+    cover: &Cover,
     progress: &AttachProgress<'_>,
 ) -> io::Result<ContainerBacking> {
     let file = disk.open(name, false)?;
     let root_cipher = keys.root()?;
     let roots = root::load(&*file, &*root_cipher)?;
     let root = roots.current;
+    let asks = cover.resident || cover.pace.is_some();
+    if asks && root.shape.layout == Layout::Fixed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the fixed layout shows what is written whatever the pace",
+        ));
+    }
+    let pace = cover.pace.clone().filter(|_| writable);
+    if let Some(Pace { batches, .. }) = &pace {
+        assert!((1..=MOST_BATCHES).contains(batches), "{batches} batches");
+    }
     let cipher = keys.pages(&root.id)?;
     if writable {
         // Only a copy of the file can have holes; every later write must
@@ -523,8 +664,16 @@ fn attach(
     let store: Box<dyn Store> = match root.shape.layout {
         Layout::Fixed => Box::new(Fixed::open(file, root_cipher, cipher, roots, writable)?),
         Layout::WriteOblivious { .. } => {
-            let store = Rolling::open(file, root_cipher, cipher, roots, writable, progress)?;
-            Box::new(store)
+            let resident = cover.resident;
+            Box::new(Rolling::open(
+                file,
+                root_cipher,
+                cipher,
+                roots,
+                writable,
+                resident,
+                progress,
+            )?)
         }
     };
     let fs = Fs::decode(root.shape, |page| {
@@ -533,14 +682,15 @@ fn attach(
         progress();
         Ok(data)
     })?;
-    Ok(ContainerBacking::new(
+    ContainerBacking::new(
         disk.clone(),
         store,
         root,
         !writable,
         State::new(fs),
         lock,
-    ))
+        pace,
+    )
 }
 
 /// Fill the new file with random bytes, which no observer tells from
@@ -568,18 +718,30 @@ impl ContainerBacking {
         read_only: bool,
         state: State,
         lock: Arc<dyn VolumeLock>,
-    ) -> Self {
-        Self {
-            shared: Arc::new(Shared {
-                disk,
-                store,
-                root,
-                read_only,
-                turn: Mutex::new(()),
-                state: Mutex::new(state),
-                _lock: lock,
+        pace: Option<Pace>,
+    ) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            disk,
+            store,
+            root,
+            read_only,
+            turn: Mutex::new(()),
+            state: Mutex::new(state),
+            paced: pace.is_some(),
+            attempted: Condvar::new(),
+            released: AtomicBool::new(false),
+            _lock: lock,
+        });
+        let pacer = pace.map(|Pace { batches, beat }| {
+            let (shared, own) = (shared.clone(), beat.clone());
+            Pacer::start(beat, move || shared.keep_pace(&*own, batches))
+        });
+        Ok(Self {
+            shared: Arc::new(Attached {
+                pacer: pacer.transpose()?,
+                shared,
             }),
-        }
+        })
     }
 
     /// Create a container of `shape` in the empty directory `disk` and put
@@ -664,7 +826,8 @@ impl ContainerBacking {
             false,
             state,
             lock.clone(),
-        ));
+            None,
+        )?);
         container.shared.sync()?;
         let value = content(container.clone()).map_err(CreateError::Content)?;
         container.shared.sync()?;
@@ -675,14 +838,20 @@ impl ContainerBacking {
 
     /// Attach the container in `disk`.
     pub fn open(disk: &Arc<dyn Backing>, keys: &dyn ContainerKeys) -> io::Result<Self> {
-        Self::open_with_progress(disk, keys, &|| {})
+        Self::open_with(disk, keys, &Cover::default(), &|| {})
     }
 
-    /// [`Self::open`], which reads tables that grow with the capacity,
-    /// calling `progress` as it gets on.
-    pub fn open_with_progress(
+    /// [`Self::open`] with `cover`. It reads tables that grow with the
+    /// capacity, or all of a resident container, calling `progress` as it
+    /// gets on.
+    ///
+    /// # Panics
+    ///
+    /// If the pace is not one to [`MOST_BATCHES`] batches.
+    pub fn open_with(
         disk: &Arc<dyn Backing>,
         keys: &dyn ContainerKeys,
+        cover: &Cover,
         progress: &AttachProgress<'_>,
     ) -> io::Result<Self> {
         if !disk.exists(CONTAINER)? {
@@ -696,7 +865,8 @@ impl ContainerBacking {
         let lock = try_lock_volume(&**disk, LOCK)?;
         // Its name may have reached the page cache only.
         disk.sync_dir("")?;
-        attach(disk, keys, CONTAINER, true, Arc::from(lock), progress)
+        let lock = Arc::from(lock);
+        attach(disk, keys, CONTAINER, true, lock, cover, progress)
     }
 
     /// Open the container for reading only: nothing on disk changes, and
@@ -708,7 +878,8 @@ impl ContainerBacking {
                 maki_backing::VOLUME_ALREADY_ATTACHED.to_string()
             })
         })?;
-        attach(disk, keys, CONTAINER, false, Arc::from(lock), &|| {})
+        let (lock, cover) = (Arc::from(lock), Cover::default());
+        attach(disk, keys, CONTAINER, false, lock, &cover, &|| {})
     }
 
     /// The sizes this container was created with.
@@ -723,7 +894,7 @@ impl ContainerBacking {
 }
 
 struct ContainerFile {
-    shared: Arc<Shared>,
+    shared: Arc<Attached>,
     id: u32,
 }
 
@@ -815,7 +986,23 @@ impl Backing for ContainerBacking {
         self.shared.disk.has_freshness_authority()
     }
 
+    /// The last beat of a paced container. The next attach begins where it
+    /// ended.
     fn release_writer(&self) -> io::Result<()> {
+        if let Some(pacer) = &self.shared.pacer {
+            loop {
+                if self.shared.released.load(Ordering::Acquire) {
+                    break;
+                }
+                self.shared.sync()?;
+                let state = self.shared.state.lock();
+                // A file that was let go meanwhile may have been a change.
+                if state.durable == state.changes {
+                    self.shared.released.store(true, Ordering::Release);
+                }
+            }
+            pacer.stop();
+        }
         self.shared.disk.release_writer()
     }
 

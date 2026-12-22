@@ -14,6 +14,7 @@ use maki_backing::{BackingFile, PageCipher, PAGE_CIPHER_OVERHEAD};
 use crate::page::{corrupt, PAGE};
 use crate::plan::{Layout, Shape, ROOT_PAGES};
 use crate::store::read_spare;
+use crate::store::rolling::Cycle;
 
 /// The only public bytes of a container.
 pub const MAGIC: &[u8; 8] = b"MAKICTR1";
@@ -128,17 +129,20 @@ impl Root {
         let size = u64::from(self.group_size);
         let possible = match shape.layout {
             Layout::Fixed => size <= shape.group_pages() && self.written == 0,
+            // A commit of several steps has a number for each of them, and
+            // no batches before its last.
             Layout::WriteOblivious { batch_pages } => {
-                size <= shape.group_pages().div_ceil(u64::from(batch_pages))
+                size <= Cycle::largest_commit(shape, u64::from(batch_pages))
                     && size <= self.written
-                    && self.commit <= self.written
+                    && (size == 0) == (self.written == 0)
             }
         };
+        let steps = shape.layout != Layout::Fixed;
         if self.id == [0; 16]
             || expected.as_ref() != Some(shape)
             || !possible
-            || (self.commit == 0) != (size == 0)
-            || (self.commit == 0 && self.written != 0)
+            || (self.commit == 0 && size != 0)
+            || (self.commit != 0 && size == 0 && !steps)
         {
             return Err(corrupt("contradictory container root"));
         }
@@ -399,8 +403,14 @@ mod tests {
             assert!(Root::decode(&bytes).is_err(), "{what}");
         }
         let mut bytes = encoded;
+        bytes[80..88].copy_from_slice(&3u64.to_le_bytes());
+        assert!(
+            Root::decode(&bytes).is_err(),
+            "fewer batches than one commit"
+        );
+        // Steps of a commit that has not ended count as commits.
         bytes[80..88].copy_from_slice(&9u64.to_le_bytes());
-        assert!(Root::decode(&bytes).is_err(), "fewer batches than commits");
+        assert!(Root::decode(&bytes).is_ok());
     }
 
     #[test]

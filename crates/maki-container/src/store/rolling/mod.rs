@@ -24,6 +24,12 @@
 //! A commit writes and syncs its batches, then both copies of the root that
 //! names the last of them, and syncs again. Until then the map refers to
 //! the older places, none of which these batches overwrite.
+//!
+//! A paced commit does the same in steps of equal size. Every step syncs
+//! its batches and publishes a root, and until the last one that is the
+//! root of the commit before with a new number: nothing but the numbers in
+//! the descriptors, which name the commit's last step, says that there are
+//! more steps to come.
 
 mod batch;
 pub(crate) mod cycle;
@@ -39,13 +45,13 @@ use rand::rngs::OsRng;
 use rand::TryRngCore;
 
 use crate::page::{self, corrupt, Data, Kind, Label, DATA, PAGE};
-use crate::plan::Layout;
+use crate::plan::{Layout, BATCH_PAGES};
 use crate::root::{self, Root};
 
 use self::batch::{Descriptor, Origin};
 pub(crate) use self::cycle::Cycle;
 use self::cycle::NOWHERE;
-use super::{read_spare, undamaged, AttachProgress, Failed, Pages, Store};
+use super::{read_spare, undamaged, AttachProgress, Failed, Pages, Steps, Store};
 
 static NOTHING: Data = Data::zeroed();
 
@@ -73,14 +79,21 @@ struct View {
     /// The slot of each logical page.
     map: Vec<u32>,
     written: u64,
+    /// The sealed bytes of each logical page, for a container that is read
+    /// only once. What they are is the disk's business as well as memory's:
+    /// they are opened, and authenticated, each time.
+    held: Option<Vec<Option<Frame>>>,
 }
+
+type Frame = Box<[u8; PAGE]>;
 
 struct Progress {
     /// The durable root.
     root: Root,
-    /// A commit whose root's publication failed: durable or not, nobody
-    /// knows. It must be published before its batches are written over.
-    publishing: Option<Commit>,
+    /// A root whose publication failed, and the commit that it completes, if
+    /// it does: durable or not, nobody knows. It must be published before
+    /// any batch is written over.
+    publishing: Option<(Root, Option<Commit>)>,
 }
 
 /// Batches on disk that `root` makes the current state.
@@ -95,10 +108,16 @@ struct Commit {
     /// its bytes: something else is there, so that no attach takes the
     /// commit for a whole one before the loss is certain.
     withheld: Option<(u64, Vec<u8>)>,
+    /// The sealed bytes of its pages, moved and new, in the order of its
+    /// batches; only for a container that is held in memory.
+    moved_frames: Vec<(u64, Frame)>,
+    new_frames: Vec<(u64, Frame)>,
 }
 
 /// What follows the last commit on disk.
 enum Next {
+    /// No commit, or one of several steps that had more to go: the root of
+    /// its last step was never written.
     Nothing,
     /// A whole commit, whose root the crash, or later damage, took away.
     Complete(Commit),
@@ -137,6 +156,7 @@ impl Rolling {
             view: RwLock::new(View {
                 map: Vec::new(),
                 written: root.written,
+                held: None,
             }),
             progress: Mutex::new(Progress {
                 root,
@@ -147,13 +167,15 @@ impl Rolling {
 
     /// Open a container at its newest complete commit. A writable one is
     /// left with everything that commit consists of durable: after a
-    /// restart, what is read here may exist in the page cache only.
+    /// restart, what is read here may exist in the page cache only. A
+    /// `resident` one is read as a whole, to be held in memory.
     pub(crate) fn open(
         file: Arc<dyn BackingFile>,
         root_cipher: Arc<dyn PageCipher>,
         cipher: Arc<dyn PageCipher>,
         roots: root::Roots,
         writable: bool,
+        resident: bool,
         progress: &AttachProgress<'_>,
     ) -> io::Result<Self> {
         let root = roots.current;
@@ -192,7 +214,44 @@ impl Rolling {
             store.progress.lock().root = commit.root;
             store.install(commit);
         }
+        if resident {
+            let mut view = store.view.write();
+            view.held = Some(store.read_all(&view.map, progress)?);
+        }
         Ok(store)
+    }
+
+    /// Read the whole container, in the order of its places, and keep the
+    /// pages that `map` names.
+    fn read_all(
+        &self,
+        map: &[u32],
+        progress: &AttachProgress<'_>,
+    ) -> io::Result<Vec<Option<Frame>>> {
+        let slots = map.iter().enumerate();
+        let slots = slots.filter(|(_, slot)| **slot != NOWHERE);
+        let mut current: Vec<(u32, usize)> = slots.map(|(id, slot)| (*slot, id)).collect();
+        current.sort_unstable();
+        let mut current = current.into_iter().peekable();
+        let mut held = vec![None; map.len()];
+        let extent = Cycle::extent_pages(self.cycle.batch);
+        let together = (BATCH_PAGES as u64 / extent).max(1);
+        let mut frames = vec![0; (together * extent) as usize * PAGE];
+        let mut first = self.cycle.page(0) - 1;
+        let end = first + self.cycle.extents * extent;
+        while first < end {
+            let pages = (together * extent).min(end - first);
+            let frames = &mut frames[..pages as usize * PAGE];
+            read_spare(&*self.file, first, frames)?;
+            let here = |slot: u32| self.cycle.page(slot) < first + pages;
+            while let Some((slot, id)) = current.next_if(|(slot, _)| here(*slot)) {
+                let at = (self.cycle.page(slot) - first) as usize;
+                held[id] = Some(Box::new(frames.as_chunks::<PAGE>().0[at]));
+            }
+            first += pages;
+            progress();
+        }
+        Ok(held)
     }
 
     /// Make `root` the current one, durably.
@@ -210,6 +269,30 @@ impl Rolling {
             view.map[id as usize] = slot;
         }
         view.written = commit.root.written;
+        if let Some(held) = &mut view.held {
+            for (id, frame) in commit.moved_frames.into_iter().chain(commit.new_frames) {
+                held[id as usize] = Some(frame);
+            }
+        }
+    }
+
+    /// Make `root` the current one, and its commit the present state, if it
+    /// completes one.
+    fn advance(
+        &self,
+        progress: &mut Progress,
+        root: Root,
+        commit: Option<Commit>,
+    ) -> io::Result<()> {
+        if let Err(error) = self.publish(&root) {
+            progress.publishing = Some((root, commit));
+            return Err(error);
+        }
+        progress.root = root;
+        if let Some(commit) = commit {
+            self.install(commit);
+        }
+        Ok(())
     }
 
     /// Let `map` follow the moves of `batch`.
@@ -228,16 +311,14 @@ impl Rolling {
     /// and still not the page: the page's old place, which nothing has
     /// touched yet, is written over a turn later. Until then the trouble may
     /// be the disk's, or on the way from it, and not the page's.
-    fn write(&self, root: &Root, pages: &Pages) -> Result<Commit, Failed> {
+    fn write(
+        &self,
+        progress: &mut Progress,
+        pages: &Pages,
+        steps: &Steps<'_>,
+    ) -> Result<Commit, Failed> {
         for _ in 0..ATTEMPTS {
-            let commit = self.write_batches(root, pages)?;
-            let lost = commit.given_up.iter().map(|(id, _)| *id);
-            let tables: Vec<u64> = lost
-                .filter(|id| *id < root.shape.metadata_pages())
-                .collect();
-            if !tables.is_empty() {
-                return Err(Failed::Needs(tables));
-            }
+            let commit = self.write_batches(progress, pages, steps)?;
             self.file.sync_data()?;
             let Some((position, descriptor)) = &commit.withheld else {
                 return Ok(commit);
@@ -276,10 +357,28 @@ impl Rolling {
         Ok(lost)
     }
 
-    fn write_batches(&self, root: &Root, pages: &Pages) -> io::Result<Commit> {
-        let batches = pages.len().div_ceil(self.cycle.batch as usize).max(1) as u32;
+    /// Write the batches that replace `pages`, and sync all but those of the
+    /// last step.
+    fn write_batches(
+        &self,
+        progress: &mut Progress,
+        pages: &Pages,
+        steps: &Steps<'_>,
+    ) -> Result<Commit, Failed> {
+        let root = progress.root;
+        let filled = pages.len().div_ceil(self.cycle.batch as usize).max(1) as u32;
+        // Batches that are in memory at once.
+        let together = match steps {
+            Steps::One => 1,
+            Steps::Paced { batches, .. } => *batches,
+        };
+        let batches = filled.next_multiple_of(together);
+        let numbers = match steps {
+            Steps::One => 1,
+            Steps::Paced { .. } => batches / together,
+        };
         if u64::from(batches) > self.cycle.commit {
-            return Err(io::Error::other("a container commit exceeds its bound"));
+            return Err(io::Error::other("a container commit exceeds its bound").into());
         }
         let mut stamp = [0; 8];
         OsRng
@@ -289,31 +388,58 @@ impl Rolling {
         group[..8].copy_from_slice(&stamp);
         let mut commit = Commit {
             root: Root {
-                commit: root.commit + 1,
+                commit: root.commit + u64::from(numbers),
                 group,
                 group_size: batches,
                 written: root.written + u64::from(batches),
-                ..*root
+                ..root
             },
             first: root.written + 1,
             new: Vec::with_capacity(pages.len()),
             given_up: Vec::new(),
             withheld: None,
+            moved_frames: Vec::new(),
+            new_frames: Vec::new(),
         };
         let mut rest = pages.iter();
-        let mut frames = vec![0; Cycle::extent_pages(self.cycle.batch) as usize * PAGE];
-        for index in 0..batches {
-            let origin = Origin {
-                stamp,
-                index,
-                batches,
-            };
-            self.write_batch(origin, pages, &mut rest, &mut commit, &mut frames)?;
+        let extent = Cycle::extent_pages(self.cycle.batch) as usize * PAGE;
+        let mut frames = vec![0; together as usize * extent];
+        for step in (0..batches).step_by(together as usize) {
+            for (index, frames) in (step..).zip(frames.chunks_mut(extent)) {
+                let origin = Origin {
+                    stamp,
+                    index,
+                    batches,
+                };
+                self.seal_batch(origin, pages, &mut rest, &mut commit, frames)?;
+            }
+            let lost = commit.given_up.iter().map(|(id, _)| *id);
+            let tables = lost.filter(|id| *id < root.shape.metadata_pages());
+            let tables: Vec<u64> = tables.collect();
+            if !tables.is_empty() {
+                return Err(Failed::Needs(tables));
+            }
+            if matches!(steps, Steps::Paced { due, .. } if !due()) {
+                return Err(Failed::Stopped);
+            }
+            for (batch, frames) in (commit.first + u64::from(step)..).zip(frames.chunks(extent)) {
+                let position = self.cycle.position(batch);
+                self.file.write_at(position * PAGE as u64, frames)?;
+            }
+            if matches!(steps, Steps::Paced { .. }) && step + together < batches {
+                self.file.sync_data()?;
+                let root = Root {
+                    commit: progress.root.commit + 1,
+                    ..root
+                };
+                self.advance(progress, root, None)?;
+            }
         }
         Ok(commit)
     }
 
-    fn write_batch<'a>(
+    /// Seal the pages of one batch of `commit` into `frames`.
+    fn seal_batch<'a>(
         &self,
         origin: Origin,
         pages: &Pages,
@@ -362,7 +488,7 @@ impl Rolling {
         }
         let slots: Vec<(u64, u32)> = held.iter().map(|(_, id, slot)| (*id, *slot)).collect();
         let before = commit.given_up.len();
-        self.fetch(view.written, &slots, read_spare, &mut |which, content| {
+        self.recall(&view, &slots, read_spare, &mut |which, content| {
             let (at, id, slot) = held[which];
             match undamaged(content)? {
                 Some(Content::Data(data)) => seal(at, Kind::Data, id, data),
@@ -398,7 +524,67 @@ impl Rolling {
                 &mut frames[..PAGE],
             )?;
         }
-        self.file.write_at(position * PAGE as u64, frames)
+        if view.held.is_some() {
+            let frames = frames.as_chunks::<PAGE>().0;
+            let new = descriptor.new.iter().filter(|id| **id != NOWHERE);
+            for (id, frame) in new.zip(&frames[1..]) {
+                commit.new_frames.push((u64::from(*id), Box::new(*frame)));
+            }
+            for (at, id, _) in held {
+                let frame = Box::new(frames[at as usize]);
+                commit.moved_frames.push((id, frame));
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the content of the pages `wanted` of `view` to `sink`: from
+    /// memory in a container that is held there, and from the disk in any
+    /// other one, or if what memory holds is damaged. For the rest see
+    /// [`Self::fetch`].
+    fn recall(
+        &self,
+        view: &View,
+        wanted: &[(u64, u32)],
+        read: impl Fn(&dyn BackingFile, u64, &mut [u8]) -> io::Result<()>,
+        sink: &mut dyn FnMut(usize, io::Result<Content<'_>>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(held) = &view.held else {
+            return self.fetch(view.written, wanted, read, sink);
+        };
+        for (at, page) in wanted.iter().enumerate() {
+            if let Some(mut frame) = held[page.0 as usize].clone() {
+                let content = self.open_page(*page, view.written, &mut frame);
+                if content.is_ok() {
+                    sink(at, content)?;
+                    continue;
+                }
+            }
+            self.fetch(view.written, &[*page], &read, &mut |_, content| {
+                sink(at, content)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The content of a page of batch `written`'s map, from its sealed
+    /// bytes.
+    fn open_page<'a>(
+        &self,
+        (id, slot): (u64, u32),
+        written: u64,
+        frame: &'a mut [u8; PAGE],
+    ) -> io::Result<Content<'a>> {
+        let batch = self.cycle.batch_of(slot, written);
+        let (label, data) = page::open(&*self.cipher, self.cycle.page(slot), frame)?;
+        if (label.id, label.sequence) != (id, batch) {
+            return Err(corrupt("another page in a container page's place"));
+        }
+        match label.kind {
+            Kind::Data => Ok(Content::Data(data)),
+            Kind::Lost => Ok(Content::Lost),
+            _ => Err(corrupt("a container page of another kind")),
+        }
     }
 
     /// Read the pages `wanted`, as identifiers and slots of the map as of
@@ -417,20 +603,8 @@ impl Rolling {
         for run in wanted.chunk_by(|a, b| page(a.1) + 1 == page(b.1)) {
             let bytes = &mut buffer[at * PAGE..][..run.len() * PAGE];
             read(&*self.file, page(run[0].1), bytes)?;
-            for ((id, slot), frame) in run.iter().zip(bytes.as_chunks_mut::<PAGE>().0) {
-                let batch = self.cycle.batch_of(*slot, written);
-                let content =
-                    page::open(&*self.cipher, page(*slot), frame).and_then(|(label, data)| {
-                        if (label.id, label.sequence) != (*id, batch) {
-                            return Err(corrupt("another page in a container page's place"));
-                        }
-                        match label.kind {
-                            Kind::Data => Ok(Content::Data(data)),
-                            Kind::Lost => Ok(Content::Lost),
-                            _ => Err(corrupt("a container page of another kind")),
-                        }
-                    });
-                sink(at, content)?;
+            for (page, frame) in run.iter().zip(bytes.as_chunks_mut::<PAGE>().0) {
+                sink(at, self.open_page(*page, written, frame))?;
                 at += 1;
             }
         }
@@ -469,25 +643,36 @@ impl Rolling {
             return Ok(Some(map));
         }
         // The new pages of a commit count from its end on, so begin at the
-        // start of one.
-        let start = from.saturating_sub(self.descriptor(from)?.origin.index.into());
-        let mut known = vec![start == 1; cycle.slices as usize];
+        // start of one. How far before `from` that is says how large the
+        // commit was, so all that can be before it is read.
+        let earliest = (from + 1).saturating_sub(cycle.commit);
+        let earliest = earliest.max(cycle.oldest(written));
+        let mut known = vec![earliest == 1; cycle.slices as usize];
         let mut new: Vec<(u32, u32)> = Vec::new();
         let mut left = 0;
-        let batches: Vec<u64> = (start..=written).collect();
-        let descriptors =
-            batches
-                .chunks(DESCRIPTORS)
-                .flat_map(|batches| match self.descriptors(batches) {
-                    Ok(descriptors) => {
-                        progress();
-                        descriptors.into_iter().map(Ok).collect()
-                    }
-                    Err(error) => vec![Err(error)],
-                });
+        let mut begun = false;
+        let batches: Vec<u64> = (earliest..=written).collect();
+        let descriptors = batches.chunks(DESCRIPTORS).flat_map(|batches| {
+            let descriptors = self.descriptors(batches);
+            progress();
+            descriptors
+        });
         for (batch, descriptor) in batches.iter().copied().zip(descriptors) {
-            let descriptor = descriptor?;
+            let descriptor = match descriptor {
+                // Nothing before `from` is needed, and most of it is not
+                // even used.
+                Err(error) if batch < from && error.kind() == io::ErrorKind::InvalidData => {
+                    begun = false;
+                    known.fill(false);
+                    continue;
+                }
+                descriptor => descriptor?,
+            };
             let Origin { index, batches, .. } = descriptor.origin;
+            begun |= index == 0;
+            if !begun {
+                continue;
+            }
             if index == 0 {
                 new.clear();
                 left = batches;
@@ -518,8 +703,8 @@ impl Rolling {
     }
 
     /// The descriptors of batches of the durable state.
-    fn descriptors(&self, batches: &[u64]) -> io::Result<Vec<Descriptor>> {
-        let read = |batches: &[u64]| -> io::Result<Vec<Descriptor>> {
+    fn descriptors(&self, batches: &[u64]) -> Vec<io::Result<Descriptor>> {
+        let read = |batches: &[u64]| -> Vec<io::Result<Descriptor>> {
             batches
                 .iter()
                 .map(|batch| self.descriptor(*batch))
@@ -529,19 +714,22 @@ impl Rolling {
             return read(batches);
         }
         std::thread::scope(|scope| {
-            let mut threads = Vec::with_capacity(READERS);
-            for part in batches.chunks(batches.len().div_ceil(READERS)) {
-                let builder = std::thread::Builder::new().name("container-attach".into());
-                threads.push(builder.spawn_scoped(scope, move || read(part))?);
-            }
-            let mut descriptors = Vec::with_capacity(batches.len());
-            for thread in threads {
-                let part = thread
-                    .join()
-                    .map_err(|_| io::Error::other("a container read panicked"))?;
-                descriptors.extend(part?);
-            }
-            Ok(descriptors)
+            let parts = batches.chunks(batches.len().div_ceil(READERS));
+            let threads: Vec<_> = parts
+                .map(|part| {
+                    let builder = std::thread::Builder::new().name("container-attach".into());
+                    (part, builder.spawn_scoped(scope, move || read(part)))
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|(part, thread)| match thread {
+                    Ok(thread) => thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                    Err(_) => read(part),
+                })
+                .collect()
         })
     }
 
@@ -603,28 +791,36 @@ impl Rolling {
     /// Look for a commit after `root`.
     fn find_next(&self, root: &Root) -> io::Result<Next> {
         let first = root.written + 1;
-        let batches = match self.whole_batch(first)? {
-            Batch::Whole(descriptor)
-                if descriptor.commit == root.commit + 1 && descriptor.origin.index == 0 =>
-            {
-                descriptor.origin.batches
-            }
+        let (begin, whole) = match self.whole_batch(first)? {
+            Batch::Whole(descriptor) => (Some(descriptor), true),
+            Batch::Partial(descriptor) => (descriptor, false),
             Batch::Nothing => return Ok(Next::Nothing),
-            _ => return Ok(Next::Partial),
+        };
+        // Every attempt starts here, so this is the last one's.
+        let begin = begin.filter(|begin| begin.origin.index == 0 && begin.commit > root.commit);
+        let unfinished = |begin: &Descriptor| match begin.commit - root.commit {
+            // Its last step was the next one.
+            1 => Next::Partial,
+            _ => Next::Nothing,
+        };
+        let (commit, batches, incomplete) = match &begin {
+            Some(begin) if whole => (begin.commit, begin.origin.batches, unfinished(begin)),
+            Some(begin) => return Ok(unfinished(begin)),
+            None => return Ok(Next::Partial),
         };
         let mut stamp = None;
         let mut new = Vec::new();
         for (index, batch) in (0..batches).zip(first..) {
             let Batch::Whole(descriptor) = self.whole_batch(batch)? else {
-                return Ok(Next::Partial);
+                return Ok(incomplete);
             };
             let expected = Origin {
                 stamp: *stamp.get_or_insert(descriptor.origin.stamp),
                 index,
                 batches,
             };
-            if descriptor.origin != expected || descriptor.commit != root.commit + 1 {
-                return Ok(Next::Partial);
+            if descriptor.origin != expected || descriptor.commit != commit {
+                return Ok(incomplete);
             }
             let pages = descriptor.new.iter().enumerate();
             let pages = pages.filter(|(_, id)| **id != NOWHERE);
@@ -644,6 +840,8 @@ impl Rolling {
             new,
             given_up: Vec::new(),
             withheld: None,
+            moved_frames: Vec::new(),
+            new_frames: Vec::new(),
         }))
     }
 
@@ -691,7 +889,7 @@ impl Rolling {
         Ok(match descriptor {
             Some(descriptor) if whole => Batch::Whole(descriptor),
             _ if pages == 0 && older != 0 => Batch::Nothing,
-            _ => Batch::Partial,
+            descriptor => Batch::Partial(descriptor),
         })
     }
 }
@@ -700,8 +898,8 @@ enum Batch {
     Whole(Descriptor),
     /// Some of it, or nothing that authenticates: random bytes before the
     /// first turn, and otherwise a batch, this or the last one, that is
-    /// damaged from end to end.
-    Partial,
+    /// damaged from end to end. With its descriptor, if that is there.
+    Partial(Option<Descriptor>),
     /// The batch of a turn ago: this one was not written.
     Nothing,
 }
@@ -745,6 +943,9 @@ impl Store for Rolling {
         };
         let view = self.view.read();
         let (wanted, written) = (locate(&view)?, view.written);
+        if view.held.is_some() {
+            return self.recall(&view, &wanted, read_strict, &mut give);
+        }
         drop(view);
         match self.fetch(written, &wanted, read_strict, &mut give) {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
@@ -757,25 +958,15 @@ impl Store for Rolling {
         self.fetch(view.written, &locate(&view)?, read_strict, &mut give)
     }
 
-    fn commit(&self, pages: &Arc<Pages>) -> Result<(), Failed> {
+    fn commit(&self, pages: &Arc<Pages>, steps: &Steps<'_>) -> Result<(), Failed> {
         let mut progress = self.progress.lock();
-        if let Some(commit) = progress.publishing.take() {
-            if let Err(error) = self.publish(&commit.root) {
-                progress.publishing = Some(commit);
-                return Err(error.into());
-            }
-            // Its pages are in `pages` again, or nothing refers to them any
-            // more.
-            progress.root = commit.root;
-            self.install(commit);
+        if let Some((root, commit)) = progress.publishing.take() {
+            // The commit's pages are in `pages` again, or nothing refers to
+            // them any more.
+            self.advance(&mut progress, root, commit)?;
         }
-        let commit = self.write(&progress.root, pages)?;
-        if let Err(error) = self.publish(&commit.root) {
-            progress.publishing = Some(commit);
-            return Err(error.into());
-        }
-        progress.root = commit.root;
-        self.install(commit);
+        let commit = self.write(&mut progress, pages, steps)?;
+        self.advance(&mut progress, commit.root, Some(commit))?;
         Ok(())
     }
 }

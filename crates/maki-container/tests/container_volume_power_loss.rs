@@ -7,11 +7,13 @@
 
 mod common;
 
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use common::{image, machine, open, process};
+use common::{image, process, KEYS};
 use maki_backing::{Backing, MemBacking};
-use maki_container::{ContainerBacking, Layout};
+use maki_container::{Beat, ContainerBacking, Cover, Layout, Pace};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::geometry::Geometry;
 use maki_format::init;
@@ -26,8 +28,55 @@ const UNIT: u32 = 512;
 const UNITS: u64 = 16;
 const CIPHERTEXT: usize = UNIT as usize + 8;
 
-/// A container that holds a new discard-enabled volume, as a file image.
-fn base(layout: Layout) -> Vec<u8> {
+/// A container that holds a new discard-enabled volume, as a file image, and
+/// how it is attached.
+struct Base {
+    image: Vec<u8>,
+    paced: bool,
+}
+
+/// A machine with a container on its disk.
+struct Machine {
+    disk: CrashableBacking,
+    paced: bool,
+}
+
+impl Base {
+    fn machine(&self) -> Machine {
+        Machine {
+            disk: common::machine(&self.image),
+            paced: self.paced,
+        }
+    }
+}
+
+impl Deref for Machine {
+    type Target = CrashableBacking;
+
+    fn deref(&self) -> &CrashableBacking {
+        &self.disk
+    }
+}
+
+/// One beat after the other, without a pause.
+#[derive(Default)]
+struct Always(AtomicBool);
+
+impl Beat for Always {
+    fn prepare(&self) -> bool {
+        self.due()
+    }
+
+    fn due(&self) -> bool {
+        !self.0.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn base(layout: Layout, paced: bool) -> Base {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
     let superblock = Superblock {
         generation: 0,
@@ -47,11 +96,22 @@ fn base(layout: Layout) -> Vec<u8> {
         |inner| init::create_volume_with_discard(&*inner, superblock),
     )
     .unwrap();
-    image(&*disk)
+    Base {
+        image: image(&*disk),
+        paced,
+    }
 }
 
-fn attach(machine: &CrashableBacking) -> Result<Volume, String> {
-    let container = open(&process(machine)).map_err(|error| format!("open: {error}"))?;
+fn attach(machine: &Machine) -> Result<Volume, String> {
+    let cover = Cover {
+        resident: machine.paced,
+        pace: machine.paced.then(|| Pace {
+            batches: 2,
+            beat: Arc::<Always>::default(),
+        }),
+    };
+    let container = ContainerBacking::open_with(&process(machine), &KEYS, &cover, &|| {})
+        .map_err(|error| format!("open: {error}"))?;
     let options = VolumeOptions {
         journal_segment_size: 4096,
     };
@@ -109,7 +169,7 @@ fn run(volume: &mut Volume, model: &mut ReferenceBlockModel, step: Step) -> Stri
 /// After the end of a process or a power loss: the container attaches, the
 /// volume recovers with its checkpoint no further than its durable journal,
 /// and every unit holds what `model` allows. Returns the recovered volume.
-fn verify(machine: &CrashableBacking, model: &mut ReferenceBlockModel, context: &str) -> Volume {
+fn verify(machine: &Machine, model: &mut ReferenceBlockModel, context: &str) -> Volume {
     let volume = attach(machine).unwrap_or_else(|error| panic!("{context}: {error}"));
     assert!(
         volume.checkpoint_sequence() <= volume.journal_durable_sequence(),
@@ -146,15 +206,15 @@ const WORKLOAD: &[Step] = &[
     Step::Write(10, 7, false),
 ];
 
-fn end(machine: &CrashableBacking, how: Option<u64>) {
+fn end(machine: &Machine, how: Option<u64>) {
     if let Some(seed) = how {
         sweep::power_loss(&[machine], seed);
     }
 }
 
 /// How many disk operations the workload performs.
-fn operations(base: &[u8]) -> usize {
-    let machine = machine(base);
+fn operations(base: &Base) -> usize {
+    let machine = base.machine();
     let mut volume = attach(&machine).unwrap();
     let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
     let operations = sweep::count_operations(&[&machine], || {
@@ -171,8 +231,8 @@ fn operations(base: &[u8]) -> usize {
 /// Run the workload cut before disk operation `cut`, end it as `how` says,
 /// and hold the volume to the model, then to one more FUA write that a
 /// power loss must keep.
-fn cut_workload(base: &[u8], cut: usize, how: Option<u64>) {
-    let machine = machine(base);
+fn cut_workload(base: &Base, cut: usize, how: Option<u64>) {
+    let machine = base.machine();
     let mut volume = attach(&machine).unwrap();
     let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
     sweep::fail_operations(&[&machine], move |index| index >= cut, sweep::no_space);
@@ -195,10 +255,10 @@ fn cut_workload(base: &[u8], cut: usize, how: Option<u64>) {
     verify(&machine, &mut model, &format!("{context}\n  then {result}"));
 }
 
-fn sweep_cuts(layout: Layout, every: usize, turns: usize) {
-    let base = base(layout);
+fn sweep_cuts(base: Base, every: usize, turns: usize) {
     let count = operations(&base);
-    // Measured: 506 operations, and 345 in the write-oblivious layout.
+    // Measured: 506 operations, and 345 in the write-oblivious layout. With
+    // a pace come those of the beats that nobody waited for.
     assert!(count > 300, "{count} operations");
     std::thread::scope(|scope| {
         for thread in 0..4 {
@@ -217,15 +277,38 @@ fn sweep_cuts(layout: Layout, every: usize, turns: usize) {
 }
 
 fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged(layout: Layout) {
-    sweep_cuts(layout, 5, 1);
+    sweep_cuts(base(layout, false), 5, 1);
 }
 
 fn container_volume_power_loss_gate_full(layout: Layout) {
-    sweep_cuts(layout, 1, 3);
+    sweep_cuts(base(layout, false), 1, 3);
 }
 
 fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged(layout: Layout) {
-    let base = base(layout);
+    all_cycles(base(layout, false));
+}
+
+const PACED: Layout = Layout::WriteOblivious { batch_pages: 8 };
+
+/// The same where one thread commits at every beat and everything is held in
+/// memory. Which operation a cut meets differs from run to run.
+#[test]
+fn a_paced_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged() {
+    sweep_cuts(base(PACED, true), 5, 1);
+}
+
+#[test]
+#[ignore = "release gate: every cut of a volume workload in a paced container, in every way"]
+fn paced_container_volume_power_loss_gate_full() {
+    sweep_cuts(base(PACED, true), 1, 3);
+}
+
+#[test]
+fn power_loss_and_restart_cycles_of_a_paced_volume_keep_what_was_acknowledged() {
+    all_cycles(base(PACED, true));
+}
+
+fn all_cycles(base: Base) {
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let base = &base;
@@ -238,9 +321,9 @@ fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged(lay
     });
 }
 
-fn cycles(base: &[u8], seed: u64) {
+fn cycles(base: &Base, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let machine = machine(base);
+    let machine = base.machine();
     let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
     let mut volume = attach(&machine).unwrap();
     let mut history = Vec::new();

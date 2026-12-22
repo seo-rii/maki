@@ -684,6 +684,18 @@ comparisons.
 
 ### Added
 
+- **Hide when, how much and what a volume writes and reads.** For a volume in a
+  `write-oblivious` container, `write_interval_ms` in `[backing.container]`
+  writes the same amount at every tick, whether the volume is in use or not,
+  and `reads = "resident"` holds the container in memory, so that nothing is
+  read from the disk after the attach. With both, someone who watches the disk
+  sees the same whatever the volume does. This costs a constant write
+  bandwidth, a latency of about three ticks for each FLUSH, and memory for the
+  container's capacity. Both are off by default, change nothing on the disk
+  and can be chosen anew at each attach. Experimental. [What still shows, and
+  the costs](docs/access-pattern-protection.md#hide-when-and-how-much) ·
+  [한국어](docs/ko/access-pattern-protection.md#언제-얼마나-쓰는지-숨기기)
+
 - **Hide which data was written from someone who watches the disk.**
   `maki volume setup <name> --size <size> --container write-oblivious`, or
   `layout = "write-oblivious"` in `[backing.container]`, writes every change
