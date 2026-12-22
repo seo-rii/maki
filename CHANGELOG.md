@@ -25,6 +25,14 @@ comparisons.
 
 ### Breaking changes
 
+- **New `maki volume setup` volumes require a metadata key.** Setup selects
+  [sealed metadata v1](docs/configuration.md#sealed-metadata) and uses the
+  generated data key as input to metadata key derivation. Use the
+  matching release and `maki check <config> --deep` with the key available.
+  Older readers and direct `maki-check <directory>` cannot read this format.
+  Existing configurations retain their format. There is [no in-place
+  conversion](docs/durable-recovery.md#sealed-metadata-v1).
+
 *First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
 
 - **Check paths before attaching.** Keep the mountpoint clear of attachment

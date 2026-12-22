@@ -158,13 +158,15 @@ fn read_config_text(path: &std::path::Path) -> Result<String, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Offline operations load a TLS client identity for a remote witness.
-fn protect_witness_credentials(config: &maki_format::config::VolumeConfig) -> Result<(), String> {
-    if config
-        .backing
-        .rollback_protection
-        .as_ref()
-        .is_some_and(|rollback| rollback.remote.is_some())
+/// Apply the configured process protections before loading a metadata
+/// key or a remote witness TLS identity.
+fn protect_offline_credentials(config: &maki_format::config::VolumeConfig) -> Result<(), String> {
+    if config.backing.metadata_key.is_some()
+        || config
+            .backing
+            .rollback_protection
+            .as_ref()
+            .is_some_and(|rollback| rollback.remote.is_some())
     {
         maki_nbdkit::security::protect_credentials(config).map_err(|e| e.to_string())?;
     }
@@ -178,7 +180,7 @@ fn read_config(
     let raw = read_config_text(path)?;
     let cfg = maki_format::config::parse_config(&raw).map_err(|e| e.to_string())?;
     cfg.validate().map_err(|e| e.to_string())?;
-    protect_witness_credentials(&cfg)?;
+    protect_offline_credentials(&cfg)?;
     Ok(cfg)
 }
 
@@ -423,7 +425,7 @@ fn main() -> ExitCode {
                 Ok(creation) => creation,
                 Err(error) => return fail(error.to_string()),
             };
-            if let Err(error) = protect_witness_credentials(creation.config()) {
+            if let Err(error) = protect_offline_credentials(creation.config()) {
                 return fail(error);
             }
             match creation.create(words.len() == 3) {
@@ -553,7 +555,7 @@ fn key_generate(path: &Path, options: &[&str]) -> ExitCode {
     };
     #[cfg(unix)]
     {
-        match setup::generate_key(path, length) {
+        match setup::generate_key(path, length).map(drop) {
             Ok(()) => {
                 // The key is published: an output error does not undo it.
                 if let Err(error) = print_stdout(&format!(
@@ -814,11 +816,16 @@ fn ownership_hint(as_root: bool, cfg: &maki_format::config::VolumeConfig) -> Opt
         .map(|(what, path)| format!("{what} {path}"))
         .collect();
     let arguments: Vec<String> = held.iter().map(|(_, path)| shell_word(path)).collect();
+    let next = if cfg.backing.metadata_key.is_some() {
+        "create its directories for the daemon user and run `maki volume create <config.toml>` \
+         as a user who can read the metadata key"
+    } else {
+        "create its directories for that user and run `runuser -u maki -- maki volume create <config.toml>`"
+    };
     Some(format!(
         "{} {} entries created owner-only by root; the daemon runs as the maki user and \
          cannot open them: run `chown -R maki:maki {}` before starting the service. \
-         To avoid this for the next volume, create its directories for that user and \
-         run `runuser -u maki -- maki volume create <config.toml>`",
+         To avoid this for the next volume, {next}",
         named.join(" and "),
         if held.len() == 1 { "holds" } else { "hold" },
         arguments.join(" ")
@@ -1335,7 +1342,13 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         sb.generation,
         envelope.metadata_envelope,
     );
-    let plan = match sb.geometry.capacity_plan(envelope.metadata_envelope) {
+    let capacity = if backing.metadata_cipher().is_some() {
+        text.push_str("metadata encryption: AES-256-GCM-SIV\n");
+        sb.geometry.sealed_capacity_plan(envelope.metadata_envelope)
+    } else {
+        sb.geometry.capacity_plan(envelope.metadata_envelope)
+    };
+    let plan = match capacity {
         Ok(plan) => plan,
         Err(error) => {
             // What the superblock says is still shown before the error.

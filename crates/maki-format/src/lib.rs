@@ -25,6 +25,7 @@ pub mod error;
 pub mod geometry;
 pub mod init;
 pub mod journal;
+pub mod sealed;
 pub mod slot;
 pub mod superblock;
 

@@ -11,6 +11,7 @@ backing no practical way to confirm that guess from the ciphertext alone.
 | Access | What it reveals |
 | --- | --- |
 | One ordinary v2/v3 backing copy, or readable backing file descriptors | Ciphertext, volume UUID, geometry, provider and key identifiers, allocation and v3 discard maps, unit positions, stored lengths and write sequence numbers. The backing holds filesystem names and database contents inside encrypted blocks. |
+| One [sealed backing](configuration.md#sealed-metadata) without the key | Public `MAKIMET1` marker, file names, lengths, segment and shard indices, physical extents and holes. These can reveal usage, discard support and approximate geometry. The volume UUID, exact geometry fields, maps and per-record unit and sequence fields are encrypted. |
 | Several backing copies | Which slots and maps changed between copies. Rewriting identical plaintext with a fresh GCM-SIV nonce ordinarily changes the ciphertext too. A sequence number orders writes within the volume and does not give a wall-clock time. |
 | Live physical storage I/O | Locations, sizes and times of requests that reach storage. Filesystem buffering, journal and checkpoint I/O affect how those events correspond to database operations. An observer with a table-to-block map or an event timeline can correlate the two. |
 | Read access to the NBD export, device or LV | Plaintext logical blocks, including filesystem metadata. |
@@ -62,6 +63,12 @@ earlier consistent image, can still pass the available checks. Including a
 sequence in authenticated data would still allow an old sequence and ciphertext
 to be restored together.
 
+Sealed metadata authenticates each stored metadata frame in its path and
+offset. Recovery can select a surviving copy or discard an uncommitted
+journal tail under the ordinary recovery rules. A valid earlier frame at
+the same location can still authenticate. Protect the live configuration,
+logs and command output too. Authorized inspection displays decrypted fields.
+
 For new Linux volumes, the experimental witness backing authenticates the
 manifest and referenced pages, including the metadata that distinguishes
 written data from holes and discards. The witness must survive a backing
@@ -72,9 +79,10 @@ and [project status](status.md).
 
 ## If the storage observer must not see the access pattern
 
-Metadata encryption could conceal allocation-map contents. Preallocation and
-padding could reduce size leakage. Each still leaves physical I/O locations
-and times observable. Batching or cover traffic changes the bandwidth and
+Sealed metadata conceals allocation-map contents. Sparse extents and
+reclaimed space can still reveal which regions are in use. Preallocation
+and padding could reduce size leakage. Physical I/O locations and times
+would remain observable. Batching or cover traffic changes the bandwidth and
 latency budget and requires an explicit timing model. An oblivious RAM design
 would also need crash-safe position metadata, bounded client memory and a
 recovery protocol. Specify the observer, visible sizes, addresses and timing,

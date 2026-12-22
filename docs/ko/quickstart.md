@@ -96,6 +96,8 @@ maki volume setup demo --size 8GiB
 
 `--size`는 볼륨이 내보내는 블록 장치의 크기이며 생성 후에는 바꿀 수 없습니다. 이 명령은 기존 파일을 덮어쓰지 않습니다. 키나 설정이 이미 있거나, 저장 디렉터리에 새 파일시스템의 `lost+found` 외에 다른 것이 있으면 아무것도 바꾸지 않고 멈춥니다. 도중에 실패하면 무엇이 남았고 어떻게 이어 가는지 메시지로 알려 줍니다. 오류를 넘기려고 키를 지우거나 재생성하지 마세요.
 
+`volume setup`은 새 볼륨의 메타데이터도 암호화합니다. Maki는 위 키에서 메타데이터용 키를 별도로 파생합니다. 데몬은 systemd 자격 증명을 사용하고, 아래의 `volume inspect`와 `check`는 root 권한으로 키 파일을 직접 읽습니다. 기존 볼륨은 자동 변환되지 않습니다.
+
 같은 볼륨을 다시 열 때도 같은 키가 필요합니다. 보관할 데이터라면 키와 볼륨 데이터를 분리하여 백업하세요. [백업·제거 안내](./backup-removal.md)
 
 ```bash
@@ -132,6 +134,8 @@ max_ciphertext_size = 4384
 
 [backing]
 root = "/var/lib/maki/demo"
+metadata_key = { source = "credential", name = "crypto-token" }
+offline_metadata_key = { source = "file", name = "/etc/maki/secrets/demo.token" }
 journal_segment_size = "64MiB"
 journal_max_bytes = "512MiB"
 checkpoint_reserve_bytes = "512MiB"

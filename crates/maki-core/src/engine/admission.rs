@@ -10,7 +10,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use maki_crypto::flow::DualPermit;
 
-use super::{record_len, Engine, EngineInner, JournalBatch};
+use super::{Engine, EngineInner, JournalBatch};
 use crate::error::CoreError;
 use crate::volume::Volume;
 
@@ -158,8 +158,11 @@ impl Engine {
         let policy = &self.inner.policy;
         // Both checks run under this volume lock. A pass after reclaim
         // computes a fresh projection against the new active segment.
-        let append_footprint =
-            volume.journal_append_footprint(batch.records().map(|(_, len)| record_len(len)));
+        let append_footprint = volume.journal_append_footprint(
+            batch
+                .records()
+                .map(|(_, len)| volume.journal_record_len(len)),
+        );
         if policy.emergency_reserve_bytes > 0 {
             // A recent observation cannot authorize a new write: another
             // filesystem user or an earlier operation may have consumed the

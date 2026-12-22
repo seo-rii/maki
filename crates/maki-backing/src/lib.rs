@@ -128,6 +128,11 @@ pub fn try_lock_volume(backing: &dyn Backing, path: &str) -> io::Result<Box<dyn 
 
 /// An open file within a backing namespace. Positional I/O only.
 pub trait BackingFile: Send + Sync {
+    /// The volume cipher and authenticated shard path for sealed slot headers.
+    fn slot_cipher(&self) -> Option<(&dyn MetadataCipher, &str)> {
+        None
+    }
+
     /// Read exactly `buf.len()` bytes at `offset`, or fail with
     /// `UnexpectedEof` if the file is too short.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
@@ -256,8 +261,24 @@ pub enum WitnessAnswer {
     Unanswered(io::Error),
 }
 
+/// Extra bytes in a metadata frame: random nonce and detached tag.
+pub const METADATA_OVERHEAD: usize = 12 + 16;
+
+/// Metadata protection at the storage boundary. All headers in the same
+/// file have distinct byte offsets. Authentication failure is InvalidData.
+pub trait MetadataCipher: Send + Sync {
+    fn seal(&self, path: &str, offset: u64, plaintext: &[u8]) -> io::Result<Vec<u8>>;
+    fn unseal(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<Vec<u8>>;
+}
+
 /// A confined storage namespace for one volume.
 pub trait Backing: Send + Sync + 'static {
+    /// Expose the same volume key to the journal codec as to the other
+    /// metadata codecs. Journal reservations include the framing overhead.
+    fn metadata_cipher(&self) -> Option<&dyn MetadataCipher> {
+        None
+    }
+
     /// Whether syncing one data file can lose dirty writes only in that
     /// file. Return true only when distinct shard names have independent
     /// writeback domains. Backings with a shared arena or unknown writeback

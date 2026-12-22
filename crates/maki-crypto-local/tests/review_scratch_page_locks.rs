@@ -167,3 +167,31 @@ async fn dropping_a_provider_unlocks_the_working_buffers_it_kept() {
         "dropped providers left their working buffers locked"
     );
 }
+
+#[test]
+fn metadata_reuses_locked_scratch_for_small_headers() {
+    use maki_backing::MetadataCipher;
+    use maki_crypto_local::metadata::MetadataKey;
+
+    let _serial = serial();
+    set_page_locking(true);
+    let key =
+        MetadataKey::new(&SecretBuffer::from_slice(&[5; 32]), Some(uuid::Uuid::nil())).unwrap();
+    let roundtrip = || {
+        for size in [20, 32, 36, 64] {
+            let body = &[4; 64][..size];
+            let frame = key.seal("record", 0, body).unwrap();
+            assert_eq!(key.unseal("record", 0, &frame).unwrap(), body);
+        }
+    };
+    let failures = page_lock_failures();
+    roundtrip();
+    let locked = page_lock_failures() == failures;
+    let before = page_lock_attempts();
+    for _ in 0..ROUNDS {
+        roundtrip();
+    }
+    let attempts = page_lock_attempts() - before;
+    set_page_locking(false);
+    check("metadata headers", attempts, locked);
+}

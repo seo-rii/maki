@@ -56,7 +56,7 @@ use uuid::Uuid;
 use maki_backing::{Backing, BackingFile};
 use maki_format::durable_proof::{DurableProof, DurableProofSession, DurableProofStore};
 use maki_format::journal::{
-    checked_append_footprint, encode_record_parts, DurableMark, SegmentHeader, RECORD_HEADER_SIZE,
+    checked_append_footprint, encode_record_header, record_header_size, DurableMark, SegmentHeader,
     SEGMENT_HEADER_SIZE,
 };
 use maki_format::layout;
@@ -86,6 +86,7 @@ impl SegmentInfo {
 }
 
 struct ActiveSegment {
+    path: String,
     info: SegmentInfo,
     file: Arc<dyn BackingFile>,
     write_offset: u64,
@@ -272,6 +273,12 @@ impl JournalWriter {
         self.sealed_bytes + self.active.as_ref().map(|a| a.info.size).unwrap_or(0)
     }
 
+    /// Physical size used by admission, rolling and checkpoint accounting.
+    pub(crate) fn record_len(&self, payload_len: usize) -> u64 {
+        (record_header_size(self.backing.metadata_cipher().is_some()) as u64)
+            .saturating_add(payload_len as u64)
+    }
+
     /// Exact bytes appending records of the given on-disk lengths would add
     /// to [`Self::total_bytes`], **including any new 48-byte segment headers an
     /// automatic roll creates**. Journal admission bounds against this, not
@@ -279,7 +286,7 @@ impl JournalWriter {
     /// otherwise push the on-disk total past a limit that record-only
     /// accounting reported as exact equality (review R08, 2026-09-07). The
     /// projection mirrors [`Self::append`]/`roll` step by step; `record_len` is
-    /// the encoded record size (`RECORD_HEADER_SIZE + payload`), the same
+    /// the encoded record size (including metadata framing), the same
     /// quantity those methods advance `write_offset` by.
     pub fn append_footprint(&self, record_lens: impl IntoIterator<Item = u64>) -> u64 {
         let active = self
@@ -492,7 +499,8 @@ impl JournalWriter {
                 volume_uuid: self.volume_uuid,
                 base_sequence,
             };
-            file.write_at(0, &header.encode())?;
+            let encoded = header.encode_at(self.backing.metadata_cipher(), &path)?;
+            file.write_at(0, &encoded)?;
             fp("journal.segment.header_sync")?;
             file.sync_data()?;
             fp("journal.segment.dirsync")?;
@@ -504,6 +512,7 @@ impl JournalWriter {
             Ok(file) => {
                 self.next_segment_index = next_segment_index;
                 self.active = Some(ActiveSegment {
+                    path,
                     info: SegmentInfo {
                         index,
                         base_sequence,
@@ -588,8 +597,7 @@ impl JournalWriter {
             }
             let (record_count, write_offset) = active.as_mut().expect("active after roll");
             *record_count += 1;
-            *write_offset =
-                write_offset.saturating_add(RECORD_HEADER_SIZE as u64 + payload_len as u64);
+            *write_offset = write_offset.saturating_add(self.record_len(payload_len));
         }
         Ok(())
     }
@@ -597,7 +605,7 @@ impl JournalWriter {
     /// Whether an append of `payload_len` to a segment holding
     /// `(record_count, write_offset)`, or to none, must roll first.
     fn needs_roll(&self, active: Option<(u64, u64)>, payload_len: usize) -> bool {
-        let record_len = RECORD_HEADER_SIZE as u64 + payload_len as u64;
+        let record_len = self.record_len(payload_len);
         match active {
             None => true,
             Some((record_count, write_offset)) => {
@@ -613,11 +621,24 @@ impl JournalWriter {
     pub fn append(&mut self, unit_index: u64, payload: &[u8]) -> Result<u64, CoreError> {
         let (next_sequence, needs_roll) = self.check_append(payload.len())?;
         let sequence = self.next_sequence;
-        let bytes = encode_record_parts(sequence, unit_index, payload)?;
+        let header = encode_record_header(sequence, unit_index, payload)?;
         if needs_roll {
             self.roll()?;
         }
         let active = self.active.as_mut().expect("active segment after roll");
+        let cipher = self.backing.metadata_cipher();
+        let width = record_header_size(cipher.is_some());
+        let mut bytes = Vec::with_capacity(width + payload.len());
+        if let Some(cipher) = cipher {
+            let sealed = cipher.seal(&active.path, active.write_offset, &header)?;
+            if sealed.len() != width {
+                return Err(CoreError::Invalid("sealed record header length".into()));
+            }
+            bytes.extend_from_slice(&sealed);
+        } else {
+            bytes.extend_from_slice(&header);
+        }
+        bytes.extend_from_slice(payload);
         if active.needs_tail_cleanup {
             // A shorter retry cannot overwrite the whole failed prefix.
             // A complete record removes the visible tail below. If its

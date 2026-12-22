@@ -600,7 +600,11 @@ class StoppedProvisioning(unittest.TestCase):
             (GUIDES / "first-volume.md").read_text().split(
                 "\n## Recovering from a failed provisioning\n", 1)[1])[0])
         self.assertIn("rm -rf /var/lib/maki/demo &&", block)
-        self.assertIn("runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml", block)
+        # Root can read the offline key. Maki creates each backing file
+        # for the owner of the pre-created directory on Linux.
+        self.assertIn("install -d -o maki -g maki -m 0700 /var/lib/maki/demo &&\n"
+                      "    maki volume create /etc/maki/volumes/demo.toml", block)
+        self.assertNotIn("runuser", block)
         # The reset keeps the key and the configuration: neither is removed
         # or written again.
         self.assertNotIn("secrets", block)

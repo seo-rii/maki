@@ -13,9 +13,11 @@ use maki_crypto::{Clock, CryptoProvider, SystemClock};
 use maki_crypto_local::keysource::{
     systemd_credential_source, EnvKeySource, FileKeySource, KeySource,
 };
+use maki_crypto_local::metadata::MetadataKey;
 use maki_crypto_local::{AesGcmSivProvider, AesXtsProvider};
 use maki_format::checker::CheckReport;
 use maki_format::config::{parse_config, ConfigError, VolumeConfig};
+use maki_format::sealed::{has_sealed_superblock, SealedBacking};
 use maki_format::superblock::Superblock;
 use maki_format::{init, FormatError};
 
@@ -205,6 +207,68 @@ fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backin
         }
     }
 
+    let backing = directory_backing(config, to_attach)?;
+    unlock_directory(config, backing, !to_attach)
+}
+
+/// A metadata key must be available before opening either superblock. The
+/// service uses only its configured credential. Offline commands may name
+/// a different source of the same bytes, with no fallback on failure.
+fn load_metadata_key(
+    config: &VolumeConfig,
+    offline: bool,
+) -> Result<maki_crypto::SecretBuffer, DaemonError> {
+    config.validate_credential_sources()?;
+    let reference = if offline {
+        config
+            .backing
+            .offline_metadata_key
+            .as_ref()
+            .or(config.backing.metadata_key.as_ref())
+    } else {
+        config.backing.metadata_key.as_ref()
+    }
+    .ok_or_else(|| DaemonError::Refused("sealed backing requires backing.metadata_key".into()))?;
+    Ok(RoutedKeySource::from_config(config).load(&reference.name)?)
+}
+
+fn unlock_directory(
+    config: &VolumeConfig,
+    backing: Arc<dyn Backing>,
+    offline: bool,
+) -> Result<Arc<dyn Backing>, DaemonError> {
+    let sealed = has_sealed_superblock(backing.as_ref())?;
+    match (sealed, config.backing.metadata_key.is_some()) {
+        (false, false) => return Ok(backing),
+        (true, false) => {
+            return Err(DaemonError::Refused(
+                "sealed backing requires backing.metadata_key".into(),
+            ))
+        }
+        (false, true) => {
+            return Err(DaemonError::Refused(
+                "backing.metadata_key requires a sealed volume: no sealed superblock was found"
+                    .into(),
+            ))
+        }
+        (true, true) => {}
+    }
+    let key = load_metadata_key(config, offline)?;
+    let bootstrap = Arc::new(MetadataKey::new(&key, None)?);
+    let sb = SealedBacking::read_superblock(backing.clone(), bootstrap.clone())?;
+    let volume = Arc::new(MetadataKey::new(&key, Some(sb.volume_uuid))?);
+    Ok(Arc::new(SealedBacking::new(
+        backing,
+        bootstrap,
+        volume,
+        sb.volume_uuid,
+    )))
+}
+
+fn directory_backing(
+    config: &VolumeConfig,
+    to_attach: bool,
+) -> Result<Arc<dyn Backing>, DaemonError> {
     use maki_backing::configured::BACKING_ROOT;
     let root = Path::new(&config.backing.root);
     if to_attach {
@@ -440,7 +504,7 @@ fn open_backing_for_check(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
     }
-    Ok(Arc::new(view))
+    unlock_directory(config, Arc::new(view), true)
 }
 
 /// How a command that reads a backing through [`build_backing_to_read`]
@@ -2284,7 +2348,36 @@ impl VolumeCreationConfig {
 
     /// Initialize the layout. Discard support is chosen only at creation.
     pub fn create(&self, discard: bool) -> Result<Superblock, DaemonError> {
+        if self.0.backing.metadata_key.is_some() {
+            let key = load_metadata_key(&self.0, true)?;
+            return self.create_with_metadata_key(discard, &key);
+        }
         create_volume_from_config(&self.0, discard)
+    }
+
+    /// Setup holds the freshly published key across its privilege drop.
+    /// The daemon user never needs access to the root-only source file.
+    pub fn create_with_metadata_key(
+        &self,
+        discard: bool,
+        key: &maki_crypto::SecretBuffer,
+    ) -> Result<Superblock, DaemonError> {
+        let config = self.config();
+        if config.backing.metadata_key.is_none() || config.backing.rollback_protection.is_some() {
+            return Err(DaemonError::Refused(
+                "expected a sealed directory configuration".into(),
+            ));
+        }
+        let sb = new_superblock(config)?;
+        let bootstrap = Arc::new(MetadataKey::new(key, None)?);
+        let volume = Arc::new(MetadataKey::new(key, Some(sb.volume_uuid))?);
+        let backing = SealedBacking::new(
+            directory_backing(config, false)?,
+            bootstrap,
+            volume,
+            sb.volume_uuid,
+        );
+        initialize_superblock(&backing, sb, discard)
     }
 
     /// Resolve credentials and construct transports before publishing the layout.
@@ -2292,7 +2385,12 @@ impl VolumeCreationConfig {
     pub async fn create_and_attach(&self) -> Result<Engine, DaemonError> {
         crate::security::apply(&self.0)?;
         let prepared = prepare_provider(&self.0).await?;
-        self.create(false)?;
+        if self.0.backing.metadata_key.is_some() {
+            let key = load_metadata_key(&self.0, false)?;
+            self.create_with_metadata_key(false, &key)?;
+        } else {
+            self.create(false)?;
+        }
         Ok(attach_hardened(&self.0, None, None, Some(prepared))
             .await?
             .engine)
@@ -2444,7 +2542,14 @@ fn initialize_volume(
     backing: &dyn Backing,
     discard: bool,
 ) -> Result<Superblock, DaemonError> {
-    let superblock = new_superblock(config)?;
+    initialize_superblock(backing, new_superblock(config)?, discard)
+}
+
+fn initialize_superblock(
+    backing: &dyn Backing,
+    superblock: Superblock,
+    discard: bool,
+) -> Result<Superblock, DaemonError> {
     Ok(if discard {
         init::create_volume_with_discard(backing, superblock)?
     } else {

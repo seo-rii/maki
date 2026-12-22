@@ -10,6 +10,11 @@ There are two explicitly selected modes. The local mode uses a separate trusted
 filesystem and retains its existing on-disk layout. The remote mode uses a
 separate mTLS service and the new outer V2 format. Both are experimental.
 
+When adapting the quick start for a **new** witness volume, omit both
+`backing.metadata_key` and `backing.offline_metadata_key` before creation.
+The witness and [sealed metadata](configuration.md#sealed-metadata)
+formats are mutually exclusive. There is no in-place conversion.
+
 ## Trust boundary
 
 The **local mode** keeps its current authenticated manifest root in a

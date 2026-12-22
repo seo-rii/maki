@@ -361,15 +361,6 @@ impl std::fmt::Debug for Engine {
     }
 }
 
-/// Encoded on-disk size of one journal record with `payload_len` bytes of
-/// ciphertext: the fixed record header plus its payload — the amount
-/// `JournalWriter::append` advances the active segment by. Journal
-/// admission's incoming-byte total and its append-footprint accounting must
-/// agree on this, so both go through here.
-fn record_len(payload_len: usize) -> u64 {
-    maki_format::journal::RECORD_HEADER_SIZE as u64 + payload_len as u64
-}
-
 /// The records one request journals: writes or tombstones, never both.
 enum JournalBatch {
     /// Encrypted units. None is empty: an empty ciphertext is refused
@@ -500,7 +491,7 @@ impl Engine {
                 "checkpoint interval must be positive".into(),
             ));
         }
-        let required_pending = maki_format::journal::max_record_len(geometry.max_ciphertext_size);
+        let required_pending = volume.journal_record_len(geometry.max_ciphertext_size as usize);
         if options.checkpoint.max_pending_bytes < required_pending {
             return Err(AttachError::Config(format!(
                 "max_pending_bytes {} must hold one maximum journal record ({required_pending} bytes)",
@@ -1371,7 +1362,7 @@ impl Engine {
     ) -> Result<(), CoreError> {
         if volume
             .journal_pending_bytes()
-            .saturating_add(record_len(payload_len))
+            .saturating_add(volume.journal_record_len(payload_len))
             > self.inner.policy.max_pending_bytes
         {
             self.inner.sync_journal_unnoted(volume)?;

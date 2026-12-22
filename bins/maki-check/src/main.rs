@@ -151,6 +151,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A keyless check must not offer a verdict from the other superblock
+    // copy alone when either one names the encrypted format.
+    match maki_format::sealed::has_sealed_superblock(&backing) {
+        Ok(false) => {}
+        Ok(true) => {
+            diagnostic!(
+                "error: {display} uses encrypted metadata. Run `maki check <config.toml> [--deep]` \
+                 with the volume configuration and its metadata key"
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            diagnostic!(
+                "error: {display}: checking for encrypted metadata failed ({error}). \
+                         Use `maki check <config.toml> [--deep]` with the volume configuration"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     let report = if deep {
         maki_core::check::deep_check(Arc::new(backing) as Arc<dyn Backing>, segment_size)
             .map_err(|e| e.to_string())

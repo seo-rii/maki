@@ -46,9 +46,9 @@ three results exists yet. Then, in this order:
    system's random source, `root`, mode `0400`. `maki@<name>.service` loads
    it as the credential `crypto-token`; the configuration names that
    credential and never holds a key.
-4. The process becomes the user `maki` for good and creates the volume, as
-   `runuser -u maki -- maki volume create` would, so every file of the
-   volume belongs to the daemon.
+4. The process keeps the key in memory, permanently drops privileges to
+   `maki` and creates the volume with [sealed metadata](../configuration.md#sealed-metadata).
+   The daemon owns the backing files. Only root can read the original key file.
 
 The key and the configuration are each written and synced under a temporary
 name and then linked to their own name, which fails for any existing entry,
@@ -103,14 +103,19 @@ maki key generate /etc/maki/secrets/demo.token
 writes a key file as `volume setup` does (`--bytes 64` for
 `local-aes-xts`); a remote provider's credential is the token its endpoint
 expects instead. Write `/etc/maki/volumes/demo.toml` from the
-[configuration reference](../configuration.md), then install it and create
-the volume as the daemon user:
+[configuration reference](../configuration.md). For a new directory
+volume with a root-only offline metadata key, run the following as root.
+Linux creates the backing files for the owner of the existing directory.
+Keep any remote provider token separate from the metadata key.
 
 ```bash
 install -m 0640 -o root -g maki demo.toml /etc/maki/volumes/demo.toml &&
     install -d -o maki -g maki -m 0700 /var/lib/maki/demo &&
-    runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml
+    maki volume create /etc/maki/volumes/demo.toml
 ```
+
+If creation requires no root-only key, the last command can also run as
+`runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml`.
 
 `maki-attach provision` does not care which way the volume was created.
 
@@ -287,12 +292,15 @@ the volume is in:
 - *The run had started writing to the export.* It reached `pvcreate`, so the
   export holds a PV and perhaps more, and the next run refuses it. A volume
   that never held data is reset by deleting and recreating it, with the key
-  and the configuration it has. While `maki@demo.service` is stopped:
+  and the configuration it has. For the quick start's disposable `demo`
+  directory only, run the following as root while `maki@demo.service` is
+  stopped. Root can read the offline metadata key. The new directory and
+  every file Maki creates in it belong to the daemon. The key stays root-only.
 
 ```bash
 rm -rf /var/lib/maki/demo &&
     install -d -o maki -g maki -m 0700 /var/lib/maki/demo &&
-    runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml
+    maki volume create /etc/maki/volumes/demo.toml
 ```
 
   Then run `maki-attach provision --volume demo` again. The same reset

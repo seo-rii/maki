@@ -29,4 +29,5 @@ maki-witness.workspace = true
 rcgen.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+maki-crypto.workspace = true
 libc = "0.2"

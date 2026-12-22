@@ -17,7 +17,6 @@ use maki_backing::{Backing, VolumeLock};
 use maki_format::ab::AbStore;
 use maki_format::canary::KeyCanary;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
-use maki_format::journal::RECORD_HEADER_SIZE;
 use maki_format::layout;
 use maki_format::superblock::Superblock;
 
@@ -273,7 +272,7 @@ impl Volume {
     /// [`Self::publish_record`] without the boundary check, for recovery's
     /// replay, which promotes once after publishing every durable record.
     fn publish_unchecked(&mut self, unit: u64, sequence: u64, payload: Vec<u8>) {
-        self.uncheckpointed_record_bytes += RECORD_HEADER_SIZE as u64 + payload.len() as u64;
+        self.uncheckpointed_record_bytes += self.journal_record_len(payload.len());
         self.overlay.publish_after_barrier(unit, sequence, payload);
     }
 
@@ -348,6 +347,11 @@ impl Volume {
     /// Bytes of journal on disk (all segments).
     pub fn journal_total_bytes(&self) -> u64 {
         self.journal.total_bytes()
+    }
+
+    /// The physical record length this volume will append for a payload.
+    pub fn journal_record_len(&self, payload_len: usize) -> u64 {
+        self.journal.record_len(payload_len)
     }
 
     /// Exact bytes appending records of the given on-disk lengths would add

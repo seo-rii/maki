@@ -66,6 +66,11 @@ already exists, or whose backing directory holds anything but the
 it stops later, it says which files it left and how to continue. Never
 regenerate a key to get past an error.
 
+`volume setup` also encrypts metadata on new volumes. Maki derives
+separate metadata keys from the key above. The daemon uses the systemd
+credential. The `volume inspect` and `check` commands below read the key
+file directly as root. Existing volumes keep their format.
+
 Back the key file up separately from the backing directory. Without it the
 volume is unreadable; with it and the backing directory the volume is
 recoverable on any host.
@@ -106,6 +111,8 @@ max_ciphertext_size = 4384
 
 [backing]
 root = "/var/lib/maki/demo"
+metadata_key = { source = "credential", name = "crypto-token" }
+offline_metadata_key = { source = "file", name = "/etc/maki/secrets/demo.token" }
 journal_segment_size = "64MiB"
 journal_max_bytes = "512MiB"
 checkpoint_reserve_bytes = "512MiB"
@@ -144,7 +151,7 @@ refuses an export that holds any signature, creates the PV, the VG
 releases everything again and writes `/etc/maki/attach/demo.toml` with the
 UUIDs it observed. It prints each command before it runs it;
 `maki-attach provision --volume demo --plan` prints them without running
-anything. The first daemon start binds the configured key to the volume
+anything. The first daemon start binds the data encryption key to the volume
 ([key binding](../operations.md#key-binding-at-first-attach)).
 
 If it fails, it has released the export and says whether to run it again
