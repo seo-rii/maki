@@ -228,3 +228,37 @@ mod linux {
         assert_eq!(contents, before_overflow);
     }
 }
+
+/// Dropping a range from the page cache changes no byte, whether it is
+/// durable yet or not, and takes any range.
+#[test]
+fn dropping_cached_bytes_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backing = maki_backing::FileBacking::new(dir.path()).unwrap();
+    let file = backing.open("data", true).unwrap();
+    file.write_at(0, &[1; 8192]).unwrap();
+    file.sync_data().unwrap();
+    file.write_at(4096, &[2; 4096]).unwrap();
+    for (offset, len) in [
+        (0, 8192),
+        (4096, 4096),
+        (0, 0),
+        (1 << 40, 5),
+        (u64::MAX, u64::MAX),
+    ] {
+        file.drop_cached(offset, len);
+    }
+    let mut bytes = [0; 8192];
+    file.read_at(0, &mut bytes).unwrap();
+    assert!(bytes[..4096] == [1; 4096] && bytes[4096..] == [2; 4096]);
+    UnsupportedFile.drop_cached(0, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_bad_sector_is_unreadable() {
+    let error = |number| io::Error::from_raw_os_error(number);
+    assert!(maki_backing::is_unreadable(&error(5)));
+    assert!(!maki_backing::is_unreadable(&error(12)));
+    assert!(!maki_backing::is_unreadable(&io::Error::other("no number")));
+}

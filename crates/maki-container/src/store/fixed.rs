@@ -123,7 +123,7 @@ impl Fixed {
         };
         let store = Self::new(file, root_cipher, cipher, root);
         if writable {
-            root::repeat(&*store.file, &*store.root_cipher, &root)?;
+            root::repeat(&*store.file, &*store.root_cipher, &roots)?;
             store.place(&last)?;
         }
         *store.unsettled.write() = Arc::new(last);

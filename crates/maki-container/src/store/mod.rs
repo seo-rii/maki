@@ -14,6 +14,9 @@ pub(crate) mod fixed;
 mod group;
 pub(crate) mod rolling;
 
+/// Called whenever an attach has completed another bounded piece of work.
+pub type AttachProgress<'a> = dyn Fn() + Send + Sync + 'a;
+
 /// New content by logical page.
 pub(crate) type Pages = BTreeMap<u64, Arc<Data>>;
 

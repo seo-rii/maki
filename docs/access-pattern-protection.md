@@ -196,13 +196,14 @@ differ from a directory:
   unreadable unless the redo log still repeats them.
 
 In `write-oblivious`, a damaged page that nobody rewrites is also moved again
-and again. The first move logs `a damaged container page is given up` and
-keeps the loss as such, so the page stays an error and never becomes older
-content. A page the disk cannot **read** at all is different: the commit that
-would move it fails, with it every write from then on, until the file is
-copied to a sound disk with the unreadable pages replaced by anything, for
-example with `ddrescue`. A damaged descriptor is made up for from the rest of
-its batch and from its repetition a turn earlier.
+and again. A page that is damaged on its way, or that the disk cannot read,
+is read again from the disk after the disk has taken the new batches. Only if
+it is still not there is it given up: the log says `a damaged container page
+is given up`, and the page stays an error, never older content, until it is
+written again. Nothing else is affected. If the disk does not read the new
+batches back either, the commit fails and nothing is given up. A damaged or
+unreadable descriptor is made up for from the rest of its batch and from its
+repetition a turn earlier.
 
 ## Rollback
 

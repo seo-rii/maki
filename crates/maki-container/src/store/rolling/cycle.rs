@@ -8,6 +8,11 @@ use crate::plan::{Shape, ROOT_PAGES};
 
 /// Map entries that one descriptor repeats.
 pub(crate) const SLICE: u64 = 900;
+/// Batches that a commit may take beyond those its pages fill: enough to
+/// pad it with dummies to a multiple of up to eight batches, so that how
+/// many it takes can say less. Containers are laid out for it from the
+/// start; their size never changes.
+const PADDING: u64 = 7;
 /// The slot of a page that was never written.
 pub(crate) const NOWHERE: u32 = u32::MAX;
 
@@ -54,7 +59,11 @@ impl Cycle {
     /// at the start of the commit that also moved it, and must survive the
     /// commit of its next move.
     fn needed_extents(shape: &Shape, batch: u64) -> u64 {
-        shape.logical_pages().div_ceil(batch) + 2 * shape.group_pages().div_ceil(batch)
+        shape.logical_pages().div_ceil(batch) + 2 * Self::largest_commit(shape, batch)
+    }
+
+    fn largest_commit(shape: &Shape, batch: u64) -> u64 {
+        shape.group_pages().div_ceil(batch) + PADDING
     }
 
     pub(crate) fn new(shape: &Shape, batch: u64) -> Self {
@@ -65,7 +74,7 @@ impl Cycle {
             logical,
             round: logical.div_ceil(batch),
             slices: logical.div_ceil(SLICE),
-            commit: shape.group_pages().div_ceil(batch),
+            commit: Self::largest_commit(shape, batch),
             extents: fit.min(u64::from(NOWHERE) / (2 * batch)),
         }
     }

@@ -33,7 +33,7 @@ mod tests;
 use std::io;
 use std::sync::Arc;
 
-use maki_backing::{BackingFile, PageCipher};
+use maki_backing::{is_unreadable, BackingFile, PageCipher};
 use parking_lot::{Mutex, RwLock};
 use rand::rngs::OsRng;
 use rand::TryRngCore;
@@ -45,7 +45,7 @@ use crate::root::{self, Root};
 use self::batch::{Descriptor, Origin};
 pub(crate) use self::cycle::Cycle;
 use self::cycle::NOWHERE;
-use super::{undamaged, Pages, Store};
+use super::{undamaged, AttachProgress, Pages, Store};
 
 static NOTHING: Data = Data::zeroed();
 
@@ -55,6 +55,9 @@ static NOTHING: Data = Data::zeroed();
 const READERS: usize = 16;
 /// Descriptors held in memory at once.
 const DESCRIPTORS: usize = 64 * READERS;
+/// How often a commit writes its batches when what it could not read of the
+/// pages it moves reads again afterwards.
+const ATTEMPTS: usize = 3;
 
 pub(crate) struct Rolling {
     file: Arc<dyn BackingFile>,
@@ -86,6 +89,8 @@ struct Commit {
     first: u64,
     /// The new pages and their slots, in rising order.
     new: Vec<(u64, u32)>,
+    /// The pages, and their slots before it, that it moves as lost.
+    given_up: Vec<(u64, u32)>,
 }
 
 /// What follows the last commit on disk.
@@ -145,6 +150,7 @@ impl Rolling {
         cipher: Arc<dyn PageCipher>,
         roots: root::Roots,
         writable: bool,
+        progress: &AttachProgress<'_>,
     ) -> io::Result<Self> {
         let root = roots.current;
         let store = Self::new(file, root_cipher, cipher, root);
@@ -159,7 +165,7 @@ impl Rolling {
                 )));
             }
         }
-        store.view.write().map = store.restore(root.written)?;
+        store.view.write().map = store.restore(root.written, progress)?;
         let next = store.find_next(&root)?;
         if matches!(next, Next::Partial) && roots.other_missing {
             return Err(corrupt(format!(
@@ -168,7 +174,7 @@ impl Rolling {
             )));
         }
         if writable {
-            root::repeat(&*store.file, &*store.root_cipher, &root)?;
+            root::repeat(&*store.file, &*store.root_cipher, &roots)?;
         }
         if let Next::Complete(commit) = next {
             if writable {
@@ -212,7 +218,55 @@ impl Rolling {
     }
 
     /// Write and sync the batches that replace `pages`.
+    ///
+    /// A moved page that is damaged or that the disk cannot read is given up
+    /// for good only once the disk has taken the batches, reads them back
+    /// and still not the page: the page's old place, which nothing has
+    /// touched yet, is written over a turn later. Until then the trouble may
+    /// be the disk's, or on the way from it, and not the page's.
     fn write(&self, root: &Root, pages: &Pages) -> io::Result<Commit> {
+        for _ in 0..ATTEMPTS {
+            let mut commit = self.write_batches(root, pages)?;
+            self.file.sync_data()?;
+            // The commit replaces these anyway.
+            commit.given_up.retain(|(id, _)| !pages.contains_key(id));
+            if self.are_lost(&commit)? {
+                for (id, _) in &commit.given_up {
+                    tracing::error!(page = id, "a damaged container page is given up");
+                }
+                return Ok(commit);
+            }
+        }
+        Err(io::Error::other(
+            "the disk reads some container pages only now and then",
+        ))
+    }
+
+    /// Whether none of the pages that `commit`, whose batches are on disk,
+    /// gives up can be read by now.
+    fn are_lost(&self, commit: &Commit) -> io::Result<bool> {
+        if commit.given_up.is_empty() {
+            return Ok(true);
+        }
+        let position = self.cycle.position(commit.first);
+        self.file.drop_cached(position * PAGE as u64, PAGE as u64);
+        let mut frame = vec![0; PAGE];
+        self.file.read_at(position * PAGE as u64, &mut frame)?;
+        page::open(&*self.cipher, position, &mut frame)?;
+        let written = self.view.read().written;
+        let mut lost = true;
+        for page in &commit.given_up {
+            let place = self.cycle.page(page.1) * PAGE as u64;
+            self.file.drop_cached(place, PAGE as u64);
+            self.fetch(written, &[*page], Reads::Spare, &mut |_, content| {
+                lost &= undamaged(content)?.is_none();
+                Ok(())
+            })?;
+        }
+        Ok(lost)
+    }
+
+    fn write_batches(&self, root: &Root, pages: &Pages) -> io::Result<Commit> {
         let batches = pages.len().div_ceil(self.cycle.batch as usize).max(1) as u32;
         if u64::from(batches) > self.cycle.commit {
             return Err(io::Error::other("a container commit exceeds its bound"));
@@ -233,6 +287,7 @@ impl Rolling {
             },
             first: root.written + 1,
             new: Vec::with_capacity(pages.len()),
+            given_up: Vec::new(),
         };
         let mut pages = pages.iter();
         let mut frames = vec![0; Cycle::extent_pages(self.cycle.batch) as usize * PAGE];
@@ -244,7 +299,6 @@ impl Rolling {
             };
             self.write_batch(origin, &mut pages, &mut commit, &mut frames)?;
         }
-        self.file.sync_data()?;
         Ok(commit)
     }
 
@@ -295,13 +349,13 @@ impl Rolling {
             }
         }
         let slots: Vec<(u64, u32)> = held.iter().map(|(_, id, slot)| (*id, *slot)).collect();
-        self.fetch(view.written, &slots, &mut |which, content| {
-            let (at, id, _) = held[which];
+        self.fetch(view.written, &slots, Reads::Spare, &mut |which, content| {
+            let (at, id, slot) = held[which];
             match undamaged(content)? {
                 Some(Content::Data(data)) => seal(at, Kind::Data, id, data),
                 Some(Content::Lost) => seal(at, Kind::Lost, id, &NOTHING.0),
                 None => {
-                    tracing::error!(page = id, "a damaged container page is given up");
+                    commit.given_up.push((id, slot));
                     seal(at, Kind::Lost, id, &NOTHING.0)
                 }
             }
@@ -321,6 +375,7 @@ impl Rolling {
         &self,
         written: u64,
         wanted: &[(u64, u32)],
+        reads: Reads,
         sink: &mut dyn FnMut(usize, io::Result<Content<'_>>) -> io::Result<()>,
     ) -> io::Result<()> {
         let page = |slot: u32| self.cycle.page(slot);
@@ -328,7 +383,7 @@ impl Rolling {
         let mut at = 0;
         for run in wanted.chunk_by(|a, b| page(a.1) + 1 == page(b.1)) {
             let bytes = &mut buffer[at * PAGE..][..run.len() * PAGE];
-            self.file.read_at(page(run[0].1) * PAGE as u64, bytes)?;
+            self.read_pages(page(run[0].1), bytes, reads)?;
             for ((id, slot), frame) in run.iter().zip(bytes.as_chunks_mut::<PAGE>().0) {
                 let batch = self.cycle.batch_of(*slot, written);
                 let content =
@@ -349,14 +404,33 @@ impl Rolling {
         Ok(())
     }
 
+    /// Read the physical pages from `first` on.
+    fn read_pages(&self, first: u64, frames: &mut [u8], reads: Reads) -> io::Result<()> {
+        match self.file.read_at(first * PAGE as u64, frames) {
+            Err(error) if reads == Reads::Spare && is_unreadable(&error) => {}
+            result => return result,
+        }
+        // One bad sector fails the whole read.
+        for (position, frame) in (first..).zip(frames.as_chunks_mut::<PAGE>().0) {
+            match self.file.read_at(position * PAGE as u64, frame) {
+                Err(error) if is_unreadable(&error) => {
+                    tracing::error!(position, "the disk cannot read a container page: {error}");
+                    frame.fill(0);
+                }
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
     /// The map as of batch `written`, which ends a commit.
-    fn restore(&self, written: u64) -> io::Result<Vec<u32>> {
+    fn restore(&self, written: u64, progress: &AttachProgress<'_>) -> io::Result<Vec<u32>> {
         let oldest = self.cycle.oldest(written);
         let mut span = 0;
         loop {
             span += self.cycle.slices;
             let from = (written + 1).saturating_sub(span).max(oldest);
-            if let Some(map) = self.replay(from, written)? {
+            if let Some(map) = self.replay(from, written, progress)? {
                 return Ok(map);
             }
             // A descriptor was damaged; its slice is repeated a turn
@@ -369,7 +443,12 @@ impl Rolling {
 
     /// The map as the batches from `from` to `written` tell it; `None` if
     /// they do not repeat all of it.
-    fn replay(&self, from: u64, written: u64) -> io::Result<Option<Vec<u32>>> {
+    fn replay(
+        &self,
+        from: u64,
+        written: u64,
+        progress: &AttachProgress<'_>,
+    ) -> io::Result<Option<Vec<u32>>> {
         let cycle = &self.cycle;
         let mut map = vec![NOWHERE; cycle.logical as usize];
         if written == 0 {
@@ -386,7 +465,10 @@ impl Rolling {
             batches
                 .chunks(DESCRIPTORS)
                 .flat_map(|batches| match self.descriptors(batches) {
-                    Ok(descriptors) => descriptors.into_iter().map(Ok).collect(),
+                    Ok(descriptors) => {
+                        progress();
+                        descriptors.into_iter().map(Ok).collect()
+                    }
                     Err(error) => vec![Err(error)],
                 });
         for (batch, descriptor) in batches.iter().copied().zip(descriptors) {
@@ -453,7 +535,7 @@ impl Rolling {
     fn descriptor(&self, batch: u64) -> io::Result<Descriptor> {
         let position = self.cycle.position(batch);
         let mut frame = vec![0; PAGE];
-        self.file.read_at(position * PAGE as u64, &mut frame)?;
+        self.read_pages(position, &mut frame, Reads::Spare)?;
         let opened = undamaged(page::open(&*self.cipher, position, &mut frame))?;
         let Some((label, data)) = opened else {
             return self.rebuild_descriptor(batch);
@@ -474,7 +556,7 @@ impl Rolling {
     fn rebuild_descriptor(&self, batch: u64) -> io::Result<Descriptor> {
         let first = self.cycle.position(batch) + 1;
         let mut frames = vec![0; self.cycle.batch as usize * PAGE];
-        self.file.read_at(first * PAGE as u64, &mut frames)?;
+        self.read_pages(first, &mut frames, Reads::Spare)?;
         let mut origin = None;
         let mut new = Vec::new();
         for (position, frame) in (first..).zip(frames.as_chunks_mut::<PAGE>().0) {
@@ -546,6 +628,7 @@ impl Rolling {
             },
             first,
             new,
+            given_up: Vec::new(),
         }))
     }
 
@@ -553,13 +636,14 @@ impl Rolling {
     fn whole_batch(&self, batch: u64) -> io::Result<Batch> {
         let position = self.cycle.position(batch);
         let mut frames = vec![0; Cycle::extent_pages(self.cycle.batch) as usize * PAGE];
-        self.file.read_at(position * PAGE as u64, &mut frames)?;
+        self.read_pages(position, &mut frames, Reads::Spare)?;
         let mut descriptor: Option<Descriptor> = None;
-        let mut pages = 0;
+        let (mut pages, mut older) = (0, 0);
         let mut whole = true;
         let moved = self.cycle.moved(batch).map(|id| id as u32);
         for (at, frame) in (0..).zip(frames.as_chunks_mut::<PAGE>().0) {
             let opened = undamaged(page::open(&*self.cipher, position + at as u64, frame))?;
+            older += u32::from(matches!(&opened, Some((label, _)) if label.sequence < batch));
             let Some((label, data)) = opened.filter(|(label, _)| label.sequence == batch) else {
                 whole = false;
                 continue;
@@ -591,7 +675,7 @@ impl Rolling {
         }
         Ok(match descriptor {
             Some(descriptor) if whole => Batch::Whole(descriptor),
-            _ if pages == 0 => Batch::Nothing,
+            _ if pages == 0 && older != 0 => Batch::Nothing,
             _ => Batch::Partial,
         })
     }
@@ -599,9 +683,22 @@ impl Rolling {
 
 enum Batch {
     Whole(Descriptor),
+    /// Some of it, or nothing that authenticates: random bytes before the
+    /// first turn, and otherwise a batch, this or the last one, that is
+    /// damaged from end to end.
     Partial,
-    /// No page of the batch: it was not written.
+    /// The batch of a turn ago: this one was not written.
     Nothing,
+}
+
+/// What a page that the disk cannot read is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// An error of the disk.
+    Strict,
+    /// Damage to that page alone; it comes out as zeros, which do not
+    /// authenticate. For what is stored twice, or may be given up.
+    Spare,
 }
 
 /// What an undamaged place holds.
@@ -638,7 +735,7 @@ impl Store for Rolling {
         let view = self.view.read();
         let (wanted, written) = (locate(&view)?, view.written);
         drop(view);
-        match self.fetch(written, &wanted, &mut give) {
+        match self.fetch(written, &wanted, Reads::Strict, &mut give) {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
             result => return result,
         }
@@ -646,7 +743,7 @@ impl Store for Rolling {
         // cannot change, none can: at most one commit is under way, and it
         // leaves the places of the map as it was.
         let view = self.view.read();
-        self.fetch(view.written, &locate(&view)?, &mut give)
+        self.fetch(view.written, &locate(&view)?, Reads::Strict, &mut give)
     }
 
     fn commit(&self, pages: &Arc<Pages>) -> io::Result<()> {

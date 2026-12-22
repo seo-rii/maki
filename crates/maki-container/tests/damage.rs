@@ -90,12 +90,11 @@ fn any_one_damaged_root_page_is_repaired_from_the_others(layout: Layout) {
         let container = open(&history.disk).unwrap();
         assert_eq!(history.value(&container).unwrap(), 2, "root page {page}");
         drop(container);
-        // The current root is whole again, whichever of its copies it was.
+        // It is whole again, a copy of the generation before included: with
+        // both of those gone, a commit may be missing.
         let repaired = image(&*history.disk);
-        if history.changed().contains(&page) {
-            let damaged = history.second[page * PAGE + 2000] ^ 1;
-            assert_ne!(repaired[page * PAGE + 2000], damaged, "root page {page}");
-        }
+        let damaged = history.second[page * PAGE + 2000] ^ 1;
+        assert_ne!(repaired[page * PAGE + 2000], damaged, "root page {page}");
         for lost in history.roots() {
             let mut image = repaired.clone();
             image[lost * PAGE + 2000] ^= 1;
@@ -151,6 +150,13 @@ fn a_commit_without_its_root_is_found(layout: Layout) {
         let error = open(&history.disk).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     }
+    // Nor when nothing of it is left to see.
+    history.damage(&[&roots[..], needed].concat());
+    let error = open(&history.disk).err().unwrap();
+    assert!(
+        error.to_string().contains("was made and is damaged"),
+        "{error}"
+    );
 }
 
 /// `MemBacking` has no shared locks; a view of it that has one.

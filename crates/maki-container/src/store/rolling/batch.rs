@@ -147,14 +147,14 @@ mod tests {
     #[test]
     fn the_stored_descriptor_is_frozen() {
         let cycle = cycle();
-        assert_eq!((cycle.logical, cycle.slices), (1730, 2));
+        assert_eq!((cycle.logical, cycle.slices), (1602, 2));
         let descriptor = descriptor(&cycle);
         let mut expected = vec![8, 7, 6, 5, 4, 3, 2, 1];
         expected.resize(32, 0);
         expected.extend_from_slice(&[5, 0, 0, 0, 6, 0, 0, 0, 4, 3, 0, 0]);
         expected.resize(32 + 8 * 4, 0xff);
         expected.resize(432, 0);
-        for entry in 0..830u32 {
+        for entry in 0..702u32 {
             expected.extend_from_slice(&entry.to_le_bytes());
         }
         expected.resize(DATA, 0);

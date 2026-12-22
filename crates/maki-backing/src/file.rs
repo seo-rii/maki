@@ -486,6 +486,24 @@ impl BackingFile for RealFile {
         }
     }
 
+    fn drop_cached(&self, offset: u64, len: u64) {
+        #[cfg(target_os = "linux")]
+        if let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) {
+            // SAFETY: the descriptor stays open for the call, which touches
+            // no memory of this process. A refused hint changes nothing.
+            unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    offset,
+                    len,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
+
     fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
         self.writable()?;
         if len == 0 {

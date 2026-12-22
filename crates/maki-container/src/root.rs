@@ -176,22 +176,26 @@ pub(crate) fn publish(
 }
 
 /// Write both copies of the current root again, unchanged where they are
-/// valid: after a restart they may be in the page cache only.
+/// valid: after a restart they may be in the page cache only. A damaged copy
+/// of the generation before is replaced, too: as long as one is there, no
+/// newer commit can be missing.
 pub(crate) fn repeat(
     file: &dyn BackingFile,
     cipher: &dyn PageCipher,
-    root: &Root,
+    roots: &Roots,
 ) -> io::Result<()> {
-    let sealed = root.seal(cipher)?;
-    for (place, sealed) in places(root.commit, root.shape.total_pages)
-        .into_iter()
-        .zip(sealed)
-    {
-        let bytes = match read(file, cipher, place)? {
-            Some((bytes, found)) if found == *root => bytes,
-            _ => sealed,
-        };
-        file.write_at(place * PAGE as u64, &bytes)?;
+    for root in [Some(roots.current), roots.before].into_iter().flatten() {
+        let sealed = root.seal(cipher)?;
+        for (place, sealed) in places(root.commit, root.shape.total_pages)
+            .into_iter()
+            .zip(sealed)
+        {
+            let bytes = match read(file, cipher, place)? {
+                Some((bytes, found)) if found == root => bytes,
+                _ => sealed,
+            };
+            file.write_at(place * PAGE as u64, &bytes)?;
+        }
     }
     file.sync_data()
 }
@@ -199,6 +203,8 @@ pub(crate) fn repeat(
 /// What the four root pages of a container say.
 pub(crate) struct Roots {
     pub(crate) current: Root,
+    /// The generation before it, if a copy is left.
+    pub(crate) before: Option<Root>,
     /// Neither copy of the other generation is a root. That is how a
     /// publication the power loss interrupted looks, and how a container
     /// looks before its first commit.
@@ -294,8 +300,10 @@ pub(crate) fn load(file: &dyn BackingFile, cipher: &dyn PageCipher) -> io::Resul
             return Err(corrupt("contradictory container root copies"));
         }
     }
+    let before = found.iter().find(|root| root.commit + 1 == current.commit);
     Ok(Roots {
         current,
+        before: before.copied(),
         other_missing: found.iter().all(|root| root.commit == current.commit),
     })
 }
@@ -366,9 +374,9 @@ mod tests {
             expected.extend_from_slice(&field.to_le_bytes()[..len]);
         }
         expected.extend_from_slice(b"0123456789abcdef");
-        // 620 extents of 33 pages: 609 for a round of the 9731 logical
-        // pages, 10 for two commits, and one that is not enough for more.
-        for (field, len) in [(20480u64, 8), (64, 4), (2, 4), (1, 4), (152, 4)] {
+        // 620 extents of 33 pages: 593 for a round of the 9475 logical
+        // pages, 24 for two commits, and three that are not enough for more.
+        for (field, len) in [(20480u64, 8), (64, 4), (2, 4), (1, 4), (148, 4)] {
             expected.extend_from_slice(&field.to_le_bytes()[..len]);
         }
         expected.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);

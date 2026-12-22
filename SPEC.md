@@ -1761,14 +1761,20 @@ page contents.
   `1 + 2a` pages, `a` being 8, 16, 32 or 64: as many as fit, but no more than
   `(2^32 - 1) / 2a`. A last remainder stays unused. Batches are numbered from
   1 on, and batch `b` is written, as one write, to extent `b mod B`. With `N`
-  logical pages, `R = ceil(N / a)`, `M = ceil(N / 900)` and `K` the batches
-  that the largest commit takes, `B` MUST be at least `R + 2K`. The pages of
+  logical pages, `R = ceil(N / a)`, `M = ceil(N / 900)` and `K` seven more than
+  the batches that the largest commit fills, which leaves room to pad a commit
+  to a multiple of up to eight, `B` MUST be at least `R + 2K`. The pages of
   batch `b` are its descriptor, `a` new pages, and the logical pages
   `(b mod R) * a` to `(b mod R) * a + a - 1` with the content the last commit
   left them. A new page that the commit does not need, and a moved one that
   does not exist or was never written, is a dummy: kind 3, identifier
   `2^64 - 1`, data zero. A moved page that no longer authenticates becomes
   kind 4 with its own identifier, and stays damage until it is written again.
+  Before that commit's root is published, and once its batches are synced and
+  read back, the page MUST be read again, from the disk and not from a cache:
+  its old place still holds it, and the trouble may have passed. `EIO` for a
+  single page counts as damage to it here, and wherever the opener reads what
+  is stored twice; for a read of an inner file it stays an error of the disk.
 - **Origin.** 8 random bytes chosen for each attempt at a commit, the batch's
   index in the commit and the commit's number of batches (u32 each). The
   first 8 bytes of the root's group identity repeat the random bytes; its
@@ -1809,9 +1815,12 @@ An opener selects the newest root that authenticates, and requires both
 copies of one generation that authenticate to be equal. It MUST load that
 commit's group in full, adopt a complete group of the next commit whose root
 was not published, and refuse the container as damaged when the other
-generation's root is unreadable beside an incomplete next group. A writable
-open MUST write both root copies and the last group's places again and sync
-them, with the directory, before the first new commit. A read-only open
+generation's root is unreadable beside an incomplete next group. In layout 2
+a next place in which nothing authenticates, not even the batch of a turn ago,
+counts as an incomplete group. A writable open MUST write both root copies and
+the last group's places again, replace a damaged copy of the other
+generation's root from its sound one, and sync them, with the directory,
+before the first new commit. A read-only open
 writes nothing and completes the last group in memory.
 
 In layout 2 the group is the commit's batches, all with one origin but for
