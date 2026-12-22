@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use maki_backing::Backing;
-use maki_container::{chunks_for, ContainerBacking, CreateError, Layout, Need, Shape, DATA};
+use maki_container::{
+    chunks_for, AttachProgress, ContainerBacking, CreateError, Layout, Need, Shape, DATA,
+};
 use maki_crypto::SecretBuffer;
 use maki_crypto_local::container::LocalContainerKeys;
 use maki_format::config::{ConfigError, ContainerLayout, ContainerSection, VolumeConfig};
@@ -59,6 +61,9 @@ fn need(config: &VolumeConfig) -> Result<Need, ConfigError> {
 fn layout(section: &ContainerSection) -> Layout {
     match section.layout {
         ContainerLayout::Fixed => Layout::Fixed,
+        ContainerLayout::WriteOblivious => Layout::WriteOblivious {
+            batch_pages: section.batch_pages(),
+        },
     }
 }
 
@@ -88,7 +93,19 @@ fn check_configured(
              with {stored}; it is fixed at creation"
         )))
     };
-    if layout(section) != shape.layout {
+    if let (
+        Layout::WriteOblivious {
+            batch_pages: configured,
+        },
+        Layout::WriteOblivious {
+            batch_pages: stored,
+        },
+    ) = (layout(section), shape.layout)
+    {
+        if configured != stored {
+            return refuse("batch_pages", configured.to_string(), stored.to_string());
+        }
+    } else if layout(section) != shape.layout {
         return refuse(
             "layout",
             format!("{:?}", section.layout.as_str()),
@@ -128,6 +145,7 @@ fn check_configured(
 pub(crate) fn layout_name(layout: Layout) -> &'static str {
     match layout {
         Layout::Fixed => ContainerLayout::Fixed.as_str(),
+        Layout::WriteOblivious { .. } => ContainerLayout::WriteOblivious.as_str(),
     }
 }
 
@@ -152,18 +170,20 @@ pub(crate) fn create(
     })
 }
 
-/// Open the container on `disk`, for reading only if the disk is.
+/// Open the container on `disk`, for reading only if the disk is, and
+/// report to `progress` how a writer's open gets on.
 pub(crate) fn open(
     config: &VolumeConfig,
     section: &ContainerSection,
     disk: Arc<dyn Backing>,
     key: &SecretBuffer,
+    progress: &AttachProgress<'_>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let keys = LocalContainerKeys::new(key)?;
     let container = if disk.is_read_only() {
         ContainerBacking::open_read_only(&disk, &keys)?
     } else {
-        ContainerBacking::open(&disk, &keys)?
+        ContainerBacking::open_with_progress(&disk, &keys, progress)?
     };
     check_configured(config, section, container.shape())?;
     Ok(Arc::new(container))

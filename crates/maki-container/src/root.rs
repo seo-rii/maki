@@ -13,6 +13,7 @@ use maki_backing::{BackingFile, PageCipher, PAGE_CIPHER_OVERHEAD};
 
 use crate::page::{corrupt, PAGE};
 use crate::plan::{Layout, Shape, ROOT_PAGES};
+use crate::store::read_spare;
 
 /// The only public bytes of a container.
 pub const MAGIC: &[u8; 8] = b"MAKICTR1";
@@ -27,9 +28,12 @@ pub(crate) struct Root {
     pub(crate) shape: Shape,
     /// The number of the last commit; 0 before the first.
     pub(crate) commit: u64,
-    /// The random identity of that commit's group and its page count.
+    /// The random identity of that commit's group and its size: in pages, or
+    /// in batches in the write-oblivious layout.
     pub(crate) group: [u8; 16],
-    pub(crate) group_pages: u32,
+    pub(crate) group_size: u32,
+    /// The last batch of the write-oblivious layout; 0 in the fixed one.
+    pub(crate) written: u64,
 }
 
 /// The two pages that hold the generation of `commit`.
@@ -47,7 +51,8 @@ impl Root {
             at += bytes.len();
         };
         put(&VERSION.to_le_bytes());
-        put(&(self.shape.layout as u32).to_le_bytes());
+        let (layout, batch_pages) = self.shape.layout.code();
+        put(&layout.to_le_bytes());
         put(&self.id);
         put(&self.shape.total_pages.to_le_bytes());
         put(&self.shape.write_buffer_pages.to_le_bytes());
@@ -56,7 +61,9 @@ impl Root {
         put(&self.shape.chunks.to_le_bytes());
         put(&self.commit.to_le_bytes());
         put(&self.group);
-        put(&self.group_pages.to_le_bytes());
+        put(&self.group_size.to_le_bytes());
+        put(&batch_pages.to_le_bytes());
+        put(&self.written.to_le_bytes());
         out
     }
 
@@ -70,31 +77,38 @@ impl Root {
         let u32_of = |field: &[u8]| u32::from_le_bytes(field.try_into().expect("four bytes"));
         let u64_of = |field: &[u8]| u64::from_le_bytes(field.try_into().expect("eight bytes"));
         let version = u32_of(take(4)?);
-        let layout = u32_of(take(4)?);
-        let layout = match (version, Layout::from_code(layout)) {
-            (VERSION, Some(layout)) => layout,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("unsupported container version {version}, layout {layout}"),
-                ))
-            }
-        };
+        let code = u32_of(take(4)?);
         let id = take(16)?.try_into().expect("sixteen bytes");
-        let shape = Shape {
-            layout,
-            total_pages: u64_of(take(8)?),
-            write_buffer_pages: u32_of(take(4)?),
-            inode_pages: u32_of(take(4)?),
-            chunk_pages: u32_of(take(4)?),
-            chunks: u32_of(take(4)?),
-        };
+        let total_pages = u64_of(take(8)?);
+        let [write_buffer_pages, inode_pages, chunk_pages, chunks] =
+            [take(4)?, take(4)?, take(4)?, take(4)?].map(u32_of);
+        let commit = u64_of(take(8)?);
+        let group = take(16)?.try_into().expect("sixteen bytes");
+        let group_size = u32_of(take(4)?);
+        let batch_pages = u32_of(take(4)?);
+        let written = u64_of(take(8)?);
+        let layout = Layout::from_code(code, batch_pages)
+            .filter(|_| version == VERSION)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("unsupported container version {version}, layout {code}"),
+                )
+            })?;
         let root = Self {
             id,
-            shape,
-            commit: u64_of(take(8)?),
-            group: take(16)?.try_into().expect("sixteen bytes"),
-            group_pages: u32_of(take(4)?),
+            shape: Shape {
+                layout,
+                total_pages,
+                write_buffer_pages,
+                inode_pages,
+                chunk_pages,
+                chunks,
+            },
+            commit,
+            group,
+            group_size,
+            written,
         };
         if bytes[at..].iter().any(|byte| *byte != 0) {
             return Err(corrupt("container root has unknown fields"));
@@ -111,10 +125,20 @@ impl Root {
             shape.write_buffer_pages,
             shape.file_capacity(),
         );
+        let size = u64::from(self.group_size);
+        let possible = match shape.layout {
+            Layout::Fixed => size <= shape.group_pages() && self.written == 0,
+            Layout::WriteOblivious { batch_pages } => {
+                size <= shape.group_pages().div_ceil(u64::from(batch_pages))
+                    && size <= self.written
+                    && self.commit <= self.written
+            }
+        };
         if self.id == [0; 16]
             || expected.as_ref() != Some(shape)
-            || u64::from(self.group_pages) > shape.group_pages()
-            || (self.commit == 0) != (self.group_pages == 0)
+            || !possible
+            || (self.commit == 0) != (size == 0)
+            || (self.commit == 0 && self.written != 0)
         {
             return Err(corrupt("contradictory container root"));
         }
@@ -136,9 +160,52 @@ impl Root {
     }
 }
 
+/// Make `root` the current one, durably.
+pub(crate) fn publish(
+    file: &dyn BackingFile,
+    cipher: &dyn PageCipher,
+    root: &Root,
+) -> io::Result<()> {
+    let sealed = root.seal(cipher)?;
+    for (place, bytes) in places(root.commit, root.shape.total_pages)
+        .into_iter()
+        .zip(sealed)
+    {
+        file.write_at(place * PAGE as u64, &bytes)?;
+    }
+    file.sync_data()
+}
+
+/// Write both copies of the current root again, unchanged where they are
+/// valid: after a restart they may be in the page cache only. A damaged copy
+/// of the generation before is replaced, too: as long as one is there, no
+/// newer commit can be missing.
+pub(crate) fn repeat(
+    file: &dyn BackingFile,
+    cipher: &dyn PageCipher,
+    roots: &Roots,
+) -> io::Result<()> {
+    for root in [Some(roots.current), roots.before].into_iter().flatten() {
+        let sealed = root.seal(cipher)?;
+        for (place, sealed) in places(root.commit, root.shape.total_pages)
+            .into_iter()
+            .zip(sealed)
+        {
+            let bytes = match read(file, cipher, place)? {
+                Some((bytes, found)) if found == root => bytes,
+                _ => sealed,
+            };
+            file.write_at(place * PAGE as u64, &bytes)?;
+        }
+    }
+    file.sync_data()
+}
+
 /// What the four root pages of a container say.
 pub(crate) struct Roots {
     pub(crate) current: Root,
+    /// The generation before it, if a copy is left.
+    pub(crate) before: Option<Root>,
     /// Neither copy of the other generation is a root. That is how a
     /// publication the power loss interrupted looks, and how a container
     /// looks before its first commit.
@@ -152,10 +219,11 @@ pub(crate) fn has_magic(file: &dyn BackingFile) -> io::Result<bool> {
     if pages < ROOT_PAGES {
         return Ok(false);
     }
-    let mut magic = [0; MAGIC.len()];
+    let mut page = vec![0; PAGE];
     for place in [0, 1, pages - 2, pages - 1] {
-        file.read_at(place * PAGE as u64, &mut magic)?;
-        if &magic == MAGIC {
+        read_spare(file, place, &mut page)?;
+        let magic = &page[..MAGIC.len()];
+        if magic == MAGIC {
             return Ok(true);
         }
         if magic.starts_with(b"MAKICTR") {
@@ -176,7 +244,7 @@ pub(crate) fn read(
     place: u64,
 ) -> io::Result<Option<(Vec<u8>, Root)>> {
     let mut sealed = vec![0; PAGE];
-    file.read_at(place * PAGE as u64, &mut sealed)?;
+    read_spare(file, place, &mut sealed)?;
     if !sealed.starts_with(MAGIC) {
         return Ok(None);
     }
@@ -234,8 +302,10 @@ pub(crate) fn load(file: &dyn BackingFile, cipher: &dyn PageCipher) -> io::Resul
             return Err(corrupt("contradictory container root copies"));
         }
     }
+    let before = found.iter().find(|root| root.commit + 1 == current.commit);
     Ok(Roots {
         current,
+        before: before.copied(),
         other_missing: found.iter().all(|root| root.commit == current.commit),
     })
 }
@@ -256,7 +326,8 @@ mod tests {
             shape: Shape::for_need(Layout::Fixed, need, 64 * DATA as u64, None).unwrap(),
             commit: 0x0102_0304_0506_0708,
             group: *b"ABCDEFGHIJKLMNOP",
-            group_pages: 7,
+            group_size: 7,
+            written: 0,
         }
     }
 
@@ -283,6 +354,53 @@ mod tests {
         assert_eq!(Root::decode(&encoded).unwrap(), root);
         assert_eq!(places(6, 100), [0, 98]);
         assert_eq!(places(7, 100), [1, 99]);
+    }
+
+    fn write_oblivious() -> Root {
+        let layout = Layout::WriteOblivious { batch_pages: 16 };
+        Root {
+            shape: Shape::divide(layout, 20480, 64, 40).unwrap(),
+            written: 0x1112_1314_1516_1718,
+            group: *b"ABCDEFGH\0\0\0\0\0\0\0\0",
+            group_size: 4,
+            ..root()
+        }
+    }
+
+    /// The same for the write-oblivious layout.
+    #[test]
+    fn the_stored_root_of_batches_is_frozen() {
+        let root = write_oblivious();
+        let mut expected = Vec::new();
+        for (field, len) in [(1u64, 4), (2, 4)] {
+            expected.extend_from_slice(&field.to_le_bytes()[..len]);
+        }
+        expected.extend_from_slice(b"0123456789abcdef");
+        // 620 extents of 33 pages: 593 for a round of the 9475 logical
+        // pages, 24 for two commits, and three that are not enough for more.
+        for (field, len) in [(20480u64, 8), (64, 4), (2, 4), (1, 4), (148, 4)] {
+            expected.extend_from_slice(&field.to_le_bytes()[..len]);
+        }
+        expected.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+        expected.extend_from_slice(b"ABCDEFGH\0\0\0\0\0\0\0\0");
+        expected.extend_from_slice(&[4, 0, 0, 0, 16, 0, 0, 0]);
+        expected.extend_from_slice(&[0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11]);
+        let encoded = root.encode();
+        assert_eq!(encoded[..expected.len()], expected);
+        assert!(encoded[expected.len()..].iter().all(|byte| *byte == 0));
+        assert_eq!(Root::decode(&encoded).unwrap(), root);
+        for (at, what) in [
+            (72, "batches of the commit"),
+            (76, "batch size"),
+            (88, "unknown field"),
+        ] {
+            let mut bytes = encoded;
+            bytes[at] ^= 0x40;
+            assert!(Root::decode(&bytes).is_err(), "{what}");
+        }
+        let mut bytes = encoded;
+        bytes[80..88].copy_from_slice(&9u64.to_le_bytes());
+        assert!(Root::decode(&bytes).is_err(), "fewer batches than commits");
     }
 
     #[test]

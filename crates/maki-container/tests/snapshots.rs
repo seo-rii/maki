@@ -1,8 +1,9 @@
 //! What an observer of the disk learns, with the production cipher: from
 //! one look at the directory, from two, and from watching the writes. Each
-//! test states what the fixed layout hides and, where it does not hide
-//! something, asserts that too, so that the documentation's claims
-//! (`docs/access-pattern-protection.md`) are the ones that are tested.
+//! test states what a layout hides and, where it does not hide something,
+//! asserts that too, so that the documentation's claims
+//! (`docs/access-pattern-protection.md`) are the ones that are tested. What
+//! the write-oblivious layout adds is in `write_oblivious.rs`.
 
 mod common;
 
@@ -24,12 +25,12 @@ fn keys() -> LocalContainerKeys {
     LocalContainerKeys::new(&SecretBuffer::from_vec((1..=32).collect())).unwrap()
 }
 
-fn shape() -> Shape {
+fn shape(layout: Layout) -> Shape {
     let need = Need {
         files: 30,
         chunks: 20,
     };
-    Shape::for_need(Layout::Fixed, need, BUFFER, None).unwrap()
+    Shape::for_need(layout, need, BUFFER, None).unwrap()
 }
 
 struct Disk {
@@ -38,10 +39,13 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(content: impl FnOnce(&dyn Backing) -> io::Result<()>) -> Self {
+    fn new(layout: Layout, content: impl FnOnce(&dyn Backing) -> io::Result<()>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let backing: Arc<dyn Backing> = Arc::new(FileBacking::new(dir.path()).unwrap());
-        ContainerBacking::create(&backing, &keys(), shape(), ID, |inner| content(&*inner)).unwrap();
+        ContainerBacking::create(&backing, &keys(), shape(layout), ID, |inner| {
+            content(&*inner)
+        })
+        .unwrap();
         Self { dir, backing }
     }
 
@@ -107,12 +111,11 @@ fn unusual_pages(image: &[u8]) -> Vec<usize> {
         .collect()
 }
 
-#[test]
-fn one_snapshot_of_an_empty_and_of_a_full_container_look_the_same() {
-    let empty = Disk::new(|_| Ok(()));
-    let full = Disk::new(fill);
+fn one_snapshot_of_an_empty_and_of_a_full_container_look_the_same(layout: Layout) {
+    let empty = Disk::new(layout, |_| Ok(()));
+    let full = Disk::new(layout, fill);
     // Data written, then discarded and removed, is a third use.
-    let emptied = Disk::new(fill);
+    let emptied = Disk::new(layout, fill);
     let container = emptied.attach();
     for name in container.list("data").unwrap() {
         let path = format!("data/{name}");
@@ -123,7 +126,7 @@ fn one_snapshot_of_an_empty_and_of_a_full_container_look_the_same() {
     container.sync_dir("data").unwrap();
     drop(container);
 
-    let total = shape().total_bytes();
+    let total = shape(layout).total_bytes();
     for disk in [&empty, &full, &emptied] {
         // The same names, the same sizes, and no hole: TRIM releases nothing.
         let listing = disk.listing();
@@ -162,11 +165,10 @@ fn one_snapshot_of_an_empty_and_of_a_full_container_look_the_same() {
 }
 
 /// The size reveals the class and nothing finer.
-#[test]
-fn volumes_of_one_size_class_have_containers_of_one_size() {
+fn volumes_of_one_size_class_have_containers_of_one_size(layout: Layout) {
     let size = |chunks| {
         let need = Need { files: 30, chunks };
-        Shape::for_need(Layout::Fixed, need, BUFFER, None)
+        Shape::for_need(layout, need, BUFFER, None)
             .unwrap()
             .total_bytes()
     };
@@ -193,7 +195,7 @@ fn changed_pages(before: &[u8], after: &[u8]) -> Vec<u64> {
 /// layout, stated here so that it is known.
 #[test]
 fn two_snapshots_show_the_places_that_changed_and_not_the_content() {
-    let disk = Disk::new(fill);
+    let disk = Disk::new(Layout::Fixed, fill);
     let container = disk.attach();
     let written = |file: usize, value: u8| {
         let file = container
@@ -204,8 +206,8 @@ fn two_snapshots_show_the_places_that_changed_and_not_the_content() {
         disk.image()
     };
     // The places are behind the roots and the log, whose use alternates.
-    let last = shape().total_pages - 2;
-    let homes = last - shape().capacity_bytes() / maki_container::DATA as u64 - 64;
+    let last = shape(Layout::Fixed).total_pages - 2;
+    let homes = last - shape(Layout::Fixed).capacity_bytes() / maki_container::DATA as u64 - 64;
     let changed = |before: &[u8], after: &[u8]| -> Vec<u64> {
         changed_pages(before, after)
             .into_iter()
@@ -231,7 +233,7 @@ fn two_snapshots_show_the_places_that_changed_and_not_the_content() {
 /// are visible in this layout.
 #[test]
 fn a_write_trace_shows_whole_pages_and_only_their_number_and_places() {
-    let disk = Disk::new(fill);
+    let disk = Disk::new(Layout::Fixed, fill);
     let watched = Arc::new(InterceptBacking::new(
         FileBacking::new(disk.dir.path()).unwrap(),
     ));
@@ -276,4 +278,9 @@ fn a_write_trace_shows_whole_pages_and_only_their_number_and_places() {
     // One page each: its frame in the log, the descriptor, two roots, and
     // its place.
     assert_eq!(shapes, BTreeSet::from([vec![PAGE as u64; 5]]));
+}
+
+for_each_layout! {
+    fn one_snapshot_of_an_empty_and_of_a_full_container_look_the_same;
+    fn volumes_of_one_size_class_have_containers_of_one_size;
 }

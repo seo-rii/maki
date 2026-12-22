@@ -153,7 +153,7 @@ pub fn remote_witness_client(
 /// `build_backing_to_attach` or [`build_backing_to_read`], which never
 /// create one.
 pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
-    open_backing(config, false)
+    open_backing(config, None)
 }
 
 /// [`build_backing`] for a writer that then compares the configuration with
@@ -168,13 +168,23 @@ pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonEr
 /// read-only commands refuse it. When attach created it, a mistyped root,
 /// or one on a filesystem that is not mounted, failed recovery with "no
 /// valid superblock", which reads like a destroyed volume.
-fn build_backing_to_attach(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
-    open_backing(config, true)
+///
+/// Opening a container restores a map whose size follows from the volume's,
+/// and reports each completed part of it to `progress`.
+fn build_backing_to_attach(
+    config: &VolumeConfig,
+    progress: &maki_core::recovery::RecoveryProgress<'_>,
+) -> Result<Arc<dyn Backing>, DaemonError> {
+    open_backing(config, Some(progress))
 }
 
-/// `to_attach`: the open of an existing volume by a writer
+/// `attach`: the open of an existing volume by a writer
 /// ([`build_backing_to_attach`]), otherwise [`build_backing`]'s.
-fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backing>, DaemonError> {
+fn open_backing(
+    config: &VolumeConfig,
+    attach: Option<&maki_core::recovery::RecoveryProgress<'_>>,
+) -> Result<Arc<dyn Backing>, DaemonError> {
+    let to_attach = attach.is_some();
     if let Some(rollback) = &config.backing.rollback_protection {
         #[cfg(target_os = "linux")]
         {
@@ -211,7 +221,7 @@ fn open_backing(config: &VolumeConfig, to_attach: bool) -> Result<Arc<dyn Backin
     }
 
     let backing = directory_backing(config, to_attach)?;
-    unlock_directory(config, backing, !to_attach)
+    unlock_directory(config, backing, !to_attach, attach.unwrap_or(&|| {}))
 }
 
 /// A metadata key must be available before opening either superblock. The
@@ -239,10 +249,11 @@ fn unlock_directory(
     config: &VolumeConfig,
     backing: Arc<dyn Backing>,
     offline: bool,
+    progress: &maki_core::recovery::RecoveryProgress<'_>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     if let Some(section) = &config.backing.container {
         let key = load_metadata_key(config, offline)?;
-        return crate::container::open(config, section, backing, &key);
+        return crate::container::open(config, section, backing, &key, progress);
     }
     let sealed = has_sealed_superblock(backing.as_ref())?;
     match (sealed, config.backing.metadata_key.is_some()) {
@@ -473,7 +484,7 @@ pub fn build_backing_to_inspect(config: &VolumeConfig) -> Result<Arc<dyn Backing
         return build_backing_to_read(config);
     }
     let view = FileBacking::read_only(Path::new(&config.backing.root))?;
-    unlock_directory(config, Arc::new(view), true)
+    unlock_directory(config, Arc::new(view), true, &|| {})
 }
 
 /// Open only a witness-authenticated backing, always read-only. The caller
@@ -554,7 +565,7 @@ fn open_backing_for_check(
         ));
     }
     refuse_unconfigured_container(config, &view)?;
-    unlock_directory(config, Arc::new(view), true)
+    unlock_directory(config, Arc::new(view), true, &|| {})
 }
 
 /// How a command that reads a backing through [`build_backing_to_read`]
@@ -2331,7 +2342,7 @@ async fn recover_volume(
     options: VolumeOptions,
     progress: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
 ) -> Result<Arc<Volume>, DaemonError> {
-    let backing = build_backing_to_attach(config)?;
+    let backing = build_backing_to_attach(config, progress.as_deref().unwrap_or(&|| {}))?;
     let volume = tokio::task::spawn_blocking(move || match progress {
         Some(progress) => Volume::recover_with_progress(backing, options, progress.as_ref()),
         None => Volume::recover(backing, options),

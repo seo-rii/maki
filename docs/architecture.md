@@ -53,8 +53,9 @@ crypto credentials.
 A volume created with `[backing.container]` uses the same engine over another
 `Backing`: `maki-container` keeps the namespace of files that the format
 needs in one fixed-size file of `FileBacking`. Writes wait in a bounded
-buffer; a sync of any file commits all of them as one snapshot through a redo
-log. The engine sees a backing stronger than POSIX and needs no change: what
+buffer; a sync of any file commits all of them as one snapshot, through a redo
+log (`store/fixed.rs`) or a run of batches that follow a public schedule
+(`store/rolling/`). The engine sees a backing stronger than POSIX and needs no change: what
 it synced is there, and nothing it wrote later is there in part. The daemon
 sizes the container for the volume and its journal at their largest
 (`maki-nbdkit/src/container.rs`), so free-space admission is off inside one.

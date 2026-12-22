@@ -30,6 +30,10 @@ pub(crate) enum Kind {
     Data = 1,
     /// The `id`-th descriptor of the commit group `sequence`.
     Descriptor = 2,
+    /// Nothing; written so that a batch always has the same number of pages.
+    Dummy = 3,
+    /// Logical page `id`, whose content was damaged when it was moved.
+    Lost = 4,
 }
 
 /// The authenticated identity of a page.
@@ -37,8 +41,10 @@ pub(crate) enum Kind {
 pub(crate) struct Label {
     pub(crate) kind: Kind,
     pub(crate) id: u64,
-    /// The commit that sealed the page.
+    /// The commit or batch that sealed the page.
     pub(crate) sequence: u64,
+    /// More about where it comes from, for the layout that wrote it.
+    pub(crate) origin: [u8; 16],
 }
 
 /// The data of one logical page.
@@ -69,6 +75,7 @@ pub(crate) fn seal(
     header[..8].copy_from_slice(&label.id.to_le_bytes());
     header[8..16].copy_from_slice(&label.sequence.to_le_bytes());
     header[16..20].copy_from_slice(&(label.kind as u32).to_le_bytes());
+    header[20..].copy_from_slice(&label.origin);
     frame[NONCE + HEADER..PAGE - TAG].copy_from_slice(data);
     cipher.seal(position, frame)
 }
@@ -87,12 +94,15 @@ pub(crate) fn open<'a>(
     let kind = match u32::from_le_bytes(header[16..20].try_into().expect("four bytes")) {
         1 => Kind::Data,
         2 => Kind::Descriptor,
+        3 => Kind::Dummy,
+        4 => Kind::Lost,
         _ => return Err(corrupt("container page of an unknown kind")),
     };
     let label = Label {
         kind,
         id: word(0),
         sequence: word(8),
+        origin: header[20..].try_into().expect("sixteen bytes"),
     };
     let data = frame[NONCE + HEADER..PAGE - TAG]
         .try_into()

@@ -121,3 +121,63 @@ async fn records_of_half_a_segment_and_more_fit() {
 async fn a_journal_of_large_segments_fits() {
     stays_within_its_container(4096, "3MiB", "1MiB", "256KiB", "1MiB").await;
 }
+
+/// Opening a container takes longer the larger it is, and systemd ends a
+/// start that says nothing for `TimeoutStartSec`: an attach reports the
+/// tables it has read beside what recovery reports on its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn opening_a_container_reports_progress() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut reports = Vec::new();
+    for container in ["", "fixed", "write-oblivious"] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        std::fs::write(&key, [0x88; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let section = match container {
+            "" => String::new(),
+            layout => format!("[backing.container]\nlayout = \"{layout}\"\n"),
+        };
+        let raw = format!(
+            r#"
+config_schema_version = 1
+[volume]
+name = "contained"
+max_virtual_size = "1MiB"
+crypto_unit_size = 4096
+shard_logical_size = "128KiB"
+[crypto]
+provider = "local-aes-gcm-siv"
+crypto_compatibility_id = "local-profile-v1"
+key = {{ source = "file", name = {key:?} }}
+[crypto.capabilities]
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4124
+[backing]
+root = {:?}
+metadata_key = {{ source = "file", name = {key:?} }}
+journal_segment_size = "256KiB"
+journal_max_bytes = "2MiB"
+{section}"#,
+            dir.path().join("volume")
+        );
+        let creation = crate::daemon::VolumeCreationConfig::parse(&raw).unwrap();
+        creation.create(false).unwrap();
+        let config = crate::daemon::parse_and_validate(&raw).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let report = count.clone();
+        let report = Arc::new(move || {
+            report.fetch_add(1, Ordering::Relaxed);
+        });
+        crate::daemon::attach_from_config_with_progress(&config, Some(report), None)
+            .await
+            .unwrap();
+        reports.push(count.load(Ordering::Relaxed));
+    }
+    let [directory, fixed, write_oblivious] = reports[..] else {
+        unreachable!()
+    };
+    assert!(directory < fixed && fixed < write_oblivious, "{reports:?}");
+}

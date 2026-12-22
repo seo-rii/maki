@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::{create, image, open, KEYS};
 use maki_backing::{Backing, MemBacking};
-use maki_container::{ContainerBacking, CONTAINER, DATA, PAGE};
+use maki_container::{ContainerBacking, Layout, CONTAINER, DATA, PAGE};
 
 /// A container that was detached after each of two commits: its images, and
 /// the disk with the second.
@@ -18,9 +18,9 @@ struct History {
     second: Vec<u8>,
 }
 
-fn history() -> History {
+fn history(layout: Layout) -> History {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
-    create(&disk, 8);
+    create(layout, &disk, 8);
     let container = open(&disk).unwrap();
     let write = |name: &str, value: u8| {
         let file = container.open(name, true).unwrap();
@@ -49,8 +49,8 @@ impl History {
         [0, 1, total - 2, total - 1]
     }
 
-    /// The pages of the second commit, by what they are: its two root
-    /// copies, its part of the log, and its places.
+    /// The pages of the second commit: its two root copies, and its part of
+    /// the log and its places, or its batches.
     fn changed(&self) -> Vec<usize> {
         (0..self.total())
             .filter(|page| {
@@ -83,20 +83,20 @@ impl History {
     }
 }
 
-#[test]
-fn any_one_damaged_root_page_is_repaired_from_the_others() {
-    let history = history();
+fn any_one_damaged_root_page_is_repaired_from_the_others(layout: Layout) {
+    let history = history(layout);
     for page in history.roots() {
         history.damage(&[page]);
         let container = open(&history.disk).unwrap();
         assert_eq!(history.value(&container).unwrap(), 2, "root page {page}");
         drop(container);
-        // The current root is whole again, whichever of its copies it was.
+        // It is whole again, a copy of the generation before included: with
+        // both of those gone, a commit may be missing.
         let repaired = image(&*history.disk);
-        if history.changed().contains(&page) {
-            let damaged = history.second[page * PAGE + 2000] ^ 1;
-            assert_ne!(repaired[page * PAGE + 2000], damaged, "root page {page}");
-        }
+        let range = page * PAGE..(page + 1) * PAGE;
+        let mut damaged = history.second[range.clone()].to_vec();
+        damaged[2000] ^= 1;
+        assert!(repaired[range] != damaged, "root page {page}");
         for lost in history.roots() {
             let mut image = repaired.clone();
             image[lost * PAGE + 2000] ^= 1;
@@ -108,10 +108,9 @@ fn any_one_damaged_root_page_is_repaired_from_the_others() {
 }
 
 /// A commit was acknowledged and both copies of its root are damaged. The
-/// log still holds it, so it is not taken back.
-#[test]
-fn a_commit_without_its_root_is_found_in_the_log() {
-    let history = history();
+/// log or the batches still hold it, so it is not taken back.
+fn a_commit_without_its_root_is_found(layout: Layout) {
+    let history = history(layout);
     let roots: Vec<usize> = history
         .changed()
         .into_iter()
@@ -135,16 +134,31 @@ fn a_commit_without_its_root_is_found_in_the_log() {
 
     // Damaged there too, it is missed: an attach that went back to the
     // commit before would lose acknowledged writes in silence.
-    let log: Vec<usize> = history
+    let rest: Vec<usize> = history
         .changed()
         .into_iter()
         .filter(|page| !history.roots().contains(page))
         .collect();
-    let mut damaged = roots.clone();
-    damaged.push(log[0]);
-    history.damage(&damaged);
+    let needed = match layout {
+        // A descriptor and three frames, and then the three places.
+        Layout::Fixed => &rest[..rest.len() - 3],
+        Layout::WriteOblivious { .. } => &rest[..],
+    };
+    assert!(needed.len() >= 4, "{rest:?}");
+    for page in needed {
+        let mut damaged = roots.clone();
+        damaged.push(*page);
+        history.damage(&damaged);
+        let error = open(&history.disk).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    }
+    // Nor when nothing of it is left to see.
+    history.damage(&[&roots[..], needed].concat());
     let error = open(&history.disk).err().unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    assert!(
+        error.to_string().contains("was made and is damaged"),
+        "{error}"
+    );
 }
 
 /// `MemBacking` has no shared locks; a view of it that has one.
@@ -157,11 +171,63 @@ fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> ContainerBacking {
     ContainerBacking::open_read_only(&view, &KEYS).unwrap()
 }
 
+/// A sector that the disk cannot read costs no more than damaged bytes in
+/// it: what is stored twice is found in the other copy, and what nobody
+/// needs is not missed.
+#[cfg(unix)]
+fn a_bad_sector_costs_no_more_than_damage(layout: Layout) {
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let history = history(layout);
+    let mut refused = 0;
+    let (roots, changed) = (history.roots(), history.changed());
+    for page in 0..history.total() {
+        // Most pages behind the log are alike, and there are many.
+        if page > 200 && page % 7 != 0 && !roots.contains(&page) && !changed.contains(&page) {
+            continue;
+        }
+        history.damage(&[page]);
+        let damaged = open(&history.disk).map(|container| history.value(&container).is_ok());
+        let disk = MemBacking::new();
+        let file = disk.open(CONTAINER, true).unwrap();
+        file.write_at(0, &history.second).unwrap();
+        let disk = InterceptBacking::new(disk);
+        // A sector that is written again reads again.
+        let bad = AtomicBool::new(true);
+        let at = (page * PAGE) as u64;
+        disk.set_file_hook(Some(Arc::new(move |op| {
+            match op {
+                FileOp::ReadAt { offset, len, .. }
+                    if (*offset..offset + *len as u64).contains(&at)
+                        && bad.load(Ordering::Relaxed) =>
+                {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+                FileOp::WriteAt { offset, data, .. }
+                    if (*offset..offset + data.len() as u64).contains(&at) =>
+                {
+                    bad.store(false, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Ok(())
+        })));
+        let disk: Arc<dyn Backing> = Arc::new(disk);
+        let bad = open(&disk).map(|container| history.value(&container).is_ok());
+        assert_eq!(bad.is_ok(), damaged.is_ok(), "page {page}: {:?}", bad.err());
+        refused += u32::from(bad.is_err());
+        if let Ok(readable) = bad {
+            assert_eq!(readable, damaged.unwrap(), "page {page}");
+        }
+    }
+    // The tables, and what only the last commit's log holds.
+    assert!((1..12).contains(&refused), "{refused}");
+}
+
 /// Every page that is neither a root nor in the log: damage to it fails
 /// what reads it, or the attach if a table was in it, and nothing else.
-#[test]
-fn a_damaged_place_fails_its_own_file_alone() {
-    let history = history();
+fn a_damaged_place_fails_its_own_file_alone(layout: Layout) {
+    let history = history(layout);
     // One more commit, so that the last one's pages are not repeated from
     // the log at attach.
     let container = open(&history.disk).unwrap();
@@ -207,17 +273,18 @@ fn a_damaged_place_fails_its_own_file_alone() {
 
 /// An authentic page of another place, or an older one that the log
 /// contradicts, is not accepted.
-#[test]
-fn a_page_moved_to_another_place_is_refused() {
-    let history = history();
+fn a_page_moved_to_another_place_is_refused(layout: Layout) {
+    let history = history(layout);
     let places: Vec<usize> = history
         .changed()
         .into_iter()
         .filter(|page| !history.roots().contains(page))
         .collect();
-    // The last three changed pages are the places of `f`, in order.
-    let [.., a, b, _] = places[..] else {
-        panic!("{places:?}")
+    let (a, b) = match layout {
+        // The last three changed pages are the places of `f`, in order.
+        Layout::Fixed => (places[places.len() - 3], places[places.len() - 2]),
+        // They follow the batch's descriptor.
+        Layout::WriteOblivious { .. } => (places[1], places[2]),
     };
     let container = open(&history.disk).unwrap();
     // A commit of another file settles these places.
@@ -235,4 +302,13 @@ fn a_page_moved_to_another_place_is_refused() {
     let error = history.value(&container).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     assert!(error.to_string().contains("wrong tag"), "{error}");
+}
+
+for_each_layout! {
+    fn any_one_damaged_root_page_is_repaired_from_the_others;
+    fn a_commit_without_its_root_is_found;
+    fn a_damaged_place_fails_its_own_file_alone;
+    fn a_page_moved_to_another_place_is_refused;
+    #[cfg(unix)]
+    fn a_bad_sector_costs_no_more_than_damage;
 }

@@ -173,7 +173,7 @@ path = "/decrypt"
 root = "/var/lib/maki/reference"
 
 [backing.container]
-layout = "fixed"
+layout = "write-oblivious"
 
 [backing.rollback_protection]
 capacity = "64MiB"

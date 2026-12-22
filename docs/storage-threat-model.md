@@ -85,8 +85,9 @@ Sealed metadata conceals allocation-map contents. Sparse extents and
 reclaimed space can still reveal which regions are in use. A
 [container](access-pattern-protection.md) hides the volume's structure and
 use from someone who gets one copy of the disk, for the price of its full
-size. Physical I/O locations and times remain observable in both: whoever
-compares several copies, or watches the disk's I/O, still learns which places
-change and when, and which are read. [Which observer learns what, and what
+size. Its `write-oblivious` layout also hides which data was written from
+someone who compares several copies or watches every write, for twice the
+space. The times and amounts of writes remain observable in every layout, and
+so do the places that are read. [Which observer learns what, and what
 it costs](access-pattern-protection.md#what-each-observer-learns). Increasing
 the plaintext prefix affects none of these external observations.

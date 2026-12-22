@@ -904,7 +904,8 @@ does, which releases a remote witness session and removes the control socket,
 so the next start needs no takeover unless that release itself failed. The
 initial deadline is 180 seconds. During journal recovery, completed scan,
 repair and replay work can send `EXTEND_TIMEOUT_USEC=180000000`, at most once
-every 30 seconds. There
+every 30 seconds, and so can the tables of a container
+(`[backing.container]`), read before that. There
 is no timer sending extensions while an operation is blocked; without further
 progress the last granted deadline expires. Provider verification receives no
 unconditional heartbeat either. While a remote provider's endpoints are probed

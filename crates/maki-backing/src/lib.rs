@@ -206,6 +206,12 @@ pub trait BackingFile: Send + Sync {
         Ok(self.len()? == 0)
     }
 
+    /// Forget what the system caches of a durable byte range, so that the
+    /// next read asks the disk again: a read that went wrong on its way
+    /// leaves its bytes in the page cache. Only a hint; the default and
+    /// every backing without such a cache do nothing.
+    fn drop_cached(&self, _offset: u64, _len: u64) {}
+
     /// Make all previously written data durable (fdatasync).
     fn sync_data(&self) -> io::Result<()>;
 
@@ -232,6 +238,14 @@ pub trait BackingFile: Send + Sync {
             "file ownership is not supported by this backing",
         ))
     }
+}
+
+/// Whether a read failed because the disk cannot return what it holds
+/// there: `EIO`, as for a bad sector. A disk that is gone answers so too.
+pub fn is_unreadable(error: &io::Error) -> bool {
+    // Its number on every Unix.
+    const EIO: i32 = 5;
+    cfg!(unix) && error.raw_os_error() == Some(EIO)
 }
 
 /// A Unix file owner.

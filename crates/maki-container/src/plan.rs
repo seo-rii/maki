@@ -8,6 +8,7 @@ use std::io;
 
 use crate::fs;
 use crate::page::{DATA, PAGE};
+use crate::store::rolling::Cycle;
 
 /// Logical pages that one entry of the chunk table describes.
 pub(crate) const CHUNK_PAGES: u64 = 64;
@@ -22,23 +23,53 @@ pub(crate) const DESCRIPTOR_ENTRIES: u64 = 166;
 /// Physical pages that one read or write of the container file carries.
 pub(crate) const BATCH_PAGES: usize = 256;
 
-const MAX_CHUNKS: u64 = 1 << 26;
-
 /// Which physical layout a container uses, fixed at creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 pub enum Layout {
     /// Every logical page has one fixed place; a redo log makes commits
     /// atomic. Hides names, sizes, use and contents from one observation.
     /// Several observations show which places changed.
-    Fixed = 1,
+    Fixed,
+    /// Every commit is a run of batches of one size at the places that
+    /// follow the last one's, and each batch also moves pages that nobody
+    /// wrote. Where a commit writes says nothing about what it writes;
+    /// when it does and how many batches it takes still show, and so do
+    /// reads.
+    WriteOblivious {
+        /// Pages with new content in a batch, and moved ones: one of
+        /// [`BATCH_SIZES`](Self::BATCH_SIZES).
+        batch_pages: u32,
+    },
 }
 
 impl Layout {
-    pub(crate) fn from_code(code: u32) -> Option<Self> {
-        match code {
-            1 => Some(Self::Fixed),
+    pub const BATCH_SIZES: [u32; 4] = [8, 16, 32, 64];
+
+    /// The numbers that a root stores for the layout.
+    pub(crate) fn code(self) -> (u32, u32) {
+        match self {
+            Self::Fixed => (1, 0),
+            Self::WriteOblivious { batch_pages } => (2, batch_pages),
+        }
+    }
+
+    pub(crate) fn from_code(code: u32, batch_pages: u32) -> Option<Self> {
+        match (code, batch_pages) {
+            (1, 0) => Some(Self::Fixed),
+            (2, _) if Self::BATCH_SIZES.contains(&batch_pages) => {
+                Some(Self::WriteOblivious { batch_pages })
+            }
             _ => None,
+        }
+    }
+
+    /// The most chunks a container can have. The map of the write-oblivious
+    /// layout numbers places with 32 bits, of which there are more than
+    /// twice as many as pages.
+    fn max_chunks(self) -> u64 {
+        match self {
+            Self::Fixed => 1 << 26,
+            Self::WriteOblivious { .. } => 1 << 24,
         }
     }
 }
@@ -90,18 +121,23 @@ impl Shape {
         u64::from(self.write_buffer_pages) + self.metadata_pages()
     }
 
-    /// Pages of one half of the redo log.
+    /// Pages of one half of the fixed layout's redo log.
     pub(crate) fn half_pages(&self) -> u64 {
         self.group_pages() + self.group_pages().div_ceil(DESCRIPTOR_ENTRIES)
     }
 
-    /// Where the fixed places of the logical pages start.
+    /// Where the fixed layout's places of the logical pages start.
     pub(crate) fn homes(&self) -> u64 {
         ROOT_PAGES / 2 + 2 * self.half_pages()
     }
 
     fn physical_pages(&self) -> u64 {
-        self.homes() + self.logical_pages() + ROOT_PAGES / 2
+        match self.layout {
+            Layout::Fixed => self.homes() + self.logical_pages() + ROOT_PAGES / 2,
+            Layout::WriteOblivious { batch_pages } => {
+                Cycle::needed_pages(self, u64::from(batch_pages))
+            }
+        }
     }
 
     /// Bytes of file data this container can hold.
@@ -120,15 +156,20 @@ impl Shape {
     }
 
     /// The largest amount of memory an open container holds: the pages of
-    /// the commit being built and of the last one, one batch of physical
-    /// pages, and the tables of files and chunks. Each concurrent read takes
-    /// one more batch while it runs.
+    /// the commit being built (and, in the fixed layout, of the last one),
+    /// one batch of physical pages, the tables of files and chunks, and the
+    /// map of the write-oblivious layout, four bytes for each page. Each
+    /// concurrent read takes one more batch while it runs.
     pub fn memory_bound(&self) -> u64 {
-        let pages = 2 * self.group_pages() + BATCH_PAGES as u64;
+        let (commits, map) = match self.layout {
+            Layout::Fixed => (2, 0),
+            Layout::WriteOblivious { .. } => (1, self.logical_pages() * 4),
+        };
+        let pages = commits * self.group_pages() + BATCH_PAGES as u64;
         // A chunk in memory: its record, its place in its file's map, and
         // that map's own overhead.
         let tables = u64::from(self.chunks) * 64 + self.file_capacity() * 512;
-        pages * (PAGE as u64 + 128) + tables
+        pages * (PAGE as u64 + 128) + tables + map
     }
 
     fn with_chunks(layout: Layout, total: u64, buffer: u32, inode_pages: u32, chunks: u64) -> Self {
@@ -142,7 +183,8 @@ impl Shape {
         }
     }
 
-    /// Divide `total_pages`: as many chunks as fit beside the redo log.
+    /// Divide `total_pages`: as many chunks as fit beside what the layout
+    /// needs for itself.
     pub(crate) fn divide(
         layout: Layout,
         total_pages: u64,
@@ -157,7 +199,7 @@ impl Shape {
         if inode_pages == 0 || write_buffer_pages == 0 || !fits(1) {
             return None;
         }
-        let (mut low, mut high) = (1, MAX_CHUNKS + 1);
+        let (mut low, mut high) = (1, layout.max_chunks() + 1);
         while high - low > 1 {
             let middle = low + (high - low) / 2;
             if fits(middle) {
@@ -189,9 +231,10 @@ impl Shape {
             Self::divide(layout, bytes / PAGE as u64, buffer, need.files)
                 .filter(|shape| u64::from(shape.chunks) >= need.chunks)
         };
-        if need.chunks > MAX_CHUNKS {
+        let most = layout.max_chunks();
+        if need.chunks > most {
             return Err(input(format!(
-                "the volume needs {} container chunks, more than the {MAX_CHUNKS} supported",
+                "the volume needs {} container chunks, more than the {most} this layout supports",
                 need.chunks
             )));
         }
@@ -234,6 +277,11 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+    const LAYOUTS: [Layout; 3] = [
+        Layout::Fixed,
+        Layout::WriteOblivious { batch_pages: 8 },
+        Layout::WriteOblivious { batch_pages: 64 },
+    ];
 
     #[test]
     fn size_classes_are_coarse_and_stable() {
@@ -269,10 +317,13 @@ mod tests {
 
     #[test]
     fn a_shape_uses_the_whole_size_and_never_exceeds_it() {
-        for total in [600, 1024, 4096, 1 << 18, 1 << 24] {
-            for files in [1, 32, 5000] {
-                let Some(shape) = Shape::divide(Layout::Fixed, total, 64, files) else {
-                    assert!(total < 4096, "{total} pages must hold {files} files");
+        for layout in LAYOUTS {
+            for (total, files) in [600, 1024, 4096, 1 << 18, 1 << 24]
+                .into_iter()
+                .flat_map(|total| [1, 32, 5000].map(|files| (total, files)))
+            {
+                let Some(shape) = Shape::divide(layout, total, 64, files) else {
+                    assert!(total <= 4096, "{total} pages must hold {files} files");
                     continue;
                 };
                 assert!(shape.physical_pages() <= total);
@@ -314,5 +365,36 @@ mod tests {
             assert!(error.to_string().contains(words), "{error}");
         }
         assert!(Shape::for_need(Layout::Fixed, need, 4096, None).is_err());
+    }
+
+    /// Twice the pages, a descriptor for every batch, and what two of the
+    /// largest commits take. The map takes four bytes for a page.
+    #[test]
+    fn the_write_oblivious_layout_takes_what_the_documentation_says() {
+        let need = Need {
+            files: 40,
+            chunks: 40_000,
+        };
+        let size = |layout| Shape::for_need(layout, need, 8 * MIB, None).unwrap();
+        let fixed = size(Layout::Fixed);
+        let shape = size(Layout::WriteOblivious { batch_pages: 32 });
+        let ratio = |used: u64, logical: u64| used as f64 / logical as f64;
+        let least = 2.0 * (1.0 + 1.0 / 64.0);
+        let used = ratio(shape.physical_pages(), shape.logical_pages());
+        assert!((least..least * 1.01).contains(&used), "{used}");
+        assert!(ratio(shape.total_bytes(), fixed.total_bytes()) <= 2.0);
+        let map = shape.logical_pages() * 4;
+        assert!(shape.memory_bound() < fixed.memory_bound() + map);
+        // The largest: 4 TiB of files, with places that 32 bits number.
+        let most = Layout::WriteOblivious { batch_pages: 64 };
+        let shape = Shape::divide(most, 1 << 32, 2048, 100).unwrap();
+        assert_eq!(shape.chunks, 1 << 24);
+        assert!(Cycle::new(&shape, 64).slots() < u64::from(u32::MAX));
+        let chunks = (1 << 24) + 1;
+        let error = Shape::for_need(most, Need { files: 1, chunks }, MIB, None).unwrap_err();
+        assert!(
+            error.to_string().contains("more than the 16777216"),
+            "{error}"
+        );
     }
 }

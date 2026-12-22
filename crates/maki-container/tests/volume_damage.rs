@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use common::{image, open, KEYS};
 use maki_backing::{Backing, MemBacking};
-use maki_container::{ContainerBacking, CONTAINER, DATA, PAGE};
+use maki_container::{ContainerBacking, Layout, CONTAINER, DATA, PAGE};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::geometry::Geometry;
 use maki_format::init;
@@ -74,11 +74,15 @@ fn work(volume: &mut Volume) {
 
 /// The image of a container with a volume after [`work`], nothing of which
 /// the container's log repeats, and the pages written since its creation.
-fn settled() -> (Vec<u8>, Vec<usize>) {
+fn settled(layout: Layout) -> (Vec<u8>, Vec<usize>) {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
-    ContainerBacking::create(&disk, &KEYS, common::shape(40), common::ID, |inner| {
-        init::create_volume_with_discard(&*inner, superblock())
-    })
+    ContainerBacking::create(
+        &disk,
+        &KEYS,
+        common::shape(layout, 40),
+        common::ID,
+        |inner| init::create_volume_with_discard(&*inner, superblock()),
+    )
     .unwrap();
     let created = image(&*disk);
     let mut volume = attach(&disk).unwrap();
@@ -148,83 +152,113 @@ struct Pages {
     spared: Vec<usize>,
 }
 
-fn classify(settled: &[u8], written: Vec<usize>) -> Pages {
-    let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
+enum Damage {
+    Tables,
+    Journal,
+    Slots,
+    Spared,
+}
+
+fn classify(settled: &[u8], written: &[usize]) -> Pages {
+    // Each thread takes every fourth page, on a disk of its own.
+    let part = |first: usize| -> Vec<(usize, Damage)> {
+        let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
+        let pages = written.iter().skip(first).step_by(4);
+        pages
+            .map(|page| (*page, damage(&disk, settled, *page)))
+            .collect()
+    };
+    let mut found = std::thread::scope(|scope| {
+        let part = &part;
+        let threads: Vec<_> = (0..4).map(|at| scope.spawn(move || part(at))).collect();
+        let parts = threads.into_iter().map(|thread| thread.join().unwrap());
+        parts.flatten().collect::<Vec<_>>()
+    });
+    found.sort_by_key(|(page, _)| *page);
     let mut pages = Pages::default();
-    for page in written {
-        put(&disk, settled, &[page]);
-        let context = format!("page {page}");
-        let mut volume = match attach(&disk) {
-            Ok(volume) => volume,
-            Err(error) if error.starts_with("container:") => {
-                pages.tables.push(page);
-                continue;
-            }
-            Err(error) => {
-                assert!(error.contains("journal/seg-"), "{context}: {error}");
-                pages.journal.push(page);
-                continue;
-            }
-        };
-        let failed = failing(&volume, &context);
-        // The slots a page holds, in part or whole.
-        assert!(failed.len() <= 5, "{context}: units {failed:?}");
-        if failed.is_empty() {
-            pages.spared.push(page);
-        } else {
-            pages.slots.push(page);
+    for (page, damage) in found {
+        match damage {
+            Damage::Tables => &mut pages.tables,
+            Damage::Journal => &mut pages.journal,
+            Damage::Slots => &mut pages.slots,
+            Damage::Spared => &mut pages.spared,
         }
-        for unit in 0..UNITS {
-            volume
-                .write_ct(unit, &ciphertext(unit, 9), true)
-                .unwrap_or_else(|error| panic!("{context}, unit {unit}: {error}"));
-        }
-        volume
-            .checkpoint()
-            .unwrap_or_else(|error| panic!("{context}: {error}"));
-        drop(volume);
-        let volume = attach(&disk).unwrap_or_else(|error| panic!("{context}: {error}"));
-        for unit in 0..UNITS {
-            let (_, bytes) = volume.read_ct(unit).unwrap().unwrap();
-            assert_eq!(bytes, ciphertext(unit, 9), "{context}: not repaired");
-        }
+        .push(page);
     }
     pages
 }
 
-#[test]
-fn a_damaged_page_costs_no_more_than_in_a_plain_directory() {
-    let (settled, written) = settled();
-    let pages = classify(&settled, written);
-    let Pages {
-        tables,
-        journal,
-        slots,
-        spared,
-    } = &pages;
-    assert!(tables.len() <= 6, "tables and last commit: {tables:?}");
-    // Its segment holds every record so far, as the next test needs too.
-    assert!(
-        journal.len() >= 2 * UNITS as usize * CIPHERTEXT / DATA,
-        "{journal:?}"
-    );
-    assert_eq!(slots.len(), 12, "{slots:?}");
+/// Damage one page, and repair whatever that did by writing every unit.
+fn damage(disk: &Arc<dyn Backing>, settled: &[u8], page: usize) -> Damage {
+    put(disk, settled, &[page]);
+    let context = format!("page {page}");
+    let mut volume = match attach(disk) {
+        Ok(volume) => volume,
+        Err(error) if error.starts_with("container:") => return Damage::Tables,
+        Err(error) => {
+            assert!(error.contains("journal/seg-"), "{context}: {error}");
+            return Damage::Journal;
+        }
+    };
+    let failed = failing(&volume, &context);
+    // The slots a page holds, in part or whole.
+    assert!(failed.len() <= 5, "{context}: units {failed:?}");
+    for unit in 0..UNITS {
+        volume
+            .write_ct(unit, &ciphertext(unit, 9), unit % 16 == 0)
+            .unwrap_or_else(|error| panic!("{context}, unit {unit}: {error}"));
+    }
+    volume
+        .checkpoint()
+        .unwrap_or_else(|error| panic!("{context}: {error}"));
+    drop(volume);
+    let volume = attach(disk).unwrap_or_else(|error| panic!("{context}: {error}"));
+    for unit in 0..UNITS {
+        let (_, bytes) = volume.read_ct(unit).unwrap().unwrap();
+        assert_eq!(bytes, ciphertext(unit, 9), "{context}: not repaired");
+    }
+    if failed.is_empty() {
+        Damage::Spared
+    } else {
+        Damage::Slots
+    }
+}
 
-    // Damage to a slot together with the copy of a map that lists it: the
-    // older copy does not know the newest slots, and what is left of them
-    // must not read as never written, nor once a neighbour was written.
+fn a_damaged_page_costs_no_more_than_in_a_plain_directory(layout: Layout) {
+    let (settled, written) = settled(layout);
+    let pages = classify(&settled, &written);
+    assert_eq!(pages.slots.len(), 12, "{:?}", pages.slots);
+    // Its segment holds every record so far, as the next test needs too.
+    let journal = 2 * UNITS as usize * CIPHERTEXT / DATA;
+    assert!(pages.journal.len() >= journal, "{:?}", pages.journal);
+    let tables = &pages.tables;
+    match layout {
+        Layout::Fixed => {
+            assert!(tables.len() <= 6, "tables and last commit: {tables:?}");
+            slots_and_maps(&settled, &pages);
+        }
+        // Whatever else a batch consists of is made up for.
+        Layout::WriteOblivious { .. } => assert_eq!(tables.len(), 2, "{tables:?}"),
+    }
+}
+
+/// Damage to a slot together with the copy of a map that lists it: the
+/// older copy does not know the newest slots, and what is left of them must
+/// not read as never written, nor once a neighbour was written.
+fn slots_and_maps(settled: &[u8], pages: &Pages) {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
-    let log_end = tables.iter().max().unwrap();
-    let copies: Vec<usize> = spared
+    let log_end = pages.tables.iter().max().unwrap();
+    let copies: Vec<usize> = pages
+        .spared
         .iter()
         .copied()
         .filter(|page| page > log_end)
         .collect();
     assert!((8..30).contains(&copies.len()), "{copies:?}");
     for copy in copies {
-        for slot in slots {
+        for slot in &pages.slots {
             let context = format!("pages {copy} and {slot}");
-            put(&disk, &settled, &[copy, *slot]);
+            put(&disk, settled, &[copy, *slot]);
             let mut volume = attach(&disk).unwrap_or_else(|error| panic!("{context}: {error}"));
             let failed = failing(&volume, &context);
             // An older checkpoint has the journal replay the slot.
@@ -269,4 +303,8 @@ fn a_plain_directory_refuses_a_damaged_acknowledged_record_too() {
     segment.read_at(5000, &mut byte).unwrap();
     segment.write_at(5000, &[byte[0] ^ 1]).unwrap();
     assert!(recover(disk).is_err());
+}
+
+for_each_layout! {
+    fn a_damaged_page_costs_no_more_than_in_a_plain_directory;
 }

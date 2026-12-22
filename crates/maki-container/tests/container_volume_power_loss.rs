@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use common::{image, machine, open, process};
 use maki_backing::{Backing, MemBacking};
-use maki_container::ContainerBacking;
+use maki_container::{ContainerBacking, Layout};
 use maki_core::volume::{Volume, VolumeOptions};
 use maki_format::geometry::Geometry;
 use maki_format::init;
@@ -27,7 +27,7 @@ const UNITS: u64 = 16;
 const CIPHERTEXT: usize = UNIT as usize + 8;
 
 /// A container that holds a new discard-enabled volume, as a file image.
-fn base() -> Vec<u8> {
+fn base(layout: Layout) -> Vec<u8> {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
     let superblock = Superblock {
         generation: 0,
@@ -42,7 +42,7 @@ fn base() -> Vec<u8> {
     ContainerBacking::create(
         &disk,
         &common::KEYS,
-        common::shape(24),
+        common::shape(layout, 24),
         common::ID,
         |inner| init::create_volume_with_discard(&*inner, superblock),
     )
@@ -195,10 +195,10 @@ fn cut_workload(base: &[u8], cut: usize, how: Option<u64>) {
     verify(&machine, &mut model, &format!("{context}\n  then {result}"));
 }
 
-fn sweep_cuts(every: usize, turns: usize) {
-    let base = base();
+fn sweep_cuts(layout: Layout, every: usize, turns: usize) {
+    let base = base(layout);
     let count = operations(&base);
-    // Measured: 506 operations.
+    // Measured: 506 operations, and 345 in the write-oblivious layout.
     assert!(count > 300, "{count} operations");
     std::thread::scope(|scope| {
         for thread in 0..4 {
@@ -216,20 +216,16 @@ fn sweep_cuts(every: usize, turns: usize) {
     });
 }
 
-#[test]
-fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged() {
-    sweep_cuts(5, 1);
+fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged(layout: Layout) {
+    sweep_cuts(layout, 5, 1);
 }
 
-#[test]
-#[ignore = "release gate: every cut of a volume workload in a container, in every way"]
-fn container_volume_power_loss_gate_full() {
-    sweep_cuts(1, 3);
+fn container_volume_power_loss_gate_full(layout: Layout) {
+    sweep_cuts(layout, 1, 3);
 }
 
-#[test]
-fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged() {
-    let base = base();
+fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged(layout: Layout) {
+    let base = base(layout);
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let base = &base;
@@ -271,4 +267,11 @@ fn cycles(base: &[u8], seed: u64) {
         let context = format!("seed {seed} cycle {cycle}:\n  {}", history.join("\n  "));
         volume = verify(&machine, &mut model, &context);
     }
+}
+
+for_each_layout! {
+    fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged;
+    #[ignore = "release gate: every cut of a volume workload in a container, in every way"]
+    fn container_volume_power_loss_gate_full;
+    fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged;
 }

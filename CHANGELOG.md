@@ -684,6 +684,19 @@ comparisons.
 
 ### Added
 
+- **Hide which data was written from someone who watches the disk.**
+  `maki volume setup <name> --size <size> --container write-oblivious`, or
+  `layout = "write-oblivious"` in `[backing.container]`, writes every change
+  of a new volume in batches of one size, at places that follow a public
+  schedule whatever was written, and moves pages that nobody wrote along with
+  them. Comparing copies or watching every write then shows how much was
+  written and when, not what or where. It takes twice the disk space of
+  `fixed`, and it is no protection against someone who also sees the reads.
+  Experimental and off by default. [What still shows, and the
+  costs](docs/access-pattern-protection.md#what-write-oblivious-still-tells) ·
+  [한국어](docs/ko/access-pattern-protection.md) ·
+  [#949](https://github.com/seo-rii/maki/pull/949)
+
 - **Hide a volume's structure and use from a single look at the disk.**
   `maki volume setup <name> --size <size> --container fixed`, or
   `[backing.container]` before `maki volume create`, keeps a new volume in one

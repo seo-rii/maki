@@ -15,14 +15,32 @@ pub const ID: [u8; 16] = [9; 16];
 /// The smallest write buffer: 64 pages.
 pub const BUFFER: u64 = 64 * DATA as u64;
 
-pub fn shape(chunks: u64) -> Shape {
+/// Run each test on every layout.
+#[macro_export]
+macro_rules! for_each_layout {
+    ($($(#[$attribute:meta])* fn $name:ident;)*) => {
+        mod fixed {
+            $(#[test] $(#[$attribute])* fn $name() {
+                super::$name(maki_container::Layout::Fixed);
+            })*
+        }
+        mod write_oblivious {
+            $(#[test] $(#[$attribute])* fn $name() {
+                super::$name(maki_container::Layout::WriteOblivious { batch_pages: 8 });
+            })*
+        }
+    };
+}
+
+pub fn shape(layout: Layout, chunks: u64) -> Shape {
     let need = Need { files: 30, chunks };
-    Shape::for_need(Layout::Fixed, need, BUFFER, None).unwrap()
+    Shape::for_need(layout, need, BUFFER, None).unwrap()
 }
 
 /// A finished, empty container.
-pub fn create(disk: &Arc<dyn Backing>, chunks: u64) {
-    ContainerBacking::create(disk, &KEYS, shape(chunks), ID, |_| Ok::<_, io::Error>(())).unwrap();
+pub fn create(layout: Layout, disk: &Arc<dyn Backing>, chunks: u64) {
+    let shape = shape(layout, chunks);
+    ContainerBacking::create(disk, &KEYS, shape, ID, |_| Ok::<_, io::Error>(())).unwrap();
 }
 
 pub fn open(disk: &Arc<dyn Backing>) -> io::Result<ContainerBacking> {

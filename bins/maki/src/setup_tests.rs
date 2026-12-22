@@ -315,19 +315,22 @@ fn host_with_leftover(which: &str) -> Host {
 #[test]
 fn a_container_is_set_up_on_request() {
     let plain = volume_configuration("demo", "8GiB", "/srv/demo", None).unwrap();
-    let text = volume_configuration("demo", "8GiB", "/srv/demo", Some("fixed")).unwrap();
-    let config = maki_format::config::parse_config(&text).unwrap();
-    config.validate_document().unwrap();
-    assert_eq!(
-        config.backing.container.unwrap().layout,
-        ContainerLayout::Fixed
-    );
     assert!(!plain.contains("container"));
-    assert!(plain.contains("journal_emergency_reserve_bytes") && !text.contains("reserve"));
+    assert!(plain.contains("journal_emergency_reserve_bytes"));
+    for (name, layout) in [
+        ("fixed", ContainerLayout::Fixed),
+        ("write-oblivious", ContainerLayout::WriteOblivious),
+    ] {
+        let text = volume_configuration("demo", "8GiB", "/srv/demo", Some(name)).unwrap();
+        let config = maki_format::config::parse_config(&text).unwrap();
+        config.validate_document().unwrap();
+        assert_eq!(config.backing.container.unwrap().layout, layout);
+        assert!(!text.contains("reserve"));
+    }
     let error = volume_configuration("demo", "8GiB", "/srv/demo", Some("scattered")).unwrap_err();
     assert_eq!(
         error,
-        "--container \"scattered\" is not a container layout; choose one of: fixed"
+        "--container \"scattered\" is not a container layout; choose one of: fixed, write-oblivious"
     );
 }
 

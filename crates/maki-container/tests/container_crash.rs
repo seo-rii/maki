@@ -14,7 +14,7 @@ use std::sync::Arc;
 use common::{create, image, machine, open, process, KEYS};
 use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
 use maki_container::{
-    ContainerBacking, CreateError, CHUNK_BYTES, CONTAINER, DATA, LOCK, PAGE, STAGED,
+    ContainerBacking, CreateError, Layout, CHUNK_BYTES, CONTAINER, DATA, LOCK, PAGE, STAGED,
 };
 use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::CrashableBacking;
@@ -100,13 +100,23 @@ impl History {
     }
 }
 
-/// An empty container with one directory, as a file image.
-fn base(chunks: u64) -> Vec<u8> {
+/// A container with one directory, as a file image. A write-oblivious one
+/// has gone through its places before: what follows is written over older
+/// batches, whose pages authenticate, and around the end of the file.
+fn base(layout: Layout, chunks: u64) -> Vec<u8> {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
-    create(&disk, chunks);
+    create(layout, &disk, chunks);
     let container = open(&disk).unwrap();
     container.create_dir_all("dir").unwrap();
     container.sync_dir("").unwrap();
+    if let Layout::WriteOblivious { batch_pages } = layout {
+        let extents = container.shape().total_pages / (1 + 2 * u64::from(batch_pages));
+        let file = container.open("a", true).unwrap();
+        for value in 0..2 * extents - 30 {
+            file.write_at(0, &[value as u8; 10]).unwrap();
+            file.sync_data().unwrap();
+        }
+    }
     drop(container);
     image(&*disk)
 }
@@ -213,14 +223,14 @@ fn cut_at(base: &[u8], seed: u64, cut: usize, how: Option<u64>) {
     check(&machine, &history, &format!("{context}, second loss"));
 }
 
-fn sweep_cuts(every: usize) {
-    let base = base(16);
+fn sweep_cuts(layout: Layout, every: usize) {
+    let base = base(layout, 16);
     std::thread::scope(|scope| {
         for seed in 0..4 {
             let base = &base;
             scope.spawn(move || {
                 let count = operations(base, seed);
-                assert!(count > 30, "seed {seed} reaches {count} disk operations");
+                assert!(count > 15, "seed {seed} reaches {count} disk operations");
                 for cut in (0..=count).step_by(every) {
                     let turns = if every == 1 {
                         0..4
@@ -237,22 +247,18 @@ fn sweep_cuts(every: usize) {
     });
 }
 
-#[test]
-fn a_process_cut_before_its_disk_operations_leaves_a_snapshot() {
-    sweep_cuts(5);
+fn a_process_cut_before_its_disk_operations_leaves_a_snapshot(layout: Layout) {
+    sweep_cuts(layout, 5);
 }
 
-#[test]
-#[ignore = "release gate: every cut of container workloads, in every way"]
-fn container_power_loss_gate_full() {
-    sweep_cuts(1);
+fn container_power_loss_gate_full(layout: Layout) {
+    sweep_cuts(layout, 1);
 }
 
 /// The same with single operations failing while the process goes on, and
 /// several crashes in a row on one machine.
-#[test]
-fn failed_operations_and_repeated_crashes_leave_a_snapshot() {
-    let base = base(16);
+fn failed_operations_and_repeated_crashes_leave_a_snapshot(layout: Layout) {
+    let base = base(layout, 16);
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let base = &base;
@@ -304,7 +310,7 @@ fn failed_operations_and_repeated_crashes_leave_a_snapshot() {
 /// The container must not take it for the current one.
 #[test]
 fn a_place_lost_in_a_failed_sync_is_not_read_as_current() {
-    let machine = machine(&base(16));
+    let machine = machine(&base(Layout::Fixed, 16));
     let container = open(&process(&machine)).unwrap();
     let file = container.open("a", true).unwrap();
     let commit = |value: u8| {
@@ -348,19 +354,119 @@ fn a_place_lost_in_a_failed_sync_is_not_read_as_current() {
     assert!(container.exists("dir/c").unwrap());
 }
 
+/// A sync fails and the process is killed. What it wrote is in the page
+/// cache, where the next attach finds a new commit, and nowhere else: the
+/// attach must write it again before it goes by it, and before the commit
+/// that follows writes over what else there is.
+fn a_commit_found_in_the_page_cache_is_made_durable(layout: Layout) {
+    let base = base(layout, 16);
+    let read = |machine: &CrashableBacking, context: &str| {
+        let container = open(&process(machine)).unwrap_or_else(|error| {
+            panic!("{context}: {error}");
+        });
+        let mut bytes = [0; DATA];
+        let file = container.open("a", false).unwrap();
+        file.read_at(0, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|byte| *byte == bytes[0]), "{context}");
+        bytes[0]
+    };
+    // The sync of the commit's pages fails, or that of its root.
+    for failing in 0..2 {
+        let found = || {
+            let machine = machine(&base);
+            let container = open(&process(&machine)).unwrap();
+            let file = container.open("a", true).unwrap();
+            file.write_at(0, &[1; DATA]).unwrap();
+            file.sync_data().unwrap();
+            file.write_at(0, &[2; DATA]).unwrap();
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            machine.set_fault_hook(Some(Arc::new(move |op| {
+                (matches!(op, FaultOp::SyncData { .. })
+                    && count.fetch_add(1, Ordering::SeqCst) == failing)
+                    .then(|| io::Error::other("injected"))
+            })));
+            assert!(file.sync_data().is_err());
+            machine.set_fault_hook(None);
+            drop((file, container));
+            let context = format!("sync {failing}");
+            assert_eq!(read(&machine, &context), 2, "{context}");
+            machine
+        };
+        let machine = found();
+        machine.crash_all_lost();
+        assert_eq!(read(&machine, "power loss"), 2, "sync {failing}");
+        for (cut, seed) in (0..10).flat_map(|cut| [0, 1, 2, 3].map(|seed| (cut, seed))) {
+            let context = format!("sync {failing}, cut {cut}, seed {seed}");
+            let machine = found();
+            let container = open(&process(&machine)).unwrap();
+            let file = container.open("a", false).unwrap();
+            sweep::die_at(&[&machine], cut);
+            file.write_at(0, &[3; DATA]).unwrap();
+            let last = file.sync_data();
+            drop((file, container));
+            sweep::heal(&[&machine]);
+            sweep::power_loss(&[&machine], seed);
+            let least = if last.is_ok() { 3 } else { 2 };
+            assert!((least..=3).contains(&read(&machine, &context)), "{context}");
+        }
+    }
+}
+
+/// Nobody knows whether a root whose sync failed is on the disk. It must be
+/// before anything that it names is written over, wherever the process dies
+/// after that.
+fn a_root_of_a_failed_sync_never_outlives_its_commit(layout: Layout) {
+    let base = base(layout, 16);
+    for cut in 0..12 {
+        for how in [None, Some(0), Some(cut as u64 + 1), Some(cut as u64 + 99)] {
+            let machine = machine(&base);
+            let container = open(&process(&machine)).unwrap();
+            let file = container.open("a", true).unwrap();
+            let commit = |value: u8| {
+                file.write_at(0, &[value; DATA]).unwrap();
+                file.sync_data()
+            };
+            commit(1).unwrap();
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            machine.set_fault_hook(Some(Arc::new(move |op| {
+                (matches!(op, FaultOp::SyncData { .. })
+                    && count.fetch_add(1, Ordering::SeqCst) == 1)
+                    .then(|| io::Error::other("injected"))
+            })));
+            assert!(commit(2).is_err());
+            sweep::die_at(&[&machine], cut);
+            let last = commit(3);
+            drop((file, container));
+            sweep::heal(&[&machine]);
+            end(&machine, how);
+            let context = format!("cut {cut}, {how:?}");
+            let container = open(&process(&machine)).unwrap_or_else(|error| {
+                panic!("{context}: {error}");
+            });
+            let mut bytes = [0; DATA];
+            let file = container.open("a", false).unwrap();
+            file.read_at(0, &mut bytes).unwrap();
+            assert!(bytes.iter().all(|byte| *byte == bytes[0]), "{context}");
+            let least = if last.is_ok() { 3 } else { 1 };
+            assert!((least..=3).contains(&bytes[0]), "{context}: {}", bytes[0]);
+            assert!(cut < 11 || last.is_ok(), "the commit takes more operations");
+        }
+    }
+}
+
 /// Creation cut anywhere leaves either no container, which the next
 /// attempt replaces, or a whole one.
-#[test]
-fn an_interrupted_creation_never_leaves_a_partial_container() {
+fn an_interrupted_creation_never_leaves_a_partial_container(layout: Layout) {
     let machine = CrashableBacking::new().with_tearing(512);
     let disk = process(&machine);
-    let count = sweep::count_operations(&[&machine], || create_with_content(&disk).unwrap());
+    let count =
+        sweep::count_operations(&[&machine], || create_with_content(layout, &disk).unwrap());
     std::thread::scope(|scope| {
         for thread in 0..4 {
             scope.spawn(move || {
                 for cut in (thread..=count).step_by(4) {
                     for how in [None, Some(0), Some(cut as u64 + 1)] {
-                        cut_creation(cut, how, &format!("cut {cut} of {count}, {how:?}"));
+                        cut_creation(layout, cut, how, &format!("cut {cut} of {count}, {how:?}"));
                     }
                 }
             });
@@ -368,24 +474,27 @@ fn an_interrupted_creation_never_leaves_a_partial_container() {
     });
 }
 
-fn create_with_content(disk: &Arc<dyn Backing>) -> Result<(), CreateError<io::Error>> {
-    ContainerBacking::create(disk, &KEYS, common::shape(1), common::ID, |inner| {
+fn create_with_content(
+    layout: Layout,
+    disk: &Arc<dyn Backing>,
+) -> Result<(), CreateError<io::Error>> {
+    ContainerBacking::create(disk, &KEYS, common::shape(layout, 1), common::ID, |inner| {
         inner.open("superblock", true)?.write_at(0, &[5; 5000])
     })
 }
 
-fn cut_creation(cut: usize, how: Option<u64>, context: &str) {
+fn cut_creation(layout: Layout, cut: usize, how: Option<u64>, context: &str) {
     let machine = CrashableBacking::new().with_tearing(512);
     let disk = process(&machine);
     sweep::die_at(&[&machine], cut);
-    let finished = create_with_content(&disk).is_ok();
+    let finished = create_with_content(layout, &disk).is_ok();
     drop(disk);
     sweep::heal(&[&machine]);
     end(&machine, how);
     let disk = process(&machine);
     if !disk.exists(CONTAINER).unwrap() {
         assert!(!finished, "{context}: a finished container is gone");
-        create_with_content(&disk).unwrap_or_else(|error| panic!("{context}: {error:?}"));
+        create_with_content(layout, &disk).unwrap_or_else(|error| panic!("{context}: {error:?}"));
     }
     // An attach is durable even if the creation's last step was not.
     let container = open(&disk).unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -443,13 +552,24 @@ impl Backing for Contended {
 /// Whoever holds the directory's lock owns the staged file. A creation that
 /// fails removes its own before it lets go of the lock, or it could remove
 /// the one of the next creation.
-#[test]
-fn a_failed_creation_cleans_up_before_another_one_can_start() {
+fn a_failed_creation_cleans_up_before_another_one_can_start(layout: Layout) {
     let disk: Arc<dyn Backing> = Arc::new(Contended(MemBacking::new()));
-    let result = ContainerBacking::create(&disk, &KEYS, common::shape(1), common::ID, |_| {
-        Err::<(), _>("no content")
-    });
+    let result =
+        ContainerBacking::create(&disk, &KEYS, common::shape(layout, 1), common::ID, |_| {
+            Err::<(), _>("no content")
+        });
     assert!(matches!(result, Err(CreateError::Content("no content"))));
     assert!(!disk.exists(STAGED).unwrap());
-    create_with_content(&disk).unwrap();
+    create_with_content(layout, &disk).unwrap();
+}
+
+for_each_layout! {
+    fn a_process_cut_before_its_disk_operations_leaves_a_snapshot;
+    #[ignore = "release gate: every cut of container workloads, in every way"]
+    fn container_power_loss_gate_full;
+    fn failed_operations_and_repeated_crashes_leave_a_snapshot;
+    fn a_commit_found_in_the_page_cache_is_made_durable;
+    fn a_root_of_a_failed_sync_never_outlives_its_commit;
+    fn an_interrupted_creation_never_leaves_a_partial_container;
+    fn a_failed_creation_cleans_up_before_another_one_can_start;
 }

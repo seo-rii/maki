@@ -39,3 +39,4 @@ pub use container::{
 pub use page::{DATA, PAGE};
 pub use plan::{chunks_for, size_class, Layout, Need, Shape, CHUNK_BYTES};
 pub use root::MAGIC;
+pub use store::AttachProgress;

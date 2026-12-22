@@ -1352,12 +1352,17 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
     if let (Some(shape), Some(section)) = (&container, &cfg.backing.container) {
         text += &format!(
             "metadata encryption: AES-256-GCM-SIV (container)\n\
-             container layout:          {}\n\
-             container file bytes:      {}\n\
+             container layout:          {}\n",
+            section.layout.as_str()
+        );
+        if section.layout == maki_format::config::ContainerLayout::WriteOblivious {
+            text += &format!("container batch pages:     {}\n", section.batch_pages());
+        }
+        text += &format!(
+            "container file bytes:      {}\n\
              container usable bytes:    {}\n\
              container write buffer:    {}\n\
              container memory bound:    {}\n",
-            section.layout.as_str(),
             shape.total_bytes(),
             shape.capacity_bytes(),
             section.write_buffer_bytes.0,

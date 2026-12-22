@@ -17,7 +17,8 @@ use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
 use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
-use crate::store::{Pages, Store};
+use crate::store::rolling::Rolling;
+use crate::store::{AttachProgress, Failed, Pages, Store};
 
 /// The container file.
 pub const CONTAINER: &str = "container";
@@ -209,6 +210,20 @@ impl Shared {
 
     /// Commit everything written so far. The caller holds `turn`.
     fn commit(&self) -> io::Result<()> {
+        loop {
+            match self.try_commit() {
+                Ok(()) => return Ok(()),
+                Err(Failed::Io(error)) => return Err(error),
+                // Now they count as changed, so the next attempt has them.
+                Err(Failed::Needs(tables)) => {
+                    tracing::warn!(?tables, "damaged container tables are written again");
+                    self.state.lock().fs.still_changed(tables);
+                }
+            }
+        }
+    }
+
+    fn try_commit(&self) -> Result<(), Failed> {
         let (pages, tables, changes) = {
             let mut state = self.state.lock();
             let tables = state.fs.take_changed();
@@ -493,6 +508,7 @@ fn attach(
     name: &str,
     writable: bool,
     lock: Arc<dyn VolumeLock>,
+    progress: &AttachProgress<'_>,
 ) -> io::Result<ContainerBacking> {
     let file = disk.open(name, false)?;
     let root_cipher = keys.root()?;
@@ -506,10 +522,15 @@ fn attach(
     }
     let store: Box<dyn Store> = match root.shape.layout {
         Layout::Fixed => Box::new(Fixed::open(file, root_cipher, cipher, roots, writable)?),
+        Layout::WriteOblivious { .. } => {
+            let store = Rolling::open(file, root_cipher, cipher, roots, writable, progress)?;
+            Box::new(store)
+        }
     };
     let fs = Fs::decode(root.shape, |page| {
         let mut data = Data::zeroed();
         store.read(page, 1, &mut |_, bytes| data.0.copy_from_slice(bytes))?;
+        progress();
         Ok(data)
     })?;
     Ok(ContainerBacking::new(
@@ -624,10 +645,14 @@ impl ContainerBacking {
             shape,
             commit: 0,
             group: [0; 16],
-            group_pages: 0,
+            group_size: 0,
+            written: 0,
         };
         let store: Box<dyn Store> = match shape.layout {
             Layout::Fixed => Box::new(Fixed::create(file, root_cipher, cipher, root)?),
+            Layout::WriteOblivious { .. } => {
+                Box::new(Rolling::create(file, root_cipher, cipher, root)?)
+            }
         };
         // The first commit writes every table.
         let mut state = State::new(Fs::new(shape));
@@ -650,6 +675,16 @@ impl ContainerBacking {
 
     /// Attach the container in `disk`.
     pub fn open(disk: &Arc<dyn Backing>, keys: &dyn ContainerKeys) -> io::Result<Self> {
+        Self::open_with_progress(disk, keys, &|| {})
+    }
+
+    /// [`Self::open`], which reads tables that grow with the capacity,
+    /// calling `progress` as it gets on.
+    pub fn open_with_progress(
+        disk: &Arc<dyn Backing>,
+        keys: &dyn ContainerKeys,
+        progress: &AttachProgress<'_>,
+    ) -> io::Result<Self> {
         if !disk.exists(CONTAINER)? {
             let message = if disk.exists(STAGED)? {
                 "the container's creation did not finish; create the volume again"
@@ -661,7 +696,7 @@ impl ContainerBacking {
         let lock = try_lock_volume(&**disk, LOCK)?;
         // Its name may have reached the page cache only.
         disk.sync_dir("")?;
-        attach(disk, keys, CONTAINER, true, Arc::from(lock))
+        attach(disk, keys, CONTAINER, true, Arc::from(lock), progress)
     }
 
     /// Open the container for reading only: nothing on disk changes, and
@@ -673,7 +708,7 @@ impl ContainerBacking {
                 maki_backing::VOLUME_ALREADY_ATTACHED.to_string()
             })
         })?;
-        attach(disk, keys, CONTAINER, false, Arc::from(lock))
+        attach(disk, keys, CONTAINER, false, Arc::from(lock), &|| {})
     }
 
     /// The sizes this container was created with.
