@@ -182,8 +182,8 @@ fn a_bad_sector_costs_no_more_than_damage(layout: Layout) {
     let mut refused = 0;
     let (roots, changed) = (history.roots(), history.changed());
     for page in 0..history.total() {
-        // Most pages are alike, and there are many.
-        if page % 5 != 0 && !roots.contains(&page) && !changed.contains(&page) {
+        // Most pages behind the log are alike, and there are many.
+        if page > 200 && page % 7 != 0 && !roots.contains(&page) && !changed.contains(&page) {
             continue;
         }
         history.damage(&[page]);
