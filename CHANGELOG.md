@@ -694,7 +694,8 @@ comparisons.
   `fixed`, and it is no protection against someone who also sees the reads.
   Experimental and off by default. [What still shows, and the
   costs](docs/access-pattern-protection.md#what-write-oblivious-still-tells) ·
-  [한국어](docs/ko/access-pattern-protection.md) · 949
+  [한국어](docs/ko/access-pattern-protection.md) ·
+  [#949](https://github.com/seo-rii/maki/pull/949)
 
 - **Hide a volume's structure and use from a single look at the disk.**
   `maki volume setup <name> --size <size> --container fixed`, or
