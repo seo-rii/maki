@@ -2064,7 +2064,7 @@ None of the other limits may be `0`.
 | `layout` | string | required | `fixed` or `write-oblivious` ([what each hides](access-pattern-protection.md#what-each-observer-learns)). Fixed at creation |
 | `size` | byte size | unset | A size class: 4, 5, 6 or 7 times a power of two, at least `"1MiB"`. Unset takes the smallest that holds the volume and its journal. Fixed at creation |
 | `write_buffer_bytes` | byte size | `"8MiB"` | Written data held in memory until a sync commits it, `"1MiB"` to `"1GiB"`. `fixed` uses twice this much memory and log space, `write-oblivious` four times as much space. Fixed at creation |
-| `batch_pages` | integer | `16` | `write-oblivious` only: new pages, and as many moved ones, in each batch; `8`, `16`, `32` or `64` ([costs](access-pattern-protection.md#costs)). Fixed at creation |
+| `batch_pages` | integer | unset, which is 16 | `write-oblivious` only: new pages, and as many moved ones, in each batch; `8`, `16`, `32` or `64` ([costs](access-pattern-protection.md#costs)). Fixed at creation |
 
 ### `[backing.rollback_protection]`
 
