@@ -1,5 +1,5 @@
 //! Local authenticated encryption of backing metadata. The v1 frame is
-//! nonce[12] || ciphertext || tag[16]. The scope, path and byte offset
+//! `nonce[12] || ciphertext || tag[16]`. The scope, path and byte offset
 //! are implicit and must match on read.
 
 use std::io;
