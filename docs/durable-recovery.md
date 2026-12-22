@@ -1,8 +1,26 @@
 # Durable recovery and volume compatibility
 
+## Sealed metadata v1
+
+New `maki volume setup` volumes wrap the inner v2 or v3 format in
+`MAKIMET1`. Keep the configuration, the metadata credential and a binary
+that understands this format. Older binaries cannot open it. After
+restoring the backing with the daemon stopped, run
+`maki check <config> --deep` using the matching offline key. If the key
+or both superblock copies fail verification, recover the key or a consistent
+backup before attempting to attach. Do not regenerate the key or remove the
+metadata settings to work around an error.
+
+Existing volumes retain their original format. There is no in-place
+upgrade, downgrade or metadata rekey. To migrate, quiesce the application,
+take a verified logical backup, create a separate target volume with the
+desired settings and restore through the mounted filesystem or application.
+Verify the restored data before retiring the source and its credentials.
+Copying the backing directory preserves the source format and keys.
+
 ## Before replacing an existing installation
 
-New volumes use **superblock envelope v2** and require
+New volumes use **superblock envelope v2** or **v3** (discard) and require
 `journal/durable-proof.a` and `journal/durable-proof.b`. Binaries that only
 understand envelope v1 reject these volumes. This envelope version is separate
 from the crypto context's `format_version`; the latter is unchanged, including

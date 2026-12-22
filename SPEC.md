@@ -1096,6 +1096,10 @@ allocation_map_ab_bytes = num_shards * 2 * (32 + ceil(units_per_shard / 8))
 catalog_ab_bytes        = 2 * (28 + 8 * num_shards)
 ```
 
+For sealed metadata v1 (§21), add 56 bytes per shard to
+`allocation_map_ab_bytes` and 56 bytes to `catalog_ab_bytes`. The v3
+discard-map pair has the same overhead as the allocation-map pair.
+
 Geometry creation MUST reject more than 2^24 possible shards, matching the
 supported shard-catalog limit, any capacity calculation that overflows an
 unsigned 64-bit byte count, and a unit count that reaches the reserved
@@ -1640,6 +1644,56 @@ restart and self-test procedure above.
 ---
 
 # 21. Backing Format
+
+## Sealed metadata v1
+
+A directory backing MAY use a versioned outer envelope around inner v2 or
+v3. `maki volume setup` selects this envelope. Manual creation selects it
+when `backing.metadata_key` is present. The setting is fixed at creation
+and mutually exclusive with a rollback-protected backing. An opener MUST
+refuse mixed ordinary and sealed superblocks, missing credentials and an
+unknown outer version. There is no fallback to ordinary decoding or in-place
+conversion. The layouts below describe ordinary or inner records, subject to
+the following physical encoding rules.
+
+- Use HKDF-SHA256 with the nonzero 32- or 64-byte local secret as input
+  key material, ASCII salt `maki-metadata-v1` and a 32-byte output. For
+  superblocks the info is ASCII `superblock`. For all other metadata it is
+  ASCII `volume` concatenated with the authenticated volume UUID's 16 bytes
+  in UUID byte order. Keep the selected volume identity fixed for the open
+  backing.
+- Each new frame is a fresh random 12-byte nonce followed by AES-256-GCM-SIV
+  ciphertext and its 16-byte tag. Associated data concatenates ASCII
+  `maki-metadata-v1`, the frame's physical offset as a little-endian u64
+  (zero for whole files) and the canonical UTF-8 relative file path using
+  slash separators. There are no intervening delimiters. Authenticate
+  `superblock.next` under its final name `superblock.a`.
+- Each superblock starts with the eight public bytes `MAKIMET1` followed by
+  one frame containing the entire inner superblock. Each nonempty catalog,
+  allocation map, discard map, canary, durable proof, advisory durable mark
+  and checkpoint copy is one whole-file frame without a prefix. Keep the
+  volume lock outside the envelope.
+- A slot header frames the first 36 bytes of the ordinary header, omitting
+  its reserved space and header CRC. It remains 64 bytes. Sparse slots,
+  payload offsets and alignment are unchanged.
+- A segment starts with one 48-byte frame containing the little-endian
+  version (u32), segment index (u64) and base sequence (u64). The key binds
+  the volume UUID. Each record frames the entire ordinary 32-byte record
+  header at its physical offset, then stores the provider ciphertext as
+  supplied. All journal limits, proof offsets, scans and reservations MUST
+  count the physical 60-byte record headers, including for discards.
+- Authenticate each frame before interpreting its fields. Apply the existing
+  damaged-copy and torn-tail rules on authentication failure. A failed
+  authentication cannot satisfy a required durable horizon. Preserve actual
+  I/O errors. When re-dirtying an unchanged authenticated metadata copy
+  before a sync, rewrite its exact frame so a torn rewrite preserves the
+  previous generation.
+
+Sealing provides no freshness guarantee. Physical offsets, file lengths,
+sparse allocation and the timing of I/O remain observable. See the
+[storage threat model](docs/storage-threat-model.md).
+
+## Directory layout
 
 ```text
 /var/lib/maki/<volume>/

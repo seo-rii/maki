@@ -19,9 +19,10 @@ use local AES-256-GCM-SIV or a remote HTTP, WebSocket or gRPC crypto service.
 ## Why Maki
 
 - With a trusted encryption provider, filesystem and database contents reach
-  the backing as ciphertext. Backing metadata and I/O reveal [allocation and
-  access patterns](docs/storage-threat-model.md). Maki protects owned key and
-  plaintext buffers with zeroization; page locking and library-owned copies
+  the backing as ciphertext. New `maki volume setup` volumes also encrypt
+  [volume metadata](docs/configuration.md#sealed-metadata). File sizes, holes
+  and [access patterns](docs/storage-threat-model.md) remain observable.
+  Maki zeroizes owned key and plaintext buffers. Page locking and library-owned copies
   have documented [memory limits](docs/transport-memory.md).
 - Every acknowledged FLUSH and FUA survives a crash: journal, mirrored
   durable proofs and checkpoint ordering are verified by an executable

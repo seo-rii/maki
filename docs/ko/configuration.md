@@ -55,6 +55,14 @@ draft_dir=$(mktemp -d) &&
 
 정상적인 예는 설정에 `root:maki 640`, 키에 `root:root 400`이 표시됩니다. 볼륨 TOML은 크기 1MiB 이하, 하드 링크 수 1인 일반 파일이어야 하고 그룹이나 다른 사용자에게 쓰기 권한이 있으면 거부됩니다. `/var/lib/maki/postgres`가 아직 없는 새 볼륨이라면 `install -d -m 0700 -o maki -g maki /var/lib/maki/postgres`로 준비합니다. 이미 backing 데이터가 있는 경로에서는 새 볼륨 생성 절차를 멈추세요. [파일 권한 검사](../configuration.md#configuration-file)
 
+### 새 볼륨에서 메타데이터 암호화하기
+
+[빠른 시작](quickstart.md)의 `maki volume setup`은 슈퍼블록, 할당·해제 표, 저널과 슬롯 헤더, 체크포인트를 기본으로 암호화합니다. 데몬은 `backing.metadata_key`로 지정한 systemd 자격 증명을 사용합니다. 오프라인에서는 같은 키가 담긴 `backing.offline_metadata_key` 파일을 root로 읽어 `maki volume inspect`와 `maki check <설정 파일> --deep`을 실행합니다. 키는 이 파일과 별도로 안전하게 백업하세요.
+
+아래 수동 생성 예제는 기존 형식을 사용합니다. 수동으로 새 볼륨을 만들 때도 암호화하려면 생성 전에 [두 키 참조](../configuration.md#sealed-metadata)를 설정하고 키 파일을 읽을 수 있는 계정으로 생성하세요. 기존 볼륨의 설정에 키 참조를 추가하면 열 수 없습니다. 형식을 바꾸려면 새 볼륨에 데이터를 복원해야 합니다. 별도의 롤백 보호 형식과 함께 사용할 수 없습니다.
+
+물리 파일의 크기나 빈 영역, 입출력 시각과 위치는 계속 관찰할 수 있습니다. [저장소에서 관찰 가능한 정보](../storage-threat-model.md)를 참고하세요.
+
 ## 3. 생성·검사·마운트를 구분하기
 
 | 단계 | 무엇을 확인하는가 |

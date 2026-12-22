@@ -1213,6 +1213,35 @@ check reads a refusal the other way: an endpoint that answers another
 endpoint's ciphertext with an integrity failure or a request error is not
 interchangeable with it, and the attach is refused.
 
+## Sealed metadata
+
+New `maki volume setup` configurations select sealed metadata v1. The
+[quick start](getting-started/quickstart.md) shows both references. The
+daemon reads `backing.metadata_key` through the usual credential source.
+Offline creation, inspection and checking read `backing.offline_metadata_key`
+when set, otherwise `backing.metadata_key`. An explicit offline reference
+must name a file holding the same secret. A read failure stops the command.
+Keep that file outside the backing, restrict its permissions and back it up
+separately. The packaged setup uses a root-only file and makes its contents
+available to the daemon as the systemd credential `crypto-token`.
+
+Supply 32 or 64 random bytes in the local key format. Setup reuses the
+local data key as input to HKDF with separate metadata labels. With a
+remote provider, provision a separate local metadata key and keep it out
+of request headers, gRPC metadata and transport credentials. Losing the
+metadata key makes even the volume geometry unavailable to Maki.
+
+Manual `maki volume create` selects this format only when `metadata_key` is
+set. The setting is incompatible with `rollback_protection`. Leave the
+configuration of existing volumes unchanged. Changing formats or keys
+requires [migration](durable-recovery.md#sealed-metadata-v1).
+
+Each catalog or map copy costs 28 extra bytes. Slot and segment header
+sizes stay fixed. Each journal record costs 28 extra bytes. Allow for
+whole-copy authentication buffers and additional reads when persisting
+metadata. File names, lengths, sparse allocation and I/O activity remain
+[observable](storage-threat-model.md).
+
 ## Backing directory identity
 
 On Linux, `backing.root` and its ancestors must be real directories; symlink
@@ -1415,7 +1444,7 @@ existing entries using their original insertion times; it does not refresh them.
 | `backing.journal_max_bytes` | Hard limit on journal bytes on disk (at least twice the segment size; under `backing.rollback_protection`, at most the capacity less both reserves, see [capacity and durability](rollback-protection.md#capacity-and-durability)). The worker checkpoints at half of it; a write that would exceed it checkpoints inline and fails with ENOSPC only if that cannot make room (see the inline reclaim paragraph below) |
 | `backing.journal_emergency_reserve_bytes` | Enables write-admission free-space checks; writes fail with ENOSPC unless a fresh sample covers this reserve, checkpoint headroom, and the projected record/segment-header footprint |
 | `backing.checkpoint_reserve_bytes` | Headroom preserved by write admission while the emergency reserve is enabled; the worker also checkpoints eagerly below this value |
-| `limits.max_journal_pending_bytes` | Appended-but-unsynced journal bytes; checked before every record, including inside one request. Must hold a maximum ciphertext plus its 32-byte record header |
+| `limits.max_journal_pending_bytes` | Appended-but-unsynced journal bytes; checked before every record, including inside one request. Must hold a maximum ciphertext plus a 32-byte record header (60 bytes with sealed metadata) |
 | `limits.max_overlay_bytes` (default 256 MiB) | Ciphertext held in memory by the overlay (journaled, not yet checkpointed records; each unit's latest and durable copy). A write whose projected charge would exceed it syncs and checkpoints inline first, and fails with ENOSPC only when that reclaim cannot make room; the worker checkpoints at half of it. Must hold twice the ciphertext for the greatest number of crypto units a legal request can touch, respecting export size and minimum I/O alignment, or be `0` to disable |
 | `limits.max_overlay_entries` (default 262144) | Units the overlay may hold, whatever their payload (a v3 discard tombstone has none but still costs an entry). Same inline-checkpoint and ENOSPC behaviour; must hold the largest request in crypto units, or be `0` to disable |
 
@@ -1994,6 +2023,8 @@ None of the other limits may be `0`.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `root` | path | required | Absolute ([backing directory identity](#backing-directory-identity)) |
+| `metadata_key` | credential | unset | Selects [sealed metadata](#sealed-metadata) on a new directory volume |
+| `offline_metadata_key` | file credential | unset | Offline source of the same secret, requires `metadata_key` |
 | `rollback_protection` | table | unset | New volumes only ([rollback-protected backing](rollback-protection.md)) |
 | `slot_alignment` | integer | `512` | A power of two of at least 512. Fixed at creation |
 | `journal_segment_size` | byte size | `"256MiB"` | 4096 bytes to 1 GiB ([journal bounds](#journal-bounds)) |

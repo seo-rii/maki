@@ -248,7 +248,11 @@ instance `example`:
 A mismatch shows up as a daemon that cannot bind its control socket or open
 its backing. Override paths only together with a matching service drop-in.
 
-`maki-check` can also inspect a backing root directly:
+For a [sealed volume](configuration.md#sealed-metadata), stop the daemon
+and run `maki check /etc/maki/volumes/example.toml --deep` with the offline
+key accessible. Direct directory checks cannot open sealed metadata.
+
+For an ordinary v2/v3 directory, either command can check the volume.
 
 ```bash
 maki-check /var/lib/maki/example
