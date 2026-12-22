@@ -483,8 +483,9 @@ impl Fs {
         std::mem::take(&mut self.changed)
     }
 
-    /// Take pages of [`Self::take_changed`] back: their commit failed.
-    pub(crate) fn still_changed(&mut self, pages: BTreeSet<u64>) {
+    /// Let the next [`Self::take_changed`] return these as well: the commit
+    /// that took them failed, or what is on disk of them is damaged.
+    pub(crate) fn still_changed(&mut self, pages: impl IntoIterator<Item = u64>) {
         self.changed.extend(pages);
     }
 

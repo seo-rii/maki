@@ -18,7 +18,7 @@ use crate::plan::{Layout, Shape, BATCH_PAGES};
 use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
 use crate::store::rolling::Rolling;
-use crate::store::{AttachProgress, Pages, Store};
+use crate::store::{AttachProgress, Failed, Pages, Store};
 
 /// The container file.
 pub const CONTAINER: &str = "container";
@@ -210,6 +210,20 @@ impl Shared {
 
     /// Commit everything written so far. The caller holds `turn`.
     fn commit(&self) -> io::Result<()> {
+        loop {
+            match self.try_commit() {
+                Ok(()) => return Ok(()),
+                Err(Failed::Io(error)) => return Err(error),
+                // Now they count as changed, so the next attempt has them.
+                Err(Failed::Needs(tables)) => {
+                    tracing::warn!(?tables, "damaged container tables are written again");
+                    self.state.lock().fs.still_changed(tables);
+                }
+            }
+        }
+    }
+
+    fn try_commit(&self) -> Result<(), Failed> {
         let (pages, tables, changes) = {
             let mut state = self.state.lock();
             let tables = state.fs.take_changed();

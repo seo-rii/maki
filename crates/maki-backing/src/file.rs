@@ -430,6 +430,17 @@ fn retry_interrupted_allocation(mut allocate: impl FnMut() -> libc::c_int) -> io
     }
 }
 
+/// The range around `len` bytes at `offset` that no block of the page cache
+/// crosses: Linux keeps a block that a hint covers in part. A block is as
+/// large as the kernel's pages, 4 to 64 KiB, or a folio of up to 2 MiB.
+#[cfg(target_os = "linux")]
+fn cached_blocks(offset: u64, len: u64) -> Option<(i64, i64)> {
+    const BLOCK: u64 = 2 << 20;
+    let end = offset.checked_add(len)?.checked_next_multiple_of(BLOCK)?;
+    let start = offset / BLOCK * BLOCK;
+    Some((start.try_into().ok()?, (end - start).try_into().ok()?))
+}
+
 impl BackingFile for RealFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         read_exact_at(&self.file, offset, buf)
@@ -488,7 +499,7 @@ impl BackingFile for RealFile {
 
     fn drop_cached(&self, offset: u64, len: u64) {
         #[cfg(target_os = "linux")]
-        if let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) {
+        if let Some((offset, len)) = cached_blocks(offset, len) {
             // SAFETY: the descriptor stays open for the call, which touches
             // no memory of this process. A refused hint changes nothing.
             unsafe {
@@ -1146,5 +1157,60 @@ mod tests {
         let backing = FileBacking::new(dir.path()).unwrap();
         let free = backing.free_bytes().unwrap().expect("statvfs available");
         assert!(free > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dropped_range_covers_whole_cache_blocks() {
+        const MIB: u64 = 1 << 20;
+        let blocks = |offset, len| {
+            let (offset, len) = cached_blocks(offset, len).unwrap();
+            (offset as u64, len as u64)
+        };
+        assert_eq!(blocks(4096, 4096), (0, 2 * MIB));
+        assert_eq!(blocks(2 * MIB, 2 * MIB), (2 * MIB, 2 * MIB));
+        assert_eq!(blocks(2 * MIB - 1, 2), (0, 4 * MIB));
+        assert_eq!(cached_blocks(u64::MAX - 1, 1), None);
+        assert_eq!(cached_blocks(1 << 63, 1), None);
+    }
+
+    /// The next read is one of the disk: nothing of the range is cached.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dropped_range_leaves_the_page_cache() {
+        const LEN: usize = 4 << 20;
+        const TMPFS_MAGIC: libc::c_long = 0x0102_1994;
+        let dir = tempfile::tempdir().unwrap();
+        let backing = FileBacking::new(dir.path()).unwrap();
+        let file = backing.open("data", true).unwrap();
+        file.write_at(0, &vec![7; LEN]).unwrap();
+        file.sync_data().unwrap();
+        file.read_at(0, &mut vec![0; LEN]).unwrap();
+        let plain = std::fs::File::open(dir.path().join("data")).unwrap();
+        // SAFETY: the descriptor is open, `status` has the size the call
+        // fills, and the mapping, which is never read, is unmapped at once.
+        let cached = || unsafe {
+            let mut status: libc::statfs = std::mem::zeroed();
+            assert_eq!(libc::fstatfs(plain.as_raw_fd(), &mut status), 0);
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let (read, shared) = (libc::PROT_READ, libc::MAP_SHARED);
+            let fd = plain.as_raw_fd();
+            let map = libc::mmap(std::ptr::null_mut(), LEN, read, shared, fd, 0);
+            assert_ne!(map, libc::MAP_FAILED);
+            let mut pages = vec![0u8; LEN / page];
+            assert_eq!(libc::mincore(map, LEN, pages.as_mut_ptr()), 0);
+            libc::munmap(map, LEN);
+            let on_disk = status.f_type as libc::c_long != TMPFS_MAGIC;
+            let resident = |pages: &[u8]| pages.iter().any(|page| page & 1 != 0);
+            let (first, second) = pages.split_at(pages.len() / 2);
+            (on_disk, resident(first), resident(second))
+        };
+        let (on_disk, ..) = cached();
+        file.drop_cached(4096, 4096);
+        // A file on a tmpfs has no other place than the cache.
+        assert_eq!(cached(), (on_disk, !on_disk, true));
+        let mut byte = [0];
+        file.read_at(5000, &mut byte).unwrap();
+        assert_eq!(byte, [7]);
     }
 }

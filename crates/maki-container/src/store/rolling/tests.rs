@@ -10,6 +10,7 @@ use rand::{Rng, SeedableRng};
 
 use super::*;
 use crate::plan::Shape;
+use crate::store::Failed;
 
 /// A disk with one file, and the ciphers of its container.
 struct Disk {
@@ -387,6 +388,10 @@ fn a_long_map_is_read_in_parts() {
     );
 }
 
+/// Some pages that hold files. Those before them are the container's own
+/// tables.
+const FILES: std::ops::Range<u64> = 100..140;
+
 /// Commit nothing until every page was moved and every place written again.
 fn go_around(store: &Rolling) {
     for _ in 0..=store.cycle.extents {
@@ -401,8 +406,8 @@ fn go_around(store: &Rolling) {
 fn a_page_read_wrongly_once_is_moved_all_the_same() {
     let disk = Disk::new();
     let store = disk.create(8);
-    store.commit(&pages((0..40).map(|id| (id, 7)))).unwrap();
-    let place = store.cycle.page(store.view.read().map[5]);
+    store.commit(&pages(FILES.map(|id| (id, 7)))).unwrap();
+    let place = store.cycle.page(store.view.read().map[105]);
     // The page cache holds the wrong bytes until they are dropped from it.
     disk.flip(place);
     let file = disk.file.clone();
@@ -425,7 +430,7 @@ fn a_page_read_wrongly_once_is_moved_all_the_same() {
     go_around(&store);
     disk.backing.set_file_hook(None);
     assert_eq!(*dropped.lock(), 1);
-    check(&store, &(0..40).map(|id| (id, 7)).collect(), "moved");
+    check(&store, &FILES.map(|id| (id, 7)).collect(), "moved");
 }
 
 /// The disk fails to read some pages for a while, and takes writes. What it
@@ -435,10 +440,10 @@ fn a_page_read_wrongly_once_is_moved_all_the_same() {
 fn a_page_unreadable_for_a_while_is_not_given_up() {
     let disk = Disk::new();
     let store = disk.create(8);
-    store.commit(&pages((0..40).map(|id| (id, 7)))).unwrap();
+    store.commit(&pages(FILES.map(|id| (id, 7)))).unwrap();
     for round in 0..2 * store.cycle.extents {
         let map = store.view.read().map.clone();
-        let places: Vec<u64> = map[..40]
+        let places: Vec<u64> = map[100..140]
             .iter()
             .map(|slot| store.cycle.page(*slot))
             .collect();
@@ -454,7 +459,7 @@ fn a_page_unreadable_for_a_while_is_not_given_up() {
         );
         store.commit(&pages([])).unwrap();
         disk.backing.set_file_hook(None);
-        let expected = (0..40).map(|id| (id, 7)).collect();
+        let expected = FILES.map(|id| (id, 7)).collect();
         check(&store, &expected, &format!("round {round}"));
     }
 }
@@ -468,20 +473,20 @@ fn a_bad_sector_costs_its_page_alone() {
     let mut rng = StdRng::seed_from_u64(21);
     let disk = Disk::new();
     let store = disk.create(8);
-    let mut model: BTreeMap<u64, u8> = (0..40).map(|id| (id, 7)).collect();
+    let mut model: BTreeMap<u64, u8> = FILES.map(|id| (id, 7)).collect();
     store.commit(&pages(model.clone())).unwrap();
-    let bad = store.cycle.page(store.view.read().map[5]);
+    let bad = store.cycle.page(store.view.read().map[105]);
     disk.bad_sectors(move |page| page == bad, |_| true);
-    assert_eq!(read(&store, 5).unwrap_err().raw_os_error(), Some(5));
+    assert_eq!(read(&store, 105).unwrap_err().raw_os_error(), Some(5));
     go_around(&store);
-    let error = read(&store, 5).unwrap_err();
+    let error = read(&store, 105).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-    model.remove(&5);
+    model.remove(&105);
     for (id, value) in &model {
         assert_eq!(read(&store, *id).unwrap(), *value, "page {id}");
     }
-    store.commit(&pages([(5, 9)])).unwrap();
-    model.insert(5, 9);
+    store.commit(&pages([(105, 9)])).unwrap();
+    model.insert(105, 9);
     // A sector that is written again reads again.
     disk.backing.set_file_hook(None);
     check(&store, &model, "written again");
@@ -521,7 +526,7 @@ fn a_bad_sector_costs_its_page_alone() {
 fn a_disk_that_reads_nothing_back_takes_no_page_away() {
     let disk = Disk::new();
     let store = disk.create(8);
-    let model: BTreeMap<u64, u8> = (0..40).map(|id| (id, 7)).collect();
+    let model: BTreeMap<u64, u8> = FILES.map(|id| (id, 7)).collect();
     store.commit(&pages(model.clone())).unwrap();
     disk.bad_sectors(|_| true, |_| true);
     let mut failed = 0;
@@ -534,6 +539,82 @@ fn a_disk_that_reads_nothing_back_takes_no_page_away() {
     check(&store, &model, "reading again");
     go_around(&store);
     check(&store, &model, "a turn later");
+}
+
+/// The process dies when the disk has taken a commit that gives a page up
+/// and has not shown yet that the page is lost. The attach after it does
+/// not take that commit for a whole one: the page is still in its old place.
+#[cfg(unix)]
+#[test]
+fn a_restart_does_not_give_up_what_the_commit_had_not() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let disk = Disk::new();
+    let store = disk.create(8);
+    let model: BTreeMap<u64, u8> = FILES.map(|id| (id, 7)).collect();
+    store.commit(&pages(model.clone())).unwrap();
+    let bad = store.cycle.page(store.view.read().map[105]);
+    // 0: as ever, 1: it was missed, 2: the commit that missed it is synced
+    // and the process is gone.
+    let stage = Arc::new(AtomicU8::new(0));
+    let seen = stage.clone();
+    disk.backing.set_file_hook(Some(Arc::new(move |op| {
+        let gone = seen.load(Ordering::Relaxed) == 2;
+        match op {
+            _ if gone => return Err(io::Error::other("the process is gone")),
+            FileOp::ReadAt { offset, len, .. } => {
+                let at = bad * PAGE as u64;
+                if (*offset..offset + *len as u64).contains(&at) {
+                    seen.store(1, Ordering::Relaxed);
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+            }
+            FileOp::SyncData { .. } if seen.load(Ordering::Relaxed) == 1 => {
+                seen.store(2, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        Ok(())
+    })));
+    while store.commit(&pages([])).is_ok() {
+        assert!(store.view.read().written < 3 * store.cycle.extents);
+    }
+    assert_eq!(stage.load(Ordering::Relaxed), 2);
+    disk.backing.set_file_hook(None);
+    let store = disk.open(true).unwrap();
+    check(&store, &model, "after the restart");
+    go_around(&store);
+    check(&store, &model, "a turn later");
+}
+
+/// The container's own tables are in the caller's memory, so one that
+/// cannot be moved is asked for, not given up: without it no attach would
+/// find any file again.
+#[test]
+fn a_damaged_table_is_asked_for_again() {
+    let disk = Disk::new();
+    let store = disk.create(8);
+    let tables = store.progress.lock().root.shape.metadata_pages();
+    assert!((1..FILES.start).contains(&tables), "{tables}");
+    let table = tables - 1;
+    let mut model: BTreeMap<u64, u8> = (0..tables).chain(FILES).map(|id| (id, 7)).collect();
+    store.commit(&pages(model.clone())).unwrap();
+    disk.flip(store.cycle.page(store.view.read().map[table as usize]));
+    let mut asked = 0;
+    for _ in 0..2 * store.cycle.extents {
+        match store.commit(&pages([])) {
+            Ok(()) => {}
+            Err(Failed::Needs(asked_for)) => {
+                assert_eq!(asked_for, [table]);
+                store.commit(&pages([(table, 8)])).unwrap();
+                model.insert(table, 8);
+                asked += 1;
+            }
+            Err(Failed::Io(error)) => panic!("{error}"),
+        }
+    }
+    assert_eq!(asked, 1);
+    check(&store, &model, "at the end");
+    check(&disk.open(true).unwrap(), &model, "reopened");
 }
 
 /// With both copies of the root before the last gone, a commit after the

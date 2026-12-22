@@ -22,7 +22,7 @@ use crate::plan::Shape;
 use crate::root::{self, Root};
 
 use super::group::{self, Found, Group};
-use super::{Pages, Store, Writer};
+use super::{Failed, Pages, Store, Writer};
 
 pub(crate) struct Fixed {
     file: Arc<dyn BackingFile>,
@@ -210,7 +210,7 @@ impl Store for Fixed {
         Ok(())
     }
 
-    fn commit(&self, pages: &Arc<Pages>) -> io::Result<()> {
+    fn commit(&self, pages: &Arc<Pages>) -> Result<(), Failed> {
         let mut progress = self.progress.lock();
         if let Some(root) = progress.publishing {
             self.publish(&root)?;

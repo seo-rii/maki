@@ -93,8 +93,10 @@ fn any_one_damaged_root_page_is_repaired_from_the_others(layout: Layout) {
         // It is whole again, a copy of the generation before included: with
         // both of those gone, a commit may be missing.
         let repaired = image(&*history.disk);
-        let damaged = history.second[page * PAGE + 2000] ^ 1;
-        assert_ne!(repaired[page * PAGE + 2000], damaged, "root page {page}");
+        let range = page * PAGE..(page + 1) * PAGE;
+        let mut damaged = history.second[range.clone()].to_vec();
+        damaged[2000] ^= 1;
+        assert!(repaired[range] != damaged, "root page {page}");
         for lost in history.roots() {
             let mut image = repaired.clone();
             image[lost * PAGE + 2000] ^= 1;
@@ -167,6 +169,59 @@ fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> ContainerBacking {
     let view: Arc<dyn Backing> =
         Arc::new(maki_backing::FileBacking::read_only(dir.path()).unwrap());
     ContainerBacking::open_read_only(&view, &KEYS).unwrap()
+}
+
+/// A sector that the disk cannot read costs no more than damaged bytes in
+/// it: what is stored twice is found in the other copy, and what nobody
+/// needs is not missed.
+#[cfg(unix)]
+fn a_bad_sector_costs_no_more_than_damage(layout: Layout) {
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let history = history(layout);
+    let mut refused = 0;
+    let (roots, changed) = (history.roots(), history.changed());
+    for page in 0..history.total() {
+        // Most pages are alike, and there are many.
+        if page % 5 != 0 && !roots.contains(&page) && !changed.contains(&page) {
+            continue;
+        }
+        history.damage(&[page]);
+        let damaged = open(&history.disk).map(|container| history.value(&container).is_ok());
+        let disk = MemBacking::new();
+        let file = disk.open(CONTAINER, true).unwrap();
+        file.write_at(0, &history.second).unwrap();
+        let disk = InterceptBacking::new(disk);
+        // A sector that is written again reads again.
+        let bad = AtomicBool::new(true);
+        let at = (page * PAGE) as u64;
+        disk.set_file_hook(Some(Arc::new(move |op| {
+            match op {
+                FileOp::ReadAt { offset, len, .. }
+                    if (*offset..offset + *len as u64).contains(&at)
+                        && bad.load(Ordering::Relaxed) =>
+                {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+                FileOp::WriteAt { offset, data, .. }
+                    if (*offset..offset + data.len() as u64).contains(&at) =>
+                {
+                    bad.store(false, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Ok(())
+        })));
+        let disk: Arc<dyn Backing> = Arc::new(disk);
+        let bad = open(&disk).map(|container| history.value(&container).is_ok());
+        assert_eq!(bad.is_ok(), damaged.is_ok(), "page {page}: {:?}", bad.err());
+        refused += u32::from(bad.is_err());
+        if let Ok(readable) = bad {
+            assert_eq!(readable, damaged.unwrap(), "page {page}");
+        }
+    }
+    // The tables, and what only the last commit's log holds.
+    assert!((1..12).contains(&refused), "{refused}");
 }
 
 /// Every page that is neither a root nor in the log: damage to it fails
@@ -254,4 +309,6 @@ for_each_layout! {
     fn a_commit_without_its_root_is_found;
     fn a_damaged_place_fails_its_own_file_alone;
     fn a_page_moved_to_another_place_is_refused;
+    #[cfg(unix)]
+    fn a_bad_sector_costs_no_more_than_damage;
 }

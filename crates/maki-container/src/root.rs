@@ -13,6 +13,7 @@ use maki_backing::{BackingFile, PageCipher, PAGE_CIPHER_OVERHEAD};
 
 use crate::page::{corrupt, PAGE};
 use crate::plan::{Layout, Shape, ROOT_PAGES};
+use crate::store::read_spare;
 
 /// The only public bytes of a container.
 pub const MAGIC: &[u8; 8] = b"MAKICTR1";
@@ -218,10 +219,11 @@ pub(crate) fn has_magic(file: &dyn BackingFile) -> io::Result<bool> {
     if pages < ROOT_PAGES {
         return Ok(false);
     }
-    let mut magic = [0; MAGIC.len()];
+    let mut page = vec![0; PAGE];
     for place in [0, 1, pages - 2, pages - 1] {
-        file.read_at(place * PAGE as u64, &mut magic)?;
-        if &magic == MAGIC {
+        read_spare(file, place, &mut page)?;
+        let magic = &page[..MAGIC.len()];
+        if magic == MAGIC {
             return Ok(true);
         }
         if magic.starts_with(b"MAKICTR") {
@@ -242,7 +244,7 @@ pub(crate) fn read(
     place: u64,
 ) -> io::Result<Option<(Vec<u8>, Root)>> {
     let mut sealed = vec![0; PAGE];
-    file.read_at(place * PAGE as u64, &mut sealed)?;
+    read_spare(file, place, &mut sealed)?;
     if !sealed.starts_with(MAGIC) {
         return Ok(None);
     }

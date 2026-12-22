@@ -18,7 +18,7 @@ use rand::TryRngCore;
 use crate::page::{self, corrupt, Data, Kind, Label, DATA, PAGE, TAG};
 use crate::plan::{Shape, BATCH_PAGES, DESCRIPTOR_ENTRIES, ROOT_PAGES};
 
-use super::{undamaged, Pages, Writer};
+use super::{read_spare, undamaged, Pages, Writer};
 
 const PREFIX: usize = 48;
 const ENTRY: usize = 8 + TAG;
@@ -104,7 +104,9 @@ pub(super) fn write(
     Ok(group)
 }
 
-/// Read what the half of commit `commit` holds.
+/// Read what the half of commit `commit` holds. What the disk cannot read
+/// there is damage: the pages of a commit are in their places, too, and one
+/// that was never published is nobody's.
 pub(super) fn find(
     file: &dyn BackingFile,
     cipher: &dyn PageCipher,
@@ -117,7 +119,7 @@ pub(super) fn find(
     let mut at = 0;
     loop {
         let position = start(shape, commit) + at;
-        file.read_at(position * PAGE as u64, &mut frame)?;
+        read_spare(file, position, &mut frame)?;
         let Some((label, data)) = undamaged(page::open(cipher, position, &mut frame))? else {
             return Ok(Found::Partial);
         };
@@ -172,7 +174,7 @@ pub(super) fn find(
     let mut position = frames(shape, commit);
     for batch in entries.chunks(BATCH_PAGES) {
         let buffer = &mut buffer[..batch.len() * PAGE];
-        file.read_at(position * PAGE as u64, buffer)?;
+        read_spare(file, position, buffer)?;
         for ((id, tag), frame) in batch.iter().zip(buffer.as_chunks_mut::<PAGE>().0) {
             if page::tag(frame) != *tag {
                 return Ok(Found::Partial);

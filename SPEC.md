@@ -1772,7 +1772,11 @@ page contents.
   kind 4 with its own identifier, and stays damage until it is written again.
   Before that commit's root is published, and once its batches are synced and
   read back, the page MUST be read again, from the disk and not from a cache:
-  its old place still holds it, and the trouble may have passed. `EIO` for a
+  its old place still holds it, and the trouble may have passed. Until then
+  the descriptor of the first batch with such a page MUST be missing (a dummy
+  of batch 0 stands in its place), so that no opener adopts the commit; it is
+  written and synced before the root. A table page MUST NOT be given up while
+  the container is attached; it is written again as a new page. `EIO` for a
   single page counts as damage to it here, and wherever the opener reads what
   is stored twice; for a read of an inner file it stays an error of the disk.
 - **Origin.** 8 random bytes chosen for each attempt at a commit, the batch's

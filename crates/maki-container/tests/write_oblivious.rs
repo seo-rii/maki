@@ -405,6 +405,59 @@ fn one_damaged_page_costs_at_most_one_page_however_often_it_moves() {
     assert_eq!(lost, expected.len());
 }
 
+/// The container's own tables are stored once, and one that never changes
+/// is only ever moved. Attached, the daemon has it in memory: when its
+/// sector goes bad it is written again, and the next attach finds it.
+#[cfg(unix)]
+#[test]
+fn a_table_that_goes_bad_while_attached_is_written_again() {
+    let settled = image(&*Watched::new().disk);
+    let pages = settled.len() / PAGE;
+    let tables: Vec<usize> = in_four(|worker| {
+        let disk = disk_with(&settled);
+        let refuses = |page: &usize| {
+            let mut damaged = settled[page * PAGE..][..PAGE].to_vec();
+            damaged[2000] ^= 1;
+            put(&disk, *page, &damaged);
+            let refused = common::open(&disk).is_err();
+            put(&disk, *page, &settled[page * PAGE..][..PAGE]);
+            refused
+        };
+        (worker..pages)
+            .step_by(4)
+            .filter(refuses)
+            .collect::<Vec<_>>()
+    })
+    .concat();
+    assert_eq!(tables.len(), 2, "{tables:?}");
+    for table in tables {
+        let disk = MemBacking::new();
+        let file = disk.open(CONTAINER, true).unwrap();
+        file.write_at(0, &settled).unwrap();
+        let disk = Arc::new(InterceptBacking::new(disk));
+        let attached: Arc<dyn Backing> = disk.clone();
+        let container = common::open(&attached).unwrap();
+        let expected = values(&container);
+        disk.set_file_hook(Some(Arc::new(move |op| match op {
+            FileOp::ReadAt { offset, len, .. }
+                if (*offset..offset + *len as u64).contains(&((table * PAGE) as u64)) =>
+            {
+                Err(io::Error::from_raw_os_error(5))
+            }
+            _ => Ok(()),
+        })));
+        let file = container.open("a", false).unwrap();
+        // Nothing but a file's content changes, so no table does.
+        for _ in 0..extents() {
+            file.write_at(0, &[1; DATA]).unwrap();
+            file.sync_data().unwrap();
+        }
+        drop((file, container));
+        let container = common::open(&attached).unwrap();
+        assert_eq!(values(&container), expected, "page {table}");
+    }
+}
+
 /// A damaged descriptor is made up for by the rest of its batch, and by an
 /// earlier repetition of its slice of the map. With one of its new pages
 /// damaged as well nobody knows which page that was, so the container is

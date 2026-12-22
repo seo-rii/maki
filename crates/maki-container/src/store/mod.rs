@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
-use maki_backing::{BackingFile, PageCipher};
+use maki_backing::{is_unreadable, BackingFile, PageCipher};
 
 use crate::page::{self, Data, Label, DATA, PAGE};
 use crate::plan::BATCH_PAGES;
@@ -35,7 +35,22 @@ pub(crate) trait Store: Send + Sync {
     /// holds either its old state or the new one, and the caller must
     /// include the pages, or newer ones, in its next commit. Callers do not
     /// commit concurrently.
-    fn commit(&self, pages: &Arc<Pages>) -> io::Result<()>;
+    fn commit(&self, pages: &Arc<Pages>) -> Result<(), Failed>;
+}
+
+/// Why a commit was not made.
+#[derive(Debug)]
+pub(crate) enum Failed {
+    Io(io::Error),
+    /// The disk lost the content of these tables of the container, which it
+    /// needs to go on. The caller has them, and commits again with them.
+    Needs(Vec<u64>),
+}
+
+impl From<io::Error> for Failed {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
 }
 
 /// `Err` of damage as `None`; a failed read stays an error.
@@ -45,6 +60,27 @@ fn undamaged<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Read the physical pages from `first` on, for a caller that has another
+/// copy or can do without: one that the disk cannot read is damaged like any
+/// other. It comes out as zeros, which do not authenticate.
+pub(crate) fn read_spare(file: &dyn BackingFile, first: u64, frames: &mut [u8]) -> io::Result<()> {
+    match file.read_at(first * PAGE as u64, frames) {
+        Err(error) if is_unreadable(&error) => {}
+        result => return result,
+    }
+    // One bad sector fails the whole read.
+    for (position, frame) in (first..).zip(frames.as_chunks_mut::<PAGE>().0) {
+        match file.read_at(position * PAGE as u64, frame) {
+            Err(error) if is_unreadable(&error) => {
+                tracing::error!(position, "the disk cannot read a container page: {error}");
+                frame.fill(0);
+            }
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 /// Writes sealed pages at rising positions, adjacent ones in one call.
