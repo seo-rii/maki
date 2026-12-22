@@ -663,6 +663,8 @@ The scheduled `nightly-gates` job runs:
 | `trim_power_loss_gate_full` | 400 seeds of writes and unit-aligned trims on a discard (v3) volume → power loss or restart → oracle, half of them with sync failures, with the same turns between journal segments and the same assertions. Measured (4,000 workloads): 7,253 rolls, 910 power losses and 379 restarts with more than three unsynced records, the longest 49 |
 | `ab_torn_reuse_gate_full` | Chains of A/B stores cut at the record's sync, 2,000 to 4,000 seeds per record and torn-write unit (maps of five sectors, one page and 9000 bytes, checkpoint state, the durable proof through `advance`), and 1,000 to 2,000 seeds of mixed disturbances on the proof and the page-sized maps |
 | `rollback_power_loss_gate_full` | Rollback-protected backing in the crash model: a volume workload (writes with and without FUA, FLUSH, checkpoints, discards and the checkpoints that reclaim them) cut before each of its 1,894 backing operations of the backing and the witness machine, each cut ended as a restart, as a power loss losing everything volatile and as one keeping a random subset with torn writes → open against the witness, recovery and the reference model; the default suite runs every fifth cut in one of the three ways (`review_rollback_power_loss.rs`) |
+| `container_power_loss_gate_full` | A [container](access-pattern-protection.md) alone in the crash model: random changes of its namespace cut before each disk operation, each cut ended as a restart, as a power loss losing everything unsynced and as torn ones → the reopened container holds exactly one of the states since the last successful sync (`container_crash.rs`) |
+| `container_volume_power_loss_gate_full` | A discard volume in a container: a scripted workload of writes, discards, FLUSHes and checkpoints cut before each of its 506 disk operations in the same three ways → attach, recovery and the reference model, then one more FUA write that a power loss must keep (`container_volume_power_loss.rs`) |
 | `phase_r5_rollback_write_cost_gate_full` | Rollback-protected backing: the median 64 KiB write with 128 MiB committed costs at most four times the one with 8 MiB committed, timed in the same run, with loose absolute bounds on the write and the fill (Linux, witness on a second filesystem) |
 
 The gates above run in release builds, which leave the core sanitizers out
@@ -1040,6 +1042,11 @@ target; seeded unit and property tests are all that run them:
   failed connect (`classify_connect`).
 - `wait_nbd_ready`'s read of `/sys/block/nbdN/size` and `nbd_connected`'s
   check for `/sys/block/nbdN/pid`, which use fixed paths.
+
+- The records inside [sealed metadata](configuration.md#sealed-metadata) and
+  a [container](access-pattern-protection.md): they are read only after
+  their tag has authenticated them, so without the key nobody chooses them.
+  The container's root and tables have contradictory-record unit tests.
 
 Root-owned inputs are out of the targets' scope: the helper's trusted
 attach records and its attach configuration are written by root, below

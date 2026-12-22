@@ -1,0 +1,274 @@
+//! A volume inside a container keeps the durability contract: the engine's
+//! barriers become container commits, and what a FLUSH or FUA acknowledged
+//! survives a process death or a power loss before any operation of the
+//! disk, as on a plain directory.
+//!
+//! The counterpart of maki-core's `review_rollback_power_loss.rs`.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{image, machine, open, process};
+use maki_backing::{Backing, MemBacking};
+use maki_container::ContainerBacking;
+use maki_core::volume::{Volume, VolumeOptions};
+use maki_format::geometry::Geometry;
+use maki_format::init;
+use maki_format::superblock::Superblock;
+use maki_test_support::crash_backing::sweep;
+use maki_test_support::{CrashableBacking, ReferenceBlockModel};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use uuid::Uuid;
+
+const UNIT: u32 = 512;
+const UNITS: u64 = 16;
+const CIPHERTEXT: usize = UNIT as usize + 8;
+
+/// A container that holds a new discard-enabled volume, as a file image.
+fn base() -> Vec<u8> {
+    let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
+    let superblock = Superblock {
+        generation: 0,
+        volume_uuid: Uuid::from_u128(0x7011_bac4),
+        provider_type: "fake".into(),
+        crypto_compatibility_id: "test-profile-v1".into(),
+        key_identity: "k".into(),
+        geometry: Geometry::compute(512, UNIT, 512, UNIT + 8, UNITS * UNIT as u64, 4096).unwrap(),
+        format_version: 1,
+        created_unix: 0,
+    };
+    ContainerBacking::create(
+        &disk,
+        &common::KEYS,
+        common::shape(24),
+        common::ID,
+        |inner| init::create_volume_with_discard(&*inner, superblock),
+    )
+    .unwrap();
+    image(&*disk)
+}
+
+fn attach(machine: &CrashableBacking) -> Result<Volume, String> {
+    let container = open(&process(machine)).map_err(|error| format!("open: {error}"))?;
+    let options = VolumeOptions {
+        journal_segment_size: 4096,
+    };
+    Volume::recover(Arc::new(container), options).map_err(|error| format!("recover: {error}"))
+}
+
+/// Ciphertext unique to (unit, stamp), never all zeros.
+fn ciphertext(unit: u64, stamp: u32) -> Vec<u8> {
+    let mut data = vec![0x5a; CIPHERTEXT];
+    data[..8].copy_from_slice(&unit.to_le_bytes());
+    data[8..12].copy_from_slice(&stamp.to_le_bytes());
+    data
+}
+
+fn zeros() -> Vec<u8> {
+    vec![0; CIPHERTEXT]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// Write the unit's ciphertext for the stamp, with FUA or not.
+    Write(u64, u32, bool),
+    /// Discard the unit, with FUA or not.
+    Discard(u64, bool),
+    Flush,
+    Checkpoint,
+}
+
+/// Run `step` on `volume` and record its outcome in `model`. Returns the
+/// step's result as text, for a failure's history.
+fn run(volume: &mut Volume, model: &mut ReferenceBlockModel, step: Step) -> String {
+    let (result, unit, value, fua) = match step {
+        Step::Write(unit, stamp, fua) => {
+            let data = ciphertext(unit, stamp);
+            (volume.write_ct(unit, &data, fua).map(drop), unit, data, fua)
+        }
+        Step::Discard(unit, fua) => (volume.discard_ct(unit, fua).map(drop), unit, zeros(), fua),
+        Step::Flush => {
+            let result = volume.flush();
+            if result.is_ok() {
+                model.flush();
+            }
+            return format!("{step:?} -> {result:?}");
+        }
+        Step::Checkpoint => return format!("{step:?} -> {:?}", volume.checkpoint().map(drop)),
+    };
+    match &result {
+        Ok(()) if fua => model.write_fua(unit, &value),
+        Ok(()) => model.write(unit, &value),
+        Err(_) => model.write_failed(unit, &value),
+    }
+    format!("{step:?} -> {result:?}")
+}
+
+/// After the end of a process or a power loss: the container attaches, the
+/// volume recovers with its checkpoint no further than its durable journal,
+/// and every unit holds what `model` allows. Returns the recovered volume.
+fn verify(machine: &CrashableBacking, model: &mut ReferenceBlockModel, context: &str) -> Volume {
+    let volume = attach(machine).unwrap_or_else(|error| panic!("{context}: {error}"));
+    assert!(
+        volume.checkpoint_sequence() <= volume.journal_durable_sequence(),
+        "{context}: checkpoint ran ahead of durability"
+    );
+    model.crash();
+    for unit in 0..UNITS {
+        let actual = match volume.read_ct(unit) {
+            Ok(Some((_, bytes))) => bytes,
+            Ok(None) => zeros(),
+            Err(error) => panic!("{context}: unit {unit}: {error}"),
+        };
+        if let Err(violation) = model.crash_adopt(unit, &actual) {
+            panic!("{context}: {violation}");
+        }
+    }
+    volume
+}
+
+const WORKLOAD: &[Step] = &[
+    Step::Write(0, 1, true),
+    Step::Write(1, 2, false),
+    Step::Write(9, 3, false),
+    Step::Flush,
+    Step::Checkpoint,
+    Step::Write(1, 4, false),
+    Step::Discard(0, false),
+    Step::Discard(9, true),
+    Step::Checkpoint,
+    Step::Write(3, 5, true),
+    Step::Write(0, 6, false),
+    Step::Flush,
+    Step::Checkpoint,
+    Step::Write(10, 7, false),
+];
+
+fn end(machine: &CrashableBacking, how: Option<u64>) {
+    if let Some(seed) = how {
+        sweep::power_loss(&[machine], seed);
+    }
+}
+
+/// How many disk operations the workload performs.
+fn operations(base: &[u8]) -> usize {
+    let machine = machine(base);
+    let mut volume = attach(&machine).unwrap();
+    let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
+    let operations = sweep::count_operations(&[&machine], || {
+        for step in WORKLOAD {
+            let result = run(&mut volume, &mut model, *step);
+            assert!(result.ends_with("Ok(())"), "undisturbed: {result}");
+        }
+    });
+    drop(volume);
+    verify(&machine, &mut model, "undisturbed");
+    operations
+}
+
+/// Run the workload cut before disk operation `cut`, end it as `how` says,
+/// and hold the volume to the model, then to one more FUA write that a
+/// power loss must keep.
+fn cut_workload(base: &[u8], cut: usize, how: Option<u64>) {
+    let machine = machine(base);
+    let mut volume = attach(&machine).unwrap();
+    let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
+    sweep::fail_operations(&[&machine], move |index| index >= cut, sweep::no_space);
+    let history: Vec<String> = WORKLOAD
+        .iter()
+        .map(|step| run(&mut volume, &mut model, *step))
+        .collect();
+    drop(volume);
+    sweep::heal(&[&machine]);
+    end(&machine, how);
+    let context = format!(
+        "cut before operation {cut}, {how:?}:\n  {}",
+        history.join("\n  ")
+    );
+    let mut volume = verify(&machine, &mut model, &context);
+    let result = run(&mut volume, &mut model, Step::Write(2, 8, true));
+    assert!(result.ends_with("Ok(())"), "{context}\n  then {result}");
+    drop(volume);
+    end(&machine, Some(0));
+    verify(&machine, &mut model, &format!("{context}\n  then {result}"));
+}
+
+fn sweep_cuts(every: usize, turns: usize) {
+    let base = base();
+    let count = operations(&base);
+    // Measured: 506 operations.
+    assert!(count > 300, "{count} operations");
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let base = &base;
+            scope.spawn(move || {
+                for cut in (thread * every..=count).step_by(4 * every) {
+                    for turn in 0..turns {
+                        let turn = turn + cut / every;
+                        let how = [None, Some(0), Some(cut as u64 + 1)][turn % 3];
+                        cut_workload(base, cut, how);
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged() {
+    sweep_cuts(5, 1);
+}
+
+#[test]
+#[ignore = "release gate: every cut of a volume workload in a container, in every way"]
+fn container_volume_power_loss_gate_full() {
+    sweep_cuts(1, 3);
+}
+
+#[test]
+fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged() {
+    let base = base();
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let base = &base;
+            scope.spawn(move || {
+                for seed in (thread..12).step_by(4) {
+                    cycles(base, seed);
+                }
+            });
+        }
+    });
+}
+
+fn cycles(base: &[u8], seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let machine = machine(base);
+    let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
+    let mut volume = attach(&machine).unwrap();
+    let mut history = Vec::new();
+    let mut stamp = 0;
+    for cycle in 0..6 {
+        for _ in 0..rng.random_range(6..24) {
+            let unit = rng.random_range(0..UNITS);
+            let fua = rng.random_bool(0.25);
+            stamp += 1;
+            let step = match rng.random_range(0..100) {
+                0..=49 => Step::Write(unit, stamp, fua),
+                50..=69 => Step::Discard(unit, fua),
+                70..=84 => Step::Flush,
+                _ => Step::Checkpoint,
+            };
+            let result = run(&mut volume, &mut model, step);
+            assert!(result.ends_with("Ok(())"), "seed {seed}: {result}");
+            history.push(result);
+        }
+        drop(volume);
+        let how = rng.random_bool(0.7).then(|| rng.random());
+        end(&machine, how);
+        history.push(format!("end {how:?}"));
+        let context = format!("seed {seed} cycle {cycle}:\n  {}", history.join("\n  "));
+        volume = verify(&machine, &mut model, &context);
+    }
+}

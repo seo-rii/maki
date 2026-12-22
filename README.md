@@ -21,7 +21,9 @@ use local AES-256-GCM-SIV or a remote HTTP, WebSocket or gRPC crypto service.
 - With a trusted encryption provider, filesystem and database contents reach
   the backing as ciphertext. New `maki volume setup` volumes also encrypt
   [volume metadata](docs/configuration.md#sealed-metadata). File sizes, holes
-  and [access patterns](docs/storage-threat-model.md) remain observable.
+  and [access patterns](docs/storage-threat-model.md) remain observable; an
+  optional [fixed-size container](docs/access-pattern-protection.md) hides the
+  volume's structure and use from a single look at the disk.
   Maki zeroizes owned key and plaintext buffers. Page locking and library-owned copies
   have documented [memory limits](docs/transport-memory.md).
 - Every acknowledged FLUSH and FUA survives a crash: journal, mirrored

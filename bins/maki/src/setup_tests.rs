@@ -36,6 +36,7 @@ fn request<'a>(volume: &'a str, size: &'a str) -> Request<'a> {
         size,
         backing_root: None,
         discard: false,
+        container: None,
     }
 }
 
@@ -143,7 +144,7 @@ fn a_key_needs_a_local_provider_length_and_an_existing_directory() {
 /// gave by hand, which the daemon's own loader accepts for a new volume.
 #[test]
 fn the_configuration_is_the_documented_local_key_profile() {
-    let text = volume_configuration("demo", "8GiB", "/var/lib/maki/demo").unwrap();
+    let text = volume_configuration("demo", "8GiB", "/var/lib/maki/demo", None).unwrap();
     let config = maki_format::config::parse_config(&text).unwrap();
     config.validate_document().unwrap();
     assert_eq!(config.volume.name, "demo");
@@ -179,7 +180,7 @@ fn the_configuration_is_the_documented_local_key_profile() {
 /// writes for the volume they set up.
 #[test]
 fn the_quick_starts_show_the_configuration_setup_writes() {
-    let written = volume_configuration("demo", "8GiB", "/var/lib/maki/demo").unwrap();
+    let written = volume_configuration("demo", "8GiB", "/var/lib/maki/demo", None).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for document in [
         "docs/getting-started/quickstart.md",
@@ -220,17 +221,17 @@ fn the_quick_starts_show_the_configuration_setup_writes() {
 #[test]
 fn a_name_or_size_that_gives_no_volume_is_refused() {
     for name in ["", "-demo", "a/b", "a b", "dé", "a\"b", &"x".repeat(65)] {
-        let error = volume_configuration(name, "8GiB", "/var/lib/maki/x").unwrap_err();
+        let error = volume_configuration(name, "8GiB", "/var/lib/maki/x", None).unwrap_err();
         assert!(error.contains("volume name"), "{name:?}: {error}");
     }
     for size in ["", "8GB", "eight", "-1", "8 gigs"] {
-        let error = volume_configuration("demo", size, "/var/lib/maki/demo").unwrap_err();
+        let error = volume_configuration("demo", size, "/var/lib/maki/demo", None).unwrap_err();
         assert!(error.starts_with("--size"), "{size:?}: {error}");
     }
-    let error = volume_configuration("demo", "8GiB", "/var/lib/ma\nki").unwrap_err();
+    let error = volume_configuration("demo", "8GiB", "/var/lib/ma\nki", None).unwrap_err();
     assert!(error.contains("--backing-root"), "{error}");
     // A path is written as a TOML string whatever it holds.
-    let text = volume_configuration("demo", "8GiB", "/srv/a \"quoted\" \\ root").unwrap();
+    let text = volume_configuration("demo", "8GiB", "/srv/a \"quoted\" \\ root", None).unwrap();
     let config = maki_format::config::parse_config(&text).unwrap();
     assert_eq!(config.backing.root, "/srv/a \"quoted\" \\ root");
 }
@@ -307,6 +308,27 @@ fn host_with_leftover(which: &str) -> Host {
     };
     std::fs::write(path, b"left by something else").unwrap();
     host
+}
+
+/// `--container` adds the section that keeps the volume in one file, and
+/// leaves out the free-space reserves, which mean nothing inside one.
+#[test]
+fn a_container_is_set_up_on_request() {
+    let plain = volume_configuration("demo", "8GiB", "/srv/demo", None).unwrap();
+    let text = volume_configuration("demo", "8GiB", "/srv/demo", Some("fixed")).unwrap();
+    let config = maki_format::config::parse_config(&text).unwrap();
+    config.validate_document().unwrap();
+    assert_eq!(
+        config.backing.container.unwrap().layout,
+        ContainerLayout::Fixed
+    );
+    assert!(!plain.contains("container"));
+    assert!(plain.contains("journal_emergency_reserve_bytes") && !text.contains("reserve"));
+    let error = volume_configuration("demo", "8GiB", "/srv/demo", Some("scattered")).unwrap_err();
+    assert_eq!(
+        error,
+        "--container \"scattered\" is not a container layout; choose one of: fixed"
+    );
 }
 
 /// A backing root prepared beforehand, such as the mountpoint of a disk for

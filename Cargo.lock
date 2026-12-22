@@ -924,9 +924,27 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "maki-backing",
+ "maki-container",
  "maki-core",
  "maki-format",
  "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "maki-container"
+version = "0.1.0"
+dependencies = [
+ "maki-backing",
+ "maki-core",
+ "maki-crypto",
+ "maki-crypto-local",
+ "maki-format",
+ "maki-test-support",
+ "parking_lot",
+ "rand 0.9.5",
+ "tempfile",
+ "tracing",
  "uuid",
 ]
 
@@ -1141,6 +1159,7 @@ dependencies = [
  "futures-util",
  "libc",
  "maki-backing",
+ "maki-container",
  "maki-control",
  "maki-core",
  "maki-crypto",

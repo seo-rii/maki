@@ -26,7 +26,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage:
-  maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]
+  maki volume setup <name> --size <size> [--backing-root <dir>] [--discard] [--container <layout>]
     as root: a new local-key volume in one step (key, configuration, backing
     directory, create); then `maki-attach provision --volume <name>`
   maki key generate <key-file> [--bytes 32|64]  create a local-provider key file; never replaces one
@@ -581,19 +581,22 @@ fn key_generate(path: &Path, options: &[&str]) -> ExitCode {
     }
 }
 
-/// `maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]`.
+/// `maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]
+/// [--container <layout>]`.
 fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
     let Some(name) = name.to_str() else {
         return misuse("the volume name must be valid UTF-8".into());
     };
     let mut size = None;
     let mut backing_root = None;
+    let mut container = None;
     let mut discard = false;
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let slot = match *option {
             "--size" => &mut size,
             "--backing-root" => &mut backing_root,
+            "--container" => &mut container,
             "--discard" if !discard => {
                 discard = true;
                 continue;
@@ -626,9 +629,12 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
             size,
             backing_root,
             discard,
+            container,
         };
         // What cannot be a volume is misuse, whoever runs the command.
-        if let Err(error) = setup::volume_configuration(name, size, backing_root.unwrap_or("/")) {
+        if let Err(error) =
+            setup::volume_configuration(name, size, backing_root.unwrap_or("/"), container)
+        {
             return misuse(error);
         }
         let created =
@@ -663,7 +669,7 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
     }
     #[cfg(not(unix))]
     {
-        let _ = (name, size, backing_root, discard);
+        let _ = (name, size, backing_root, discard, container);
         diagnostic!("volume setup requires Linux");
         ExitCode::from(3)
     }
@@ -1205,9 +1211,14 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, S
     Ok(reported)
 }
 
+type BackingOpener =
+    fn(
+        &maki_format::config::VolumeConfig,
+    ) -> Result<std::sync::Arc<dyn maki_backing::Backing>, maki_nbdkit::daemon::DaemonError>;
+
 fn existing_backing(
     cfg: &maki_format::config::VolumeConfig,
-    require_witness: bool,
+    open: BackingOpener,
 ) -> Result<std::sync::Arc<dyn maki_backing::Backing>, String> {
     // An existing directory only: opening it read-only creates nothing.
     maki_backing::configured::BACKING_ROOT
@@ -1218,12 +1229,7 @@ fn existing_backing(
     // remote-protected backing: opening one to write claims a writer at the
     // authority and forks a namespace, which a diagnostic command must never
     // do, even if it fails or is killed before it could release that session.
-    if require_witness {
-        maki_nbdkit::daemon::build_witnessed_backing_to_read(cfg)
-    } else {
-        maki_nbdkit::daemon::build_backing_to_read(cfg)
-    }
-    .map_err(|error| error.to_string())
+    open(cfg).map_err(|error| error.to_string())
 }
 
 /// A command reading a volume whose backing it has opened, and the log
@@ -1308,7 +1314,7 @@ impl Reading {
 
 fn inspect(config: &std::path::Path) -> Result<(), String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg, false)?;
+    let backing = existing_backing(&cfg, maki_nbdkit::daemon::build_backing_to_inspect)?;
     let mut reading = Reading::start(&cfg);
     let envelope = maki_format::superblock::load_volume_superblock(backing.as_ref())
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
@@ -1342,6 +1348,22 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         sb.generation,
         envelope.metadata_envelope,
     );
+    let container = maki_nbdkit::daemon::container_shape(&cfg).map_err(|e| e.to_string())?;
+    if let (Some(shape), Some(section)) = (&container, &cfg.backing.container) {
+        text += &format!(
+            "metadata encryption: AES-256-GCM-SIV (container)\n\
+             container layout:          {}\n\
+             container file bytes:      {}\n\
+             container usable bytes:    {}\n\
+             container write buffer:    {}\n\
+             container memory bound:    {}\n",
+            section.layout.as_str(),
+            shape.total_bytes(),
+            shape.capacity_bytes(),
+            section.write_buffer_bytes.0,
+            shape.memory_bound(),
+        );
+    }
     let capacity = if backing.metadata_cipher().is_some() {
         text.push_str("metadata encryption: AES-256-GCM-SIV\n");
         sb.geometry.sealed_capacity_plan(envelope.metadata_envelope)
@@ -1412,7 +1434,12 @@ fn creation_time(unix_seconds: u64) -> String {
 
 fn check(config: &Path, deep: bool, require_witness: bool) -> Result<bool, String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg, require_witness)?;
+    let open: BackingOpener = if require_witness {
+        maki_nbdkit::daemon::build_witnessed_backing_to_read
+    } else {
+        maki_nbdkit::daemon::build_backing_to_read
+    };
+    let backing = existing_backing(&cfg, open)?;
     let mut reading = Reading::start(&cfg);
     let mut report = if deep {
         maki_core::check::deep_check(backing.clone(), cfg.backing.journal_segment_size.0)

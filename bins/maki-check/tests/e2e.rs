@@ -187,3 +187,21 @@ fn encrypted_metadata_needs_the_volume_configuration() {
         }
     }
 }
+
+/// So must a container, finished or not, which looks like an empty root.
+#[test]
+fn a_container_needs_the_volume_configuration() {
+    for name in ["container", "container.next"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), b"").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_maki-check"))
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("holds a container"), "{error}");
+        assert!(error.contains("maki check <config.toml>"), "{error}");
+        assert!(output.stdout.is_empty());
+    }
+}

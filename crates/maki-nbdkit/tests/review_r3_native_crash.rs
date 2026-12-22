@@ -137,11 +137,39 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_backing(|_| String::new())
+    }
+
+    /// The volume in a container; its key is in the fixture's directory.
+    fn contained() -> Self {
+        Self::with_backing(|directory| {
+            use std::os::unix::fs::OpenOptionsExt;
+            let key = directory.join("metadata.key");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&key)
+                .unwrap();
+            file.write_all(&[0x54; 32]).unwrap();
+            format!(
+                "journal_segment_size = \"256KiB\"\n\
+                 journal_max_bytes = \"2MiB\"\n\
+                 metadata_key = {{ source = \"file\", name = {key:?} }}\n\
+                 [backing.container]\n\
+                 layout = \"fixed\"\n\
+                 write_buffer_bytes = \"1MiB\"\n"
+            )
+        })
+    }
+
+    fn with_backing(backing: impl FnOnce(&Path) -> String) -> Self {
         let directory = short_dir::tempdir().unwrap();
         let root = directory.path().join("volume");
         let config = directory.path().join("config.toml");
         let socket = directory.path().join("nbd.sock");
         let control = directory.path().join("control.sock");
+        let backing = backing(directory.path());
         let raw = format!(
             r#"
 config_schema_version = 1
@@ -157,6 +185,7 @@ supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4104
 [backing]
 root = {root:?}
+{backing}
 [control]
 socket = {control:?}
 "#
@@ -422,11 +451,11 @@ fn cycles() -> usize {
     cycles
 }
 
-fn repeated_crash(barrier: &str) {
+fn repeated_crash(barrier: &str, fixture: impl FnOnce() -> Fixture, observe: impl Fn(&Fixture)) {
     if !prerequisites() {
         return;
     }
-    let fixture = Fixture::new();
+    let fixture = fixture();
     let mut server = Server::start(&fixture);
     server.ready();
     let marker = fixture.directory.path().join("unused-marker");
@@ -434,6 +463,7 @@ fn repeated_crash(barrier: &str) {
         fixture.client("write", cycle, barrier, &marker).success();
         assert_eq!(fixture.acknowledged_count(), (cycle + 1) * 4);
         server.process.crash();
+        observe(&fixture);
         server = Server::start(&fixture);
         server.ready();
         fixture.client("verify", cycle, barrier, &marker).success();
@@ -443,12 +473,37 @@ fn repeated_crash(barrier: &str) {
 
 #[test]
 fn acknowledged_flush_survives_repeated_sigkill_restart() {
-    repeated_crash("flush");
+    repeated_crash("flush", Fixture::new, |_| ());
 }
 
 #[test]
 fn acknowledged_fua_survives_repeated_sigkill_restart() {
-    repeated_crash("fua");
+    repeated_crash("fua", Fixture::new, |_| ());
+}
+
+/// The same for a volume in a container, whose directory shows nothing of
+/// what was written, whenever the daemon was killed.
+#[test]
+fn a_container_keeps_acknowledged_writes_across_repeated_sigkill_restart() {
+    for barrier in ["flush", "fua"] {
+        let size = std::cell::Cell::new(None);
+        repeated_crash(barrier, Fixture::contained, |fixture| {
+            use std::os::unix::fs::MetadataExt;
+            let mut names: Vec<_> = std::fs::read_dir(&fixture.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["container", "container.lock"]);
+            let container = std::fs::metadata(fixture.root.join("container")).unwrap();
+            assert_eq!(
+                size.replace(Some(container.len()))
+                    .unwrap_or(container.len()),
+                container.len()
+            );
+            assert!(container.blocks() * 512 >= container.len(), "sparse");
+        });
+    }
 }
 
 fn wait_file(path: &Path, process: &mut Process) {

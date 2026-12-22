@@ -1245,6 +1245,27 @@ whole-copy authentication buffers and additional reads when persisting
 metadata. File names, lengths, sparse allocation and I/O activity remain
 [observable](storage-threat-model.md).
 
+## Container
+
+`[backing.container]` keeps a new volume, journal and metadata included, in
+one encrypted file of a fixed size, so that the backing directory shows
+neither the volume's structure nor how much of it is in use. It needs
+`backing.metadata_key`, whose secret then protects the container's pages
+instead of single metadata files, and is refused together with
+`rollback_protection`. `maki volume setup --container fixed` writes the
+section. [What it hides from whom, its costs and its
+limits](access-pattern-protection.md) come first: the `fixed` layout is no
+protection against someone who compares several copies of the disk or watches
+its I/O.
+
+Attach and the offline commands refuse a container without the section, the
+section without a container, and a `layout`, `size` or `write_buffer_bytes`
+other than the container's. The container holds the volume and its journal at
+their largest, so `checkpoint_reserve_bytes` and
+`journal_emergency_reserve_bytes` have no effect in it. A `journal_max_bytes`
+raised, or a `journal_segment_size` lowered, beyond what the container was
+made for is refused too.
+
 ## Backing directory identity
 
 On Linux, `backing.root` and its ancestors must be real directories; symlink
@@ -2026,14 +2047,23 @@ None of the other limits may be `0`.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `root` | path | required | Absolute ([backing directory identity](#backing-directory-identity)) |
-| `metadata_key` | credential | unset | Selects [sealed metadata](#sealed-metadata) on a new directory volume |
+| `metadata_key` | credential | unset | Selects [sealed metadata](#sealed-metadata) on a new directory volume, or protects the [container](#container) |
 | `offline_metadata_key` | file credential | unset | Offline source of the same secret, requires `metadata_key` |
 | `rollback_protection` | table | unset | New volumes only ([rollback-protected backing](rollback-protection.md)) |
+| `container` | table | unset | New volumes only ([container](#container)); requires `metadata_key` |
 | `slot_alignment` | integer | `512` | A power of two of at least 512. Fixed at creation |
 | `journal_segment_size` | byte size | `"256MiB"` | 4096 bytes to 1 GiB ([journal bounds](#journal-bounds)) |
 | `journal_max_bytes` | byte size | `"4GiB"` | At least twice `journal_segment_size` |
 | `checkpoint_reserve_bytes` | byte size | `"4GiB"` | Free-space headroom write admission keeps; the worker checkpoints early below it |
 | `journal_emergency_reserve_bytes` | byte size | `"1GiB"` | `0` turns write admission's free-space check off |
+
+### `[backing.container]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `layout` | string | required | `fixed` ([what it hides](access-pattern-protection.md#what-each-observer-learns)). Fixed at creation |
+| `size` | byte size | unset | A size class: 4, 5, 6 or 7 times a power of two, at least `"1MiB"`. Unset takes the smallest that holds the volume and its journal. Fixed at creation |
+| `write_buffer_bytes` | byte size | `"8MiB"` | Written data held in memory until a sync commits it, `"1MiB"` to `"1GiB"`. Twice this much memory and log space is used. Fixed at creation |
 
 ### `[backing.rollback_protection]`
 

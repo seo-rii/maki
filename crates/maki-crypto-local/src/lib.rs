@@ -11,6 +11,7 @@
 // write fails (a closed pipe, a full disk). Tests may print.
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+pub mod container;
 pub mod gcm_siv;
 pub mod keysource;
 pub mod metadata;

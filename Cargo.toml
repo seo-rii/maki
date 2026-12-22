@@ -10,6 +10,7 @@ members = [
     "crates/maki-crypto-websocket",
     "crates/maki-crypto-grpc",
     "crates/maki-backing",
+    "crates/maki-container",
     "crates/maki-witness",
     "crates/maki-cache",
     "crates/maki-nbdkit",
@@ -41,6 +42,7 @@ maki-crypto-http = { path = "crates/maki-crypto-http" }
 maki-crypto-websocket = { path = "crates/maki-crypto-websocket" }
 maki-crypto-grpc = { path = "crates/maki-crypto-grpc" }
 maki-backing = { path = "crates/maki-backing" }
+maki-container = { path = "crates/maki-container" }
 maki-witness = { path = "crates/maki-witness" }
 maki-cache = { path = "crates/maki-cache" }
 maki-nbdkit = { path = "crates/maki-nbdkit" }

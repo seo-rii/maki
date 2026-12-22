@@ -59,6 +59,9 @@ pub fn parse_and_validate(raw: &str) -> Result<VolumeConfig, ConfigError> {
         ));
     }
     check_provider_compiled(&config)?;
+    if let Some(section) = &config.backing.container {
+        crate::container::shape(&config, section)?;
+    }
     Ok(config)
 }
 
@@ -237,6 +240,10 @@ fn unlock_directory(
     backing: Arc<dyn Backing>,
     offline: bool,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
+    if let Some(section) = &config.backing.container {
+        let key = load_metadata_key(config, offline)?;
+        return crate::container::open(config, section, backing, &key);
+    }
     let sealed = has_sealed_superblock(backing.as_ref())?;
     match (sealed, config.backing.metadata_key.is_some()) {
         (false, false) => return Ok(backing),
@@ -285,7 +292,37 @@ fn directory_backing(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
     }
-    Ok(Arc::new(FileBacking::new(root)?))
+    let backing = FileBacking::new(root)?;
+    refuse_unconfigured_container(config, &backing)?;
+    Ok(Arc::new(backing))
+}
+
+/// How the container of an existing volume is divided, for `maki volume
+/// inspect`; `None` for a volume that is not in one.
+pub fn container_shape(
+    config: &VolumeConfig,
+) -> Result<Option<maki_container::Shape>, DaemonError> {
+    if config.backing.container.is_none() {
+        return Ok(None);
+    }
+    let disk = FileBacking::read_only(Path::new(&config.backing.root))?;
+    let keys =
+        maki_crypto_local::container::LocalContainerKeys::new(&load_metadata_key(config, true)?)?;
+    Ok(Some(maki_container::stored_shape(&disk, &keys)?))
+}
+
+/// As a protected root: a container is never taken for an empty or a
+/// damaged plain root because its configuration stanza went missing.
+fn refuse_unconfigured_container(
+    config: &VolumeConfig,
+    backing: &dyn Backing,
+) -> Result<(), DaemonError> {
+    if config.backing.container.is_none() && maki_container::is_container(backing)? {
+        return Err(DaemonError::Refused(
+            "this volume is in a container and requires [backing.container]".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A local creation that stopped after its witness anchor left a pair that
@@ -427,6 +464,18 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
     open_backing_for_check(config, false)
 }
 
+/// [`build_backing_to_read`] for `maki volume inspect`, which reports what
+/// is stored and claims nothing about its durability. A container opens
+/// without the writes that finish its last commit: opening it to write
+/// changes pages on every run, which whoever compares copies would see.
+pub fn build_backing_to_inspect(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
+    if config.backing.container.is_none() {
+        return build_backing_to_read(config);
+    }
+    let view = FileBacking::read_only(Path::new(&config.backing.root))?;
+    unlock_directory(config, Arc::new(view), true)
+}
+
 /// Open only a witness-authenticated backing, always read-only. The caller
 /// must confirm freshness once more before reporting its findings, as for
 /// [`build_backing_to_read`].
@@ -504,6 +553,7 @@ fn open_backing_for_check(
             "protected backing requires [backing.rollback_protection]".to_string(),
         ));
     }
+    refuse_unconfigured_container(config, &view)?;
     unlock_directory(config, Arc::new(view), true)
 }
 
@@ -653,6 +703,7 @@ pub fn volume_layout_present(config: &VolumeConfig) -> Result<bool, DaemonError>
             .map_err(|error| maki_backing::configured::BACKING_ROOT.refusal(root, error))
     };
     Ok(present(maki_backing::ROLLBACK_MARKER)?
+        || present(maki_container::CONTAINER)?
         || present(maki_format::layout::SUPERBLOCK_A)?
         || present(maki_format::layout::SUPERBLOCK_B)?)
 }
@@ -1823,13 +1874,19 @@ fn dispatch_config(
 }
 
 pub fn engine_options(config: &VolumeConfig) -> EngineOptions {
+    // A container set aside all the space its volume can need, so nothing
+    // has to be kept free of what other users of a filesystem might take.
+    let reserve = |bytes: u64| match config.backing.container {
+        Some(_) => 0,
+        None => bytes,
+    };
     EngineOptions {
         checkpoint: maki_core::engine::CheckpointPolicy {
             journal_high_watermark_bytes: config.backing.journal_max_bytes.0 / 2,
             journal_max_bytes: config.backing.journal_max_bytes.0,
             max_pending_bytes: config.limits.max_journal_pending_bytes.0,
-            emergency_reserve_bytes: config.backing.journal_emergency_reserve_bytes.0,
-            low_space_checkpoint_bytes: config.backing.checkpoint_reserve_bytes.0,
+            emergency_reserve_bytes: reserve(config.backing.journal_emergency_reserve_bytes.0),
+            low_space_checkpoint_bytes: reserve(config.backing.checkpoint_reserve_bytes.0),
             interval: std::time::Duration::from_secs(30),
         },
         clock: None,
@@ -2369,6 +2426,10 @@ impl VolumeCreationConfig {
             ));
         }
         let sb = new_superblock(config)?;
+        if let Some(section) = &config.backing.container {
+            let disk = directory_backing(config, false)?;
+            return crate::container::create(config, section, &disk, key, sb, discard);
+        }
         let bootstrap = Arc::new(MetadataKey::new(key, None)?);
         let volume = Arc::new(MetadataKey::new(key, Some(sb.volume_uuid))?);
         let backing = SealedBacking::new(
@@ -2545,7 +2606,7 @@ fn initialize_volume(
     initialize_superblock(backing, new_superblock(config)?, discard)
 }
 
-fn initialize_superblock(
+pub(crate) fn initialize_superblock(
     backing: &dyn Backing,
     superblock: Superblock,
     discard: bool,
@@ -2558,7 +2619,7 @@ fn initialize_superblock(
 }
 
 /// The superblock of a new volume for `config`, with a new identity.
-fn new_superblock(config: &VolumeConfig) -> Result<Superblock, DaemonError> {
+pub(crate) fn new_superblock(config: &VolumeConfig) -> Result<Superblock, DaemonError> {
     let geometry = config.geometry()?;
     Ok(Superblock {
         generation: 0,

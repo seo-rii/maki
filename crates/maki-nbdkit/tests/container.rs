@@ -1,0 +1,403 @@
+//! A volume in a container goes through the same daemon, checkpoint,
+//! recovery and offline inspection paths as one in a directory.
+
+use std::fs;
+use std::path::Path;
+
+use maki_nbdkit::daemon::{
+    attach_from_config, build_backing_to_inspect, build_backing_to_read, parse_and_validate,
+    volume_layout_present, VolumeCreationConfig,
+};
+
+const CONTAINER: &str = "[backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"";
+
+fn configuration(dir: &Path, container: &str) -> String {
+    let key = dir.join("data.key");
+    if !key.exists() {
+        fs::write(&key, [0x88; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let key = serde_json::to_string(&key).unwrap();
+    let root = serde_json::to_string(&dir.join("volume")).unwrap();
+    format!(
+        r#"
+config_schema_version = 1
+[volume]
+name = "contained"
+max_virtual_size = "1MiB"
+device_block_size = 512
+crypto_unit_size = 4096
+shard_logical_size = "128KiB"
+[crypto]
+provider = "local-aes-gcm-siv"
+crypto_compatibility_id = "local-profile-v1"
+key = {{ source = "file", name = {key} }}
+[crypto.capabilities]
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4124
+[limits]
+max_plaintext_bytes = "4MiB"
+[nbd]
+maximum_io = "128KiB"
+[backing]
+root = {root}
+metadata_key = {{ source = "file", name = {key} }}
+journal_segment_size = "256KiB"
+journal_max_bytes = "1MiB"
+{container}
+"#
+    )
+}
+
+fn create(raw: &str, discard: bool) {
+    VolumeCreationConfig::parse(raw)
+        .unwrap()
+        .create(discard)
+        .unwrap();
+}
+
+fn names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Detach without a checkpoint; one still running would keep the volume's
+/// lock.
+async fn detach(engine: maki_core::engine::Engine) {
+    engine.stop_checkpoint_worker().await;
+    engine.release_writer().await.unwrap();
+}
+
+/// `Err` of anything as text; the values here have no `Debug`.
+fn refusal<T, E: std::fmt::Display>(result: Result<T, E>) -> String {
+    match result {
+        Ok(_) => panic!("accepted"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
+    for discard in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = configuration(dir.path(), CONTAINER);
+        create(&raw, discard);
+        let config = parse_and_validate(&raw).unwrap();
+        let root = Path::new(&config.backing.root);
+        let file = root.join("container");
+        let len = fs::metadata(&file).unwrap().len();
+        let engine = attach_from_config(&config).await.unwrap();
+        engine.write(0, &[42; 4096], true).await.unwrap();
+        engine.write(8192, &[44; 4096], true).await.unwrap();
+        engine.checkpoint().await.unwrap();
+        engine.write(4096, &[43; 4096], true).await.unwrap();
+        if discard {
+            engine.trim(8192, 4096, true).await.unwrap();
+        }
+        detach(engine).await;
+        // The whole volume, however it was used, is this file.
+        assert_eq!(names(root), ["container", "container.lock"]);
+        assert_eq!(fs::metadata(&file).unwrap().len(), len);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert!(fs::metadata(&file).unwrap().blocks() * 512 >= len);
+        }
+        let engine = attach_from_config(&config).await.unwrap();
+        for (offset, value) in [(0, 42), (4096, 43), (8192, if discard { 0 } else { 44 })] {
+            assert_eq!(
+                engine.read(offset, 4096).await.unwrap(),
+                vec![value; 4096],
+                "discard {discard}, offset {offset}"
+            );
+        }
+    }
+}
+
+/// A volume written from end to end, several times over: the space its
+/// container set aside for the slots and the journal is enough.
+#[tokio::test]
+async fn a_full_volume_and_its_journal_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, true);
+    let config = parse_and_validate(&raw).unwrap();
+    for round in 1..=4u8 {
+        let engine = attach_from_config(&config).await.unwrap();
+        for at in 0..8u64 {
+            let data = vec![round * 16 + at as u8; 128 << 10];
+            engine
+                .write(at * (128 << 10), &data, at % 2 == 0)
+                .await
+                .unwrap();
+        }
+        engine.flush().await.unwrap();
+        detach(engine).await;
+    }
+    let engine = attach_from_config(&config).await.unwrap();
+    for at in 0..8u64 {
+        assert_eq!(
+            engine.read(at * (128 << 10), 4096).await.unwrap(),
+            vec![64 + at as u8; 4096]
+        );
+    }
+}
+
+/// Every attach that writes starts a journal segment, which takes at least a
+/// chunk of the container however short it is. The container's size counts
+/// on attach replaying and deleting the ones an earlier run left.
+#[tokio::test]
+async fn attaches_do_not_accumulate_journal_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, true);
+    let config = parse_and_validate(&raw).unwrap();
+    for round in 0..3u64 {
+        let engine = attach_from_config(&config).await.unwrap();
+        engine.write(round * 512, &[7; 512], true).await.unwrap();
+        detach(engine).await;
+        let journal = build_backing_to_read(&config)
+            .unwrap()
+            .list("journal")
+            .unwrap();
+        let segments = journal.iter().filter(|name| name.starts_with("seg-"));
+        assert_eq!(segments.count(), 1, "{journal:?}");
+    }
+}
+
+/// Neither discard support nor anything else but the volume's capacity and
+/// journal decides the container's size.
+#[test]
+fn the_containers_size_does_not_show_what_the_volume_supports() {
+    let size = |discard, change: (&str, &str)| {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = configuration(dir.path(), CONTAINER).replace(change.0, change.1);
+        create(&raw, discard);
+        fs::metadata(dir.path().join("volume/container"))
+            .unwrap()
+            .len()
+    };
+    let plain = size(false, ("", ""));
+    assert_eq!(size(true, ("", "")), plain);
+    // Another block size and a little less capacity, in the same class.
+    assert_eq!(
+        size(
+            false,
+            ("device_block_size = 512", "device_block_size = 4096")
+        ),
+        plain
+    );
+    assert_eq!(
+        size(
+            false,
+            (
+                "max_virtual_size = \"1MiB\"",
+                "max_virtual_size = \"1020KiB\""
+            )
+        ),
+        plain
+    );
+}
+
+#[tokio::test]
+async fn an_attached_container_is_refused_to_others_and_a_detached_one_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, true);
+    let config = parse_and_validate(&raw).unwrap();
+    assert!(volume_layout_present(&config).unwrap());
+    let engine = attach_from_config(&config).await.unwrap();
+    engine.write(0, &[1; 4096], true).await.unwrap();
+    let second = refusal(attach_from_config(&config).await);
+    assert!(second.contains("VOLUME_ALREADY_ATTACHED"), "{second}");
+    detach(engine).await;
+    let backing = build_backing_to_read(&config).unwrap();
+    let report = maki_format::checker::check_volume(backing.as_ref()).unwrap();
+    assert!(report.ok(), "{}", report.render());
+}
+
+/// An inspection writes nothing, although an attach would have the last
+/// commit to finish here, and it admits others like it. While the volume is
+/// attached its container changes, so it is refused then.
+#[tokio::test]
+async fn an_inspection_leaves_the_container_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let config = parse_and_validate(&raw).unwrap();
+    let engine = attach_from_config(&config).await.unwrap();
+    engine.write(0, &[1; 4096], true).await.unwrap();
+    let error = refusal(build_backing_to_inspect(&config));
+    assert!(error.contains("VOLUME_ALREADY_ATTACHED"), "{error}");
+    detach(engine).await;
+    let file = dir.path().join("volume/container");
+    let before = fs::read(&file).unwrap();
+    let first = build_backing_to_inspect(&config).unwrap();
+    let second = build_backing_to_inspect(&config).unwrap();
+    for backing in [first, second] {
+        assert!(backing.is_read_only());
+        maki_format::superblock::load_volume_superblock(backing.as_ref()).unwrap();
+    }
+    assert!(fs::read(&file).unwrap() == before, "an inspection wrote");
+}
+
+#[tokio::test]
+async fn a_configuration_that_does_not_match_the_container_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let len = fs::metadata(dir.path().join("volume/container"))
+        .unwrap()
+        .len();
+    let size = |size: u64| CONTAINER.replace("layout", &format!("size = \"{size}B\"\nlayout"));
+    attach_from_config(&parse_and_validate(&raw.replace(CONTAINER, &size(len))).unwrap())
+        .await
+        .unwrap();
+    for (from, to, words) in [
+        (CONTAINER, "", "requires [backing.container]"),
+        (
+            CONTAINER,
+            size(2 * len).as_str(),
+            "backing.container.size is",
+        ),
+        (
+            "write_buffer_bytes = \"1MiB\"",
+            "write_buffer_bytes = \"2MiB\"",
+            "backing.container.write_buffer_bytes is 2097152",
+        ),
+        (
+            "journal_max_bytes = \"1MiB\"",
+            "journal_max_bytes = \"64MiB\"",
+            "set backing.journal_max_bytes",
+        ),
+        (
+            "max_virtual_size = \"1MiB\"",
+            "max_virtual_size = \"896KiB\"",
+            "max_virtual_size",
+        ),
+    ] {
+        let config = parse_and_validate(&raw.replace(from, to)).unwrap();
+        let error = refusal(attach_from_config(&config).await);
+        assert!(error.contains(words), "{to}: {error}");
+        assert_eq!(
+            fs::metadata(dir.path().join("volume/container"))
+                .unwrap()
+                .len(),
+            len
+        );
+    }
+    // Another key.
+    fs::remove_file(dir.path().join("data.key")).unwrap();
+    fs::write(dir.path().join("data.key"), [0x89; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(dir.path().join("data.key"), mode).unwrap();
+    }
+    let error = refusal(attach_from_config(&parse_and_validate(&raw).unwrap()).await);
+    assert!(error.contains("check the metadata key"), "{error}");
+}
+
+/// A volume in a directory stays one: nothing converts it, and a container
+/// is never created over it.
+#[tokio::test]
+async fn an_existing_directory_volume_is_never_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = configuration(dir.path(), "");
+    create(&plain, true);
+    let root = dir.path().join("volume");
+    let before = names(&root);
+    let contained = configuration(dir.path(), CONTAINER);
+    let error = refusal(attach_from_config(&parse_and_validate(&contained).unwrap()).await);
+    assert!(error.contains("holds no container"), "{error}");
+    let error = refusal(
+        VolumeCreationConfig::parse(&contained)
+            .unwrap()
+            .create(true),
+    );
+    assert!(error.contains("needs an empty directory"), "{error}");
+    let left = names(&root);
+    assert!(before.iter().all(|name| left.contains(name)));
+    assert!(!left.contains(&"container".to_owned()));
+    attach_from_config(&parse_and_validate(&plain).unwrap())
+        .await
+        .unwrap();
+
+    // And the other way round.
+    let dir = tempfile::tempdir().unwrap();
+    create(&configuration(dir.path(), CONTAINER), true);
+    let error = refusal(
+        VolumeCreationConfig::parse(&configuration(dir.path(), ""))
+            .unwrap()
+            .create(true),
+    );
+    assert!(error.contains("requires [backing.container]"), "{error}");
+    assert_eq!(
+        names(&dir.path().join("volume")),
+        ["container", "container.lock"]
+    );
+}
+
+#[test]
+fn container_settings_are_checked_before_anything_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    let inside = dir.path().join("volume/control.sock");
+    let inside = format!(
+        "[control]\nsocket = {}\n",
+        serde_json::to_string(&inside).unwrap()
+    );
+    let key_line = raw
+        .lines()
+        .find(|line| line.starts_with("metadata_key"))
+        .unwrap();
+    for (from, to, words) in [
+        // A parse error never quotes the configuration.
+        ("layout = \"fixed\"\n", "", "configuration schema"),
+        ("\"fixed\"", "\"scattered\"", "configuration schema"),
+        (
+            key_line,
+            "",
+            "backing.container requires backing.metadata_key",
+        ),
+        ("= \"1MiB\"\n\n", "= \"4KiB\"\n", "write_buffer_bytes 4096"),
+        (
+            "layout",
+            "size = \"3000000B\"\nlayout",
+            "3000000 is not a size class",
+        ),
+        ("layout", "size = \"2MiB\"\nlayout", "too small"),
+        (
+            "[backing]\n",
+            &format!("{inside}[backing]\n"),
+            "control.socket",
+        ),
+    ] {
+        let changed = match from {
+            "= \"1MiB\"\n\n" => raw.replace(
+                "write_buffer_bytes = \"1MiB\"",
+                "write_buffer_bytes = \"4KiB\"",
+            ),
+            _ => raw.replacen(from, to, 1),
+        };
+        let error = refusal(parse_and_validate(&changed));
+        assert!(error.contains(words), "{words}: {error}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let rollback = "[backing.rollback_protection]\nwitness_root = \"/w\"\ncapacity = \"8MiB\"";
+        let changed = raw.replace(CONTAINER, &format!("{CONTAINER}\n{rollback}"));
+        let error = refusal(parse_and_validate(&changed));
+        assert!(error.contains("incompatible outer formats"), "{error}");
+    }
+    assert!(!dir.path().join("volume").exists());
+}

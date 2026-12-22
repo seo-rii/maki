@@ -483,10 +483,12 @@ fn unit_header(
         return Ok(None);
     }
     let mut header = [0u8; SLOT_HEADER_SIZE as usize];
-    shard
-        .data
-        .read_at(offset, &mut header)
-        .map_err(|error| slot_read_error(unit, "slot", error))?;
+    match shard.data.read_at(offset, &mut header) {
+        Ok(()) => {}
+        // Inside the file, so the backing found its bytes damaged.
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(slot_read_error(unit, "slot", error)),
+    }
     Ok(SlotHeader::decode_at(shard.data.as_ref(), offset, &header)
         .ok()
         .filter(|h| h.unit_index == unit))

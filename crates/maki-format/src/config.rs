@@ -837,7 +837,8 @@ impl Default for CircuitBreakerSection {
 #[serde(deny_unknown_fields)]
 pub struct BackingSection {
     pub root: String,
-    /// Supplying this reference selects the sealed outer metadata format.
+    /// Supplying this reference selects the sealed outer metadata format,
+    /// or with `container` protects the container.
     #[serde(default)]
     pub metadata_key: Option<CredentialRef>,
     /// Explicit source of the same secret for offline creation and checks,
@@ -849,6 +850,10 @@ pub struct BackingSection {
     /// opening them with this section present.
     #[serde(default)]
     pub rollback_protection: Option<RollbackProtectionSection>,
+    /// Keep the whole volume in one fixed-size encrypted file. Chosen at
+    /// creation; an existing volume is never converted.
+    #[serde(default)]
+    pub container: Option<ContainerSection>,
     #[serde(default = "d_512")]
     pub slot_alignment: u32,
     #[serde(default = "d_seg")]
@@ -860,6 +865,54 @@ pub struct BackingSection {
     #[serde(default = "d_jres")]
     pub journal_emergency_reserve_bytes: ByteSize,
 }
+
+impl BackingSection {
+    /// Whether the volume's files hold sealed metadata frames. In a
+    /// container the same key seals the container's pages instead.
+    pub fn sealed_metadata(&self) -> bool {
+        self.metadata_key.is_some() && self.container.is_none()
+    }
+}
+
+/// The physical layout of a container: what an observer of the disk learns
+/// from it, and what it costs (`docs/access-pattern-protection.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerLayout {
+    Fixed,
+}
+
+impl ContainerLayout {
+    pub const ALL: [Self; 1] = [Self::Fixed];
+
+    /// The layout as `layout` spells it in the configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerSection {
+    pub layout: ContainerLayout,
+    /// Size of the container file, a size class. Unset = the smallest class
+    /// that holds the volume and its journal at their largest.
+    #[serde(default)]
+    pub size: Option<ByteSize>,
+    /// Memory for written data that no commit has taken yet; part of the
+    /// container's layout and fixed at creation.
+    #[serde(default = "d_container_buffer")]
+    pub write_buffer_bytes: ByteSize,
+}
+
+fn d_container_buffer() -> ByteSize {
+    ByteSize(8 << 20)
+}
+
+/// Bounds of `backing.container.write_buffer_bytes`.
+pub const CONTAINER_BUFFER_BYTES: std::ops::RangeInclusive<u64> = 1 << 20..=1 << 30;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1467,6 +1520,11 @@ impl VolumeConfig {
                 "backing.metadata_key and backing.rollback_protection select incompatible outer formats",
             ));
         }
+        if self.backing.container.is_some() && self.backing.metadata_key.is_none() {
+            return Err(invalid(
+                "backing.container requires backing.metadata_key, which protects the container",
+            ));
+        }
         let mut sources = BTreeMap::new();
         let remote = self.remote_credential_refs();
         let credentials = self.local_credential_refs().chain(remote.iter().copied());
@@ -1741,6 +1799,22 @@ impl VolumeConfig {
             return Err(invalid(format!(
                 "backing.root {root:?} must be an absolute path without NUL"
             )));
+        }
+        if let Some(container) = &self.backing.container {
+            if self.backing.rollback_protection.is_some() {
+                return Err(invalid(
+                    "backing.container and backing.rollback_protection select incompatible outer \
+                     formats",
+                ));
+            }
+            let buffer = container.write_buffer_bytes.0;
+            if !CONTAINER_BUFFER_BYTES.contains(&buffer) {
+                return Err(invalid(format!(
+                    "backing.container.write_buffer_bytes {buffer} must be between {} and {}",
+                    CONTAINER_BUFFER_BYTES.start(),
+                    CONTAINER_BUFFER_BYTES.end()
+                )));
+            }
         }
         if let Some(rollback) = &self.backing.rollback_protection {
             if let Some(remote) = &rollback.remote {
@@ -2227,7 +2301,7 @@ impl VolumeConfig {
         // Progress guarantee: after an inline reclaim only the active segment
         // remains, and the largest single request must still fit under the
         // hard limit, or the journal could refuse writes forever.
-        let record = crate::journal::record_header_size(self.backing.metadata_key.is_some()) as u64
+        let record = crate::journal::record_header_size(self.backing.sealed_metadata()) as u64
             + u64::from(self.crypto.capabilities.max_ciphertext_size);
         let progress_overflow =
             || invalid("journal progress bound exceeds u64 byte accounting range");
@@ -2337,7 +2411,7 @@ fn resolved_config_path(path: &std::path::Path) -> std::path::PathBuf {
 fn file_conflicts_with_backing(
     file: &std::path::Path,
     root: &std::path::Path,
-    rollback: Option<&RollbackProtectionSection>,
+    backing: &BackingSection,
 ) -> bool {
     if root.starts_with(file) {
         return true; // The backing needs this pathname to be a directory.
@@ -2348,7 +2422,10 @@ fn file_conflicts_with_backing(
     let Some(entry) = relative.iter().next().and_then(|s| s.to_str()) else {
         return false;
     };
-    if let Some(rollback) = rollback {
+    if backing.container.is_some() {
+        return true; // Its directory holds nothing else.
+    }
+    if let Some(rollback) = &backing.rollback_protection {
         return maki_backing::RollbackBacking::owns_host_entry(entry, rollback.remote.is_some());
     }
     crate::layout::reserves_plain_path(relative)
@@ -3220,8 +3297,7 @@ impl VolumeConfig {
             .into_iter()
             .chain(key.map(|file| ("crypto.key", file)))
         {
-            if file_conflicts_with_backing(&file, &root, self.backing.rollback_protection.as_ref())
-            {
+            if file_conflicts_with_backing(&file, &root, &self.backing) {
                 return Err(invalid(format!(
                     "{name} conflicts with the backing.root layout"
                 )));

@@ -1,0 +1,318 @@
+//! How a container of a given size is divided, and which sizes it may have.
+//!
+//! Everything here is arithmetic on public sizes: the physical size of a
+//! container is the one number an observer always sees, so it is taken from
+//! a coarse set of classes ([`size_class`]) and never from the volume.
+
+use std::io;
+
+use crate::fs;
+use crate::page::{DATA, PAGE};
+
+/// Logical pages that one entry of the chunk table describes.
+pub(crate) const CHUNK_PAGES: u64 = 64;
+/// Container data that one chunk holds: the unit in which files take space.
+pub const CHUNK_BYTES: u64 = CHUNK_PAGES * DATA as u64;
+
+/// Root copies: two generations, each stored at both ends of the file.
+pub(crate) const ROOT_PAGES: u64 = 4;
+/// Entries of a group descriptor (see `store::group`).
+pub(crate) const DESCRIPTOR_ENTRIES: u64 = 166;
+
+/// Physical pages that one read or write of the container file carries.
+pub(crate) const BATCH_PAGES: usize = 256;
+
+const MAX_CHUNKS: u64 = 1 << 26;
+
+/// Which physical layout a container uses, fixed at creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Layout {
+    /// Every logical page has one fixed place; a redo log makes commits
+    /// atomic. Hides names, sizes, use and contents from one observation.
+    /// Several observations show which places changed.
+    Fixed = 1,
+}
+
+impl Layout {
+    pub(crate) fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Fixed),
+            _ => None,
+        }
+    }
+}
+
+/// What a container must be able to hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Need {
+    /// Files and directories.
+    pub files: u64,
+    /// Chunks: the sum of [`chunks_for`] over the files' full lengths.
+    pub chunks: u64,
+}
+
+/// Chunks that a file of `len` bytes takes when it is fully written.
+pub const fn chunks_for(len: u64) -> u64 {
+    len.div_ceil(CHUNK_BYTES)
+}
+
+/// The division of a container, all of it fixed at creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub layout: Layout,
+    /// Physical pages of the container file.
+    pub total_pages: u64,
+    /// Data pages that may wait in memory for a commit.
+    pub write_buffer_pages: u32,
+    pub(crate) inode_pages: u32,
+    pub(crate) chunk_pages: u32,
+    pub(crate) chunks: u32,
+}
+
+fn input(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+impl Shape {
+    /// Metadata pages: the first logical pages of a container.
+    pub(crate) fn metadata_pages(&self) -> u64 {
+        u64::from(self.inode_pages) + u64::from(self.chunk_pages)
+    }
+
+    pub(crate) fn logical_pages(&self) -> u64 {
+        self.metadata_pages() + u64::from(self.chunks) * CHUNK_PAGES
+    }
+
+    /// The most pages one commit can carry: a full write buffer and every
+    /// metadata page. No commit is ever split, so each one is a snapshot.
+    pub(crate) fn group_pages(&self) -> u64 {
+        u64::from(self.write_buffer_pages) + self.metadata_pages()
+    }
+
+    /// Pages of one half of the redo log.
+    pub(crate) fn half_pages(&self) -> u64 {
+        self.group_pages() + self.group_pages().div_ceil(DESCRIPTOR_ENTRIES)
+    }
+
+    /// Where the fixed places of the logical pages start.
+    pub(crate) fn homes(&self) -> u64 {
+        ROOT_PAGES / 2 + 2 * self.half_pages()
+    }
+
+    fn physical_pages(&self) -> u64 {
+        self.homes() + self.logical_pages() + ROOT_PAGES / 2
+    }
+
+    /// Bytes of file data this container can hold.
+    pub fn capacity_bytes(&self) -> u64 {
+        u64::from(self.chunks) * CHUNK_BYTES
+    }
+
+    /// Files and directories this container can hold.
+    pub fn file_capacity(&self) -> u64 {
+        u64::from(self.inode_pages) * fs::INODES_PER_PAGE
+    }
+
+    /// Bytes of the container file.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_pages * PAGE as u64
+    }
+
+    /// The largest amount of memory an open container holds: the pages of
+    /// the commit being built and of the last one, one batch of physical
+    /// pages, and the tables of files and chunks. Each concurrent read takes
+    /// one more batch while it runs.
+    pub fn memory_bound(&self) -> u64 {
+        let pages = 2 * self.group_pages() + BATCH_PAGES as u64;
+        // A chunk in memory: its record, its place in its file's map, and
+        // that map's own overhead.
+        let tables = u64::from(self.chunks) * 64 + self.file_capacity() * 512;
+        pages * (PAGE as u64 + 128) + tables
+    }
+
+    fn with_chunks(layout: Layout, total: u64, buffer: u32, inode_pages: u32, chunks: u64) -> Self {
+        Self {
+            layout,
+            total_pages: total,
+            write_buffer_pages: buffer,
+            inode_pages,
+            chunk_pages: chunks.div_ceil(fs::CHUNKS_PER_PAGE) as u32,
+            chunks: chunks as u32,
+        }
+    }
+
+    /// Divide `total_pages`: as many chunks as fit beside the redo log.
+    pub(crate) fn divide(
+        layout: Layout,
+        total_pages: u64,
+        write_buffer_pages: u32,
+        files: u64,
+    ) -> Option<Self> {
+        let inode_pages = u32::try_from(files.div_ceil(fs::INODES_PER_PAGE)).ok()?;
+        let shape = |chunks| {
+            Self::with_chunks(layout, total_pages, write_buffer_pages, inode_pages, chunks)
+        };
+        let fits = |chunks| shape(chunks).physical_pages() <= total_pages;
+        if inode_pages == 0 || write_buffer_pages == 0 || !fits(1) {
+            return None;
+        }
+        let (mut low, mut high) = (1, MAX_CHUNKS + 1);
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if fits(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        Some(shape(low))
+    }
+
+    /// The shape of a container for `need`: of `size` bytes, or of the
+    /// smallest class that fits when no size is given.
+    pub fn for_need(
+        layout: Layout,
+        need: Need,
+        write_buffer_bytes: u64,
+        size: Option<u64>,
+    ) -> io::Result<Self> {
+        let buffer = u32::try_from(write_buffer_bytes / DATA as u64)
+            .ok()
+            .filter(|pages| *pages >= CHUNK_PAGES as u32)
+            .ok_or_else(|| {
+                input(format!(
+                    "a container write buffer of {write_buffer_bytes} bytes is outside its bounds"
+                ))
+            })?;
+        let holds = |bytes: u64| {
+            Self::divide(layout, bytes / PAGE as u64, buffer, need.files)
+                .filter(|shape| u64::from(shape.chunks) >= need.chunks)
+        };
+        if need.chunks > MAX_CHUNKS {
+            return Err(input(format!(
+                "the volume needs {} container chunks, more than the {MAX_CHUNKS} supported",
+                need.chunks
+            )));
+        }
+        // Classes grow by at most a quarter, so this ends within a few
+        // steps of the first class that could hold the data alone.
+        let mut smallest = size_class((need.chunks + 1) * CHUNK_PAGES * PAGE as u64);
+        while holds(smallest).is_none() {
+            smallest = size_class(smallest + 1);
+        }
+        match size {
+            None => Ok(holds(smallest).expect("the class found above")),
+            Some(size) if size != size_class(size) => Err(input(format!(
+                "container size {size} is not a size class; the next one is {}",
+                size_class(size)
+            ))),
+            Some(size) => holds(size).ok_or_else(|| {
+                input(format!(
+                    "container size {size} is too small for the volume; it needs {smallest}"
+                ))
+            }),
+        }
+    }
+}
+
+/// The smallest size a container may have that is at least `bytes`: four
+/// classes for every doubling (4, 5, 6 and 7 times a power of two), from
+/// 1 MiB up. The class is what the file's size reveals.
+pub fn size_class(bytes: u64) -> u64 {
+    let mut step = 1u64 << 18;
+    while step <= bytes / 8 {
+        step *= 2;
+    }
+    let steps = bytes.div_ceil(step).max(4);
+    // 8 steps are 4 of the next doubling.
+    steps * step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn size_classes_are_coarse_and_stable() {
+        let mut classes = Vec::new();
+        let mut size = 0;
+        while classes.len() < 40 {
+            size = size_class(size + 1);
+            assert_eq!(size_class(size), size, "a class is its own class");
+            assert_eq!(size % PAGE as u64, 0);
+            classes.push(size);
+        }
+        assert_eq!(classes[0], MIB);
+        assert_eq!(&classes[..5], &[4, 5, 6, 7, 8].map(|n| n * MIB / 4));
+        for pair in classes.windows(2) {
+            assert!(pair[1] > pair[0] && pair[1] * 4 <= pair[0] * 5);
+            for inside in [pair[0] + 1, pair[0].midpoint(pair[1]), pair[1]] {
+                assert_eq!(size_class(inside), pair[1]);
+            }
+        }
+        // Four classes for each doubling, however large.
+        let doubling = |from: u64| {
+            let mut count = 0;
+            let mut size = from;
+            while size < 2 * from {
+                size = size_class(size + 1);
+                count += 1;
+            }
+            count
+        };
+        assert_eq!(doubling(MIB), 4);
+        assert_eq!(doubling(1 << 40), 4);
+    }
+
+    #[test]
+    fn a_shape_uses_the_whole_size_and_never_exceeds_it() {
+        for total in [600, 1024, 4096, 1 << 18, 1 << 24] {
+            for files in [1, 32, 5000] {
+                let Some(shape) = Shape::divide(Layout::Fixed, total, 64, files) else {
+                    assert!(total < 4096, "{total} pages must hold {files} files");
+                    continue;
+                };
+                assert!(shape.physical_pages() <= total);
+                assert!(shape.file_capacity() >= files);
+                assert!(
+                    u64::from(shape.chunk_pages) * fs::CHUNKS_PER_PAGE >= u64::from(shape.chunks)
+                );
+                let more = Shape::with_chunks(
+                    shape.layout,
+                    total,
+                    64,
+                    shape.inode_pages,
+                    u64::from(shape.chunks) + 1,
+                );
+                assert!(more.physical_pages() > total, "a chunk was left unused");
+            }
+        }
+    }
+
+    #[test]
+    fn a_need_gets_the_smallest_class_and_a_small_size_is_refused() {
+        let need = Need {
+            files: 40,
+            chunks: 100,
+        };
+        let shape = Shape::for_need(Layout::Fixed, need, MIB, None).unwrap();
+        assert_eq!(size_class(shape.total_bytes()), shape.total_bytes());
+        assert!(shape.capacity_bytes() >= need.chunks * CHUNK_BYTES);
+        let chosen = Shape::for_need(Layout::Fixed, need, MIB, Some(64 * MIB)).unwrap();
+        assert_eq!(chosen.total_bytes(), 64 * MIB);
+        for (size, words) in [
+            (
+                64 * MIB + 4096,
+                "not a size class; the next one is 83886080",
+            ),
+            (16 * MIB, "too small for the volume; it needs"),
+        ] {
+            let error = Shape::for_need(Layout::Fixed, need, MIB, Some(size)).unwrap_err();
+            assert!(error.to_string().contains(words), "{error}");
+        }
+        assert!(Shape::for_need(Layout::Fixed, need, 4096, None).is_err());
+    }
+}

@@ -1,0 +1,238 @@
+//! Damaged pages: an error, never other or older data. What is stored
+//! twice is found in the other copy.
+
+mod common;
+
+use std::io;
+use std::sync::Arc;
+
+use common::{create, image, open, KEYS};
+use maki_backing::{Backing, MemBacking};
+use maki_container::{ContainerBacking, CONTAINER, DATA, PAGE};
+
+/// A container that was detached after each of two commits: its images, and
+/// the disk with the second.
+struct History {
+    disk: Arc<dyn Backing>,
+    first: Vec<u8>,
+    second: Vec<u8>,
+}
+
+fn history() -> History {
+    let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
+    create(&disk, 8);
+    let container = open(&disk).unwrap();
+    let write = |name: &str, value: u8| {
+        let file = container.open(name, true).unwrap();
+        file.write_at(0, &[value; 3 * DATA]).unwrap();
+        file.sync_data().unwrap();
+        image(&*disk)
+    };
+    write("other", 9);
+    let first = write("f", 1);
+    let second = write("f", 2);
+    drop(container);
+    History {
+        disk,
+        first,
+        second,
+    }
+}
+
+impl History {
+    fn total(&self) -> usize {
+        self.second.len() / PAGE
+    }
+
+    fn roots(&self) -> [usize; 4] {
+        let total = self.total();
+        [0, 1, total - 2, total - 1]
+    }
+
+    /// The pages of the second commit, by what they are: its two root
+    /// copies, its part of the log, and its places.
+    fn changed(&self) -> Vec<usize> {
+        (0..self.total())
+            .filter(|page| {
+                let range = page * PAGE..(page + 1) * PAGE;
+                self.first[range.clone()] != self.second[range]
+            })
+            .collect()
+    }
+
+    fn put(&self, image: &[u8]) {
+        let file = self.disk.open(CONTAINER, false).unwrap();
+        file.write_at(0, image).unwrap();
+    }
+
+    /// The second image with `pages` damaged.
+    fn damage(&self, pages: &[usize]) {
+        let mut image = self.second.clone();
+        for page in pages {
+            image[page * PAGE + 2000] ^= 1;
+        }
+        self.put(&image);
+    }
+
+    /// The value `f` holds throughout.
+    fn value(&self, container: &ContainerBacking) -> io::Result<u8> {
+        let mut bytes = [0; 3 * DATA];
+        container.open("f", false)?.read_at(0, &mut bytes)?;
+        assert!(bytes.iter().all(|byte| *byte == bytes[0]), "mixed content");
+        Ok(bytes[0])
+    }
+}
+
+#[test]
+fn any_one_damaged_root_page_is_repaired_from_the_others() {
+    let history = history();
+    for page in history.roots() {
+        history.damage(&[page]);
+        let container = open(&history.disk).unwrap();
+        assert_eq!(history.value(&container).unwrap(), 2, "root page {page}");
+        drop(container);
+        // The current root is whole again, whichever of its copies it was.
+        let repaired = image(&*history.disk);
+        if history.changed().contains(&page) {
+            let damaged = history.second[page * PAGE + 2000] ^ 1;
+            assert_ne!(repaired[page * PAGE + 2000], damaged, "root page {page}");
+        }
+        for lost in history.roots() {
+            let mut image = repaired.clone();
+            image[lost * PAGE + 2000] ^= 1;
+            history.put(&image);
+            let container = open(&history.disk).unwrap();
+            assert_eq!(history.value(&container).unwrap(), 2, "then {lost}");
+        }
+    }
+}
+
+/// A commit was acknowledged and both copies of its root are damaged. The
+/// log still holds it, so it is not taken back.
+#[test]
+fn a_commit_without_its_root_is_found_in_the_log() {
+    let history = history();
+    let roots: Vec<usize> = history
+        .changed()
+        .into_iter()
+        .filter(|page| history.roots().contains(page))
+        .collect();
+    assert_eq!(roots.len(), 2);
+    history.damage(&roots);
+    let view = {
+        // Read-only, it is finished in memory.
+        let before = image(&*history.disk);
+        let container = open_read_only_unlocked(&history.disk);
+        assert_eq!(history.value(&container).unwrap(), 2);
+        drop(container);
+        assert!(image(&*history.disk) == before);
+        before
+    };
+    history.put(&view);
+    let container = open(&history.disk).unwrap();
+    assert_eq!(history.value(&container).unwrap(), 2);
+    drop(container);
+
+    // Damaged there too, it is missed: an attach that went back to the
+    // commit before would lose acknowledged writes in silence.
+    let log: Vec<usize> = history
+        .changed()
+        .into_iter()
+        .filter(|page| !history.roots().contains(page))
+        .collect();
+    let mut damaged = roots.clone();
+    damaged.push(log[0]);
+    history.damage(&damaged);
+    let error = open(&history.disk).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+}
+
+/// `MemBacking` has no shared locks; a view of it that has one.
+fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> ContainerBacking {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(CONTAINER), image(&**disk)).unwrap();
+    std::fs::write(dir.path().join(maki_container::LOCK), b"").unwrap();
+    let view: Arc<dyn Backing> =
+        Arc::new(maki_backing::FileBacking::read_only(dir.path()).unwrap());
+    ContainerBacking::open_read_only(&view, &KEYS).unwrap()
+}
+
+/// Every page that is neither a root nor in the log: damage to it fails
+/// what reads it, or the attach if a table was in it, and nothing else.
+#[test]
+fn a_damaged_place_fails_its_own_file_alone() {
+    let history = history();
+    // One more commit, so that the last one's pages are not repeated from
+    // the log at attach.
+    let container = open(&history.disk).unwrap();
+    for _ in 0..2 {
+        container.open("third", true).unwrap();
+        container.sync_dir("").unwrap();
+        container.remove("third").unwrap();
+        container.sync_dir("").unwrap();
+    }
+    drop(container);
+    let settled = image(&*history.disk);
+    let mut failed = [0; 3];
+    for page in (0..history.total()).filter(|page| !history.roots().contains(page)) {
+        let mut image = settled.clone();
+        image[page * PAGE + 2000] ^= 1;
+        history.put(&image);
+        let container = match open(&history.disk) {
+            Ok(container) => container,
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                failed[0] += 1;
+                continue;
+            }
+        };
+        let mut other = [0; 3 * DATA];
+        let file = container.open("other", false).unwrap();
+        let other = file.read_at(0, &mut other).map(|()| other[0]);
+        let value = history.value(&container);
+        for (at, (result, expected)) in [(value, 2), (other, 9)].into_iter().enumerate() {
+            match result {
+                Ok(value) => assert_eq!(value, expected, "page {page}"),
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                    failed[at + 1] += 1;
+                }
+            }
+        }
+    }
+    // The tables and the last commit's part of the log; three pages each.
+    assert!(failed[0] >= 2, "{failed:?}");
+    assert_eq!(failed[1..], [3, 3]);
+}
+
+/// An authentic page of another place, or an older one that the log
+/// contradicts, is not accepted.
+#[test]
+fn a_page_moved_to_another_place_is_refused() {
+    let history = history();
+    let places: Vec<usize> = history
+        .changed()
+        .into_iter()
+        .filter(|page| !history.roots().contains(page))
+        .collect();
+    // The last three changed pages are the places of `f`, in order.
+    let [.., a, b, _] = places[..] else {
+        panic!("{places:?}")
+    };
+    let container = open(&history.disk).unwrap();
+    // A commit of another file settles these places.
+    container
+        .open("other", false)
+        .unwrap()
+        .write_at(0, &[8])
+        .unwrap();
+    container.sync_dir("").unwrap();
+    container.sync_dir("").unwrap();
+    let mut image = image(&*history.disk);
+    let (low, high) = image.split_at_mut(b * PAGE);
+    low[a * PAGE..][..PAGE].swap_with_slice(&mut high[..PAGE]);
+    history.put(&image);
+    let error = history.value(&container).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(error.to_string().contains("wrong tag"), "{error}");
+}

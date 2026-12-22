@@ -12,6 +12,7 @@ backing no practical way to confirm that guess from the ciphertext alone.
 | --- | --- |
 | One ordinary v2/v3 backing copy, or readable backing file descriptors | Ciphertext, volume UUID, geometry, provider and key identifiers, allocation and v3 discard maps, unit positions, stored lengths and write sequence numbers. The backing holds filesystem names and database contents inside encrypted blocks. |
 | One [sealed backing](configuration.md#sealed-metadata) without the key | Public `MAKIMET1` marker, file names, lengths, segment and shard indices, physical extents and holes. These can reveal usage, discard support and approximate geometry. The volume UUID, exact geometry fields, maps and per-record unit and sequence fields are encrypted. |
+| One backing copy in a [container](access-pattern-protection.md) without the key | Public `MAKICTR1` marker and one file of a coarse size class. Names, sizes, exact geometry, discard support and the space in use are hidden. |
 | Several backing copies | Which slots and maps changed between copies. Rewriting identical plaintext with a fresh GCM-SIV nonce ordinarily changes the ciphertext too. A sequence number orders writes within the volume and does not give a wall-clock time. |
 | Live physical storage I/O | Locations, sizes and times of requests that reach storage. Filesystem buffering, journal and checkpoint I/O affect how those events correspond to database operations. An observer with a table-to-block map or an event timeline can correlate the two. |
 | Read access to the NBD export, device or LV | Plaintext logical blocks, including filesystem metadata. |
@@ -61,7 +62,8 @@ one ciphertext in its context. A logical zero from a hole or discard has no
 ciphertext tag to check. An older valid ciphertext from the same context, or an
 earlier consistent image, can still pass the available checks. Including a
 sequence in authenticated data would still allow an old sequence and ciphertext
-to be restored together.
+to be restored together. In a container a page tag also covers holes and
+discards, and it proves the page's place, not its age.
 
 Sealed metadata authenticates each stored metadata frame in its path and
 offset. Recovery can select a surviving copy or discard an uncommitted
@@ -80,12 +82,11 @@ and [project status](status.md).
 ## If the storage observer must not see the access pattern
 
 Sealed metadata conceals allocation-map contents. Sparse extents and
-reclaimed space can still reveal which regions are in use. Preallocation
-and padding could reduce size leakage. Physical I/O locations and times
-would remain observable. Batching or cover traffic changes the bandwidth and
-latency budget and requires an explicit timing model. An oblivious RAM design
-would also need crash-safe position metadata, bounded client memory and a
-recovery protocol. Specify the observer, visible sizes, addresses and timing,
-then qualify the leakage and cost of that separate storage design. Increasing
+reclaimed space can still reveal which regions are in use. A
+[container](access-pattern-protection.md) hides the volume's structure and
+use from someone who gets one copy of the disk, for the price of its full
+size. Physical I/O locations and times remain observable in both: whoever
+compares several copies, or watches the disk's I/O, still learns which places
+change and when, and which are read. [Which observer learns what, and what
+it costs](access-pattern-protection.md#what-each-observer-learns). Increasing
 the plaintext prefix affects none of these external observations.
-[Path ORAM](https://arxiv.org/abs/1202.5150).

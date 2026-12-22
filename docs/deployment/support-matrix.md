@@ -111,6 +111,7 @@ do not distinguish mount options.
 | FUSE filesystems, 9p/WSL mounts | Unsupported for durability claims | Development only |
 | tmpfs, RAM disks | Unsupported for production | Tests use RAM filesystems deliberately; data does not survive a reboot |
 | [Sealed metadata v1](../configuration.md#sealed-metadata) | Expected | New setup default over v2/v3. Local key required for offline checks. No in-place conversion, witness combination or external campaign |
+| [Container v1](../access-pattern-protection.md) (`fixed`) | Expected (experimental) | Takes its whole size from the start; a thin-provisioned, deduplicating or copy-on-write filesystem below it gives observers earlier versions. Local key required for offline checks. No witness combination or external campaign |
 | Remote-witness protected backing V2 | Expected (experimental) | Separate durable TLS authority/wire v2 with private session capabilities, exact compare-and-swap and physically separate writer namespaces; safe automatic namespace GC, same-identity initial-enrollment recovery and optional etcd-quorum replication with frontend failover. Admin-only same-identity restore advances epoch/generation. GC requires Linux statx mount IDs (kernel 5.8+) and shared advisory-lock semantics; unsupported cleanup postpones reclamation. No external qualification ([service guide](../remote-witness-service.md)) |
 | Snapshot- or restore-managed filesystems | See limitation | Restoring an older backing image is not detected by default formats ([rollback protection](../rollback-protection.md)) |
 

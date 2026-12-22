@@ -134,7 +134,8 @@ pub trait BackingFile: Send + Sync {
     }
 
     /// Read exactly `buf.len()` bytes at `offset`, or fail with
-    /// `UnexpectedEof` if the file is too short.
+    /// `UnexpectedEof` if the file is too short, or if a backing that
+    /// authenticates what it stores finds the bytes damaged.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
     /// Write all of `data` at `offset`, extending the file if needed.
@@ -269,6 +270,29 @@ pub const METADATA_OVERHEAD: usize = 12 + 16;
 pub trait MetadataCipher: Send + Sync {
     fn seal(&self, path: &str, offset: u64, plaintext: &[u8]) -> io::Result<Vec<u8>>;
     fn unseal(&self, path: &str, offset: u64, bytes: &[u8]) -> io::Result<Vec<u8>>;
+}
+
+/// Bytes of a sealed container page that are not its content: the random
+/// nonce in front and the tag at the end.
+pub const PAGE_CIPHER_OVERHEAD: usize = 12 + 16;
+
+/// Authenticated encryption of a container's fixed-size pages, in place.
+/// `page` is `nonce[12] || content || tag[16]`; `position` is authenticated
+/// with the content, so a page moved to another position does not open.
+/// An authentication failure is `InvalidData` and leaves `page` unspecified.
+pub trait PageCipher: Send + Sync {
+    /// Encrypt the content of `page` under a fresh random nonce.
+    fn seal(&self, position: u64, page: &mut [u8]) -> io::Result<()>;
+    /// Authenticate `page` and decrypt its content.
+    fn open(&self, position: u64, page: &mut [u8]) -> io::Result<()>;
+}
+
+/// The keys of one container secret. The root page must open before the
+/// container's identity is known, so it has a key of its own; every other
+/// page is sealed under a key bound to that identity.
+pub trait ContainerKeys {
+    fn root(&self) -> io::Result<Arc<dyn PageCipher>>;
+    fn pages(&self, container: &[u8; 16]) -> io::Result<Arc<dyn PageCipher>>;
 }
 
 /// A confined storage namespace for one volume.

@@ -133,6 +133,17 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // The same goes for a volume in a container, whose key is needed besides.
+    if [maki_container::CONTAINER, maki_container::STAGED]
+        .iter()
+        .any(|name| root.join(name).exists())
+    {
+        diagnostic!(
+            "error: {display} holds a container; maki-check cannot open it. Run `maki check \
+             <config.toml> [--deep]` with the volume configuration and its metadata key"
+        );
+        return ExitCode::FAILURE;
+    }
     // A root this process may not write (a read-only mount, a tree it may
     // not write; Linux only) is read through a view that creates, writes,
     // syncs and removes nothing; the report says what that cannot prove. The

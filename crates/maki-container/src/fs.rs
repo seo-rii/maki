@@ -1,0 +1,763 @@
+//! The namespace inside a container: files, directories, and which logical
+//! pages hold them. Pure bookkeeping, without I/O.
+//!
+//! Two tables describe it, and both are stored in the container's first
+//! logical pages: one record per file, and one per chunk of 64 pages that
+//! names the chunk's file, its place in the file and which of its pages were
+//! written. A page that was never written, or was discarded, reads as zeros
+//! because the table says so; what its place on disk holds says nothing.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+
+use maki_backing::path;
+
+use crate::page::{corrupt, Data, DATA};
+use crate::plan::{Shape, CHUNK_BYTES, CHUNK_PAGES};
+
+const INODE_RECORD: usize = 128;
+const NAME: usize = 112;
+const CHUNK_RECORD: usize = 16;
+pub(crate) const INODES_PER_PAGE: u64 = (DATA / INODE_RECORD) as u64;
+pub(crate) const CHUNKS_PER_PAGE: u64 = (DATA / CHUNK_RECORD) as u64;
+
+const FREE: u8 = 0;
+const FILE: u8 = 1;
+const DIRECTORY: u8 = 2;
+/// Unlinked while a handle held it open; it is freed when the container is
+/// opened again.
+const UNLINKED: u8 = 3;
+
+#[derive(Debug, Default)]
+struct Inode {
+    /// Empty once the file is unlinked.
+    name: String,
+    directory: bool,
+    len: u64,
+    /// The chunk that holds each `CHUNK_BYTES` of the file; absent ones
+    /// read as zeros.
+    chunks: BTreeMap<u32, u32>,
+    handles: usize,
+    lock: Lock,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Lock {
+    #[default]
+    Free,
+    Exclusive,
+    Shared(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Chunk {
+    /// The owning inode plus one; 0 is a free chunk.
+    owner: u32,
+    index: u32,
+    present: u64,
+    /// Changes with every change of the chunk; not stored.
+    version: u64,
+}
+
+/// Where a page of a file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) page: u64,
+    /// Whether the page was written; one that was not reads as zeros.
+    pub(crate) present: bool,
+    /// The chunk's version when it was looked up.
+    pub(crate) version: u64,
+}
+
+pub(crate) struct Fs {
+    shape: Shape,
+    inodes: Vec<Option<Inode>>,
+    names: HashMap<String, u32>,
+    /// Sorted names, for listings.
+    order: BTreeSet<String>,
+    chunks: Vec<Chunk>,
+    free_chunks: u32,
+    /// Where the search for a free chunk starts.
+    hint: u32,
+    versions: u64,
+    /// Metadata pages that differ from the last snapshot taken.
+    changed: BTreeSet<u64>,
+}
+
+fn not_found(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("no such file: {name}"))
+}
+
+fn no_space() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::StorageFull,
+        "the container has no free chunk",
+    )
+}
+
+/// Told of every discarded page that held data: the first logical page of
+/// its chunk and the mask of the pages in it.
+pub(crate) type Freed<'a> = &'a mut dyn FnMut(u64, u64);
+
+/// The page of a file that `offset` lies in, and the offset in that page.
+pub(crate) fn page_of(offset: u64) -> (u64, usize) {
+    (offset / DATA as u64, (offset % DATA as u64) as usize)
+}
+
+impl Fs {
+    pub(crate) fn new(shape: Shape) -> Self {
+        let mut inodes = Vec::new();
+        inodes.resize_with(shape.file_capacity() as usize, || None);
+        Self {
+            shape,
+            inodes,
+            names: HashMap::new(),
+            order: BTreeSet::new(),
+            chunks: vec![Chunk::default(); shape.chunks as usize],
+            free_chunks: shape.chunks,
+            hint: 0,
+            versions: 0,
+            // The first commit writes every table page: places that were
+            // never written hold random bytes.
+            changed: (0..shape.metadata_pages()).collect(),
+        }
+    }
+
+    // ---- names --------------------------------------------------------
+
+    fn is_file(&self, name: &str) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|inode| !self.inode(*inode).directory)
+    }
+
+    fn is_dir(&self, name: &str) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|inode| self.inode(*inode).directory)
+    }
+
+    pub(crate) fn require_dir(&self, dir: &str) -> io::Result<()> {
+        path::require_dir(dir, |name| self.is_file(name), |name| self.is_dir(name))
+    }
+
+    fn require_file_name(&self, name: &str) -> io::Result<()> {
+        path::require_file_name(name, |name| self.is_file(name), |name| self.is_dir(name))
+    }
+
+    fn inode(&self, id: u32) -> &Inode {
+        self.inodes[id as usize].as_ref().expect("a used inode")
+    }
+
+    fn inode_mut(&mut self, id: u32) -> &mut Inode {
+        self.inodes[id as usize].as_mut().expect("a used inode")
+    }
+
+    fn inode_changed(&mut self, id: u32) {
+        self.changed.insert(u64::from(id) / INODES_PER_PAGE);
+    }
+
+    fn chunk_changed(&mut self, chunk: u32) {
+        self.versions += 1;
+        self.chunks[chunk as usize].version = self.versions;
+        self.changed
+            .insert(u64::from(self.shape.inode_pages) + u64::from(chunk) / CHUNKS_PER_PAGE);
+    }
+
+    fn add(&mut self, name: &str, directory: bool) -> io::Result<u32> {
+        if name.len() > NAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a name in a container has at most {NAME} bytes"),
+            ));
+        }
+        let id = self
+            .inodes
+            .iter()
+            .position(Option::is_none)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "the container has no free file record",
+                )
+            })? as u32;
+        self.inodes[id as usize] = Some(Inode {
+            name: name.to_owned(),
+            directory,
+            ..Inode::default()
+        });
+        self.names.insert(name.to_owned(), id);
+        self.order.insert(name.to_owned());
+        self.inode_changed(id);
+        Ok(id)
+    }
+
+    /// The file `name` and whether it was created.
+    pub(crate) fn open(&mut self, name: &str, create: bool) -> io::Result<(u32, bool)> {
+        path::validate(name, false)?;
+        self.require_file_name(name)?;
+        match self.names.get(name) {
+            Some(id) => Ok((*id, false)),
+            None if create => Ok((self.add(name, false)?, true)),
+            None => Err(not_found(name)),
+        }
+    }
+
+    pub(crate) fn exists(&self, name: &str) -> io::Result<bool> {
+        path::validate(name, false)?;
+        match self.require_dir(path::parent(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        }
+        Ok(self.names.contains_key(name))
+    }
+
+    pub(crate) fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+        path::validate(dir, true)?;
+        self.require_dir(dir)?;
+        let prefix = match dir {
+            "" => String::new(),
+            dir => format!("{dir}/"),
+        };
+        Ok(self
+            .order
+            .range(prefix.clone()..)
+            .take_while(|name| name.starts_with(&prefix))
+            .map(|name| &name[prefix.len()..])
+            .filter(|name| !name.contains('/'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Create `dir` and its missing parents; whether anything was created.
+    pub(crate) fn create_dir_all(&mut self, dir: &str) -> io::Result<bool> {
+        path::validate(dir, true)?;
+        let mut created = false;
+        let mut prefix = String::new();
+        for part in dir.split('/').filter(|part| !part.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if self.is_file(&prefix) {
+                return Err(io::Error::new(io::ErrorKind::NotADirectory, prefix));
+            }
+            if !self.is_dir(&prefix) {
+                self.add(&prefix.clone(), true)?;
+                created = true;
+            }
+        }
+        Ok(created)
+    }
+
+    /// Drop the name of `id`, and the file with it unless a handle or a
+    /// lock still uses it.
+    fn unlink(&mut self, id: u32, freed: Freed) {
+        let name = std::mem::take(&mut self.inode_mut(id).name);
+        self.names.remove(&name);
+        self.order.remove(&name);
+        self.inode_changed(id);
+        self.release(id, freed);
+    }
+
+    /// Free `id` if nothing names or uses it.
+    fn release(&mut self, id: u32, freed: Freed) {
+        let inode = self.inode(id);
+        if !inode.name.is_empty() || inode.handles > 0 {
+            return;
+        }
+        self.discard(id, 0, u64::MAX, freed);
+        self.inodes[id as usize] = None;
+        self.inode_changed(id);
+    }
+
+    pub(crate) fn remove(&mut self, name: &str, freed: Freed) -> io::Result<()> {
+        path::validate(name, false)?;
+        self.require_file_name(name)?;
+        let id = *self.names.get(name).ok_or_else(|| not_found(name))?;
+        self.unlink(id, freed);
+        Ok(())
+    }
+
+    pub(crate) fn rename(&mut self, from: &str, to: &str, freed: Freed) -> io::Result<()> {
+        path::validate(from, false)?;
+        path::validate(to, false)?;
+        self.require_dir(path::parent(from))?;
+        let id = *self.names.get(from).ok_or_else(|| not_found(from))?;
+        if self.inode(id).directory {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a container does not rename directories",
+            ));
+        }
+        self.require_file_name(to)?;
+        if to.len() > NAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a name in a container has at most {NAME} bytes"),
+            ));
+        }
+        if from == to {
+            return Ok(());
+        }
+        if let Some(replaced) = self.names.get(to) {
+            self.unlink(*replaced, freed);
+        }
+        self.names.remove(from);
+        self.order.remove(from);
+        self.names.insert(to.to_owned(), id);
+        self.order.insert(to.to_owned());
+        self.inode_mut(id).name = to.to_owned();
+        self.inode_changed(id);
+        Ok(())
+    }
+
+    // ---- handles and locks --------------------------------------------
+
+    pub(crate) fn hold(&mut self, id: u32) {
+        self.inode_mut(id).handles += 1;
+    }
+
+    /// Drop one handle, and the file with the last one if it has no name.
+    pub(crate) fn let_go(&mut self, id: u32, freed: Freed) {
+        self.inode_mut(id).handles -= 1;
+        self.release(id, freed);
+    }
+
+    /// Take the file's lock; `false` when another holder excludes it. The
+    /// caller holds a handle for as long as the lock.
+    pub(crate) fn lock(&mut self, id: u32, shared: bool) -> bool {
+        let inode = self.inode_mut(id);
+        inode.lock = match (&inode.lock, shared) {
+            (Lock::Free, false) => Lock::Exclusive,
+            (Lock::Free, true) => Lock::Shared(1),
+            (Lock::Shared(holders), true) => Lock::Shared(holders + 1),
+            _ => return false,
+        };
+        true
+    }
+
+    pub(crate) fn unlock(&mut self, id: u32) {
+        let inode = self.inode_mut(id);
+        inode.lock = match inode.lock {
+            Lock::Shared(holders) if holders > 1 => Lock::Shared(holders - 1),
+            _ => Lock::Free,
+        };
+    }
+
+    // ---- content ------------------------------------------------------
+
+    /// The file's name, for messages; empty once it is unlinked.
+    pub(crate) fn name(&self, id: u32) -> &str {
+        self.inodes[id as usize]
+            .as_ref()
+            .map_or("", |inode| &inode.name)
+    }
+
+    pub(crate) fn len(&self, id: u32) -> u64 {
+        self.inode(id).len
+    }
+
+    fn logical(&self, chunk: u32, page: u64) -> u64 {
+        self.shape.metadata_pages() + u64::from(chunk) * CHUNK_PAGES + page
+    }
+
+    /// Where page `page` of the file is; `None` in a chunk it never took.
+    pub(crate) fn place(&self, id: u32, page: u64) -> Option<Place> {
+        let index = u32::try_from(page / CHUNK_PAGES).ok()?;
+        let chunk = *self.inode(id).chunks.get(&index)?;
+        let record = &self.chunks[chunk as usize];
+        Some(Place {
+            page: self.logical(chunk, page % CHUNK_PAGES),
+            present: record.present & (1 << (page % CHUNK_PAGES)) != 0,
+            version: record.version,
+        })
+    }
+
+    /// Take the chunk that page `page` of the file lies in.
+    pub(crate) fn reserve(&mut self, id: u32, page: u64) -> io::Result<()> {
+        let index = u32::try_from(page / CHUNK_PAGES)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset too large"))?;
+        if self.inode(id).chunks.contains_key(&index) {
+            return Ok(());
+        }
+        let count = self.shape.chunks;
+        let free = (0..count)
+            .map(|step| (self.hint + step) % count)
+            .find(|chunk| self.chunks[*chunk as usize].owner == 0)
+            .ok_or_else(no_space)?;
+        self.hint = (free + 1) % count;
+        self.free_chunks -= 1;
+        self.chunks[free as usize] = Chunk {
+            owner: id + 1,
+            index,
+            ..Chunk::default()
+        };
+        self.chunk_changed(free);
+        self.inode_mut(id).chunks.insert(index, free);
+        Ok(())
+    }
+
+    /// Record that page `page` of the file, whose chunk is reserved, now
+    /// holds data, and that the file reaches at least `end`.
+    pub(crate) fn written(&mut self, id: u32, page: u64, end: u64) {
+        let index = (page / CHUNK_PAGES) as u32;
+        let chunk = self.inode(id).chunks[&index];
+        let bit = 1 << (page % CHUNK_PAGES);
+        let record = &mut self.chunks[chunk as usize];
+        if record.present & bit == 0 {
+            record.present |= bit;
+            self.chunk_changed(chunk);
+        } else {
+            self.versions += 1;
+            record.version = self.versions;
+        }
+        if self.inode(id).len < end {
+            self.set_len(id, end);
+        }
+    }
+
+    pub(crate) fn set_len(&mut self, id: u32, len: u64) {
+        self.inode_mut(id).len = len;
+        self.inode_changed(id);
+    }
+
+    fn free(&mut self, id: u32, index: u32) {
+        let chunk = self
+            .inode_mut(id)
+            .chunks
+            .remove(&index)
+            .expect("a chunk of the file");
+        self.chunks[chunk as usize] = Chunk::default();
+        self.free_chunks += 1;
+        self.hint = self.hint.min(chunk);
+        self.chunk_changed(chunk);
+    }
+
+    /// Discard the whole pages `[from, to)` of the file: they read as zeros.
+    /// A chunk that lies in the range as a whole is free again; one that
+    /// does not stays reserved for the file, even without data.
+    pub(crate) fn discard(&mut self, id: u32, from: u64, to: u64, freed: Freed) {
+        if from >= to {
+            return;
+        }
+        let clamp = |index: u64| u32::try_from(index).unwrap_or(u32::MAX);
+        let range = clamp(from / CHUNK_PAGES)..=clamp((to - 1) / CHUNK_PAGES);
+        let mut next = *range.start();
+        while let Some((index, chunk)) = self
+            .inode(id)
+            .chunks
+            .range(next..=*range.end())
+            .next()
+            .map(|(index, chunk)| (*index, *chunk))
+        {
+            let base = u64::from(index) * CHUNK_PAGES;
+            let first = from.max(base) - base;
+            let last = to.min(base + CHUNK_PAGES) - base;
+            let mask = (u64::MAX >> (CHUNK_PAGES - (last - first))) << first;
+            let present = self.chunks[chunk as usize].present;
+            if present & mask != 0 {
+                freed(self.logical(chunk, 0), present & mask);
+            }
+            if mask == u64::MAX {
+                self.free(id, index);
+            } else if present & mask != 0 {
+                self.chunks[chunk as usize].present = present & !mask;
+                self.chunk_changed(chunk);
+            }
+            if index == *range.end() {
+                break;
+            }
+            next = index + 1;
+        }
+    }
+
+    pub(crate) fn free_bytes(&self) -> u64 {
+        u64::from(self.free_chunks) * CHUNK_BYTES
+    }
+
+    // ---- stored form --------------------------------------------------
+
+    /// The metadata pages that changed since the last call.
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Take pages of [`Self::take_changed`] back: their commit failed.
+    pub(crate) fn still_changed(&mut self, pages: BTreeSet<u64>) {
+        self.changed.extend(pages);
+    }
+
+    pub(crate) fn encode(&self, page: u64) -> Data {
+        let mut data = Data::zeroed();
+        let inode_pages = u64::from(self.shape.inode_pages);
+        if page < inode_pages {
+            let first = (page * INODES_PER_PAGE) as usize;
+            for (inode, record) in self.inodes[first..]
+                .iter()
+                .zip(data.0.as_chunks_mut::<INODE_RECORD>().0)
+            {
+                let Some(inode) = inode else { continue };
+                record[0] = match (inode.directory, inode.name.is_empty()) {
+                    (true, _) => DIRECTORY,
+                    (false, false) => FILE,
+                    (false, true) => UNLINKED,
+                };
+                record[1] = inode.name.len() as u8;
+                record[8..16].copy_from_slice(&inode.len.to_le_bytes());
+                record[16..16 + inode.name.len()].copy_from_slice(inode.name.as_bytes());
+            }
+        } else {
+            let first = ((page - inode_pages) * CHUNKS_PER_PAGE) as usize;
+            for (chunk, record) in self.chunks[first..]
+                .iter()
+                .zip(data.0.as_chunks_mut::<CHUNK_RECORD>().0)
+            {
+                record[..4].copy_from_slice(&chunk.owner.to_le_bytes());
+                record[4..8].copy_from_slice(&chunk.index.to_le_bytes());
+                record[8..].copy_from_slice(&chunk.present.to_le_bytes());
+            }
+        }
+        data
+    }
+
+    /// Rebuild the namespace from its metadata pages, in order. Files that
+    /// were unlinked while open are freed.
+    pub(crate) fn decode(
+        shape: Shape,
+        mut read: impl FnMut(u64) -> io::Result<Data>,
+    ) -> io::Result<Self> {
+        let mut fs = Self::new(shape);
+        fs.changed.clear();
+        let mut unlinked = Vec::new();
+        for page in 0..u64::from(shape.inode_pages) {
+            let data = read(page)?;
+            for (slot, record) in data.0.as_chunks::<INODE_RECORD>().0.iter().enumerate() {
+                let id = page as usize * INODES_PER_PAGE as usize + slot;
+                let state = record[0];
+                if state == FREE {
+                    if record.iter().any(|byte| *byte != 0) {
+                        return Err(corrupt("a free container file record is not empty"));
+                    }
+                    continue;
+                }
+                let name = record
+                    .get(16..16 + usize::from(record[1]))
+                    .and_then(|name| std::str::from_utf8(name).ok())
+                    .ok_or_else(|| corrupt("invalid name in the container"))?;
+                let len = u64::from_le_bytes(record[8..16].try_into().expect("eight bytes"));
+                match state {
+                    FILE => path::validate(name, false),
+                    DIRECTORY if len == 0 => path::validate(name, false),
+                    UNLINKED if name.is_empty() => {
+                        unlinked.push(id as u32);
+                        Ok(())
+                    }
+                    _ => Err(corrupt("")),
+                }
+                .map_err(|_| corrupt("invalid file record in the container"))?;
+                if state != UNLINKED
+                    && (fs.names.insert(name.to_owned(), id as u32).is_some()
+                        || !fs.order.insert(name.to_owned()))
+                {
+                    return Err(corrupt("two files in the container share a name"));
+                }
+                fs.inodes[id] = Some(Inode {
+                    name: name.to_owned(),
+                    directory: state == DIRECTORY,
+                    len,
+                    ..Inode::default()
+                });
+            }
+        }
+        for name in &fs.order {
+            fs.require_dir(path::parent(name))
+                .map_err(|_| corrupt("a file in the container has no directory"))?;
+        }
+        let mut chunk = 0;
+        for page in 0..u64::from(shape.chunk_pages) {
+            let data = read(u64::from(shape.inode_pages) + page)?;
+            for record in data.0.as_chunks::<CHUNK_RECORD>().0 {
+                let owner = u32::from_le_bytes(record[..4].try_into().expect("four bytes"));
+                let index = u32::from_le_bytes(record[4..8].try_into().expect("four bytes"));
+                let present = u64::from_le_bytes(record[8..].try_into().expect("eight bytes"));
+                if owner == 0 {
+                    if index != 0 || present != 0 {
+                        return Err(corrupt("a free container chunk is not empty"));
+                    }
+                } else {
+                    let inode = fs
+                        .inodes
+                        .get_mut(owner as usize - 1)
+                        .and_then(Option::as_mut)
+                        .filter(|inode| !inode.directory && chunk < shape.chunks)
+                        .ok_or_else(|| corrupt("a container chunk belongs to no file"))?;
+                    if inode.chunks.insert(index, chunk).is_some() {
+                        return Err(corrupt("two container chunks share a place in a file"));
+                    }
+                    fs.chunks[chunk as usize] = Chunk {
+                        owner,
+                        index,
+                        present,
+                        version: 0,
+                    };
+                    fs.free_chunks -= 1;
+                }
+                chunk += 1;
+            }
+        }
+        for inode in fs.inodes.iter().flatten() {
+            // Pages past the end of a file never hold data: growing it must
+            // read zeros there.
+            let pages = inode.len.div_ceil(DATA as u64);
+            let end = inode.chunks.iter().rev().find_map(|(index, chunk)| {
+                let present = fs.chunks[*chunk as usize].present;
+                let top = u64::BITS - present.leading_zeros();
+                (present != 0).then(|| u64::from(*index) * CHUNK_PAGES + u64::from(top))
+            });
+            if end.unwrap_or(0) > pages {
+                return Err(corrupt("a container file has data past its end"));
+            }
+        }
+        for id in unlinked {
+            fs.release(id, &mut |_, _| {});
+        }
+        Ok(fs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{Layout, Need};
+
+    fn shape() -> Shape {
+        let need = Need {
+            files: 40,
+            chunks: 300,
+        };
+        Shape::for_need(Layout::Fixed, need, 64 * DATA as u64, None).unwrap()
+    }
+
+    /// A directory, a file with a gap, and one unlinked while open.
+    fn example() -> Fs {
+        let mut fs = Fs::new(shape());
+        fs.create_dir_all("data/shards").unwrap();
+        let (file, _) = fs.open("data/shards/one", true).unwrap();
+        for page in [0, 3, 63, 5 * CHUNK_PAGES + 1] {
+            fs.reserve(file, page).unwrap();
+            fs.written(file, page, page * DATA as u64 + 9);
+        }
+        let (gone, _) = fs.open("gone", true).unwrap();
+        fs.hold(gone);
+        fs.reserve(gone, 0).unwrap();
+        fs.written(gone, 0, 1);
+        fs.remove("gone", &mut |_, _| {}).unwrap();
+        fs
+    }
+
+    fn pages(fs: &Fs) -> Vec<Data> {
+        (0..fs.shape.metadata_pages())
+            .map(|page| fs.encode(page))
+            .collect()
+    }
+
+    fn decode(pages: &[Data]) -> io::Result<Fs> {
+        Fs::decode(shape(), |page| Ok(pages[page as usize].clone()))
+    }
+
+    /// Container format 1. A change of these bytes is a change of the
+    /// format and needs a new version.
+    #[test]
+    fn the_stored_tables_are_frozen() {
+        let fs = example();
+        assert_eq!((fs.shape.inode_pages, fs.shape.chunk_pages), (2, 2));
+        let pages = pages(&fs);
+        let mut inode = [0; INODE_RECORD];
+        inode[0] = FILE;
+        inode[1] = 15;
+        inode[8..16].copy_from_slice(&(321 * DATA as u64 + 9).to_le_bytes());
+        inode[16..31].copy_from_slice(b"data/shards/one");
+        assert_eq!(pages[0].0[2 * INODE_RECORD..3 * INODE_RECORD], inode);
+        assert_eq!(pages[0].0[..2], [DIRECTORY, 4]);
+        assert_eq!(pages[0].0[3 * INODE_RECORD..][..2], [UNLINKED, 0]);
+        let mut chunk = [0; CHUNK_RECORD];
+        chunk[0] = 3;
+        chunk[4] = 5;
+        chunk[8] = 2;
+        assert_eq!(pages[2].0[CHUNK_RECORD..2 * CHUNK_RECORD], chunk);
+        assert_eq!(pages[2].0[..8], [3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pages[2].0[8..16], (1u64 | 1 << 3 | 1 << 63).to_le_bytes());
+        assert!(pages[2].0[3 * CHUNK_RECORD..].iter().all(|byte| *byte == 0));
+        assert!(pages[1].0 == [0; DATA] && pages[3].0 == [0; DATA]);
+    }
+
+    #[test]
+    fn the_tables_survive_a_round_trip_without_the_unlinked_file() {
+        let fs = example();
+        let mut decoded = decode(&pages(&fs)).unwrap();
+        assert_eq!(decoded.list("data/shards").unwrap(), ["one"]);
+        assert_eq!(decoded.list("").unwrap(), ["data"]);
+        let (file, created) = decoded.open("data/shards/one", false).unwrap();
+        assert!(!created);
+        assert_eq!(decoded.len(file), 321 * DATA as u64 + 9);
+        let present = |page| decoded.place(file, page).map(|place| place.present);
+        assert_eq!(present(3), Some(true));
+        assert_eq!(present(4), Some(false));
+        assert_eq!(present(CHUNK_PAGES), None);
+        // Two chunks for the file; the unlinked one's is free again, and
+        // that change is waiting for the next commit.
+        assert_eq!(decoded.free_chunks, decoded.shape.chunks - 2);
+        assert!(!decoded.take_changed().is_empty());
+    }
+
+    #[test]
+    fn contradictory_tables_are_refused() {
+        type Damage = fn(&mut Vec<Data>);
+        let cases: [(&str, Damage); 10] = [
+            ("a duplicate name", |pages| {
+                let (from, to) = pages[0].0.split_at_mut(3 * INODE_RECORD);
+                to[..INODE_RECORD].copy_from_slice(&from[2 * INODE_RECORD..]);
+            }),
+            ("a missing directory", |pages| {
+                pages[0].0[..INODE_RECORD].fill(0);
+            }),
+            ("an unknown state", |pages| pages[0].0[0] = 9),
+            ("an escaping name", |pages| {
+                pages[0].0[16..20].copy_from_slice(b"/../");
+            }),
+            ("a name past its field", |pages| pages[0].0[1] = 200),
+            ("bytes in a free record", |pages| {
+                pages[1].0[DATA - 100] = 1;
+            }),
+            ("a chunk without a file", |pages| pages[2].0[0] = 30),
+            ("a chunk of a directory", |pages| pages[2].0[0] = 1),
+            ("two chunks in one place", |pages| {
+                pages[2].0[CHUNK_RECORD + 4] = 0;
+            }),
+            ("data past the end", |pages| {
+                pages[0].0[2 * INODE_RECORD + 9..][..2].fill(0);
+            }),
+        ];
+        for (what, damage) in cases {
+            let mut pages = pages(&example());
+            damage(&mut pages);
+            let error = decode(&pages).err().unwrap_or_else(|| panic!("{what}"));
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_full_table_and_a_long_name_are_refused() {
+        let mut fs = Fs::new(shape());
+        let long = "n".repeat(NAME);
+        fs.open(&long, true).unwrap();
+        let error = fs.open(&format!("{long}n"), true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        for file in 1..shape().file_capacity() {
+            fs.open(&file.to_string(), true).unwrap();
+        }
+        let error = fs.open("more", true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
+}
