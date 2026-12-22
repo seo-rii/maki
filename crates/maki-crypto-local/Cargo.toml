@@ -8,7 +8,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+maki-backing.workspace = true
 maki-crypto.workspace = true
+uuid.workspace = true
+ring = "0.17"
 async-trait.workspace = true
 zeroize.workspace = true
 rand.workspace = true
@@ -25,4 +28,3 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile.workspace = true
-uuid.workspace = true

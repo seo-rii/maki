@@ -13,6 +13,7 @@
 
 pub mod gcm_siv;
 pub mod keysource;
+pub mod metadata;
 pub mod xts;
 
 pub use gcm_siv::AesGcmSivProvider;

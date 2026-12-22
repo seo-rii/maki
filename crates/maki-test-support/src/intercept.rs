@@ -115,6 +115,10 @@ struct InterceptFile {
 }
 
 impl BackingFile for InterceptFile {
+    fn slot_cipher(&self) -> Option<(&dyn maki_backing::MetadataCipher, &str)> {
+        self.inner.slot_cipher()
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let path = &self.path;
         let len = buf.len();
@@ -184,6 +188,10 @@ impl BackingFile for InterceptFile {
 }
 
 impl<B: Backing> Backing for InterceptBacking<B> {
+    fn metadata_cipher(&self) -> Option<&dyn maki_backing::MetadataCipher> {
+        self.inner.metadata_cipher()
+    }
+
     fn has_independent_file_syncs(&self) -> bool {
         self.inner.has_independent_file_syncs()
     }
