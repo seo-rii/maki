@@ -1099,7 +1099,8 @@ comparisons.
   quarter as much, and with `write_interval_ms` a FLUSH takes one tick instead
   of three. Nothing changes on the disk or for volumes in a directory.
   [Costs](docs/access-pattern-protection.md#costs) ·
-  [한국어](docs/ko/access-pattern-protection.md#비용)
+  [한국어](docs/ko/access-pattern-protection.md#비용) ·
+  [#951](https://github.com/seo-rii/maki/pull/951)
 
 *First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
 
