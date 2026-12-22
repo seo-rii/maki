@@ -1321,6 +1321,10 @@ impl SlotStore {
         shard_idx: u64,
         in_shard: impl Iterator<Item = u64> + Clone,
     ) -> Result<(), CoreError> {
+        // The journal record that depends on the space comes after all of
+        // this, so it need not wait where the backing keeps that order.
+        let backing = self.backing.clone();
+        let _order = backing.begin_barrier();
         // A metadata store's I/O failure arrives as `CoreError::Io` (the
         // `From<FormatError>` conversion), so this live write boundary
         // reports the storage error class (ENOSPC/EIO), not a format verdict.

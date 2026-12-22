@@ -5,9 +5,11 @@ use std::io;
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::{self, ThreadId};
 
 use maki_backing::{
-    lock_held, try_lock_volume, Backing, BackingFile, ContainerKeys, VolumeLock, WitnessAnswer,
+    lock_held, try_lock_volume, Backing, BackingFile, Barrier, ContainerKeys, VolumeLock,
+    WitnessAnswer,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rand::rngs::{OsRng, StdRng};
@@ -86,6 +88,8 @@ struct Shared {
     paced: bool,
     /// Notified after each attempt of that thread, and when it ends.
     attempted: Condvar,
+    /// The threads that have begun a barrier, once for each.
+    in_barrier: Mutex<Vec<ThreadId>>,
     /// [`Backing::release_writer`] succeeded.
     released: AtomicBool,
     /// Released last, once no handle can use the container any more.
@@ -318,8 +322,19 @@ impl Shared {
         }
     }
 
-    /// Commit every change made before the call, if any is not durable.
+    /// What a file or directory sync does. Every commit holds all changes
+    /// made before it, so the order that the steps of a barrier need is
+    /// there without one.
     fn sync(&self) -> io::Result<()> {
+        self.writable()?;
+        if self.in_barrier.lock().contains(&thread::current().id()) {
+            return Ok(());
+        }
+        self.make_durable()
+    }
+
+    /// Commit every change made before the call, if any is not durable.
+    fn make_durable(&self) -> io::Result<()> {
         self.writable()?;
         if self.paced {
             return self.wait(|state, changes| state.durable >= changes);
@@ -744,6 +759,7 @@ impl ContainerBacking {
             state: Mutex::new(state),
             paced: pace.is_some(),
             attempted: Condvar::new(),
+            in_barrier: Mutex::default(),
             released: AtomicBool::new(false),
             _lock: lock,
         });
@@ -962,6 +978,26 @@ impl BackingFile for ContainerFile {
     }
 }
 
+/// A barrier that one thread has begun, and that commits at its end.
+struct OneCommit<'a> {
+    shared: &'a Shared,
+    thread: ThreadId,
+}
+
+impl Barrier for OneCommit<'_> {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        self.shared.make_durable()
+    }
+}
+
+impl Drop for OneCommit<'_> {
+    fn drop(&mut self) {
+        let mut threads = self.shared.in_barrier.lock();
+        let ours = threads.iter().position(|thread| *thread == self.thread);
+        threads.swap_remove(ours.expect("the barrier was begun"));
+    }
+}
+
 impl ContainerBacking {
     fn hold(&self, state: &mut State, id: u32) -> ContainerFile {
         state.fs.hold(id);
@@ -993,6 +1029,15 @@ impl ContainerBacking {
 }
 
 impl Backing for ContainerBacking {
+    fn begin_barrier(&self) -> Box<dyn Barrier + '_> {
+        let thread = thread::current().id();
+        self.shared.in_barrier.lock().push(thread);
+        Box::new(OneCommit {
+            shared: &self.shared,
+            thread,
+        })
+    }
+
     fn check_freshness(&self) -> io::Result<()> {
         self.shared.disk.check_freshness()
     }
@@ -1009,7 +1054,7 @@ impl Backing for ContainerBacking {
                 if self.shared.released.load(Ordering::Acquire) {
                     break;
                 }
-                self.shared.sync()?;
+                self.shared.make_durable()?;
                 let state = self.shared.state.lock();
                 // A file that was let go meanwhile may have been a change.
                 if state.durable == state.changes {

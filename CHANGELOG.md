@@ -690,7 +690,7 @@ comparisons.
   and `reads = "resident"` holds the container in memory, so that nothing is
   read from the disk after the attach. With both, someone who watches the disk
   sees the same whatever the volume does. This costs a constant write
-  bandwidth, a latency of about three ticks for each FLUSH, and memory for the
+  bandwidth, a latency of one or two ticks for each FLUSH, and memory for the
   container's capacity. Both are off by default, change nothing on the disk
   and can be chosen anew at each attach. Experimental. [What still shows, and
   the costs](docs/access-pattern-protection.md#hide-when-and-how-much) ·
@@ -1091,6 +1091,16 @@ comparisons.
   checker in CI (2026-09-23).
 
 ### Changed
+
+- **Commit a volume in a container once for each barrier.** A FLUSH or a FUA
+  write is one commit of the container instead of three or more, a checkpoint
+  is two, and the first write to a new part of the volume needs none of its own.
+  Small synchronous writes became about twice as fast and write a half to a
+  quarter as much, and with `write_interval_ms` a FLUSH takes one tick instead
+  of three. Nothing changes on the disk or for volumes in a directory.
+  [Costs](docs/access-pattern-protection.md#costs) ·
+  [한국어](docs/ko/access-pattern-protection.md#비용) ·
+  [#951](https://github.com/seo-rii/maki/pull/951)
 
 *First published in `v0.1.0-rc.7`, tagged 2026-12-13 at `f6b4e97`:*
 

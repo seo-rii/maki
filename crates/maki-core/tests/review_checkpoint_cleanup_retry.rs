@@ -1,5 +1,6 @@
-//! Publishing a checkpoint does not finish journal directory cleanup.
-//! An idle worker must retry the remaining barrier after transient failure.
+//! Publishing a checkpoint does not finish journal directory cleanup, nor
+//! make it durable where the backing puts syncs off to the end. An idle
+//! worker must retry the remaining barrier after transient failure.
 
 use std::io;
 use std::sync::{
@@ -30,8 +31,18 @@ fn block() -> Superblock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::await_holding_lock)]
 async fn idle_worker_retries_a_late_directory_sync_failure() {
+    idle_worker_retries_a_late_failure("checkpoint.dirsync").await;
+}
+
+/// Everything is applied by then, and only the last barrier is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_worker_retries_a_failed_last_barrier() {
+    idle_worker_retries_a_late_failure("checkpoint.barrier").await;
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn idle_worker_retries_a_late_failure(failpoint: &str) {
     let _serial = failpoints::test_lock();
     let backing = Arc::new(CrashableBacking::new());
     init::create_volume(backing.as_ref(), block()).unwrap();
@@ -58,10 +69,10 @@ async fn idle_worker_retries_a_late_directory_sync_failure() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let counted = attempts.clone();
     let fault = failpoints::set(
-        "checkpoint.dirsync",
+        failpoint,
         FailpointAction::Callback(Arc::new(move || {
             counted.fetch_add(1, Ordering::SeqCst);
-            Some(io::Error::other("temporary journal directory sync failure"))
+            Some(io::Error::other("temporary sync failure"))
         })),
     );
     let before = clock.sleeps();

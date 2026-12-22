@@ -248,6 +248,23 @@ pub fn is_unreadable(error: &io::Error) -> bool {
     cfg!(unix) && error.raw_os_error() == Some(EIO)
 }
 
+/// A barrier of several steps ([`Backing::begin_barrier`]).
+pub trait Barrier {
+    /// Make everything durable that was written before, or say that it may
+    /// not be. Never put off, not even inside another barrier.
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
+/// The barrier of a backing that puts no sync off: every step was synced
+/// when it was made, and there is nothing to finish.
+struct EveryStep;
+
+impl Barrier for EveryStep {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A Unix file owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileOwner {
@@ -323,6 +340,29 @@ pub trait Backing: Send + Sync + 'static {
     /// behavior keep the default, so a failed sync protects every shard.
     fn has_independent_file_syncs(&self) -> bool {
         false
+    }
+
+    /// Begin a barrier of several steps, whose syncs are there for their
+    /// order: until the answer is finished or dropped, a sync that this
+    /// thread makes through this backing or its files may succeed at once
+    /// and make nothing durable. It still promises that whatever is written
+    /// after it reaches the disk no earlier than what was written before
+    /// it. Only a backing that always keeps the order of all its writes and
+    /// changes, across files, may put syncs off so, and only if a sync that
+    /// fails loses none of them: all that was written before it is part of
+    /// the next one. A container does, whose commits hold everything made so
+    /// far, those of a failed commit included. Every other one keeps this
+    /// default and syncs as ever.
+    ///
+    /// Nobody may be told that what was written since the beginning is
+    /// durable, and nothing may be done that is right only if it is, before
+    /// [`Barrier::finish`] has succeeded. What a caller notes for itself
+    /// meanwhile, such as that a file needs no further sync, stays true if
+    /// it fails, because the next sync makes up for it. A caller that needs
+    /// the order alone drops the barrier unfinished, and leaves it to the
+    /// next one to make its steps durable.
+    fn begin_barrier(&self) -> Box<dyn Barrier + '_> {
+        Box::new(EveryStep)
     }
 
     /// Validate the independent freshness authority, if this backing has one.
