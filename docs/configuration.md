@@ -556,8 +556,8 @@ A header or metadata reference may add `format`, a template with exactly one
 rest of the template is sent literally, so never put a secret there.
 Validation refuses a template with no placeholder or with several, a template
 that is not a valid header value (a control character other than tab, such as
-a pasted line end), and `format` on `crypto.key` and `tls.client_key`, which
-are loaded as stored.
+a pasted line end), and `format` on `crypto.key`, `backing.metadata_key`,
+`backing.offline_metadata_key` and `tls.client_key`.
 Within one volume configuration, references may reuse a name only when they
 declare the same source. For example, `name = "token"` in both the encrypt and
 decrypt mappings is valid with `source = "credential"` on both. Combining that
@@ -1227,9 +1227,12 @@ available to the daemon as the systemd credential `crypto-token`.
 
 Supply 32 or 64 random bytes in the local key format. Setup reuses the
 local data key as input to HKDF with separate metadata labels. With a
-remote provider, provision a separate local metadata key and keep it out
-of request headers, gRPC metadata and transport credentials. Losing the
-metadata key makes even the volume geometry unavailable to Maki.
+remote provider, provision a separate local metadata key. If the provider
+uses `crypto-token` for authorization, give the metadata key its own systemd
+credential and file. Maki rejects reuse of either metadata key reference
+for HTTP headers, gRPC metadata or a TLS client key. It compares credential
+references and cannot detect a copy of a secret stored under another name.
+Losing the metadata key makes even the volume geometry unavailable to Maki.
 
 Manual `maki volume create` selects this format only when `metadata_key` is
 set. The setting is incompatible with `rollback_protection`. Leave the
@@ -1990,8 +1993,8 @@ the array.
 ### Credential references
 
 An inline table such as `{ source = "credential", name = "crypto-token" }`,
-used by `crypto.key`, `tls.client_key`, and HTTP header and gRPC metadata
-values ([credentials](#credentials-and-secrets)).
+used by `crypto.key`, `backing.metadata_key`, `backing.offline_metadata_key`,
+`tls.client_key`, and HTTP header and gRPC metadata values ([credentials](#credentials-and-secrets)).
 
 | Key | Type | Default | Notes |
 |---|---|---|---|

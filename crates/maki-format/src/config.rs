@@ -1380,25 +1380,35 @@ impl VolumeConfig {
     /// source each one must be loaded from (the daemon's credential router
     /// dispatches on it, O-06).
     pub fn credential_refs(&self) -> Vec<&CredentialRef> {
-        self.located_credential_refs()
-            .into_iter()
+        self.local_credential_refs()
+            .chain(self.remote_credential_refs())
             .map(|(_, credential)| credential)
             .collect()
     }
 
-    /// [`Self::credential_refs`], each with the section or key that holds
-    /// it, for error messages: schema text only, never a header name.
-    fn located_credential_refs(&self) -> Vec<(&'static str, &CredentialRef)> {
+    fn metadata_key_refs(&self) -> impl Iterator<Item = (&'static str, &CredentialRef)> + Clone {
+        [
+            ("backing.metadata_key", self.backing.metadata_key.as_ref()),
+            (
+                "backing.offline_metadata_key",
+                self.backing.offline_metadata_key.as_ref(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, key)| key.map(|key| (field, key)))
+    }
+
+    fn local_credential_refs(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &CredentialRef)> + Clone {
+        self.metadata_key_refs()
+            .chain(self.crypto.key.as_ref().map(|key| ("crypto.key", key)))
+    }
+
+    /// Keep transport credentials separate from local keys. Locations
+    /// contain only schema text, never a user-supplied header name.
+    fn remote_credential_refs(&self) -> Vec<(&'static str, &CredentialRef)> {
         let mut refs = Vec::new();
-        if let Some(key) = &self.backing.metadata_key {
-            refs.push(("backing.metadata_key", key));
-        }
-        if let Some(key) = &self.backing.offline_metadata_key {
-            refs.push(("backing.offline_metadata_key", key));
-        }
-        if let Some(key) = &self.crypto.key {
-            refs.push(("crypto.key", key));
-        }
         if let Some(http) = &self.crypto.http {
             for (location, op) in [
                 ("[crypto.http.encrypt.headers]", &http.encrypt),
@@ -1441,6 +1451,10 @@ impl VolumeConfig {
     /// Validate each reference here too: public provider construction uses
     /// this preflight without validating unrelated volume settings.
     pub fn validate_credential_sources(&self) -> Result<(), ConfigError> {
+        self.validate_credential_sources_on(HostView::Live)
+    }
+
+    fn validate_credential_sources_on(&self, host: HostView) -> Result<(), ConfigError> {
         if let Some(offline) = &self.backing.offline_metadata_key {
             if offline.source != "file" || self.backing.metadata_key.is_none() {
                 return Err(invalid(
@@ -1454,8 +1468,9 @@ impl VolumeConfig {
             ));
         }
         let mut sources = BTreeMap::new();
-        let credentials = self.located_credential_refs();
-        for (_, credential) in &credentials {
+        let remote = self.remote_credential_refs();
+        let credentials = self.local_credential_refs().chain(remote.iter().copied());
+        for (_, credential) in credentials.clone() {
             if let Some(previous) = sources.insert(&credential.name, &credential.source) {
                 if previous != &credential.source {
                     return Err(invalid(
@@ -1466,6 +1481,15 @@ impl VolumeConfig {
         }
         for (location, credential) in credentials {
             validate_credential(credential).map_err(located(location))?;
+        }
+        for (field, key) in self.metadata_key_refs() {
+            for (location, credential) in &remote {
+                if key.same_source_as(credential, host) {
+                    return Err(invalid(format!(
+                        "{field} and {location} must use separate credentials"
+                    )));
+                }
+            }
         }
         // Keys and TLS private keys are loaded as they are stored; only
         // header and metadata values are formatted. A template there would
@@ -1630,7 +1654,7 @@ impl VolumeConfig {
         }
         self.geometry().map_err(|e| invalid(e.to_string()))?;
         // Validate credential names before using file references in layout checks.
-        self.validate_credential_sources()?;
+        self.validate_credential_sources_on(host)?;
         self.validate_settings(host)?;
         self.validate_provider_sections(host)?;
         if !self
@@ -1916,6 +1940,40 @@ fn validate_header_value(value: &str) -> Result<(), ConfigError> {
     http::HeaderValue::from_str(value)
         .map(|_| ())
         .map_err(|_| invalid("invalid HTTP header or gRPC metadata value"))
+}
+
+impl CredentialRef {
+    /// Compare the sources the loaders resolve, independent of any
+    /// template applied after a secret is read.
+    fn same_source_as(&self, other: &Self, host: HostView) -> bool {
+        if self.source != other.source {
+            return false;
+        }
+        if self.name == other.name {
+            return true;
+        }
+        match self.source.as_str() {
+            "file" => {
+                #[cfg(unix)]
+                if matches!(host, HostView::Live) {
+                    use std::os::unix::fs::MetadataExt;
+                    if let (Ok(a), Ok(b)) = (
+                        std::fs::metadata(&self.name),
+                        std::fs::metadata(&other.name),
+                    ) {
+                        return a.dev() == b.dev() && a.ino() == b.ino();
+                    }
+                }
+                host.resolve(self.name.as_ref()) == host.resolve(other.name.as_ref())
+            }
+            "env" => {
+                // Match maki_crypto_local::keysource::env_var_name.
+                let name = |s: &str| s.to_uppercase().replace(['-', '.'], "_");
+                name(&self.name) == name(&other.name)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn validate_credential(c: &CredentialRef) -> Result<(), ConfigError> {
@@ -3113,14 +3171,8 @@ impl VolumeConfig {
             }
         }
         let root = host.resolve(self.backing.root.as_ref());
-        for (field, key) in [
-            ("backing.metadata_key", self.backing.metadata_key.as_ref()),
-            (
-                "backing.offline_metadata_key",
-                self.backing.offline_metadata_key.as_ref(),
-            ),
-        ] {
-            if let Some(key) = key.filter(|key| key.source == "file") {
+        for (field, key) in self.metadata_key_refs() {
+            if key.source == "file" {
                 let file = host.resolve(key.name.as_ref());
                 if file.starts_with(&root) || root.starts_with(&file) {
                     return Err(invalid(format!("{field} must be outside backing.root")));
