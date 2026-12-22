@@ -187,7 +187,7 @@ fn write_slot_at(
     header: &[u8; SLOT_HEADER_SIZE as usize],
     ciphertext: &[u8],
 ) -> Result<(), CoreError> {
-    data.write_at(offset, header)?;
+    SlotHeader::write_at(data, offset, header)?;
     data.write_at(offset + u64::from(SLOT_HEADER_SIZE), ciphertext)?;
     Ok(())
 }
@@ -451,7 +451,7 @@ fn probe_slot(
         .map_err(|error| slot_read_error(unit, "slot", error))?;
     let (header, body) = buffer.split_at(SLOT_HEADER_SIZE as usize);
     if !all_zero(header) {
-        return Ok(SlotHeader::decode(header)
+        return Ok(SlotHeader::decode_at(shard.data.as_ref(), offset, header)
             .ok()
             .filter(|h| h.unit_index == unit)
             .map_or(Probe::Damaged(DAMAGED_HEADER), Probe::Header));
@@ -487,7 +487,7 @@ fn unit_header(
         .data
         .read_at(offset, &mut header)
         .map_err(|error| slot_read_error(unit, "slot", error))?;
-    Ok(SlotHeader::decode(&header)
+    Ok(SlotHeader::decode_at(shard.data.as_ref(), offset, &header)
         .ok()
         .filter(|h| h.unit_index == unit))
 }
@@ -2089,11 +2089,12 @@ impl SlotStore {
                 .data
                 .read_at(offset, &mut header_bytes)
                 .map_err(|error| slot_read_error(unit, "slot", error))?;
-            let header = SlotHeader::decode(&header_bytes).map_err(|e| {
-                CoreError::Corrupt(format!(
-                    "unit {unit}: allocated but slot header invalid: {e}"
-                ))
-            })?;
+            let header = SlotHeader::decode_at(shard.data.as_ref(), offset, &header_bytes)
+                .map_err(|e| {
+                    CoreError::Corrupt(format!(
+                        "unit {unit}: allocated but slot header invalid: {e}"
+                    ))
+                })?;
             if header.unit_index != unit {
                 return Err(CoreError::Corrupt(format!(
                     "unit {unit}: slot header claims unit {}",

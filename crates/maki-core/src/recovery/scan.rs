@@ -4,11 +4,11 @@
 
 use std::ops::Range;
 
-use maki_backing::BackingFile;
+use maki_backing::{BackingFile, MetadataCipher};
 use maki_format::geometry::Geometry;
 pub(super) use maki_format::journal::RecordHeader;
 use maki_format::journal::{
-    JournalRecord, ScanOutcome, MAX_PAYLOAD, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
+    record_header_size, JournalRecord, ScanOutcome, MAX_PAYLOAD, SEGMENT_HEADER_SIZE,
 };
 
 use super::{RecoveryError, RecoveryProgress};
@@ -134,6 +134,8 @@ impl<'a> BodyReader<'a> {
 }
 
 pub(super) struct SegmentScanner<'a> {
+    /// Volume cipher and canonical path of a sealed segment.
+    pub sealed: Option<(&'a dyn MetadataCipher, &'a str)>,
     pub file: &'a dyn BackingFile,
     pub header: &'a [u8; SEGMENT_HEADER_SIZE],
     pub body_len: u64,
@@ -149,6 +151,30 @@ pub(super) struct SegmentScanner<'a> {
 }
 
 impl SegmentScanner<'_> {
+    /// Only a damaged header follows the durable/torn-tail policy.
+    /// Operational failures must stop the scan even after the last sync.
+    fn decode_header(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<Option<RecordHeader>, RecoveryError> {
+        let opened;
+        let header = if let Some((cipher, path)) = self.sealed {
+            opened = match cipher.unseal(path, offset, bytes) {
+                Ok(header) => header,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            &opened[..]
+        } else {
+            bytes
+        };
+        let header = header.try_into().map_err(|_| {
+            RecoveryError::Corrupt("unexpected journal record header length".into())
+        })?;
+        Ok(RecordHeader::decode(header))
+    }
+
     /// Only uncovered, CRC-valid, geometry-valid payloads are retained. A
     /// covered record or an invalid geometry candidate uses fixed scratch;
     /// the caller controls whether superseded records remain in memory.
@@ -228,6 +254,7 @@ impl SegmentScanner<'_> {
         let mut record_count = 0u64;
         let mut read_end = 0u64;
         let mut required_boundary_seen = false;
+        let width = record_header_size(self.sealed.is_some());
 
         let outcome = loop {
             if position == self.body_len {
@@ -239,17 +266,18 @@ impl SegmentScanner<'_> {
                 )
             })?;
             let in_durable = position < self.durable_len;
-            let mut bytes = [0u8; RECORD_HEADER_SIZE];
-            let header_len = (self.body_len - position).min(RECORD_HEADER_SIZE as u64) as usize;
+            let mut frame = [0u8; record_header_size(true)];
+            let header_len = (self.body_len - position).min(width as u64) as usize;
+            let bytes = &mut frame[..header_len];
             let header_at = SEGMENT_HEADER_SIZE as u64 + position;
             if header_alone {
-                self.file.read_at(header_at, &mut bytes[..header_len])?;
+                self.file.read_at(header_at, bytes)?;
             } else {
-                reader.read(header_at, &mut bytes[..header_len])?;
+                reader.read(header_at, bytes)?;
             }
             read_end = position + header_len as u64;
-            let decoded = if header_len == RECORD_HEADER_SIZE {
-                RecordHeader::decode(&bytes)
+            let decoded = if header_len == width {
+                self.decode_header(header_at, bytes)?
             } else {
                 None
             };
@@ -296,7 +324,7 @@ impl SegmentScanner<'_> {
                     reason: format!("sequence {} where {} expected", header.sequence, expected),
                 };
             }
-            let record_len = RECORD_HEADER_SIZE as u64 + u64::from(header.payload_len);
+            let record_len = width as u64 + u64::from(header.payload_len);
             if record_len > self.body_len - position {
                 break if in_durable {
                     ScanOutcome::Corrupt {
@@ -319,9 +347,9 @@ impl SegmentScanner<'_> {
                 .then(|| vec![0u8; header.payload_len as usize]);
             let mut crc = crc32fast::Hasher::new();
             let mut candidate_fingerprint = fingerprint.clone();
-            candidate_fingerprint.update(&bytes);
+            candidate_fingerprint.update(bytes);
             let mut candidate_header_fingerprint = header_fingerprint.clone();
-            candidate_header_fingerprint.update(&bytes);
+            candidate_header_fingerprint.update(bytes);
             let mut read = 0usize;
             if payloads == Payloads::Skip {
                 // An earlier full scan read and checked these bytes.
@@ -334,10 +362,7 @@ impl SegmentScanner<'_> {
                     Some(payload) => &mut payload[read..read + count],
                     None => &mut scratch[..count],
                 };
-                reader.read(
-                    SEGMENT_HEADER_SIZE as u64 + position + RECORD_HEADER_SIZE as u64 + read as u64,
-                    chunk,
-                )?;
+                reader.read(header_at + width as u64 + read as u64, chunk)?;
                 read_end += count as u64;
                 crc.update(chunk);
                 candidate_fingerprint.update(chunk);
@@ -434,7 +459,7 @@ mod tests {
 
     use super::*;
     use maki_backing::{Backing, MemBacking};
-    use maki_format::journal::{encode_record, SegmentHeader};
+    use maki_format::journal::{encode_record, SegmentHeader, RECORD_HEADER_SIZE};
     use uuid::Uuid;
 
     struct UnreadableTail {
@@ -507,6 +532,7 @@ mod tests {
         let file = UnreadableTail { bytes };
         let geometry = Geometry::compute(512, 512, 512, 512, 1 << 20, 1 << 16).unwrap();
         let result = SegmentScanner {
+            sealed: None,
             file: &file,
             header: &header,
             body_len: body.len() as u64,
@@ -552,6 +578,7 @@ mod tests {
         file.write_at(SEGMENT_HEADER_SIZE as u64, body).unwrap();
         let geometry = Geometry::compute(512, 512, 512, 512, 1 << 20, 1 << 16).unwrap();
         SegmentScanner {
+            sealed: None,
             file: file.as_ref(),
             header: &header,
             body_len: body.len() as u64,
@@ -754,6 +781,7 @@ mod tests {
         geometry: &'a Geometry,
     ) -> SegmentScanner<'a> {
         SegmentScanner {
+            sealed: None,
             file,
             header,
             body_len,

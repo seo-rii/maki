@@ -424,6 +424,61 @@ fn superblock_envelope_v2_and_v3_golden_vectors_frozen() {
     assert_eq!(volume.superblock, model);
 }
 
+/// Freeze the storage boundary separately from the randomized AEAD. The
+/// cipher double checks the entire plaintext, path and offset and returns
+/// fixed frame bytes. The independent HKDF/AES vectors live in
+/// maki-crypto-local/tests/metadata.rs.
+#[test]
+fn sealed_superblock_v1_golden_vector() {
+    use maki_backing::{Backing, MemBacking, MetadataCipher, METADATA_OVERHEAD};
+    use maki_format::layout::{SUPERBLOCK_A, SUPERBLOCK_NEXT};
+    use maki_format::sealed::{has_sealed_superblock, SealedBacking};
+    use std::sync::Arc;
+
+    struct Cipher(Vec<u8>);
+    impl MetadataCipher for Cipher {
+        fn seal(&self, path: &str, offset: u64, data: &[u8]) -> std::io::Result<Vec<u8>> {
+            assert_eq!((path, offset), (SUPERBLOCK_A, 0));
+            assert_eq!(data, self.0);
+            Ok((0..data.len() + METADATA_OVERHEAD)
+                .map(|i| i as u8)
+                .collect())
+        }
+
+        fn unseal(&self, path: &str, offset: u64, frame: &[u8]) -> std::io::Result<Vec<u8>> {
+            if frame != self.seal(path, offset, &self.0)? {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            Ok(self.0.clone())
+        }
+    }
+
+    let model = superblock();
+    let bytes = image(&superblock_layout(2), include!("golden/superblock_v2.crc"));
+    let cipher = Arc::new(Cipher(bytes.clone()));
+    let disk = Arc::new(MemBacking::new());
+    let volume = SealedBacking::new(
+        disk.clone(),
+        cipher.clone(),
+        cipher.clone(),
+        model.volume_uuid,
+    );
+    let staged = volume.open(SUPERBLOCK_NEXT, true).unwrap();
+    staged.set_len(bytes.len() as u64).unwrap();
+    staged.write_at(0, &bytes).unwrap();
+    drop(staged);
+    volume.rename(SUPERBLOCK_NEXT, SUPERBLOCK_A).unwrap();
+    let raw = disk.open(SUPERBLOCK_A, false).unwrap();
+    assert_eq!(raw.len().unwrap(), 4132);
+    let mut frame = [0u8; 4132];
+    raw.read_at(0, &mut frame).unwrap();
+    let frozen: u32 = include!("golden/sealed_superblock_v1.crc");
+    assert_eq!(&frame[..8], b"MAKIMET1");
+    assert_eq!(crc32fast::hash(&frame), frozen);
+    assert!(has_sealed_superblock(disk.as_ref()).unwrap());
+    assert_eq!(SealedBacking::read_superblock(disk, cipher).unwrap(), model);
+}
+
 // ---------- slot header ----------
 
 #[rustfmt::skip]
@@ -591,7 +646,8 @@ fn key_canary_golden_vectors_frozen() {
 
 /// Every record magic the format crate defines, with the files under
 /// `golden/` that freeze its encoding.
-const FROZEN_RECORDS: [(&str, &[&str]); 10] = [
+const FROZEN_RECORDS: [(&str, &[&str]); 11] = [
+    ("MAKIMET1", &["sealed_superblock_v1.crc"]),
     (
         "MAKISB01",
         &[

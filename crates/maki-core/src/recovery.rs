@@ -40,7 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use maki_backing::{Backing, BackingFile, VolumeLock};
+use maki_backing::{Backing, BackingFile, MetadataCipher, VolumeLock};
 use maki_format::ab::AbStore;
 use maki_format::canary::KeyCanary;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
@@ -48,8 +48,8 @@ use maki_format::codec::strip_verify_crc;
 use maki_format::durable_proof::{DurableProof, DurableProofStore};
 use maki_format::geometry::Geometry;
 use maki_format::journal::{
-    max_segment_file_size, DurableMark, JournalRecord, ScanOutcome, SegmentHeader,
-    DURABLE_MARK_SIZE, RECORD_HEADER_SIZE, SEGMENT_HEADER_SIZE,
+    max_segment_file_size, record_header_size, DurableMark, JournalRecord, ScanOutcome,
+    SegmentHeader, DURABLE_MARK_SIZE, SEGMENT_HEADER_SIZE,
 };
 use maki_format::layout;
 use maki_format::superblock::{
@@ -211,6 +211,7 @@ impl JournalScan {
 /// and record count with the scan's fingerprint of what this pass reads (the
 /// header fingerprint, or the content fingerprint that covers every payload).
 struct Rescan<'a> {
+    cipher: Option<&'a dyn MetadataCipher>,
     file: Arc<dyn BackingFile>,
     header: [u8; SEGMENT_HEADER_SIZE],
     body_len: u64,
@@ -222,7 +223,7 @@ struct Rescan<'a> {
 
 impl<'a> Rescan<'a> {
     fn open(
-        backing: &Arc<dyn Backing>,
+        backing: &'a Arc<dyn Backing>,
         superblock: &'a Superblock,
         segment: &'a SegmentInfo,
         prefix: &'a VerifiedPrefix,
@@ -231,11 +232,15 @@ impl<'a> Rescan<'a> {
         let file = backing.open(&prefix.path, false)?;
         let mut header = [0u8; SEGMENT_HEADER_SIZE];
         file.read_at(0, &mut header)?;
-        let decoded = SegmentHeader::decode(&header).map_err(|error| {
-            RecoveryError::Corrupt(format!(
-                "journal segment {name} changed after validation: {error}"
-            ))
-        })?;
+        let cipher = backing.metadata_cipher();
+        let decoded =
+            SegmentHeader::decode_at(&header, cipher, &prefix.path, superblock.volume_uuid)
+                .map_err(|error| match error {
+                    FormatError::Io(error) => RecoveryError::Io(error),
+                    error => RecoveryError::Corrupt(format!(
+                        "journal segment {name} changed after validation: {error}"
+                    )),
+                })?;
         if decoded.segment_index != segment.index
             || decoded.base_sequence != segment.base_sequence
             || decoded.volume_uuid != superblock.volume_uuid
@@ -249,6 +254,7 @@ impl<'a> Rescan<'a> {
                 RecoveryError::Corrupt(format!("journal segment {name} is too short"))
             })?;
         Ok(Self {
+            cipher,
             file,
             header,
             body_len,
@@ -265,6 +271,9 @@ impl<'a> Rescan<'a> {
         progress: &'s RecoveryProgress<'s>,
     ) -> SegmentScanner<'s> {
         SegmentScanner {
+            sealed: self
+                .cipher
+                .map(|cipher| (cipher, self.prefix.path.as_str())),
             file: self.file.as_ref(),
             header: &self.header,
             body_len: self.body_len,
@@ -393,6 +402,7 @@ impl ReplayRecords<'_> {
 /// before applying any discard in that batch, even for a superseded write.
 #[derive(Default)]
 struct ReplayShards {
+    header_len: usize,
     created: BTreeSet<u64>,
     pending: BTreeMap<u64, u64>,
     batch_bytes: usize,
@@ -404,7 +414,7 @@ impl ReplayShards {
         if self.missing.is_some() {
             return;
         }
-        let bytes = RECORD_HEADER_SIZE + header.payload_len as usize;
+        let bytes = self.header_len + header.payload_len as usize;
         if starts_replay_batch(self.batch_bytes, bytes) {
             // A later batch cannot supply an earlier batch's missing shard.
             if let Some(&unit) = self.pending.values().next() {
@@ -716,6 +726,7 @@ fn checkpoint_validated_replay(
     let allow_discard = store.supports_discard();
     let mut batch = Vec::new();
     let mut batch_bytes = 0usize;
+    let header_len = record_header_size(backing.metadata_cipher().is_some());
 
     // The scan pushed a verified prefix with every segment it accepted; a
     // shorter list would end the zip early and skip acknowledged records.
@@ -725,7 +736,7 @@ fn checkpoint_validated_replay(
             checkpoint_state.checkpoint_sequence,
             progress,
             |record| {
-                let record_bytes = RECORD_HEADER_SIZE.saturating_add(record.payload.len());
+                let record_bytes = header_len.saturating_add(record.payload.len());
                 if starts_replay_batch(batch_bytes, record_bytes) {
                     apply_replay_batch(store, &mut batch, allow_discard, progress)?;
                     batch_bytes = 0;
@@ -880,7 +891,10 @@ pub(crate) fn summarize_journal(
         check_checkpoint_horizon(checkpoint_sequence, proof)?;
     }
     let mut latest = BTreeMap::new();
-    let mut shards = ReplayShards::default();
+    let mut shards = ReplayShards {
+        header_len: record_header_size(backing.metadata_cipher().is_some()),
+        ..ReplayShards::default()
+    };
     let mut scan = scan_journal_with_proof(
         backing,
         superblock,
@@ -1203,8 +1217,15 @@ impl SegmentContext<'_> {
 
         let mut header_bytes = [0u8; SEGMENT_HEADER_SIZE];
         file.read_at(0, &mut header_bytes)?;
-        let header = match SegmentHeader::decode(&header_bytes) {
+        let cipher = self.backing.metadata_cipher();
+        let header = match SegmentHeader::decode_at(
+            &header_bytes,
+            cipher,
+            &path,
+            self.superblock.volume_uuid,
+        ) {
             Ok(h) => h,
+            Err(FormatError::Io(error)) => return Err(error.into()),
             Err(e) => {
                 if is_last && marked_durable.is_none() {
                     // A never-written (zero-filled) final segment is a
@@ -1217,8 +1238,13 @@ impl SegmentContext<'_> {
                     // this when the write tore and the failed creation's
                     // cleanup never finished. It holds no record byte, and
                     // no acknowledged record can live at its index.
+                    let damaged = if cipher.is_some() {
+                        matches!(e, FormatError::BadChecksum(_))
+                    } else {
+                        strip_verify_crc(&header_bytes, "journal segment header").is_err()
+                    };
                     let torn_creation = len == SEGMENT_HEADER_SIZE as u64
-                        && strip_verify_crc(&header_bytes, "journal segment header").is_err()
+                        && damaged
                         && above_durable_evidence(index, proof, mark);
                     if unwritten || torn_creation {
                         return Ok(SegmentVerdict::Discard { path });
@@ -1279,6 +1305,7 @@ impl SegmentContext<'_> {
             body_len
         };
         let scanned = SegmentScanner {
+            sealed: cipher.map(|cipher| (cipher, path.as_str())),
             file: file.as_ref(),
             header: &header_bytes,
             body_len,
@@ -1674,6 +1701,7 @@ pub(crate) mod fuzzing {
         let file = SegmentFile { bytes };
         let mut replay = Vec::new();
         let scanned = SegmentScanner {
+            sealed: None,
             file: &file,
             header: &header,
             body_len: segment.body.len() as u64,

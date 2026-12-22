@@ -837,6 +837,13 @@ impl Default for CircuitBreakerSection {
 #[serde(deny_unknown_fields)]
 pub struct BackingSection {
     pub root: String,
+    /// Supplying this reference selects the sealed outer metadata format.
+    #[serde(default)]
+    pub metadata_key: Option<CredentialRef>,
+    /// Explicit source of the same secret for offline creation and checks,
+    /// where the service's systemd credential is unavailable.
+    #[serde(default)]
+    pub offline_metadata_key: Option<CredentialRef>,
     /// Optional independent witness store used to detect rollback of the
     /// primary backing tree. Existing plain volumes are never enrolled by
     /// opening them with this section present.
@@ -1383,6 +1390,12 @@ impl VolumeConfig {
     /// it, for error messages: schema text only, never a header name.
     fn located_credential_refs(&self) -> Vec<(&'static str, &CredentialRef)> {
         let mut refs = Vec::new();
+        if let Some(key) = &self.backing.metadata_key {
+            refs.push(("backing.metadata_key", key));
+        }
+        if let Some(key) = &self.backing.offline_metadata_key {
+            refs.push(("backing.offline_metadata_key", key));
+        }
         if let Some(key) = &self.crypto.key {
             refs.push(("crypto.key", key));
         }
@@ -1428,6 +1441,18 @@ impl VolumeConfig {
     /// Validate each reference here too: public provider construction uses
     /// this preflight without validating unrelated volume settings.
     pub fn validate_credential_sources(&self) -> Result<(), ConfigError> {
+        if let Some(offline) = &self.backing.offline_metadata_key {
+            if offline.source != "file" || self.backing.metadata_key.is_none() {
+                return Err(invalid(
+                    "backing.offline_metadata_key requires backing.metadata_key and a file credential",
+                ));
+            }
+        }
+        if self.backing.metadata_key.is_some() && self.backing.rollback_protection.is_some() {
+            return Err(invalid(
+                "backing.metadata_key and backing.rollback_protection select incompatible outer formats",
+            ));
+        }
         let mut sources = BTreeMap::new();
         let credentials = self.located_credential_refs();
         for (_, credential) in &credentials {
@@ -1451,6 +1476,11 @@ impl VolumeConfig {
         let crypto = &self.crypto;
         for (field, credential) in [
             ("crypto.key", crypto.key.as_ref()),
+            ("backing.metadata_key", self.backing.metadata_key.as_ref()),
+            (
+                "backing.offline_metadata_key",
+                self.backing.offline_metadata_key.as_ref(),
+            ),
             (
                 "crypto.http.tls.client_key",
                 client_key(crypto.http.as_ref().and_then(|s| s.tls.as_ref())),
@@ -2139,7 +2169,8 @@ impl VolumeConfig {
         // Progress guarantee: after an inline reclaim only the active segment
         // remains, and the largest single request must still fit under the
         // hard limit, or the journal could refuse writes forever.
-        let record = crate::journal::max_record_len(self.crypto.capabilities.max_ciphertext_size);
+        let record = crate::journal::record_header_size(self.backing.metadata_key.is_some()) as u64
+            + u64::from(self.crypto.capabilities.max_ciphertext_size);
         let progress_overflow =
             || invalid("journal progress bound exceeds u64 byte accounting range");
         let needed = crate::journal::minimum_journal_limit(seg, record, units_per_request)
@@ -3082,6 +3113,28 @@ impl VolumeConfig {
             }
         }
         let root = host.resolve(self.backing.root.as_ref());
+        for (field, key) in [
+            ("backing.metadata_key", self.backing.metadata_key.as_ref()),
+            (
+                "backing.offline_metadata_key",
+                self.backing.offline_metadata_key.as_ref(),
+            ),
+        ] {
+            if let Some(key) = key.filter(|key| key.source == "file") {
+                let file = host.resolve(key.name.as_ref());
+                if file.starts_with(&root) || root.starts_with(&file) {
+                    return Err(invalid(format!("{field} must be outside backing.root")));
+                }
+                if [&control, &nbd]
+                    .iter()
+                    .any(|socket| file.starts_with(socket) || socket.starts_with(&file))
+                {
+                    return Err(invalid(format!(
+                        "{field} conflicts with a configured socket path"
+                    )));
+                }
+            }
+        }
         let witness = self
             .backing
             .rollback_protection

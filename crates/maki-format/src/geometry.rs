@@ -168,6 +168,30 @@ impl Geometry {
         Ok(geometry)
     }
 
+    /// Include the outer nonce and tag on each A/B copy. Slot headers
+    /// retain their original footprint.
+    pub fn sealed_capacity_plan(
+        &self,
+        envelope: MetadataEnvelope,
+    ) -> Result<CapacityPlan, FormatError> {
+        let mut plan = self.capacity_plan(envelope)?;
+        let pair = 2 * maki_backing::METADATA_OVERHEAD as u64;
+        let overflow = || FormatError::Overflow("sealed metadata capacity".into());
+        let maps = plan.num_shards.checked_mul(pair).ok_or_else(overflow)?;
+        plan.allocation_map_ab_bytes = plan
+            .allocation_map_ab_bytes
+            .checked_add(maps)
+            .ok_or_else(overflow)?;
+        if envelope.has_discard_maps() {
+            plan.discard_map_ab_bytes = plan.allocation_map_ab_bytes;
+        }
+        plan.catalog_ab_bytes = plan
+            .catalog_ab_bytes
+            .checked_add(pair)
+            .ok_or_else(overflow)?;
+        Ok(plan)
+    }
+
     pub fn num_units(&self) -> u64 {
         self.max_virtual_size / self.crypto_unit_size as u64
     }

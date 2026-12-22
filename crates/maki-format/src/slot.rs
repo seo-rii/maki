@@ -1,5 +1,7 @@
 //! Ciphertext slot header (SPEC §14). Fixed 64 bytes, CRC-protected.
 
+use maki_backing::{BackingFile, METADATA_OVERHEAD};
+
 use crate::codec::{Reader, Writer};
 use crate::error::FormatError;
 
@@ -15,7 +17,55 @@ pub struct SlotHeader {
     pub ciphertext_crc: u32,
 }
 
+// The first 36 bytes include every live field. The outer tag and nonce
+// occupy the old reserved bytes and CRC, leaving slots and alignment intact.
+const LIVE: usize = SLOT_HEADER_SIZE as usize - METADATA_OVERHEAD;
+const _: () = assert!(LIVE == 36);
+
 impl SlotHeader {
+    /// Write the canonical header at its final shard offset. A sparse hole
+    /// never passes through this encoder.
+    pub fn write_at(
+        file: &dyn BackingFile,
+        offset: u64,
+        header: &[u8; SLOT_HEADER_SIZE as usize],
+    ) -> Result<(), FormatError> {
+        if let Some((cipher, path)) = file.slot_cipher() {
+            let frame = cipher.seal(path, offset, &header[..LIVE])?;
+            if frame.len() != header.len() {
+                return Err(FormatError::Invalid(
+                    "wrong sealed slot header length".into(),
+                ));
+            }
+            file.write_at(offset, &frame)?;
+        } else {
+            file.write_at(offset, header)?;
+        }
+        Ok(())
+    }
+
+    /// Authenticate a physical header before using its index, sequence or
+    /// length. A failed check remains a damaged header for the slot probe.
+    pub fn decode_at(
+        file: &dyn BackingFile,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Self, FormatError> {
+        let Some((cipher, path)) = file.slot_cipher() else {
+            return Self::decode(data);
+        };
+        if data.len() != SLOT_HEADER_SIZE as usize {
+            return Err(FormatError::Invalid(
+                "wrong sealed slot header length".into(),
+            ));
+        }
+        let live = cipher.unseal(path, offset, data)?;
+        if live.len() != LIVE {
+            return Err(FormatError::Invalid("wrong slot plaintext length".into()));
+        }
+        Self::decode_fields(&live)
+    }
+
     /// Encode a header whose write sequence is known to be positive.
     ///
     /// # Panics
@@ -54,8 +104,14 @@ impl SlotHeader {
             return Err(FormatError::BadMagic("slot header".to_string()));
         }
         let payload = crate::codec::strip_verify_crc(data, "slot header")?;
+        Self::decode_fields(payload)
+    }
+
+    fn decode_fields(payload: &[u8]) -> Result<Self, FormatError> {
         let mut r = Reader::new(payload);
-        let _magic = r.take(8)?;
+        if r.take(8)? != SLOT_MAGIC {
+            return Err(FormatError::BadMagic("slot header".to_string()));
+        }
         let unit_index = r.u64()?;
         let write_sequence = r.u64()?;
         if write_sequence == 0 {

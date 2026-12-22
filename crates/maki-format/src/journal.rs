@@ -1,7 +1,11 @@
 //! Ciphertext journal record framing and segment scanning (SPEC §23, §43).
 //!
-//! Record: `MJR1 | sequence u64 | unit_index u64 | payload_len u32 |`
+//! The ordinary format and the inner header of a sealed record use
+//! `MJR1 | sequence u64 | unit_index u64 | payload_len u32 |`
 //! `payload_crc u32 | header_crc u32 | payload…` (header = 32 bytes).
+//! A sealed segment retains the same 48-byte header size. Each record
+//! wraps its header in a separate frame at its physical offset and leaves
+//! the already encrypted payload unchanged.
 //!
 //! Scanning distinguishes:
 //! - `Clean` — segment ends exactly after the last record (or in zeros),
@@ -29,6 +33,7 @@
 //! the final segment only its header is proven, so damage after it is a
 //! torn tail (M-007, S-04).
 
+use maki_backing::MetadataCipher;
 use uuid::Uuid;
 
 use crate::codec::{strip_verify_crc, Reader, Writer};
@@ -36,6 +41,18 @@ use crate::error::FormatError;
 
 pub const RECORD_MAGIC: &[u8; 4] = b"MJR1";
 pub const RECORD_HEADER_SIZE: usize = 32;
+
+/// Physical header size charged to disk, including any nonce and tag.
+/// The payload is already ciphertext and remains byte-for-byte unchanged.
+pub const fn record_header_size(sealed: bool) -> usize {
+    RECORD_HEADER_SIZE
+        + if sealed {
+            maki_backing::METADATA_OVERHEAD
+        } else {
+            0
+        }
+}
+
 /// Byte budget for one largest framed record, excluding the synced segment header.
 pub fn max_record_len(max_payload_size: u32) -> u64 {
     RECORD_HEADER_SIZE as u64 + u64::from(max_payload_size)
@@ -173,6 +190,20 @@ pub fn encode_record_parts(
     unit_index: u64,
     payload: &[u8],
 ) -> Result<Vec<u8>, FormatError> {
+    let header = encode_record_header(sequence, unit_index, payload)?;
+    let mut out = Vec::with_capacity(RECORD_HEADER_SIZE + payload.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Encode just the fixed header. The sealed writer encrypts this part
+/// separately and still copies the ciphertext payload only once.
+pub fn encode_record_header(
+    sequence: u64,
+    unit_index: u64,
+    payload: &[u8],
+) -> Result<[u8; RECORD_HEADER_SIZE], FormatError> {
     if sequence == u64::MAX {
         return Err(FormatError::Invalid(
             "journal sequence has no representable successor".into(),
@@ -184,17 +215,15 @@ pub fn encode_record_parts(
             payload.len()
         )));
     }
-    let mut header = Writer::with_capacity(RECORD_HEADER_SIZE + payload.len());
-    header
-        .bytes(RECORD_MAGIC)
-        .u64(sequence)
-        .u64(unit_index)
-        .u32(payload.len() as u32)
-        .u32(crc32fast::hash(payload));
-    let mut out = header.finish_with_crc();
-    debug_assert_eq!(out.len(), RECORD_HEADER_SIZE);
-    out.extend_from_slice(payload);
-    Ok(out)
+    let mut header = [0; RECORD_HEADER_SIZE];
+    header[..4].copy_from_slice(RECORD_MAGIC);
+    header[4..12].copy_from_slice(&sequence.to_le_bytes());
+    header[12..20].copy_from_slice(&unit_index.to_le_bytes());
+    header[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    header[24..28].copy_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    let crc = crc32fast::hash(&header[..28]);
+    header[28..].copy_from_slice(&crc.to_le_bytes());
+    Ok(header)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +415,64 @@ pub struct SegmentHeader {
 }
 
 impl SegmentHeader {
+    /// The sealed header uses the same 48 bytes as an ordinary segment. Its
+    /// volume-specific key binds the UUID, the segment path binds the index,
+    /// and authentication replaces the magic and CRC. This leaves 20 bytes for
+    /// the version and counters inside the frame.
+    pub fn encode_at(
+        &self,
+        cipher: Option<&dyn MetadataCipher>,
+        path: &str,
+    ) -> Result<Vec<u8>, FormatError> {
+        let Some(cipher) = cipher else {
+            return Ok(self.encode());
+        };
+        let mut body = [0; 20];
+        body[..4].copy_from_slice(&SEGMENT_VERSION.to_le_bytes());
+        body[4..12].copy_from_slice(&self.segment_index.to_le_bytes());
+        body[12..].copy_from_slice(&self.base_sequence.to_le_bytes());
+        let bytes = cipher.seal(path, 0, &body)?;
+        if bytes.len() != SEGMENT_HEADER_SIZE {
+            return Err(FormatError::Invalid("sealed segment header length".into()));
+        }
+        Ok(bytes)
+    }
+
+    /// Read a segment in the backing's configured format. A sealed write
+    /// omits the UUID because the authenticated volume selects the key.
+    pub fn decode_at(
+        bytes: &[u8; SEGMENT_HEADER_SIZE],
+        cipher: Option<&dyn MetadataCipher>,
+        path: &str,
+        volume_uuid: Uuid,
+    ) -> Result<SegmentHeader, FormatError> {
+        let Some(cipher) = cipher else {
+            return SegmentHeader::decode(bytes);
+        };
+        let body = cipher.unseal(path, 0, bytes).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                FormatError::BadChecksum("journal segment authentication".into())
+            } else {
+                FormatError::Io(error)
+            }
+        })?;
+        if body.len() != 20 {
+            return Err(FormatError::Invalid("sealed segment header length".into()));
+        }
+        let mut reader = Reader::new(&body);
+        let version = reader.u32()?;
+        if version != SEGMENT_VERSION {
+            return Err(FormatError::Unsupported(format!(
+                "journal segment version {version}"
+            )));
+        }
+        Ok(SegmentHeader {
+            segment_index: reader.u64()?,
+            volume_uuid,
+            base_sequence: reader.u64()?,
+        })
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.bytes(SEGMENT_MAGIC)
