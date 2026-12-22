@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use common::{create, image, machine, open, process, KEYS};
-use maki_backing::{Backing, MemBacking};
-use maki_container::{ContainerBacking, CreateError, CHUNK_BYTES, CONTAINER, DATA, PAGE};
+use maki_backing::{Backing, BackingFile, MemBacking, VolumeLock};
+use maki_container::{
+    ContainerBacking, CreateError, CHUNK_BYTES, CONTAINER, DATA, LOCK, PAGE, STAGED,
+};
 use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::CrashableBacking;
 use rand::rngs::StdRng;
@@ -397,4 +399,57 @@ fn cut_creation(cut: usize, how: Option<u64>, context: &str) {
     let superblock = container.open("superblock", false).unwrap();
     superblock.read_at(0, &mut bytes).unwrap();
     assert!(bytes[..5000] == [5; 5000] && bytes[5000] == 6, "{context}");
+}
+
+/// The disk as a creation sees it, with a second creation waiting for the
+/// lock: it must never get it while the first one still removes a file.
+struct Contended(MemBacking);
+
+impl Backing for Contended {
+    fn open(&self, path: &str, create: bool) -> io::Result<Arc<dyn BackingFile>> {
+        self.0.open(path, create)
+    }
+
+    fn exists(&self, path: &str) -> io::Result<bool> {
+        self.0.exists(path)
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        assert!(self.0.try_lock(LOCK).is_err(), "{path} removed unlocked");
+        self.0.remove(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn create_dir_all(&self, path: &str) -> io::Result<()> {
+        self.0.create_dir_all(path)
+    }
+
+    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.0.list(dir)
+    }
+
+    fn sync_dir(&self, dir: &str) -> io::Result<()> {
+        self.0.sync_dir(dir)
+    }
+
+    fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
+        self.0.try_lock(path)
+    }
+}
+
+/// Whoever holds the directory's lock owns the staged file. A creation that
+/// fails removes its own before it lets go of the lock, or it could remove
+/// the one of the next creation.
+#[test]
+fn a_failed_creation_cleans_up_before_another_one_can_start() {
+    let disk: Arc<dyn Backing> = Arc::new(Contended(MemBacking::new()));
+    let result = ContainerBacking::create(&disk, &KEYS, common::shape(1), common::ID, |_| {
+        Err::<(), _>("no content")
+    });
+    assert!(matches!(result, Err(CreateError::Content("no content"))));
+    assert!(!disk.exists(STAGED).unwrap());
+    create_with_content(&disk).unwrap();
 }

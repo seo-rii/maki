@@ -151,7 +151,9 @@ pub(super) fn find(
             return Err(corrupt("contradictory container commit descriptor"));
         }
         for entry in data[PREFIX..]
-            .chunks_exact(ENTRY)
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
             .take(left.min(DESCRIPTOR_ENTRIES) as usize)
         {
             entries.push((
@@ -178,7 +180,7 @@ pub(super) fn find(
     for batch in entries.chunks(BATCH_PAGES) {
         let buffer = &mut buffer[..batch.len() * PAGE];
         file.read_at(position * PAGE as u64, buffer)?;
-        for ((id, tag), frame) in batch.iter().zip(buffer.chunks_exact_mut(PAGE)) {
+        for ((id, tag), frame) in batch.iter().zip(buffer.as_chunks_mut::<PAGE>().0) {
             if page::tag(frame) != *tag {
                 return Ok(Found::Partial);
             }

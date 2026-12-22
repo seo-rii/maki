@@ -464,6 +464,18 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
     open_backing_for_check(config, false)
 }
 
+/// [`build_backing_to_read`] for `maki volume inspect`, which reports what
+/// is stored and claims nothing about its durability. A container opens
+/// without the writes that finish its last commit: opening it to write
+/// changes pages on every run, which whoever compares copies would see.
+pub fn build_backing_to_inspect(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
+    if config.backing.container.is_none() {
+        return build_backing_to_read(config);
+    }
+    let view = FileBacking::read_only(Path::new(&config.backing.root))?;
+    unlock_directory(config, Arc::new(view), true)
+}
+
 /// Open only a witness-authenticated backing, always read-only. The caller
 /// must confirm freshness once more before reporting its findings, as for
 /// [`build_backing_to_read`].

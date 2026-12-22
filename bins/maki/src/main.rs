@@ -1211,9 +1211,14 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, S
     Ok(reported)
 }
 
+type BackingOpener =
+    fn(
+        &maki_format::config::VolumeConfig,
+    ) -> Result<std::sync::Arc<dyn maki_backing::Backing>, maki_nbdkit::daemon::DaemonError>;
+
 fn existing_backing(
     cfg: &maki_format::config::VolumeConfig,
-    require_witness: bool,
+    open: BackingOpener,
 ) -> Result<std::sync::Arc<dyn maki_backing::Backing>, String> {
     // An existing directory only: opening it read-only creates nothing.
     maki_backing::configured::BACKING_ROOT
@@ -1224,12 +1229,7 @@ fn existing_backing(
     // remote-protected backing: opening one to write claims a writer at the
     // authority and forks a namespace, which a diagnostic command must never
     // do, even if it fails or is killed before it could release that session.
-    if require_witness {
-        maki_nbdkit::daemon::build_witnessed_backing_to_read(cfg)
-    } else {
-        maki_nbdkit::daemon::build_backing_to_read(cfg)
-    }
-    .map_err(|error| error.to_string())
+    open(cfg).map_err(|error| error.to_string())
 }
 
 /// A command reading a volume whose backing it has opened, and the log
@@ -1314,7 +1314,7 @@ impl Reading {
 
 fn inspect(config: &std::path::Path) -> Result<(), String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg, false)?;
+    let backing = existing_backing(&cfg, maki_nbdkit::daemon::build_backing_to_inspect)?;
     let mut reading = Reading::start(&cfg);
     let envelope = maki_format::superblock::load_volume_superblock(backing.as_ref())
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
@@ -1434,7 +1434,12 @@ fn creation_time(unix_seconds: u64) -> String {
 
 fn check(config: &Path, deep: bool, require_witness: bool) -> Result<bool, String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg, require_witness)?;
+    let open: BackingOpener = if require_witness {
+        maki_nbdkit::daemon::build_witnessed_backing_to_read
+    } else {
+        maki_nbdkit::daemon::build_backing_to_read
+    };
+    let backing = existing_backing(&cfg, open)?;
     let mut reading = Reading::start(&cfg);
     let mut report = if deep {
         maki_core::check::deep_check(backing.clone(), cfg.backing.journal_segment_size.0)

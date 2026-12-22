@@ -1753,6 +1753,12 @@ page contents.
   in order. A descriptor (kind 2) holds the group's identity, its page count
   and, for each of up to 166 pages, the logical page and its tag.
 
+A page that does not authenticate, or is not the one its place should hold, is
+damage. A read of an inner file reports it as missing bytes, never as content
+or zeros, so that the volume's redundant copies and repairs apply. A write of
+a part of it MUST leave the rest of the page as non-zero bytes that no
+checksum of the volume format accepts.
+
 A commit takes everything written to any file so far. It MUST (1) write the
 group of commit `n + 1` to half `(n + 1) mod 2` of the log and sync, (2) write
 both copies of the root of `n + 1` and sync, and only then (3) write the pages

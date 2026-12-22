@@ -46,7 +46,7 @@ system's random number generator.
 | Which places changed, and how many | A2 to A4 | A2 to A4: every changed page. The places are fixed, so repeated changes of one place, regions never written so far and growth into new regions show |
 | Order and time of writes | A3, A4 | A3, A4: when each commit happened and how many pages it carried |
 | What is read, and when | A4 | A4: the places read. One place always holds the same part of the volume |
-| Discards | Visible as holes | No hole is ever made. A discard changes only journal and map pages, like any other small change |
+| Discards | Visible as holes | A1: hidden, no hole is ever made. A2 to A4: a discard changes journal and map pages, and the pages at both ends of the discarded range, like small writes there |
 
 In a `fixed` container the first places hold the container's own tables. A2
 to A4 can tell changes of those tables from changes of data.
@@ -117,8 +117,14 @@ layout = "fixed"
 
 Back up a container by copying the file while the daemon is stopped, or
 through the filesystem on the volume. Every copy you keep makes an A2 of
-whoever can read the copies. `maki check <config> --deep` reads a container
-with the key; `maki-check <directory>` cannot.
+whoever can read the copies.
+
+`maki volume inspect <config>` and `maki check <config> [--deep]` read a
+detached container with the key; `maki-check <directory>` cannot. They hold
+`container.lock` while they run, so they are refused while the volume is
+attached, and a daemon that starts during one is refused. Inspect writes
+nothing. Check first finishes what the last run left, as attach does; it
+writes nothing where the directory is read-only for the user.
 
 ## What a crash leaves
 
@@ -133,10 +139,12 @@ differ from a directory:
 - Writes that no FLUSH covered wait in the daemon's memory, up to the write
   buffer. A killed daemon loses them, not only a power loss. No acknowledged
   FLUSH or FUA write is ever among them.
-- One damaged page is one damaged page of 4032 bytes of one file. Damage in
-  the container's own tables makes the volume unreadable, except for what the
-  log still repeats: copies of the superblock, the maps and the checkpoint
-  protect against damage to those files, not to the tables below them.
+- One damaged page is 4032 damaged bytes of one file, with the same
+  consequences as in a directory: the other copy of a map or superblock is
+  used, a damaged block reads as an error until it is written again, and
+  damage to an acknowledged journal record refuses the attach. Damage to the
+  container's own tables, which are not stored twice, makes the volume
+  unreadable unless the redo log still repeats them.
 
 ## Rollback
 

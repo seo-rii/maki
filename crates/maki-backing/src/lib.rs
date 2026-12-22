@@ -134,7 +134,8 @@ pub trait BackingFile: Send + Sync {
     }
 
     /// Read exactly `buf.len()` bytes at `offset`, or fail with
-    /// `UnexpectedEof` if the file is too short.
+    /// `UnexpectedEof` if the file is too short, or if a backing that
+    /// authenticates what it stores finds the bytes damaged.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
     /// Write all of `data` at `offset`, extending the file if needed.

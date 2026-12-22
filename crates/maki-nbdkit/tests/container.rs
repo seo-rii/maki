@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use maki_nbdkit::daemon::{
-    attach_from_config, build_backing_to_read, parse_and_validate, volume_layout_present,
-    VolumeCreationConfig,
+    attach_from_config, build_backing_to_inspect, build_backing_to_read, parse_and_validate,
+    volume_layout_present, VolumeCreationConfig,
 };
 
 const CONTAINER: &str = "[backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"";
@@ -222,6 +222,31 @@ async fn an_attached_container_is_refused_to_others_and_a_detached_one_is_read()
     let backing = build_backing_to_read(&config).unwrap();
     let report = maki_format::checker::check_volume(backing.as_ref()).unwrap();
     assert!(report.ok(), "{}", report.render());
+}
+
+/// An inspection writes nothing, although an attach would have the last
+/// commit to finish here, and it admits others like it. While the volume is
+/// attached its container changes, so it is refused then.
+#[tokio::test]
+async fn an_inspection_leaves_the_container_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let config = parse_and_validate(&raw).unwrap();
+    let engine = attach_from_config(&config).await.unwrap();
+    engine.write(0, &[1; 4096], true).await.unwrap();
+    let error = refusal(build_backing_to_inspect(&config));
+    assert!(error.contains("VOLUME_ALREADY_ATTACHED"), "{error}");
+    detach(engine).await;
+    let file = dir.path().join("volume/container");
+    let before = fs::read(&file).unwrap();
+    let first = build_backing_to_inspect(&config).unwrap();
+    let second = build_backing_to_inspect(&config).unwrap();
+    for backing in [first, second] {
+        assert!(backing.is_read_only());
+        maki_format::superblock::load_volume_superblock(backing.as_ref()).unwrap();
+    }
+    assert!(fs::read(&file).unwrap() == before, "an inspection wrote");
 }
 
 #[tokio::test]

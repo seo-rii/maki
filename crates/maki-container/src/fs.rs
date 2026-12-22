@@ -347,6 +347,13 @@ impl Fs {
 
     // ---- content ------------------------------------------------------
 
+    /// The file's name, for messages; empty once it is unlinked.
+    pub(crate) fn name(&self, id: u32) -> &str {
+        self.inodes[id as usize]
+            .as_ref()
+            .map_or("", |inode| &inode.name)
+    }
+
     pub(crate) fn len(&self, id: u32) -> u64 {
         self.inode(id).len
     }
@@ -488,7 +495,7 @@ impl Fs {
             let first = (page * INODES_PER_PAGE) as usize;
             for (inode, record) in self.inodes[first..]
                 .iter()
-                .zip(data.0.chunks_exact_mut(INODE_RECORD))
+                .zip(data.0.as_chunks_mut::<INODE_RECORD>().0)
             {
                 let Some(inode) = inode else { continue };
                 record[0] = match (inode.directory, inode.name.is_empty()) {
@@ -504,7 +511,7 @@ impl Fs {
             let first = ((page - inode_pages) * CHUNKS_PER_PAGE) as usize;
             for (chunk, record) in self.chunks[first..]
                 .iter()
-                .zip(data.0.chunks_exact_mut(CHUNK_RECORD))
+                .zip(data.0.as_chunks_mut::<CHUNK_RECORD>().0)
             {
                 record[..4].copy_from_slice(&chunk.owner.to_le_bytes());
                 record[4..8].copy_from_slice(&chunk.index.to_le_bytes());
@@ -525,7 +532,7 @@ impl Fs {
         let mut unlinked = Vec::new();
         for page in 0..u64::from(shape.inode_pages) {
             let data = read(page)?;
-            for (slot, record) in data.0.chunks_exact(INODE_RECORD).enumerate() {
+            for (slot, record) in data.0.as_chunks::<INODE_RECORD>().0.iter().enumerate() {
                 let id = page as usize * INODES_PER_PAGE as usize + slot;
                 let state = record[0];
                 if state == FREE {
@@ -570,7 +577,7 @@ impl Fs {
         let mut chunk = 0;
         for page in 0..u64::from(shape.chunk_pages) {
             let data = read(u64::from(shape.inode_pages) + page)?;
-            for record in data.0.chunks_exact(CHUNK_RECORD) {
+            for record in data.0.as_chunks::<CHUNK_RECORD>().0 {
                 let owner = u32::from_le_bytes(record[..4].try_into().expect("four bytes"));
                 let index = u32::from_le_bytes(record[4..8].try_into().expect("four bytes"));
                 let present = u64::from_le_bytes(record[8..].try_into().expect("eight bytes"));

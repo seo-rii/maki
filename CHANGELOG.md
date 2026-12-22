@@ -694,7 +694,8 @@ comparisons.
   default, not combinable with rollback protection, and existing volumes are
   never converted. [What each observer learns, and the
   costs](docs/access-pattern-protection.md) ·
-  [한국어](docs/ko/access-pattern-protection.md)
+  [한국어](docs/ko/access-pattern-protection.md) ·
+  [#948](https://github.com/seo-rii/maki/pull/948)
 
 - **Set a new volume up with two commands.** `maki volume setup <name>
   --size <size>`, run as root, creates the backing directory, the volume

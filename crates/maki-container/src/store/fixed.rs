@@ -216,7 +216,7 @@ impl Store for Fixed {
         let mut buffer = vec![0; count * PAGE];
         let home = self.shape.homes() + first;
         self.file.read_at(home * PAGE as u64, &mut buffer)?;
-        for ((at, id), frame) in wanted.enumerate().zip(buffer.chunks_exact_mut(PAGE)) {
+        for ((at, id), frame) in wanted.enumerate().zip(buffer.as_chunks_mut::<PAGE>().0) {
             if let Some(data) = unsettled.get(&id) {
                 sink(at, &data.0);
                 continue;

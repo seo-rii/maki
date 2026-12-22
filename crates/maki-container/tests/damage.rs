@@ -194,7 +194,7 @@ fn a_damaged_place_fails_its_own_file_alone() {
             match result {
                 Ok(value) => assert_eq!(value, expected, "page {page}"),
                 Err(error) => {
-                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
                     failed[at + 1] += 1;
                 }
             }
@@ -233,5 +233,6 @@ fn a_page_moved_to_another_place_is_refused() {
     low[a * PAGE..][..PAGE].swap_with_slice(&mut high[..PAGE]);
     history.put(&image);
     let error = history.value(&container).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(error.to_string().contains("wrong tag"), "{error}");
 }

@@ -64,7 +64,7 @@ struct Shared {
     turn: Mutex<()>,
     state: Mutex<State>,
     /// Released last, once no handle can use the container any more.
-    _lock: Box<dyn VolumeLock>,
+    _lock: Arc<dyn VolumeLock>,
 }
 
 struct State {
@@ -124,6 +124,36 @@ fn read_only() -> io::Error {
 
 fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "file offset too large")
+}
+
+/// What the rest of a damaged page holds once a part of it was written
+/// again: bytes that no checksum of the volume format accepts. They are not
+/// zeros, which would read as never written.
+fn damaged() -> Data {
+    let mut data = Data::zeroed();
+    for (byte, filler) in data
+        .0
+        .iter_mut()
+        .zip(b"damaged container page ".iter().cycle())
+    {
+        *byte = *filler;
+    }
+    data
+}
+
+/// Damage as a file read reports it. The volume format has redundant copies
+/// and repairs for content that is missing or torn, and content that does
+/// not authenticate is worth no more; a failed read of the disk stays what
+/// it is.
+fn content_error(name: &str, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::InvalidData {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("damaged content of {name} in the container: {error}"),
+        )
+    } else {
+        error
+    }
 }
 
 /// The pages that `len` bytes at `offset` touch, each with the range inside
@@ -215,8 +245,10 @@ impl Shared {
     }
 
     /// Lock the state with the present content of page `page` of file `id`:
-    /// `None` when it reads as zeros. The content is current for as long as
-    /// the guard is held, and the write buffer has room for the page.
+    /// `None` when it reads as zeros, [`damaged`] when it does not
+    /// authenticate, so that writing a slot again repairs it as it would in
+    /// a plain file. The content is current for as long as the guard is
+    /// held, and the write buffer has room for the page.
     fn page_for_update(
         &self,
         id: u32,
@@ -249,7 +281,14 @@ impl Shared {
             let result = self
                 .store
                 .read(place.page, 1, &mut |_, bytes| data.0.copy_from_slice(bytes));
-            read = Some((place, result.map(|()| data)));
+            let content = match result {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    tracing::error!(%error, "a part of a damaged container page is replaced");
+                    Ok(damaged())
+                }
+                result => result.map(|()| data),
+            };
+            read = Some((place, content));
         }
     }
 
@@ -409,9 +448,9 @@ impl Shared {
             }
             if attempt > READ_ATTEMPTS {
                 // Writers that keep changing these chunks wait for this one.
-                let result = self.read_stored(&stored, buf);
-                drop(state);
-                return result;
+                return self
+                    .read_stored(&stored, buf)
+                    .map_err(|error| content_error(state.fs.name(id), error));
             }
             drop(state);
             let result = self.read_stored(&stored, buf);
@@ -420,7 +459,7 @@ impl Shared {
                 .iter()
                 .all(|(page, _, _, place)| state.fs.place(id, *page) == Some(*place))
             {
-                return result;
+                return result.map_err(|error| content_error(state.fs.name(id), error));
             }
         }
     }
@@ -453,7 +492,7 @@ fn attach(
     keys: &dyn ContainerKeys,
     name: &str,
     writable: bool,
-    lock: Box<dyn VolumeLock>,
+    lock: Arc<dyn VolumeLock>,
 ) -> io::Result<ContainerBacking> {
     let file = disk.open(name, false)?;
     let root_cipher = keys.root()?;
@@ -507,7 +546,7 @@ impl ContainerBacking {
         root: Root,
         read_only: bool,
         state: State,
-        lock: Box<dyn VolumeLock>,
+        lock: Arc<dyn VolumeLock>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -550,12 +589,14 @@ impl ContainerBacking {
         refuse_others()?;
         let root_cipher = keys.root()?;
         let cipher = keys.pages(&id)?;
-        let lock = try_lock_volume(&**disk, LOCK)?;
+        // Held until this call is over: whoever holds it owns the staged
+        // file, the one that a failed attempt removes below included.
+        let lock: Arc<dyn VolumeLock> = Arc::from(try_lock_volume(&**disk, LOCK)?);
         refuse_others()?;
         if disk.exists(STAGED)? {
             disk.remove(STAGED)?;
         }
-        let result = Self::stage(disk, root_cipher, cipher, shape, id, lock, content);
+        let result = Self::stage(disk, root_cipher, cipher, shape, id, &lock, content);
         if result.is_err() {
             // It may be large, and the next attempt starts over anyway.
             if let Err(error) = disk.remove(STAGED) {
@@ -573,7 +614,7 @@ impl ContainerBacking {
         cipher: Arc<dyn maki_backing::PageCipher>,
         shape: Shape,
         id: [u8; 16],
-        lock: Box<dyn VolumeLock>,
+        lock: &Arc<dyn VolumeLock>,
         content: impl FnOnce(Arc<dyn Backing>) -> Result<T, E>,
     ) -> Result<T, CreateError<E>> {
         let file = disk.open(STAGED, true)?;
@@ -591,7 +632,14 @@ impl ContainerBacking {
         // The first commit writes every table.
         let mut state = State::new(Fs::new(shape));
         state.changes = 1;
-        let container = Arc::new(Self::new(disk.clone(), store, root, false, state, lock));
+        let container = Arc::new(Self::new(
+            disk.clone(),
+            store,
+            root,
+            false,
+            state,
+            lock.clone(),
+        ));
         container.shared.sync()?;
         let value = content(container.clone()).map_err(CreateError::Content)?;
         container.shared.sync()?;
@@ -613,7 +661,7 @@ impl ContainerBacking {
         let lock = try_lock_volume(&**disk, LOCK)?;
         // Its name may have reached the page cache only.
         disk.sync_dir("")?;
-        attach(disk, keys, CONTAINER, true, lock)
+        attach(disk, keys, CONTAINER, true, Arc::from(lock))
     }
 
     /// Open the container for reading only: nothing on disk changes, and
@@ -625,7 +673,7 @@ impl ContainerBacking {
                 maki_backing::VOLUME_ALREADY_ATTACHED.to_string()
             })
         })?;
-        attach(disk, keys, CONTAINER, false, lock)
+        attach(disk, keys, CONTAINER, false, Arc::from(lock))
     }
 
     /// The sizes this container was created with.
