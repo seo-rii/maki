@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use maki_backing::Backing;
 use maki_container::{
-    chunks_for, AttachProgress, ContainerBacking, Cover, CreateError, Interval, Layout, Need, Pace,
-    Shape, DATA,
+    chunks_for, ContainerBacking, Cover, CreateError, Interval, Layout, Need, Pace, Shape, DATA,
 };
 use maki_crypto::SecretBuffer;
 use maki_crypto_local::container::LocalContainerKeys;
@@ -17,7 +16,7 @@ use maki_format::config::{
 };
 use maki_format::superblock::{MetadataEnvelope, Superblock};
 
-use crate::daemon::DaemonError;
+use crate::daemon::{DaemonError, WorkProgress};
 
 /// Metadata files outside the shards and the journal's segments, the
 /// directories and the lock file, with room to spare.
@@ -88,8 +87,8 @@ pub(crate) fn shape(
 }
 
 /// The longest that a paced container may take to write a full write buffer.
-/// A FLUSH and a detach may have to wait for that and more, and the units
-/// give a detach 120 seconds.
+/// A FLUSH may have to wait for that and more, and while the daemon stops,
+/// systemd hears of its progress no sooner.
 const LONGEST_COMMIT: Duration = Duration::from_secs(20);
 
 /// Refuse a pace that does not get the write buffer written.
@@ -114,12 +113,13 @@ fn check_pace(section: &ContainerSection, shape: &Shape) -> Result<(), ConfigErr
 }
 
 /// What the configuration asks of an attached container.
-fn cover(section: &ContainerSection) -> Cover {
+fn cover(section: &ContainerSection, wrote: &Arc<WorkProgress>) -> Cover {
     Cover {
         resident: section.reads == ContainerReads::Resident,
         pace: section.write_interval_ms.map(|interval| Pace {
             batches: section.batches_per_interval(),
             beat: Arc::new(Interval::new(Duration::from_millis(interval))),
+            wrote: wrote.clone(),
         }),
     }
 }
@@ -214,30 +214,31 @@ pub(crate) fn create(
     })
 }
 
-/// Open the container on `disk`, for reading only if the disk is, and
-/// report to `progress` how a writer's open gets on. An `offline` command
-/// reads and writes as it goes, whatever cover the configuration asks for.
+/// Open the container on `disk`, for reading only if the disk is. An
+/// `attach` is told how it gets on. Without one, this is an offline command,
+/// which reads and writes as it goes, whatever cover the configuration asks
+/// for.
 pub(crate) fn open(
     config: &VolumeConfig,
     section: &ContainerSection,
     disk: Arc<dyn Backing>,
     key: &SecretBuffer,
-    offline: bool,
-    progress: &AttachProgress<'_>,
+    attach: Option<&Arc<WorkProgress>>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let keys = LocalContainerKeys::new(key)?;
     let container = if disk.is_read_only() {
         ContainerBacking::open_read_only(&disk, &keys)?
     } else {
-        let cover = match offline {
-            true => Cover::default(),
-            false => cover(section),
-        };
-        ContainerBacking::open_with(&disk, &keys, &cover, progress)?
+        match attach {
+            Some(progress) => {
+                ContainerBacking::open_with(&disk, &keys, &cover(section, progress), &**progress)?
+            }
+            None => ContainerBacking::open(&disk, &keys)?,
+        }
     };
     let shape = container.shape();
     check_configured(config, section, shape)?;
-    if let (Some(interval), false) = (section.write_interval_ms, offline) {
+    if let (Some(interval), Some(_)) = (section.write_interval_ms, attach) {
         let batches = section.batches_per_interval();
         tracing::info!(
             interval_ms = interval,

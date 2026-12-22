@@ -4,6 +4,6 @@
 //! [`crate::recovery`] re-exports it under its public name.
 
 /// Observes completed, bounded recovery work, without claiming that a new
-/// checkpoint is durable. The callback is borrowed only during recovery and
-/// is never retained by the ready volume or its normal I/O path.
+/// checkpoint is durable. Recovery borrows the callback; neither the ready
+/// volume nor its normal I/O path retains it.
 pub type RecoveryProgress<'a> = dyn Fn() + Send + Sync + 'a;

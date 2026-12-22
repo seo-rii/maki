@@ -14,7 +14,7 @@ use rand::rngs::{OsRng, StdRng};
 use rand::{RngCore, SeedableRng};
 
 use crate::fs::{page_of, Fs, Place};
-use crate::pace::{Beat, Cover, Pace, Pacer, MOST_BATCHES};
+use crate::pace::{Cover, Pace, Pacer, MOST_BATCHES};
 use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
 use crate::root::{self, Root};
@@ -248,12 +248,23 @@ impl Shared {
     }
 
     /// Commit at every beat until there is none.
-    fn keep_pace(&self, beat: &dyn Beat, batches: u32) {
+    fn keep_pace(&self, pace: &Pace) {
         let _end = End(self);
-        let due = || beat.due();
-        while beat.prepare() {
-            let changes = self.state.lock().changes;
-            let result = self.commit(&Steps::Paced { batches, due: &due });
+        let (batches, beat) = (pace.batches, &*pace.beat);
+        loop {
+            // The disk takes as long as it takes, whether or not there will
+            // be something to write. If this fails, the commit reads again.
+            if let Err(error) = self.store.read_ahead(batches) {
+                tracing::debug!(%error, "the container's next batches were not read");
+            }
+            if !beat.prepare() {
+                break;
+            }
+            let (changes, durable) = {
+                let state = self.state.lock();
+                (state.changes, state.durable)
+            };
+            let result = self.commit(&Steps::Paced { batches, beat });
             let mut state = self.state.lock();
             let failed = state.failure.as_ref().is_some_and(|last| last.lasts);
             match result {
@@ -277,8 +288,12 @@ impl Shared {
                     });
                 }
             }
+            let wrote_something = state.durable != durable;
             drop(state);
             self.attempted.notify_all();
+            if wrote_something {
+                (pace.wrote)();
+            }
         }
     }
 
@@ -732,9 +747,9 @@ impl ContainerBacking {
             released: AtomicBool::new(false),
             _lock: lock,
         });
-        let pacer = pace.map(|Pace { batches, beat }| {
-            let (shared, own) = (shared.clone(), beat.clone());
-            Pacer::start(beat, move || shared.keep_pace(&*own, batches))
+        let pacer = pace.map(|pace| {
+            let (shared, beat) = (shared.clone(), pace.beat.clone());
+            Pacer::start(beat, move || shared.keep_pace(&pace))
         });
         Ok(Self {
             shared: Arc::new(Attached {

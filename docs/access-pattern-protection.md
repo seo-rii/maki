@@ -145,7 +145,15 @@ an SSD. `maki volume inspect` prints the rate as `container bytes a second`.
 A FLUSH or FUA write is three commits, so it takes about three ticks, and more
 while a lot is waiting. Give a database fewer, larger transactions, or a
 shorter interval. Attach refuses a pace at which a full write buffer would
-take more than 20 seconds. A detach waits for what is not written yet.
+take more than 20 seconds.
+
+A detach takes its time, too. The filesystem writes back what it holds when it
+is unmounted, and the daemon then checkpoints up to
+[`limits.max_overlay_bytes`](configuration.md#limits) (256 MiB unless set)
+through the same ticks: at 630 KiB/s that is seven minutes, and lowering the
+limit shortens it. The daemon keeps systemd waiting for as long as it gets on
+with it. The attach unit, which unmounts, has 120 seconds: run `sync` on the
+filesystem before a stop, or raise its `TimeoutStopSec` in a drop-in.
 
 ### Hold the container in memory
 
@@ -170,14 +178,16 @@ were needed. Turn swap off, or set
   had come, and so that something was being written.
 - **A tick that is missed**, because the disk or the machine is too slow. It is
   left out, not made up for, so the gap is all that shows. Load can cause it,
-  from the volume or from elsewhere. The daemon logs
+  from the volume or from elsewhere. A slow disk alone makes an unused
+  container miss as many as a used one: what a tick reads and writes is the
+  same for both, at the same time. The daemon logs
   `the container's writes missed their beat`; a machine that logs it regularly
   needs a longer interval.
 - The exact time of each write after its tick: a few milliseconds that depend
   on how busy the machine is. The daemon gets each commit ready before its
   tick to keep them apart from the size of the commit.
-- **Errors and damage.** A failed write is repeated, and a damaged page is
-  looked for on the disk again.
+- **Errors and damage.** A failed write is repeated at the next tick, and a
+  damaged page is looked for on the disk again.
 - Anything that others write to the same disk because of what the volume does,
   above all logs.
 

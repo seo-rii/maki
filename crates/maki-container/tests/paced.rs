@@ -47,7 +47,8 @@ impl Hand {
         state.given += beats;
         self.changed.notify_all();
         self.changed.wait_while(&mut state, |state| {
-            !state.stopped && !(state.waits && state.taken == state.given)
+            let done = state.waits && state.taken == state.given;
+            !(state.stopped || done)
         });
     }
 
@@ -82,10 +83,17 @@ impl Beat for Hand {
 }
 
 fn paced(hand: &Arc<Hand>, batches: u32, resident: bool) -> Cover {
-    let beat: Arc<dyn Beat> = hand.clone();
+    paced_by(hand.clone(), batches, resident)
+}
+
+fn paced_by(beat: Arc<dyn Beat>, batches: u32, resident: bool) -> Cover {
     Cover {
         resident,
-        pace: Some(Pace { batches, beat }),
+        pace: Some(Pace {
+            batches,
+            beat,
+            wrote: Arc::new(|| {}),
+        }),
     }
 }
 
@@ -269,6 +277,126 @@ fn nothing_shows_whether_a_paced_container_is_in_use() {
             assert_eq!(attach.len(), attached.len(), "workload {number}");
             assert!(trace == first, "workload {number}, {batches} batches");
         }
+    }
+}
+
+/// What the container does, and its thread's calls of the beat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Prepare,
+    Due,
+    /// So many pages, in however many calls.
+    Read(usize),
+    Disk(Op),
+}
+
+struct Watched {
+    hand: Hand,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl Beat for Watched {
+    fn prepare(&self) -> bool {
+        self.events.lock().push(Event::Prepare);
+        self.hand.prepare()
+    }
+
+    fn due(&self) -> bool {
+        let due = self.hand.due();
+        self.events.lock().push(Event::Due);
+        due
+    }
+
+    fn stop(&self) {
+        self.hand.stop();
+    }
+}
+
+/// Without `resident`, the pages that a beat moves are read before the
+/// container gets ready for it. A disk that takes long for them takes as
+/// long in a container that nobody uses as in one that is in the middle of a
+/// large commit, so neither misses a beat that the other one keeps.
+#[test]
+fn an_unused_container_reads_when_a_used_one_does() {
+    let base = filled();
+    let base: Arc<dyn Backing> = base;
+    let base = image(&*base);
+    let run = |used: bool| {
+        let plain = MemBacking::new();
+        let file = plain.open(CONTAINER, true).unwrap();
+        file.write_at(0, &base).unwrap();
+        let watched = Arc::new(InterceptBacking::new(plain));
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let seen = events.clone();
+        watched.set_file_hook(Some(Arc::new(move |op| {
+            let mut events = seen.lock();
+            match (op, events.last_mut()) {
+                (FileOp::ReadAt { len, .. }, Some(Event::Read(pages))) => *pages += len / PAGE,
+                (FileOp::ReadAt { len, .. }, _) => events.push(Event::Read(len / PAGE)),
+                (FileOp::WriteAt { offset, data, .. }, _) => {
+                    events.push(Event::Disk(Op::Write(*offset, data.len())));
+                }
+                (FileOp::SyncData { .. }, _) => events.push(Event::Disk(Op::Sync)),
+                _ => events.push(Event::Disk(Op::Other)),
+            }
+            Ok(())
+        })));
+        let disk: Arc<dyn Backing> = watched;
+        let beat = Arc::new(Watched {
+            hand: Hand::default(),
+            events: events.clone(),
+        });
+        let container = attach(&disk, &paced_by(beat.clone(), 2, false)).unwrap();
+        // Not every batch moves pages that are there.
+        let reads = |event: &Event| matches!(event, Event::Read(1..));
+        for _ in 0..1000 {
+            events.lock().clear();
+            beat.hand.beat(1);
+            if events.lock().iter().any(reads) {
+                break;
+            }
+        }
+        for value in 0..5 {
+            if used {
+                let file = container.open("a", false).unwrap();
+                // Five beats, and less than the write buffer.
+                file.write_at(0, &[value; 40 * DATA]).unwrap();
+            }
+            beat.hand.beat(8);
+        }
+        let events = events.lock().clone();
+        events
+    };
+    let unused = run(false);
+    let reads = unused.iter();
+    let reads = reads.filter(|event| matches!(event, Event::Read(_)));
+    assert!(reads.count() > 5);
+    let used = run(true);
+    for (at, (unused, used)) in unused.iter().zip(&used).enumerate() {
+        assert_eq!(unused, used, "event {at}");
+    }
+    assert_eq!(unused.len(), used.len());
+}
+
+/// Work is reported, time is not.
+#[test]
+fn a_commit_with_something_to_write_is_reported() {
+    let disk: Arc<dyn Backing> = filled();
+    let hand = Arc::new(Hand::default());
+    let wrote = Arc::new(AtomicU64::new(0));
+    let mut cover = paced(&hand, 1, true);
+    let count = wrote.clone();
+    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let container = attach(&disk, &cover).unwrap();
+    hand.beat(5);
+    assert_eq!(wrote.load(Ordering::SeqCst), 0);
+    let file = container.open("a", false).unwrap();
+    for commits in 1..=2 {
+        file.write_at(0, &[commits as u8; 20 * DATA]).unwrap();
+        hand.beat(10);
+        assert_eq!(wrote.load(Ordering::SeqCst), commits);
     }
 }
 

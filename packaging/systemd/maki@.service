@@ -23,6 +23,9 @@ NotifyAccess=main
 # Completed recovery work may extend this deadline. There is no background
 # heartbeat while storage is stuck, and READY still requires all startup gates.
 TimeoutStartSec=180
+# A volume in a container that is written at a steady pace
+# (backing.container.write_interval_ms) also takes its time to stop. Every
+# commit it completes meanwhile may extend the stop in the same way.
 
 User=maki
 Group=maki

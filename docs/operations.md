@@ -941,6 +941,16 @@ repeated interrupted recovery still needs the target-profile campaign. Manual
 runs without `NOTIFY_SOCKET` initialize before accepting clients without sending
 service notifications.
 
+A volume in a container that is written
+[at a steady pace](access-pattern-protection.md#write-at-a-steady-pace) also
+extends its stop. Its last checkpoint can take minutes, so the beginning of
+the daemon's shutdown and every commit that carries something send the same
+extension, with `STATUS=Writing volume data` and under the same 30-second
+limit. If one cannot be sent, "stop progress notification failed" is logged;
+systemd then kills the daemon at its deadline, and the next start recovers
+what was not checkpointed from the journal. Raise `WAIT_SECONDS` in the
+[stop procedure](#privileged-helper) for such a volume.
+
 This notification does not certify XFS attachment, database recovery, or
 continued health. Mount readiness still requires successful attach, and every
 workload start needs the fresh [storage identity gate](storage-recovery.md#checking-storage-before-each-workload-start).

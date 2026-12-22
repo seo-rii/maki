@@ -183,10 +183,10 @@ impl Shape {
     /// concurrent read takes one more batch while it runs.
     ///
     /// `batches` are those of a [`Pace`](crate::Pace), 1 without one: that
-    /// many are in memory before they are written. With
-    /// [`Cover::resident`](crate::Cover::resident) come the sealed bytes of
-    /// every logical page and those of the pages of one commit, and there is
-    /// no read to take more.
+    /// many are in memory before they are written, and so are the pages they
+    /// move. With [`Cover::resident`](crate::Cover::resident) come the
+    /// sealed bytes of every logical page and those of the pages of one
+    /// commit, and there is no read to take more.
     pub fn memory_bound(&self, resident: bool, batches: u32) -> u64 {
         let (commits, map, held) = match self.layout {
             Layout::Fixed => (2, 0, 0),
@@ -196,7 +196,8 @@ impl Shape {
                     true => (self.logical_pages() + written) * (PAGE as u64 + 32),
                     false => 0,
                 };
-                let more = self.beat_bytes(batches - 1);
+                let ahead = u64::from(batches - 1) * u64::from(batch_pages) * PAGE as u64;
+                let more = self.beat_bytes(batches - 1) + ahead;
                 (1, self.logical_pages() * 4, held + more)
             }
         };

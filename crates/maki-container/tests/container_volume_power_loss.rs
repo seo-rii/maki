@@ -108,6 +108,7 @@ fn attach(machine: &Machine) -> Result<Volume, String> {
         pace: machine.paced.then(|| Pace {
             batches: 2,
             beat: Arc::<Always>::default(),
+            wrote: Arc::new(|| {}),
         }),
     };
     let container = ContainerBacking::open_with(&process(machine), &KEYS, &cover, &|| {})

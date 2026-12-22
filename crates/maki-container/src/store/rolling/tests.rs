@@ -1,14 +1,17 @@
 //! The store alone, under commits of every size.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use maki_backing::{Backing, ContainerKeys, MemBacking};
+use maki_test_support::crash_backing::sweep;
 use maki_test_support::intercept::{FileOp, InterceptBacking};
-use maki_test_support::FakeContainerKeys;
+use maki_test_support::{CrashableBacking, FakeContainerKeys};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::*;
+use crate::pace::Beat;
 use crate::plan::Shape;
 use crate::store::{Failed, Steps};
 
@@ -139,9 +142,33 @@ impl Rolling {
     }
 
     fn commit_paced(&self, pages: &Arc<Pages>, batches: u32) -> Result<(), Failed> {
-        let due = &|| true;
-        self.commit(pages, &Steps::Paced { batches, due })
+        self.commit_at(pages, batches, &Due(|| true))
     }
+
+    /// Commit as the thread of a paced container does.
+    fn commit_at(&self, pages: &Arc<Pages>, batches: u32, beat: &dyn Beat) -> Result<(), Failed> {
+        // What fails here fails again in the commit.
+        let _ = self.read_ahead(batches);
+        if !beat.prepare() {
+            return Err(Failed::Stopped);
+        }
+        self.commit(pages, &Steps::Paced { batches, beat })
+    }
+}
+
+/// A beat that is always there, and calls this when it is taken.
+struct Due<F>(F);
+
+impl<F: Fn() -> bool + Send + Sync> Beat for Due<F> {
+    fn prepare(&self) -> bool {
+        true
+    }
+
+    fn due(&self) -> bool {
+        self.0()
+    }
+
+    fn stop(&self) {}
 }
 
 fn pages(content: impl IntoIterator<Item = (u64, u8)>) -> Arc<Pages> {
@@ -697,48 +724,87 @@ fn an_older_batch_in_the_next_place_shows_that_no_commit_is_missing() {
     check(&disk.open(true).unwrap(), &model, "a turn later");
 }
 
-/// Every step of a paced commit writes the same as any other step, and
-/// nothing is part of the present state before the last one.
-#[test]
-fn a_paced_commit_writes_in_equal_steps() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Op {
-        Due,
-        Write(u64, u64),
-        Sync,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    /// Some pages were read, in however many calls.
+    Read(u64),
+    Prepare,
+    Due,
+    Write(u64, u64),
+    Sync,
+}
+
+/// What a store does with the disk, and when.
+#[derive(Clone, Default)]
+struct Trace(Arc<Mutex<Vec<Op>>>);
+
+impl Trace {
+    fn push(&self, op: Op) {
+        let mut trace = self.0.lock();
+        match (trace.last_mut(), op) {
+            (Some(Op::Read(before)), Op::Read(pages)) => *before += pages,
+            _ => trace.push(op),
+        }
     }
-    for batches in [1, 3, 8] {
-        let disk = Disk::new();
-        let store = disk.create(8);
-        store.commit_now(&pages((0..20).map(|id| (id, 1)))).unwrap();
-        let trace: Arc<Mutex<Vec<Op>>> = Arc::default();
+
+    fn of(disk: &Disk) -> Self {
+        let trace = Self::default();
         let seen = trace.clone();
         disk.backing.set_file_hook(Some(Arc::new(move |op| {
+            let count = |len: usize| (len / PAGE) as u64;
             match op {
+                FileOp::ReadAt { len, .. } => seen.push(Op::Read(count(*len))),
                 FileOp::WriteAt { offset, data, .. } => {
-                    let (page, pages) = (offset / PAGE as u64, data.len() / PAGE);
-                    seen.lock().push(Op::Write(page, pages as u64));
+                    seen.push(Op::Write(offset / PAGE as u64, count(data.len())));
                 }
-                FileOp::SyncData { .. } => seen.lock().push(Op::Sync),
+                FileOp::SyncData { .. } => seen.push(Op::Sync),
                 _ => {}
             }
             Ok(())
         })));
+        trace
+    }
+}
+
+impl Beat for Trace {
+    fn prepare(&self) -> bool {
+        self.push(Op::Prepare);
+        true
+    }
+
+    fn due(&self) -> bool {
+        self.push(Op::Due);
+        true
+    }
+
+    fn stop(&self) {}
+}
+
+/// Every step of a paced commit does the same as any other step, at the same
+/// time: the pages it moves are read before it gets ready, so an idle
+/// container, whose commits have one step, has as long for them as a busy
+/// one. Nothing is part of the present state before the last step.
+#[test]
+fn a_paced_commit_writes_in_equal_steps() {
+    for (batches, resident) in [(1, false), (3, false), (8, false), (3, true)] {
+        let disk = Disk::new();
+        let store = disk.create(8);
+        // Every page, so that each batch has as many to move.
+        let logical = store.cycle.logical;
+        let most = store.progress.lock().root.shape.group_pages();
+        for first in (0..logical).step_by(most as usize) {
+            let some = first..logical.min(first + most);
+            store.commit_now(&pages(some.map(|id| (id, 1)))).unwrap();
+        }
+        let store = disk.open_with(true, resident, &|| {}).unwrap();
+        let trace = Trace::of(&disk);
         let start = store.progress.lock().root;
         // One page, none, many, and as many as there can be.
-        let most = start.shape.group_pages();
         for (value, count) in (2..).zip([1, 0, 30, most, 0, 9]) {
             let steps = count.div_ceil(8).max(1).div_ceil(batches.into());
             let before = store.progress.lock().root;
-            let due = || {
-                trace.lock().push(Op::Due);
-                assert_eq!(store.view.read().written, before.written);
-                true
-            };
             let content = pages((0..count).map(|id| (id, value)));
-            store
-                .commit(&content, &Steps::Paced { batches, due: &due })
-                .unwrap();
+            store.commit_at(&content, batches, &trace).unwrap();
             let root = store.progress.lock().root;
             assert_eq!(root.commit, before.commit + steps);
             assert_eq!(root.written, before.written + steps * u64::from(batches));
@@ -747,7 +813,13 @@ fn a_paced_commit_writes_in_equal_steps() {
         let mut expected = Vec::new();
         let mut batch = start.written + 1;
         for commit in start.commit + 1..=last.commit {
-            expected.push(Op::Due);
+            if !resident {
+                let of = batch..batch + u64::from(batches);
+                let moved = of.flat_map(|batch| store.cycle.moved(batch));
+                let moved = moved.filter(|id| *id < logical).count();
+                expected.push(Op::Read(moved as u64));
+            }
+            expected.extend([Op::Prepare, Op::Due]);
             for _ in 0..batches {
                 expected.push(Op::Write(store.cycle.position(batch), 17));
                 batch += 1;
@@ -757,7 +829,11 @@ fn a_paced_commit_writes_in_equal_steps() {
             expected.extend(places.map(|place| Op::Write(place, 1)));
             expected.push(Op::Sync);
         }
-        assert!(expected == *trace.lock(), "{batches} batches");
+        let trace = trace.0.lock();
+        for (at, (expected, op)) in expected.iter().zip(&*trace).enumerate() {
+            assert_eq!(op, expected, "{batches} batches, operation {at}");
+        }
+        assert_eq!(trace.len(), expected.len(), "{batches} batches");
     }
 }
 
@@ -779,13 +855,9 @@ fn a_paced_commit_that_stops_is_not_there() {
                 *left -= 1;
                 *left >= 0
             };
-            let steps = Steps::Paced {
-                batches: 1,
-                due: &due,
-            };
             let content = pages((10..50).map(|id| (id, 2)));
             assert!(matches!(
-                store.commit(&content, &steps),
+                store.commit_at(&content, 1, &Due(due)),
                 Err(Failed::Stopped)
             ));
             check(&store, &model, "stopped");
@@ -800,6 +872,42 @@ fn a_paced_commit_that_stops_is_not_there() {
     }
 }
 
+/// A disk that commits have been written all over, and its pages.
+fn used_disk() -> (Disk, BTreeMap<u64, u8>) {
+    let disk = Disk::new();
+    let store = disk.create(8);
+    let mut content: BTreeMap<u64, u8> = (0..60).map(|id| (id, 1)).collect();
+    store.commit_now(&pages(content.clone())).unwrap();
+    for value in 0..2 * store.cycle.extents - 20 {
+        store.commit_now(&pages([(5, value as u8)])).unwrap();
+        content.insert(5, value as u8);
+    }
+    (disk, content)
+}
+
+impl Disk {
+    /// A machine that may lose power, with this disk's keys and a container
+    /// that holds `image`.
+    fn machine(&self, image: &[u8]) -> CrashableBacking {
+        let machine = CrashableBacking::new().with_tearing(512);
+        let file = machine.open("container", true).unwrap();
+        file.write_at(0, image).unwrap();
+        file.sync_all().unwrap();
+        machine.sync_dir("").unwrap();
+        machine
+    }
+
+    /// The container of `machine`, for a new process there.
+    fn on(&self, machine: &CrashableBacking) -> Disk {
+        Disk {
+            backing: Arc::new(InterceptBacking::new(MemBacking::new())),
+            file: machine.process().open("container", false).unwrap(),
+            root_cipher: self.root_cipher.clone(),
+            cipher: self.cipher.clone(),
+        }
+    }
+}
+
 /// The machine of a paced commit dies or loses power at any operation: what
 /// is there afterwards is the state before the commit or, once its last
 /// batch was synced, after it. Neither the loss of the root that was being
@@ -807,33 +915,11 @@ fn a_paced_commit_that_stops_is_not_there() {
 /// as that commit had steps to go.
 #[test]
 fn a_paced_commit_cut_anywhere_is_whole_or_not_there() {
-    use maki_test_support::crash_backing::sweep;
-    use maki_test_support::CrashableBacking;
-    let disk = Disk::new();
-    let store = disk.create(8);
-    let mut before: BTreeMap<u64, u8> = (0..60).map(|id| (id, 1)).collect();
-    store.commit_now(&pages(before.clone())).unwrap();
-    // Around the disk, so that older batches are in all places.
-    for value in 0..2 * store.cycle.extents - 20 {
-        store.commit_now(&pages([(5, value as u8)])).unwrap();
-        before.insert(5, value as u8);
-    }
+    let (disk, before) = used_disk();
     let base = disk.image();
     let total = base.len() as u64 / PAGE as u64;
-    let machine = || {
-        let machine = CrashableBacking::new().with_tearing(512);
-        let file = machine.open("container", true).unwrap();
-        file.write_at(0, &base).unwrap();
-        file.sync_all().unwrap();
-        machine.sync_dir("").unwrap();
-        machine
-    };
-    let on = |machine: &CrashableBacking| Disk {
-        backing: Arc::new(InterceptBacking::new(MemBacking::new())),
-        file: machine.process().open("container", false).unwrap(),
-        root_cipher: disk.root_cipher.clone(),
-        cipher: disk.cipher.clone(),
-    };
+    let machine = || disk.machine(&base);
+    let on = |machine: &CrashableBacking| disk.on(machine);
     let content = pages((10..50).map(|id| (id, 2)));
     let mut after = before.clone();
     after.extend((10..50).map(|id| (id, 2)));
@@ -905,8 +991,111 @@ fn a_paced_commit_cut_anywhere_is_whole_or_not_there() {
     });
 }
 
+/// A machine that lost power in a paced commit loses it again in the one
+/// after the next attach, also with a page that the disk had lost before
+/// and that a batch was to move. No tear makes the container unusable:
+/// neither the loss of the root of a step that was not the last, nor what
+/// is written over an interrupted commit.
+#[test]
+fn a_paced_container_survives_one_power_loss_after_the_other() {
+    let (disk, before) = used_disk();
+    let store = disk.open(true).unwrap();
+    // A page that the next batch moves and nobody writes.
+    let lost = loop {
+        let batch = store.view.read().written + 1;
+        let mut moved = store.cycle.moved(batch);
+        if let Some(id) = moved.find(|id| (50..60).contains(id)) {
+            break id;
+        }
+        store.commit_now(&pages([])).unwrap();
+    };
+    let place = store.cycle.page(store.view.read().map[lost as usize]);
+    drop(store);
+    let content = pages((10..50).map(|id| (id, 2)));
+    let mut after = before.clone();
+    after.extend((10..50).map(|id| (id, 2)));
+    let models = [before, after].map(|mut model| {
+        model.remove(&lost);
+        model
+    });
+    std::thread::scope(|scope| {
+        for (batches, damaged) in [(1, false), (2, false), (1, true), (2, true)] {
+            if damaged {
+                disk.flip(place);
+            }
+            let base = disk.image();
+            if damaged {
+                disk.flip(place);
+            }
+            let (disk, content, models) = (&disk, &content, &models);
+            scope.spawn(move || {
+                let check = |store: &Rolling, context: &str| {
+                    let model = &models[usize::from(read(store, 10).unwrap() == 2)];
+                    for (id, value) in model {
+                        assert_eq!(read(store, *id).unwrap(), *value, "{context}: page {id}");
+                    }
+                    assert_eq!(read(store, lost).is_err(), damaged, "{context}");
+                };
+                let whole = disk.machine(&base);
+                let store = disk.on(&whole).open(true).unwrap();
+                let count = sweep::count_operations(&[&whole], || {
+                    store.commit_paced(content, batches).unwrap();
+                });
+                // All that was not synced is torn: half of each page is new.
+                let lose_power = |machine: &CrashableBacking| {
+                    sweep::heal(&[machine]);
+                    let image = || {
+                        let mut image = vec![0; base.len()];
+                        let file = machine.process().open("container", false).unwrap();
+                        file.read_at(0, &mut image).unwrap();
+                        image
+                    };
+                    let mut torn = image();
+                    machine.crash_all_lost();
+                    let halves = image();
+                    let halves = halves.chunks(PAGE / 2).skip(1).step_by(2);
+                    for (torn, old) in torn.chunks_mut(PAGE / 2).skip(1).step_by(2).zip(halves) {
+                        torn.copy_from_slice(old);
+                    }
+                    torn
+                };
+                for cut in 0..count {
+                    let machine = disk.machine(&base);
+                    let store = disk.on(&machine).open(true).unwrap();
+                    sweep::die_at(&[&machine], cut);
+                    assert!(store.commit_paced(content, batches).is_err());
+                    drop(store);
+                    let left = lose_power(&machine);
+                    // The attach and the first step after it.
+                    for second in 0..12 {
+                        let context =
+                            format!("{batches} batches, damaged {damaged}, cut {cut} and {second}");
+                        let machine = disk.machine(&left);
+                        let again = disk.on(&machine);
+                        sweep::die_at(&[&machine], second);
+                        if let Ok(store) = again.open(true) {
+                            let _ = store.commit_paced(&pages([]), batches);
+                        }
+                        let machine = disk.machine(&lose_power(&machine));
+                        let store = disk
+                            .on(&machine)
+                            .open(true)
+                            .unwrap_or_else(|error| panic!("{context}: {error}"));
+                        check(&store, &context);
+                        for _ in 0..3 {
+                            store.commit_paced(&pages([]), batches).unwrap();
+                        }
+                        check(&disk.on(&machine).open(true).unwrap(), &context);
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Operations of paced commits fail, their roots included: the commit after
-/// it takes effect, and nothing before it is lost.
+/// it takes effect, and nothing before it is lost. What is tried again waits
+/// for its beat, too.
 #[test]
 fn paced_commits_go_on_after_any_failed_operation() {
     for resident in [false, true] {
@@ -921,8 +1110,12 @@ fn paced_commits_go_on_after_any_failed_operation() {
             let mut left: i32 = rng.random_range(0..20);
             loop {
                 let count = Mutex::new(left);
+                let step = Arc::new(AtomicU32::new(0));
+                let since = step.clone();
                 disk.backing.set_file_hook(Some(Arc::new(move |op| {
                     if matches!(op, FileOp::WriteAt { .. } | FileOp::SyncData { .. }) {
+                        let before = since.fetch_sub(1, Ordering::Relaxed);
+                        assert_ne!(before, 0, "more than a step at a beat");
                         let mut left = count.lock();
                         *left -= 1;
                         if *left == -1 {
@@ -931,7 +1124,11 @@ fn paced_commits_go_on_after_any_failed_operation() {
                     }
                     Ok(())
                 })));
-                let result = store.commit_paced(&pages(commit.clone()), batches);
+                let due = || {
+                    step.store(batches + 4, Ordering::Relaxed);
+                    true
+                };
+                let result = store.commit_at(&pages(commit.clone()), batches, &Due(due));
                 disk.backing.set_file_hook(None);
                 if result.is_ok() {
                     break;

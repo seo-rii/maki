@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use maki_backing::{is_unreadable, BackingFile, PageCipher};
 
+use crate::pace::Beat;
 use crate::page::{self, Data, Label, DATA, PAGE};
 use crate::plan::BATCH_PAGES;
 
@@ -36,18 +37,22 @@ pub(crate) trait Store: Send + Sync {
     /// include the pages, or newer ones, in its next commit. Callers do not
     /// commit concurrently.
     fn commit(&self, pages: &Arc<Pages>, steps: &Steps<'_>) -> Result<(), Failed>;
+
+    /// Read what the next `batches` batches need from the disk, whatever the
+    /// commit is that they will belong to.
+    fn read_ahead(&self, _batches: u32) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// When a commit writes, and how much at a time.
 pub(crate) enum Steps<'a> {
     /// All of it, now.
     One,
-    /// This many batches, with a sync and a root of their own, whenever
-    /// `due` returns. The commit stops there if it returns `false`.
-    Paced {
-        batches: u32,
-        due: &'a dyn Fn() -> bool,
-    },
+    /// This many batches, with a sync and a root of their own, at every
+    /// beat. The commit stops when there is none any more. The caller has
+    /// called [`Store::read_ahead`] and [`Beat::prepare`] for the first.
+    Paced { batches: u32, beat: &'a dyn Beat },
 }
 
 /// Why a commit was not made.

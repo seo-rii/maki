@@ -1,5 +1,6 @@
-//! One-shot initialization and Linux systemd readiness notification. This is
-//! called after nbdkit forks; no runtime or thread exists in the parent.
+//! One-shot initialization, and what systemd is told of it and of a long
+//! stop. This is called after nbdkit forks; no runtime or thread exists in
+//! the parent.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -68,24 +69,52 @@ const PROGRESS_NOTIFICATION: &[u8] =
     b"EXTEND_TIMEOUT_USEC=180000000\nSTATUS=Recovering volume data";
 const PROBING_NOTIFICATION: &[u8] =
     b"EXTEND_TIMEOUT_USEC=180000000\nSTATUS=Probing crypto endpoints";
+// A container that is written at a steady pace takes its time for what a
+// stop still has to write, a commit at a time.
+const STOPPING_NOTIFICATION: &[u8] = b"EXTEND_TIMEOUT_USEC=180000000\nSTATUS=Writing volume data";
 
-pub(super) struct RecoveryNotifier {
-    destination: Option<OsString>,
-    started: Instant,
-    /// The time of the last extension sent, and the failure of the one
-    /// that failed: its error kind and what it met, when.
-    state: Mutex<(Duration, Option<(io::ErrorKind, String)>)>,
+/// What reported work extends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The start: a failed extension prevents readiness.
+    Starting,
+    /// Nothing: work is what the volume is there for.
+    Ready,
+    /// The stop: without the extension it ends early, and the next start
+    /// recovers what was not written.
+    Stopping,
 }
 
-impl RecoveryNotifier {
+struct Extensions {
+    phase: Phase,
+    /// The time of the last one sent.
+    last: Duration,
+    /// The failure of the one that failed: its error kind and what it met,
+    /// when.
+    failure: Option<(io::ErrorKind, String)>,
+}
+
+pub(super) struct WorkNotifier {
+    destination: Option<OsString>,
+    started: Instant,
+    state: Mutex<Extensions>,
+}
+
+impl WorkNotifier {
     pub(super) fn new(destination: Option<OsString>) -> Self {
         Self {
             destination,
             started: Instant::now(),
-            state: Mutex::new((Duration::ZERO, None)),
+            state: Mutex::new(Extensions {
+                phase: Phase::Starting,
+                last: Duration::ZERO,
+                failure: None,
+            }),
         }
     }
 
+    /// Recovery completed some work, or the container of the volume a
+    /// commit.
     pub(super) fn progress(&self) {
         self.progress_at(self.started.elapsed());
     }
@@ -97,7 +126,29 @@ impl RecoveryNotifier {
     }
 
     fn progress_at(&self, elapsed: Duration) {
-        self.extend_at(elapsed, PROGRESS_NOTIFICATION);
+        let phase = self.state.lock().phase;
+        match phase {
+            Phase::Starting => self.extend_at(elapsed, PROGRESS_NOTIFICATION),
+            Phase::Ready => {}
+            Phase::Stopping => self.extend_at(elapsed, STOPPING_NOTIFICATION),
+        }
+    }
+
+    /// The daemon begins to stop. Work reported from now on extends that.
+    pub(super) fn stopping(&self) {
+        self.stopping_at(self.started.elapsed());
+    }
+
+    fn stopping_at(&self, elapsed: Duration) {
+        {
+            let mut state = self.state.lock();
+            state.phase = Phase::Stopping;
+            state.failure = None;
+            // The requests that the stop waited for until now took a part of
+            // its time.
+            state.last = elapsed.saturating_sub(PROGRESS_INTERVAL);
+        }
+        self.extend_at(elapsed, STOPPING_NOTIFICATION);
     }
 
     fn probing_at(&self, elapsed: Duration) {
@@ -109,30 +160,42 @@ impl RecoveryNotifier {
             return;
         }
         let mut state = self.state.lock();
-        if state.1.is_some() || elapsed.saturating_sub(state.0) < PROGRESS_INTERVAL {
+        if state.failure.is_some() || elapsed.saturating_sub(state.last) < PROGRESS_INTERVAL {
             return;
         }
         match notify(self.destination.as_deref(), message) {
-            Ok(()) => state.0 = elapsed,
+            Ok(()) => state.last = elapsed,
             Err(error) => {
-                let failure = format!(
-                    "startup progress notification failed {}s into startup: {error}",
-                    elapsed.as_secs()
-                );
-                state.1 = Some((error.kind(), failure.clone()));
+                let (failure, consequence) = match state.phase {
+                    Phase::Stopping => (
+                        format!("stop progress notification failed: {error}"),
+                        "systemd may end the stop before everything is checkpointed",
+                    ),
+                    Phase::Starting | Phase::Ready => (
+                        format!(
+                            "startup progress notification failed {}s into startup: {error}",
+                            elapsed.as_secs()
+                        ),
+                        "readiness will be refused",
+                    ),
+                };
+                state.failure = Some((error.kind(), failure.clone()));
                 drop(state);
                 // Logged when it happens, outside the lock: readiness
                 // reports it only after the rest of the attach has run.
-                diagnostic!("maki-nbdkit: {failure}; readiness will be refused");
+                diagnostic!("maki-nbdkit: {failure}; {consequence}");
             }
         }
     }
 
     pub(super) fn ready(&self) -> io::Result<()> {
-        if let Some((kind, failure)) = &self.state.lock().1 {
+        let mut state = self.state.lock();
+        if let Some((kind, failure)) = &state.failure {
             return Err(io::Error::new(*kind, failure.clone()));
         }
-        notify_ready(self.destination.as_deref())
+        notify_ready(self.destination.as_deref())?;
+        state.phase = Phase::Ready;
+        Ok(())
     }
 }
 
@@ -377,7 +440,7 @@ mod tests {
         let path = dir.path().join("progress.sock");
         let receiver = UnixDatagram::bind(&path).unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let notifier = RecoveryNotifier::new(Some(path.into_os_string()));
+        let notifier = WorkNotifier::new(Some(path.into_os_string()));
         let mut message = [0; 128];
         // Creating the observer does not start a timer or send a heartbeat.
         assert_eq!(
@@ -414,7 +477,7 @@ mod tests {
         let path = dir.path().join("progress.sock");
         let receiver = UnixDatagram::bind(&path).unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let notifier = RecoveryNotifier::new(Some(path.into_os_string()));
+        let notifier = WorkNotifier::new(Some(path.into_os_string()));
         let mut message = [0; 128];
         notifier.probing_at(Duration::from_secs(29));
         assert_eq!(
@@ -444,11 +507,48 @@ mod tests {
         }
     }
 
+    /// What a paced container writes while the volume is in use is nobody's
+    /// business. While the daemon stops it extends that, at the same rate,
+    /// from the beginning on.
+    #[test]
+    fn work_extends_a_stop_and_not_the_time_between() {
+        let dir = crate::short_dir::tempdir().unwrap();
+        let path = dir.path().join("progress.sock");
+        let receiver = UnixDatagram::bind(&path).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let notifier = WorkNotifier::new(Some(path.clone().into_os_string()));
+        let received = || {
+            let mut message = [0; 128];
+            let received = receiver.recv(&mut message);
+            received.ok().map(|len| message[..len].to_vec())
+        };
+        notifier.ready().unwrap();
+        assert!(received().is_some());
+        notifier.progress_at(Duration::from_secs(1000));
+        assert_eq!(received(), None);
+        let stopping = Some(STOPPING_NOTIFICATION.to_vec());
+        notifier.stopping_at(Duration::from_secs(1010));
+        assert_eq!(received(), stopping);
+        for (elapsed, sent) in [(1039, false), (1040, true), (1041, false), (1300, true)] {
+            notifier.progress_at(Duration::from_secs(elapsed));
+            let expected = stopping.clone().filter(|_| sent);
+            assert_eq!(received(), expected, "{elapsed}");
+        }
+        // Soon after the start, too.
+        let notifier = WorkNotifier::new(Some(path.into_os_string()));
+        notifier.stopping_at(Duration::from_secs(3));
+        assert_eq!(received(), None);
+        notifier.progress_at(PROGRESS_INTERVAL);
+        assert_eq!(received(), stopping);
+        // Nobody listens for a volume that systemd did not start.
+        WorkNotifier::new(None).stopping_at(Duration::from_secs(60));
+    }
+
     #[test]
     fn a_failed_extension_permanently_prevents_readiness() {
         let dir = crate::short_dir::tempdir().unwrap();
         let path = dir.path().join("missing.sock");
-        let notifier = RecoveryNotifier::new(Some(path.clone().into_os_string()));
+        let notifier = WorkNotifier::new(Some(path.clone().into_os_string()));
         notifier.progress_at(PROGRESS_INTERVAL);
         // Restoring the destination cannot erase the failed startup contract.
         let receiver = UnixDatagram::bind(&path).unwrap();
@@ -475,7 +575,7 @@ mod tests {
     fn a_failed_extension_reports_its_os_error_and_time() {
         let dir = crate::short_dir::tempdir().unwrap();
         let path = dir.path().join("missing.sock");
-        let notifier = RecoveryNotifier::new(Some(path.into_os_string()));
+        let notifier = WorkNotifier::new(Some(path.into_os_string()));
         notifier.probing_at(Duration::from_secs(95));
         let error = notifier.ready().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -522,7 +622,7 @@ mod tests {
         let path = dir.path().join("progress.sock");
         let receiver = UnixDatagram::bind(&path).unwrap();
         receiver.set_nonblocking(true).unwrap();
-        let notifier = RecoveryNotifier::new(Some(path.into_os_string()));
+        let notifier = WorkNotifier::new(Some(path.into_os_string()));
         let elapsed = AtomicU64::new(0);
         let deadline = AtomicU64::new(180);
         let startup = Startup::new();

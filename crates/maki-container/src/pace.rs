@@ -30,6 +30,8 @@ pub struct Pace {
     /// Batches at every beat, 1 to [`MOST_BATCHES`].
     pub batches: u32,
     pub beat: Arc<dyn Beat>,
+    /// Called after each commit that had something to write.
+    pub wrote: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// The most batches at one beat: what every container has room for.
@@ -38,7 +40,9 @@ pub const MOST_BATCHES: u32 = 8;
 /// Tells one container when to write.
 pub trait Beat: Send + Sync {
     /// Wait until it is time to get ready for the next beat. `false`: there
-    /// is none, [`Self::stop`] was called.
+    /// is none, [`Self::stop`] was called. If nobody waited for the beat
+    /// that the last call was for, it is left out: whatever failed is not
+    /// tried again before the one after it.
     fn prepare(&self) -> bool;
     /// Wait for the next beat. `false`: there is none.
     fn due(&self) -> bool;
@@ -57,6 +61,8 @@ pub struct Interval {
 
 struct Schedule {
     next: Instant,
+    /// Somebody gets ready for `next`.
+    prepared: bool,
     stopped: bool,
     missed: u64,
 }
@@ -68,6 +74,7 @@ impl Interval {
             interval,
             schedule: Mutex::new(Schedule {
                 next: Instant::now() + interval,
+                prepared: false,
                 stopped: false,
                 missed: 0,
             }),
@@ -115,8 +122,20 @@ fn beats_over(next: Instant, now: Instant, interval: Duration) -> u32 {
 }
 
 impl Beat for Interval {
+    /// What was written up to a quarter of the interval before the beat is
+    /// part of it: enough to seal the batches, which are read before.
     fn prepare(&self) -> bool {
-        self.wait(self.interval / 4).is_some()
+        {
+            let mut schedule = self.schedule.lock();
+            if std::mem::take(&mut schedule.prepared) {
+                schedule.next += self.interval;
+            }
+        }
+        let Some(mut schedule) = self.wait(self.interval / 4) else {
+            return false;
+        };
+        schedule.prepared = true;
+        true
     }
 
     fn due(&self) -> bool {
@@ -124,6 +143,7 @@ impl Beat for Interval {
             return false;
         };
         schedule.next += self.interval;
+        schedule.prepared = false;
         true
     }
 
@@ -218,12 +238,26 @@ mod tests {
         assert_eq!(schedule.next, first + beats * MS);
     }
 
+    /// What fails before its beat has a beat all the same.
+    #[test]
+    fn a_beat_that_nobody_took_is_left_out() {
+        let beat = Interval::new(MS);
+        let first = beat.schedule.lock().next;
+        for _ in 0..3 {
+            assert!(beat.prepare());
+        }
+        assert!(beat.due());
+        let schedule = beat.schedule.lock();
+        let beats = 3 + schedule.missed as u32;
+        assert_eq!(schedule.next, first + beats * MS);
+    }
+
     #[test]
     fn a_stopped_beat_ends_every_wait() {
         let beat = Arc::new(Interval::new(Duration::from_secs(3600)));
         let waits = [Interval::prepare, Interval::due].map(|wait| {
             let beat = beat.clone();
-            std::thread::spawn(move || wait(&*beat))
+            std::thread::spawn(move || wait(&beat))
         });
         beat.stop();
         for wait in waits {
