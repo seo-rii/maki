@@ -478,6 +478,20 @@ fn a_bad_sector_costs_its_page_alone() {
     let bad = store.cycle.page(store.view.read().map[105]);
     disk.bad_sectors(move |page| page == bad, |_| true);
     assert_eq!(read(&store, 105).unwrap_err().raw_os_error(), Some(5));
+    while read(&store, 105).unwrap_err().raw_os_error() == Some(5) {
+        assert!(store.view.read().written < 3 * store.cycle.extents);
+        store.commit(&pages([])).unwrap();
+    }
+    // The commit that gave it up is as whole as any other.
+    let last = store.progress.lock().root;
+    let (commit, first) = (last.commit, last.written + 1 - last.group_size as u64);
+    for batch in first..=last.written {
+        let found = store.whole_batch(batch).unwrap();
+        assert!(matches!(found, Batch::Whole(..)), "batch {batch}");
+    }
+    let reopened = disk.open(false).unwrap();
+    assert_eq!(reopened.progress.lock().root.commit, commit);
+    assert!(read(&reopened, 105).is_err());
     go_around(&store);
     let error = read(&store, 105).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
