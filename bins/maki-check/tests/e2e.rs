@@ -157,3 +157,33 @@ fn checker_reads_a_volume_with_a_non_utf8_backing_path() {
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("check passed"));
 }
+
+/// A keyless check must redirect to the configured checker even when only
+/// one encrypted superblock copy survives, or the other copy is unencrypted.
+#[test]
+fn encrypted_metadata_needs_the_volume_configuration() {
+    for (copy, mixed) in [
+        ("superblock.a", false),
+        ("superblock.b", false),
+        ("superblock.b", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        if mixed {
+            create_test_volume(dir.path());
+        }
+        std::fs::write(dir.path().join(copy), b"MAKIMET1").unwrap();
+        for deep in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_maki-check"));
+            command.arg(dir.path());
+            if deep {
+                command.arg("--deep");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{copy} deep={deep}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("encrypted metadata"), "{error}");
+            assert!(error.contains("maki check <config.toml>"), "{error}");
+            assert!(output.stdout.is_empty());
+        }
+    }
+}

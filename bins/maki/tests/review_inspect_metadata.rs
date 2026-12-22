@@ -94,3 +94,85 @@ fn inspect_labels_the_configured_name_and_prints_the_stored_identity() {
         "{text}"
     );
 }
+
+/// The packaged setup uses a credential in the daemon and an explicit file
+/// for offline operations. These commands run without a systemd credential.
+#[test]
+fn offline_inspection_and_checks_use_only_the_configured_metadata_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("volume");
+    let config_path = directory.path().join("volume.toml");
+    let name = config_path.to_str().unwrap();
+    let key = directory.path().join("demo.token");
+    std::fs::write(&key, [0x54; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let protected = format!(
+        "{}metadata_key = {{ source = \"credential\", name = \"crypto-token\" }}\n\
+         offline_metadata_key = {{ source = \"file\", name = {} }}\n",
+        config("sealed", &root),
+        serde_json::to_string(key.to_str().unwrap()).unwrap()
+    );
+    volume_config::write(&config_path, &protected).unwrap();
+    let offline = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_maki"))
+            .args(args)
+            .env_remove("CREDENTIALS_DIRECTORY")
+            .output()
+            .unwrap()
+    };
+    let output = offline(&["volume", "create", name, "--discard"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let inspect = offline(&["volume", "inspect", name]);
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let printed = String::from_utf8(inspect.stdout).unwrap();
+    assert_eq!(field(&printed, "metadata encryption"), "AES-256-GCM-SIV");
+    // 16 shards with 16 units each, and 28 extra bytes per sealed copy.
+    assert_eq!(field(&printed, "allocation map A/B bytes"), "1984");
+    assert_eq!(field(&printed, "discard map A/B bytes"), "1984");
+    assert_eq!(field(&printed, "catalog A/B bytes"), "368");
+    let commands: &[&[&str]] = &[
+        &["check", name],
+        &["check", name, "--deep"],
+        &["volume", "inspect", name],
+    ];
+    for command in commands {
+        let output = offline(command);
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Missing key material, a different key, and removing both key references
+    // from the configuration all refuse access to the encrypted volume.
+    let file = root.join("superblock.a");
+    let before = std::fs::read(&file).unwrap();
+    let saved = key.with_extension("saved");
+    std::fs::rename(&key, &saved).unwrap();
+    for command in commands {
+        assert!(!offline(command).status.success(), "{command:?}");
+    }
+    std::fs::rename(saved, &key).unwrap();
+    std::fs::write(&key, [0x23; 32]).unwrap();
+    for command in commands {
+        assert!(!offline(command).status.success(), "{command:?}");
+    }
+    volume_config::write(&config_path, config("sealed", &root)).unwrap();
+    for command in commands {
+        assert!(!offline(command).status.success(), "{command:?}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}

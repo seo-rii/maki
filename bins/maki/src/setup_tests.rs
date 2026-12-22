@@ -110,7 +110,7 @@ fn concurrent_generation_has_one_winner_and_leaves_one_whole_key() {
     let key = directory.path().join("demo.token");
     let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
         let runs: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| generate_key(&key, 32)))
+            .map(|_| scope.spawn(|| generate_key(&key, 32).map(drop)))
             .collect();
         runs.into_iter().map(|run| run.join().unwrap()).collect()
     });
@@ -508,8 +508,7 @@ fn what_cannot_succeed_is_refused_before_anything_is_created() {
 }
 
 /// A failure after the key was written removes nothing and says how to
-/// finish: the key and configuration stay, and the volume is created with
-/// the command the quick start used to give.
+/// finish. Only root can read the offline key that setup published.
 #[test]
 fn a_failed_creation_keeps_the_key_and_says_how_to_finish() {
     let message = unfinished(
@@ -523,8 +522,47 @@ fn a_failed_creation_keeps_the_key_and_says_how_to_finish() {
         "{message}"
     );
     assert!(
-        message.contains("`runuser -u maki -- maki volume create /etc/maki/volumes/demo.toml`"),
+        message.contains("`maki volume create /etc/maki/volumes/demo.toml` as root"),
         "{message}"
     );
-    assert!(message.contains("never replace the key"), "{message}");
+    assert!(message.contains("Never replace the key"), "{message}");
+}
+
+#[test]
+fn setup_encrypts_metadata_for_both_inner_formats() {
+    for discard in [false, true] {
+        let host = host();
+        let created = setup(
+            &host.layout,
+            &Request {
+                discard,
+                ..request("demo", "64MiB")
+            },
+        )
+        .unwrap();
+        for name in ["superblock.a", "superblock.b"] {
+            let bytes = std::fs::read(created.backing_root.join(name)).unwrap();
+            assert!(bytes.starts_with(b"MAKIMET1"), "{name}, discard={discard}");
+        }
+        let text = std::fs::read_to_string(&created.config).unwrap();
+        let config = maki_nbdkit::daemon::parse_and_validate(&text).unwrap();
+        let service = config.backing.metadata_key.as_ref().unwrap();
+        assert_eq!(
+            (service.source.as_str(), service.name.as_str()),
+            ("credential", "crypto-token")
+        );
+        let offline = config.backing.offline_metadata_key.as_ref().unwrap();
+        assert_eq!(offline.source, "file");
+        assert_eq!(Path::new(&offline.name), created.key);
+        let backing = maki_nbdkit::daemon::build_backing_to_read(&config).unwrap();
+        let stored = maki_format::superblock::load_volume_superblock(backing.as_ref()).unwrap();
+        assert_eq!(
+            stored.superblock.volume_uuid,
+            created.superblock.volume_uuid
+        );
+        assert_eq!(
+            stored.metadata_envelope.to_string(),
+            if discard { "3" } else { "2" }
+        );
+    }
 }

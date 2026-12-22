@@ -854,6 +854,7 @@ dependencies = [
  "maki-backing",
  "maki-control",
  "maki-core",
+ "maki-crypto",
  "maki-crypto-local",
  "maki-format",
  "maki-nbdkit",

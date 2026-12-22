@@ -254,6 +254,11 @@ fn complete(fragment: &Table, with: &Completion) -> Table {
         // rollback-protection.md: "Merge these sections into a valid
         // small-volume configuration". Its local example carries the volume
         // and the reserves that the capacity of the other examples exceeds.
+        // The witness format has its own outer envelope. Its guide
+        // excludes the directory format's metadata keys.
+        let backing = section(&mut config, &["backing"]).unwrap();
+        backing.remove("metadata_key");
+        backing.remove("offline_metadata_key");
         merge(&mut config, &with.protected);
     }
     merge(&mut config, fragment);

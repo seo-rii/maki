@@ -191,7 +191,10 @@ fn publish(
 
 /// `maki key generate <key-file>`: a new key of `length` bytes, mode
 /// `0400`, under a name that did not exist.
-pub(crate) fn generate_key(path: &Path, length: usize) -> Result<(), String> {
+pub(crate) fn generate_key(
+    path: &Path,
+    length: usize,
+) -> Result<maki_crypto::SecretBuffer, String> {
     if !KEY_LENGTHS.contains(&length) {
         return Err(format!(
             "a local-provider key has 32 bytes (local-aes-gcm-siv) or 64 (local-aes-xts), not \
@@ -210,7 +213,8 @@ pub(crate) fn generate_key(path: &Path, length: usize) -> Result<(), String> {
         } else {
             format!("creating the key {} failed: {error}", path.display())
         }
-    })
+    })?;
+    Ok(key)
 }
 
 /// What `volume setup` was asked for.
@@ -243,6 +247,16 @@ pub(crate) fn volume_configuration(
     size: &str,
     backing_root: &str,
 ) -> Result<String, String> {
+    let key = Path::new("/etc/maki/secrets").join(format!("{volume}.token"));
+    configuration_with_key(volume, size, backing_root, &key)
+}
+
+fn configuration_with_key(
+    volume: &str,
+    size: &str,
+    backing_root: &str,
+    key: &Path,
+) -> Result<String, String> {
     // The name becomes part of file names and socket paths.
     if volume.is_empty()
         || volume.len() > maki_format::config::MAX_VOLUME_NAME_BYTES
@@ -262,6 +276,10 @@ pub(crate) fn volume_configuration(
         .map_err(|error| format!("--size: {error}; give a size such as 8GiB"))?;
     let size = size.trim();
     let backing_root = toml_string("--backing-root", backing_root)?;
+    let key_file = toml_string(
+        "key file",
+        key.to_str().ok_or("the key path must be valid UTF-8")?,
+    )?;
     let text = format!(
         "# Written by `maki volume setup {volume}`. docs/configuration.md describes every\n\
          # section and the settings left at their defaults here.\n\
@@ -288,6 +306,8 @@ pub(crate) fn volume_configuration(
          \n\
          [backing]\n\
          root = {backing_root}\n\
+         metadata_key = {{ source = \"credential\", name = \"crypto-token\" }}\n\
+         offline_metadata_key = {{ source = \"file\", name = {key_file} }}\n\
          journal_segment_size = \"64MiB\"\n\
          journal_max_bytes = \"512MiB\"\n\
          checkpoint_reserve_bytes = \"512MiB\"\n\
@@ -326,9 +346,8 @@ fn require_directory(what: &str, directory: &Path) -> Result<(), String> {
     }
 }
 
-/// Become the daemon user for good: the volume's files are then created by
-/// their owner, as `runuser -u maki -- maki volume create` creates them,
-/// and a failure cannot leave a root-owned entry the daemon may not open.
+/// Become the daemon user for good. The owner creates the volume files,
+/// so a failure cannot leave a root-owned entry the daemon may not open.
 fn become_account(account: Account) -> io::Result<()> {
     // SAFETY: plain system calls on this process's own credentials.
     unsafe {
@@ -354,8 +373,8 @@ fn become_account(account: Account) -> io::Result<()> {
 fn unfinished(key: &Path, config: &Path, error: &str) -> String {
     format!(
         "{error}. The key {} and the configuration {} are in place and are not removed. Fix \
-         the cause and create the volume with `runuser -u {DAEMON_USER} -- maki volume create \
-         {}`; never replace the key to get past an error",
+         the cause and run `maki volume create {}` as root so it can read the metadata key. \
+         Never replace the key to get past an error",
         key.display(),
         config.display(),
         config.display()
@@ -455,11 +474,11 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
     let backing_text = backing_root
         .to_str()
         .ok_or("the backing root must be valid UTF-8")?;
-    let text = volume_configuration(volume, request.size, backing_text)?;
+    let key = layout.key_file(volume);
+    let text = configuration_with_key(volume, request.size, backing_text, &key)?;
     let creation = maki_nbdkit::daemon::VolumeCreationConfig::parse(&text)
         .map_err(|error| format!("these options give no valid volume: {error}"))?;
 
-    let key = layout.key_file(volume);
     let config = layout.config_file(volume);
     require_directory("the secrets directory", &layout.secrets)?;
     require_directory("the volume configuration directory", &layout.volumes)?;
@@ -504,6 +523,8 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
         ));
     }
 
+    super::protect_offline_credentials(creation.config())?;
+
     // From here on the host changes. Each failure names what is left.
     if !reuse_backing_root {
         std::fs::DirBuilder::new()
@@ -530,7 +551,9 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
             config.display()
         )
     })?;
-    generate_key(&key, 32).map_err(|error| {
+    // Keep the guarded key through the privilege drop. The daemon user
+    // cannot reopen the root-only file.
+    let material = generate_key(&key, 32).map_err(|error| {
         format!(
             "{error}. The configuration {} was written and no volume exists yet: fix the \
              cause, remove that file and run the command again",
@@ -542,9 +565,11 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
         become_account(daemon).map_err(|error| {
             finish_by_hand(format!("becoming the user {DAEMON_USER:?} failed: {error}"))
         })?;
+        // Changing identity can reset the kernel's dumpable flag.
+        super::protect_offline_credentials(creation.config()).map_err(finish_by_hand)?;
     }
     let superblock = creation
-        .create(request.discard)
+        .create_with_metadata_key(request.discard, &material)
         .map_err(|error| finish_by_hand(format!("creating the volume failed: {error}")))?;
     Ok(Created {
         volume: volume.to_string(),
