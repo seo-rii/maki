@@ -694,7 +694,8 @@ comparisons.
   container's capacity. Both are off by default, change nothing on the disk
   and can be chosen anew at each attach. Experimental. [What still shows, and
   the costs](docs/access-pattern-protection.md#hide-when-and-how-much) ·
-  [한국어](docs/ko/access-pattern-protection.md#언제-얼마나-쓰는지-숨기기)
+  [한국어](docs/ko/access-pattern-protection.md#언제-얼마나-쓰는지-숨기기) ·
+  [#950](https://github.com/seo-rii/maki/pull/950)
 
 - **Hide which data was written from someone who watches the disk.**
   `maki volume setup <name> --size <size> --container write-oblivious`, or
