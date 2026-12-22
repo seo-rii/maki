@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use maki_backing::{Backing, VolumeLock};
+use maki_backing::{Backing, Barrier, VolumeLock};
 use maki_format::ab::AbStore;
 use maki_format::canary::KeyCanary;
 use maki_format::checkpoint::{CheckpointState, CHECKPOINT_STATE_A, CHECKPOINT_STATE_B};
@@ -65,8 +65,9 @@ pub struct Volume {
     uncheckpointed_record_bytes: u64,
     ck_ab: AbStore,
     ck_state: CheckpointState,
-    /// Checkpoint state can be durable before journal deletion/fsync and
-    /// overlay retirement finish. Keep retry work after its horizon advances.
+    /// Checkpoint state can be durable before journal deletion/fsync,
+    /// overlay retirement and the last barrier finish. Keep retry work after
+    /// its horizon advances.
     checkpoint_cleanup_pending: bool,
     /// The key canary this volume's attach made durable, both copies and
     /// their directory, once a check has restored or established it: a
@@ -95,6 +96,7 @@ pub(crate) struct PreparedCheckpoint {
     allow_discard: bool,
     items: Vec<(u64, Arc<crate::overlay::OverlayVersion>)>,
     slots: CheckpointSlotPlan,
+    backing: Arc<dyn Backing>,
 }
 
 pub(crate) struct CompletedCheckpoint(PreparedCheckpoint);
@@ -114,6 +116,10 @@ impl PreparedCheckpoint {
     /// checkpoint state, journal reclamation, and overlay retirement remain
     /// for `Volume::finish_checkpoint` under the volume lock.
     pub(crate) fn execute(self) -> Result<CompletedCheckpoint, CoreError> {
+        // The metadata that names these slots comes after them, and nothing
+        // is said of them before it is durable.
+        let backing = self.backing.clone();
+        let _order = backing.begin_barrier();
         let mut slot_index = 0;
         for (_, version) in &self.items {
             if self.allow_discard && version.ciphertext.is_empty() {
@@ -148,6 +154,10 @@ impl Volume {
         progress: &RecoveryProgress<'_>,
     ) -> Result<Self, RecoveryError> {
         let segment_size = effective_segment_size(options.journal_segment_size);
+        // Everything recovery accepts and repairs is durable before anybody
+        // has the volume.
+        let own = backing.clone();
+        let barrier = own.begin_barrier();
         let Recovered {
             lock,
             superblock,
@@ -199,6 +209,7 @@ impl Volume {
         }
         volume.overlay.promote(durable_sequence);
         volume.sanitize();
+        barrier.finish()?;
         Ok(volume)
     }
 
@@ -834,6 +845,15 @@ impl Volume {
         Ok(())
     }
 
+    /// Make a checkpoint durable whose steps are all made. After a failure
+    /// nothing is left to apply, so the pending cleanup is what brings the
+    /// worker back to try again.
+    fn finish_barrier(&mut self, barrier: Box<dyn Barrier + '_>) -> Result<(), CoreError> {
+        let finished = fp("checkpoint.barrier").and_then(|()| barrier.finish());
+        self.checkpoint_cleanup_pending |= finished.is_err();
+        Ok(finished?)
+    }
+
     fn retry_reclamation(&mut self, retry_deferred: bool) {
         if self.store.has_deferred_reclamation() && !retry_deferred {
             return;
@@ -898,6 +918,7 @@ impl Volume {
             allow_discard,
             items,
             slots,
+            backing: self.backing.clone(),
         })
     }
 
@@ -923,7 +944,12 @@ impl Volume {
             allow_discard,
             items,
             slots: _,
+            backing,
         } = completed.0;
+        // Each step below is there before the next one. The checkpoint is
+        // reported once all of them are durable, whichever attempt made
+        // them.
+        let barrier = backing.begin_barrier();
         if self.ck_state.checkpoint_sequence != base_checkpoint {
             return Err(CoreError::Durability(format!(
                 "stale checkpoint plan based at {base_checkpoint}, current checkpoint is {}",
@@ -956,6 +982,7 @@ impl Volume {
             // keeps failing (BUG-123).
             self.retry_reclamation(retry_deferred_reclamation);
             self.sanitize();
+            self.finish_barrier(barrier)?;
             return Ok(base_checkpoint);
         }
         // 3. update + sync allocation and discard metadata: both complete
@@ -1019,6 +1046,7 @@ impl Volume {
             self.retry_reclamation(retry_deferred_reclamation);
         }
         self.sanitize();
+        self.finish_barrier(barrier)?;
         Ok(horizon)
     }
 

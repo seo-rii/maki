@@ -354,6 +354,7 @@ fn crash_mid_checkpoint_at_every_boundary_recovers_consistently() {
         "checkpoint.state_store",
         "checkpoint.segment_delete",
         "checkpoint.dirsync",
+        "checkpoint.barrier",
     ] {
         for seed in 0..=CHECKPOINT_CRASH_SEEDS {
             let backing = Arc::new(CrashableBacking::new().with_tearing(512));

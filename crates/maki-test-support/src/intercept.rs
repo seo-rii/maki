@@ -15,7 +15,7 @@
 use std::io;
 use std::sync::Arc;
 
-use maki_backing::{Backing, BackingFile, FileOwner, VolumeLock, WitnessAnswer};
+use maki_backing::{Backing, BackingFile, Barrier, FileOwner, VolumeLock, WitnessAnswer};
 use parking_lot::RwLock;
 
 /// One file operation, as the hook sees it before it is forwarded.
@@ -209,6 +209,10 @@ impl<B: Backing> Backing for InterceptBacking<B> {
         self.inner.has_independent_file_syncs()
     }
 
+    fn begin_barrier(&self) -> Box<dyn Barrier + '_> {
+        self.inner.begin_barrier()
+    }
+
     fn check_freshness(&self) -> io::Result<()> {
         self.inner.check_freshness()
     }
@@ -302,6 +306,11 @@ mod tests {
 
     struct Lock;
     impl VolumeLock for Lock {}
+    impl Barrier for Lock {
+        fn finish(self: Box<Self>) -> io::Result<()> {
+            Err(odd())
+        }
+    }
 
     fn odd() -> io::Error {
         io::Error::other("recorded")
@@ -361,6 +370,11 @@ mod tests {
         fn has_independent_file_syncs(&self) -> bool {
             self.0.lock().push("has_independent_file_syncs");
             true
+        }
+
+        fn begin_barrier(&self) -> Box<dyn Barrier + '_> {
+            self.0.lock().push("begin_barrier");
+            Box::new(Lock)
         }
 
         fn check_freshness(&self) -> io::Result<()> {
@@ -451,6 +465,7 @@ mod tests {
         assert!(backing.check_freshness().is_err());
         assert!(!backing.has_freshness_authority());
         assert!(backing.has_independent_file_syncs());
+        assert!(backing.begin_barrier().finish().is_err());
         assert!(backing.release_writer().is_err());
         assert_eq!(backing.session_stopped().as_deref(), Some("stopped"));
         assert!(matches!(
@@ -493,6 +508,7 @@ mod tests {
                 "check_freshness",
                 "has_freshness_authority",
                 "has_independent_file_syncs",
+                "begin_barrier",
                 "release_writer",
                 "session_stopped",
                 "ask_witness_again",

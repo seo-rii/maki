@@ -6,7 +6,8 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 use maki_backing::{
-    Backing, BackingFile, FileOwner, MetadataCipher, VolumeLock, WitnessAnswer, METADATA_OVERHEAD,
+    Backing, BackingFile, Barrier, FileOwner, MetadataCipher, VolumeLock, WitnessAnswer,
+    METADATA_OVERHEAD,
 };
 use uuid::Uuid;
 
@@ -148,6 +149,9 @@ impl Backing for SealedBacking {
 
     fn has_independent_file_syncs(&self) -> bool {
         self.inner.has_independent_file_syncs()
+    }
+    fn begin_barrier(&self) -> Box<dyn Barrier + '_> {
+        self.inner.begin_barrier()
     }
     fn check_freshness(&self) -> io::Result<()> {
         self.inner.check_freshness()

@@ -142,10 +142,11 @@ New pages carry the journal, its proofs and the checkpoint as well as the data,
 so a volume gets a half to a quarter of the last column. Mind the endurance of
 an SSD. `maki volume inspect` prints the rate as `container bytes a second`.
 
-A FLUSH or FUA write is three commits, so it takes about three ticks, and more
-while a lot is waiting. Give a database fewer, larger transactions, or a
-shorter interval. Attach refuses a pace at which a full write buffer would
-take more than 20 seconds.
+A FLUSH or FUA write is one commit, so it takes one tick, two if it just
+missed the first, and more while a lot is waiting. Reads that come meanwhile
+wait with it. Give a database fewer, larger transactions, or a shorter
+interval. Attach refuses a pace at which a full write buffer would take more
+than 20 seconds.
 
 A detach takes its time, too. The filesystem writes back what it holds when it
 is unmounted, and the daemon then checkpoints up to
@@ -204,28 +205,29 @@ attach whose limit leaves less than the bound is refused.
 | Space back from a discard | None on the disk. The freed blocks are reused inside the volume | None |
 | Time to create | One write of the whole container, about 1 GiB/s on the machine measured below | The same for its size |
 | Memory | At most 2 × (write buffer + tables) + 1 MiB of pages, 64 bytes for every 252 KiB of capacity and 512 bytes for every file slot. `maki volume inspect` prints the bound as `container memory bound` | Half of the first part, and 4 bytes for each 4032-byte page: 1 MiB for each GiB of capacity |
-| Writes | Every changed page is written twice, to the log and to its place, and each FLUSH, FUA write and journal roll adds two syncs, descriptors and a root pair | Each batch writes `1 + 2 × batch_pages` pages, however few of them are needed, and reads those it moves. The same two syncs and root pair |
+| Writes | Every changed page is written twice, to the log and to its place, and each FLUSH, FUA write, journal roll and checkpoint adds two syncs, descriptors and a root pair | Each batch writes `1 + 2 × batch_pages` pages, however few of them are needed, and reads those it moves. The same two syncs and root pair |
 | Time to attach | Reads the tables and the last commit | Also reads one page for every 900 pages of capacity, 16 at a time: about 34,000 for a 100 GiB volume |
 
 `maki-benchmark` on one 4-vCPU cloud VM with one virtio disk, December 2026:
 a 256 MiB volume, 4 KiB units, local GCM-SIV, 256 MiB journal limit. The
 bytes written are the disk's own count, divided by the bytes the benchmark
-wrote. Take the ratios, not the numbers. The last three
-columns are `write-oblivious`.
+wrote. The FUA rows are the middle of three runs, which differed by up to a
+third. Take the ratios, not the numbers. The last three columns are
+`write-oblivious`.
 
 | Workload | Sealed directory | `fixed` | Batches of 8 | Batches of 16 | Batches of 64 |
 |---|---|---|---|---|---|
-| 4 KiB random write, FUA, 1 at a time | 1622/s, p99 2.4 ms, 5.5 × | 1109/s, p99 2.5 ms, 17 × | 922/s, p99 2.5 ms, 38 × | 718/s, p99 3.4 ms, 71 × | 275/s, p99 6.4 ms, 264 × |
-| 4 KiB random write, FUA, 16 at a time | 1680/s, p99 16 ms, 5.5 × | 1111/s, p99 24 ms, 17 × | 1066/s, p99 22 ms, 38 × | 837/s, p99 28 ms, 70 × | 301/s, p99 75 ms, 263 × |
-| 4 KiB random write, FLUSH every 64 | 11302/s, p99 1.6 ms, 2.1 × | 9536/s, p99 1.4 ms, 6.8 × | 10610/s, p99 1.5 ms, 11 × | 11741/s, p99 1.5 ms, 20 × | 6882/s, p99 1.3 ms, 70 × |
-| 128 KiB sequential write, FLUSH every 16 | 138 MiB/s, p99 6 ms, 1.9 × | 77 MiB/s, p99 30 ms, 4 × | 74 MiB/s, p99 35 ms, 4.4 × | 78 MiB/s, p99 32 ms, 4.6 × | 65 MiB/s, p99 33 ms, 5.3 × |
-| 4 KiB random read, 16 at a time | 39916/s | 35578/s | 35653/s | 37330/s | 46673/s |
+| 4 KiB random write, FUA, 1 at a time | 1517/s, p99 1.9 ms, 5.5 × | 1945/s, p99 1.3 ms, 9.7 × | 1785/s, p99 1.5 ms, 11 × | 1565/s, p99 1.6 ms, 19 × | 659/s, p99 3.1 ms, 67 × |
+| 4 KiB random write, FUA, 16 at a time | 1585/s, p99 16 ms, 5.5 × | 1963/s, p99 14 ms, 9.6 × | 2336/s, p99 13 ms, 11 × | 1682/s, p99 14 ms, 19 × | 735/s, p99 31 ms, 67 × |
+| 4 KiB random write, FLUSH every 64 | 9933/s, p99 1.9 ms, 2.1 × | 11453/s, p99 1.3 ms, 2.2 × | 11547/s, p99 1.2 ms, 2.3 × | 10801/s, p99 1.1 ms, 2.4 × | 9512/s, p99 1.9 ms, 3.1 × |
+| 128 KiB sequential write, FLUSH every 16 | 151 MiB/s, p99 5 ms, 1.9 × | 76 MiB/s, p99 34 ms, 3.9 × | 77 MiB/s, p99 33 ms, 4.1 × | 83 MiB/s, p99 35 ms, 4 × | 83 MiB/s, p99 35 ms, 4 × |
+| 4 KiB random read, 16 at a time | 39885/s | 37136/s | 37122/s | 37005/s | 36897/s |
 | Disk space after creation | 0.035 MiB | 640 MiB | 1280 MiB | 1280 MiB | 1280 MiB |
 
-A FUA write or FLUSH of the volume is three commits, for the journal and the
-two copies of its durable proof, and each of them takes at least one batch.
-Small synchronous writes therefore cost the most, and they cost in proportion
-to the batch size; large ones cost little more than in `fixed`.
+A FUA write or FLUSH of the volume is one commit, and each commit takes at
+least one batch. Small synchronous writes therefore cost the most, and they
+cost in proportion to the batch size; large ones cost little more than in
+`fixed`.
 
 The same volume with batches of 16, held in memory and at a [steady
 pace](#write-at-a-steady-pace):
@@ -233,14 +235,14 @@ pace](#write-at-a-steady-pace):
 | Workload | No pace | 1 batch every 100 ms | 4 every 20 ms | 8 every 10 ms |
 |---|---|---|---|---|
 | Written while idle | Nothing | 1.4 MiB/s | 26 MiB/s | 104 MiB/s |
-| 4 KiB random write, FUA, 1 at a time | 700/s, p50 1.4 ms | 3/s, p50 302 ms | 17/s, p50 61 ms | 33/s, p50 30 ms |
-| 4 KiB random write, FUA, 16 at a time | 804/s, p50 19 ms | 3/s, p50 2.8 s | 17/s, p50 1 s | 33/s, p50 0.5 s |
-| 4 KiB random write, FLUSH every 64 | 10232/s | 91/s | 802/s | 2128/s |
-| 128 KiB sequential write, FLUSH every 16 | 76 MiB/s | 0.3 MiB/s | 8.9 MiB/s | 27 MiB/s |
+| 4 KiB random write, FUA, 1 at a time | 1597/s, p50 0.6 ms | 10/s, p50 101 ms | 50/s, p50 20 ms | 100/s, p50 10 ms |
+| 4 KiB random write, FUA, 16 at a time | 1960/s, p50 7.7 ms | 10/s, p50 1.5 s | 50/s, p50 0.32 s | 99/s, p50 0.16 s |
+| 4 KiB random write, FLUSH every 64 | 12292/s | 128/s | 1612/s | 6124/s |
+| 128 KiB sequential write, FLUSH every 16 | 76 MiB/s | 0.6 MiB/s | 11 MiB/s | 34 MiB/s |
 
-Reads of 4 KiB from memory, 16 at a time, reach 42,000/s whatever the pace.
-FUA writes take their turns, each three ticks long, so more of them at once
-only wait longer.
+Reads of 4 KiB from memory, 16 at a time, reach 40,000/s whatever the pace.
+FUA writes take their turns, a tick each, so more of them at once only wait
+longer.
 
 ## Create a volume in a container
 

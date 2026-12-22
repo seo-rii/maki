@@ -433,6 +433,7 @@ enum Primer {
 const FAILPOINTS: &[(&str, Primer)] = &[
     ("journal.append.write", Primer::None),
     ("journal.sync", Primer::None),
+    ("journal.barrier", Primer::None),
     ("journal.segment.create", Primer::None),
     ("journal.segment.header_sync", Primer::None),
     ("journal.segment.dirsync", Primer::None),
@@ -443,6 +444,7 @@ const FAILPOINTS: &[(&str, Primer)] = &[
     ("checkpoint.state_store", Primer::None),
     ("checkpoint.segment_delete", Primer::None),
     ("checkpoint.dirsync", Primer::None),
+    ("checkpoint.barrier", Primer::None),
     ("store.shard_create", Primer::None),
     ("store.shard_dirsync", Primer::None),
     ("store.catalog_store", Primer::None),

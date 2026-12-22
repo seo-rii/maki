@@ -1808,7 +1808,22 @@ the pages to their places. The pages of commit `n` MUST be durable in their
 places before the half that holds them is written again. After a failed sync,
 or a failed write of a place, those pages MUST be served from memory and
 written again before a later sync counts for them. Every `sync` of an inner
-file or directory is a commit, so all of SPEC §12 holds above it.
+file or directory is a commit, so all of SPEC §12 holds above it, unless the
+writer has said that it needs the sync for the order of its writes alone.
+
+Since a commit takes everything, a write never reaches the disk before one
+that was made earlier, in any inner file. A writer MAY therefore put off, to
+the end of an operation or to its next barrier, a sync whose only purpose is
+that order. So one commit is enough for each of these: a FLUSH or FUA barrier
+(§25), with its records and both copies of the durable proof; the metadata of
+a checkpoint (§26); and a recovery (§27), before the volume serves anything.
+The reservation of slots, the files of a new shard and the header of a new
+journal segment need none of their own. The writer MUST NOT acknowledge a
+FLUSH, a FUA write, a checkpoint or an attach, and MUST NOT advance the
+durable sequence, before a commit that began after the last of its writes has
+succeeded, and MUST treat its failure as the failure of every sync it put
+off. A backing that does not keep this order across files MUST make each sync
+when it is asked for.
 
 In layout 2 a commit takes the fewest batches that hold its new pages, at
 least one. It MUST (1) write its batches in order and sync, (2) write both

@@ -324,6 +324,11 @@ impl JournalWriter {
         if !active.unsynced && !active.needs_tail_cleanup {
             return Ok(());
         }
+        // The records before the proof that names them, and one of its
+        // copies before the other: where the backing keeps that order by
+        // itself, one sync at the end is enough.
+        let backing = self.backing.clone();
+        let barrier = backing.begin_barrier();
         if active.needs_tail_cleanup || active.needs_redirty {
             // Even a segment with no new accepted records can have a torn
             // append. Its removal must be durable before a roll makes this
@@ -355,22 +360,29 @@ impl JournalWriter {
         // Keep the old offset and fingerprint until both proof copies are
         // durable. A metadata failure leaves this full range retryable even
         // when no more journal bytes are appended.
-        if self.appended_sequence > self.proof.durable_sequence && active.info.record_count > 0 {
-            let mut candidate = self.proof.clone();
-            candidate.durable_sequence = self.appended_sequence;
-            candidate.segment_index = active.info.index;
-            candidate.durable_size = active.write_offset;
+        let mut proof = self.proof.clone();
+        if self.appended_sequence > proof.durable_sequence && active.info.record_count > 0 {
+            proof.durable_sequence = self.appended_sequence;
+            proof.segment_index = active.info.index;
+            proof.durable_size = active.write_offset;
             if let Err(error) = DurableProofStore::advance_in(
                 self.backing.as_ref(),
-                &mut candidate,
+                &mut proof,
                 &mut self.proof_session,
             ) {
                 active.needs_redirty = true;
                 self.sanitize();
                 return Err(error.into());
             }
-            self.proof = candidate;
         }
+        if let Err(error) = fp("journal.barrier").and_then(|()| barrier.finish()) {
+            // None of the steps is known to be durable.
+            active.needs_redirty = true;
+            self.proof_session = DurableProofSession::default();
+            self.sanitize();
+            return Err(error.into());
+        }
+        self.proof = proof;
         active.unsynced = false;
         active.needs_tail_cleanup = false;
         active.needs_redirty = false;
@@ -481,6 +493,9 @@ impl JournalWriter {
         let base_sequence = self.next_sequence;
 
         let result: Result<Arc<dyn BackingFile>, CoreError> = (|| {
+            // The next barrier's records come after all of this, so it need
+            // not wait where the backing keeps that order.
+            let _order = self.backing.begin_barrier();
             fp("journal.segment.create")?;
             let file = self.backing.open(&path, true)?;
             // Never extend the file before its header is written. A header
