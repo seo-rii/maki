@@ -911,12 +911,38 @@ pub struct ContainerSection {
     /// one of [`CONTAINER_BATCH_PAGES`]; fixed at creation.
     #[serde(default)]
     pub batch_pages: Option<u32>,
+    /// Write as much every so many milliseconds, used or not, and nothing
+    /// in between ([`CONTAINER_WRITE_INTERVAL_MS`]). Unset = write when there
+    /// is something to write. May change between attaches.
+    #[serde(default)]
+    pub write_interval_ms: Option<u64>,
+    /// How many batches that is, one of [`CONTAINER_INTERVAL_BATCHES`].
+    #[serde(default)]
+    pub batches_per_interval: Option<u32>,
+    #[serde(default)]
+    pub reads: ContainerReads,
+}
+
+/// Where the reads of an attached container go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerReads {
+    /// To the disk, at the places of what is read.
+    #[default]
+    Direct,
+    /// To memory, which holds all of the container from the attach on.
+    Resident,
 }
 
 impl ContainerSection {
     /// `batch_pages` or its default.
     pub fn batch_pages(&self) -> u32 {
         self.batch_pages.unwrap_or(16)
+    }
+
+    /// `batches_per_interval` or its default.
+    pub fn batches_per_interval(&self) -> u32 {
+        self.batches_per_interval.unwrap_or(1)
     }
 }
 
@@ -928,6 +954,11 @@ fn d_container_buffer() -> ByteSize {
 pub const CONTAINER_BUFFER_BYTES: std::ops::RangeInclusive<u64> = 1 << 20..=1 << 30;
 /// Values of `backing.container.batch_pages`.
 pub const CONTAINER_BATCH_PAGES: [u32; 4] = [8, 16, 32, 64];
+/// Bounds of `backing.container.write_interval_ms`. A FLUSH waits for a few
+/// intervals.
+pub const CONTAINER_WRITE_INTERVAL_MS: std::ops::RangeInclusive<u64> = 10..=1000;
+/// Bounds of `backing.container.batches_per_interval`.
+pub const CONTAINER_INTERVAL_BATCHES: std::ops::RangeInclusive<u32> = 1..=8;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1830,10 +1861,45 @@ impl VolumeConfig {
                     CONTAINER_BUFFER_BYTES.end()
                 )));
             }
-            if container.batch_pages.is_some() && container.layout == ContainerLayout::Fixed {
+            if container.layout == ContainerLayout::Fixed {
+                let others = [
+                    ("batch_pages", container.batch_pages.is_some()),
+                    ("write_interval_ms", container.write_interval_ms.is_some()),
+                    (
+                        "batches_per_interval",
+                        container.batches_per_interval.is_some(),
+                    ),
+                    (
+                        "reads = \"resident\"",
+                        container.reads != ContainerReads::Direct,
+                    ),
+                ];
+                if let Some((key, _)) = others.iter().find(|(_, set)| *set) {
+                    return Err(invalid(format!(
+                        "backing.container.{key} belongs to layout \"write-oblivious\""
+                    )));
+                }
+            }
+            if let Some(interval) = container.write_interval_ms {
+                if !CONTAINER_WRITE_INTERVAL_MS.contains(&interval) {
+                    return Err(invalid(format!(
+                        "backing.container.write_interval_ms {interval} must be between {} and {}",
+                        CONTAINER_WRITE_INTERVAL_MS.start(),
+                        CONTAINER_WRITE_INTERVAL_MS.end()
+                    )));
+                }
+            } else if container.batches_per_interval.is_some() {
                 return Err(invalid(
-                    "backing.container.batch_pages belongs to layout \"write-oblivious\"",
+                    "backing.container.batches_per_interval needs write_interval_ms",
                 ));
+            }
+            let batches = container.batches_per_interval();
+            if !CONTAINER_INTERVAL_BATCHES.contains(&batches) {
+                return Err(invalid(format!(
+                    "backing.container.batches_per_interval {batches} must be between {} and {}",
+                    CONTAINER_INTERVAL_BATCHES.start(),
+                    CONTAINER_INTERVAL_BATCHES.end()
+                )));
             }
             if !CONTAINER_BATCH_PAGES.contains(&container.batch_pages()) {
                 return Err(invalid(format!(

@@ -13,10 +13,15 @@ A container has one of two layouts, chosen at creation:
   **once**. It does not hide which parts change over time.
 - `write-oblivious` also hides **which** data was written from someone who
   compares copies or watches every write. How much was written, and when,
-  still shows.
+  still shows, and so do reads.
 
-Neither hides reads. No layout is complete protection of access patterns, and
-the tables below say what each observer still learns.
+Two settings of `write-oblivious`, chosen at each attach, hide more while the
+volume is attached, for bandwidth and memory: a
+[steady pace](#write-at-a-steady-pace) hides **when and how much** is written,
+and [holding the container in memory](#hold-the-container-in-memory) hides
+**reads**. With both, a disk that is watched shows the same whether the volume
+is in use or idle. The tables below say what each observer still learns; none
+of this is complete.
 
 ## Which observer do you have?
 
@@ -50,9 +55,9 @@ system's random number generator.
 | Logical capacity | Follows from file sizes and shard numbers | Only the size class: steps of 14 to 25 % | As `fixed` |
 | Space in use, free space, holes, growth | Visible as extents | A1: hidden. A2 to A4: see the next row | Hidden from A1 to A3 |
 | Which places changed | A2 to A4 | A2 to A4: every changed page. The places are fixed, so repeated changes of one place, regions never written so far and growth into new regions show | The places that changed are the next ones in turn, whatever was written. A1 to A3 cannot link them to data or to each other |
-| How much was written | A2 to A4 | A2 to A4: the number of changed pages | A2 to A4: the number of batches |
-| Order and time of writes | A3, A4 | A3, A4: when each commit happened and how many pages it carried | A3, A4: when each commit happened and how many batches it took. Not the order inside it |
-| What is read, and when | A4 | A4: the places read. One place always holds the same part of the volume | A4: the places read, and from them which data was written: [see below](#why-watching-reads-undoes-it) |
+| How much was written | A2 to A4 | A2 to A4: the number of changed pages | A2 to A4: the number of batches. Hidden with a [steady pace](#write-at-a-steady-pace) |
+| Order and time of writes | A3, A4 | A3, A4: when each commit happened and how many pages it carried | A3, A4: when each commit happened and how many batches it took. Not the order inside it. Hidden with a steady pace |
+| What is read, and when | A4 | A4: the places read. One place always holds the same part of the volume | A4: the places read, and from them which data was written: [see below](#why-watching-reads-undoes-it). Hidden with the container [in memory](#hold-the-container-in-memory) |
 | Discards | Visible as holes | A1: hidden, no hole is ever made. A2 to A4: a discard changes journal and map pages, and the pages at both ends of the discarded range, like small writes there | A discard is a small write like any other |
 
 In a `fixed` container the first places hold the container's own tables. A2
@@ -65,7 +70,8 @@ for new content and moves as many pages that nobody wrote; what is not needed
 is a dummy. The batches go around the container in order. Two workloads that
 commit equally often and need equally many batches leave exactly the same
 trace of writes, byte for byte in place and size (tested:
-`write_oblivious.rs`). What remains:
+`write_oblivious.rs`). What remains without a [steady
+pace](#write-at-a-steady-pace):
 
 - **Time.** Each FLUSH, FUA write and journal roll is a commit, so a busy
   moment differs from an idle one, and a workload's rhythm shows.
@@ -82,13 +88,112 @@ A read goes to the page's current place, which the observer saw being written,
 so they learn when that content was written. And before a batch is written,
 its moved pages are read from where they were. Which logical page moves when
 is public, so these reads tell, for each place, which page it holds. After one
-turn, A4 can follow every page. Take `write-oblivious` for protection against
+turn, A4 can follow every page. By itself, `write-oblivious` protects against
 A2 and A3 only: where the observer sees reads too, it hides no more than
-`fixed`.
+`fixed`. Then hold the container [in memory](#hold-the-container-in-memory).
 
 What no layout hides: that a volume exists, its size class, the timestamps of
 the container file, whether the daemon runs, and everything visible above
 the backing, such as the NBD export, the filesystem on it, logs and metrics.
+
+## Hide when and how much
+
+These settings belong to `[backing.container]` with
+`layout = "write-oblivious"`. They change nothing on the disk: any attach can
+use other values than the last, and offline commands ignore them.
+
+```toml
+[backing.container]
+layout = "write-oblivious"
+write_interval_ms = 100
+batches_per_interval = 1
+reads = "resident"
+```
+
+| What A2 to A4 see while attached | Neither | `write_interval_ms` | And `reads = "resident"` |
+|---|---|---|---|
+| Whether the volume is in use, when, and how much is written | Visible | Hidden, except from A4 as far as reads show it | Hidden |
+| Which data is written | Hidden from A2 and A3 | As before | Hidden from A4 too |
+| What is read, and when | Visible to A4 | Visible to A4 | Hidden |
+
+`reads = "resident"` without a pace is possible too. It leaves A4 with what A3
+sees: the times and amounts of writes.
+
+### Write at a steady pace
+
+With `write_interval_ms`, the container is written at every tick of a clock:
+`batches_per_interval` batches, a sync, a pair of root pages, a sync. What
+nobody needs is filled with dummies. Nothing is written in between, however
+long somebody waits. A commit that needs more batches takes several ticks and
+counts only when its last one is through.
+
+This costs, all the time and whether the volume is used or not,
+`(batches_per_interval × (1 + 2 × batch_pages) + 2) × 4` KiB for each tick, and
+it bounds how fast the volume can be written:
+
+| `batch_pages` | `batches_per_interval` | `write_interval_ms` | Written while idle | New pages at most |
+|---|---|---|---|---|
+| 8 | 1 | 1000 | 76 KiB/s, 6.3 GiB a day | 32 KiB/s |
+| 16 | 1 | 100 | 1.4 MiB/s, 115 GiB a day | 630 KiB/s |
+| 32 | 2 | 50 | 10 MiB/s, 870 GiB a day | 5 MiB/s |
+| 64 | 8 | 20 | 202 MiB/s, 17 TiB a day | 98 MiB/s |
+
+New pages carry the journal, its proofs and the checkpoint as well as the data,
+so a volume gets a half to a quarter of the last column. Mind the endurance of
+an SSD. `maki volume inspect` prints the rate as `container bytes a second`.
+
+A FLUSH or FUA write is three commits, so it takes about three ticks, and more
+while a lot is waiting. Give a database fewer, larger transactions, or a
+shorter interval. Attach refuses a pace at which a full write buffer would
+take more than 20 seconds.
+
+A detach takes its time, too. The filesystem writes back what it holds when it
+is unmounted, and the daemon then checkpoints up to
+[`limits.max_overlay_bytes`](configuration.md#limits) (256 MiB unless set)
+through the same ticks: at 630 KiB/s that is seven minutes, and lowering the
+limit shortens it. The daemon keeps systemd waiting for as long as it gets on
+with it. The attach unit, which unmounts, has 120 seconds: run `sync` on the
+filesystem before a stop, or raise its `TimeoutStopSec` in a drop-in.
+
+### Hold the container in memory
+
+With `reads = "resident"`, attach reads the whole capacity of the container
+once, in the same order whatever it holds, and keeps it. Afterwards nothing is
+read from the disk. The pages stay encrypted in memory, and each read
+authenticates its page as it does from the disk. This takes 1.02 times the
+`container usable bytes` of `maki volume inspect`; the bound it prints as
+`container memory bound` includes it. Attach takes as long as reading that
+much. For a container larger than memory, there is no setting that hides reads.
+
+Do not let the daemon swap: pages read back from a swap device show which ones
+were needed. Turn swap off, or set
+[`security.memory_lock_mode = "all"`](configuration.md#security-settings). The
+packaged service may lock 512 MiB. For a larger `container memory bound`, raise
+its `LimitMEMLOCK` in a drop-in to that bound plus the daemon's address space
+without it, which can be more than 2 GiB (`VmLck` in `/proc/PID/status`). An
+attach whose limit leaves less than the bound is refused.
+
+### What still shows
+
+- When the volume is attached and detached, the interval, the batches at each
+  tick and the size class.
+- **A crash.** The next attach writes again from the first place of the commit
+  that was interrupted. How many places are repeated tells how far that commit
+  had come, and so that something was being written.
+- **A tick that is missed**, because the disk or the machine is too slow. It is
+  left out, not made up for, so the gap is all that shows. Load can cause it,
+  from the volume or from elsewhere. A slow disk alone makes an unused
+  container miss as many as a used one: what a tick reads and writes is the
+  same for both, at the same time. The daemon logs
+  `the container's writes missed their beat`; a machine that logs it regularly
+  needs a longer interval.
+- The exact time of each write after its tick: a few milliseconds that depend
+  on how busy the machine is. The daemon gets each commit ready before its
+  tick to keep them apart from the size of the commit.
+- **Errors and damage.** A failed write is repeated at the next tick, and a
+  damaged page is looked for on the disk again.
+- Anything that others write to the same disk because of what the volume does,
+  above all logs.
 
 ## Costs
 
@@ -121,6 +226,21 @@ A FUA write or FLUSH of the volume is three commits, for the journal and the
 two copies of its durable proof, and each of them takes at least one batch.
 Small synchronous writes therefore cost the most, and they cost in proportion
 to the batch size; large ones cost little more than in `fixed`.
+
+The same volume with batches of 16, held in memory and at a [steady
+pace](#write-at-a-steady-pace):
+
+| Workload | No pace | 1 batch every 100 ms | 4 every 20 ms | 8 every 10 ms |
+|---|---|---|---|---|
+| Written while idle | Nothing | 1.4 MiB/s | 26 MiB/s | 104 MiB/s |
+| 4 KiB random write, FUA, 1 at a time | 700/s, p50 1.4 ms | 3/s, p50 302 ms | 17/s, p50 61 ms | 33/s, p50 30 ms |
+| 4 KiB random write, FUA, 16 at a time | 804/s, p50 19 ms | 3/s, p50 2.8 s | 17/s, p50 1 s | 33/s, p50 0.5 s |
+| 4 KiB random write, FLUSH every 64 | 10232/s | 91/s | 802/s | 2128/s |
+| 128 KiB sequential write, FLUSH every 16 | 76 MiB/s | 0.3 MiB/s | 8.9 MiB/s | 27 MiB/s |
+
+Reads of 4 KiB from memory, 16 at a time, reach 42,000/s whatever the pace.
+FUA writes take their turns, each three ticks long, so more of them at once
+only wait longer.
 
 ## Create a volume in a container
 
@@ -158,7 +278,8 @@ batch_pages = 16
   for each small FLUSH, large ones less for each byte of a large one and tell
   less about its size.
 - Layout, size, write buffer and batch size are fixed at creation, and attach
-  refuses a configuration that differs.
+  refuses a configuration that differs. `write_interval_ms`,
+  `batches_per_interval` and `reads` may change at every attach.
 - An existing volume is never converted. Create a new volume and
   [restore the data into it](durable-recovery.md#sealed-metadata-v1).
 
@@ -225,11 +346,13 @@ refused.
 | One fixed container, pages in fixed places | Structure and use, from A1 | Space in full; writes twice | `fixed`. Every other layout needs its fixed file, page format and atomic commits |
 | Relocate each written block to a random free place | Little: the new places show how much was written, and the old ones what became free | A map, garbage collection | Rejected. Random relocation alone is not access-pattern protection |
 | Write-only ORAM: the places written follow a public schedule | Which data was written, from A2 and A3 | A constant factor in writes and space | `write-oblivious`: the deterministic kind ([DetWoORAM](https://arxiv.org/abs/1706.03827)), which needs no search for free places, no garbage collection and no stash |
-| Constant-rate I/O with dummy batches | When and how much was written | Bandwidth spent while idle | Combines with the previous one |
-| Full ORAM ([Path ORAM](https://arxiv.org/abs/1202.5150)) | Reads as well, from A4 | A logarithmic factor in every access, memory for a stash and position map | For small volumes at most |
+| Dummy I/O at random times | Little: real work still adds to it, and averages show it | Bandwidth | Rejected |
+| Constant-rate I/O with dummy batches | When and how much was written | Bandwidth spent while idle, latency | `write_interval_ms`. It needs the previous one: a constant rate of writes to telling places hides little |
+| The whole container in memory | Reads, from A4 | Memory for the capacity, and one read of it at attach | `reads = "resident"` |
+| Full ORAM ([Path ORAM](https://arxiv.org/abs/1202.5150)) | Reads as well, from A4 | A logarithmic factor in every access, memory for a stash and position map | For volumes that do not fit into memory and can take a hundredfold cost in I/O |
 
-Constant-rate I/O and full ORAM are not implemented. Choose a volume's storage
-for what the tables above say today.
+Full ORAM is not implemented. Choose a volume's storage for what the tables
+above say today.
 
 The container sits below the volume format, at the `Backing` trait, so the
 journal, checkpoint, recovery and every codec stay as they are, and a volume

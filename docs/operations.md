@@ -253,6 +253,10 @@ and run `maki check /etc/maki/volumes/example.toml --deep` with the offline
 key accessible. Direct directory checks cannot open sealed metadata or a
 [container](access-pattern-protection.md). A container is checked and
 inspected [only while it is detached](access-pattern-protection.md#create-a-volume-in-a-container).
+One written [at a steady pace](access-pattern-protection.md#write-at-a-steady-pace)
+writes without anybody using it, answers each FLUSH after a few intervals, and
+logs `the container's writes missed their beat` when the interval is too short
+for the machine.
 
 For an ordinary v2/v3 directory, either command can check the volume.
 
@@ -936,6 +940,16 @@ notifications do not persist a replay checkpoint across process termination or O
 repeated interrupted recovery still needs the target-profile campaign. Manual
 runs without `NOTIFY_SOCKET` initialize before accepting clients without sending
 service notifications.
+
+A volume in a container that is written
+[at a steady pace](access-pattern-protection.md#write-at-a-steady-pace) also
+extends its stop. Its last checkpoint can take minutes, so every commit that
+carries something sends the same extension while the daemon stops, with
+`STATUS=Writing volume data` and under the same 30-second limit. No other stop
+is extended. If one cannot be sent, "stop progress notification failed" is logged;
+systemd then kills the daemon at its deadline, and the next start recovers
+what was not checkpointed from the journal. Raise `WAIT_SECONDS` in the
+[stop procedure](#privileged-helper) for such a volume.
 
 This notification does not certify XFS attachment, database recovery, or
 continued health. Mount readiness still requires successful attach, and every

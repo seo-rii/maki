@@ -19,6 +19,8 @@
 //! snapshot, so after a crash the namespace is exactly as it was at some
 //! moment no earlier than the last sync that succeeded. That is stronger
 //! than what POSIX gives the volume format, which therefore needs no change.
+//! With a [`Pace`], a thread commits at every beat instead, whether there is
+//! something to write or not, and a sync waits for it.
 //!
 //! [`Backing`]: maki_backing::Backing
 
@@ -28,6 +30,7 @@
 
 mod container;
 mod fs;
+mod pace;
 mod page;
 mod plan;
 mod root;
@@ -36,6 +39,7 @@ mod store;
 pub use container::{
     is_container, stored_shape, ContainerBacking, CreateError, CONTAINER, LOCK, STAGED,
 };
+pub use pace::{Beat, Cover, Interval, Pace, MOST_BATCHES};
 pub use page::{DATA, PAGE};
 pub use plan::{chunks_for, size_class, Layout, Need, Shape, CHUNK_BYTES};
 pub use root::MAGIC;

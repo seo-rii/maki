@@ -1256,11 +1256,15 @@ instead of single metadata files, and is refused together with
 section. [What each layout hides from whom, its costs and its
 limits](access-pattern-protection.md) come first: `fixed` is no protection
 against someone who compares several copies of the disk or watches its I/O,
-and `write-oblivious` none against someone who watches reads.
+and `write-oblivious` none against someone who watches reads, unless
+`reads = "resident"`.
 
 Attach and the offline commands refuse a container without the section, the
 section without a container, and a `layout`, `size`, `write_buffer_bytes` or
-`batch_pages` other than the container's. The container holds the volume and its journal at
+`batch_pages` other than the container's. `write_interval_ms`,
+`batches_per_interval` and `reads` say how an attached container is
+[written and read](access-pattern-protection.md#hide-when-and-how-much); they
+may change at every attach. The container holds the volume and its journal at
 their largest, so `checkpoint_reserve_bytes` and
 `journal_emergency_reserve_bytes` have no effect in it. A `journal_max_bytes`
 raised, or a `journal_segment_size` lowered, beyond what the container was
@@ -2065,6 +2069,9 @@ None of the other limits may be `0`.
 | `size` | byte size | unset | A size class: 4, 5, 6 or 7 times a power of two, at least `"1MiB"`. Unset takes the smallest that holds the volume and its journal. Fixed at creation |
 | `write_buffer_bytes` | byte size | `"8MiB"` | Written data held in memory until a sync commits it, `"1MiB"` to `"1GiB"`. `fixed` uses twice this much memory and log space, `write-oblivious` four times as much space. Fixed at creation |
 | `batch_pages` | integer | unset, which is 16 | `write-oblivious` only: new pages, and as many moved ones, in each batch; `8`, `16`, `32` or `64` ([costs](access-pattern-protection.md#costs)). Fixed at creation |
+| `write_interval_ms` | integer | unset | `write-oblivious` only: write the same amount every so many milliseconds, used or not, and nothing in between; 10 to 1000 ([steady pace](access-pattern-protection.md#write-at-a-steady-pace)). A full write buffer must be written within 20 seconds |
+| `batches_per_interval` | integer | unset, which is 1 | Batches at each interval, 1 to 8; requires `write_interval_ms` |
+| `reads` | string | `"direct"` | `"resident"`, `write-oblivious` only, holds the whole container in memory, so that reads do not show on the disk ([memory](access-pattern-protection.md#hold-the-container-in-memory)) |
 
 ### `[backing.rollback_protection]`
 

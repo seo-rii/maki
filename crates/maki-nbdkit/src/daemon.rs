@@ -170,19 +170,25 @@ pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonEr
 /// valid superblock", which reads like a destroyed volume.
 ///
 /// Opening a container restores a map whose size follows from the volume's,
-/// and reports each completed part of it to `progress`.
+/// and reports each completed part of it to `progress`. One that is written
+/// at a steady pace reports each commit there, too, for as long as it is
+/// open.
 fn build_backing_to_attach(
     config: &VolumeConfig,
-    progress: &maki_core::recovery::RecoveryProgress<'_>,
+    progress: &Arc<WorkProgress>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     open_backing(config, Some(progress))
 }
+
+/// Told of each completed part of an attach, and of what a paced container
+/// wrote.
+pub(crate) type WorkProgress = maki_core::recovery::RecoveryProgress<'static>;
 
 /// `attach`: the open of an existing volume by a writer
 /// ([`build_backing_to_attach`]), otherwise [`build_backing`]'s.
 fn open_backing(
     config: &VolumeConfig,
-    attach: Option<&maki_core::recovery::RecoveryProgress<'_>>,
+    attach: Option<&Arc<WorkProgress>>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let to_attach = attach.is_some();
     if let Some(rollback) = &config.backing.rollback_protection {
@@ -221,7 +227,7 @@ fn open_backing(
     }
 
     let backing = directory_backing(config, to_attach)?;
-    unlock_directory(config, backing, !to_attach, attach.unwrap_or(&|| {}))
+    unlock_directory(config, backing, attach)
 }
 
 /// A metadata key must be available before opening either superblock. The
@@ -245,15 +251,17 @@ fn load_metadata_key(
     Ok(RoutedKeySource::from_config(config).load(&reference.name)?)
 }
 
+/// `attach` is the progress of an attach; without it, this is an offline
+/// command.
 fn unlock_directory(
     config: &VolumeConfig,
     backing: Arc<dyn Backing>,
-    offline: bool,
-    progress: &maki_core::recovery::RecoveryProgress<'_>,
+    attach: Option<&Arc<WorkProgress>>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
+    let offline = attach.is_none();
     if let Some(section) = &config.backing.container {
         let key = load_metadata_key(config, offline)?;
-        return crate::container::open(config, section, backing, &key, progress);
+        return crate::container::open(config, section, backing, &key, attach);
     }
     let sealed = has_sealed_superblock(backing.as_ref())?;
     match (sealed, config.backing.metadata_key.is_some()) {
@@ -484,7 +492,7 @@ pub fn build_backing_to_inspect(config: &VolumeConfig) -> Result<Arc<dyn Backing
         return build_backing_to_read(config);
     }
     let view = FileBacking::read_only(Path::new(&config.backing.root))?;
-    unlock_directory(config, Arc::new(view), true, &|| {})
+    unlock_directory(config, Arc::new(view), None)
 }
 
 /// Open only a witness-authenticated backing, always read-only. The caller
@@ -565,7 +573,7 @@ fn open_backing_for_check(
         ));
     }
     refuse_unconfigured_container(config, &view)?;
-    unlock_directory(config, Arc::new(view), true, &|| {})
+    unlock_directory(config, Arc::new(view), None)
 }
 
 /// How a command that reads a backing through [`build_backing_to_read`]
@@ -2261,7 +2269,7 @@ pub async fn attach_from_config_with_stats(config: &VolumeConfig) -> Result<Atta
 /// each request of the endpoint probes that ends to `probing`.
 pub(crate) async fn attach_from_config_with_progress(
     config: &VolumeConfig,
-    recovery: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
+    recovery: Option<Arc<WorkProgress>>,
     probing: Option<Arc<ProbeProgress>>,
 ) -> Result<Attached, DaemonError> {
     config
@@ -2274,7 +2282,7 @@ pub(crate) async fn attach_from_config_with_progress(
 
 async fn attach_hardened(
     config: &VolumeConfig,
-    progress: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
+    progress: Option<Arc<WorkProgress>>,
     probing: Option<Arc<ProbeProgress>>,
     prepared: Option<PreparedProvider>,
 ) -> Result<Attached, DaemonError> {
@@ -2340,12 +2348,12 @@ async fn attach_hardened(
 async fn recover_volume(
     config: &VolumeConfig,
     options: VolumeOptions,
-    progress: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
+    progress: Option<Arc<WorkProgress>>,
 ) -> Result<Arc<Volume>, DaemonError> {
-    let backing = build_backing_to_attach(config, progress.as_deref().unwrap_or(&|| {}))?;
-    let volume = tokio::task::spawn_blocking(move || match progress {
-        Some(progress) => Volume::recover_with_progress(backing, options, progress.as_ref()),
-        None => Volume::recover(backing, options),
+    let progress = progress.unwrap_or_else(|| Arc::new(|| {}));
+    let backing = build_backing_to_attach(config, &progress)?;
+    let volume = tokio::task::spawn_blocking(move || {
+        Volume::recover_with_progress(backing, options, progress.as_ref())
     })
     .await
     .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?

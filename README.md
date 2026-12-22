@@ -24,7 +24,8 @@ use local AES-256-GCM-SIV or a remote HTTP, WebSocket or gRPC crypto service.
   and [access patterns](docs/storage-threat-model.md) remain observable; an
   optional [fixed-size container](docs/access-pattern-protection.md) hides the
   volume's structure and use from a single look at the disk, and in one of
-  its layouts also which data was written from whoever watches the writes.
+  its layouts also which data was written from whoever watches the writes,
+  and at a constant rate of I/O even whether it is in use.
   Maki zeroizes owned key and plaintext buffers. Page locking and library-owned copies
   have documented [memory limits](docs/transport-memory.md).
 - Every acknowledged FLUSH and FUA survives a crash: journal, mirrored

@@ -12,7 +12,11 @@ use maki_nbdkit::daemon::{
 const CONTAINER: &str = "[backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"";
 const WRITE_OBLIVIOUS: &str = "[backing.container]\nlayout = \"write-oblivious\"\n\
                                batch_pages = 8\nwrite_buffer_bytes = \"1MiB\"";
-const LAYOUTS: [&str; 2] = [CONTAINER, WRITE_OBLIVIOUS];
+/// The same, written every 10 ms and held in memory.
+const PACED: &str = "[backing.container]\nlayout = \"write-oblivious\"\nbatch_pages = 8\n\
+                     write_interval_ms = 10\nbatches_per_interval = 4\nreads = \"resident\"\n\
+                     write_buffer_bytes = \"1MiB\"";
+const LAYOUTS: [&str; 3] = [CONTAINER, WRITE_OBLIVIOUS, PACED];
 
 fn configuration(dir: &Path, container: &str) -> String {
     let key = dir.join("data.key");
@@ -89,7 +93,7 @@ fn refusal<T, E: std::fmt::Display>(result: Result<T, E>) -> String {
 
 #[tokio::test]
 async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
-    for (discard, container) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+    for (discard, container) in (0..6).map(|case| (case % 2 == 1, case / 2)) {
         let dir = tempfile::tempdir().unwrap();
         let raw = configuration(dir.path(), LAYOUTS[container]);
         create(&raw, discard);
@@ -125,11 +129,46 @@ async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
     }
 }
 
+/// How a container is written is not a part of it: any attach chooses, and
+/// one that is not used is written all the same.
+#[tokio::test]
+async fn a_pace_begins_and_ends_with_an_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let [plain, paced] = [WRITE_OBLIVIOUS, PACED].map(|container| {
+        let raw = configuration(dir.path(), container);
+        parse_and_validate(&raw).unwrap()
+    });
+    create(&configuration(dir.path(), WRITE_OBLIVIOUS), false);
+    let file = Path::new(&plain.backing.root).join("container");
+    let mut expected = 0;
+    for (attach, config) in [&plain, &paced, &plain, &paced].into_iter().enumerate() {
+        let engine = attach_from_config(config).await.unwrap();
+        assert_eq!(engine.read(0, 4096).await.unwrap(), vec![expected; 4096]);
+        expected = attach as u8 + 1;
+        engine.write(0, &[expected; 4096], true).await.unwrap();
+        // Recovery and the checkpoint's worker are done.
+        engine.checkpoint().await.unwrap();
+        let before = fs::read(&file).unwrap();
+        if attach % 2 == 1 {
+            let started = std::time::Instant::now();
+            while fs::read(&file).unwrap() == before {
+                assert!(started.elapsed().as_secs() < 20, "nothing is written");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        detach(engine).await;
+        let after = fs::read(&file).unwrap();
+        assert!(after == fs::read(&file).unwrap());
+        assert_eq!(after == before, attach % 2 == 0, "attach {attach}");
+    }
+}
+
 /// A volume written from end to end, several times over: the space its
 /// container set aside for the slots and the journal is enough.
 #[tokio::test]
 async fn a_full_volume_and_its_journal_fit() {
-    for container in LAYOUTS {
+    // The pace changes nothing here, and there are many syncs.
+    for container in &LAYOUTS[..2] {
         let dir = tempfile::tempdir().unwrap();
         let raw = configuration(dir.path(), container);
         create(&raw, true);
@@ -426,6 +465,38 @@ fn container_settings_are_checked_before_anything_is_created() {
             CONTAINER,
             &WRITE_OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 9"),
             "batch_pages 9 must be one of [8, 16, 32, 64]",
+        ),
+        (
+            "layout",
+            "write_interval_ms = 100\nlayout",
+            "write_interval_ms belongs to layout",
+        ),
+        (
+            "layout",
+            "reads = \"resident\"\nlayout",
+            "reads = \"resident\" belongs to layout",
+        ),
+        (
+            CONTAINER,
+            &format!("{WRITE_OBLIVIOUS}\nbatches_per_interval = 2"),
+            "batches_per_interval needs write_interval_ms",
+        ),
+        (
+            CONTAINER,
+            &PACED.replace("interval = 4", "interval = 9"),
+            "batches_per_interval 9 must be between 1 and 8",
+        ),
+        (
+            CONTAINER,
+            &PACED.replace("_ms = 10", "_ms = 9"),
+            "write_interval_ms 9 must be between 10 and 1000",
+        ),
+        (
+            CONTAINER,
+            &PACED
+                .replace("_ms = 10", "_ms = 1000")
+                .replace("interval = 4", "interval = 1"),
+            "a full write buffer takes",
         ),
         (
             "[backing]\n",

@@ -1358,6 +1358,18 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         if section.layout == maki_format::config::ContainerLayout::WriteOblivious {
             text += &format!("container batch pages:     {}\n", section.batch_pages());
         }
+        let batches = section.batches_per_interval();
+        if let Some(interval) = section.write_interval_ms {
+            text += &format!(
+                "container write interval:  {interval} ms\n\
+                 container bytes a second:  {}\n",
+                shape.beat_bytes(batches) * 1000 / interval
+            );
+        }
+        let resident = section.reads == maki_format::config::ContainerReads::Resident;
+        if resident {
+            text += "container reads:           resident\n";
+        }
         text += &format!(
             "container file bytes:      {}\n\
              container usable bytes:    {}\n\
@@ -1366,7 +1378,7 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
             shape.total_bytes(),
             shape.capacity_bytes(),
             section.write_buffer_bytes.0,
-            shape.memory_bound(),
+            shape.memory_bound(resident, batches),
         );
     }
     let capacity = if backing.metadata_cipher().is_some() {

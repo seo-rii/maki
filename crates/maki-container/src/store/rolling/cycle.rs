@@ -62,7 +62,8 @@ impl Cycle {
         shape.logical_pages().div_ceil(batch) + 2 * Self::largest_commit(shape, batch)
     }
 
-    fn largest_commit(shape: &Shape, batch: u64) -> u64 {
+    /// Batches of the largest commit, padded.
+    pub(crate) fn largest_commit(shape: &Shape, batch: u64) -> u64 {
         shape.group_pages().div_ceil(batch) + PADDING
     }
 

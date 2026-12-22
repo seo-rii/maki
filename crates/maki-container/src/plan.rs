@@ -155,16 +155,53 @@ impl Shape {
         self.total_pages * PAGE as u64
     }
 
+    /// The batches that the largest commit takes in the write-oblivious
+    /// layout, padded to any number of batches at each beat.
+    pub fn most_batches(&self) -> u32 {
+        match self.layout {
+            Layout::Fixed => 1,
+            Layout::WriteOblivious { batch_pages } => {
+                Cycle::largest_commit(self, u64::from(batch_pages)) as u32
+            }
+        }
+    }
+
+    /// What a container paced at `batches` a beat writes at each of them:
+    /// the batches and both copies of the root.
+    pub fn beat_bytes(&self, batches: u32) -> u64 {
+        let batch = match self.layout {
+            Layout::Fixed => 0,
+            Layout::WriteOblivious { batch_pages } => 1 + 2 * u64::from(batch_pages),
+        };
+        (u64::from(batches) * batch + 2) * PAGE as u64
+    }
+
     /// The largest amount of memory an open container holds: the pages of
     /// the commit being built (and, in the fixed layout, of the last one),
     /// one batch of physical pages, the tables of files and chunks, and the
     /// map of the write-oblivious layout, four bytes for each page. Each
     /// concurrent read takes one more batch while it runs.
-    pub fn memory_bound(&self) -> u64 {
-        let (commits, map) = match self.layout {
-            Layout::Fixed => (2, 0),
-            Layout::WriteOblivious { .. } => (1, self.logical_pages() * 4),
+    ///
+    /// `batches` are those of a [`Pace`](crate::Pace), 1 without one: that
+    /// many are in memory before they are written, and so are the pages they
+    /// move. With [`Cover::resident`](crate::Cover::resident) come the
+    /// sealed bytes of every logical page and those of the pages of one
+    /// commit, and there is no read to take more.
+    pub fn memory_bound(&self, resident: bool, batches: u32) -> u64 {
+        let (commits, map, held) = match self.layout {
+            Layout::Fixed => (2, 0, 0),
+            Layout::WriteOblivious { batch_pages } => {
+                let written = u64::from(self.most_batches()) * 2 * u64::from(batch_pages);
+                let held = match resident {
+                    true => (self.logical_pages() + written) * (PAGE as u64 + 32),
+                    false => 0,
+                };
+                let ahead = u64::from(batches - 1) * u64::from(batch_pages) * PAGE as u64;
+                let more = self.beat_bytes(batches - 1) + ahead;
+                (1, self.logical_pages() * 4, held + more)
+            }
         };
+        let map = map + held;
         let pages = commits * self.group_pages() + BATCH_PAGES as u64;
         // A chunk in memory: its record, its place in its file's map, and
         // that map's own overhead.
@@ -384,7 +421,12 @@ mod tests {
         assert!((least..least * 1.01).contains(&used), "{used}");
         assert!(ratio(shape.total_bytes(), fixed.total_bytes()) <= 2.0);
         let map = shape.logical_pages() * 4;
-        assert!(shape.memory_bound() < fixed.memory_bound() + map);
+        assert!(shape.memory_bound(false, 1) < fixed.memory_bound(false, 1) + map);
+        // Holding it costs its size, and what one commit replaces.
+        let held = shape.memory_bound(true, 1) - shape.memory_bound(false, 1);
+        assert!(held > shape.logical_pages() * PAGE as u64);
+        assert!(ratio(held, shape.capacity_bytes()) < 1.1);
+        assert_eq!(shape.beat_bytes(3), (3 * 65 + 2) * PAGE as u64);
         // The largest: 4 TiB of files, with places that 32 bits number.
         let most = Layout::WriteOblivious { batch_pages: 64 };
         let shape = Shape::divide(most, 1 << 32, 2048, 100).unwrap();

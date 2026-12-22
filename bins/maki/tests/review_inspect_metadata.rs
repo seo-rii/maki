@@ -239,7 +239,31 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
     assert_eq!(field(&printed, "container write buffer"), "1048576");
     let number = |name| field(&printed, name).parse::<u64>().unwrap();
     assert!(number("container usable bytes") < before.len() as u64);
-    assert!(number("container memory bound") > 2 << 20);
+    let bound = number("container memory bound");
+    assert!(bound > 2 << 20);
+    if let Some(pages) = batch_pages {
+        // The cover is the attach's choice, so inspect goes by the file.
+        assert!(!printed.contains("container write interval"));
+        let paced = contained.replace(
+            &batches,
+            &format!(
+                "{batches}write_interval_ms = 50\nbatches_per_interval = 2\n\
+                 reads = \"resident\"\n"
+            ),
+        );
+        volume_config::write(&config_path, &paced).unwrap();
+        let printed = maki(&["volume", "inspect", name]);
+        let printed = String::from_utf8(printed.stdout).unwrap();
+        assert_eq!(field(&printed, "container write interval"), "50 ms");
+        assert_eq!(field(&printed, "container reads"), "resident");
+        let beat = u64::from(2 * (1 + 2 * pages) + 2) * 4096;
+        assert_eq!(
+            field(&printed, "container bytes a second"),
+            (beat * 20).to_string()
+        );
+        let held = field(&printed, "container memory bound");
+        assert!(held.parse::<u64>().unwrap() > bound + number("container usable bytes"));
+    }
     let commands: &[&[&str]] = &[
         &["check", name],
         &["check", name, "--deep"],

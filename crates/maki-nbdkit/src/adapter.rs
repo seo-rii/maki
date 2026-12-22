@@ -285,7 +285,7 @@ impl NbdAdapter {
     pub(crate) fn open_native_config(
         path: &std::path::Path,
         listener: impl FnOnce(Option<&str>) -> std::io::Result<Option<String>>,
-        recovery: Arc<maki_core::recovery::RecoveryProgress<'static>>,
+        recovery: Arc<daemon::WorkProgress>,
         probing: Arc<daemon::ProbeProgress>,
     ) -> Result<Self, AdapterError> {
         Self::open_config_inner(path, listener, Some(recovery), Some(probing))
@@ -294,7 +294,7 @@ impl NbdAdapter {
     fn open_config_inner(
         path: &std::path::Path,
         listener: impl FnOnce(Option<&str>) -> std::io::Result<Option<String>>,
-        recovery: Option<Arc<maki_core::recovery::RecoveryProgress<'static>>>,
+        recovery: Option<Arc<daemon::WorkProgress>>,
         probing: Option<Arc<daemon::ProbeProgress>>,
     ) -> Result<Self, AdapterError> {
         // The configuration decides where plaintext goes: only a file no

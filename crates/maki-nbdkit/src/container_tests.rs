@@ -181,3 +181,30 @@ journal_max_bytes = "2MiB"
     };
     assert!(directory < fixed && fixed < write_oblivious, "{reports:?}");
 }
+
+/// A daemon that locks all of its memory is told before it reads a container
+/// that it cannot hold, and not ended by an allocation that fails.
+#[test]
+fn a_container_that_cannot_be_locked_is_refused() {
+    let mut config = config(4096, "256MiB", "64MiB", "4MiB", "16MiB");
+    let section = config.backing.container.as_mut().unwrap();
+    section.layout = ContainerLayout::WriteOblivious;
+    section.reads = ContainerReads::Resident;
+    let resident = section.clone();
+    section.reads = ContainerReads::Direct;
+    let direct = section.clone();
+    let shape = shape(&config, &resident).unwrap();
+    let bound = shape.memory_bound(true, 1);
+    assert!(bound > shape.capacity_bytes());
+    check_room(&resident, &shape, bound).unwrap();
+    let error = check_room(&resident, &shape, bound - 1).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("LimitMEMLOCK, or do not set"), "{error}");
+    assert!(error.contains(&bound.to_string()), "{error}");
+    check_room(&direct, &shape, bound - 1).unwrap();
+    let error = check_room(&direct, &shape, 0).unwrap_err().to_string();
+    assert!(
+        error.ends_with("raise the service's LimitMEMLOCK"),
+        "{error}"
+    );
+}

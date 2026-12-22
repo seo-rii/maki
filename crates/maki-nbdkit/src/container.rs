@@ -3,17 +3,20 @@
 //! container disagree.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_backing::Backing;
 use maki_container::{
-    chunks_for, AttachProgress, ContainerBacking, CreateError, Layout, Need, Shape, DATA,
+    chunks_for, ContainerBacking, Cover, CreateError, Interval, Layout, Need, Pace, Shape, DATA,
 };
 use maki_crypto::SecretBuffer;
 use maki_crypto_local::container::LocalContainerKeys;
-use maki_format::config::{ConfigError, ContainerLayout, ContainerSection, VolumeConfig};
+use maki_format::config::{
+    ConfigError, ContainerLayout, ContainerReads, ContainerSection, MemoryLockMode, VolumeConfig,
+};
 use maki_format::superblock::{MetadataEnvelope, Superblock};
 
-use crate::daemon::DaemonError;
+use crate::daemon::{DaemonError, WorkProgress};
 
 /// Metadata files outside the shards and the journal's segments, the
 /// directories and the lock file, with room to spare.
@@ -72,13 +75,74 @@ pub(crate) fn shape(
     config: &VolumeConfig,
     section: &ContainerSection,
 ) -> Result<Shape, ConfigError> {
-    Shape::for_need(
+    let shape = Shape::for_need(
         layout(section),
         need(config)?,
         section.write_buffer_bytes.0,
         section.size.map(|size| size.0),
     )
-    .map_err(|error| invalid(format!("[backing.container] {error}")))
+    .map_err(|error| invalid(format!("[backing.container] {error}")))?;
+    check_pace(section, &shape)?;
+    Ok(shape)
+}
+
+/// The longest that a paced container may take to write a full write buffer.
+/// A FLUSH may have to wait for that and more, and while the daemon stops,
+/// systemd hears of its progress no sooner.
+const LONGEST_COMMIT: Duration = Duration::from_secs(20);
+
+/// Refuse a pace that does not get the write buffer written.
+fn check_pace(section: &ContainerSection, shape: &Shape) -> Result<(), ConfigError> {
+    let Some(interval) = section.write_interval_ms else {
+        return Ok(());
+    };
+    let batches = section.batches_per_interval();
+    let beats = u64::from(shape.most_batches().div_ceil(batches));
+    let takes = Duration::from_millis(interval) * beats as u32;
+    if takes > LONGEST_COMMIT {
+        return Err(invalid(format!(
+            "[backing.container] with write_interval_ms = {interval} and batches_per_interval = \
+             {batches}, a full write buffer takes {beats} intervals, {} s, to write, and at most \
+             {} s are allowed; use a shorter interval, more batches or batch_pages, or a smaller \
+             write_buffer_bytes",
+            takes.as_secs(),
+            LONGEST_COMMIT.as_secs(),
+        )));
+    }
+    Ok(())
+}
+
+/// What the configuration asks of an attached container.
+fn cover(section: &ContainerSection, wrote: &Arc<WorkProgress>) -> Cover {
+    Cover {
+        resident: section.reads == ContainerReads::Resident,
+        pace: section.write_interval_ms.map(|interval| Pace {
+            batches: section.batches_per_interval(),
+            beat: Arc::new(Interval::new(Duration::from_millis(interval))),
+            wrote: wrote.clone(),
+        }),
+    }
+}
+
+/// Refuse a container whose memory this process, which locks all of it,
+/// could not lock (`room` bytes are left): the allocation past the limit
+/// fails while the container is read, and ends the daemon without a word.
+fn check_room(section: &ContainerSection, shape: &Shape, room: u64) -> Result<(), DaemonError> {
+    let resident = section.reads == ContainerReads::Resident;
+    let bound = shape.memory_bound(resident, section.batches_per_interval());
+    if bound > room {
+        return Err(DaemonError::Refused(format!(
+            "security.memory_lock_mode = \"all\": the volume's container takes up to {bound} \
+             bytes of memory, and RLIMIT_MEMLOCK leaves {room} bytes to lock; raise the \
+             service's LimitMEMLOCK{}",
+            if resident {
+                ", or do not set backing.container.reads = \"resident\""
+            } else {
+                ""
+            },
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a configuration that does not describe the container it opened.
@@ -124,6 +188,7 @@ fn check_configured(
             format!("{} pages of {DATA} bytes", shape.write_buffer_pages),
         );
     }
+    check_pace(section, shape)?;
     let need = need(config)?;
     if need.chunks * maki_container::CHUNK_BYTES > shape.capacity_bytes()
         || need.files > shape.file_capacity()
@@ -170,22 +235,45 @@ pub(crate) fn create(
     })
 }
 
-/// Open the container on `disk`, for reading only if the disk is, and
-/// report to `progress` how a writer's open gets on.
+/// Open the container on `disk`, for reading only if the disk is. An
+/// `attach` is told how it gets on. Without one, this is an offline command,
+/// which reads and writes as it goes, whatever cover the configuration asks
+/// for.
 pub(crate) fn open(
     config: &VolumeConfig,
     section: &ContainerSection,
     disk: Arc<dyn Backing>,
     key: &SecretBuffer,
-    progress: &AttachProgress<'_>,
+    attach: Option<&Arc<WorkProgress>>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let keys = LocalContainerKeys::new(key)?;
     let container = if disk.is_read_only() {
         ContainerBacking::open_read_only(&disk, &keys)?
     } else {
-        ContainerBacking::open_with_progress(&disk, &keys, progress)?
+        match attach {
+            Some(progress) => {
+                let all = config.security.lock_mode()? == MemoryLockMode::All;
+                if let Some(room) = crate::security::room_to_lock().filter(|_| all) {
+                    if maki_container::is_container(&*disk)? {
+                        let shape = maki_container::stored_shape(&*disk, &keys)?;
+                        check_room(section, &shape, room)?;
+                    }
+                }
+                ContainerBacking::open_with(&disk, &keys, &cover(section, progress), &**progress)?
+            }
+            None => ContainerBacking::open(&disk, &keys)?,
+        }
     };
-    check_configured(config, section, container.shape())?;
+    let shape = container.shape();
+    check_configured(config, section, shape)?;
+    if let (Some(interval), Some(_)) = (section.write_interval_ms, attach) {
+        let batches = section.batches_per_interval();
+        tracing::info!(
+            interval_ms = interval,
+            bytes_a_second = shape.beat_bytes(batches) * 1000 / interval,
+            "the container is written at a steady pace, used or not"
+        );
+    }
     Ok(Arc::new(container))
 }
 

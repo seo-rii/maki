@@ -71,6 +71,8 @@ static ADAPTER: OnceLock<NbdAdapter> = OnceLock::new();
 // that same close callback. Rejected opens create no plugin-owned work.
 static ACTIVE_CONNECTION: AtomicBool = AtomicBool::new(false);
 static STARTUP: startup::Startup = startup::Startup::new();
+/// Tells systemd how the start, and later the stop, gets on.
+static NOTIFIER: OnceLock<Arc<startup::WorkNotifier>> = OnceLock::new();
 
 fn adapter() -> Option<&'static NbdAdapter> {
     STARTUP.ready().then(|| ADAPTER.get()).flatten()
@@ -179,9 +181,11 @@ unsafe extern "C" fn after_fork() -> c_int {
         // provider quarantine) must reach the captured stderr (R4-001).
         maki_core::logging::install_default_logging();
         let path = CONFIG_PATH.lock().clone().ok_or("missing config path")?;
-        let notifier = Arc::new(startup::RecoveryNotifier::new(std::env::var_os(
-            "NOTIFY_SOCKET",
-        )));
+        let notifier = NOTIFIER.get_or_init(|| {
+            Arc::new(startup::WorkNotifier::new(std::env::var_os(
+                "NOTIFY_SOCKET",
+            )))
+        });
         let recovery = notifier.clone();
         let probing = notifier.clone();
         let adapter = NbdAdapter::open_native_config(
@@ -523,6 +527,9 @@ unsafe extern "C" fn unload() {
 
 fn unload_adapter() {
     if let Some(a) = ADAPTER.get() {
+        if let Some(notifier) = NOTIFIER.get() {
+            notifier.stopping();
+        }
         // `unload` is a void C callback, so a shutdown error cannot propagate
         // to the caller — but it must not be swallowed: a failed final
         // flush/checkpoint at shutdown is surfaced so an operator sees the

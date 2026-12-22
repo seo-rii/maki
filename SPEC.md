@@ -881,8 +881,11 @@ Manual runs without `NOTIFY_SOCKET` perform the same initialization without
 notifying a service manager. Completed recovery work and every request of the
 endpoint probes and cross-endpoint checks at attach (§34) that ends, whatever
 its answer, extend the start timeout (`EXTEND_TIMEOUT_USEC`), at most once
-every 30 seconds; nothing else does. The startup timeout needs qualification
-for the deployment's recovery size and provider latency.
+every 30 seconds; nothing else does. A volume in a container that is written
+at a steady pace may have minutes of writing left when its daemon stops:
+every commit that carries something extends the stop timeout in the same way.
+The startup timeout needs qualification for the deployment's recovery size and
+provider latency.
 
 Initial data-plane readiness is separate from the helper's verified XFS mount,
 the fresh `maki-attach verify` workload gate, and database recovery. It does not
@@ -1773,9 +1776,10 @@ page contents.
   Before that commit's root is published, and once its batches are synced and
   read back, the page MUST be read again, from the disk and not from a cache:
   its old place still holds it, and the trouble may have passed. Until then
-  the descriptor of the first batch with such a page MUST be missing (a dummy
-  of batch 0 stands in its place), so that no opener adopts the commit; it is
-  written and synced before the root. A table page MUST NOT be given up while
+  the descriptor of the first batch with such a page MUST carry a commit
+  number one higher than the commit's, as if another step were to come, so
+  that no opener adopts the commit; the right one is written and synced
+  before the root. A table page MUST NOT be given up while
   the container is attached; it is written again as a new page. `EIO` for a
   single page counts as damage to it here, and wherever the opener reads what
   is stored twice; for a read of an inner file it stays an error of the disk.
@@ -1815,17 +1819,51 @@ one in step 2 that root MUST be published before any other batch is written.
 Which places a commit writes, in which order and in what sizes MUST follow
 from the number of its first batch and the number of its batches alone.
 
+A commit of layout 2 MAY be made in `T` steps of `k` batches each, `k` being 1
+to 8. It then has `T * k` batches, the last ones filled with dummies, and its
+number is that of the last commit plus `T`. Each step does (1) and (2) for its
+own batches; the commit number of its root is one more than that of the root
+before. The roots of all steps but the last repeat the group and the number
+of the last batch of the last finished commit, so an opener finds that one.
+Only the last step makes anything durable, and only after it are the commit's
+pages found in their new places.
+
+A container MAY be written at a steady pace: one step of the same `k` at every
+beat of a clock, a commit of dummies when nothing was written, and no write in
+between. Then the writes of an attached container MUST be the same whatever is
+done with it, except after an error of the disk or a damaged page. A beat that
+is missed MUST be left out, never made up for between two others. A sync waits
+for the step that makes its changes durable, and MUST fail if a commit that
+had them fails after the sync began. What fails MUST NOT be tried again
+before the next beat. The pages that the batches of a beat move MUST be read
+before the container waits for the changes that the beat will carry, whether
+or not a commit is under way, so that a slow disk does not make an unused
+container miss more beats than a used one.
+
+A container of layout 2 MAY be held in memory: the sealed frame of every
+logical page, read when it is attached and replaced as pages are written. Each
+read of a page still authenticates the frame, as the page of its present
+place. One that does not authenticate MUST be read again from the disk before
+it counts as damage. Apart from that, no read and no move reads the disk, and
+the reads of the attach MUST NOT depend on what the container holds, except
+after damage or an interrupted commit.
+
 An opener selects the newest root that authenticates, and requires both
 copies of one generation that authenticate to be equal. It MUST load that
 commit's group in full, adopt a complete group of the next commit whose root
 was not published, and refuse the container as damaged when the other
 generation's root is unreadable beside an incomplete next group. In layout 2
 a next place in which nothing authenticates, not even the batch of a turn ago,
-counts as an incomplete group. A writable open MUST write both root copies and
-the last group's places again, replace a damaged copy of the other
-generation's root from its sound one, and sync them, with the directory,
-before the first new commit. A read-only open
-writes nothing and completes the last group in memory.
+counts as an incomplete group. One whose first descriptor carries a commit
+number of two or more above the root's had steps to go: it is never adopted,
+and says nothing about the unreadable root. A writable open MUST write both
+root copies and the last group's places again, replace a damaged copy of the
+other generation's root from its sound one, and sync them, with the
+directory, before the first new commit. Where neither copy of that root is
+sound and no group is adopted, it MUST publish the present state under the
+next number before that commit, whose first batch could otherwise pass for a
+damaged group after another power loss. A read-only open writes nothing and
+completes the last group in memory.
 
 In layout 2 the group is the commit's batches, all with one origin but for
 the index. The opener rebuilds the map of places from the last `M`
