@@ -1092,9 +1092,9 @@ comparisons.
 
 ### Changed
 
-- **Commit a volume in a container once for each barrier.** A FLUSH, a FUA
-  write and a checkpoint are one commit of the container instead of three or
-  more, and the first write to a new part of the volume needs none of its own.
+- **Commit a volume in a container once for each barrier.** A FLUSH or a FUA
+  write is one commit of the container instead of three or more, a checkpoint
+  is two, and the first write to a new part of the volume needs none of its own.
   Small synchronous writes became about twice as fast and write a half to a
   quarter as much, and with `write_interval_ms` a FLUSH takes one tick instead
   of three. Nothing changes on the disk or for volumes in a directory.

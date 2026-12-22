@@ -1815,8 +1815,9 @@ Since a commit takes everything, a write never reaches the disk before one
 that was made earlier, in any inner file. A writer MAY therefore put off, to
 the end of an operation or to its next barrier, a sync whose only purpose is
 that order. So one commit is enough for each of these: a FLUSH or FUA barrier
-(§25), with its records and both copies of the durable proof; the metadata of
-a checkpoint (§26); and a recovery (§27), before the volume serves anything.
+(§25), with its records and both copies of the durable proof; the slots of a
+checkpoint (§26), and then its metadata; and a recovery (§27), before the
+volume serves anything.
 The reservation of slots, the files of a new shard and the header of a new
 journal segment need none of their own. The writer MUST NOT acknowledge a
 FLUSH, a FUA write, a checkpoint or an attach, and MUST NOT advance the

@@ -348,15 +348,19 @@ pub trait Backing: Send + Sync + 'static {
     /// and make nothing durable. It still promises that whatever is written
     /// after it reaches the disk no earlier than what was written before
     /// it. Only a backing that always keeps the order of all its writes and
-    /// changes, across files, may put syncs off so; a container does, whose
-    /// commits hold everything made so far. Every other one keeps this
+    /// changes, across files, may put syncs off so, and only if a sync that
+    /// fails loses none of them: all that was written before it is part of
+    /// the next one. A container does, whose commits hold everything made so
+    /// far, those of a failed commit included. Every other one keeps this
     /// default and syncs as ever.
     ///
-    /// Nothing may be called durable, neither to a client nor in memory,
-    /// for what was written since the beginning, before
-    /// [`Barrier::finish`] has succeeded. A caller that needs the order alone
-    /// drops the barrier unfinished, and leaves it to the next one to make
-    /// its steps durable.
+    /// Nobody may be told that what was written since the beginning is
+    /// durable, and nothing may be done that is right only if it is, before
+    /// [`Barrier::finish`] has succeeded. What a caller notes for itself
+    /// meanwhile, such as that a file needs no further sync, stays true if
+    /// it fails, because the next sync makes up for it. A caller that needs
+    /// the order alone drops the barrier unfinished, and leaves it to the
+    /// next one to make its steps durable.
     fn begin_barrier(&self) -> Box<dyn Barrier + '_> {
         Box::new(EveryStep)
     }

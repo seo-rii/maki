@@ -19,6 +19,7 @@ use maki_format::geometry::Geometry;
 use maki_format::init;
 use maki_format::superblock::Superblock;
 use maki_test_support::crash_backing::{sweep, FaultOp};
+use maki_test_support::failpoints::{self, FailpointAction};
 use maki_test_support::{CrashableBacking, ReferenceBlockModel};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -294,7 +295,8 @@ fn every_barrier_is_one_commit(layout: Layout) {
         (Step::Write(12, 5, true), 1),
         (Step::Discard(0, true), 1),
         (Step::Write(2, 6, false), 0),
-        (Step::Checkpoint, 1),
+        // Its slots, and then what names them.
+        (Step::Checkpoint, 2),
         (Step::Checkpoint, 0),
     ] {
         let result = run(&mut volume, &mut model, step);
@@ -304,6 +306,79 @@ fn every_barrier_is_one_commit(layout: Layout) {
     drop(volume);
     end(&machine, Some(0));
     verify(&machine, &mut model, "after every barrier");
+}
+
+/// The slots of a checkpoint, up to a full write buffer, are committed
+/// before it needs the volume for itself, which nobody can read or write
+/// until it is done.
+fn a_checkpoint_commits_its_slots_while_the_volume_is_used(layout: Layout) {
+    let _serial = failpoints::test_lock();
+    let machine = base(layout, false).machine();
+    let mut volume = attach(&machine).unwrap();
+    for unit in 0..UNITS {
+        volume.write_ct(unit, &ciphertext(unit, 1), true).unwrap();
+    }
+    // What the disk took: all of it, and what of it when the volume was the
+    // checkpoint's.
+    let (written, before) = (Arc::new(AtomicUsize::new(0)), Arc::default());
+    let seen = written.clone();
+    machine.set_fault_hook(Some(Arc::new(move |op| {
+        if let FaultOp::SyncData { .. } = op {
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    })));
+    let (seen, at) = (written.clone(), Arc::<AtomicUsize>::clone(&before));
+    let this = std::thread::current().id();
+    let _point = failpoints::set(
+        "checkpoint.state_store",
+        FailpointAction::Callback(Arc::new(move || {
+            // Other tests of this file make checkpoints meanwhile.
+            if std::thread::current().id() == this {
+                at.store(seen.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            None
+        })),
+    );
+    volume.checkpoint().unwrap();
+    assert_eq!(before.load(Ordering::Relaxed), 2, "the slots' commit");
+    assert_eq!(written.load(Ordering::Relaxed), 4);
+}
+
+/// An attach and a checkpoint are reported only once their last commit
+/// succeeded.
+fn an_attach_or_a_checkpoint_whose_commit_fails_says_so(layout: Layout) {
+    let machine = base(layout, false).machine();
+    let container = ContainerBacking::open(&process(&machine), &KEYS).unwrap();
+    let options = VolumeOptions {
+        journal_segment_size: 4096,
+    };
+    // The syncs from the `first` on fail.
+    let fail_from = |first: usize| {
+        let syncs = AtomicUsize::new(0);
+        machine.set_fault_hook(Some(Arc::new(move |op| {
+            let sync = matches!(op, FaultOp::SyncData { .. });
+            (sync && syncs.fetch_add(1, Ordering::Relaxed) >= first).then(sweep::no_space)
+        })));
+    };
+    let container: Arc<dyn Backing> = Arc::new(container);
+    fail_from(0);
+    let refused = Volume::recover(container.clone(), options.clone()).map(drop);
+    refused.expect_err("nothing of the recovery is durable");
+    machine.set_fault_hook(None);
+    let mut volume = Volume::recover(container, options).unwrap();
+    let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
+    // Of the slots' commit, and of the one after it.
+    for (stamp, first) in [(1, 0), (2, 1), (3, 2), (4, 3)] {
+        run(&mut volume, &mut model, Step::Write(3, stamp, true));
+        fail_from(first);
+        volume.checkpoint().expect_err("a commit failed");
+        machine.set_fault_hook(None);
+        assert_eq!(volume.checkpoint().unwrap(), u64::from(stamp));
+    }
+    drop(volume);
+    end(&machine, Some(0));
+    verify(&machine, &mut model, "after checkpoints that failed");
 }
 
 /// One operation of the disk fails, and the volume is used on: what it
@@ -334,7 +409,7 @@ fn a_volume_used_on_after_a_failed_disk_operation_keeps_what_it_acknowledged(lay
 
 fn sweep_cuts(base: Base, turns: usize) {
     let count = operations(&base);
-    // Measured: 108 operations, and 44 in the write-oblivious layout. With
+    // Measured: 127 operations, and 57 in the write-oblivious layout. With
     // a pace come those of the beats that nobody waited for.
     assert!(count > 40, "{count} operations");
     std::thread::scope(|scope| {
@@ -431,6 +506,8 @@ fn cycles(base: &Base, seed: u64) {
 
 for_each_layout! {
     fn every_barrier_is_one_commit;
+    fn a_checkpoint_commits_its_slots_while_the_volume_is_used;
+    fn an_attach_or_a_checkpoint_whose_commit_fails_says_so;
     fn a_volume_used_on_after_a_failed_disk_operation_keeps_what_it_acknowledged;
     fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged;
     #[ignore = "release gate: every cut of a volume workload in a container, in every way"]

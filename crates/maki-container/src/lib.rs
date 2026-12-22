@@ -17,12 +17,16 @@
 //! Writes wait in memory, bounded by the write buffer. A sync of any file or
 //! directory commits everything written so far, in every file, as one atomic
 //! snapshot, so after a crash the namespace is exactly as it was at some
-//! moment no earlier than the last sync that succeeded. That is stronger
+//! moment no earlier than the last commit that succeeded. That is stronger
 //! than what POSIX gives the volume format, which therefore needs no change.
+//! Between [`Backing::begin_barrier`] and the end of the barrier, a sync of
+//! the same thread commits nothing: whatever is written after it cannot
+//! reach the disk before what it was for.
 //! With a [`Pace`], a thread commits at every beat instead, whether there is
 //! something to write or not, and a sync waits for it.
 //!
 //! [`Backing`]: maki_backing::Backing
+//! [`Backing::begin_barrier`]: maki_backing::Backing::begin_barrier
 
 // Diagnostics go through `tracing`: the `print!` family panics when the
 // write fails (a closed pipe, a full disk). Tests may print.

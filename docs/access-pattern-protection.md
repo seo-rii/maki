@@ -298,7 +298,7 @@ writes nothing where the directory is read-only for the user.
 
 ## What a crash leaves
 
-Every sync commits all files of the volume at once. In `fixed`, the changed
+Every commit takes all files of the volume at once. In `fixed`, the changed
 pages go to the redo log, then a root page names them, and only then are they
 written to their places. In `write-oblivious`, the batches go to places that
 nothing current occupies, and then a root page names the last of them. After a

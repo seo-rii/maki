@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::{image, machine, open, process};
-use maki_backing::{Backing, MemBacking};
+use maki_backing::{Backing, MemBacking, MetadataCipher};
 use maki_container::{ContainerBacking, Layout};
+use maki_format::sealed::SealedBacking;
 use maki_test_support::crash_backing::{sweep, FaultOp};
 use maki_test_support::CrashableBacking;
+use uuid::Uuid;
 
 /// A machine with an attached container, and a count of the disk's syncs, two
 /// to a commit.
@@ -124,9 +126,38 @@ fn a_barrier_that_fails_says_so(layout: Layout) {
     assert_eq!(after_power_loss(&machine, container), ["a"]);
 }
 
+/// Seals nothing: only the barrier is of interest.
+struct NoCipher;
+
+impl MetadataCipher for NoCipher {
+    fn seal(&self, _: &str, _: u64, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(plaintext.to_vec())
+    }
+
+    fn unseal(&self, _: &str, _: u64, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+}
+
+/// The view that seals a volume's metadata puts off what the backing below
+/// it does.
+fn a_sealed_view_begins_the_containers_barrier(layout: Layout) {
+    let (_machine, container, syncs) = attached(layout);
+    let cipher = Arc::new(NoCipher);
+    let container = Arc::new(container);
+    let view = SealedBacking::new(container, cipher.clone(), cipher, Uuid::from_u128(1));
+    let barrier = view.begin_barrier();
+    view.create_dir_all("d").unwrap();
+    view.sync_dir("d").unwrap();
+    assert_eq!(syncs.load(Ordering::Relaxed), 0);
+    barrier.finish().unwrap();
+    assert_eq!(syncs.load(Ordering::Relaxed), 2);
+}
+
 for_each_layout! {
     fn a_barrier_is_one_commit_at_its_end;
     fn a_barrier_nobody_finished_is_the_next_ones;
     fn a_barrier_puts_off_no_other_ones;
     fn a_barrier_that_fails_says_so;
+    fn a_sealed_view_begins_the_containers_barrier;
 }

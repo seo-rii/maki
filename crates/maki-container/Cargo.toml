@@ -14,7 +14,7 @@ rand.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-maki-core.workspace = true
+maki-core = { workspace = true, features = ["failpoints"] }
 maki-crypto.workspace = true
 maki-crypto-local.workspace = true
 maki-format.workspace = true

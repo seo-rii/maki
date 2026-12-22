@@ -116,10 +116,11 @@ impl PreparedCheckpoint {
     /// checkpoint state, journal reclamation, and overlay retirement remain
     /// for `Volume::finish_checkpoint` under the volume lock.
     pub(crate) fn execute(self) -> Result<CompletedCheckpoint, CoreError> {
-        // The metadata that names these slots comes after them, and nothing
-        // is said of them before it is durable.
+        // One barrier for all of them, and of their own: left to the one of
+        // the metadata that names them, they would be written while nobody
+        // can use the volume.
         let backing = self.backing.clone();
-        let _order = backing.begin_barrier();
+        let barrier = backing.begin_barrier();
         let mut slot_index = 0;
         for (_, version) in &self.items {
             if self.allow_discard && version.ciphertext.is_empty() {
@@ -131,6 +132,7 @@ impl PreparedCheckpoint {
             slot_index += 1;
         }
         self.slots.sync_shards()?;
+        barrier.finish()?;
         self.slots.validate_reservation_barriers()?;
         Ok(CompletedCheckpoint(self))
     }
@@ -957,7 +959,8 @@ impl Volume {
             )));
         }
         if horizon <= base_checkpoint {
-            // An idle plan can finish without touching the backing. Check the
+            // An idle plan can finish without touching the backing, but for
+            // what its barrier still finds to make durable. Check the
             // session before reporting success or clearing a degraded state.
             self.check_freshness()?;
             // Nothing new is durable; still retire anything a previously
@@ -1014,7 +1017,8 @@ impl Volume {
             Vec::new()
         };
         // 4. sync checkpoint metadata (in-memory state only advances after
-        //    the durable store succeeds)
+        //    the store succeeds; where the barrier puts its syncs off, the
+        //    state is what the backing holds and will make durable next)
         fp("checkpoint.state_store")?;
         let mut new_state = self.ck_state.clone();
         new_state.checkpoint_sequence = horizon;

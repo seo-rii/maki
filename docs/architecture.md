@@ -57,13 +57,14 @@ buffer; a sync of any file commits all of them as one snapshot, through a redo
 log (`store/fixed.rs`) or a run of batches that follow a public schedule
 (`store/rolling/`). A container with a steady pace has one thread that commits
 at every tick (`pace.rs`), and whoever syncs waits for it. The engine sees a
-backing stronger than POSIX: what it synced is there, and nothing it wrote
-later is there in part or without what it wrote before. It makes use of that
+backing stronger than POSIX: what it synced is there, and nothing it wrote is
+there without what it wrote before. It makes use of that
 in one place, `Backing::begin_barrier`: within a barrier, syncs that are there
 for the order of its steps commit nothing, and `Barrier::finish` commits once.
-The journal's barrier, the end of a checkpoint and recovery finish one; slot
-reservations and new journal segments only begin one, and the next barrier
-carries them. Every other backing keeps the default, which syncs each step.
+The journal's barrier, the slots of a checkpoint, its metadata and recovery
+finish one each; slot reservations and new journal segments only begin one,
+and the next barrier carries them. Every other backing keeps the default,
+which syncs each step.
 The daemon
 sizes the container for the volume and its journal at their largest
 (`maki-nbdkit/src/container.rs`), so free-space admission is off inside one.
