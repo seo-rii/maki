@@ -183,6 +183,7 @@ fn offline_inspection_and_checks_use_only_the_configured_metadata_key() {
 fn a_volume_in_a_container_is_inspected_and_checked_offline() {
     contained_volume_is_read_offline("fixed", None);
     contained_volume_is_read_offline("write-oblivious", Some(16));
+    contained_volume_is_read_offline("oblivious", Some(8));
 }
 
 fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
@@ -244,25 +245,35 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
     if let Some(pages) = batch_pages {
         // The cover is the attach's choice, so inspect goes by the file.
         assert!(!printed.contains("container write interval"));
+        let oblivious = layout == "oblivious";
+        let reads = if oblivious {
+            ""
+        } else {
+            "reads = \"resident\"\n"
+        };
         let paced = contained.replace(
             &batches,
-            &format!(
-                "{batches}write_interval_ms = 50\nbatches_per_interval = 2\n\
-                 reads = \"resident\"\n"
-            ),
+            &format!("{batches}write_interval_ms = 50\nbatches_per_interval = 2\n{reads}"),
         );
         volume_config::write(&config_path, &paced).unwrap();
         let printed = maki(&["volume", "inspect", name]);
         let printed = String::from_utf8(printed.stdout).unwrap();
         assert_eq!(field(&printed, "container write interval"), "50 ms");
-        assert_eq!(field(&printed, "container reads"), "resident");
-        let beat = u64::from(2 * (1 + 2 * pages) + 2) * 4096;
-        assert_eq!(
-            field(&printed, "container bytes a second"),
-            (beat * 20).to_string()
-        );
-        let held = field(&printed, "container memory bound");
-        assert!(held.parse::<u64>().unwrap() > bound + number("container usable bytes"));
+        let held: u64 = field(&printed, "container memory bound").parse().unwrap();
+        let bytes = |name| field(&printed, name).parse::<u64>().unwrap();
+        if oblivious {
+            // Reads need no memory to be hidden, but they show as many bytes.
+            assert!(!printed.contains("container reads"));
+            assert_eq!(held, bound);
+            assert!(bytes("container bytes read/s") > bytes("container bytes a second"));
+            assert_eq!(bytes("container bytes a second") % (2 * 4096 * 20), 0);
+        } else {
+            assert_eq!(field(&printed, "container reads"), "resident");
+            assert!(!printed.contains("container bytes read/s"));
+            let beat = u64::from(2 * (1 + 2 * pages) + 2) * 4096;
+            assert_eq!(bytes("container bytes a second"), beat * 20);
+            assert!(held > bound + number("container usable bytes"));
+        }
     }
     let commands: &[&[&str]] = &[
         &["check", name],

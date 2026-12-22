@@ -186,7 +186,7 @@ fn random(store: &Rolling, rng: &mut StdRng, most: u64) -> BTreeMap<u64, u8> {
 
 fn read(store: &Rolling, id: u64) -> io::Result<u8> {
     let mut value = None;
-    store.read(id, 1, &mut |_, data| {
+    store.read_run(id, 1, &mut |_, data| {
         assert!(data.iter().all(|byte| *byte == data[0]));
         value = Some(data[0]);
     })?;
@@ -385,7 +385,7 @@ fn reads_beside_commits_see_the_current_pages() {
                 let least = *committed.0.lock();
                 let mut seen = [None; 3];
                 store
-                    .read(5, 3, &mut |at, data| seen[at] = Some(data[0]))
+                    .read_run(5, 3, &mut |at, data| seen[at] = Some(data[0]))
                     .unwrap();
                 assert!(seen.iter().all(|value| value.unwrap() >= least), "{seen:?}");
                 rounds += 1;

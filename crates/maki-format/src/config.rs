@@ -881,16 +881,18 @@ impl BackingSection {
 pub enum ContainerLayout {
     Fixed,
     WriteOblivious,
+    Oblivious,
 }
 
 impl ContainerLayout {
-    pub const ALL: [Self; 2] = [Self::Fixed, Self::WriteOblivious];
+    pub const ALL: [Self; 3] = [Self::Fixed, Self::WriteOblivious, Self::Oblivious];
 
     /// The layout as `layout` spells it in the configuration.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fixed => "fixed",
             Self::WriteOblivious => "write-oblivious",
+            Self::Oblivious => "oblivious",
         }
     }
 }
@@ -907,8 +909,9 @@ pub struct ContainerSection {
     /// container's layout and fixed at creation.
     #[serde(default = "d_container_buffer")]
     pub write_buffer_bytes: ByteSize,
-    /// Pages with new content in each batch of the write-oblivious layout,
-    /// one of [`CONTAINER_BATCH_PAGES`]; fixed at creation.
+    /// Pages with new content in each batch of the write-oblivious layout, or
+    /// in each step of the oblivious one: one of [`CONTAINER_BATCH_PAGES`];
+    /// fixed at creation.
     #[serde(default)]
     pub batch_pages: Option<u32>,
     /// Write as much every so many milliseconds, used or not, and nothing
@@ -916,7 +919,8 @@ pub struct ContainerSection {
     /// is something to write. May change between attaches.
     #[serde(default)]
     pub write_interval_ms: Option<u64>,
-    /// How many batches that is, one of [`CONTAINER_INTERVAL_BATCHES`].
+    /// How many batches or steps that is, one of
+    /// [`CONTAINER_INTERVAL_BATCHES`].
     #[serde(default)]
     pub batches_per_interval: Option<u32>,
     #[serde(default)]
@@ -927,7 +931,8 @@ pub struct ContainerSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContainerReads {
-    /// To the disk, at the places of what is read.
+    /// To the disk: at the places of what is read, or, in the oblivious
+    /// layout, at places that say nothing about it.
     #[default]
     Direct,
     /// To memory, which holds all of the container from the attach on.
@@ -1869,16 +1874,21 @@ impl VolumeConfig {
                         "batches_per_interval",
                         container.batches_per_interval.is_some(),
                     ),
-                    (
-                        "reads = \"resident\"",
-                        container.reads != ContainerReads::Direct,
-                    ),
                 ];
                 if let Some((key, _)) = others.iter().find(|(_, set)| *set) {
                     return Err(invalid(format!(
-                        "backing.container.{key} belongs to layout \"write-oblivious\""
+                        "backing.container.{key} belongs to layouts \"write-oblivious\" and \
+                         \"oblivious\""
                     )));
                 }
+            }
+            if container.reads == ContainerReads::Resident
+                && container.layout != ContainerLayout::WriteOblivious
+            {
+                return Err(invalid(
+                    "backing.container.reads = \"resident\" belongs to layout \
+                     \"write-oblivious\"; layout \"oblivious\" hides reads without it",
+                ));
             }
             if let Some(interval) = container.write_interval_ms {
                 if !CONTAINER_WRITE_INTERVAL_MS.contains(&interval) {

@@ -8,6 +8,7 @@ use std::io;
 
 use crate::fs;
 use crate::page::{DATA, PAGE};
+use crate::store::oblivious::Forest;
 use crate::store::rolling::Cycle;
 
 /// Logical pages that one entry of the chunk table describes.
@@ -40,6 +41,16 @@ pub enum Layout {
         /// [`BATCH_SIZES`](Self::BATCH_SIZES).
         batch_pages: u32,
     },
+    /// An ORAM: every page that is read or written gets a new random place,
+    /// and each read and each step of a commit uses the disk like any other.
+    /// What an observer sees of reads and writes is how many there are, and
+    /// when; with a pace, not that either.
+    Oblivious {
+        /// Pages with new content in each step of a commit, and pages that
+        /// can be read between two steps of one: one of
+        /// [`BATCH_SIZES`](Self::BATCH_SIZES).
+        batch_pages: u32,
+    },
 }
 
 impl Layout {
@@ -50,26 +61,38 @@ impl Layout {
         match self {
             Self::Fixed => (1, 0),
             Self::WriteOblivious { batch_pages } => (2, batch_pages),
+            Self::Oblivious { batch_pages } => (3, batch_pages),
+        }
+    }
+
+    /// `batch_pages`, of the layouts that have batches or steps.
+    pub fn batch_pages(self) -> Option<u32> {
+        match self {
+            Self::Fixed => None,
+            Self::WriteOblivious { batch_pages } | Self::Oblivious { batch_pages } => {
+                Some(batch_pages)
+            }
         }
     }
 
     pub(crate) fn from_code(code: u32, batch_pages: u32) -> Option<Self> {
-        match (code, batch_pages) {
-            (1, 0) => Some(Self::Fixed),
-            (2, _) if Self::BATCH_SIZES.contains(&batch_pages) => {
-                Some(Self::WriteOblivious { batch_pages })
-            }
+        let batches = Self::BATCH_SIZES.contains(&batch_pages);
+        match code {
+            1 if batch_pages == 0 => Some(Self::Fixed),
+            2 if batches => Some(Self::WriteOblivious { batch_pages }),
+            3 if batches => Some(Self::Oblivious { batch_pages }),
             _ => None,
         }
     }
 
     /// The most chunks a container can have. The map of the write-oblivious
     /// layout numbers places with 32 bits, of which there are more than
-    /// twice as many as pages.
+    /// twice as many as pages; the one of the oblivious layout takes twice
+    /// the memory.
     fn max_chunks(self) -> u64 {
         match self {
             Self::Fixed => 1 << 26,
-            Self::WriteOblivious { .. } => 1 << 24,
+            Self::WriteOblivious { .. } | Self::Oblivious { .. } => 1 << 24,
         }
     }
 }
@@ -137,6 +160,9 @@ impl Shape {
             Layout::WriteOblivious { batch_pages } => {
                 Cycle::needed_pages(self, u64::from(batch_pages))
             }
+            Layout::Oblivious { batch_pages } => {
+                Forest::new(self, u64::from(batch_pages)).needed_pages()
+            }
         }
     }
 
@@ -156,31 +182,54 @@ impl Shape {
     }
 
     /// The batches that the largest commit takes in the write-oblivious
-    /// layout, padded to any number of batches at each beat.
+    /// layout, or its steps in the oblivious one, padded to any number of
+    /// them at each beat.
     pub fn most_batches(&self) -> u32 {
         match self.layout {
             Layout::Fixed => 1,
             Layout::WriteOblivious { batch_pages } => {
                 Cycle::largest_commit(self, u64::from(batch_pages)) as u32
             }
+            Layout::Oblivious { batch_pages } => {
+                Forest::new(self, u64::from(batch_pages)).commit as u32
+            }
         }
     }
 
     /// What a container paced at `batches` a beat writes at each of them:
-    /// the batches and both copies of the root.
+    /// the batches and both copies of the root, which every step of the
+    /// oblivious layout has for itself.
     pub fn beat_bytes(&self, batches: u32) -> u64 {
-        let batch = match self.layout {
-            Layout::Fixed => 0,
-            Layout::WriteOblivious { batch_pages } => 1 + 2 * u64::from(batch_pages),
+        let batches = u64::from(batches);
+        let pages = match self.layout {
+            Layout::Fixed => 2,
+            Layout::WriteOblivious { batch_pages } => {
+                batches * (1 + 2 * u64::from(batch_pages)) + 2
+            }
+            Layout::Oblivious { batch_pages } => {
+                batches * (Forest::new(self, u64::from(batch_pages)).step_pages() + 2)
+            }
         };
-        (u64::from(batches) * batch + 2) * PAGE as u64
+        pages * PAGE as u64
+    }
+
+    /// What such a container reads at each beat. Only the oblivious layout
+    /// reads as much every time.
+    pub fn beat_read_bytes(&self, batches: u32) -> u64 {
+        let Layout::Oblivious { batch_pages } = self.layout else {
+            return 0;
+        };
+        let batch = u64::from(batch_pages);
+        let forest = Forest::new(self, batch);
+        u64::from(batches) * (batch + forest.trees) * forest.path() * PAGE as u64
     }
 
     /// The largest amount of memory an open container holds: the pages of
     /// the commit being built (and, in the fixed layout, of the last one),
     /// one batch of physical pages, the tables of files and chunks, and the
-    /// map of the write-oblivious layout, four bytes for each page. Each
-    /// concurrent read takes one more batch while it runs.
+    /// map of the write-oblivious layout, four bytes for each page, or that
+    /// of the oblivious one, eight bytes, with what one step reads and
+    /// writes. Each concurrent read takes one more batch while it runs.
     ///
     /// `batches` are those of a [`Pace`](crate::Pace), 1 without one: that
     /// many are in memory before they are written, and so are the pages they
@@ -200,12 +249,24 @@ impl Shape {
                 let more = self.beat_bytes(batches - 1) + ahead;
                 (1, self.logical_pages() * 4, held + more)
             }
+            Layout::Oblivious { batch_pages } => {
+                let forest = Forest::new(self, u64::from(batch_pages));
+                // The buckets of a step, sealed and what they hold, the
+                // stash before and after it, and one path.
+                let pages =
+                    2 * forest.step_pages() + 2 * forest.stash + forest.accesses + forest.path();
+                // The new places of a commit's pages, twice.
+                let places = 2 * self.group_pages() * 64;
+                let pages = pages * (PAGE as u64 + 128);
+                (1, self.logical_pages() * 8 + places, pages)
+            }
         };
         let map = map + held;
         let pages = commits * self.group_pages() + BATCH_PAGES as u64;
         // A chunk in memory: its record, its place in its file's map, and
-        // that map's own overhead.
-        let tables = u64::from(self.chunks) * 64 + self.file_capacity() * 512;
+        // that map's own overhead. And what tells which pages changed.
+        let changes = fs::PAGE_VERSIONS as u64 * 8 + u64::from(self.write_buffer_pages) * 32;
+        let tables = u64::from(self.chunks) * 64 + self.file_capacity() * 512 + changes;
         pages * (PAGE as u64 + 128) + tables + map
     }
 
@@ -314,10 +375,12 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
-    const LAYOUTS: [Layout; 3] = [
+    const LAYOUTS: [Layout; 5] = [
         Layout::Fixed,
         Layout::WriteOblivious { batch_pages: 8 },
         Layout::WriteOblivious { batch_pages: 64 },
+        Layout::Oblivious { batch_pages: 8 },
+        Layout::Oblivious { batch_pages: 64 },
     ];
 
     #[test]
@@ -437,6 +500,57 @@ mod tests {
         assert!(
             error.to_string().contains("more than the 16777216"),
             "{error}"
+        );
+    }
+
+    /// Buckets twice, one of them for the step that is being made, 1.7 times
+    /// what belongs to a leaf at the leaves, and a descriptor for each 374
+    /// pages in two copies. The map takes eight bytes for a page.
+    #[test]
+    fn the_oblivious_layout_takes_what_the_documentation_says() {
+        let shape = |batch_pages, gib: u64| {
+            let need = Need {
+                files: 1000,
+                chunks: chunks_for(gib << 30),
+            };
+            let layout = Layout::Oblivious { batch_pages };
+            Shape::for_need(layout, need, 8 * MIB, None).unwrap()
+        };
+        let ratio = |used: u64, held: u64| used as f64 / held as f64;
+        for batch_pages in Layout::BATCH_SIZES {
+            for gib in [1, 16, 1024] {
+                let shape = shape(batch_pages, gib);
+                let used = ratio(shape.physical_pages(), shape.logical_pages());
+                assert!((2.05..2.3).contains(&used), "{batch_pages}, {gib}: {used}");
+                let class = ratio(shape.total_bytes(), shape.capacity_bytes());
+                assert!(class < 2.7, "{batch_pages}, {gib}: {class}");
+                let new = u64::from(batch_pages) * PAGE as u64;
+                let written = ratio(shape.beat_bytes(1), new);
+                let read = ratio(shape.beat_read_bytes(1), new);
+                assert!((35.0..95.0).contains(&written), "{written}");
+                assert!((85.0..195.0).contains(&read), "{read}");
+                assert_eq!(shape.beat_bytes(3), 3 * shape.beat_bytes(1));
+                assert_eq!(shape.beat_read_bytes(3), 3 * shape.beat_read_bytes(1));
+            }
+        }
+        // What does not grow with the volume is a write buffer and a few
+        // times what a step writes.
+        let map = |shape: &Shape| shape.logical_pages() * 8 + u64::from(shape.chunks) * 64;
+        for (batch_pages, most) in [(8, 20 * MIB), (64, 60 * MIB)] {
+            for gib in [1, 16] {
+                let shape = shape(batch_pages, gib);
+                let rest = shape.memory_bound(false, 1) - map(&shape);
+                assert!(
+                    (12 * MIB..most).contains(&rest),
+                    "{batch_pages}, {gib}: {rest}"
+                );
+                assert_eq!(shape.memory_bound(false, 8), shape.memory_bound(false, 1));
+            }
+        }
+        let layout = Layout::Oblivious { batch_pages: 8 };
+        assert_eq!(
+            Shape::divide(layout, 1 << 33, 2048, 100).unwrap().chunks,
+            1 << 24
         );
     }
 }

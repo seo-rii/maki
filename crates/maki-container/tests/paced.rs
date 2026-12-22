@@ -9,13 +9,11 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use common::{image, KEYS};
+use common::{attach, image, paced, paced_by, Hand};
 use maki_backing::{Backing, MemBacking};
-use maki_container::{
-    Beat, ContainerBacking, Cover, Layout, Pace, CHUNK_BYTES, CONTAINER, DATA, PAGE,
-};
+use maki_container::{Beat, ContainerBacking, Cover, Layout, CHUNK_BYTES, CONTAINER, DATA, PAGE};
 use maki_test_support::intercept::{FileOp, InterceptBacking};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -23,83 +21,6 @@ const BATCH: u64 = 8;
 const LAYOUT: Layout = Layout::WriteOblivious {
     batch_pages: BATCH as u32,
 };
-
-/// Beats when the test says so.
-#[derive(Default)]
-struct Hand {
-    state: Mutex<HandState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct HandState {
-    given: u64,
-    taken: u64,
-    /// The container waits for another beat.
-    waits: bool,
-    stopped: bool,
-}
-
-impl Hand {
-    /// Let the container write `beats` times, and wait until it has.
-    fn beat(&self, beats: u64) {
-        let mut state = self.state.lock();
-        state.given += beats;
-        self.changed.notify_all();
-        self.changed.wait_while(&mut state, |state| {
-            let done = state.waits && state.taken == state.given;
-            !(state.stopped || done)
-        });
-    }
-
-    fn wait(&self, take: bool) -> bool {
-        let mut state = self.state.lock();
-        state.waits = state.taken == state.given;
-        self.changed.notify_all();
-        self.changed.wait_while(&mut state, |state| {
-            !state.stopped && state.taken == state.given
-        });
-        state.waits = false;
-        if take && !state.stopped {
-            state.taken += 1;
-        }
-        !state.stopped
-    }
-}
-
-impl Beat for Hand {
-    fn prepare(&self) -> bool {
-        self.wait(false)
-    }
-
-    fn due(&self) -> bool {
-        self.wait(true)
-    }
-
-    fn stop(&self) {
-        self.state.lock().stopped = true;
-        self.changed.notify_all();
-    }
-}
-
-fn paced(hand: &Arc<Hand>, batches: u32, resident: bool) -> Cover {
-    paced_by(hand.clone(), batches, resident)
-}
-
-fn paced_by(beat: Arc<dyn Beat>, batches: u32, resident: bool) -> Cover {
-    Cover {
-        resident,
-        pace: Some(Pace {
-            batches,
-            beat,
-            wrote: Arc::new(|| {}),
-        }),
-    }
-}
-
-fn attach(disk: &Arc<dyn Backing>, cover: &Cover) -> io::Result<ContainerBacking> {
-    ContainerBacking::open_with(disk, &KEYS, cover, &|| {})
-}
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
 

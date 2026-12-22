@@ -212,6 +212,11 @@ pub trait BackingFile: Send + Sync {
     /// every backing without such a cache do nothing.
     fn drop_cached(&self, _offset: u64, _len: u64) {}
 
+    /// Say that a byte range will be read soon, so that the system can fetch
+    /// it while the caller goes on. Only a hint; the default and every
+    /// backing without such a cache do nothing.
+    fn will_read(&self, _offset: u64, _len: u64) {}
+
     /// Make all previously written data durable (fdatasync).
     fn sync_data(&self) -> io::Result<()>;
 

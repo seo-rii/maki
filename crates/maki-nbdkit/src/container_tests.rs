@@ -131,7 +131,7 @@ async fn opening_a_container_reports_progress() {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut reports = Vec::new();
-    for container in ["", "fixed", "write-oblivious"] {
+    for container in ["", "fixed", "write-oblivious", "oblivious"] {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key");
         std::fs::write(&key, [0x88; 32]).unwrap();
@@ -176,10 +176,12 @@ journal_max_bytes = "2MiB"
             .unwrap();
         reports.push(count.load(Ordering::Relaxed));
     }
-    let [directory, fixed, write_oblivious] = reports[..] else {
+    let [directory, fixed, write_oblivious, oblivious] = reports[..] else {
         unreachable!()
     };
-    assert!(directory < fixed && fixed < write_oblivious, "{reports:?}");
+    assert!(directory < fixed, "{reports:?}");
+    // These read a map beside the tables.
+    assert!(fixed < write_oblivious.min(oblivious), "{reports:?}");
 }
 
 /// A daemon that locks all of its memory is told before it reads a container

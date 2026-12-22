@@ -142,7 +142,7 @@ fn a_commit_without_its_root_is_found(layout: Layout) {
     let needed = match layout {
         // A descriptor and three frames, and then the three places.
         Layout::Fixed => &rest[..rest.len() - 3],
-        Layout::WriteOblivious { .. } => &rest[..],
+        Layout::WriteOblivious { .. } | Layout::Oblivious { .. } => &rest[..],
     };
     assert!(needed.len() >= 4, "{rest:?}");
     for page in needed {
@@ -272,19 +272,31 @@ fn a_damaged_place_fails_its_own_file_alone(layout: Layout) {
 }
 
 /// An authentic page of another place, or an older one that the log
-/// contradicts, is not accepted.
-fn a_page_moved_to_another_place_is_refused(layout: Layout) {
+/// contradicts, is not accepted. The oblivious layout has a test of its own
+/// for this, which knows where a page is.
+#[test]
+fn a_page_moved_to_another_place_is_refused() {
+    for batch_pages in [None, Some(8)] {
+        moved_page_is_refused(batch_pages);
+    }
+}
+
+fn moved_page_is_refused(batch_pages: Option<u32>) {
+    let layout = match batch_pages {
+        None => Layout::Fixed,
+        Some(batch_pages) => Layout::WriteOblivious { batch_pages },
+    };
     let history = history(layout);
     let places: Vec<usize> = history
         .changed()
         .into_iter()
         .filter(|page| !history.roots().contains(page))
         .collect();
-    let (a, b) = match layout {
+    let (a, b) = match batch_pages {
         // The last three changed pages are the places of `f`, in order.
-        Layout::Fixed => (places[places.len() - 3], places[places.len() - 2]),
+        None => (places[places.len() - 3], places[places.len() - 2]),
         // They follow the batch's descriptor.
-        Layout::WriteOblivious { .. } => (places[1], places[2]),
+        Some(_) => (places[1], places[2]),
     };
     let container = open(&history.disk).unwrap();
     // A commit of another file settles these places.
@@ -308,7 +320,6 @@ for_each_layout! {
     fn any_one_damaged_root_page_is_repaired_from_the_others;
     fn a_commit_without_its_root_is_found;
     fn a_damaged_place_fails_its_own_file_alone;
-    fn a_page_moved_to_another_place_is_refused;
     #[cfg(unix)]
     fn a_bad_sector_costs_no_more_than_damage;
 }

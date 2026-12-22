@@ -13,6 +13,7 @@ use crate::plan::BATCH_PAGES;
 
 pub(crate) mod fixed;
 mod group;
+pub(crate) mod oblivious;
 pub(crate) mod rolling;
 
 /// Called whenever an attach has completed another bounded piece of work.
@@ -21,16 +22,16 @@ pub type AttachProgress<'a> = dyn Fn() + Send + Sync + 'a;
 /// New content by logical page.
 pub(crate) type Pages = BTreeMap<u64, Arc<Data>>;
 
+/// Takes the content of a page that was read, with its index among those
+/// that were wanted.
+pub(crate) type Sink<'a> = dyn FnMut(usize, &[u8; DATA]) + 'a;
+
 pub(crate) trait Store: Send + Sync {
-    /// The committed content of `count` consecutive logical pages, each
-    /// given to `sink` with its index. A page that a commit replaces
-    /// meanwhile may fail; the caller holds the content of such a page.
-    fn read(
-        &self,
-        first: u64,
-        count: usize,
-        sink: &mut dyn FnMut(usize, &[u8; DATA]),
-    ) -> io::Result<()>;
+    /// The committed content of `wanted` logical pages. `None` stands for a
+    /// page whose content the caller has: a layout that hides reads uses the
+    /// disk as for any other. A page that a commit replaces meanwhile may
+    /// fail; the caller holds the content of such a page.
+    fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()>;
 
     /// Replace `pages` atomically and durably. After an error the container
     /// holds either its old state or the new one, and the caller must
@@ -43,6 +44,43 @@ pub(crate) trait Store: Send + Sync {
     fn read_ahead(&self, _batches: u32) -> io::Result<()> {
         Ok(())
     }
+
+    /// Whether a read waits for the thread that commits, which must not have
+    /// to wait for the caller.
+    fn reads_in_turn(&self) -> bool {
+        false
+    }
+
+    /// From now on, all commits are [`Steps::Paced`], from one thread.
+    fn begin_pace(&self) {}
+
+    /// There will be none any more.
+    fn end_pace(&self) {}
+
+    /// The container is used no more, for now. Once this succeeds, reads and
+    /// commits may fail. Before, it may need tables as a commit does.
+    fn settle(&self) -> Result<(), Failed> {
+        Ok(())
+    }
+}
+
+/// Have `read` read each run of consecutive pages in `wanted` at once, from
+/// its first page on.
+fn by_runs(
+    wanted: &[Option<u64>],
+    sink: &mut Sink<'_>,
+    read: impl Fn(u64, usize, &mut Sink<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut at = 0;
+    let follows =
+        |one: &Option<u64>, next: &Option<u64>| one.is_some_and(|id| *next == Some(id + 1));
+    for run in wanted.chunk_by(follows) {
+        if let Some(first) = run[0] {
+            read(first, run.len(), &mut |nth, data| sink(at + nth, data))?;
+        }
+        at += run.len();
+    }
+    Ok(())
 }
 
 /// When a commit writes, and how much at a time.

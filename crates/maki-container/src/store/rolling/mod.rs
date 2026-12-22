@@ -54,7 +54,7 @@ use crate::root::{self, Root};
 use self::batch::{Descriptor, Origin};
 pub(crate) use self::cycle::Cycle;
 use self::cycle::NOWHERE;
-use super::{read_spare, undamaged, AttachProgress, Failed, Pages, Steps, Store};
+use super::{by_runs, read_spare, undamaged, AttachProgress, Failed, Pages, Sink, Steps, Store};
 
 static NOTHING: Data = Data::zeroed();
 
@@ -991,13 +991,8 @@ enum Content<'a> {
     Lost,
 }
 
-impl Store for Rolling {
-    fn read(
-        &self,
-        first: u64,
-        count: usize,
-        sink: &mut dyn FnMut(usize, &[u8; DATA]),
-    ) -> io::Result<()> {
+impl Rolling {
+    fn read_run(&self, first: u64, count: usize, sink: &mut Sink<'_>) -> io::Result<()> {
         let ids = first..first + count as u64;
         let locate = |view: &View| -> io::Result<Vec<(u64, u32)>> {
             let wanted = ids.clone().map(|id| (id, view.map[id as usize]));
@@ -1030,6 +1025,14 @@ impl Store for Rolling {
         // leaves the places of the map as it was.
         let view = self.view.read();
         self.fetch(view.written, &locate(&view)?, read_strict, &mut give)
+    }
+}
+
+impl Store for Rolling {
+    fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()> {
+        by_runs(wanted, sink, |first, count, sink| {
+            self.read_run(first, count, sink)
+        })
     }
 
     fn commit(&self, pages: &Arc<Pages>, steps: &Steps<'_>) -> Result<(), Failed> {

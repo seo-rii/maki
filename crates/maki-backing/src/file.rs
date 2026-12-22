@@ -407,6 +407,15 @@ pub struct RealFile {
 }
 
 impl RealFile {
+    /// Tell the kernel how the range will be used. A refused hint changes
+    /// nothing.
+    #[cfg(target_os = "linux")]
+    fn advise(&self, offset: i64, len: i64, advice: libc::c_int) {
+        // SAFETY: the descriptor stays open for the call, which touches no
+        // memory of this process.
+        unsafe { libc::posix_fadvise(self.file.as_raw_fd(), offset, len, advice) };
+    }
+
     /// Refuse a change to a file opened through a read-only view.
     fn writable(&self) -> io::Result<()> {
         if self.read_only {
@@ -500,16 +509,19 @@ impl BackingFile for RealFile {
     fn drop_cached(&self, offset: u64, len: u64) {
         #[cfg(target_os = "linux")]
         if let Some((offset, len)) = cached_blocks(offset, len) {
-            // SAFETY: the descriptor stays open for the call, which touches
-            // no memory of this process. A refused hint changes nothing.
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    offset,
-                    len,
-                    libc::POSIX_FADV_DONTNEED,
-                )
-            };
+            self.advise(offset, len, libc::POSIX_FADV_DONTNEED);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (offset, len);
+    }
+
+    fn will_read(&self, offset: u64, len: u64) {
+        #[cfg(target_os = "linux")]
+        if let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) {
+            // A length of 0 would mean the rest of the file.
+            if len != 0 {
+                self.advise(offset, len, libc::POSIX_FADV_WILLNEED);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (offset, len);

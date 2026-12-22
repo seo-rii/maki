@@ -17,12 +17,12 @@ use std::sync::Arc;
 use maki_backing::{BackingFile, PageCipher};
 use parking_lot::{Mutex, RwLock};
 
-use crate::page::{self, corrupt, Kind, Label, DATA, PAGE};
+use crate::page::{self, corrupt, Kind, Label, PAGE};
 use crate::plan::Shape;
 use crate::root::{self, Root};
 
 use super::group::{self, Found, Group};
-use super::{Failed, Pages, Steps, Store, Writer};
+use super::{by_runs, Failed, Pages, Sink, Steps, Store, Writer};
 
 pub(crate) struct Fixed {
     file: Arc<dyn BackingFile>,
@@ -175,13 +175,8 @@ impl Fixed {
     }
 }
 
-impl Store for Fixed {
-    fn read(
-        &self,
-        first: u64,
-        count: usize,
-        sink: &mut dyn FnMut(usize, &[u8; DATA]),
-    ) -> io::Result<()> {
+impl Fixed {
+    fn read_run(&self, first: u64, count: usize, sink: &mut Sink<'_>) -> io::Result<()> {
         let unsettled = self.unsettled.read().clone();
         let wanted = first..first + count as u64;
         if unsettled.range(wanted.clone()).count() == count {
@@ -208,6 +203,14 @@ impl Store for Fixed {
             sink(at, data);
         }
         Ok(())
+    }
+}
+
+impl Store for Fixed {
+    fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()> {
+        by_runs(wanted, sink, |first, count, sink| {
+            self.read_run(first, count, sink)
+        })
     }
 
     fn commit(&self, pages: &Arc<Pages>, _: &Steps<'_>) -> Result<(), Failed> {

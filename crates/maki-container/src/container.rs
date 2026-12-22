@@ -21,6 +21,7 @@ use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
 use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
+use crate::store::oblivious::Oblivious;
 use crate::store::rolling::Rolling;
 use crate::store::{AttachProgress, Failed, Pages, Steps, Store};
 
@@ -66,6 +67,18 @@ pub struct ContainerBacking {
 struct Attached {
     pacer: Option<Pacer>,
     shared: Arc<Shared>,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        // Nobody else commits any more.
+        drop(self.pacer.take());
+        if !self.shared.read_only {
+            if let Err(error) = self.shared.settle() {
+                tracing::warn!(%error, "the container's last reads show in the next attach");
+            }
+        }
+    }
 }
 
 impl Deref for Attached {
@@ -221,8 +234,21 @@ fn pieces(offset: u64, len: usize) -> impl Iterator<Item = (u64, Range<usize>, u
     })
 }
 
+/// A part of a read, in one page of the file.
+struct Part {
+    page: u64,
+    /// Inside the page.
+    range: Range<usize>,
+    /// Where it starts in the caller's bytes.
+    start: usize,
+    /// Where the page is, if it exists.
+    place: Option<Place>,
+    /// Whether it must be read from the disk.
+    is_stored: bool,
+}
+
 /// The same error for one more caller.
-fn copy_of(error: &io::Error) -> io::Error {
+pub(crate) fn copy_of(error: &io::Error) -> io::Error {
     match error.raw_os_error() {
         Some(code) => io::Error::from_raw_os_error(code),
         None => io::Error::new(error.kind(), error.to_string()),
@@ -235,6 +261,7 @@ struct End<'a>(&'a Shared);
 
 impl Drop for End<'_> {
     fn drop(&mut self) {
+        self.0.store.end_pace();
         self.0.state.lock().ended = true;
         self.0.attempted.notify_all();
     }
@@ -373,13 +400,33 @@ impl Shared {
                 Ok(()) => return Ok(true),
                 Err(Failed::Stopped) => return Ok(false),
                 Err(Failed::Io(error)) => return Err(error),
-                // Now they count as changed, so the next attempt has them.
+                Err(Failed::Needs(tables)) => self.write_again(tables),
+            }
+        }
+    }
+
+    /// The last use of the disk. The caller holds `turn`, and no other thread
+    /// commits.
+    fn settle(&self) -> io::Result<()> {
+        loop {
+            match self.store.settle() {
+                Ok(()) => return Ok(()),
+                Err(Failed::Io(error)) => return Err(error),
+                Err(Failed::Stopped) => unreachable!("nothing stops it"),
+                // Without them, no attach would find the files.
                 Err(Failed::Needs(tables)) => {
-                    tracing::warn!(?tables, "damaged container tables are written again");
-                    self.state.lock().fs.still_changed(tables);
+                    self.write_again(tables);
+                    self.commit(&Steps::One)?;
                 }
             }
         }
+    }
+
+    /// The disk lost these tables: now they count as changed, so the next
+    /// attempt at a commit has them.
+    fn write_again(&self, tables: Vec<u64>) {
+        tracing::warn!(?tables, "damaged container tables are written again");
+        self.state.lock().fs.still_changed(tables);
     }
 
     fn try_commit(&self, steps: &Steps<'_>) -> Result<(), Failed> {
@@ -423,6 +470,10 @@ impl Shared {
     /// authenticate, so that writing a slot again repairs it as it would in
     /// a plain file. The content is current for as long as the guard is
     /// held, and the write buffer has room for the page.
+    ///
+    /// A page that is changed for the first time since the last commit counts
+    /// as one that is read, whether any of its content is needed and wherever
+    /// that is: where reads are hidden, this must not show.
     fn page_for_update(
         &self,
         id: u32,
@@ -430,31 +481,43 @@ impl Shared {
         whole: bool,
     ) -> io::Result<(MutexGuard<'_, State>, Option<Data>)> {
         let mut read: Option<(Place, io::Result<Data>)> = None;
+        let mut counted = false;
         loop {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let place = state.fs.place(id, page).filter(|place| place.present);
-            let waits = place.is_some_and(|place| state.dirty.contains_key(&place.page));
-            if !waits && !self.has_room(&state) {
+            let joined = place.is_some_and(|place| state.dirty.contains_key(&place.page));
+            if !joined && !self.has_room(&state) {
                 drop(state);
                 self.make_room()?;
                 continue;
             }
-            let Some(place) = place.filter(|_| !whole) else {
-                return Ok((state, None));
-            };
-            if let Some(data) = state.waiting(place.page) {
-                let data = Data::clone(data);
-                return Ok((state, Some(data)));
-            }
-            match read.take() {
-                Some((seen, result)) if seen == place => return Ok((state, Some(result?))),
+            let needed = place.filter(|_| !whole);
+            let waiting = needed.and_then(|place| state.waiting(place.page));
+            let waiting = waiting.map(|data| Data::clone(data));
+            let stored = needed.filter(|_| waiting.is_none());
+            match (stored, read.take()) {
+                (None, _) if joined || counted || state.fs.is_counted(id, page) => {
+                    if place.is_none() {
+                        state.fs.count(id, page);
+                    }
+                    return Ok((state, waiting));
+                }
+                (Some(place), Some((seen, result))) if seen == place => {
+                    return Ok((state, Some(result?)));
+                }
                 _ => {}
             }
             drop(state);
+            counted = true;
+            let Some(place) = stored else {
+                // Its commit may be over then, with nothing else to read.
+                read = needed.zip(waiting.map(Ok));
+                self.cover(1);
+                continue;
+            };
             let mut data = Data::zeroed();
-            let result = self
-                .store
-                .read(place.page, 1, &mut |_, bytes| data.0.copy_from_slice(bytes));
+            let take = &mut |_, bytes: &[u8; DATA]| data.0.copy_from_slice(bytes);
+            let result = self.store.read(&[Some(place.page)], take);
             let content = match result {
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     tracing::error!(%error, "a part of a damaged container page is replaced");
@@ -463,6 +526,14 @@ impl Shared {
                 result => result.map(|()| data),
             };
             read = Some((place, content));
+        }
+    }
+
+    /// Use the disk as for a read of `pages` pages, for content that is in
+    /// memory or does not exist.
+    fn cover(&self, pages: usize) {
+        if let Err(error) = self.store.read(&vec![None; pages], &mut |_, _| {}) {
+            tracing::debug!(%error, "a read from memory is not covered");
         }
     }
 
@@ -595,6 +666,7 @@ impl Shared {
     }
 
     fn read_part(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let in_turn = self.store.reads_in_turn();
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -606,51 +678,58 @@ impl Shared {
                 ));
             }
             // Everything that is not on disk is copied under the lock.
-            let mut stored: Vec<(u64, Range<usize>, usize, Place)> = Vec::new();
+            let mut parts: Vec<Part> = Vec::new();
             for (page, range, start) in pieces(offset, buf.len()) {
                 let part = &mut buf[start..start + range.len()];
-                match state.fs.place(id, page) {
-                    Some(place) if place.present => match state.waiting(place.page) {
-                        Some(data) => part.copy_from_slice(&data.0[range]),
-                        None => stored.push((page, range, start, place)),
-                    },
-                    _ => part.fill(0),
+                let place = state.fs.place(id, page).filter(|place| place.present);
+                let mut is_stored = false;
+                match place.map(|place| state.waiting(place.page)) {
+                    Some(Some(data)) => part.copy_from_slice(&data.0[range.clone()]),
+                    Some(None) => is_stored = true,
+                    None => part.fill(0),
                 }
+                parts.push(Part {
+                    page,
+                    range,
+                    start,
+                    place,
+                    is_stored,
+                });
             }
-            if stored.is_empty() {
-                return Ok(());
-            }
-            if attempt > READ_ATTEMPTS {
-                // Writers that keep changing these chunks wait for this one.
+            if attempt > READ_ATTEMPTS && !in_turn {
+                // Writers that keep changing these pages wait for this one.
                 return self
-                    .read_stored(&stored, buf)
+                    .read_stored(&parts, buf)
                     .map_err(|error| content_error(state.fs.name(id), error));
             }
             drop(state);
-            let result = self.read_stored(&stored, buf);
+            let result = self.read_stored(&parts, buf);
             let state = self.state.lock();
-            if stored
-                .iter()
-                .all(|(page, _, _, place)| state.fs.place(id, *page) == Some(*place))
-            {
+            // Those from memory count as well. That only they changed, or how
+            // many others there are, is not to show by what is read again.
+            let as_before = |part: &Part| {
+                let place = state.fs.place(id, part.page);
+                place.filter(|place| place.present) == part.place
+            };
+            if parts.iter().all(as_before) {
                 return result.map_err(|error| content_error(state.fs.name(id), error));
             }
         }
     }
 
-    fn read_stored(
-        &self,
-        stored: &[(u64, Range<usize>, usize, Place)],
-        buf: &mut [u8],
-    ) -> io::Result<()> {
-        for run in stored.chunk_by(|a, b| a.3.page + 1 == b.3.page) {
-            self.store
-                .read(run[0].3.page, run.len(), &mut |at, bytes| {
-                    let (_, range, start, _) = &run[at];
-                    buf[*start..*start + range.len()].copy_from_slice(&bytes[range.clone()]);
-                })?;
+    /// Fill in what `parts` have stored. All of them at once, those from
+    /// memory included: how they are divided among calls would show.
+    fn read_stored(&self, parts: &[Part], buf: &mut [u8]) -> io::Result<()> {
+        if !parts.iter().any(|part| part.is_stored) {
+            self.cover(parts.len());
+            return Ok(());
         }
-        Ok(())
+        let page = |part: &Part| Some(part.place.filter(|_| part.is_stored)?.page);
+        let wanted: Vec<Option<u64>> = parts.iter().map(page).collect();
+        self.store.read(&wanted, &mut |at, bytes| {
+            let Part { range, start, .. } = &parts[at];
+            buf[*start..*start + range.len()].copy_from_slice(&bytes[range.clone()]);
+        })
     }
 }
 
@@ -693,6 +772,20 @@ fn attach(
     }
     let store: Box<dyn Store> = match root.shape.layout {
         Layout::Fixed => Box::new(Fixed::open(file, root_cipher, cipher, roots, writable)?),
+        Layout::Oblivious { .. } if cover.resident => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the oblivious layout hides reads without holding all in memory",
+            ));
+        }
+        Layout::Oblivious { .. } => Box::new(Oblivious::open(
+            file,
+            root_cipher,
+            cipher,
+            roots,
+            writable,
+            progress,
+        )?),
         Layout::WriteOblivious { .. } => {
             let resident = cover.resident;
             Box::new(Rolling::open(
@@ -708,7 +801,7 @@ fn attach(
     };
     let fs = Fs::decode(root.shape, |page| {
         let mut data = Data::zeroed();
-        store.read(page, 1, &mut |_, bytes| data.0.copy_from_slice(bytes))?;
+        store.read(&[Some(page)], &mut |_, bytes| data.0.copy_from_slice(bytes))?;
         progress();
         Ok(data)
     })?;
@@ -764,6 +857,7 @@ impl ContainerBacking {
             _lock: lock,
         });
         let pacer = pace.map(|pace| {
+            shared.store.begin_pace();
             let (shared, beat) = (shared.clone(), pace.beat.clone());
             Pacer::start(beat, move || shared.keep_pace(&pace))
         });
@@ -845,6 +939,9 @@ impl ContainerBacking {
             Layout::Fixed => Box::new(Fixed::create(file, root_cipher, cipher, root)?),
             Layout::WriteOblivious { .. } => {
                 Box::new(Rolling::create(file, root_cipher, cipher, root)?)
+            }
+            Layout::Oblivious { .. } => {
+                Box::new(Oblivious::create(file, root_cipher, cipher, root)?)
             }
         };
         // The first commit writes every table.
@@ -1063,6 +1160,10 @@ impl Backing for ContainerBacking {
             }
             pacer.stop();
         }
+        if !self.shared.read_only {
+            let _turn = self.shared.turn.lock();
+            self.shared.settle()?;
+        }
         self.shared.disk.release_writer()
     }
 
@@ -1136,3 +1237,6 @@ impl Backing for ContainerBacking {
         Ok(Some(self.shared.state.lock().fs.free_bytes()))
     }
 }
+
+#[cfg(test)]
+mod tests;

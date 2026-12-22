@@ -1736,19 +1736,19 @@ page contents.
   ciphertext of a 36-byte header and 4032 bytes of data, and the 16-byte tag.
   Associated data is ASCII `maki-container-v1` followed by the page's number
   in the file as a little-endian u64. The header holds an identifier (u64),
-  the sealing commit, in layout 2 the batch (u64), the kind (u32: 1 data,
-  2 descriptor, in layout 2 also 3 dummy and 4 lost) and 16 bytes that are
-  zero in layout 1 and the origin in layout 2. All integers are
-  little-endian.
+  the sealing commit, in layout 2 the batch and in layout 3 the step (u64),
+  the kind (u32: 1 data, 2 descriptor, in layouts 2 and 3 also 3 dummy, in
+  layout 2 also 4 lost) and 16 bytes that are zero in layout 1 and the origin
+  in the others. All integers are little-endian.
 - **Root.** The public bytes `MAKICTR1` followed by one frame of the same
   form over the rest of the page, under the root key: version (u32, 1),
   layout (u32), identity (16 bytes), pages of the file (u64), write buffer
   pages, inode pages, chunk pages and chunks (u32 each), commit number (u64),
   the identity (16 bytes) and page count (u32) of the commit's group, in
   layout 2 batches instead of pages and then the new pages of a batch (u32)
-  and the number of the last batch (u64), and zeros. An opener MUST refuse
-  a non-zero byte that its layout does not define. The root of commit `n` is stored in pages `n mod 2` and
-  `pages - 2 + n mod 2`.
+  and the number of the last batch (u64), in layout 3 as described there, and
+  zeros. An opener MUST refuse a non-zero byte that its layout does not define.
+  The root of commit `n` is stored in pages `n mod 2` and `pages - 2 + n mod 2`.
 - **Files.** The first logical pages hold a table of 128-byte file records,
   31 to a page, and one of 16-byte chunk records, 252 to a page. A chunk is
   64 logical pages of one file; its record names the file, its index in the
@@ -1794,6 +1794,7 @@ page contents.
   place is `(b mod B) * 2a + i` for page `i` after the descriptor of batch
   `b`, and `2^32 - 1` stands for none. The places are those of the last
   commit, with the moves of the earlier batches of the same commit applied.
+- **Layout 3, `oblivious`.** An ORAM, described [below](#layout-3-of-a-container).
 
 A page that does not authenticate, or is not the one its place should hold, is
 damage. A read of an inner file reports it as missing bytes, never as content
@@ -1889,6 +1890,156 @@ from the descriptors of an earlier turn, and refuse the container when one of
 those new pages is damaged too. A page whose batch is not the last one
 written to its extent is damage. A writable open MUST write the batches of an
 adopted commit again and sync them before it publishes their root.
+
+### Layout 3 of a container
+
+The contract of this layout is that places say nothing: which places are read
+and written, in which order and in which sizes, MUST follow from public
+numbers and from random numbers that are independent of the data, of what is
+read or written and of each other. Public are the shape, the number of the
+last step, how many logical pages each read of an inner file touches, how many
+each write changes, and how many changed pages a commit has. Exceptions are
+named as such below.
+
+- **Shape.** `a` is 8, 16, 32 or 64. `N` is the number of logical pages, `G`
+  that of the largest commit (the write buffer and every table page) and
+  `L = N + G`. There are `t = ceil(2a / 3)` binary trees of `h` levels each,
+  `h >= 1` being the smallest number with `L <= 12 * t * 2^(h-1)`, and
+  `E = t * 2^(h-1)` leaves: leaf `e` is leaf `e mod 2^(h-1)` of tree
+  `floor(e / 2^(h-1))`. A bucket has 4 pages, one of the lowest level
+  `ceil(1699 * L / (1000 * E))`. The stash has `S = 60 + t` pages. A
+  descriptor repeats 374 entries of the map, so `R = ceil(N / 374)` of them
+  repeat all of it, and `D = R + ceil(G / a) + 9` are kept.
+- **Places.** After the two leading root pages come the first copies of `D`
+  descriptors, two stashes, and for each depth `d` from 0 to `h - 1` a run of
+  `2^d + 1` slots, each with one bucket of depth `d` of every tree in order;
+  then the second copies of the descriptors. A remainder before the two last
+  root pages stays unused.
+- **Step.** Steps are numbered from 1 on. Step `s` replaces, in every tree,
+  the buckets on the path to the leaf whose number is `s mod 2^(h-1)` with its
+  `h - 1` bits in the opposite order. It writes those of depth `d` as one write
+  to slot `s mod (2^d + 1)` of that depth, the stash to half `s mod 2` and both
+  copies of its descriptor to place `s mod D`. The slots that it writes to hold
+  only what the step before it replaced. The bucket that step `s` replaces at
+  depth `d` was written by step `s - 2^d`; if that is below 1, it is empty.
+- **Origin.** 8 random bytes chosen for each attempt at a step, the version
+  (u32) of a page of kind 1 or zero, and four zero bytes. Every page of a step
+  has the step as its number. A descriptor has the step as its identifier, a
+  dummy `2^64 - 1` and data of zeros.
+- **Map.** For each logical page its leaf and the version of its present copy,
+  both u32; `2^32 - 1` and 0 for one that was never written. The version of a
+  copy is twice the number of the step that took it up, modulo `2^32`, and one
+  more if it was new content. The present copy of a page MUST be in the stash
+  or in a bucket on the path to its leaf. A copy whose version the map does
+  not have is nobody's: it MUST be ignored, and MUST NOT be written again.
+- **Descriptor.** Kind 2. Bit 0 of the first byte says that the step begins a
+  commit, bit 1 that it completes one. Bytes 4 to 7 hold the number of pages
+  that the step took up, at most `2a`. From byte 8 on comes a pair of u32 for
+  each of them: the logical page, and its new leaf, plus `2^31` if it is new
+  content. From byte 1032 on come the map's entries for the logical pages
+  from `(s mod R) * 374` on, at most 374, as of the end of the step. All else
+  is zero, and an opener MUST refuse anything else.
+- **Root.** Its commit number, and the number of the last batch, are the number
+  of the last step. The first 8 bytes of the group's identity are the random
+  ones of that step, the other 8 zero, and its count is 1; before the first
+  step all of these are zero. Then come `a` (u32) and the number of the last
+  step (u64).
+
+To read a logical page, all buckets on the path to its leaf, as of the last
+step, MUST be read, whole and from the root down, and every page there opened,
+wherever the page is found. If the page is in memory, was never written, or is
+read for nobody, a path to a leaf drawn at random MUST be read instead. The
+page MUST then stay in memory until a step has given it another leaf, so
+that no path is read twice for the same page. All pages of one read are read
+for at once, as many as fit before the next step, in the order in which the
+read has them: which paths come together, or are announced to the disk
+together, MUST NOT tell where the pages are.
+
+Without a pace, one path MUST be read for every page that a write changes, and
+for every page that a discard or a truncation covers in part, unless one was
+read for such a change of the page since the last commit, whether the page
+exists or not: the page's own path if a part of it stays and has to come from
+the disk, one at random otherwise. A page that is discarded as a whole is only
+let go, whether it exists or not: none is read, and its next change counts as
+the first again. At a steady pace, only what has to come from the disk is read
+for, as below.
+
+A step MUST take up every page that was read since the last one, and MAY take
+up to `a` changed pages of the commit under way if no more than `a` paths were
+read since then. A page whose present copy has the version that the step would
+give it, as versions start over after `2^31` steps, MUST wait for the next
+step. Each of the others gets a leaf drawn uniformly at random with a
+cryptographic generator, anew for each attempt. The step then puts each
+present or pending page of the buckets that it replaces, of the stash and of
+those that it takes up, into the deepest of its own buckets that is on the
+path to the page's leaf and has room, and what is left into the stash. It
+MUST fail if the stash has no room; the sizes above make that less likely than
+`2^-80` for each step. All its places are written, unused ones as dummies. No
+more than `2a` paths, and `a` while a commit is under way, may be read between
+two steps; the next read makes one first, or more until there is room.
+
+A step MUST (1) write its places in the order above and sync, (2) write both
+copies of its root and sync, and only then (3) let another step write. After a
+failure in (1) the step is made anew; after one in (2) its root MUST be
+published before anything else is written. A commit has as many steps as it
+needs for its changed pages, at least one. Its new content is *pending*, beside
+the present one, until the step that completes it, which makes all of it
+present at once. So the volume's files are those of the last completed commit
+after any step, and a commit that is not completed leaves nothing. A sync
+returns only after (2) of the step that completes its commit.
+
+At a steady pace, each beat has `k` steps, each followed by exactly `a` paths,
+one after the other, and by the buckets that the next step replaces. Nothing
+else reads or writes the disk. Each path is for the read that has waited
+longest when its turn comes, or at random if none waits: who waits MUST NOT
+change when it begins. A read therefore waits for the next path that is free,
+and one of more than `k * a` pages for several beats. A sync returns before the
+paths that follow its last step. A read that waits when a step fails MUST fail
+with it. Without a pace, a step is made when a commit or a read needs one, and
+the last paths before a detach are followed by one more step.
+
+What this leaves an observer who sees every access: how many pages each read,
+each write and each commit has, and when, unless there is a pace; that the
+container is attached; how long the machine takes from one access to the next;
+and after an error of the disk, damage or the end of the process without a
+detach, that a path is read again, and so that a page is. Without a pace, a
+read whose pages are written in the meantime, or discarded if they exist, MUST
+be made again as a whole, wherever its pages are, and a write of a part of
+such a page reads one more path. A change of any other page MUST NOT have that
+effect, except by chance: it would tell that the two are close to each other.
+Without a pace, the number of accesses also follows from what the volume
+format and the tables of the container have to record, and that depends on
+whether space was in use before: writing to it for the first time changes more
+pages than writing to it again, and discarding it more than discarding space
+that never was in use. An opener that writes nothing reads each page from its
+place every time.
+
+An opener selects the newest root as in the other layouts, and a writable one
+writes its copies again; what the step before it wrote was synced before it
+was. If the other generation's root is unreadable, the next step may be on
+disk: if every place that it writes holds a page of it with the same random
+bytes, it is adopted, written again and synced, and its root published. If one
+of those places holds a page of an earlier step, no root ever named it, and
+the step is nobody's. Otherwise the container MUST be refused as damaged. A
+writable open that adopts none MUST publish the root of the step before the
+last one again before its own first step. The map is rebuilt from the last `D - 1` descriptors, applying each
+one's pages and then its part of the map, and pending pages when a commit
+completes. The container MUST be refused if both copies of one of them are
+damaged.
+
+A damaged page of a bucket or the stash costs the page that was in it alone.
+Content of the commit under way is still in memory, and the step that finds it
+gone MUST write it again. A table page is asked for again from memory: the
+commit under way, and the detach if there is none, MUST NOT succeed before a
+commit has written it. Anything else is lost and reads as an error until it is
+written again. A page MUST be read again, from
+the disk and not from a cache, before it counts as damaged, and it counts so
+only if the disk then reads the descriptor of the last step.
+
+Pages of an attempt at a step that failed have the same number as those of the
+attempt that succeeded, and the same goes for batches of layout 2. A disk that
+gives back such a page in place of the one that it has synced since is not
+found out. That is a rollback of the page, by one attempt.
 
 ## Directory layout
 

@@ -7,8 +7,9 @@ use std::io;
 use std::sync::Arc;
 
 use maki_backing::Backing;
-use maki_container::{ContainerBacking, Layout, Need, Shape, CONTAINER, DATA};
+use maki_container::{Beat, ContainerBacking, Cover, Layout, Need, Pace, Shape, CONTAINER, DATA};
 use maki_test_support::{CrashableBacking, FakeContainerKeys};
+use parking_lot::{Condvar, Mutex};
 
 pub const KEYS: FakeContainerKeys = FakeContainerKeys(7);
 pub const ID: [u8; 16] = [9; 16];
@@ -27,6 +28,11 @@ macro_rules! for_each_layout {
         mod write_oblivious {
             $(#[test] $(#[$attribute])* fn $name() {
                 super::$name(maki_container::Layout::WriteOblivious { batch_pages: 8 });
+            })*
+        }
+        mod oblivious {
+            $(#[test] $(#[$attribute])* fn $name() {
+                super::$name(maki_container::Layout::Oblivious { batch_pages: 8 });
             })*
         }
     };
@@ -69,4 +75,92 @@ pub fn machine(image: &[u8]) -> CrashableBacking {
 /// The machine's disk as a process started now sees it.
 pub fn process(machine: &CrashableBacking) -> Arc<dyn Backing> {
     machine.process()
+}
+
+/// Beats when the test says so.
+#[derive(Default)]
+pub struct Hand {
+    state: Mutex<HandState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HandState {
+    given: u64,
+    taken: u64,
+    /// The container waits for another beat.
+    waits: bool,
+    stopped: bool,
+}
+
+impl Hand {
+    /// Let the container write `beats` times, and wait until it has.
+    pub fn beat(&self, beats: u64) {
+        let mut state = self.state.lock();
+        state.given += beats;
+        self.changed.notify_all();
+        self.changed.wait_while(&mut state, |state| {
+            let done = state.waits && state.taken == state.given;
+            !(state.stopped || done)
+        });
+    }
+
+    /// Beats for as long as `work` runs.
+    pub fn during<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            let work = scope.spawn(work);
+            while !work.is_finished() {
+                self.beat(1);
+            }
+            work.join().unwrap()
+        })
+    }
+
+    fn wait(&self, take: bool) -> bool {
+        let mut state = self.state.lock();
+        state.waits = state.taken == state.given;
+        self.changed.notify_all();
+        self.changed.wait_while(&mut state, |state| {
+            !state.stopped && state.taken == state.given
+        });
+        state.waits = false;
+        if take && !state.stopped {
+            state.taken += 1;
+        }
+        !state.stopped
+    }
+}
+
+impl Beat for Hand {
+    fn prepare(&self) -> bool {
+        self.wait(false)
+    }
+
+    fn due(&self) -> bool {
+        self.wait(true)
+    }
+
+    fn stop(&self) {
+        self.state.lock().stopped = true;
+        self.changed.notify_all();
+    }
+}
+
+pub fn paced(hand: &Arc<Hand>, batches: u32, resident: bool) -> Cover {
+    paced_by(hand.clone(), batches, resident)
+}
+
+pub fn paced_by(beat: Arc<dyn Beat>, batches: u32, resident: bool) -> Cover {
+    Cover {
+        resident,
+        pace: Some(Pace {
+            batches,
+            beat,
+            wrote: Arc::new(|| {}),
+        }),
+    }
+}
+
+pub fn attach(disk: &Arc<dyn Backing>, cover: &Cover) -> io::Result<ContainerBacking> {
+    ContainerBacking::open_with(disk, &KEYS, cover, &|| {})
 }
