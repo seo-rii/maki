@@ -1653,8 +1653,11 @@ when `backing.metadata_key` is present. The setting is fixed at creation
 and mutually exclusive with a rollback-protected backing. An opener MUST
 refuse mixed ordinary and sealed superblocks, missing credentials and an
 unknown outer version. There is no fallback to ordinary decoding or in-place
-conversion. The layouts below describe ordinary or inner records, subject to
-the following physical encoding rules.
+conversion. A change in the fixed size of a sealed superblock or durable
+proof MUST introduce a new outer version. A reader has to authenticate
+the whole frame to see its inner version, so a length change under the
+same marker could be mistaken for a torn copy. The layouts below describe
+ordinary or inner records, subject to the following physical encoding rules.
 
 - Use HKDF-SHA256 with the nonzero 32- or 64-byte local secret as input
   key material, ASCII salt `maki-metadata-v1` and a 32-byte output. For

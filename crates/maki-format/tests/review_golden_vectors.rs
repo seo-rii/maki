@@ -431,7 +431,7 @@ fn superblock_envelope_v2_and_v3_golden_vectors_frozen() {
 #[test]
 fn sealed_superblock_v1_golden_vector() {
     use maki_backing::{Backing, MemBacking, MetadataCipher, METADATA_OVERHEAD};
-    use maki_format::layout::{SUPERBLOCK_A, SUPERBLOCK_NEXT};
+    use maki_format::layout::{SUPERBLOCK_A, SUPERBLOCK_B, SUPERBLOCK_NEXT};
     use maki_format::sealed::{has_sealed_superblock, SealedBacking};
     use std::sync::Arc;
 
@@ -476,7 +476,24 @@ fn sealed_superblock_v1_golden_vector() {
     assert_eq!(&frame[..8], b"MAKIMET1");
     assert_eq!(crc32fast::hash(&frame), frozen);
     assert!(has_sealed_superblock(disk.as_ref()).unwrap());
-    assert_eq!(SealedBacking::read_superblock(disk, cipher).unwrap(), model);
+    assert_eq!(
+        SealedBacking::read_superblock(disk.clone(), cipher).unwrap(),
+        model
+    );
+
+    // A current copy must never authorize repairing an ordinary or
+    // newer-format peer before the opener has identified both sides.
+    let peer = disk.open(SUPERBLOCK_B, true).unwrap();
+    peer.write_at(0, &bytes).unwrap();
+    assert_eq!(
+        has_sealed_superblock(disk.as_ref()).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    peer.write_at(0, b"MAKIMET2").unwrap();
+    assert_eq!(
+        has_sealed_superblock(disk.as_ref()).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
 }
 
 // ---------- slot header ----------
