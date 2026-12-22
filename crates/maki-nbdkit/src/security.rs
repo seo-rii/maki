@@ -656,6 +656,38 @@ fn apply_process(
     })
 }
 
+/// How many more bytes this process can lock; `None` without a limit.
+#[cfg(target_os = "linux")]
+pub(crate) fn room_to_lock() -> Option<u64> {
+    let limit = memory::linux::memlock_limit()
+        .ok()
+        .filter(|l| *l != u64::MAX)?;
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    room_below(limit, &status)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn room_to_lock() -> Option<u64> {
+    None
+}
+
+/// What a process with this `/proc/self/status` can lock below `limit`,
+/// which does not bind one with `CAP_IPC_LOCK`.
+#[cfg(target_os = "linux")]
+fn room_below(limit: u64, status: &str) -> Option<u64> {
+    const CAP_IPC_LOCK: u32 = 14;
+    let field = |name: &str| {
+        let mut lines = status.lines();
+        lines.find_map(|line| Some(line.strip_prefix(name)?.trim()))
+    };
+    let capabilities = field("CapEff:").and_then(|set| u64::from_str_radix(set, 16).ok());
+    if capabilities.is_some_and(|set| set >> CAP_IPC_LOCK & 1 == 1) {
+        return None;
+    }
+    let locked = field("VmLck:").and_then(|size| size.strip_suffix("kB")?.trim().parse().ok());
+    Some(limit.saturating_sub(locked.unwrap_or(0) * 1024))
+}
+
 /// Recovery can consume substantial memory. Refuse readiness if the measured
 /// policy no longer leaves its required operating headroom.
 pub fn recheck_memory_budget(config: &VolumeConfig) -> Result<(), DaemonError> {
@@ -693,6 +725,25 @@ mod tests {
             unsafe_swaps("", |_| SwapSafety::Unsafe).is_err(),
             "an empty file is not the /proc/swaps format"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_locked_already_and_a_capability_count_for_the_limit() {
+        let status = |capabilities: &str| {
+            format!("Name:\tnbdkit\nVmLck:\t    2048 kB\nCapEff:\t{capabilities}\n")
+        };
+        assert_eq!(
+            room_below(3 << 20, &status("0000000000000000")),
+            Some(1 << 20)
+        );
+        assert_eq!(
+            room_below(3 << 20, &status("000001ffffffbfff")),
+            Some(1 << 20)
+        );
+        assert_eq!(room_below(1 << 20, &status("0000000000000000")), Some(0));
+        assert_eq!(room_below(3 << 20, &status("0000000000004000")), None);
+        assert_eq!(room_below(3 << 20, ""), Some(3 << 20));
     }
 
     /// The policy refuses by the unsafe names and words its posture by

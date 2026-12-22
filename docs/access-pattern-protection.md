@@ -167,7 +167,11 @@ much. For a container larger than memory, there is no setting that hides reads.
 
 Do not let the daemon swap: pages read back from a swap device show which ones
 were needed. Turn swap off, or set
-[`security.memory_lock_mode = "all"`](configuration.md#security-settings).
+[`security.memory_lock_mode = "all"`](configuration.md#security-settings). The
+packaged service may lock 512 MiB. For a larger `container memory bound`, raise
+its `LimitMEMLOCK` in a drop-in to that bound plus the daemon's address space
+without it, which can be more than 2 GiB (`VmLck` in `/proc/PID/status`). An
+attach whose limit leaves less than the bound is refused.
 
 ### What still shows
 

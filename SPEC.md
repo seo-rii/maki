@@ -882,10 +882,10 @@ notifying a service manager. Completed recovery work and every request of the
 endpoint probes and cross-endpoint checks at attach (§34) that ends, whatever
 its answer, extend the start timeout (`EXTEND_TIMEOUT_USEC`), at most once
 every 30 seconds; nothing else does. A volume in a container that is written
-at a steady pace may have minutes of writing left when its daemon stops: the
-beginning of its shutdown and every commit that carries something extend the
-stop timeout in the same way. The startup timeout needs qualification
-for the deployment's recovery size and provider latency.
+at a steady pace may have minutes of writing left when its daemon stops:
+every commit that carries something extends the stop timeout in the same way.
+The startup timeout needs qualification for the deployment's recovery size and
+provider latency.
 
 Initial data-plane readiness is separate from the helper's verified XFS mount,
 the fresh `maki-attach verify` workload gate, and database recovery. It does not

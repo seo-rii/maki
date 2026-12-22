@@ -12,7 +12,7 @@ use maki_container::{
 use maki_crypto::SecretBuffer;
 use maki_crypto_local::container::LocalContainerKeys;
 use maki_format::config::{
-    ConfigError, ContainerLayout, ContainerReads, ContainerSection, VolumeConfig,
+    ConfigError, ContainerLayout, ContainerReads, ContainerSection, MemoryLockMode, VolumeConfig,
 };
 use maki_format::superblock::{MetadataEnvelope, Superblock};
 
@@ -124,6 +124,27 @@ fn cover(section: &ContainerSection, wrote: &Arc<WorkProgress>) -> Cover {
     }
 }
 
+/// Refuse a container whose memory this process, which locks all of it,
+/// could not lock (`room` bytes are left): the allocation past the limit
+/// fails while the container is read, and ends the daemon without a word.
+fn check_room(section: &ContainerSection, shape: &Shape, room: u64) -> Result<(), DaemonError> {
+    let resident = section.reads == ContainerReads::Resident;
+    let bound = shape.memory_bound(resident, section.batches_per_interval());
+    if bound > room {
+        return Err(DaemonError::Refused(format!(
+            "security.memory_lock_mode = \"all\": the volume's container takes up to {bound} \
+             bytes of memory, and RLIMIT_MEMLOCK leaves {room} bytes to lock; raise the \
+             service's LimitMEMLOCK{}",
+            if resident {
+                ", or do not set backing.container.reads = \"resident\""
+            } else {
+                ""
+            },
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a configuration that does not describe the container it opened.
 fn check_configured(
     config: &VolumeConfig,
@@ -231,6 +252,13 @@ pub(crate) fn open(
     } else {
         match attach {
             Some(progress) => {
+                let all = config.security.lock_mode()? == MemoryLockMode::All;
+                if let Some(room) = crate::security::room_to_lock().filter(|_| all) {
+                    if maki_container::is_container(&*disk)? {
+                        let shape = maki_container::stored_shape(&*disk, &keys)?;
+                        check_room(section, &shape, room)?;
+                    }
+                }
                 ContainerBacking::open_with(&disk, &keys, &cover(section, progress), &**progress)?
             }
             None => ContainerBacking::open(&disk, &keys)?,

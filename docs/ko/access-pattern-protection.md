@@ -155,7 +155,10 @@ FLUSH나 FUA 쓰기는 커밋 세 번이므로 주기 세 번 정도가 걸리�
 
 데몬의 메모리가 스왑되지 않게 하세요. 스왑 장치에서 다시 읽은 페이지를 보면 어떤
 페이지가 필요했는지 드러납니다. 스왑을 끄거나 `security.memory_lock_mode = "all"`을
-설정하면 됩니다.
+설정하면 됩니다. 패키지의 서비스가 잠글 수 있는 메모리는 512MiB입니다. `container memory
+bound`가 그보다 크면 drop-in에서 `LimitMEMLOCK`을 올리세요. 그 값에 컨테이너를 뺀 데몬의
+주소 공간 크기를 더해야 하며, 이것만 2GiB가 넘을 수 있습니다(`/proc/PID/status`의
+`VmLck`). 남은 한도가 `container memory bound`보다 작으면 연결을 거절합니다.
 
 ### 그래도 드러나는 것
 

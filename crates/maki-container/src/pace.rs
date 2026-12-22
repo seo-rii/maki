@@ -50,7 +50,8 @@ pub trait Beat: Send + Sync {
     fn stop(&self);
 }
 
-/// A beat at every multiple of an interval after the attach. Work that is
+/// A beat at every multiple of an interval after the first wait for one,
+/// which comes when the container is attached. Work that is
 /// late for one waits for the next: a write between two would show how long
 /// the work took.
 pub struct Interval {
@@ -60,7 +61,9 @@ pub struct Interval {
 }
 
 struct Schedule {
-    next: Instant,
+    /// `None` until somebody waits: what an attach reads before that is no
+    /// missed beat.
+    next: Option<Instant>,
     /// Somebody gets ready for `next`.
     prepared: bool,
     stopped: bool,
@@ -73,7 +76,7 @@ impl Interval {
         Self {
             interval,
             schedule: Mutex::new(Schedule {
-                next: Instant::now() + interval,
+                next: None,
                 prepared: false,
                 stopped: false,
                 missed: 0,
@@ -82,12 +85,20 @@ impl Interval {
         }
     }
 
+    /// The next beat is somebody's: the one after it is next.
+    fn take(&self, schedule: &mut Schedule) {
+        schedule.next = schedule.next.map(|next| next + self.interval);
+    }
+
     /// Wait until `lead` before the next beat that is not over.
     fn wait(&self, lead: Duration) -> Option<parking_lot::MutexGuard<'_, Schedule>> {
         let mut schedule = self.schedule.lock();
-        let missed = beats_over(schedule.next, Instant::now(), self.interval);
+        let now = Instant::now();
+        let mut next = schedule.next.unwrap_or(now + self.interval);
+        let missed = beats_over(next, now, self.interval);
+        next += self.interval * missed;
+        schedule.next = Some(next);
         if missed != 0 {
-            schedule.next += self.interval * missed;
             let before = schedule.missed;
             schedule.missed += u64::from(missed);
             // Seldom enough to be read: whenever their number has doubled.
@@ -101,7 +112,7 @@ impl Interval {
             }
         }
         while !schedule.stopped {
-            let until = schedule.next.checked_sub(lead);
+            let until = next.checked_sub(lead);
             if until.is_none_or(|until| until <= Instant::now()) {
                 return Some(schedule);
             }
@@ -128,7 +139,7 @@ impl Beat for Interval {
         {
             let mut schedule = self.schedule.lock();
             if std::mem::take(&mut schedule.prepared) {
-                schedule.next += self.interval;
+                self.take(&mut schedule);
             }
         }
         let Some(mut schedule) = self.wait(self.interval / 4) else {
@@ -142,7 +153,7 @@ impl Beat for Interval {
         let Some(mut schedule) = self.wait(Duration::ZERO) else {
             return false;
         };
-        schedule.next += self.interval;
+        self.take(&mut schedule);
         schedule.prepared = false;
         true
     }
@@ -214,42 +225,66 @@ mod tests {
     /// What is late waits for the next beat of the same schedule.
     #[test]
     fn a_missed_beat_is_left_out() {
-        let interval = Duration::from_secs(3600);
+        // Not hours: some clocks begin when the machine does.
+        let interval = Duration::from_secs(60);
         let beat = Interval::new(interval);
-        let first = beat.schedule.lock().next;
-        beat.schedule.lock().next = first - 3 * interval;
-        // An hour's quarter before the next beat has not come, so end it.
+        // The time before the next beat has not come, so end the wait.
         beat.stop();
+        assert!(!beat.prepare());
+        let first = beat.schedule.lock().next.unwrap();
+        beat.schedule.lock().next = Some(first - 3 * interval);
         assert!(!beat.prepare());
         let schedule = beat.schedule.lock();
         assert_eq!(schedule.missed, 3);
-        assert_eq!(schedule.next, first);
+        assert_eq!(schedule.next, Some(first));
+    }
+
+    /// An attach can take minutes between making the schedule and following
+    /// it, and says so by itself.
+    #[test]
+    fn the_first_beat_is_an_interval_after_the_first_wait() {
+        let beat = Interval::new(MS);
+        assert_eq!(beat.schedule.lock().next, None);
+        let before = Instant::now();
+        assert!(beat.wait(MS).is_some());
+        let schedule = beat.schedule.lock();
+        assert_eq!(schedule.missed, 0);
+        assert!(schedule.next.unwrap() >= before + MS);
+    }
+
+    /// A schedule that somebody has waited for, and its next beat.
+    fn begun() -> (Interval, Instant) {
+        let beat = Interval::new(MS);
+        drop(beat.wait(MS));
+        let mut schedule = beat.schedule.lock();
+        schedule.missed = 0;
+        let first = schedule.next.unwrap();
+        drop(schedule);
+        (beat, first)
     }
 
     #[test]
     fn each_beat_is_taken_once() {
-        let beat = Interval::new(MS);
-        let first = beat.schedule.lock().next;
+        let (beat, first) = begun();
         for _ in 0..3 {
             assert!(beat.prepare() && beat.due());
         }
         let schedule = beat.schedule.lock();
         let beats = 3 + schedule.missed as u32;
-        assert_eq!(schedule.next, first + beats * MS);
+        assert_eq!(schedule.next, Some(first + beats * MS));
     }
 
     /// What fails before its beat has a beat all the same.
     #[test]
     fn a_beat_that_nobody_took_is_left_out() {
-        let beat = Interval::new(MS);
-        let first = beat.schedule.lock().next;
+        let (beat, first) = begun();
         for _ in 0..3 {
             assert!(beat.prepare());
         }
         assert!(beat.due());
         let schedule = beat.schedule.lock();
         let beats = 3 + schedule.missed as u32;
-        assert_eq!(schedule.next, first + beats * MS);
+        assert_eq!(schedule.next, Some(first + beats * MS));
     }
 
     #[test]

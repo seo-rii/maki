@@ -943,10 +943,10 @@ service notifications.
 
 A volume in a container that is written
 [at a steady pace](access-pattern-protection.md#write-at-a-steady-pace) also
-extends its stop. Its last checkpoint can take minutes, so the beginning of
-the daemon's shutdown and every commit that carries something send the same
-extension, with `STATUS=Writing volume data` and under the same 30-second
-limit. If one cannot be sent, "stop progress notification failed" is logged;
+extends its stop. Its last checkpoint can take minutes, so every commit that
+carries something sends the same extension while the daemon stops, with
+`STATUS=Writing volume data` and under the same 30-second limit. No other stop
+is extended. If one cannot be sent, "stop progress notification failed" is logged;
 systemd then kills the daemon at its deadline, and the next start recovers
 what was not checkpointed from the journal. Raise `WAIT_SECONDS` in the
 [stop procedure](#privileged-helper) for such a volume.

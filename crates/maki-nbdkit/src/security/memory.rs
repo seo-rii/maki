@@ -38,7 +38,7 @@ pub fn verify(config: &VolumeConfig) -> Result<Option<MemoryBudgetPosture>, Daem
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(super) mod linux {
     use super::*;
     use maki_format::config::MemoryBudgetSection;
     use sha2::{Digest, Sha256};
@@ -341,7 +341,7 @@ mod linux {
         }
     }
 
-    pub(super) fn memlock_limit() -> Result<u64, String> {
+    pub(in crate::security) fn memlock_limit() -> Result<u64, String> {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,

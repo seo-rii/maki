@@ -87,8 +87,8 @@ enum Phase {
 
 struct Extensions {
     phase: Phase,
-    /// The time of the last one sent.
-    last: Duration,
+    /// No other is sent before.
+    next: Duration,
     /// The failure of the one that failed: its error kind and what it met,
     /// when.
     failure: Option<(io::ErrorKind, String)>,
@@ -107,7 +107,7 @@ impl WorkNotifier {
             started: Instant::now(),
             state: Mutex::new(Extensions {
                 phase: Phase::Starting,
-                last: Duration::ZERO,
+                next: PROGRESS_INTERVAL,
                 failure: None,
             }),
         }
@@ -134,21 +134,14 @@ impl WorkNotifier {
         }
     }
 
-    /// The daemon begins to stop. Work reported from now on extends that.
+    /// The daemon begins to stop. Work reported from now on extends that,
+    /// the first at once: the requests that the stop waited for until now
+    /// took a part of its time.
     pub(super) fn stopping(&self) {
-        self.stopping_at(self.started.elapsed());
-    }
-
-    fn stopping_at(&self, elapsed: Duration) {
-        {
-            let mut state = self.state.lock();
-            state.phase = Phase::Stopping;
-            state.failure = None;
-            // The requests that the stop waited for until now took a part of
-            // its time.
-            state.last = elapsed.saturating_sub(PROGRESS_INTERVAL);
-        }
-        self.extend_at(elapsed, STOPPING_NOTIFICATION);
+        let mut state = self.state.lock();
+        state.phase = Phase::Stopping;
+        state.failure = None;
+        state.next = Duration::ZERO;
     }
 
     fn probing_at(&self, elapsed: Duration) {
@@ -160,11 +153,11 @@ impl WorkNotifier {
             return;
         }
         let mut state = self.state.lock();
-        if state.failure.is_some() || elapsed.saturating_sub(state.last) < PROGRESS_INTERVAL {
+        if state.failure.is_some() || elapsed < state.next {
             return;
         }
         match notify(self.destination.as_deref(), message) {
-            Ok(()) => state.last = elapsed,
+            Ok(()) => state.next = elapsed + PROGRESS_INTERVAL,
             Err(error) => {
                 let (failure, consequence) = match state.phase {
                     Phase::Stopping => (
@@ -509,7 +502,8 @@ mod tests {
 
     /// What a paced container writes while the volume is in use is nobody's
     /// business. While the daemon stops it extends that, at the same rate,
-    /// from the beginning on.
+    /// from the first commit on. A stop without such work has the time that
+    /// the unit gives it.
     #[test]
     fn work_extends_a_stop_and_not_the_time_between() {
         let dir = crate::short_dir::tempdir().unwrap();
@@ -527,21 +521,22 @@ mod tests {
         notifier.progress_at(Duration::from_secs(1000));
         assert_eq!(received(), None);
         let stopping = Some(STOPPING_NOTIFICATION.to_vec());
-        notifier.stopping_at(Duration::from_secs(1010));
-        assert_eq!(received(), stopping);
-        for (elapsed, sent) in [(1039, false), (1040, true), (1041, false), (1300, true)] {
+        notifier.stopping();
+        assert_eq!(received(), None);
+        for (elapsed, sent) in [(1010, true), (1039, false), (1040, true), (1300, true)] {
             notifier.progress_at(Duration::from_secs(elapsed));
             let expected = stopping.clone().filter(|_| sent);
             assert_eq!(received(), expected, "{elapsed}");
         }
         // Soon after the start, too.
         let notifier = WorkNotifier::new(Some(path.into_os_string()));
-        notifier.stopping_at(Duration::from_secs(3));
-        assert_eq!(received(), None);
-        notifier.progress_at(PROGRESS_INTERVAL);
+        notifier.stopping();
+        notifier.progress_at(Duration::from_secs(3));
         assert_eq!(received(), stopping);
         // Nobody listens for a volume that systemd did not start.
-        WorkNotifier::new(None).stopping_at(Duration::from_secs(60));
+        let notifier = WorkNotifier::new(None);
+        notifier.stopping();
+        notifier.progress_at(Duration::from_secs(60));
     }
 
     #[test]
