@@ -26,7 +26,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage:
-  maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]
+  maki volume setup <name> --size <size> [--backing-root <dir>] [--discard] [--container <layout>]
     as root: a new local-key volume in one step (key, configuration, backing
     directory, create); then `maki-attach provision --volume <name>`
   maki key generate <key-file> [--bytes 32|64]  create a local-provider key file; never replaces one
@@ -581,19 +581,22 @@ fn key_generate(path: &Path, options: &[&str]) -> ExitCode {
     }
 }
 
-/// `maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]`.
+/// `maki volume setup <name> --size <size> [--backing-root <dir>] [--discard]
+/// [--container <layout>]`.
 fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
     let Some(name) = name.to_str() else {
         return misuse("the volume name must be valid UTF-8".into());
     };
     let mut size = None;
     let mut backing_root = None;
+    let mut container = None;
     let mut discard = false;
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let slot = match *option {
             "--size" => &mut size,
             "--backing-root" => &mut backing_root,
+            "--container" => &mut container,
             "--discard" if !discard => {
                 discard = true;
                 continue;
@@ -626,9 +629,12 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
             size,
             backing_root,
             discard,
+            container,
         };
         // What cannot be a volume is misuse, whoever runs the command.
-        if let Err(error) = setup::volume_configuration(name, size, backing_root.unwrap_or("/")) {
+        if let Err(error) =
+            setup::volume_configuration(name, size, backing_root.unwrap_or("/"), container)
+        {
             return misuse(error);
         }
         let created =
@@ -663,7 +669,7 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
     }
     #[cfg(not(unix))]
     {
-        let _ = (name, size, backing_root, discard);
+        let _ = (name, size, backing_root, discard, container);
         diagnostic!("volume setup requires Linux");
         ExitCode::from(3)
     }
@@ -1342,6 +1348,22 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         sb.generation,
         envelope.metadata_envelope,
     );
+    let container = maki_nbdkit::daemon::container_shape(&cfg).map_err(|e| e.to_string())?;
+    if let (Some(shape), Some(section)) = (&container, &cfg.backing.container) {
+        text += &format!(
+            "metadata encryption: AES-256-GCM-SIV (container)\n\
+             container layout:          {}\n\
+             container file bytes:      {}\n\
+             container usable bytes:    {}\n\
+             container write buffer:    {}\n\
+             container memory bound:    {}\n",
+            section.layout.as_str(),
+            shape.total_bytes(),
+            shape.capacity_bytes(),
+            section.write_buffer_bytes.0,
+            shape.memory_bound(),
+        );
+    }
     let capacity = if backing.metadata_cipher().is_some() {
         text.push_str("metadata encryption: AES-256-GCM-SIV\n");
         sb.geometry.sealed_capacity_plan(envelope.metadata_envelope)

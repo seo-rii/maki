@@ -37,6 +37,7 @@ crypto credentials.
 | `maki-core` | Reads, writes, journaling, checkpointing, recovery, admission control, and metrics |
 | `maki-format` | Configuration schema and versioned on-disk metadata |
 | `maki-backing` | Escape-safe backing namespace and positional file I/O |
+| `maki-container` | A backing namespace inside one fixed-size encrypted file, committed atomically |
 | `maki-crypto` | Provider contract, validation, flow control, retry, circuit breaker, and failover |
 | `maki-crypto-*` | Local, HTTP, WebSocket, and gRPC provider implementations |
 | `maki-cache` | Versioned plaintext read cache |
@@ -46,6 +47,19 @@ crypto credentials.
 | `maki-witness` | Remote witness client and server, etcd quorum store, and frontend failover |
 | `maki-test-support` | Durability oracle, crash backing, fake provider, manual clock, and failpoints |
 | `maki-fuzz-harness` | Entry functions of the `fuzz/` targets and the generator of their committed seeds |
+
+## Containers
+
+A volume created with `[backing.container]` uses the same engine over another
+`Backing`: `maki-container` keeps the namespace of files that the format
+needs in one fixed-size file of `FileBacking`. Writes wait in a bounded
+buffer; a sync of any file commits all of them as one snapshot through a redo
+log. The engine sees a backing stronger than POSIX and needs no change: what
+it synced is there, and nothing it wrote later is there in part. The daemon
+sizes the container for the volume and its journal at their largest
+(`maki-nbdkit/src/container.rs`), so free-space admission is off inside one.
+[What it hides](access-pattern-protection.md) ·
+[on-disk format](../SPEC.md#container-v1).
 
 ## Backing namespace
 

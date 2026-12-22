@@ -1583,6 +1583,7 @@ ciphertext size contract
 device block size
 slot geometry
 volume maximum size
+container layout, size and write buffer
 ```
 
 Attaching an existing volume compares the configuration's value of each with
@@ -1695,6 +1696,80 @@ ordinary or inner records, subject to the following physical encoding rules.
 Sealing provides no freshness guarantee. Physical offsets, file lengths,
 sparse allocation and the timing of I/O remain observable. See the
 [storage threat model](docs/storage-threat-model.md).
+
+## Container v1
+
+A volume MAY instead be created inside a container: one file of a fixed size
+that holds the volume's whole namespace, in the directory layout below. The
+inner files are ordinary v2 or v3; metadata sealing is not applied inside,
+since every page of the container is encrypted. `backing.container` selects
+it and requires `backing.metadata_key`. It is fixed at creation and mutually
+exclusive with a rollback-protected backing. An opener MUST refuse a
+container without that section, that section without a container, a layout,
+size or write buffer other than the container's, and a volume whose journal
+or slots could outgrow the container. There is no in-place conversion in
+either direction.
+
+The backing root holds `container`, the empty lock file `container.lock`,
+and only while a creation runs `container.next`. A creation MUST refuse a
+root with any other entry (`lost+found` excepted), MUST write the whole file
+with cryptographically random bytes and create the volume in it under the
+staged name, and MUST sync it before renaming it. A staged file is never
+opened, only replaced.
+
+What an observer may learn is part of the contract. The file's size MUST be
+4, 5, 6 or 7 times a power of two bytes and at least 1 MiB, MUST NOT change,
+and MUST NOT depend on whether the volume supports discard. The file MUST be
+allocated in full, and no operation of the volume may release any of it. Every byte
+except the root pages' eight-byte markers MUST be ciphertext, a random nonce,
+an authentication tag or a random byte. A log or error message MUST NOT carry
+page contents.
+
+- **Keys.** HKDF-SHA256 with the 32- or 64-byte metadata key as input key
+  material, ASCII salt `maki-container-v1` and a 32-byte output. The root
+  key's info is ASCII `root`, the page key's ASCII `pages` followed by the
+  container's 16-byte identity, which is the volume's UUID.
+- **Page.** 4096 bytes: a fresh random 12-byte nonce, AES-256-GCM-SIV
+  ciphertext of a 36-byte header and 4032 bytes of data, and the 16-byte tag.
+  Associated data is ASCII `maki-container-v1` followed by the page's number
+  in the file as a little-endian u64. The header holds an identifier (u64),
+  the sealing commit (u64), the kind (u32: 1 data, 2 descriptor) and 16 zero
+  bytes. All integers are little-endian.
+- **Root.** The public bytes `MAKICTR1` followed by one frame of the same
+  form over the rest of the page, under the root key: version (u32, 1),
+  layout (u32), identity (16 bytes), pages of the file (u64), write buffer
+  pages, inode pages, chunk pages and chunks (u32 each), commit number (u64),
+  the identity (16 bytes) and page count (u32) of the commit's group, and
+  zeros. The root of commit `n` is stored in pages `n mod 2` and
+  `pages - 2 + n mod 2`.
+- **Files.** The first logical pages hold a table of 128-byte file records,
+  31 to a page, and one of 16-byte chunk records, 252 to a page. A chunk is
+  64 logical pages of one file; its record names the file, its index in the
+  file and a bit for each page that was written. A page without its bit reads
+  as zeros whatever its place holds.
+- **Layout 1, `fixed`.** After the two leading root pages come two halves of
+  a redo log, each with room for the largest commit (the write buffer and
+  every table page) and its descriptors, then the place of each logical page
+  in order. A descriptor (kind 2) holds the group's identity, its page count
+  and, for each of up to 166 pages, the logical page and its tag.
+
+A commit takes everything written to any file so far. It MUST (1) write the
+group of commit `n + 1` to half `(n + 1) mod 2` of the log and sync, (2) write
+both copies of the root of `n + 1` and sync, and only then (3) write the pages
+to their places. The pages of commit `n` MUST be durable in their places
+before the half that holds them is written again. After a failed sync, or a
+failed write of a place, those pages MUST be served from memory and written
+again before a later sync counts for them. Every `sync` of an inner file or
+directory is a commit, so all of SPEC §12 holds above it.
+
+An opener selects the newest root that authenticates, and requires both
+copies of one generation that authenticate to be equal. It MUST load that
+commit's group in full, adopt a complete group of the next commit whose root
+was not published, and refuse the container as damaged when the other
+generation's root is unreadable beside an incomplete next group. A writable
+open MUST write both root copies and the last group's places again and sync
+them, with the directory, before the first new commit. A read-only open
+writes nothing and completes the last group in memory.
 
 ## Directory layout
 

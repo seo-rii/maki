@@ -15,6 +15,7 @@ path = "src/main.rs"
 maki-core.workspace = true
 maki-format.workspace = true
 maki-backing.workspace = true
+maki-container.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -18,6 +18,16 @@ desired settings and restore through the mounted filesystem or application.
 Verify the restored data before retiring the source and its credentials.
 Copying the backing directory preserves the source format and keys.
 
+## Container v1
+
+A volume in a [container](access-pattern-protection.md) (`MAKICTR1`) follows
+the same rules: keep the configuration with its `[backing.container]`
+section, the metadata key and a binary that understands the format, check a
+restored copy with `maki check <config> --deep`, and move data between
+formats only through a new volume. Copy the file `container` whole and with
+the daemon stopped: a copy taken while it is written mixes pages of several
+commits. `container.lock` is empty and is created again.
+
 ## Before replacing an existing installation
 
 New volumes use **superblock envelope v2** or **v3** (discard) and require

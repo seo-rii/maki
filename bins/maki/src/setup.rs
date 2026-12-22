@@ -20,6 +20,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use maki_format::config::ContainerLayout;
+
 /// The daemon's account, which the package's sysusers entry creates.
 const DAEMON_USER: &str = "maki";
 
@@ -225,6 +227,8 @@ pub(crate) struct Request<'a> {
     /// `backing.root`; `<state>/<volume>` when absent.
     pub(crate) backing_root: Option<&'a str>,
     pub(crate) discard: bool,
+    /// `backing.container.layout`: the whole volume in one fixed-size file.
+    pub(crate) container: Option<&'a str>,
 }
 
 /// A TOML basic string holding `value`.
@@ -246,9 +250,10 @@ pub(crate) fn volume_configuration(
     volume: &str,
     size: &str,
     backing_root: &str,
+    container: Option<&str>,
 ) -> Result<String, String> {
     let key = Path::new("/etc/maki/secrets").join(format!("{volume}.token"));
-    configuration_with_key(volume, size, backing_root, &key)
+    configuration_with_key(volume, size, backing_root, &key, container)
 }
 
 fn configuration_with_key(
@@ -256,6 +261,7 @@ fn configuration_with_key(
     size: &str,
     backing_root: &str,
     key: &Path,
+    container: Option<&str>,
 ) -> Result<String, String> {
     // The name becomes part of file names and socket paths.
     if volume.is_empty()
@@ -280,6 +286,22 @@ fn configuration_with_key(
         "key file",
         key.to_str().ok_or("the key path must be valid UTF-8")?,
     )?;
+    let space = match container {
+        // A container holds its space from the start: nothing to reserve.
+        Some(layout) => {
+            let layouts = ContainerLayout::ALL.map(ContainerLayout::as_str);
+            if !layouts.contains(&layout) {
+                return Err(format!(
+                    "--container {layout:?} is not a container layout; choose one of: {}",
+                    layouts.join(", ")
+                ));
+            }
+            format!("\n[backing.container]\nlayout = \"{layout}\"\n")
+        }
+        None => "checkpoint_reserve_bytes = \"512MiB\"\n\
+                 journal_emergency_reserve_bytes = \"256MiB\"\n"
+            .to_owned(),
+    };
     let text = format!(
         "# Written by `maki volume setup {volume}`. docs/configuration.md describes every\n\
          # section and the settings left at their defaults here.\n\
@@ -310,8 +332,7 @@ fn configuration_with_key(
          offline_metadata_key = {{ source = \"file\", name = {key_file} }}\n\
          journal_segment_size = \"64MiB\"\n\
          journal_max_bytes = \"512MiB\"\n\
-         checkpoint_reserve_bytes = \"512MiB\"\n\
-         journal_emergency_reserve_bytes = \"256MiB\"\n\
+         {space}\
          \n\
          [nbd]\n\
          socket = \"/run/maki/{volume}/nbd.sock\"\n\
@@ -475,7 +496,7 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
         .to_str()
         .ok_or("the backing root must be valid UTF-8")?;
     let key = layout.key_file(volume);
-    let text = configuration_with_key(volume, request.size, backing_text, &key)?;
+    let text = configuration_with_key(volume, request.size, backing_text, &key, request.container)?;
     let creation = maki_nbdkit::daemon::VolumeCreationConfig::parse(&text)
         .map_err(|error| format!("these options give no valid volume: {error}"))?;
 

@@ -684,6 +684,18 @@ comparisons.
 
 ### Added
 
+- **Hide a volume's structure and use from a single look at the disk.**
+  `maki volume setup <name> --size <size> --container fixed`, or
+  `[backing.container]` before `maki volume create`, keeps a new volume in one
+  encrypted file of a fixed, coarse size, allocated in full: file names,
+  sizes, holes, exact geometry, discard support and the space in use no
+  longer show. Someone who compares several copies of the disk or watches
+  its I/O still sees which places change and are read. Experimental, off by
+  default, not combinable with rollback protection, and existing volumes are
+  never converted. [What each observer learns, and the
+  costs](docs/access-pattern-protection.md) ·
+  [한국어](docs/ko/access-pattern-protection.md)
+
 - **Set a new volume up with two commands.** `maki volume setup <name>
   --size <size>`, run as root, creates the backing directory, the volume
   configuration, a local key and the volume; `maki-attach provision --volume

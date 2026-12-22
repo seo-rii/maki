@@ -1,0 +1,95 @@
+//! Physical layouts: where the logical pages of a container are on disk,
+//! and how a set of new pages replaces the old ones at once.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::Arc;
+
+use maki_backing::{BackingFile, PageCipher};
+
+use crate::page::{self, Data, Label, DATA, PAGE};
+use crate::plan::BATCH_PAGES;
+
+pub(crate) mod fixed;
+mod group;
+
+/// New content by logical page.
+pub(crate) type Pages = BTreeMap<u64, Arc<Data>>;
+
+pub(crate) trait Store: Send + Sync {
+    /// The committed content of `count` consecutive logical pages, each
+    /// given to `sink` with its index. A page that a commit replaces
+    /// meanwhile may fail; the caller holds the content of such a page.
+    fn read(
+        &self,
+        first: u64,
+        count: usize,
+        sink: &mut dyn FnMut(usize, &[u8; DATA]),
+    ) -> io::Result<()>;
+
+    /// Replace `pages` atomically and durably. After an error the container
+    /// holds either its old state or the new one, and the caller must
+    /// include the pages, or newer ones, in its next commit. Callers do not
+    /// commit concurrently.
+    fn commit(&self, pages: &Arc<Pages>) -> io::Result<()>;
+}
+
+/// Writes sealed pages at rising positions, adjacent ones in one call.
+struct Writer<'a> {
+    file: &'a dyn BackingFile,
+    cipher: &'a dyn PageCipher,
+    start: u64,
+    buffer: Vec<u8>,
+}
+
+impl<'a> Writer<'a> {
+    fn new(file: &'a dyn BackingFile, cipher: &'a dyn PageCipher) -> Self {
+        Self {
+            file,
+            cipher,
+            start: 0,
+            buffer: Vec::with_capacity(BATCH_PAGES * PAGE),
+        }
+    }
+
+    /// Seal `data` for `position` and queue it. Returns the page's tag.
+    fn put(
+        &mut self,
+        position: u64,
+        label: Label,
+        data: &[u8; DATA],
+    ) -> io::Result<[u8; page::TAG]> {
+        let held = self.buffer.len();
+        if held == BATCH_PAGES * PAGE || position != self.start + (held / PAGE) as u64 {
+            self.flush()?;
+            self.start = position;
+        }
+        let at = self.buffer.len();
+        self.buffer.resize(at + PAGE, 0);
+        page::seal(self.cipher, position, label, data, &mut self.buffer[at..])?;
+        Ok(page::tag(&self.buffer[at..]))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            self.file.write_at(self.start * PAGE as u64, &self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Write the `count` physical pages from `first` again, unchanged.
+fn rewrite(file: &dyn BackingFile, first: u64, count: u64) -> io::Result<()> {
+    let mut buffer = vec![0; (BATCH_PAGES as u64).min(count) as usize * PAGE];
+    let mut at = 0;
+    while at < count {
+        let pages = (count - at).min(BATCH_PAGES as u64);
+        let buffer = &mut buffer[..pages as usize * PAGE];
+        let offset = (first + at) * PAGE as u64;
+        file.read_at(offset, buffer)?;
+        file.write_at(offset, buffer)?;
+        at += pages;
+    }
+    Ok(())
+}

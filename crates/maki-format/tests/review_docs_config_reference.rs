@@ -14,11 +14,11 @@ use std::path::Path;
 
 use maki_format::config::{
     parse_config, BackingSection, BatchSection, BodyConfig, CacheSection, CapabilitiesSection,
-    CircuitBreakerSection, ControlSection, CredentialRef, CryptoSection, EndpointConfig,
-    FieldMapping, GrpcSection, HttpOpConfig, HttpSection, LimitsSection, MemoryBudgetSection,
-    NbdSection, RemoteWitnessSection, ResponseConfig, RetryBudgetSection, RetrySection,
-    RollbackProtectionSection, SecuritySection, TlsConfig, TransportSection, VolumeConfig,
-    VolumeSection,
+    CircuitBreakerSection, ContainerSection, ControlSection, CredentialRef, CryptoSection,
+    EndpointConfig, FieldMapping, GrpcSection, HttpOpConfig, HttpSection, LimitsSection,
+    MemoryBudgetSection, NbdSection, RemoteWitnessSection, ResponseConfig, RetryBudgetSection,
+    RetrySection, RollbackProtectionSection, SecuritySection, TlsConfig, TransportSection,
+    VolumeConfig, VolumeSection,
 };
 use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use toml::{Table, Value};
@@ -119,6 +119,7 @@ fn sections() -> Vec<Section> {
         section::<CredentialRef>("Credential references", None),
         section::<LimitsSection>("`[limits]`", Some(&["limits"])),
         section::<BackingSection>("`[backing]`", Some(&["backing"])),
+        section::<ContainerSection>("`[backing.container]`", Some(&["backing", "container"])),
         section::<RollbackProtectionSection>(
             "`[backing.rollback_protection]`",
             Some(&["backing", "rollback_protection"]),
@@ -170,6 +171,9 @@ path = "/decrypt"
 
 [backing]
 root = "/var/lib/maki/reference"
+
+[backing.container]
+layout = "fixed"
 
 [backing.rollback_protection]
 capacity = "64MiB"

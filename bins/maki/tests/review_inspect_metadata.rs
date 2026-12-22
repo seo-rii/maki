@@ -176,3 +176,75 @@ fn offline_inspection_and_checks_use_only_the_configured_metadata_key() {
     }
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
+
+/// Inspect and both checks read a volume in a container with the key alone,
+/// and say what the container is; without its section they refuse it.
+#[test]
+fn a_volume_in_a_container_is_inspected_and_checked_offline() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("volume");
+    let config_path = directory.path().join("volume.toml");
+    let name = config_path.to_str().unwrap();
+    let key = directory.path().join("demo.token");
+    std::fs::write(&key, [0x54; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let sealed = format!(
+        "{}journal_segment_size = \"256KiB\"\njournal_max_bytes = \"2MiB\"\n\
+         metadata_key = {{ source = \"file\", name = {} }}\n",
+        config("contained", &root),
+        serde_json::to_string(key.to_str().unwrap()).unwrap()
+    );
+    let contained = format!(
+        "{sealed}[backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"\n\
+         [limits]\nmax_plaintext_bytes = \"4MiB\"\n[nbd]\nmaximum_io = \"128KiB\"\n"
+    );
+    volume_config::write(&config_path, &contained).unwrap();
+    let maki = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_maki"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = maki(&["volume", "create", name, "--discard"]);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    let container = root.join("container");
+    let before = std::fs::read(&container).unwrap();
+    let inspect = maki(&["volume", "inspect", name]);
+    let printed = String::from_utf8(inspect.stdout).unwrap();
+    assert_eq!(field(&printed, "metadata envelope"), "3");
+    assert_eq!(
+        field(&printed, "metadata encryption"),
+        "AES-256-GCM-SIV (container)"
+    );
+    assert_eq!(field(&printed, "container layout"), "fixed");
+    assert_eq!(
+        field(&printed, "container file bytes"),
+        before.len().to_string()
+    );
+    assert_eq!(field(&printed, "container write buffer"), "1048576");
+    let number = |name| field(&printed, name).parse::<u64>().unwrap();
+    assert!(number("container usable bytes") < before.len() as u64);
+    assert!(number("container memory bound") > 2 << 20);
+    let commands: &[&[&str]] = &[
+        &["check", name],
+        &["check", name, "--deep"],
+        &["volume", "inspect", name],
+    ];
+    for command in commands {
+        let output = maki(command);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{command:?}: {errors}");
+    }
+    volume_config::write(&config_path, &sealed).unwrap();
+    for command in commands {
+        let output = maki(command);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command:?}");
+        assert!(errors.contains("requires [backing.container]"), "{errors}");
+    }
+}

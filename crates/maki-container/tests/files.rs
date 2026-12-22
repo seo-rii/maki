@@ -1,0 +1,404 @@
+//! What a container's files do, held to the same rules and to the same
+//! model as every other backing.
+
+mod common;
+
+use std::io;
+use std::sync::Arc;
+
+use common::{create, open, process, KEYS};
+use maki_backing::{Backing, BackingFile, FileBacking, MemBacking, VOLUME_ALREADY_ATTACHED};
+use maki_container::{ContainerBacking, CHUNK_BYTES, CONTAINER, DATA, LOCK, STAGED};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+#[path = "../../maki-backing/tests/common/namespace_parity.rs"]
+mod namespace_parity;
+
+fn memory() -> Arc<dyn Backing> {
+    Arc::new(MemBacking::new())
+}
+
+fn directory(dir: &tempfile::TempDir) -> Arc<dyn Backing> {
+    Arc::new(FileBacking::new(dir.path()).unwrap())
+}
+
+#[test]
+fn the_namespace_answers_as_a_linux_directory_does() {
+    namespace_parity::check("ContainerBacking", || {
+        let disk = memory();
+        create(&disk, 8);
+        Box::new(open(&disk).unwrap())
+    });
+}
+
+/// Everything `backing` holds, by name.
+fn contents(backing: &dyn Backing, dir: &str) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    for name in backing.list(dir).unwrap() {
+        let path = if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        };
+        match backing.open(&path, false) {
+            Ok(file) => {
+                let mut bytes = vec![0; file.len().unwrap() as usize];
+                file.read_at(0, &mut bytes).unwrap();
+                out.push((path, Some(bytes)));
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+                out.push((path.clone(), None));
+                out.extend(contents(backing, &path));
+            }
+        }
+    }
+    out
+}
+
+/// Random operations have the same results and leave the same contents as
+/// on the in-memory backing, across syncs and re-attaches.
+#[test]
+fn random_operations_match_the_in_memory_backing() {
+    std::thread::scope(|scope| {
+        for seed in 0..8 {
+            scope.spawn(move || random_operations(seed));
+        }
+    });
+}
+
+fn random_operations(seed: u64) {
+    const NAMES: [&str; 5] = ["a", "b", "dir/a", "dir/b", "dir/deep/c"];
+    let mut rng = StdRng::seed_from_u64(seed);
+    let disk = memory();
+    create(&disk, 20);
+    let mut container = open(&disk).unwrap();
+    let model = MemBacking::new();
+    for backing in [&container as &dyn Backing, &model] {
+        backing.create_dir_all("dir/deep").unwrap();
+    }
+    for step in 0..250 {
+        let name = NAMES[rng.random_range(0..NAMES.len())];
+        let other = NAMES[rng.random_range(0..NAMES.len())];
+        // Page and chunk edges matter, as do ranges across them.
+        let edge = [0, DATA as u64, CHUNK_BYTES, 2 * CHUNK_BYTES][rng.random_range(0..4)];
+        let offset = (edge + rng.random_range(0..200)).saturating_sub(100);
+        let len = match rng.random_range(0..3) {
+            0 => rng.random_range(0..100),
+            1 => rng.random_range(0..3 * DATA),
+            _ => rng.random_range(0..CHUNK_BYTES as usize),
+        };
+        let mut data = vec![0; len];
+        rng.fill(&mut data[..]);
+        let choice = rng.random_range(0..100);
+        let run = |backing: &dyn Backing| -> Result<String, io::ErrorKind> {
+            let done = |result: io::Result<()>| {
+                result.map(|()| String::new()).map_err(|error| error.kind())
+            };
+            let file = |create| -> io::Result<Arc<dyn BackingFile>> { backing.open(name, create) };
+            match choice {
+                0..=44 => done(file(true).and_then(|file| file.write_at(offset, &data))),
+                45..=59 => {
+                    let mut bytes = vec![0; len];
+                    done(file(false).and_then(|file| file.read_at(offset, &mut bytes)))
+                        .map(|_| format!("{bytes:?}"))
+                }
+                60..=69 => done(file(false).and_then(|file| file.set_len(offset))),
+                70..=79 => done(file(false).and_then(|file| {
+                    // `MemBacking` grows a file that is punched past its
+                    // end; a real file is not, and neither is this one.
+                    let end = file.len()?.min(offset + len as u64);
+                    file.punch_hole(offset.min(end), end - offset.min(end))
+                })),
+                80..=84 => {
+                    done(file(false).and_then(|file| file.allocate_range(offset, len as u64)))
+                }
+                85..=89 => done(backing.rename(name, other)),
+                90..=93 => done(backing.remove(name)),
+                94..=96 => done(file(false).and_then(|file| file.sync_data())),
+                _ => done(backing.sync_dir("dir")),
+            }
+        };
+        let expected = run(&model);
+        let actual = run(&container);
+        assert!(
+            actual == expected,
+            "seed {seed} step {step} (operation {choice} on {name}, {offset}+{len}) differs"
+        );
+        if rng.random_ratio(1, 40) {
+            container.sync_dir("").unwrap();
+            drop(container);
+            container = open(&disk).unwrap();
+        }
+    }
+    assert!(
+        contents(&container, "") == contents(&model, ""),
+        "seed {seed}"
+    );
+    drop(container);
+}
+
+#[test]
+fn an_open_file_outlives_its_name_and_frees_its_space_afterwards() {
+    let disk = memory();
+    create(&disk, 8);
+    let container = open(&disk).unwrap();
+    let free = container.free_bytes().unwrap();
+    let file = container.open("f", true).unwrap();
+    file.write_at(0, &[1; 2 * CHUNK_BYTES as usize]).unwrap();
+    container.remove("f").unwrap();
+    let again = container.open("f", true).unwrap();
+    assert_eq!(again.len().unwrap(), 0);
+    file.sync_data().unwrap();
+    let mut byte = [0];
+    file.read_at(CHUNK_BYTES, &mut byte).unwrap();
+    assert_eq!(byte, [1]);
+    assert_ne!(container.free_bytes().unwrap(), free);
+    drop(file);
+    assert_eq!(container.free_bytes().unwrap(), free);
+
+    // One still open when the process ends is freed at the next attach.
+    again.write_at(0, &[2; 10]).unwrap();
+    container.remove("f").unwrap();
+    again.sync_data().unwrap();
+    let machine_image = common::image(&*disk);
+    drop((again, container));
+    let restarted = process(&common::machine(&machine_image));
+    let container = open(&restarted).unwrap();
+    assert_eq!(container.free_bytes().unwrap(), free);
+    assert!(!container.exists("f").unwrap());
+}
+
+#[test]
+fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space() {
+    let disk = memory();
+    create(&disk, 8);
+    let container = open(&disk).unwrap();
+    let free = container.free_bytes().unwrap().unwrap();
+    let reserved = container.open("reserved", true).unwrap();
+    reserved.allocate_range(0, 2 * CHUNK_BYTES).unwrap();
+    assert_eq!(reserved.len().unwrap(), 2 * CHUNK_BYTES);
+    // Discarding part of a reserved chunk does not give the rest away.
+    reserved.punch_hole(0, DATA as u64).unwrap();
+    assert_eq!(
+        container.free_bytes().unwrap(),
+        Some(free - 2 * CHUNK_BYTES)
+    );
+    let filler = container.open("filler", true).unwrap();
+    let mut at = 0;
+    let error = loop {
+        match filler.write_at(at, &[3; DATA]) {
+            Ok(()) => at += CHUNK_BYTES,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(at, free - 2 * CHUNK_BYTES);
+    reserved
+        .write_at(0, &vec![4; 2 * CHUNK_BYTES as usize])
+        .unwrap();
+    container.sync_dir("").unwrap();
+}
+
+#[test]
+fn locks_exclude_like_flock_and_one_attach_excludes_another() {
+    let disk = memory();
+    create(&disk, 8);
+    let container = open(&disk).unwrap();
+    let kind = |result: io::Result<Box<dyn maki_backing::VolumeLock>>| {
+        result.err().map(|error| error.kind())
+    };
+    let missing = container.try_lock_shared_existing("volume.lock");
+    assert_eq!(kind(missing), Some(io::ErrorKind::NotFound));
+    let exclusive = container.try_lock("volume.lock").unwrap();
+    for held in [
+        container.try_lock("volume.lock"),
+        container.try_lock_shared_existing("volume.lock"),
+    ] {
+        assert_eq!(kind(held), Some(io::ErrorKind::WouldBlock));
+    }
+    drop(exclusive);
+    let shared = [(); 2].map(|()| container.try_lock_shared_existing("volume.lock").unwrap());
+    assert_eq!(
+        kind(container.try_lock("volume.lock")),
+        Some(io::ErrorKind::WouldBlock)
+    );
+    drop(shared);
+    drop(container.try_lock("volume.lock").unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk = directory(&dir);
+    create(&disk, 8);
+    let first = open(&disk).unwrap();
+    for held in [
+        open(&directory(&dir)),
+        ContainerBacking::open_read_only(&directory(&dir), &KEYS),
+    ] {
+        let held = held.err().unwrap();
+        assert_eq!(held.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(held.to_string(), VOLUME_ALREADY_ATTACHED);
+    }
+    // A file handle keeps the container attached, as it still writes to it.
+    let file = first.open("f", true).unwrap();
+    drop(first);
+    assert!(open(&directory(&dir)).is_err());
+    drop(file);
+    open(&directory(&dir)).unwrap();
+}
+
+#[test]
+fn a_read_only_container_answers_reads_and_refuses_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = directory(&dir);
+    create(&disk, 8);
+    let container = open(&disk).unwrap();
+    container.create_dir_all("dir").unwrap();
+    let file = container.open("dir/f", true).unwrap();
+    file.write_at(0, b"content").unwrap();
+    file.sync_data().unwrap();
+    drop((file, container));
+    let before = common::image(&*disk);
+
+    let view = ContainerBacking::open_read_only(&disk, &KEYS).unwrap();
+    assert!(view.is_read_only());
+    let file = view.open("dir/f", false).unwrap();
+    let mut bytes = [0; 7];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"content");
+    drop(view.try_lock_shared_existing("dir/f").unwrap());
+    for (what, result) in [
+        ("write_at", file.write_at(0, b"x")),
+        ("set_len", file.set_len(0)),
+        ("allocate_range", file.allocate_range(0, 10)),
+        ("punch_hole", file.punch_hole(0, 1)),
+        ("sync_data", file.sync_data()),
+        ("sync_all", file.sync_all()),
+        ("remove", view.remove("dir/f")),
+        ("rename", view.rename("dir/f", "g")),
+        ("create_dir_all", view.create_dir_all("new")),
+        ("sync_dir", view.sync_dir("")),
+        ("try_lock", view.try_lock("dir/f").map(drop)),
+        ("open", view.open("new", true).map(drop)),
+    ] {
+        let kind = result.expect_err(what).kind();
+        assert_eq!(kind, io::ErrorKind::ReadOnlyFilesystem, "{what}");
+    }
+    drop((file, view));
+    assert!(common::image(&*disk) == before, "a read changed the disk");
+}
+
+#[test]
+fn only_an_empty_directory_becomes_a_container() {
+    let disk = memory();
+    disk.open("superblock.a", true).unwrap();
+    let refused = |disk: &Arc<dyn Backing>| {
+        ContainerBacking::create(disk, &KEYS, common::shape(8), common::ID, |_| {
+            Ok::<_, io::Error>(())
+        })
+        .err()
+        .map(|error| format!("{error:?}"))
+    };
+    assert!(refused(&disk).unwrap().contains("it holds superblock.a"));
+    assert_eq!(disk.list("").unwrap(), ["superblock.a"]);
+
+    // An unfinished one is started over, and a finished one never is.
+    let disk = memory();
+    disk.open(STAGED, true)
+        .unwrap()
+        .write_at(0, &[1; 99])
+        .unwrap();
+    assert!(maki_container::is_container(&*disk).unwrap());
+    let unfinished = open(&disk).err().unwrap();
+    assert!(unfinished.to_string().contains("did not finish"));
+    create(&disk, 8);
+    assert_eq!(disk.list("").unwrap(), [CONTAINER, LOCK]);
+    assert!(refused(&disk).unwrap().contains("it holds container"));
+
+    // Content that fails leaves nothing behind.
+    let disk = memory();
+    let failed = ContainerBacking::create(&disk, &KEYS, common::shape(8), common::ID, |inner| {
+        inner.open("f", true).unwrap();
+        Err::<(), _>("no")
+    });
+    assert!(matches!(
+        failed,
+        Err(maki_container::CreateError::Content("no"))
+    ));
+    assert_eq!(disk.list("").unwrap(), [LOCK]);
+}
+
+#[test]
+fn another_key_and_a_foreign_file_are_told_apart() {
+    let disk = memory();
+    create(&disk, 8);
+    let error = ContainerBacking::open(&disk, &maki_test_support::FakeContainerKeys(8))
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("check the metadata key"),
+        "{error}"
+    );
+    let file = disk.open(CONTAINER, false).unwrap();
+    file.set_len(file.len().unwrap() - 4096).unwrap();
+    assert!(open(&disk).is_err());
+    let len = file.len().unwrap() as usize;
+    file.write_at(0, &vec![7; len]).unwrap();
+    let error = open(&disk).err().unwrap();
+    assert!(
+        error.to_string().contains("not a Maki container"),
+        "{error}"
+    );
+}
+
+/// Writers keep changing one
+/// chunk while readers, syncs and discards run over it.
+#[test]
+fn concurrent_readers_never_see_a_mixed_or_failed_page() {
+    let disk = memory();
+    create(&disk, 16);
+    let container = open(&disk).unwrap();
+    let file = container.open("f", true).unwrap();
+    file.set_len(CHUNK_BYTES).unwrap();
+    let block = 3000usize;
+    let blocks = CHUNK_BYTES as usize / block;
+    std::thread::scope(|scope| {
+        for writer in 0..3 {
+            let file = file.clone();
+            scope.spawn(move || {
+                let mut rng = StdRng::seed_from_u64(writer);
+                for _ in 0..400 {
+                    // Each writer owns a third of the blocks.
+                    let at = rng.random_range(0..blocks / 3) * 3 + writer as usize;
+                    let fill = rng.random_range(1..=255);
+                    file.write_at((at * block) as u64, &vec![fill; block])
+                        .unwrap();
+                    if rng.random_ratio(1, 10) {
+                        file.punch_hole((at * block) as u64, block as u64).unwrap();
+                    }
+                    if rng.random_ratio(1, 20) {
+                        file.sync_data().unwrap();
+                    }
+                }
+            });
+        }
+        for reader in 0..2 {
+            let file = file.clone();
+            scope.spawn(move || {
+                let mut rng = StdRng::seed_from_u64(100 + reader);
+                let mut bytes = vec![0; 5 * block];
+                for _ in 0..1500 {
+                    let at = rng.random_range(0..blocks - 5);
+                    file.read_at((at * block) as u64, &mut bytes).unwrap();
+                }
+            });
+        }
+    });
+    // Every block is what its only writer left: one value throughout.
+    file.sync_data().unwrap();
+    let mut bytes = vec![0; block];
+    for at in 0..blocks {
+        file.read_at((at * block) as u64, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|byte| *byte == bytes[0]), "block {at}");
+    }
+}

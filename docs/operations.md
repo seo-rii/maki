@@ -250,7 +250,8 @@ its backing. Override paths only together with a matching service drop-in.
 
 For a [sealed volume](configuration.md#sealed-metadata), stop the daemon
 and run `maki check /etc/maki/volumes/example.toml --deep` with the offline
-key accessible. Direct directory checks cannot open sealed metadata.
+key accessible. Direct directory checks cannot open sealed metadata or a
+[container](access-pattern-protection.md).
 
 For an ordinary v2/v3 directory, either command can check the volume.
 

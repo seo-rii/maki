@@ -9,6 +9,8 @@
 //!   see the module's documented rename persistence assumption),
 //! - [`fake_provider::FakeCryptoProvider`] — deterministic, integrity-checking
 //!   crypto fake with fault/misbehavior injection,
+//! - [`fake_container_keys::FakeContainerKeys`] — container page encryption
+//!   that is fast in debug builds,
 //! - [`intercept::InterceptBacking`] — a backing that forwards every method
 //!   to the one it wraps and runs a test's hook before each file operation
 //!   (gates, delays, read faults the crash model's fault hook cannot give),
@@ -28,6 +30,7 @@
 pub mod clock;
 pub mod crash_backing;
 pub mod failpoints;
+pub mod fake_container_keys;
 pub mod fake_provider;
 pub mod http_chaos;
 pub mod intercept;
@@ -40,6 +43,7 @@ pub mod seeds;
 
 pub use clock::{ManualClock, ObservedClock};
 pub use crash_backing::CrashableBacking;
+pub use fake_container_keys::FakeContainerKeys;
 pub use fake_provider::FakeCryptoProvider;
 pub use model::{OracleViolation, ReferenceBlockModel};
 pub use sched::DeterministicScheduler;

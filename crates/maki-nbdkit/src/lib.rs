@@ -37,6 +37,7 @@
 
 pub mod adapter;
 pub mod config_file;
+mod container;
 pub mod control;
 pub mod daemon;
 mod drain;

@@ -57,6 +57,7 @@ continues through a restore test and removal. [한국어 운영 안내](ko/READM
 | Normative requirements | [Technical specification](../SPEC.md) |
 | Remote plaintext buffer lifetimes | [Transport memory](transport-memory.md) |
 | Backing snapshots, live I/O and plaintext file descriptors | [Storage threat model](storage-threat-model.md) |
+| Hiding a volume's structure and use from the storage | [Access-pattern protection](access-pattern-protection.md) |
 | Optional random plaintext prefix per crypto unit | [Random plaintext prefixes](random-plaintext-prefix.md) |
 | Rollback-protected backing (experimental) | [Rollback protection](rollback-protection.md), [design proposal](rollback-protection-design.md) |
 | Format and behaviour changes | [Changelog](../CHANGELOG.md) |

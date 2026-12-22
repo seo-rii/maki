@@ -39,6 +39,7 @@ Failpoint-using tests must hold `failpoints::test_lock()` (failpoints are proces
 |---|---|
 | `maki-test-support` | executable spec: `ReferenceBlockModel` (durability oracle), `CrashableBacking` (POSIX-faithful crash sim + fault hook), `FakeCryptoProvider`, `ManualClock`, `DeterministicScheduler`, failpoints, HTTP chaos server |
 | `maki-backing` | escape-proof `Backing` trait; `FileBacking` (real FS), `MemBacking` |
+| `maki-container` | `ContainerBacking`: a volume's whole namespace in one fixed-size encrypted file (`[backing.container]`), atomic commits, layouts under `store/`; what each layout hides from whom is `docs/access-pattern-protection.md` |
 | `maki-format` | geometry, superblock, A/B protocol, slot/allocation/catalog/journal codecs (all CRC, panic-free, golden-frozen), TOML config schema |
 | `maki-crypto` | `CryptoProvider` trait, `SecretBuffer`, error classes, `CheckedProvider`, self-tests + conformance suite, flow control (`DualSemaphore`), retry/budget/breaker, `EndpointSet` dispatcher (retry-safe aware, deadlines, quarantine), `BatchScheduler` (cross-request coalescing, bounded lanes) |
 | `maki-crypto-local` / `-http` / `-websocket` / `-grpc` | providers; all pass `provider_conformance` |

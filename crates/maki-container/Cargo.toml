@@ -1,0 +1,23 @@
+[package]
+name = "maki-container"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+maki-backing.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+maki-core.workspace = true
+maki-crypto.workspace = true
+maki-crypto-local.workspace = true
+maki-format.workspace = true
+maki-test-support.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
