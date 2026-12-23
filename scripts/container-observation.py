@@ -10,7 +10,9 @@ attaches no block device and needs no root, except where strace does.
     trace   Every system call on the container's file while a client does
             nothing, writes, and reads (needs strace and a write_interval_ms).
             It compares their kinds, sizes and order, and shows their times. It
-            does not look at the places. Each round has another order.
+            does not look at the places. Each round has another order. It is
+            an error if others write much to the same disk; the other two do
+            not look for that.
     speed   Requests a second, latency, disk traffic for each byte, space,
             memory, and the time to attach. Each load has an attach of its own,
             after which the page cache is emptied, and uses no place twice, so
@@ -46,6 +48,9 @@ PACE = ("write_interval_ms", "batches_per_interval")
 # For how long a paced volume is attached for each of the `copies`: longer
 # than any of the works takes.
 BEATS_ATTACHED = 500
+# How many stretches of changed pages are printed, the longest ones.
+MOST_PLACES = 12
+KINDS = ("idle", "random write", "random read")
 Size = collections.namedtuple("Size", "volume shard segment journal")
 SMALL = Size("64MiB", "16MiB", "4MiB", "32MiB")
 LARGE = Size("256MiB", "1GiB", "64MiB", "256MiB")
@@ -339,10 +344,15 @@ def changed_pages(before, after):
     return changed
 
 
-def runs(changed):
-    """How many unbroken stretches the changed pages form."""
-    return sum(i == 0 or changed[i - 1] != (name, page - 1)
-               for i, (name, page) in enumerate(changed))
+def stretches(changed):
+    """The unbroken ones that the changed pages form: file, first page, length."""
+    found = []
+    for name, page in changed:
+        if found and found[-1][0] == name and sum(found[-1][1:]) == page:
+            found[-1][2] += 1
+        else:
+            found.append([name, page, 1])
+    return found
 
 
 def one_place(handle, requests):
@@ -389,10 +399,16 @@ def observe_copies(args, case, _turn):
                 began = time.monotonic()
                 work(client.handle, args.requests)
                 worked = time.monotonic() - began
+                if paced and worked > least:
+                    raise ValueError(f"{work.__name__} took longer than {BEATS_ATTACHED} beats: "
+                                     "ask for fewer --requests")
                 time.sleep(max(0, least - worked))
             after = copy(volume.root)
             changed = changed_pages(before, after)
-            seen = {"work": work.__name__, "pages": len(changed), "runs": runs(changed),
+            places = stretches(changed)
+            longest = sorted(places, key=lambda place: place[2])[-MOST_PLACES:]
+            seen = {"work": work.__name__, "pages": len(changed), "runs": len(places),
+                    "stretches": sorted(longest),
                     "attach_s": times["attach_s"], "worked_s": round(worked, 1),
                     "detach_s": times["detach_s"]}
             if work in earlier:
@@ -505,8 +521,7 @@ def describe(trace, interval, began, end):
 
 
 def observe_trace(args, case, turn):
-    interval, kinds = interval_ms(case), ("idle", "random write", "random read")
-    orders = list(itertools.permutations(kinds))
+    interval, orders = interval_ms(case), list(itertools.permutations(KINDS))
     margin, result = 3 * interval / 1000, {"case": case}
     with Volume(args.binaries, args.work, SMALL, case) as volume:
         volume.fill()
@@ -540,14 +555,19 @@ def observe_trace(args, case, turn):
                              for a, b in zip(before, after, strict=True))
             seen = describe(trace, interval, began, end)
             traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
-            if written > 1.5 * traced + 1:
+            if written > 1.2 * traced + 0.5:
                 raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
                                  f"{traced:.1f} of the container")
             result[kind] = {
                 "client_requests": number, "seconds": round(end - began, 1), **seen,
                 "disk_mib_per_second": {"written": round(written, 1), "read": round(read, 1)}}
-    result["one_shape"] = len(set().union(*(result[kind]["shapes"] for kind in kinds))) == 1
+    result["one_shape"] = one_shape([result])
     return result
+
+
+def one_shape(results):
+    """Whether all beats of these traces had it."""
+    return len(set().union(*(result[kind]["shapes"] for result in results for kind in KINDS))) == 1
 
 
 # ------------------------------------------------------------------- speed
@@ -650,7 +670,8 @@ def arguments(argv=None):
     parser.add_argument("--requests", type=int, default=200, help="copies: of each kind of work")
     # The median of what an observer sees would hide what they saw once.
     parser.add_argument("--rounds", type=int, default=1,
-                        help="measure every case so often, in turns; speed adds the medians")
+                        help="measure every case so often, in turns; speed adds the medians, "
+                             "trace whether all rounds had one shape")
     shm = pathlib.Path("/dev/shm")
     parser.add_argument("--traces", type=pathlib.Path, default=shm if shm.is_dir() else None,
                         help="where strace writes; not on the disk to measure, if possible")
@@ -667,7 +688,9 @@ def main():
     args = arguments()
     # As with Ctrl-C: the daemon, the volume, its key and the trace are removed.
     for ending in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(ending, lambda number, _: sys.exit(128 + number))
+        # Below nohup, the end of the terminal is not the end of a campaign.
+        if signal.getsignal(ending) != signal.SIG_IGN:
+            signal.signal(ending, lambda number, _: sys.exit(128 + number))
     measure = {"copies": observe_copies, "trace": observe_trace, "speed": measure_speed}[args.what]
     seen = collections.defaultdict(list)
     for turn in range(args.rounds):
@@ -675,9 +698,12 @@ def main():
             result = measure(args, case, turn)
             seen[case].append(result)
             print(json.dumps(result), flush=True)
-    if args.rounds > 1 and args.what == "speed":
-        for case, results in seen.items():
+    for case, results in seen.items() if args.rounds > 1 else ():
+        if args.what == "speed":
             print(json.dumps({"median_of": args.rounds, **middle(results)}), flush=True)
+        elif args.what == "trace":
+            print(json.dumps({"case": case, "all_of": args.rounds,
+                              "one_shape": one_shape(results)}), flush=True)
 
 
 if __name__ == "__main__":

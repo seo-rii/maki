@@ -36,9 +36,15 @@ review, and nobody but the authors of the format has looked for what it shows.
   [#952](https://github.com/seo-rii/maki/pull/952)), built with `cargo build
   --release --locked`, Rust 1.97.0.
 - `scripts/container-observation.py` of
-  [#953](https://github.com/seo-rii/maki/pull/953), SHA-256
-  `e94cf005837922db933effdeb15685ce16323a2aa1dda7614e074a7f89928e61`;
-  nbdkit 1.36.3, libnbd 1.20.0, strace 6.8.
+  [#953](https://github.com/seo-rii/maki/pull/953). `copies` is from the version
+  with the SHA-256
+  `480c22d4de51bfec8c97ef9863d8ef1d3b602b3159758f2f7ee198098aabeedf`,
+  `trace` and `speed` from the one before it (commit `4375151`),
+  `e94cf005837922db933effdeb15685ce16323a2aa1dda7614e074a7f89928e61`.
+  What lies between them for these two is a stricter check for other programs
+  that write to the disk, which the traces here meet, and one more line of
+  output.
+- nbdkit 1.36.3, libnbd 1.20.0, strace 6.8.
 - One cloud virtual machine: Linux `6.18.44`, 4 vCPUs of an Intel Xeon at
   2.30 GHz, 15 GiB of memory, one virtio disk with ext4, mounted `nobarrier`.
   A sync there writes the data to the disk and does not make the disk empty
@@ -59,18 +65,20 @@ Each volume was copied when it was new and after all of it had been written.
 
 | | Files | Bytes, new | Bytes, full | Allocated, full | Pages that stand out, full | Pages with a marker, full | Bits per byte, full |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sealed directory | 9, then 33 | 8,624 | 76,996,644 | 77,115,392 | 16,384 | 2 | 7.697646 |
-| `fixed` | 2 | 167,772,160 | 167,772,160 | 167,772,160 | 0 | 4 | 7.999999 |
-| `write-oblivious` | 2 | 335,544,320 | 335,544,320 | 335,548,416 | 0 | 4 | 7.999999 |
+| Sealed directory | 9, then 33 | 8,624 | 76,996,644 | 77,119,488 | 16,384 | 2 | 7.697667 |
+| `fixed` | 2 | 167,772,160 | 167,772,160 | 167,776,256 | 0 | 4 | 7.999999 |
+| `write-oblivious` | 2 | 335,544,320 | 335,544,320 | 335,548,416 | 0 | 4 | 8.000000 |
 | `oblivious` | 2 | 335,544,320 | 335,544,320 | 335,548,416 | 0 | 4 | 7.999999 |
-| `write-oblivious`, paced, in memory | 2 | 335,544,320 | 335,544,320 | 335,548,416 | 0 | 4 | 8.000000 |
-| `oblivious`, paced | 2 | 335,544,320 | 335,544,320 | 335,544,320 | 0 | 4 | 7.999999 |
+| `write-oblivious`, paced, in memory | 2 | 335,544,320 | 335,544,320 | 335,548,416 | 0 | 4 | 7.999999 |
+| `oblivious`, paced | 2 | 335,544,320 | 335,544,320 | 335,548,416 | 0 | 4 | 7.999999 |
 
 No volume had a hole or a page of zeros. A page stands out if its bytes are
 spread as in no random page (a chi square above 500, where 255 is the average).
-The two files of a container are the container and its lock. Whether the volume
-was new or full changed none of a container's numbers, up to a millionth of a
-bit for each byte.
+That finds text, zeros and Maki's own markers in a page, but no clear header of
+some 40 bytes; if every page had one, the bits per byte would show it. The two
+files of a container are the container and its lock. Whether the volume was new
+or full changed none of a container's numbers, up to a millionth of a bit for
+each byte.
 
 An ordinary directory shows how many shards and segments there are and how large
 they are, and every slot of it ends in 420 zeros: these are the pages that stand
@@ -98,14 +106,18 @@ the same work was done before, with other work in between.
   same pages again. That is what it does not hide.
 - `write-oblivious`: the changes are one stretch of pages and the roots at both
   ends, wherever the writes went. The stretch goes on where the last one ended,
-  so almost none of it is where the same work was before. Its length tells how
-  much was committed, and a little more: the same number of writes took about a
-  tenth more pages when they were spread, since they change more of the volume's
-  own tables.
-- `oblivious`: the number of pages tells how many steps there were, and reads
-  count among them. 200 commits go once around so small a container and change 84
-  to 87 % of it, wherever they went. The first row of the last column has more
-  steps because that attach had the journal of the fill to read.
+  so almost none of it is where the same work was before: after the first writes
+  it went from page 662 to 8,780, then to 16,073, 24,191, 24,818 and 32,408. Its
+  length tells how much was committed, and a little more: the same number of
+  writes took about a tenth more pages when they were spread, since they change
+  more of the volume's own tables.
+- `oblivious`: each depth of the trees has a stretch, which also goes on where
+  the last one ended; the longest one of the last column ended at page 35,272,
+  44,281, 52,828, 61,837, 65,764 and 71,318. The number of pages tells how many
+  steps there were, and reads count among them. 200 commits go once around so
+  small a container and change 84 to 87 % of it, wherever they went. The first
+  row of the last column has more steps because that attach had the journal of
+  the fill to read.
 
 The same with a pace: `write-oblivious` in memory with a beat every 100 ms, and
 `oblivious` with one every 200 ms and `write_buffer_bytes = "1MiB"`. After each
@@ -114,12 +126,12 @@ then. What an attach has to read is what the work of the row above it left.
 
 | | `write-oblivious`, paced, in memory | Attach, detach | `oblivious`, paced | Attach, detach |
 |---|---|---|---|---|
-| Writes to one place | 17,230 in 3 runs | 2.3 s, 0.0 s | 71,317 in 2 runs | 16.8 s, 0.0 s |
-| Writes to many | 17,131 in 3 runs | 2.0 s, 0.0 s | 71,317 in 2 runs | 9.6 s, 0.0 s |
+| Writes to one place | 17,230 in 3 runs | 2.3 s, 0.0 s | 71,317 in 2 runs | 17.0 s, 0.0 s |
+| Writes to many | 17,131 in 3 runs | 2.0 s, 0.0 s | 71,317 in 2 runs | 9.8 s, 0.0 s |
 | Writes to one place, once more | 17,131 in 3 runs, 0 % again | 2.0 s, 0.0 s | 71,317 in 2 runs, 100 % again | 14.6 s, 0.0 s |
 | Writes to many, once more | 17,131 in 3 runs, 0 % again | 2.0 s, 0.0 s | 71,317 in 2 runs, 100 % again | 10.0 s, 0.0 s |
-| Reads | 17,131 in 3 runs | 2.0 s, 0.0 s | 71,317 in 2 runs | 15.0 s, 0.0 s |
-| Discards | 16,702 in 3 runs | 0.7 s, 0.0 s | 71,317 in 2 runs | 3.2 s, 2.4 s |
+| Reads | 17,131 in 3 runs | 2.0 s, 0.0 s | 71,317 in 2 runs | 14.6 s, 0.0 s |
+| Discards | 16,702 in 3 runs | 0.7 s, 0.0 s | 71,317 in 2 runs | 3.2 s, 2.2 s |
 
 - The pages of `write-oblivious` are those of the beats in the time attached, 33
   for each, and the roots. 17,131 and 16,702 are 13 beats apart. The volume had
@@ -129,7 +141,7 @@ then. What an attach has to read is what the work of the row above it left.
   told anything. Its attach took longer after writes, too.
 - The detach waited for nothing here, because the volume had written its
   checkpoint meanwhile, except after the discards in `oblivious`, which had ended
-  only 13 seconds before. Right after FUA writes it takes longer: 1.6 and 1.8 s
+  only 12 seconds before. Right after FUA writes it takes longer: 1.6 and 1.8 s
   against 0.2 s after reads for a `write-oblivious` volume of 256 MiB, and
   3.1 and 3.5 s against 0.4 s for an `oblivious` one, both with a beat
   every 100 ms ([costs](#costs)). Who knows when an attach or a detach was asked
@@ -170,9 +182,10 @@ far the differences are there without `strace` was not measured.
   which is probably why. The idle volume had shorter beats
   than the written one in four rounds and longer ones in two.
 - `oblivious`: the written volume had shorter beats than the idle one in five
-  rounds of six, by up to 2.7 ms, and longer ones by 2.3 ms in the sixth. Rounds
-  of the same work differed by up to 5.5 ms. Six rounds do not tell whether
-  there is a difference.
+  rounds of six, by up to 2.7 ms, and longer ones by 2.3 ms in the sixth. The
+  volume that was read had shorter ones than the idle one in four rounds, by up
+  to 3.3 ms, and longer ones in two, by up to 1.1 ms. Rounds of the same work
+  differed by up to 5.5 ms. Six rounds do not tell whether there is a difference.
 
 In an earlier version of the guide, an idle volume took 28.6 ms and one in use
 32.0 ms. That was measured with `strace -p`, which stops the daemon at every call
@@ -208,9 +221,10 @@ which the cases took turns:
 | Most memory of the daemon (RSS), during the other loads | 81 MiB | 115 MiB | 97 MiB | 38 MiB | 31 MiB | 57 MiB |
 | Disk space | 293 MiB | 640 MiB | 1280 MiB | 1280 MiB | 1536 MiB | 1536 MiB |
 
-In requests a second, 71 of the 90 results were within a tenth of their median,
-and all within 26 %. The 99th percentiles vary more. "Attach after the fill"
-includes reading the journal that the fill left.
+In requests a second, 41 of the 60 results beside the medians were within a tenth
+of them, and all within 26 %. The 99th percentiles vary more. "Attach after the
+fill" includes reading the journal that the fill left. The client tries to
+connect every 20 ms, so 0.02 s means no more than that the second try worked.
 
 At a steady pace, one round. The container of the last column is held in memory,
 which is what its daemon needs the memory for: 487 MiB during the fill.
@@ -241,11 +255,12 @@ The script also left the checkpoint of a load out of what that load had written.
 These suites ran on `22f3db6`, whose product code is that of `7221e1e`:
 
 - In the crash model, `container_volume_power_loss_gate_full` for all three
-  layouts and `paced_container_volume_power_loss_gate_full`: every write and sync
-  of a volume cut as a restart, as a power loss that loses all that was not
-  synced, and as torn ones. `container_power_loss_gate_full` does the same to the
-  container's own files, for `oblivious` at about 200 of some thousand writes and
-  syncs in each run. 7 of 7 passed.
+  layouts and `paced_container_volume_power_loss_gate_full`: every write and
+  sync of a volume cut as a restart, as a power loss that loses all that was not
+  synced, and as torn ones. At a steady pace, which of them a cut meets differs
+  from run to run. `container_power_loss_gate_full` does the same to the
+  container's own files, for `oblivious` at about 200 of some thousand writes
+  and syncs in each run. 7 of 7 passed.
 - `a_container_keeps_acknowledged_writes_across_repeated_sigkill_restart`: a
   native nbdkit killed again and again under a libnbd client, with an oracle
   of the acknowledged writes outside the volume. Passed.

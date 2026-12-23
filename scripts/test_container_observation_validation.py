@@ -3,6 +3,7 @@ the tool: its settings, its look at files and copies, its reading of strace
 and its load generator."""
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import pathlib
@@ -83,13 +84,21 @@ class CopyTests(unittest.TestCase):
         for page, bad in ((3, b"\x01" * PAGE), (9, text), (20, half)):
             content[page * PAGE:(page + 1) * PAGE] = bad
         content[30 * PAGE:30 * PAGE + 8] = b"MAKICTR1"
+        content[40 * PAGE + 100:40 * PAGE + 108] = b"MAKIMET1"
         (self.root / "container").write_bytes(content)
         seen = observation.look(self.root)
         self.assertEqual(seen["uneven_pages"], 3)
-        self.assertEqual(seen["marked_pages"], 1)
+        self.assertEqual(seen["marked_pages"], 2)
         (self.root / "container").write_bytes(os.urandom(4 << 20))
         seen = observation.look(self.root)
         self.assertEqual((seen["uneven_pages"], seen["marked_pages"]), (0, 0))
+
+    def test_a_page_is_uneven_above_a_chi_square_of_500(self):
+        """One value k times more, and k others once less: k * (k + 1) / 16."""
+        for often, stands_out in ((88, False), (89, True)):
+            page = bytearray(range(256)) * 16
+            page[1:often + 1] = bytes(often)
+            self.assertEqual(observation.uneven(page), stands_out, often)
 
     def test_short_files_are_not_uneven_for_their_length(self):
         for size in (1, 16, 100, 700, PAGE + 40):
@@ -106,7 +115,9 @@ class CopyTests(unittest.TestCase):
             observation.changed_pages(before, after),
             [("a", 1), ("a", 2), ("a", 5), ("c", 0), ("c", 1)])
         self.assertEqual(
-            observation.runs([("a", 1), ("a", 2), ("a", 5), ("c", 0), ("c", 1)]), 3)
+            observation.stretches([("a", 1), ("a", 2), ("a", 5), ("c", 0), ("c", 1)]),
+            [["a", 1, 2], ["a", 5, 1], ["c", 0, 2]])
+        self.assertEqual(observation.stretches([]), [])
         # A file that is gone, or that became shorter, changed there.
         self.assertEqual(
             observation.changed_pages(before, {"a": bytes(7 * PAGE)}),
@@ -256,6 +267,13 @@ class LoadTests(unittest.TestCase):
                 self.assertLessEqual(set(client.offsets), set(range(0, 1 << 20, 4096)))
                 self.assertEqual(len(client.offsets) == 256, all_of_it)
 
+    def test_a_random_load_jumps(self):
+        load = observation.Load("random read", 4096, 1)
+        blocks = [p // 4096 for p in observation.places(load, 1 << 24)]
+        self.assertEqual(sorted(blocks), list(range(4096)))
+        near = sum(abs(b - a) < 100 for a, b in itertools.pairwise(blocks))
+        self.assertLess(near, 400)
+
     def test_a_sequential_load_goes_through_once(self):
         load = observation.Load("sequential read", 131072, 4)
         self.assertEqual([p // 131072 for p in observation.places(load, 1 << 20)],
@@ -275,22 +293,39 @@ class LoadTests(unittest.TestCase):
             observation.middle(rounds),
             {"case": "fixed", "attach_s": 2, "random read": {"per_second": 20}})
 
+    def printed(self, what, measure):
+        """By three rounds of two cases."""
+        printed = []
+        names = dict.fromkeys(("observe_copies", "observe_trace", "measure_speed"), measure)
+        argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", "sealed",
+                "--rounds", "3"]
+        with mock.patch.multiple(observation, **names), \
+                mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(observation.signal, "signal"), \
+                mock.patch("builtins.print", lambda text, **_: printed.append(json.loads(text))):
+            observation.main()
+        return printed
+
     def test_only_speed_has_medians(self):
         """The median of what an observer saw hides what they saw once."""
-        for what in ("copies", "trace", "speed"):
-            def measure(args, case, turn):
-                return {"case": case, "turn": turn}
-            printed = []
-            names = dict.fromkeys(("observe_copies", "observe_trace", "measure_speed"), measure)
-            argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", "sealed",
-                    "--rounds", "3"]
-            with self.subTest(what), mock.patch.multiple(observation, **names), \
-                    mock.patch.object(sys, "argv", argv), \
-                    mock.patch("builtins.print", lambda text, **_: printed.append(json.loads(text))):
-                observation.main()
-            each = [{"case": c, "turn": t} for t in range(3) for c in ("fixed", "sealed")]
-            medians = [{"median_of": 3, "case": c, "turn": 1} for c in ("fixed", "sealed")]
-            self.assertEqual(printed, each + medians * (what == "speed"))
+        for what in ("copies", "speed"):
+            with self.subTest(what):
+                printed = self.printed(what, lambda _, case, turn: {"case": case, "turn": turn})
+                each = [{"case": c, "turn": t} for t in range(3) for c in ("fixed", "sealed")]
+                medians = [{"median_of": 3, "case": c, "turn": 1} for c in ("fixed", "sealed")]
+                self.assertEqual(printed, each + medians * (what == "speed"))
+
+    def test_the_shapes_of_all_rounds_are_compared(self):
+        """Each round can have one shape, and each another."""
+        for other, one_shape in (("a", True), ("b", False)):
+            def measure(_, case, turn, other=other):
+                shape = other if (case, turn) == ("sealed", 2) else "a"
+                return {"case": case, "one_shape": True,
+                        **{kind: {"shapes": {shape: 9}} for kind in observation.KINDS}}
+            with self.subTest(other):
+                self.assertEqual(self.printed("trace", measure)[6:], [
+                    {"case": "fixed", "all_of": 3, "one_shape": True},
+                    {"case": "sealed", "all_of": 3, "one_shape": one_shape}])
 
     def test_no_round_is_no_measurement(self):
         for rounds in ("0", "-1"):
@@ -388,13 +423,14 @@ class VolumeTests(unittest.TestCase):
                 self.assertTrue(self.gone(self.daemon()))
             (self.root / "pid").unlink()
 
-    def test_a_tool_that_is_ended_leaves_nothing(self):
-        """Not a daemon that writes at its pace, nor the key, nor the trace."""
+    def end_the_tool(self, *endings, ignored=()):
+        """Its status after these signals, while a client waits for its daemon."""
         traces = self.root / "traces"
-        traces.mkdir()
+        traces.mkdir(exist_ok=True)
         tool = subprocess.Popen(
             [sys.executable, "-B", "-c",
-             "import os, sys, time, types\n"
+             "import os, signal, sys, time, types\n"
+             f"for one in {[int(s) for s in ignored]}: signal.signal(one, signal.SIG_IGN)\n"
              "sys.modules['nbd'] = types.SimpleNamespace(\n"
              "    Error=OSError, NBD=lambda: types.SimpleNamespace(\n"
              f"        connect_unix=lambda _: os.stat({str(self.root / 'pid')!r}),\n"
@@ -412,11 +448,44 @@ class VolumeTests(unittest.TestCase):
         try:
             daemon = self.daemon()
         finally:
-            tool.send_signal(signal.SIGTERM)
+            for ending in endings:
+                tool.send_signal(ending)
+                time.sleep(0.3)
             said = tool.communicate(timeout=60)[1].decode()
-        self.assertEqual(tool.returncode, 143, said)
-        self.assertTrue(self.gone(daemon))
-        self.assertEqual([*self.work.iterdir(), *traces.iterdir()], [])
+        # It kills one that is left, which would else outlive the test.
+        self.assertTrue(self.gone(daemon), said)
+        self.assertEqual([*self.work.iterdir(), *traces.iterdir()], [], said)
+        (self.root / "pid").unlink()
+        return tool.returncode
+
+    def test_a_tool_that_is_ended_leaves_nothing(self):
+        """Not a daemon that writes at its pace, nor the key, nor the trace."""
+        self.assertEqual(self.end_the_tool(signal.SIGTERM), 128 + signal.SIGTERM)
+        self.assertEqual(self.end_the_tool(signal.SIGHUP), 128 + signal.SIGHUP)
+
+    def test_nohup_keeps_it_running(self):
+        """A campaign of hours may outlive its terminal."""
+        self.assertEqual(
+            self.end_the_tool(signal.SIGHUP, signal.SIGTERM, ignored=[signal.SIGHUP]),
+            128 + signal.SIGTERM)
+
+    def test_the_pages_of_every_file_are_forgotten(self):
+        with self.volume() as volume:
+            (volume.root / "shards").mkdir(parents=True)
+            for name in ("container", "shards/0"):
+                (volume.root / name).write_bytes(b"x")
+            forgotten = []
+
+            def advise(number, start, length, advice):
+                forgotten.append((os.readlink(f"/proc/self/fd/{number}"), start, length, advice))
+            with mock.patch.object(observation.os, "posix_fadvise", advise), \
+                    mock.patch.object(observation.os, "sync") as sync:
+                volume.forget()
+            # A page that is not written yet stays.
+            sync.assert_called()
+            self.assertEqual(forgotten, [
+                (str(volume.root / name), 0, 0, os.POSIX_FADV_DONTNEED)
+                for name in ("container", "shards/0")])
 
     def test_strace_sees_every_thread_and_stops_only_the_traced_calls(self):
         """A paced daemon that stops at every call misses beats."""
@@ -488,6 +557,7 @@ class VolumeTests(unittest.TestCase):
             deadline = time.monotonic() + 30
             while not (self.work / "ready").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
+            time.sleep(0.4)
             return argparse.Namespace(handle=argparse.Namespace(shutdown=lambda: None))
         there = os.getcwd()
         os.chdir(self.work)
@@ -498,6 +568,8 @@ class VolumeTests(unittest.TestCase):
             pass
         self.assertGreater(times["peak_rss_mib"], 100)
         self.assertLess(times["peak_rss_mib"], 200)
+        self.assertGreaterEqual(times["attach_s"], 0.4)
+        self.assertGreaterEqual(times["detach_s"], 0.5)
 
 
 class Disk:
@@ -509,7 +581,7 @@ class Disk:
 
 class FakeVolume:
     """It notes in which order it is used and what the disk does for it."""
-    log, disk, beat = [], Disk(), staticmethod(lambda kind: ())
+    log, places, disk = [], [], Disk()
 
     def __init__(self, binaries, work, size, case):
         self.case, self.root, self.loads = case, work, 0
@@ -535,11 +607,15 @@ class FakeVolume:
         self.disk.read += 1000 << 20
         times = {} if times is None else times
         times["attach_s"] = len(self.log)
+
+        def noted(what, place):
+            self.log.append(what)
+            self.places.append(place)
         yield argparse.Namespace(
             bytes=1 << 28, buffer=bytearray, handle=argparse.Namespace(
-                get_size=lambda: 1 << 28, pwrite=lambda *_: self.log.append("write"),
-                pread=lambda *_: self.log.append("read"), trim=lambda *_: self.log.append("trim"),
-                flush=lambda: None))
+                get_size=lambda: 1 << 28, pwrite=lambda _, at: noted("write", at),
+                pread=lambda _, at: noted("read", at), trim=lambda _, at: noted("trim", at),
+                flush=lambda: self.log.append("flush")))
         self.log.append("detach")
         self.disk.written += 3 << 20
         times.update(detach_s=1.5, peak_rss_mib=50)
@@ -550,7 +626,7 @@ class MeasureTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = pathlib.Path(directory.name)
-        FakeVolume.log, FakeVolume.disk = [], Disk()
+        FakeVolume.log, FakeVolume.places, FakeVolume.disk = [], [], Disk()
         self.volume = FakeVolume
         for name, fake in (("Volume", FakeVolume),
                            ("disk_traffic", lambda _: (FakeVolume.disk.read, FakeVolume.disk.written))):
@@ -563,19 +639,26 @@ class MeasureTests(unittest.TestCase):
                                       "--case", "fixed", *more])
 
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
+        clock = [0.0]
+
         def load(client, one, volume_bytes, buffers, seconds):
+            clock[0] += 20
             self.assertEqual(len(buffers), one.depth)
             FakeVolume.log.append(one.name)
             FakeVolume.disk.read += 200 * one.size
             FakeVolume.disk.written += 500 * one.size
-            return [0.001] * 100
-        with mock.patch.object(observation, "load", load):
+            return [0.001] * 95 + [0.009] * 5
+        with mock.patch.object(observation, "load", load), \
+                mock.patch.object(observation.time, "monotonic", lambda: clock[0]):
             seen = observation.measure_speed(self.arguments("speed"), "fixed", 0)
         # Pages are dropped after the attach, too: it reads some of them.
         self.assertEqual(self.volume.log, ["fill"] + [
             step for one in observation.LOADS
             for step in ("forget", "attach", "forget", one.name, "detach")] + ["removed"])
         one = seen["4 KiB random FUA write, 1 at a time"]
+        # It took longer than it was asked for.
+        self.assertEqual((one["seconds"], one["per_second"]), (20, 5))
+        self.assertEqual((one["p50_ms"], one["p99_ms"]), (1, 9))
         self.assertEqual(one["read_per_byte"], 2)
         self.assertEqual(one["written_per_byte"], round((500 * 4096 + (3 << 20)) / 409600, 1))
         self.assertEqual((one["attach_s"], one["detach_s"], one["peak_rss_mib"]), (18, 1.5, 50))
@@ -590,6 +673,7 @@ class MeasureTests(unittest.TestCase):
             clock[0] += seconds
 
         def calls(lines, path, began, end):
+            self.assertEqual(FakeVolume.log[0], "fill")
             kind = next((w for w in reversed(FakeVolume.log) if w in ("write", "read", "attach")))
             beat = beat_of({"attach": "idle"}.get(kind, kind))
             return [(at / 10 + i / 1000, name, size, i, 0.0005)
@@ -618,6 +702,7 @@ class MeasureTests(unittest.TestCase):
                 self.assertGreater(seen["random write"]["client_requests"], 10)
                 self.assertGreater(seen["random read"]["client_requests"], 10)
                 self.assertEqual(seen["idle"]["client_requests"], 0)
+                self.assertGreater(len(set(FakeVolume.places)), len(FakeVolume.places) * 0.9)
 
     def test_each_round_has_another_order(self):
         """What the first one leaves behind must not look like idleness."""
@@ -626,9 +711,22 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(len(orders), 6)
 
     def test_a_disk_that_others_write_to_is_refused(self):
-        self.trace_of(lambda _: TraceTests.BEAT, 1_500_000)
+        """Its beats write 1.4 MiB/s; another 1.4 is no noise."""
+        self.trace_of(lambda _: TraceTests.BEAT, 1_600_000)
         with self.assertRaisesRegex(ValueError, "other"):
-            self.trace_of(lambda _: TraceTests.BEAT, 20_000_000)
+            self.trace_of(lambda _: TraceTests.BEAT, 2_900_000)
+
+    def copies(self, copy, *more, case="write-oblivious:write_interval_ms=100"):
+        slept = []
+
+        def look(_):
+            FakeVolume.log.append("look")
+            return {"files": len(FakeVolume.log)}
+        with mock.patch.object(observation, "copy", copy), \
+                mock.patch.object(observation, "look", look), \
+                mock.patch.object(observation.time, "sleep", slept.append):
+            seen = observation.observe_copies(self.arguments("copies", *more), case, 0)
+        return seen, slept
 
     def test_copies_are_compared_with_the_one_before(self):
         contents = iter(range(100))
@@ -638,22 +736,50 @@ class MeasureTests(unittest.TestCase):
             # Each copy differs from the one before in its own page.
             return {"container": b"".join(
                 bytes([page < number]) * PAGE for page in range(10))}
-        slept = []
-        nothing = dict.fromkeys(("files", "bytes"), 0)
-        with mock.patch.object(observation, "copy", copy), \
-                mock.patch.object(observation, "look", lambda _: nothing), \
-                mock.patch.object(observation.time, "sleep", slept.append):
-            args = self.arguments("copies", "--requests", "20")
-            seen = observation.observe_copies(args, "write-oblivious:write_interval_ms=100", 0)
-        self.assertEqual([c["pages"] for c in seen["changed_by"]], [1] * 6)
-        self.assertEqual([c["work"] for c in seen["changed_by"]],
+        seen, slept = self.copies(copy, "--requests", "20")
+        changes = seen["changed_by"]
+        self.assertEqual([c["pages"] for c in changes], [1] * 6)
+        self.assertEqual([c["stretches"] for c in changes],
+                         [[["container", page, 1]] for page in range(6)])
+        self.assertEqual([c.get("changed_the_last_time_too") for c in changes],
+                         [None, None, 0, 0, None, None])
+        self.assertEqual([c["work"] for c in changes],
                          ["one_place", "many_places", "one_place", "many_places",
                           "reads", "discards"])
-        self.assertEqual([FakeVolume.log.count(w) for w in ("write", "read", "trim")],
-                         [80, 20, 20])
         # A steady pace is watched equally long whatever is done.
         self.assertEqual([round(s) for s in slept], [50] * 6)
-        self.assertEqual(seen["changed_by"][0]["detach_s"], 1.5)
+        self.assertEqual(changes[0]["detach_s"], 1.5)
+
+    def test_a_page_that_changes_every_time_is_seen_again(self):
+        contents = iter(range(100))
+        seen, _ = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE})
+        self.assertEqual([c.get("changed_the_last_time_too") for c in seen["changed_by"]],
+                         [None, None, 1, 1, None, None])
+
+    def test_the_copies_are_of_what_they_say(self):
+        """A full volume that was looked at before the fill, or writes to many
+        places that went to one, would show that everything is hidden."""
+        contents = iter(range(100))
+        seen, _ = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                              "--requests", "20")
+        self.assertEqual(FakeVolume.log[:4], ["look", "fill", "look", "attach"])
+        self.assertEqual((seen["empty"], seen["full"]), ({"files": 1}, {"files": 3}))
+        works = " ".join(FakeVolume.log[3:]).split("attach ")[1:]
+        self.assertEqual([w.split()[:-1] for w in works[:5]],
+                         [["write", "flush"] * 20] * 4 + [["read"] * 20])
+        self.assertEqual(works[5].split()[:40], ["trim", "flush"] * 20)
+        places = [FakeVolume.places[k:k + 20] for k in range(0, 120, 20)]
+        self.assertEqual([len(set(p)) for p in places], [1, 20, 1, 20, 20, 20])
+        self.assertGreater(max(places[1]) - min(places[1]), 1 << 27)
+        self.assertEqual([places[0], places[1]], [places[2], places[3]])
+
+    def test_work_that_outlasts_the_steady_pace_is_refused(self):
+        """It would be attached longer than the others."""
+        now = itertools.count(0, 60)
+        contents = iter(range(100))
+        with mock.patch.object(observation.time, "monotonic", lambda: next(now)), \
+                self.assertRaisesRegex(ValueError, "beats"):
+            self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE})
 
 
 class ClientTests(unittest.TestCase):

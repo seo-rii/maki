@@ -383,8 +383,8 @@ With `maki-benchmark`, as in the first table, 4 KiB random writes with a FLUSH
 every 64 reach 700 to 860/s in `oblivious`, and 128 KiB sequential ones 3 to
 5 MiB/s. Most of the time goes to the processor: a path is read for every page
 that is read or changed, every page of it is decrypted, and one path follows
-the other. At a [steady pace](#write-at-a-steady-pace), measured once like the
-table before:
+the other. The same volume at a [steady pace](#write-at-a-steady-pace), measured
+in one round:
 
 | Workload | Batches of 16 every 100 ms | 64 every 200 ms | 64 every 1000 ms, `write_buffer_bytes = "1MiB"` |
 |---|---|---|---|
