@@ -183,7 +183,9 @@ fn borrowed_request_preserves_wire_bytes_for_all_payload_encodings() {
         let context = context(profile);
         for encoding in [
             PayloadEncoding::Base64,
+            PayloadEncoding::Base64Unpadded,
             PayloadEncoding::Base64Url,
+            PayloadEncoding::Base64UrlPadded,
             PayloadEncoding::HexLower,
             PayloadEncoding::HexUpper,
         ] {
@@ -363,7 +365,9 @@ fn only_surviving_payload_mappings_are_encoded_once() {
     let items = [(0, &bytes[..63]), (1, &bytes[..64]), (2, &bytes[..])];
     for encoding in [
         PayloadEncoding::Base64,
+        PayloadEncoding::Base64Unpadded,
         PayloadEncoding::Base64Url,
+        PayloadEncoding::Base64UrlPadded,
         PayloadEncoding::HexLower,
         PayloadEncoding::HexUpper,
     ] {

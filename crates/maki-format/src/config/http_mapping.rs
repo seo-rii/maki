@@ -11,15 +11,19 @@
 
 use std::collections::BTreeMap;
 
-use super::{invalid, BodyConfig, ConfigError, FieldMapping};
+use super::{invalid, BodyConfig, ConfigError, FieldMapping, ResponseConfig};
 
-/// Encoding of a binary payload in a JSON request field or response.
+/// Encoding of a binary payload in a JSON field, or as a whole text body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpPayloadEncoding {
     /// `base64`: RFC 4648 §4 alphabet, padded. The default.
     Base64,
+    /// `base64-unpadded`: RFC 4648 §4 alphabet, unpadded.
+    Base64Unpadded,
     /// `base64url`: RFC 4648 §5 alphabet, unpadded.
     Base64Url,
+    /// `base64url-padded`: RFC 4648 §5 alphabet, padded.
+    Base64UrlPadded,
     /// `hex-lower` (alias `hex`).
     HexLower,
     /// `hex-upper`.
@@ -32,11 +36,25 @@ impl HttpPayloadEncoding {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "base64" => Some(Self::Base64),
+            "base64-unpadded" => Some(Self::Base64Unpadded),
             "base64url" => Some(Self::Base64Url),
+            "base64url-padded" => Some(Self::Base64UrlPadded),
             "hex-lower" | "hex" => Some(Self::HexLower),
             "hex-upper" => Some(Self::HexUpper),
             _ => None,
         }
+    }
+
+    /// `parse`, with the default for an unset name and the supported names
+    /// in the error, which names no configuration section.
+    fn parse_or_default(name: Option<&str>) -> Result<Self, String> {
+        let name = name.unwrap_or("base64");
+        Self::parse(name).ok_or_else(|| {
+            format!(
+                "unknown payload encoding {name:?} (supported: base64, base64-unpadded, \
+                 base64url, base64url-padded, hex-lower, hex-upper)"
+            )
+        })
     }
 }
 
@@ -78,17 +96,7 @@ impl HttpFieldSource {
             )),
         };
         match source {
-            "payload" => {
-                let name = encoding.unwrap_or("base64");
-                HttpPayloadEncoding::parse(name)
-                    .map(Self::Payload)
-                    .ok_or_else(|| {
-                        format!(
-                            "unknown payload encoding {name:?} (supported: base64, base64url, \
-                             hex-lower, hex-upper)"
-                        )
-                    })
-            }
+            "payload" => HttpPayloadEncoding::parse_or_default(encoding).map(Self::Payload),
             "unit_index" => fixed(Self::UnitIndex, "an unsigned JSON integer"),
             "volume_id" => fixed(Self::VolumeId, "a hyphenated UUID string"),
             "compatibility_id" => fixed(Self::CompatibilityId, "a JSON string"),
@@ -266,11 +274,18 @@ impl BodyConfig {
     /// source, request pointers without a leading `/`, pointers whose
     /// fields would replace one another on the wire (including fields at,
     /// under or above a batch `items_path`), an item source (payload, unit
-    /// index, position) among the top-level fields of a batch, and
-    /// `item_fields` on a per-item body. `op` names the operation in
-    /// errors. Does not look at `type`: a raw body sends no fields.
+    /// index, position) among the top-level fields of a batch,
+    /// `item_fields` on a per-item body, and an `encoding` of the body,
+    /// which only a text body has. `op` names the operation in errors.
+    /// Does not look at `type`: a raw or text body sends no fields.
     pub fn request_mapping(&self, op: &str) -> Result<HttpRequestMapping, ConfigError> {
         let body = format!("crypto.http.{op}.body");
+        if self.encoding.is_some() {
+            return Err(invalid(format!(
+                "[{body}] encoding applies to type = \"text\" alone; a JSON body encodes its \
+                 payload field: set encoding in that entry of fields or item_fields"
+            )));
+        }
         let fields = parse_fields(&format!("{body}.fields"), &self.fields)?;
         let item_fields = parse_fields(&format!("{body}.item_fields"), &self.item_fields)?;
         if self.items_path.is_some() {
@@ -337,4 +352,56 @@ impl BodyConfig {
         }
         Ok(mapping)
     }
+
+    /// The encoding of a `type = "text"` body, whose whole content is one
+    /// item's payload, parsed as the HTTP provider sends it. Refuses the
+    /// keys of a JSON mapping: no field would reach the wire. `op` names
+    /// the operation in errors.
+    pub fn text_encoding(&self, op: &str) -> Result<HttpPayloadEncoding, ConfigError> {
+        refuse_text_keys(
+            &format!("crypto.http.{op}.body"),
+            "sends the encoded payload alone, one unit per request",
+            &[
+                ("fields", !self.fields.is_empty()),
+                ("items_path", self.items_path.is_some()),
+                ("item_fields", !self.item_fields.is_empty()),
+            ],
+        )?;
+        HttpPayloadEncoding::parse_or_default(self.encoding.as_deref())
+            .map_err(|error| invalid(format!("[crypto.http.{op}.body] {error}")))
+    }
+}
+
+impl ResponseConfig {
+    /// The encoding of a `type = "text"` response, as
+    /// [`BodyConfig::text_encoding`].
+    pub fn text_encoding(&self, op: &str) -> Result<HttpPayloadEncoding, ConfigError> {
+        refuse_text_keys(
+            &format!("crypto.http.{op}.response"),
+            "is the encoded payload alone, with no unit echo",
+            &[
+                ("data_path", self.data_path.is_some()),
+                ("items_path", self.items_path.is_some()),
+                ("item_index_path", self.item_index_path.is_some()),
+            ],
+        )?;
+        HttpPayloadEncoding::parse_or_default(self.encoding.as_deref())
+            .map_err(|error| invalid(format!("[crypto.http.{op}.response] {error}")))
+    }
+}
+
+/// Refuse the keys of a JSON mapping, each with whether it is set, in a
+/// `type = "text"` section. Names the keys, never their values.
+fn refuse_text_keys(section: &str, is: &str, keys: &[(&str, bool)]) -> Result<(), ConfigError> {
+    let set: Vec<&str> = keys
+        .iter()
+        .filter_map(|(key, set)| set.then_some(*key))
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "[{section}] type = \"text\" {is}, and takes no {}; remove them or use type = \"json\"",
+        set.join(", ")
+    )))
 }

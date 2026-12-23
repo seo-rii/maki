@@ -1269,12 +1269,26 @@ timeouts
 Supported payload encodings:
 
 ```text
-raw         (HTTP body or response type = "raw": the bytes themselves)
-base64      (RFC 4648 §4, padded; the default)
-base64url   (RFC 4648 §5, unpadded)
-hex-lower   (alias hex)
+raw               (HTTP body or response type = "raw": the bytes themselves)
+base64            (RFC 4648 §4, padded; the default)
+base64-unpadded   (RFC 4648 §4, unpadded)
+base64url         (RFC 4648 §5, unpadded)
+base64url-padded  (RFC 4648 §5, padded)
+hex-lower         (alias hex)
 hex-upper
 ```
+
+An HTTP body or response is JSON (`type = "json"`), the payload's own bytes
+(`"raw"`) or the payload in one of the encodings above and nothing else
+(`"text"`). A text body or response carries one unit. It has no field, so
+configuration validation MUST reject the keys of a JSON mapping in it, a text
+response to a batch, and a declared context binding with a text body, as with
+a raw one. A payload is decoded strictly in every type: another alphabet,
+missing or surplus padding, non-zero trailing bits, and in a text response any
+byte beside the payload (white space, a line end, quotes) are contract
+violations. Hexadecimal digits are read in either case. A raw or text encrypt
+response whose payload is shorter than its plaintext MUST be refused as a
+contract violation: nothing else in it tells a ciphertext from another body.
 
 Only the payload is encoded. Every other HTTP field source has one fixed JSON
 representation and takes no `encoding`: `unit_index`, `format_version` and

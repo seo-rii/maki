@@ -4,9 +4,9 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write as _;
 
 use base64::display::Base64Display;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use maki_crypto::remote::{FixedRequestWriter, RequestLength};
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
@@ -95,14 +95,8 @@ impl Serialize for Wire<'_> {
             MappedValue::Scalar(value) => {
                 if let (Some(total), Scalar::Payload(encoding, data)) = (self.payload_bytes, value)
                 {
-                    let length = match encoding {
-                        PayloadEncoding::Base64 => base64::encoded_len(data.len(), true),
-                        PayloadEncoding::Base64Url => base64::encoded_len(data.len(), false),
-                        PayloadEncoding::HexLower | PayloadEncoding::HexUpper => {
-                            data.len().checked_mul(2)
-                        }
-                    };
-                    let next = length
+                    let next = encoding
+                        .encoded_len(data.len())
                         .and_then(|n| total.get().checked_add(n))
                         .ok_or_else(|| S::Error::custom("serialized request size overflow"))?;
                     total.set(next);
@@ -153,19 +147,33 @@ impl Serialize for Scalar<'_> {
             PAYLOADS_ENCODED.set(PAYLOADS_ENCODED.get() + 1);
         }
         match self {
-            Self::Payload(PayloadEncoding::Base64, payload) => {
-                serializer.collect_str(&Base64Display::new(payload, &STANDARD))
-            }
-            Self::Payload(PayloadEncoding::Base64Url, payload) => {
-                serializer.collect_str(&Base64Display::new(payload, &URL_SAFE_NO_PAD))
-            }
-            Self::Payload(encoding, payload) => serializer.collect_str(&HexDisplay {
+            Self::Payload(encoding, payload) => serializer.collect_str(&Encoded {
+                encoding: *encoding,
                 bytes: payload,
-                upper: matches!(encoding, PayloadEncoding::HexUpper),
             }),
             Self::Number(number) => serializer.serialize_u64(*number),
             Self::Text(text) => serializer.serialize_str(text),
             Self::Uuid(uuid) => uuid.serialize(serializer),
+        }
+    }
+}
+
+/// A payload written in its encoding, chunk by chunk from the stack: no
+/// owned string of it exists.
+struct Encoded<'a> {
+    encoding: PayloadEncoding,
+    bytes: &'a [u8],
+}
+
+impl fmt::Display for Encoded<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.encoding.base64() {
+            Some(form) => Base64Display::new(self.bytes, form.engine).fmt(formatter),
+            None => HexDisplay {
+                bytes: self.bytes,
+                upper: matches!(self.encoding, PayloadEncoding::HexUpper),
+            }
+            .fmt(formatter),
         }
     }
 }
@@ -194,6 +202,25 @@ impl fmt::Display for HexDisplay<'_> {
         }
         Ok(())
     }
+}
+
+/// A text body: the encoded payload alone, in guarded storage of its exact
+/// length.
+pub(super) fn encode_text(
+    encoding: PayloadEncoding,
+    payload: &[u8],
+) -> Result<SecretBuffer, CryptoError> {
+    let length = encoding.encoded_len(payload.len()).ok_or_else(|| {
+        CryptoError::NonRetryableRequest("request encode failed: request size overflow".into())
+    })?;
+    let mut writer = FixedRequestWriter::new(length)?;
+    let encoded = Encoded {
+        encoding,
+        bytes: payload,
+    };
+    write!(writer, "{encoded}")
+        .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
+    finish(writer)
 }
 
 pub(super) fn encode_single(
@@ -284,6 +311,10 @@ pub(super) fn serialize_fixed(
     let mut writer = FixedRequestWriter::new(length)?;
     serde_json::to_writer(&mut writer, value)
         .map_err(|e| CryptoError::NonRetryableRequest(format!("request encode failed: {e}")))?;
+    finish(writer)
+}
+
+fn finish(writer: FixedRequestWriter) -> Result<SecretBuffer, CryptoError> {
     writer.finish().ok_or_else(|| {
         CryptoError::NonRetryableRequest(
             "request encode failed: serialized request size changed".into(),

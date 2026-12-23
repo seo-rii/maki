@@ -11,6 +11,17 @@ fn base64_len(bytes: u64) -> u64 {
     bytes.div_ceil(3).saturating_mul(4)
 }
 
+/// The length of `bytes` payload bytes in `encoding`.
+fn encoded_len(encoding: HttpPayloadEncoding, bytes: u64) -> u64 {
+    match encoding {
+        HttpPayloadEncoding::Base64 | HttpPayloadEncoding::Base64UrlPadded => base64_len(bytes),
+        HttpPayloadEncoding::Base64Unpadded | HttpPayloadEncoding::Base64Url => {
+            bytes.saturating_mul(4).div_ceil(3)
+        }
+        HttpPayloadEncoding::HexLower | HttpPayloadEncoding::HexUpper => bytes.saturating_mul(2),
+    }
+}
+
 fn varint_len(value: u64) -> u64 {
     u64::from((64 - value.leading_zeros()).max(1).div_ceil(7))
 }
@@ -147,22 +158,19 @@ impl VolumeConfig {
             // An omitted response mapping is a raw single-item response.
             return Ok(payload);
         };
+        if batch && response.response_type != "json" {
+            return Err(invalid("batched HTTP responses require type = json"));
+        }
         if response.response_type == "raw" {
-            if batch {
-                return Err(invalid("batched HTTP responses require type = json"));
-            }
             return Ok(payload);
         }
         // The spellings the request side and the provider accept.
-        let encoded =
-            match HttpPayloadEncoding::parse(response.encoding.as_deref().unwrap_or("base64")) {
-                Some(HttpPayloadEncoding::Base64) => base64_len(payload),
-                Some(HttpPayloadEncoding::Base64Url) => payload.saturating_mul(4).div_ceil(3),
-                Some(HttpPayloadEncoding::HexLower | HttpPayloadEncoding::HexUpper) => {
-                    payload.saturating_mul(2)
-                }
-                None => return Err(invalid("unsupported HTTP response payload encoding")),
-            };
+        let encoding = HttpPayloadEncoding::parse(response.encoding.as_deref().unwrap_or("base64"))
+            .ok_or_else(|| invalid("unsupported HTTP response payload encoding"))?;
+        let encoded = encoded_len(encoding, payload);
+        if response.response_type == "text" {
+            return Ok(encoded);
+        }
         let data_path = response.data_path.as_deref().unwrap_or("");
         if !batch && response.data_path.is_none() {
             return Err(invalid("single-item HTTP JSON response requires data_path"));

@@ -684,6 +684,17 @@ comparisons.
 
 ### Added
 
+- **Use an HTTP crypto endpoint that speaks bare text.** `type = "text"` in
+  `[crypto.http.<operation>.body]` or `.response` sends or reads the payload
+  in its `encoding` and nothing else, so an endpoint that takes and returns
+  plain base64 or hex needs no JSON around it. The body and the response are
+  set apart, and either can stay JSON or raw. Such a request carries no
+  context, so `context_binding` cannot be declared with it. Two encodings are
+  new everywhere a payload takes one: `base64url-padded`, as Python's
+  `urlsafe_b64encode` writes it, and `base64-unpadded`. Existing
+  configurations are read as before. [Which mapping fits an
+  endpoint](docs/configuration.md#remote-http-mapping)
+
 - **Hide what is read, without holding the volume in memory.**
   `maki volume setup <name> --size <size> --container oblivious`, or
   `layout = "oblivious"` in `[backing.container]`, keeps a new volume in an

@@ -30,7 +30,9 @@ After a per-item or batch JSON response has been parsed into its owned guarded
 tree of selected values, the original guarded HTTP body is dropped before
 payload decoding starts. This shortens the overlap between the wire
 representation and decoded outputs; the tree still holds its encoded strings
-until extraction finishes.
+until extraction finishes. A `type = "text"` response is decoded straight from
+the guarded HTTP body, which is erased once its payload has been decoded or
+refused.
 
 Focused allocation regressions observe the selected output immediately before
 deallocation and show that malformed Base64 and hex inputs no longer release a
@@ -46,6 +48,9 @@ object keys and structural storage; it does not build a `serde_json::Value`
 request document or an owned base64/hex payload string. Dynamic JSON pointers
 retain their sequential replacement rules, decoded key ordering and batch
 insertion order. Owned decoded keys are erased on replacement, error and drop.
+
+A `type = "text"` request is the encoded payload alone, written once into a
+fixed `SecretBuffer` of its exact length.
 
 A counting pass streams the same borrowed plan without allocating encoded
 output. Checked arithmetic rejects overflow and capacities beyond the

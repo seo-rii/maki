@@ -651,8 +651,14 @@ pub struct CredentialRef {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyConfig {
+    /// "json", "raw" (the payload's own bytes) or "text" (the payload in
+    /// `encoding` and nothing else).
     #[serde(rename = "type", default = "d_json")]
     pub body_type: String,
+    /// Payload encoding of a text body (see [`HttpPayloadEncoding`]); a
+    /// JSON body sets it in its payload field.
+    #[serde(default)]
+    pub encoding: Option<String>,
     /// Top-level fields (JSON pointers → sources).
     #[serde(default)]
     pub fields: BTreeMap<String, FieldMapping>,
@@ -667,8 +673,8 @@ pub struct BodyConfig {
 
 impl BodyConfig {
     /// One request carries several items: a JSON body with `items_path`.
-    /// A raw body, or a JSON body without `items_path`, sends one request
-    /// per item (and never sends `item_fields`).
+    /// A raw or text body, or a JSON body without `items_path`, sends one
+    /// request per item (and never sends `item_fields`).
     pub fn is_batch(&self) -> bool {
         self.body_type == "json" && self.items_path.is_some()
     }
@@ -693,6 +699,7 @@ pub struct FieldMapping {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseConfig {
+    /// "json", "raw" or "text", as for [`BodyConfig`].
     #[serde(rename = "type", default = "d_json")]
     pub response_type: String,
     /// Pointer to the payload (single-item), or within each batch element.
@@ -2941,22 +2948,44 @@ fn validate_http_op(name: &str, op: &HttpOpConfig) -> Result<(), ConfigError> {
         }
     }
     let body_is_batch = op.body.as_ref().is_some_and(BodyConfig::is_batch);
-    let mapping = match &op.body {
-        Some(body) if body.body_type == "json" => Some(body.request_mapping(name)?),
-        Some(body) if body.body_type != "raw" => {
-            return Err(invalid(format!(
-                "[crypto.http.{name}.body] type {:?} must be json or raw",
-                body.body_type
-            )));
+    let mut mapping = None;
+    if let Some(body) = &op.body {
+        match body.body_type.as_str() {
+            "json" => mapping = Some(body.request_mapping(name)?),
+            "text" => {
+                body.text_encoding(name)?;
+            }
+            "raw" if body.encoding.is_some() => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.body] type = \"raw\" sends the payload's own bytes and \
+                     takes no encoding; use type = \"text\" to send it encoded"
+                )));
+            }
+            "raw" => {}
+            other => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.body] type {other:?} must be json, raw or text"
+                )));
+            }
         }
-        _ => None,
-    };
+    }
     if let Some(response) = &op.response {
-        if !["json", "raw"].contains(&response.response_type.as_str()) {
-            return Err(invalid(format!(
-                "[crypto.http.{name}.response] type {:?} must be json or raw",
-                response.response_type
-            )));
+        match response.response_type.as_str() {
+            "json" | "raw" => {}
+            "text" if body_is_batch => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.response] a batch requires type = \"json\": a text \
+                     response carries one unit"
+                )));
+            }
+            "text" => {
+                response.text_encoding(name)?;
+            }
+            other => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.response] type {other:?} must be json, raw or text"
+                )));
+            }
         }
         if !body_is_batch
             && response.response_type == "json"
@@ -3606,8 +3635,8 @@ impl VolumeConfig {
         // the unit index of every item.
         if crypto.capabilities.context_binding != "none" {
             for (name, op) in [("encrypt", encrypt), ("decrypt", decrypt)] {
-                // Only mappings that reach the wire count: a raw body
-                // sends the payload alone, item_fields are sent only
+                // Only mappings that reach the wire count: a raw or text
+                // body sends the payload alone, item_fields are sent only
                 // inside a batch (BUG-093), and pointers that would
                 // replace a counted field were refused above.
                 let mapping = match op.body.as_ref().filter(|b| b.body_type == "json") {

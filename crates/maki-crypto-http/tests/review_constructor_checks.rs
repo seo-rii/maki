@@ -190,4 +190,7 @@ fn a_batch_whose_response_has_no_item_array_is_refused() {
     let mut op = batch_op();
     op.response.kind = RespKind::Raw;
     refused(spec(URL, op), "raw batch response");
+    let mut op = batch_op();
+    op.response.kind = RespKind::Text;
+    refused(spec(URL, op), "text batch response");
 }

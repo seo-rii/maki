@@ -23,6 +23,9 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::{
+    GeneralPurpose, STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+};
 use base64::Engine as _;
 use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
@@ -193,7 +196,9 @@ pub fn zeroize_json(value: &mut Value) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadEncoding {
     Base64,
+    Base64Unpadded,
     Base64Url,
+    Base64UrlPadded,
     HexLower,
     HexUpper,
 }
@@ -202,14 +207,49 @@ impl From<HttpPayloadEncoding> for PayloadEncoding {
     fn from(encoding: HttpPayloadEncoding) -> Self {
         match encoding {
             HttpPayloadEncoding::Base64 => Self::Base64,
+            HttpPayloadEncoding::Base64Unpadded => Self::Base64Unpadded,
             HttpPayloadEncoding::Base64Url => Self::Base64Url,
+            HttpPayloadEncoding::Base64UrlPadded => Self::Base64UrlPadded,
             HttpPayloadEncoding::HexLower => Self::HexLower,
             HttpPayloadEncoding::HexUpper => Self::HexUpper,
         }
     }
 }
 
+/// One of the four base64 encodings. The engine decodes strictly: its own
+/// alphabet, canonical padding or none, and zero trailing bits.
+struct Base64Form {
+    engine: &'static GeneralPurpose,
+    padded: bool,
+    /// The alphabet's name in errors.
+    name: &'static str,
+}
+
 impl PayloadEncoding {
+    /// How a base64 encoding is written; `None` for hexadecimal.
+    fn base64(self) -> Option<Base64Form> {
+        let (engine, padded, name) = match self {
+            Self::Base64 => (&STANDARD, true, "base64"),
+            Self::Base64Unpadded => (&STANDARD_NO_PAD, false, "base64"),
+            Self::Base64Url => (&URL_SAFE_NO_PAD, false, "base64url"),
+            Self::Base64UrlPadded => (&URL_SAFE, true, "base64url"),
+            Self::HexLower | Self::HexUpper => return None,
+        };
+        Some(Base64Form {
+            engine,
+            padded,
+            name,
+        })
+    }
+
+    /// The length of `bytes` payload bytes encoded; `None` on overflow.
+    fn encoded_len(self, bytes: usize) -> Option<usize> {
+        match self.base64() {
+            Some(form) => base64::encoded_len(bytes, form.padded),
+            None => bytes.checked_mul(2),
+        }
+    }
+
     /// The configuration spelling, as validation parses it.
     pub fn parse(s: &str) -> Result<Self, CryptoError> {
         HttpPayloadEncoding::parse(s)
@@ -218,10 +258,9 @@ impl PayloadEncoding {
     }
 
     pub fn encode(&self, data: &[u8]) -> String {
-        match self {
-            Self::Base64 => base64::engine::general_purpose::STANDARD.encode(data),
-            Self::Base64Url => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data),
-            Self::HexLower | Self::HexUpper => {
+        match self.base64() {
+            Some(form) => form.engine.encode(data),
+            None => {
                 let digits = if matches!(self, Self::HexUpper) {
                     b"0123456789ABCDEF"
                 } else {
@@ -251,10 +290,11 @@ impl PayloadEncoding {
     fn decode_secret(&self, s: &str) -> Result<SecretBuffer, CryptoError> {
         let bad = |e: String| CryptoError::Contract(format!("payload decode failed: {e}"));
         let bytes = s.as_bytes();
-        let decoded_len = match self {
-            Self::Base64 => {
+        let form = self.base64();
+        let decoded_len = match &form {
+            Some(form) if form.padded => {
                 if !bytes.len().is_multiple_of(4) {
-                    return Err(bad("invalid base64 length".to_string()));
+                    return Err(bad(format!("invalid {} length", form.name)));
                 }
                 let padding =
                     usize::from(bytes.ends_with(b"=")) + usize::from(bytes.ends_with(b"=="));
@@ -263,10 +303,10 @@ impl PayloadEncoding {
                     .and_then(|length| length.checked_sub(padding))
                     .ok_or_else(|| bad("invalid base64 padding".to_string()))?
             }
-            Self::Base64Url => {
+            Some(form) => {
                 let remainder = bytes.len() % 4;
                 if remainder == 1 {
-                    return Err(bad("invalid base64url length".to_string()));
+                    return Err(bad(format!("invalid {} length", form.name)));
                 }
                 (bytes.len() / 4)
                     .checked_mul(3)
@@ -279,7 +319,7 @@ impl PayloadEncoding {
                     })
                     .ok_or_else(|| bad("decoded payload length overflow".to_string()))?
             }
-            Self::HexLower | Self::HexUpper => {
+            None => {
                 if !bytes.len().is_multiple_of(2) {
                     return Err(bad("odd hex length".to_string()));
                 }
@@ -290,24 +330,17 @@ impl PayloadEncoding {
         // A malformed symbol near the end must wipe the partial plaintext,
         // and a fixed-size allocation cannot abandon plaintext while growing.
         let mut decoded = SecretBuffer::zeroed(decoded_len);
-        match self {
-            Self::Base64 => {
-                let written = base64::engine::general_purpose::STANDARD
+        match form {
+            Some(form) => {
+                let written = form
+                    .engine
                     .decode_slice(s, decoded.expose_mut())
                     .map_err(|e| bad(base64_refusal(&e).to_string()))?;
                 if written != decoded_len {
                     return Err(bad("decoded payload length mismatch".to_string()));
                 }
             }
-            Self::Base64Url => {
-                let written = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode_slice(s, decoded.expose_mut())
-                    .map_err(|e| bad(base64_refusal(&e).to_string()))?;
-                if written != decoded_len {
-                    return Err(bad("decoded payload length mismatch".to_string()));
-                }
-            }
-            Self::HexLower | Self::HexUpper => {
+            None => {
                 let digit = |byte: u8| match byte {
                     b'0'..=b'9' => Some(byte - b'0'),
                     b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -382,6 +415,9 @@ impl FieldSource {
 pub enum BodySpec {
     /// Body bytes are the payload itself (one request per item).
     Raw,
+    /// The body is the encoded payload and nothing else (one request per
+    /// item).
+    Text(PayloadEncoding),
     Json {
         fields: Vec<(String, FieldSource)>,
         /// Batch: pointer to the array of per-item objects. Absent = one
@@ -393,7 +429,11 @@ pub enum BodySpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RespKind {
+    /// The body is the payload itself.
     Raw,
+    /// The body is the payload in the response's `encoding`, to its last
+    /// byte.
+    Text,
     Json,
 }
 
@@ -569,7 +609,7 @@ pub struct HttpCryptoProvider {
 struct RequestTarget {
     method: reqwest::Method,
     url: reqwest::Url,
-    default_json_type: bool,
+    default_content_type: Option<&'static str>,
 }
 
 impl std::fmt::Debug for HttpCryptoProvider {
@@ -827,7 +867,7 @@ fn op_spec(
     // error erases them.
     let mut headers = resolve_headers(op_cfg, keys)?;
     let body = body_spec(operation, op_cfg)?;
-    let response = response_spec(op_cfg)?;
+    let response = response_spec(operation, op_cfg)?;
     Ok(OpSpec {
         method: op_cfg.method.to_ascii_uppercase(),
         path: op_cfg.path.clone(),
@@ -911,14 +951,20 @@ fn resolve_header_value(
     Ok(resolved)
 }
 
-/// The request body of an operation: raw, or the JSON mapping parsed by
-/// the parser validation uses, so sources, encodings and pointers are
-/// refused here exactly as there.
+/// The request body of an operation: raw, encoded text, or the JSON
+/// mapping, the latter two parsed by the parser validation uses, so
+/// sources, encodings and pointers are refused here exactly as there.
 fn body_spec(
     operation: &str,
     op_cfg: &maki_format::config::HttpOpConfig,
 ) -> Result<BodySpec, CryptoError> {
     let body_cfg = match &op_cfg.body {
+        Some(body_cfg) if body_cfg.body_type == "text" => {
+            let encoding = body_cfg
+                .text_encoding(operation)
+                .map_err(|e| fatal(e.to_string()))?;
+            return Ok(BodySpec::Text(encoding.into()));
+        }
         Some(body_cfg) if body_cfg.body_type != "raw" => body_cfg,
         _ => return Ok(BodySpec::Raw),
     };
@@ -938,9 +984,12 @@ fn body_spec(
     })
 }
 
-/// The response mapping of an operation: a raw body, or JSON with the
-/// configured paths and payload encoding (base64 by default).
-fn response_spec(op_cfg: &maki_format::config::HttpOpConfig) -> Result<RespSpec, CryptoError> {
+/// The response mapping of an operation: a raw body, encoded text, or JSON
+/// with the configured paths; the payload encoding is base64 by default.
+fn response_spec(
+    operation: &str,
+    op_cfg: &maki_format::config::HttpOpConfig,
+) -> Result<RespSpec, CryptoError> {
     Ok(
         match op_cfg
             .response
@@ -951,6 +1000,16 @@ fn response_spec(op_cfg: &maki_format::config::HttpOpConfig) -> Result<RespSpec,
                 kind: RespKind::Raw,
                 data_path: None,
                 encoding: PayloadEncoding::Base64,
+                items_path: None,
+                item_index_path: None,
+            },
+            Some(r) if r.response_type == "text" => RespSpec {
+                kind: RespKind::Text,
+                data_path: None,
+                encoding: r
+                    .text_encoding(operation)
+                    .map_err(|e| fatal(e.to_string()))?
+                    .into(),
                 items_path: None,
                 item_index_path: None,
             },
@@ -1258,17 +1317,23 @@ fn request_target(base_url: &str, op: &OpSpec) -> Result<RequestTarget, CryptoEr
     };
     url.set_query(combined_query.as_deref());
     url.set_fragment(None);
-    // An explicit media type also applies to JSON, including vendor
-    // types. Appending the default would send two Content-Type fields.
-    let default_json_type = matches!(&op.body, BodySpec::Json { .. })
-        && !op
-            .headers
+    // An explicit media type also applies to JSON and text, including
+    // vendor types. Appending the default would send two Content-Type
+    // fields.
+    let default_content_type = match &op.body {
+        BodySpec::Raw => None,
+        BodySpec::Text(_) => Some("text/plain"),
+        BodySpec::Json { .. } => Some("application/json"),
+    }
+    .filter(|_| {
+        !op.headers
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    });
     Ok(RequestTarget {
         method,
         url,
-        default_json_type,
+        default_content_type,
     })
 }
 
@@ -1432,8 +1497,8 @@ impl HttpCryptoProvider {
         for (name, value) in &op.headers {
             request = request.header(name, value);
         }
-        if target.default_json_type {
-            request = request.header("content-type", "application/json");
+        if let Some(media_type) = target.default_content_type {
+            request = request.header("content-type", media_type);
         }
         let response = request
             .body(body)
@@ -1485,22 +1550,26 @@ impl HttpCryptoProvider {
         unit_index: u64,
         payload_len: usize,
     ) -> Result<SecretBuffer, CryptoError> {
+        let result = Self::parse_single(op, response, unit_index)?;
         // The whole raw body becomes the unit's ciphertext, and nothing
         // else in it distinguishes ciphertext from, say, a proxy's error
-        // page, so it must be at least as long as its plaintext. This
-        // belongs to the raw mapping, not to CheckedProvider: compact
+        // page, so it must be at least as long as its plaintext. A text
+        // body has only its alphabet: `busy` is well-formed base64. This
+        // belongs to these mappings, not to CheckedProvider: compact
         // provider encodings are valid in general (BUG-049, BUG-053).
-        if direction == Direction::Encrypt
-            && op.response.kind == RespKind::Raw
-            && response.len() < payload_len
-        {
+        let what = match op.response.kind {
+            RespKind::Raw => "raw encrypt response",
+            RespKind::Text => "payload of the text encrypt response",
+            RespKind::Json => return Ok(result),
+        };
+        if direction == Direction::Encrypt && result.len() < payload_len {
             return Err(CryptoError::Contract(format!(
-                "raw encrypt response for unit {unit_index} is {} bytes, shorter than its \
+                "{what} for unit {unit_index} is {} bytes, shorter than its \
                  {payload_len}-byte plaintext",
-                response.len(),
+                result.len(),
             )));
         }
-        Self::parse_single(op, response, unit_index)
+        Ok(result)
     }
 
     fn parse_single(
@@ -1510,6 +1579,13 @@ impl HttpCryptoProvider {
     ) -> Result<SecretBuffer, CryptoError> {
         match op.response.kind {
             RespKind::Raw => Ok(body),
+            RespKind::Text => {
+                // Say nothing of where the bytes stop being text: a
+                // decrypt response is plaintext.
+                let text = std::str::from_utf8(body.expose())
+                    .map_err(|_| CryptoError::Contract("text response is not UTF-8".into()))?;
+                op.response.encoding.decode_secret(text)
+            }
             RespKind::Json => {
                 let value = response::parse(body.expose(), &op.response.single_selection())
                     .map_err(|e| CryptoError::Contract(format!("invalid JSON response: {e}")))?;
@@ -1554,6 +1630,7 @@ impl HttpCryptoProvider {
             let payload_len = payload.len();
             let body = match &op.body {
                 BodySpec::Raw => body_from(SecretBuffer::from_slice(payload)),
+                BodySpec::Text(encoding) => body_from(request::encode_text(*encoding, payload)?),
                 BodySpec::Json { fields, .. } => {
                     // `batch_index` is the item's position in its request,
                     // and this request carries this item alone: 0, however
