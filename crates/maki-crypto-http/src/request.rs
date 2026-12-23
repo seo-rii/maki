@@ -9,6 +9,7 @@ use std::io::Write as _;
 use base64::display::Base64Display;
 use maki_crypto::remote::{FixedRequestWriter, RequestLength};
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
+use maki_format::config::ConstantValue;
 use serde::ser::{Error as _, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use zeroize::Zeroize;
@@ -112,13 +113,14 @@ impl Serialize for Wire<'_> {
 enum Scalar<'a> {
     Payload(PayloadEncoding, &'a [u8]),
     Number(u64),
+    Constant(&'a ConstantValue),
     Text(&'a str),
     Uuid(&'a uuid::Uuid),
 }
 
 impl<'a> Scalar<'a> {
     fn from_source(
-        source: &FieldSource,
+        source: &'a FieldSource,
         context: &'a CryptoContext,
         unit_index: u64,
         batch_index: usize,
@@ -131,6 +133,7 @@ impl<'a> Scalar<'a> {
             FieldSource::CompatibilityId => Self::Text(&context.crypto_compatibility_id),
             FieldSource::FormatVersion => Self::Number(u64::from(context.format_version)),
             FieldSource::BatchIndex => Self::Number(batch_index as u64),
+            FieldSource::Constant(value) => Self::Constant(value),
         }
     }
 }
@@ -152,6 +155,9 @@ impl Serialize for Scalar<'_> {
                 bytes: payload,
             }),
             Self::Number(number) => serializer.serialize_u64(*number),
+            Self::Constant(ConstantValue::Boolean(value)) => serializer.serialize_bool(*value),
+            Self::Constant(ConstantValue::Integer(value)) => serializer.serialize_i64(*value),
+            Self::Constant(ConstantValue::Text(text)) => serializer.serialize_str(text),
             Self::Text(text) => serializer.serialize_str(text),
             Self::Uuid(uuid) => uuid.serialize(serializer),
         }

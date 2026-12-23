@@ -503,7 +503,8 @@ recognizes only these shapes: keep a credential under any other name or value
 out of the file too. Any other header may still use a credential reference,
 and every reference is validated.
 Query parameters (`[crypto.http.*.query]`) accept only literals, so never put a
-secret there. Production
+secret there. A [constant](#remote-http-mapping) in a JSON body is checked by
+the same rule, but a body takes no credential reference. Production
 deployments should use systemd credentials; environment-backed credentials are
 intended for development.
 
@@ -612,8 +613,8 @@ line breaks inside the payload are contract errors. A `text` response is the
 payload to its last byte, so a line end or quotes around it are refused as
 well. The attach self-test shows such a mismatch before the volume opens.
 
-The fields of a JSON request (JSON pointer = `{ source, encoding }`) carry one
-of these sources:
+The fields of a JSON request (JSON pointer = `{ source, encoding }`, or
+`{ source = "constant", value }`) carry one of these sources:
 
 | `source` | Sent as |
 |---|---|
@@ -623,14 +624,44 @@ of these sources:
 | `compatibility_id` | the crypto compatibility ID, a string |
 | `format_version` | the on-disk format version, an unsigned JSON integer |
 | `batch_index` | the item's position in its request, an unsigned JSON integer (always 0 in a per-item request, which carries one item) |
+| `constant` | its `value`, a string, an integer or a boolean, as written |
+
+A constant is for what the endpoint wants in every request and Maki does not
+know, such as the key to use or the algorithm:
+
+```toml
+[crypto.http.encrypt]
+path = "/encrypt"
+
+[crypto.http.encrypt.body.fields]
+"/plaintext" = { source = "payload", encoding = "base64" }
+"/key_id" = { source = "constant", value = "volume-key-7" }
+"/options/auth_tag_length" = { source = "constant", value = 128 }
+
+[crypto.http.encrypt.response]
+data_path = "/ciphertext"
+```
+
+This request is `{"plaintext": "…", "key_id": "volume-key-7", "options":
+{"auth_tag_length": 128}}`. `decrypt` has a mapping of its own: write there the
+constants that it needs too. Everyone who can read the configuration can read them, so they must not be
+secrets: a string or an integer in a field whose name, or that of an object
+around it, looks like a credential's by the [header
+rule](#credentials-and-secrets) is refused. Names that end in a word which only
+describes a credential (`auth_tag_length`, `key_algorithm`, `key_version`) or
+identifies a key (`key_id`, `key_name`, `key_alias`) are accepted. An endpoint
+that calls its key identifier plainly `key` cannot be given one as a constant.
+A credential goes in a header, from a credential reference; a JSON body cannot
+carry one. A constant that selects another key is found by the [key
+canary](operations.md#key-binding-at-first-attach), which refuses the attach.
 
 Every JSON request maps a per-item `payload`. Batch requests also map the volume
 `unit_index` so the server can echo it, including when context binding is disabled.
 Only `payload` takes an `encoding`. A per-item body sends `fields` once per
 item and takes no `item_fields`. A batch body sends `fields` once per request,
-so they may carry only `volume_id`, `compatibility_id` and `format_version`
-(validation refuses a `payload`, `unit_index` or `batch_index` there, which
-would describe no item), and the array of `item_fields` objects at
+so they may carry only `volume_id`, `compatibility_id`, `format_version` and
+constants (validation refuses a `payload`, `unit_index` or `batch_index`
+there, which would describe no item), and the array of `item_fields` objects at
 `items_path`.
 
 Every token of a request pointer names an object member, numeric ones
@@ -2002,6 +2033,7 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `source` | string | required | One of the sources in the [remote HTTP mapping](#remote-http-mapping) |
 | `encoding` | string | unset: base64 | Only with `source = "payload"` |
+| `value` | string, integer or boolean | unset | Required with `source = "constant"`, and only there |
 
 ### `[crypto.http.<operation>.response]`
 

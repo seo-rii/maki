@@ -37,7 +37,8 @@ use maki_crypto::{
 // Validation and the provider share one mapping parser and one RFC 6901
 // token decoder, so a validated mapping is exactly the one sent.
 use maki_format::config::{
-    decode_pointer_token, is_valid_http_header_value, HttpFieldSource, HttpPayloadEncoding,
+    decode_pointer_token, is_valid_http_header_value, ConstantValue, HttpFieldSource,
+    HttpPayloadEncoding,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -386,6 +387,8 @@ pub enum FieldSource {
     /// The volume's on-disk format version (part of the crypto context).
     FormatVersion,
     BatchIndex,
+    /// A configured value, the same in every request.
+    Constant(ConstantValue),
 }
 
 impl From<HttpFieldSource> for FieldSource {
@@ -397,15 +400,16 @@ impl From<HttpFieldSource> for FieldSource {
             HttpFieldSource::CompatibilityId => Self::CompatibilityId,
             HttpFieldSource::FormatVersion => Self::FormatVersion,
             HttpFieldSource::BatchIndex => Self::BatchIndex,
+            HttpFieldSource::Constant(value) => Self::Constant(value),
         }
     }
 }
 
 impl FieldSource {
-    /// A field mapping's `source` and `encoding`, as validation parses
-    /// them: only the payload takes an encoding.
-    pub fn parse(source: &str, encoding: Option<&str>) -> Result<Self, CryptoError> {
-        HttpFieldSource::parse(source, encoding)
+    /// A field mapping, as validation parses it: only the payload takes an
+    /// encoding, and only a constant a value.
+    pub fn parse(mapping: &maki_format::config::FieldMapping) -> Result<Self, CryptoError> {
+        HttpFieldSource::parse(mapping)
             .map(Self::from)
             .map_err(CryptoError::ProviderFatal)
     }

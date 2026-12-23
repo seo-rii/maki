@@ -684,6 +684,13 @@ comparisons.
 
 ### Added
 
+- **Send an HTTP crypto endpoint the fixed fields it asks for.** A JSON
+  request field can carry a value from the configuration:
+  `"/key_id" = { source = "constant", value = "volume-key-7" }`. A string, an
+  integer or a boolean is sent as written in every request, in a batch beside
+  or inside its items. The configuration is no place for secrets, so a field
+  named like a credential takes no constant.
+  [Constant fields](docs/configuration.md#remote-http-mapping)
 - **Use an HTTP crypto endpoint that speaks bare text.** `type = "text"` in
   `[crypto.http.<operation>.body]` or `.response` sends or reads the payload
   in its `encoding` and nothing else, so an endpoint that takes and returns

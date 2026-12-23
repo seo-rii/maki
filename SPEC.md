@@ -1293,8 +1293,17 @@ contract violation: nothing else in it tells a ciphertext from another body.
 Only the payload is encoded. Every other HTTP field source has one fixed JSON
 representation and takes no `encoding`: `unit_index`, `format_version` and
 `batch_index` are unsigned JSON integers, `volume_id` is the lowercase
-hyphenated UUID string, and `compatibility_id` is a JSON string. WebSocket
-and gRPC use the fixed request schemas of their reference contracts.
+hyphenated UUID string, and `compatibility_id` is a JSON string. A `constant`
+is its configured `value`, a JSON string, integer or boolean, the same in every
+request. WebSocket and gRPC use the fixed request schemas of their reference
+contracts.
+
+A constant stands in plain text in the configuration, so the rule against
+literal secrets (§9) applies to it as to a header literal: configuration
+validation MUST reject a string or integer in a field whose name, or that of an
+object around it, is a credential's, and a string that starts with an
+authorization scheme. A name that describes a credential (`auth_tag_length`) or
+identifies a key (`kms_key_id`) is not one. The error MUST NOT quote the value.
 
 gRPC method paths are validated exactly as the provider sends them: HTTP/2
 carries a path as `:path`, an RFC 3986 absolute path with an optional query
@@ -1315,7 +1324,8 @@ applies the same rule.
 
 HTTP request mappings are validated exactly as the provider builds them:
 configuration validation MUST reject an unknown field source or payload
-encoding, an `encoding` on a non-payload source, a request pointer that does
+encoding, an `encoding` on a non-payload source, a `value` on any source but
+`constant` or a `constant` without one, a request pointer that does
 not start with `/`, and request pointers that would replace one another on
 the wire. Pointers are applied in order and replace what they address, so two
 pointers of one JSON object conflict when, after RFC 6901 decoding, one

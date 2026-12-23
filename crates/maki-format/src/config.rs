@@ -688,12 +688,37 @@ fn d_json() -> String {
 #[serde(deny_unknown_fields)]
 pub struct FieldMapping {
     /// "payload", "unit_index", "volume_id", "compatibility_id",
-    /// "format_version", "batch_index" (see [`HttpFieldSource`]).
+    /// "format_version", "batch_index", "constant" (see
+    /// [`HttpFieldSource`]).
     pub source: String,
     /// Payload encoding (see [`HttpPayloadEncoding`]); only
     /// `source = "payload"` takes one.
     #[serde(default)]
     pub encoding: Option<String>,
+    /// What `source = "constant"` sends, and no other source takes.
+    #[serde(default)]
+    pub value: Option<ConstantValue>,
+}
+
+/// A JSON scalar written in the configuration. A TOML float or date has no
+/// single JSON spelling and is refused.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ConstantValue {
+    Boolean(bool),
+    Integer(i64),
+    Text(String),
+}
+
+/// Names the type alone: the value may be a secret that belongs elsewhere.
+impl std::fmt::Debug for ConstantValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Boolean(_) => "Boolean(<redacted>)",
+            Self::Integer(_) => "Integer(<redacted>)",
+            Self::Text(_) => "Text(<redacted>)",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1188,8 +1213,8 @@ const SENSITIVE_HEADERS: &[&str] = &[
 
 /// Name fragments that mark a vendor credential header (`X-Vault-Token`,
 /// `X-Goog-Api-Key`, `Ocp-Apim-Subscription-Key`, `X-Amz-Security-Token`,
-/// ...). An exact list missed most of them (R5-007); a false positive only
-/// asks for a credential reference, which always works.
+/// ...), with [`KEY_FRAGMENTS`]. An exact list missed most of them (R5-007);
+/// a false positive only asks for a credential reference, which always works.
 const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "auth",
     "token",
@@ -1199,14 +1224,13 @@ const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "session",
     "signature",
     "credential",
-    "apikey",
-    "api_key",
-    "-key",
-    "_key",
     "jwt",
     "bearer",
     "passcode",
 ];
+
+/// The fragments that name a key.
+const KEY_FRAGMENTS: &[&str] = &["apikey", "api_key", "-key", "_key"];
 
 /// Words that mark a credential header only as a whole `-` or `_`
 /// separated part of its name: `X-Otp`, not `X-Footprint`.
@@ -1219,12 +1243,59 @@ pub fn is_sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&name.as_str())
         || name.ends_with("key")
-        || SENSITIVE_HEADER_FRAGMENTS
-            .iter()
-            .any(|fragment| name.contains(fragment))
+        || KEY_FRAGMENTS.iter().any(|fragment| name.contains(fragment))
+        || names_non_key_credential(&name)
+}
+
+/// Whether a lowercase name marks a credential other than a key.
+fn names_non_key_credential(name: &str) -> bool {
+    SENSITIVE_HEADER_FRAGMENTS
+        .iter()
+        .any(|fragment| name.contains(fragment))
         || name
             .split(['-', '_'])
             .any(|word| SENSITIVE_HEADER_WORDS.contains(&word))
+}
+
+/// Endings of a field name whose value describes a credential and is none:
+/// `auth_tag_length`, `key_algorithm`.
+const DESCRIPTIVE_ENDINGS: &[&str] = &[
+    "algorithm",
+    "alg",
+    "bits",
+    "encoding",
+    "format",
+    "length",
+    "len",
+    "mode",
+    "size",
+    "spec",
+    "type",
+    "usage",
+    "version",
+];
+
+/// Endings of a field name whose value tells one key from another:
+/// `kms_key_id`. Only of a key: a `secret_id` or a `session_id` may be all
+/// it takes to be let in.
+const KEY_IDENTIFIER_ENDINGS: &[&str] = &["id", "name", "alias"];
+
+/// Whether a JSON request field at the object members `keys` is named like
+/// a credential, so that a constant in it would be a literal secret (SPEC
+/// §9). The rule is a header's for every member, but a field has no
+/// credential reference to fall back on, so a name that only describes a
+/// credential or identifies a key is let through.
+fn is_sensitive_field(keys: &[String]) -> bool {
+    let keys: Vec<String> = keys.iter().map(|key| key.to_ascii_lowercase()).collect();
+    let ends = |endings: &[&str]| {
+        keys.last()
+            .is_some_and(|key| endings.iter().any(|ending| key.ends_with(ending)))
+    };
+    if !keys.iter().any(|key| is_sensitive_header(key)) || ends(DESCRIPTIVE_ENDINGS) {
+        return false;
+    }
+    let only_of_a_key = !keys.iter().any(|key| names_non_key_credential(key));
+    !(only_of_a_key && ends(KEY_IDENTIFIER_ENDINGS))
 }
 
 /// HTTP authorization schemes whose literal value is a credential whatever
@@ -3643,17 +3714,17 @@ impl VolumeConfig {
                     Some(body) => Some(body.request_mapping(name)?),
                     None => None,
                 };
-                let sent: Vec<HttpFieldSource> = mapping
+                let sent: Vec<&HttpFieldSource> = mapping
                     .iter()
                     .flat_map(HttpRequestMapping::sent_fields)
-                    .map(|(_, source)| *source)
+                    .map(|(_, source)| source)
                     .collect();
                 for (required, label) in [
                     (HttpFieldSource::VolumeId, "volume_id"),
                     (HttpFieldSource::CompatibilityId, "compatibility_id"),
                     (HttpFieldSource::FormatVersion, "format_version"),
                 ] {
-                    if !sent.contains(&required) {
+                    if !sent.contains(&&required) {
                         return Err(invalid(format!(
                             "[crypto.http.{name}.body]: capabilities.context_binding = \
                              {:?} but no field has source = {label:?}; a provider \

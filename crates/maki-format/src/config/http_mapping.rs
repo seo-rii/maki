@@ -3,15 +3,18 @@
 //! Configuration validation and the HTTP provider build a JSON request
 //! mapping with the same [`BodyConfig::request_mapping`], so a body mapping
 //! that validates is exactly one the provider constructs, and every mapped
-//! field reaches the wire: an unknown source or encoding, an `encoding` the
-//! source would ignore, a pointer the request builder cannot apply,
+//! field reaches the wire: an unknown source or encoding, an `encoding` or a
+//! `value` the source would ignore, a pointer the request builder cannot apply,
 //! pointers that would replace one another, an item source the batch
 //! encoder evaluates with no item, and `item_fields` a per-item body never
 //! sends are all refused before a volume is created.
 
 use std::collections::BTreeMap;
 
-use super::{invalid, BodyConfig, ConfigError, FieldMapping, ResponseConfig};
+use super::{
+    invalid, is_credential_value, is_sensitive_field, BodyConfig, ConfigError, ConstantValue,
+    FieldMapping, ResponseConfig,
+};
 
 /// Encoding of a binary payload in a JSON field, or as a whole text body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +63,7 @@ impl HttpPayloadEncoding {
 
 /// What a JSON request field carries. Only the payload is encoded; every
 /// other source has one fixed JSON representation and takes no `encoding`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpFieldSource {
     /// The item's plaintext (encrypt) or ciphertext (decrypt), encoded.
     Payload(HttpPayloadEncoding),
@@ -75,19 +78,34 @@ pub enum HttpFieldSource {
     /// The item's position within its request: an unsigned JSON integer,
     /// always 0 in a per-item request, which carries one item.
     BatchIndex,
+    /// The configured `value`, as the JSON string, integer or boolean it
+    /// is: the same in every request.
+    Constant(ConstantValue),
 }
 
 impl HttpFieldSource {
     /// Whether the value belongs to one item (its payload, unit index or
     /// position) and so must be evaluated for each item: in `fields` of a
     /// per-item body, in `item_fields` of a batch.
-    pub fn is_per_item(self) -> bool {
+    pub fn is_per_item(&self) -> bool {
         matches!(self, Self::Payload(_) | Self::UnitIndex | Self::BatchIndex)
     }
 
-    /// Parse a field mapping's `source` and optional `encoding`. The error
-    /// says what is wrong, without a configuration section.
-    pub fn parse(source: &str, encoding: Option<&str>) -> Result<Self, String> {
+    /// Parse a field mapping. The error says what is wrong, without a
+    /// configuration section or a constant's value.
+    pub fn parse(mapping: &FieldMapping) -> Result<Self, String> {
+        let source = mapping.source.as_str();
+        let encoding = mapping.encoding.as_deref();
+        if source == "constant" {
+            if encoding.is_some() {
+                return Err(
+                    "source \"constant\" takes no encoding: its value is sent as written".into(),
+                );
+            }
+            return mapping.value.clone().map(Self::Constant).ok_or_else(|| {
+                "source \"constant\" needs a value: a string, an integer or a boolean".into()
+            });
+        }
         let fixed = |parsed: Self, representation: &str| match encoding {
             None => Ok(parsed),
             Some(encoding) => Err(format!(
@@ -95,7 +113,7 @@ impl HttpFieldSource {
                  {representation}; only source = \"payload\" is encoded"
             )),
         };
-        match source {
+        let parsed = match source {
             "payload" => HttpPayloadEncoding::parse_or_default(encoding).map(Self::Payload),
             "unit_index" => fixed(Self::UnitIndex, "an unsigned JSON integer"),
             "volume_id" => fixed(Self::VolumeId, "a hyphenated UUID string"),
@@ -104,9 +122,15 @@ impl HttpFieldSource {
             "batch_index" => fixed(Self::BatchIndex, "an unsigned JSON integer"),
             other => Err(format!(
                 "unknown field source {other:?} (supported: payload, unit_index, volume_id, \
-                 compatibility_id, format_version, batch_index)"
+                 compatibility_id, format_version, batch_index, constant)"
             )),
+        }?;
+        if mapping.value.is_some() {
+            return Err(format!(
+                "source {source:?} takes no value; only source = \"constant\" does"
+            ));
         }
+        Ok(parsed)
     }
 }
 
@@ -199,12 +223,36 @@ fn parse_fields(
                 "[{section}] request pointer {pointer:?} must start with '/'"
             ))
         })?;
-        let source = HttpFieldSource::parse(&mapping.source, mapping.encoding.as_deref())
+        let source = HttpFieldSource::parse(mapping)
+            .and_then(|source| match &source {
+                HttpFieldSource::Constant(value) => {
+                    refuse_literal_secret(&keys, value).map(|()| source)
+                }
+                _ => Ok(source),
+            })
             .map_err(|error| invalid(format!("[{section}] {pointer:?}: {error}")))?;
         parsed.fields.push((pointer.clone(), source));
         parsed.keys.push(keys);
     }
     Ok(parsed)
+}
+
+/// SPEC §9 for a constant in the field at `keys`: the rule of a literal
+/// header value. Never quotes the value, which may be the secret this
+/// refuses. A boolean is none.
+fn refuse_literal_secret(keys: &[String], value: &ConstantValue) -> Result<(), String> {
+    let wrong = match value {
+        ConstantValue::Boolean(_) => return Ok(()),
+        ConstantValue::Text(text) if is_credential_value(text) => {
+            "a value starting with an authorization scheme (Bearer, Basic, Token) is a credential"
+        }
+        _ if is_sensitive_field(keys) => "the field is named like a credential",
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "{wrong}, and a constant stands in plain text in the configuration (SPEC §9); a \
+         credential can be sent in a header, from a credential reference"
+    ))
 }
 
 /// One pointer applied to a JSON object: a mapped field, or the batch
@@ -271,7 +319,8 @@ impl BodyConfig {
     /// Parse a JSON body mapping as the HTTP provider builds it, refusing
     /// any mapping the provider cannot build or send as written: unknown
     /// sources and payload encodings, an `encoding` on a non-payload
-    /// source, request pointers without a leading `/`, pointers whose
+    /// source, a `value` on any but a constant, a constant that would be a
+    /// literal secret, request pointers without a leading `/`, pointers whose
     /// fields would replace one another on the wire (including fields at,
     /// under or above a batch `items_path`), an item source (payload, unit
     /// index, position) among the top-level fields of a batch,
