@@ -1302,8 +1302,9 @@ A constant stands in plain text in the configuration, so the rule against
 literal secrets (§9) applies to it as to a header literal: configuration
 validation MUST reject a string or integer in a field whose name, or that of an
 object around it, is a credential's, and a string that starts with an
-authorization scheme. A name that describes a credential (`auth_tag_length`) or
-identifies a key (`kms_key_id`) is not one. The error MUST NOT quote the value.
+authorization scheme, also among the fields that a raw body ignores. A name
+that describes a credential (`auth_tag_length`) or identifies a key
+(`kms_key_id`) is not one. The error MUST NOT quote the value.
 
 gRPC method paths are validated exactly as the provider sends them: HTTP/2
 carries a path as `:path`, an RFC 3986 absolute path with an optional query

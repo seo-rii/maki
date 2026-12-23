@@ -504,7 +504,7 @@ out of the file too. Any other header may still use a credential reference,
 and every reference is validated.
 Query parameters (`[crypto.http.*.query]`) accept only literals, so never put a
 secret there. A [constant](#remote-http-mapping) in a JSON body is checked by
-the same rule, but a body takes no credential reference. Production
+a stricter rule, but a body takes no credential reference. Production
 deployments should use systemd credentials; environment-backed credentials are
 intended for development.
 
@@ -645,11 +645,14 @@ data_path = "/ciphertext"
 This request is `{"plaintext": "…", "key_id": "volume-key-7", "options":
 {"auth_tag_length": 128}}`. `decrypt` has a mapping of its own: write there the
 constants that it needs too. Everyone who can read the configuration can read them, so they must not be
-secrets: a string or an integer in a field whose name, or that of an object
-around it, looks like a credential's by the [header
-rule](#credentials-and-secrets) is refused. Names that end in a word which only
-describes a credential (`auth_tag_length`, `key_algorithm`, `key_version`) or
-identifies a key (`key_id`, `key_name`, `key_alias`) are accepted. An endpoint
+secrets. A string or an integer is refused in a field whose name, or that of an
+object around it, looks like a credential's: by the [header
+rule](#credentials-and-secrets), or with one of the words `key`, `keys`, `otp`,
+`pass`, `passphrase`, `pin`, `pwd`, `cred` or `creds` in it, in any spelling
+(`key_material`, `keyMaterial`). Names whose last word only describes a
+credential (`auth_tag_length`, `key_algorithm`, `keyVersion`) or identifies a
+key (`key_id`, `key_name`, `keyArn`) are accepted. The check knows names, not
+values: keep a secret under any other name out of the file too. An endpoint
 that calls its key identifier plainly `key` cannot be given one as a constant.
 A credential goes in a header, from a credential reference; a JSON body cannot
 carry one. A constant that selects another key is found by the [key

@@ -1257,47 +1257,6 @@ fn names_non_key_credential(name: &str) -> bool {
             .any(|word| SENSITIVE_HEADER_WORDS.contains(&word))
 }
 
-/// Endings of a field name whose value describes a credential and is none:
-/// `auth_tag_length`, `key_algorithm`.
-const DESCRIPTIVE_ENDINGS: &[&str] = &[
-    "algorithm",
-    "alg",
-    "bits",
-    "encoding",
-    "format",
-    "length",
-    "len",
-    "mode",
-    "size",
-    "spec",
-    "type",
-    "usage",
-    "version",
-];
-
-/// Endings of a field name whose value tells one key from another:
-/// `kms_key_id`. Only of a key: a `secret_id` or a `session_id` may be all
-/// it takes to be let in.
-const KEY_IDENTIFIER_ENDINGS: &[&str] = &["id", "name", "alias"];
-
-/// Whether a JSON request field at the object members `keys` is named like
-/// a credential, so that a constant in it would be a literal secret (SPEC
-/// §9). The rule is a header's for every member, but a field has no
-/// credential reference to fall back on, so a name that only describes a
-/// credential or identifies a key is let through.
-fn is_sensitive_field(keys: &[String]) -> bool {
-    let keys: Vec<String> = keys.iter().map(|key| key.to_ascii_lowercase()).collect();
-    let ends = |endings: &[&str]| {
-        keys.last()
-            .is_some_and(|key| endings.iter().any(|ending| key.ends_with(ending)))
-    };
-    if !keys.iter().any(|key| is_sensitive_header(key)) || ends(DESCRIPTIVE_ENDINGS) {
-        return false;
-    }
-    let only_of_a_key = !keys.iter().any(|key| names_non_key_credential(key));
-    !(only_of_a_key && ends(KEY_IDENTIFIER_ENDINGS))
-}
-
 /// HTTP authorization schemes whose literal value is a credential whatever
 /// header carries it (`X-Upstream = "Bearer eyJ..."`).
 const CREDENTIAL_VALUE_SCHEMES: &[&str] = &["bearer", "basic", "token"];
@@ -3032,7 +2991,7 @@ fn validate_http_op(name: &str, op: &HttpOpConfig) -> Result<(), ConfigError> {
                      takes no encoding; use type = \"text\" to send it encoded"
                 )));
             }
-            "raw" => {}
+            "raw" => body.refuse_literal_secrets(name)?,
             other => {
                 return Err(invalid(format!(
                     "[crypto.http.{name}.body] type {other:?} must be json, raw or text"

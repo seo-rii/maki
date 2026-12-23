@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    invalid, is_credential_value, is_sensitive_field, BodyConfig, ConfigError, ConstantValue,
-    FieldMapping, ResponseConfig,
+    invalid, is_credential_value, is_sensitive_header, names_non_key_credential, BodyConfig,
+    ConfigError, ConstantValue, FieldMapping, ResponseConfig,
 };
 
 /// Encoding of a binary payload in a JSON field, or as a whole text body.
@@ -237,6 +237,99 @@ fn parse_fields(
     Ok(parsed)
 }
 
+/// Words of a field name that mark a credential, beside those of a header.
+/// `key` marks one as well, by the rules of [`is_sensitive_field`].
+const CREDENTIAL_WORDS: &[&str] = &["cred", "creds", "otp", "pass", "passphrase", "pin", "pwd"];
+
+/// Last words of a field name whose value describes a credential and is
+/// none: `auth_tag_length`, `key_algorithm`.
+const DESCRIPTIVE_WORDS: &[&str] = &[
+    "alg",
+    "algorithm",
+    "bits",
+    "encoding",
+    "format",
+    "kind",
+    "len",
+    "length",
+    "method",
+    "mode",
+    "purpose",
+    "size",
+    "spec",
+    "type",
+    "usage",
+    "use",
+    "version",
+];
+
+/// Last words of a field name whose value tells one key from another:
+/// `kms_key_id`. Only of a key: a `secret_id` or a `session_id` may be all
+/// it takes to be let in.
+const KEY_IDENTIFIER_WORDS: &[&str] = &[
+    "alias", "arn", "handle", "id", "index", "label", "name", "ref", "ring", "slot", "uri", "url",
+    "vault",
+];
+
+/// The words of a JSON member's name, in lower case: runs of letters, split
+/// where the case changes too (`KMSKeyID` is `kms`, `key`, `id`). Digits
+/// and punctuation only separate.
+fn words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut joined = false;
+    for (at, &ch) in chars.iter().enumerate() {
+        if !ch.is_alphabetic() {
+            joined = false;
+            continue;
+        }
+        // `keyId`, or the last capital before a small letter: `KMSKey`.
+        let starts = ch.is_uppercase()
+            && at > 0
+            && (chars[at - 1].is_lowercase()
+                || chars.get(at + 1).is_some_and(|next| next.is_lowercase()));
+        if !joined || starts {
+            words.push(String::new());
+        }
+        joined = true;
+        if let Some(word) = words.last_mut() {
+            word.extend(ch.to_lowercase());
+        }
+    }
+    words
+}
+
+/// Whether a JSON request field at the object members `keys` is named like
+/// a credential, so that a constant in it would be a literal secret (SPEC
+/// §9). A header's rule holds for every member. It tells no words apart in
+/// JSON's spelling (`keyMaterial`), so any name with the word `key` is a
+/// key's as well. A field has no credential reference to fall back on, so a
+/// name that only describes a credential or identifies a key is let through.
+fn is_sensitive_field(keys: &[String]) -> bool {
+    let named: Vec<Vec<String>> = keys.iter().map(|key| words(key)).collect();
+    let has = |marks: &[&str]| {
+        named
+            .iter()
+            .flatten()
+            .any(|word| marks.contains(&word.as_str()))
+    };
+    let ends = |endings: &[&str]| {
+        named
+            .last()
+            .and_then(|words| words.last())
+            .is_some_and(|word| endings.contains(&word.as_str()))
+    };
+    let other_than_a_key = has(CREDENTIAL_WORDS)
+        || keys
+            .iter()
+            .any(|key| names_non_key_credential(&key.to_ascii_lowercase()));
+    let a_key = has(&["key", "keys"]) || keys.iter().any(|key| is_sensitive_header(key));
+    if ends(DESCRIPTIVE_WORDS) {
+        return false;
+    }
+    other_than_a_key || (a_key && !ends(KEY_IDENTIFIER_WORDS))
+}
+
 /// SPEC §9 for a constant in the field at `keys`: the rule of a literal
 /// header value. Never quotes the value, which may be the secret this
 /// refuses. A boolean is none.
@@ -400,6 +493,27 @@ impl BodyConfig {
             return Err(invalid(format!("[{body}.item_fields] must send unit_index for the required response echo, independent of context_binding")));
         }
         Ok(mapping)
+    }
+
+    /// SPEC §9 for the constants of a raw body. It sends no field, so its
+    /// mappings are ignored with a warning, but a secret in one of them
+    /// stands in the configuration all the same.
+    pub(super) fn refuse_literal_secrets(&self, op: &str) -> Result<(), ConfigError> {
+        for (table, fields) in [("fields", &self.fields), ("item_fields", &self.item_fields)] {
+            for (pointer, mapping) in fields {
+                let Some(value) = &mapping.value else {
+                    continue;
+                };
+                // A pointer nothing applies need not start with '/'.
+                let keys: Vec<String> = pointer.split('/').map(decode_pointer_token).collect();
+                refuse_literal_secret(&keys, value).map_err(|error| {
+                    invalid(format!(
+                        "[crypto.http.{op}.body.{table}] {pointer:?}: {error}"
+                    ))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// The encoding of a `type = "text"` body, whose whole content is one
