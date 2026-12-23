@@ -44,6 +44,9 @@ class SettingsTests(unittest.TestCase):
             pathlib.Path("/v"), observation.SMALL, "write-oblivious:batch_pages=8")
         parsed = tomllib.loads(text)
         self.assertEqual(parsed["backing"]["root"], "/v/volume")
+        # Without one, no metadata would be sealed, and `sealed` a wrong name.
+        self.assertEqual(parsed["backing"]["metadata_key"],
+                         {"source": "file", "name": "/v/key"})
         self.assertEqual(parsed["backing"]["container"]["batch_pages"], 8)
         self.assertEqual(parsed["control"]["socket"], "/v/control.sock")
 
@@ -104,6 +107,13 @@ class CopyTests(unittest.TestCase):
         for size in (1, 16, 100, 700, PAGE + 40):
             (self.root / "short").write_bytes(os.urandom(size))
             self.assertEqual(observation.look(self.root)["uneven_pages"], 0, size)
+
+    def test_a_copy_has_all_of_every_file(self):
+        (self.root / "shards").mkdir()
+        contents = {"container": os.urandom(3 * PAGE + 5), "shards/0": os.urandom(2 * PAGE)}
+        for name, content in contents.items():
+            (self.root / name).write_bytes(content)
+        self.assertEqual(observation.copy(self.root), contents)
 
     def test_two_copies_show_the_pages_that_differ(self):
         before = {"a": bytes(8 * PAGE), "b": bytes(PAGE)}
@@ -391,6 +401,12 @@ class VolumeTests(unittest.TestCase):
         os.kill(pid, signal.SIGKILL)
         return False
 
+    def test_a_volume_is_created_with_discards(self):
+        self.program("maki", f'echo "$@" > "{self.root}/maki-arguments"')
+        with self.volume() as volume:
+            self.assertEqual((self.root / "maki-arguments").read_text().split(),
+                             ["volume", "create", str(volume.config), "--discard"])
+
     def test_a_volume_that_cannot_be_created_leaves_nothing(self):
         self.program("maki", "exit 1")
         with self.assertRaises(Exception), self.volume():
@@ -658,6 +674,7 @@ class MeasureTests(unittest.TestCase):
         one = seen["4 KiB random FUA write, 1 at a time"]
         # It took longer than it was asked for.
         self.assertEqual((one["seconds"], one["per_second"]), (20, 5))
+        self.assertEqual(one["mib_per_second"], round(5 * 4096 / 2**20, 2))
         self.assertEqual((one["p50_ms"], one["p99_ms"]), (1, 9))
         self.assertEqual(one["read_per_byte"], 2)
         self.assertEqual(one["written_per_byte"], round((500 * 4096 + (3 << 20)) / 409600, 1))
@@ -683,6 +700,7 @@ class MeasureTests(unittest.TestCase):
         def tick(*_):
             clock[0] += 0.01
             FakeVolume.disk.written += round(0.01 * (disk_bytes_a_second or 0))
+            FakeVolume.disk.read += 5 << 20
             return clock[0]
         with mock.patch.object(observation, "calls", calls), \
                 mock.patch.object(observation.time, "sleep", sleep), \
@@ -712,7 +730,9 @@ class MeasureTests(unittest.TestCase):
 
     def test_a_disk_that_others_write_to_is_refused(self):
         """Its beats write 1.4 MiB/s; another 1.4 is no noise."""
-        self.trace_of(lambda _: TraceTests.BEAT, 1_600_000)
+        seen = self.trace_of(lambda _: TraceTests.BEAT, 1_600_000)
+        self.assertAlmostEqual(seen["random read"]["disk_mib_per_second"]["written"], 1.5, 0)
+        self.assertGreater(seen["random read"]["disk_mib_per_second"]["read"], 400)
         with self.assertRaisesRegex(ValueError, "other"):
             self.trace_of(lambda _: TraceTests.BEAT, 2_900_000)
 
@@ -772,6 +792,20 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual([len(set(p)) for p in places], [1, 20, 1, 20, 20, 20])
         self.assertGreater(max(places[1]) - min(places[1]), 1 << 27)
         self.assertEqual([places[0], places[1]], [places[2], places[3]])
+
+    def test_the_longest_stretches_are_printed_and_all_counted(self):
+        """Fifteen of them, of 1 to 15 pages, with one page in between."""
+        pages = [bool(k) for length in range(1, 16) for k in [1] * length + [0]]
+        contents = iter(range(100))
+
+        def copy(_):
+            number = next(contents)
+            return {"container": b"".join(bytes([number * page]) * PAGE for page in pages)}
+        seen, _ = self.copies(copy)
+        places = [["container", sum(range(1, k)) + k - 1, k] for k in range(1, 16)]
+        for change in seen["changed_by"]:
+            self.assertEqual((change["pages"], change["runs"]), (120, 15))
+            self.assertEqual(change["stretches"], places[-observation.MOST_PLACES:])
 
     def test_work_that_outlasts_the_steady_pace_is_refused(self):
         """It would be attached longer than the others."""

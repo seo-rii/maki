@@ -105,15 +105,18 @@ impl Hand {
         });
     }
 
-    /// So many beats at `least`, and more until there is `enough`: how fast a
-    /// thread beside them gets on is up to the system. Returns how many.
-    pub fn beats(&self, least: u64, enough: impl Fn() -> bool) -> u64 {
-        let mut made = 0;
-        while made < least || !enough() {
+    /// Beats until a thread beside them has `begun`, however late the system
+    /// lets it, and then so many more. Returns how many it were in all.
+    pub fn beats_from(&self, begun: impl Fn() -> bool, more: u64) -> u64 {
+        let mut waited = 0;
+        while !begun() {
             self.beat(1);
-            made += 1;
+            waited += 1;
         }
-        made
+        for _ in 0..more {
+            self.beat(1);
+        }
+        waited + more
     }
 
     /// Beats for as long as `work` runs.

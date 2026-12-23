@@ -666,8 +666,8 @@ fn the_stash_stays_small() {
                     read_all(&store, ids.map(|id| (id + 16) % logical));
                     most = most.max(store.state.lock().stash.len());
                 }
-                // Measured: 20 to 30.
-                assert!(most < 45, "workload {work}: {most}");
+                // Measured: 3 to 5.
+                assert!(most < 20, "workload {work}: {most}");
             });
         }
     });

@@ -574,9 +574,10 @@ const ENDLESS: [Endless; 4] = [
 fn nothing_shows_whether_a_paced_container_is_in_use() {
     let base = filled();
     for batches in [1, 3] {
-        // Beats on after `least` of them until a work, if there is one, has
-        // made some changes, and returns how many beats that were.
-        let run = |least: u64, work: Option<Endless>| {
+        // So many beats and `more` once a work, if there is one, has made some
+        // changes: before that, it looks like a container that nobody uses.
+        // Returns how many it were in all.
+        let run = |more: u64, work: Option<Endless>| {
             let watched = Watched::new(&base);
             let hand = Arc::new(Hand::default());
             let container = attach(&watched.disk, &paced(&hand, batches, false)).unwrap();
@@ -587,7 +588,8 @@ fn nothing_shows_whether_a_paced_container_is_in_use() {
                 // The attach, and what the first beat needs.
                 hand.beat(1);
                 let attached = watched.take().len();
-                let beats = hand.beats(least, || work.is_none() || many() || worker.is_finished());
+                let beats =
+                    hand.beats_from(|| work.is_none() || many() || worker.is_finished(), more);
                 let trace = watched.take();
                 assert_eq!(many(), work.is_some(), "it made {made:?} changes");
                 over.store(true, Ordering::Relaxed);
