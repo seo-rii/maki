@@ -367,10 +367,11 @@ fn reads_beside_commits_see_the_current_pages() {
     // The last committed value, and the condition that it changed.
     let committed = Arc::new((Mutex::new(0u8), parking_lot::Condvar::new()));
     let seen = committed.clone();
-    let held_up = AtomicBool::new(false);
+    let held_up = Arc::new(AtomicBool::new(false));
+    let hold = held_up.clone();
     disk.backing.set_file_hook(Some(Arc::new(move |op| {
         let reader = std::thread::current().name() == Some(READER);
-        if reader && matches!(op, FileOp::ReadAt { .. }) && !held_up.swap(true, Ordering::SeqCst) {
+        if reader && matches!(op, FileOp::ReadAt { .. }) && !hold.swap(true, Ordering::SeqCst) {
             let (value, changed) = &*seen;
             let mut value = value.lock();
             // Another turn, and its places hold other batches.
@@ -396,6 +397,10 @@ fn reads_beside_commits_see_the_current_pages() {
         };
         let builder = std::thread::Builder::new().name(READER.into());
         let reader = builder.spawn_scoped(scope, read).unwrap();
+        // However late the system lets it begin.
+        while !held_up.load(Ordering::SeqCst) && !reader.is_finished() {
+            std::thread::yield_now();
+        }
         for value in 1..=250 {
             store
                 .commit_now(&pages((0..40).map(|id| (id, value))))

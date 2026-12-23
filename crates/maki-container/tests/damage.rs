@@ -182,12 +182,14 @@ fn a_bad_sector_costs_no_more_than_damage(layout: Layout) {
     let mut refused = 0;
     let (roots, changed) = (history.roots(), history.changed());
     for page in 0..history.total() {
-        // Most pages behind the log are alike, and there are many.
-        if page > 200 && page % 7 != 0 && !roots.contains(&page) && !changed.contains(&page) {
-            continue;
-        }
         history.damage(&[page]);
         let damaged = open(&history.disk).map(|container| history.value(&container).is_ok());
+        // Most pages behind the log are alike, and there are many. Those that
+        // are missed lie anywhere in the oblivious layout.
+        let named = roots.contains(&page) || changed.contains(&page);
+        if page > 200 && page % 7 != 0 && !named && matches!(damaged, Ok(true)) {
+            continue;
+        }
         let disk = MemBacking::new();
         let file = disk.open(CONTAINER, true).unwrap();
         file.write_at(0, &history.second).unwrap();
@@ -221,7 +223,7 @@ fn a_bad_sector_costs_no_more_than_damage(layout: Layout) {
         }
     }
     // The tables, and what only the last commit's log holds.
-    assert!((1..12).contains(&refused), "{refused}");
+    assert!((2..12).contains(&refused), "{refused}");
 }
 
 /// Every page that is neither a root nor in the log: damage to it fails

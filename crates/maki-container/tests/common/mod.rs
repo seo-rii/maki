@@ -105,6 +105,20 @@ impl Hand {
         });
     }
 
+    /// Beats until a thread beside them has `begun`, however late the system
+    /// lets it, and then so many more. Returns how many it were in all.
+    pub fn beats_from(&self, begun: impl Fn() -> bool, more: u64) -> u64 {
+        let mut waited = 0;
+        while !begun() {
+            self.beat(1);
+            waited += 1;
+        }
+        for _ in 0..more {
+            self.beat(1);
+        }
+        waited + more
+    }
+
     /// Beats for as long as `work` runs.
     pub fn during<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|scope| {
