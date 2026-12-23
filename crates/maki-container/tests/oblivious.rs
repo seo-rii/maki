@@ -502,14 +502,12 @@ fn the_number_of_reads_and_writes_shows() {
     assert_eq!(steps(&|| drop(read(&container, "b", 0, 64).unwrap())), 3);
 }
 
-/// Work until the container is let go, and how much it was.
-type Endless = fn(&ContainerBacking, &AtomicBool) -> u64;
+/// Work until the container is let go. How much it was is counted.
+type Endless = fn(&ContainerBacking, &AtomicBool, &AtomicU64);
 
-const ENDLESS: [Endless; 5] = [
-    // Nobody uses it.
-    |_, _| 0,
+const ENDLESS: [Endless; 4] = [
     // One small write, synced, again and again.
-    |container, over| {
+    |container, over, made| {
         let file = container.open("a", false).unwrap();
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
@@ -518,11 +516,11 @@ const ENDLESS: [Endless; 5] = [
                 break;
             }
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
     // As much as there is room for, without a sync.
-    |container, over| {
+    |container, over, made| {
         let mut rng = StdRng::seed_from_u64(1);
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
@@ -532,15 +530,13 @@ const ENDLESS: [Endless; 5] = [
                 break;
             }
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
     // Reads, many at once.
-    |container, over| {
-        let done = AtomicU64::new(0);
+    |container, over, made| {
         std::thread::scope(|scope| {
             for reader in 0..6 {
-                let done = &done;
                 scope.spawn(move || {
                     let mut rng = StdRng::seed_from_u64(reader);
                     while !over.load(Ordering::Relaxed) {
@@ -549,15 +545,14 @@ const ENDLESS: [Endless; 5] = [
                             break;
                         };
                         assert!(bytes.iter().all(|byte| *byte == 1));
-                        done.fetch_add(1, Ordering::Relaxed);
+                        made.fetch_add(1, Ordering::Relaxed);
                     }
                 });
             }
         });
-        done.into_inner()
     },
     // Reads of one page, between writes that change a part of one.
-    |container, over| {
+    |container, over, made| {
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
             let file = container.open("b", false).unwrap();
@@ -566,8 +561,8 @@ const ENDLESS: [Endless; 5] = [
                 break;
             }
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
 ];
 
@@ -579,47 +574,50 @@ const ENDLESS: [Endless; 5] = [
 fn nothing_shows_whether_a_paced_container_is_in_use() {
     let base = filled();
     for batches in [1, 3] {
-        let beats = 250;
-        let traces = std::thread::scope(|scope| {
-            let run = |work: Endless| {
-                let base = &base;
-                scope.spawn(move || {
-                    let watched = Watched::new(base);
-                    let hand = Arc::new(Hand::default());
-                    let container = attach(&watched.disk, &paced(&hand, batches, false)).unwrap();
-                    let over = AtomicBool::new(false);
-                    std::thread::scope(|scope| {
-                        let worker = scope.spawn(|| work(&container, &over));
-                        // The attach, and what the first beat needs.
-                        hand.beat(1);
-                        let attached = watched.take().len();
-                        for _ in 0..beats {
-                            hand.beat(1);
-                        }
-                        let trace = watched.take();
-                        over.store(true, Ordering::Relaxed);
-                        // Whoever still waits gets an answer.
-                        while !worker.is_finished() {
-                            hand.beat(1);
-                        }
-                        (attached, trace, worker.join().unwrap())
-                    })
-                })
-            };
+        // Beats on after `least` of them until a work, if there is one, has
+        // made some changes, and returns how many beats that were.
+        let run = |least: u64, work: Option<Endless>| {
+            let watched = Watched::new(&base);
+            let hand = Arc::new(Hand::default());
+            let container = attach(&watched.disk, &paced(&hand, batches, false)).unwrap();
+            let (over, made) = (AtomicBool::new(false), AtomicU64::new(0));
+            let many = || made.load(Ordering::Relaxed) > 10;
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| work.map(|work| work(&container, &over, &made)));
+                // The attach, and what the first beat needs.
+                hand.beat(1);
+                let attached = watched.take().len();
+                let beats = hand.beats(least, || work.is_none() || many() || worker.is_finished());
+                let trace = watched.take();
+                assert_eq!(many(), work.is_some(), "it made {made:?} changes");
+                over.store(true, Ordering::Relaxed);
+                // Whoever still waits gets an answer.
+                while !worker.is_finished() {
+                    hand.beat(1);
+                }
+                worker.join().unwrap();
+                (attached, beats, trace)
+            })
+        };
+        let runs = std::thread::scope(|scope| {
+            let run = |work| scope.spawn(move || run(250, Some(work)));
             ENDLESS.map(run).map(|worker| worker.join().unwrap())
         });
-        let (attached, first, _) = &traces[0];
-        assert_eq!(first.len() % beats, 0);
-        for (number, (attach, trace, done)) in traces.iter().enumerate() {
-            assert!(*done > 10 || number == 0, "workload {number} did {done}");
-            assert_eq!(attach, attached, "workload {number}");
-            assert_eq!(trace.len(), first.len(), "workload {number}");
-            for (at, (op, first)) in trace.iter().zip(first).enumerate() {
-                assert_eq!(op, first, "workload {number}, operation {at}");
+        let most = runs.iter().map(|(_, beats, _)| *beats).max().unwrap();
+        // Nobody uses this one.
+        let (attached, beats, unused) = run(most, None);
+        assert_eq!(beats, most);
+        assert_eq!(unused.len() as u64 % most, 0);
+        let each = unused.len() as u64 / most;
+        let syncs = unused.iter().filter(|op| **op == Op::Sync).count() as u64;
+        assert_eq!(syncs, most * 2 * u64::from(batches));
+        for (number, (attach, beats, trace)) in runs.iter().enumerate() {
+            assert_eq!(*attach, attached, "workload {number}");
+            assert_eq!(trace.len() as u64, beats * each, "workload {number}");
+            for (at, (op, unused)) in trace.iter().zip(&unused).enumerate() {
+                assert_eq!(op, unused, "workload {number}, operation {at}");
             }
         }
-        let shape = traces[0].1.iter().filter(|op| **op == Op::Sync).count();
-        assert_eq!(shape, beats * 2 * batches as usize);
     }
 }
 

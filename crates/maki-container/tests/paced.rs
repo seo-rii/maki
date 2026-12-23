@@ -62,15 +62,12 @@ fn record(disk: &InterceptBacking<MemBacking>) -> Arc<Mutex<Vec<Op>>> {
     trace
 }
 
-/// One change after another until the container is let go. Returns how many
-/// changes were made.
-type Work = fn(&ContainerBacking, &AtomicBool) -> u64;
+/// One change after another until the container is let go, which are counted.
+type Work = fn(&ContainerBacking, &AtomicBool, &AtomicU64);
 
-const WORKS: [Work; 5] = [
-    // Nobody uses it.
-    |_, _| 0,
+const WORKS: [Work; 4] = [
     // One small write, synced, again and again.
-    |container, over| {
+    |container, over, made| {
         let file = container.open("a", false).unwrap();
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
@@ -79,11 +76,11 @@ const WORKS: [Work; 5] = [
                 break;
             }
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
     // As much as there is room for, without a sync.
-    |container, over| {
+    |container, over, made| {
         let mut rng = StdRng::seed_from_u64(1);
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
@@ -93,11 +90,11 @@ const WORKS: [Work; 5] = [
                 break;
             }
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
     // Reads.
-    |container, over| {
+    |container, over, made| {
         let mut rng = StdRng::seed_from_u64(2);
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
@@ -107,11 +104,11 @@ const WORKS: [Work; 5] = [
                 .unwrap();
             assert!(bytes.iter().all(|byte| *byte == 1));
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
     // Files come and go, and discards.
-    |container, over| {
+    |container, over, made| {
         let mut done = 0;
         while !over.load(Ordering::Relaxed) {
             let file = container.open("new", true).unwrap();
@@ -124,8 +121,8 @@ const WORKS: [Work; 5] = [
                 break;
             }
             done += 1;
+            made.store(done, Ordering::Relaxed);
         }
-        done
     },
 ];
 
@@ -142,47 +139,49 @@ fn nothing_shows_whether_a_paced_container_is_in_use() {
     let base = image(&*base);
     let extents = (base.len() / PAGE - 4) as u64 / (1 + 2 * BATCH);
     for batches in [1, 3] {
-        let beats = extents + 10;
-        let traces = std::thread::scope(|scope| {
-            let run = |work: Work| {
-                let base = &base;
-                scope.spawn(move || {
-                    let plain = MemBacking::new();
-                    let file = plain.open(CONTAINER, true).unwrap();
-                    file.write_at(0, base).unwrap();
-                    let watched = Arc::new(InterceptBacking::new(plain));
-                    let trace = record(&watched);
-                    let disk: Arc<dyn Backing> = watched;
-                    let hand = Arc::new(Hand::default());
-                    let container = attach(&disk, &paced(&hand, batches, true)).unwrap();
-                    let attached = std::mem::take(&mut *trace.lock());
-                    let over = AtomicBool::new(false);
-                    let done = std::thread::scope(|scope| {
-                        let worker = scope.spawn(|| work(&container, &over));
-                        for _ in 0..beats {
-                            hand.beat(1);
-                        }
-                        over.store(true, Ordering::Relaxed);
-                        let written = trace.lock().clone();
-                        // Whoever still waits gets an answer.
-                        while !worker.is_finished() {
-                            hand.beat(1);
-                        }
-                        (worker.join().unwrap(), written)
-                    });
-                    (attached, done)
-                })
-            };
+        // Beats on after `least` of them until a work, if there is one, has
+        // made some changes, and returns how many beats that were.
+        let run = |least: u64, work: Option<Work>| {
+            let plain = MemBacking::new();
+            let file = plain.open(CONTAINER, true).unwrap();
+            file.write_at(0, &base).unwrap();
+            let watched = Arc::new(InterceptBacking::new(plain));
+            let trace = record(&watched);
+            let disk: Arc<dyn Backing> = watched;
+            let hand = Arc::new(Hand::default());
+            let container = attach(&disk, &paced(&hand, batches, true)).unwrap();
+            let attached = std::mem::take(&mut *trace.lock());
+            let (over, made) = (AtomicBool::new(false), AtomicU64::new(0));
+            let many = || made.load(Ordering::Relaxed) > 10;
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| work.map(|work| work(&container, &over, &made)));
+                let beats = hand.beats(least, || work.is_none() || many() || worker.is_finished());
+                let seen = trace.lock().clone();
+                assert_eq!(many(), work.is_some(), "it made {made:?} changes");
+                over.store(true, Ordering::Relaxed);
+                // Whoever still waits gets an answer.
+                while !worker.is_finished() {
+                    hand.beat(1);
+                }
+                worker.join().unwrap();
+                (attached, beats, seen)
+            })
+        };
+        let runs = std::thread::scope(|scope| {
+            let run = |work| scope.spawn(move || run(extents + 10, Some(work)));
             WORKS.map(run).map(|worker| worker.join().unwrap())
         });
-        let (attached, (_, first)) = &traces[0];
-        assert!(!first
+        let most = runs.iter().map(|(_, beats, _)| *beats).max().unwrap();
+        // Nobody uses this one.
+        let (attached, beats, unused) = run(most, None);
+        assert_eq!(beats, most);
+        assert!(!unused
             .iter()
             .any(|op| matches!(op, Op::Read(..) | Op::Other)));
         // The writes and the sync of the batches, two roots and theirs.
         let step = batches as usize + 4;
-        assert_eq!(first.len(), beats as usize * step, "{batches}");
-        for step in first.chunks(step) {
+        assert_eq!(unused.len(), most as usize * step, "{batches}");
+        for step in unused.chunks(step) {
             let (pages, roots) = step.split_at(batches as usize);
             let extent = (1 + 2 * BATCH) as usize * PAGE;
             assert!(pages
@@ -193,10 +192,10 @@ fn nothing_shows_whether_a_paced_container_is_in_use() {
                 [Op::Sync, Op::Write(_, PAGE), Op::Write(_, PAGE), Op::Sync]
             ));
         }
-        for (number, (attach, (done, trace))) in traces.iter().enumerate() {
-            assert!(*done > 10 || number == 0, "workload {number} did {done}");
+        for (number, (attach, beats, trace)) in runs.iter().enumerate() {
             assert_eq!(attach.len(), attached.len(), "workload {number}");
-            assert!(trace == first, "workload {number}, {batches} batches");
+            let same = trace[..] == unused[..*beats as usize * step];
+            assert!(same, "workload {number}, {batches} batches");
         }
     }
 }

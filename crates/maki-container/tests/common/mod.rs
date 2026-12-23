@@ -105,6 +105,17 @@ impl Hand {
         });
     }
 
+    /// So many beats at `least`, and more until there is `enough`: how fast a
+    /// thread beside them gets on is up to the system. Returns how many.
+    pub fn beats(&self, least: u64, enough: impl Fn() -> bool) -> u64 {
+        let mut made = 0;
+        while made < least || !enough() {
+            self.beat(1);
+            made += 1;
+        }
+        made
+    }
+
     /// Beats for as long as `work` runs.
     pub fn during<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|scope| {
