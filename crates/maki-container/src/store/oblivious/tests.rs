@@ -4,7 +4,7 @@
 use std::alloc::{GlobalAlloc, Layout as Block, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use maki_backing::{Backing, ContainerKeys, MemBacking};
 use maki_test_support::crash_backing::{sweep, FaultOp};
@@ -673,6 +673,39 @@ fn the_stash_stays_small() {
     });
 }
 
+/// A step whose stash has no room for what its buckets do not take fails and
+/// changes nothing. No page is left out.
+#[test]
+fn a_full_stash_fails_the_step() {
+    let (disk, _) = Disk::used();
+    let store = disk.open(true).unwrap();
+    let most = store.forest.stash + store.forest.step_pages();
+    let (before, held) = {
+        let mut state = store.state.lock();
+        let before = state.stash.len();
+        let more = (0..most).map(|id| Held {
+            id,
+            entry: state.map[id as usize],
+            data: Arc::new(Data::zeroed()),
+        });
+        let more: Vec<Held> = more.collect();
+        state.stash.extend(more);
+        (before, state.stash.len())
+    };
+    let (root, image) = (store.root(), disk.image());
+    let error = store.commit_now(&pages([(1, 1)])).unwrap_err();
+    assert!(
+        matches!(&error, Failed::Io(error) if error.to_string().contains("stash is full")),
+        "{error:?}"
+    );
+    assert_eq!(store.root(), root);
+    assert_eq!(store.state.lock().stash.len(), held);
+    assert!(disk.image() == image);
+    store.state.lock().stash.truncate(before);
+    store.commit_now(&pages([(1, 1)])).unwrap();
+    assert_eq!(store.get(1).unwrap(), 1);
+}
+
 /// The map that the descriptors tell is the one in memory, after commits of
 /// every size and reads, and with any one of the copies damaged.
 #[test]
@@ -1016,6 +1049,23 @@ fn a_page_of_another_place_or_step_is_refused() {
     }
     disk.put(at, &bytes(&after, at));
     assert_eq!(store.get(one).unwrap(), first(one));
+
+    // One of this place and step that no writer puts there is not passed
+    // over as if it were empty.
+    let mut frame = bytes(&after, at);
+    let (label, data) = page::open(&*store.cipher, at, &mut frame).unwrap();
+    let data = Data(*data);
+    for (kind, id) in [
+        (Kind::Descriptor, label.id),
+        (Kind::Data, store.forest.logical),
+    ] {
+        let mut frame = vec![0; PAGE];
+        let label = Label { kind, id, ..label };
+        page::seal(&*store.cipher, at, label, &data.0, &mut frame).unwrap();
+        disk.put(at, &frame);
+        let error = store.get(one).unwrap_err();
+        assert!(error.to_string().contains("another kind"), "{error}");
+    }
 }
 
 /// The container's own tables are in the caller's memory, so one that is
@@ -1302,6 +1352,41 @@ fn a_missing_root_is_told_from_a_missing_step() {
     }
 }
 
+/// What is left of an earlier attempt at a step, in one place, is not taken
+/// for a part of the step, neither without its root nor with it.
+#[test]
+fn two_attempts_at_a_step_are_not_taken_for_one() {
+    let (_, image) = Disk::used();
+    let total = image.len() as u64 / PAGE as u64;
+    let attempts = [(); 2].map(|()| {
+        let disk = Disk::holding(&image);
+        let store = disk.open(true).unwrap();
+        store.commit_now(&pages([])).unwrap();
+        (disk, store)
+    });
+    let [(earlier, _), (disk, store)] = attempts;
+    let (last, bytes) = (store.root(), earlier.image());
+    let left = |place: u64| &bytes[place as usize * PAGE..][..PAGE];
+    let now = disk.image();
+    disk.flip_roots(last.commit, total);
+    assert_eq!(disk.open(false).unwrap().root(), last, "a whole one is");
+    for places in store.places(last.written) {
+        let place = places.start;
+        disk.put(place, left(place));
+        let error = disk.open(false).err().unwrap();
+        assert!(error.to_string().contains("is damaged"), "{error}");
+        disk.put(place, &now[place as usize * PAGE..][..PAGE]);
+    }
+
+    disk.put(0, &now);
+    assert_eq!(disk.open(false).unwrap().root(), last);
+    for place in store.forest.descriptors(last.written) {
+        disk.put(place, left(place));
+    }
+    let error = disk.open(false).err().unwrap();
+    assert!(error.to_string().contains("is another one"), "{error}");
+}
+
 /// A step that is found again may be in the page cache only: its sync failed,
 /// and the kernel holds its pages for clean ones. A root names it no sooner
 /// than all of it was written once more.
@@ -1385,17 +1470,63 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// A file that takes memory only for the pages that were written. On a disk,
+/// not every filesystem leaves out the others of a large one.
+#[derive(Default)]
+struct Sparse {
+    pages: Mutex<BTreeMap<u64, Vec<u8>>>,
+    len: AtomicU64,
+}
+
+impl BackingFile for Sparse {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert!(offset + buf.len() as u64 <= self.len()?);
+        let pages = self.pages.lock();
+        for (page, buf) in (offset / PAGE as u64..).zip(buf.chunks_mut(PAGE)) {
+            match pages.get(&page) {
+                Some(bytes) => buf.copy_from_slice(bytes),
+                None => buf.fill(0),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        assert_eq!((offset % PAGE as u64, data.len() % PAGE), (0, 0));
+        assert!(offset + data.len() as u64 <= self.len()?);
+        let bytes = data.chunks(PAGE).map(<[u8]>::to_vec);
+        let pages = (offset / PAGE as u64..).zip(bytes);
+        self.pages.lock().extend(pages);
+        Ok(())
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.len.store(len, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.len.load(Ordering::Relaxed))
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// In a large container, the map is nearly all that it holds in memory, and
 /// an attach reads it: at no time is it there twice.
 #[test]
 fn an_attach_needs_no_more_memory_than_the_container() {
-    let directory = tempfile::tempdir().unwrap();
-    let backing = maki_backing::FileBacking::new(directory.path()).unwrap();
     let layout = Layout::Oblivious { batch_pages: 8 };
     // 32 GiB, of which nothing was written.
     let shape = Shape::divide(layout, 8 << 20, 64, 30).unwrap();
     let disk = Disk {
-        file: backing.open("container", true).unwrap(),
+        file: Arc::new(Sparse::default()),
         ..Disk::new()
     };
     disk.file.set_len(shape.total_bytes()).unwrap();
