@@ -1340,6 +1340,7 @@ its own beside the earlier ones.
 | Subsystem | Evidence |
 |---|---|
 | Format and parsing | Overflow checks, malformed input, A/B fallback, CRC, torn-tail and middle-corruption classification |
+| Containers | `maki-container`: one and several copies (`snapshots.rs`), the calls below the container compared between workloads (`write_oblivious.rs`, `oblivious.rs`, `paced.rs`), memory (`memory.rs`), damage (`damage.rs`, `volume_damage.rs`), power loss at every write and sync (`container_crash.rs`, `container_volume_power_loss.rs`), one commit for each barrier (`barrier.rs`); `maki-crypto-local`: golden vectors of the format (`container.rs`); `maki-nbdkit`: settings (`container.rs`) and repeated `SIGKILL` of a native nbdkit (`review_r3_native_crash.rs`); `scripts/test_container_observation_validation.py` for the [observation tool](#container-observation) |
 | Provider contract | Round trips, size/order/index validation, tamper checks, compatibility, and cross-endpoint decrypt |
 | Journal and recovery | Persistence-boundary failpoints, sequence continuity, checkpoint ordering, ENOSPC, and double attach |
 | Storage scheduling | `review_blocking_io.rs`: deliberately stalled reads, writes, FLUSH, checkpoint writes, recovery opens and free-space queries leave a single Tokio worker responsive; cancelling a dispatched write preserves admission and subsequent write order |
@@ -1813,6 +1814,44 @@ Requalify the new mode on independent persistent disks before production use,
 including hard resets, a separate ACK ledger, maximum metadata/RSS, latency and
 witness storage exhaustion. Earlier GCE/default-format campaigns do not establish
 these results for the new format.
+
+## Container observation
+
+What a [container](access-pattern-protection.md) shows and costs is measured
+on volumes that a real nbdkit serves to libnbd:
+
+```bash
+cargo build --release --locked -p maki -p maki-nbdkit
+python3 -B scripts/container-observation.py copies --work /var/tmp --case fixed
+python3 -B scripts/container-observation.py trace --work /var/tmp \
+  --case oblivious:batch_pages=16,write_interval_ms=200,write_buffer_bytes=1MiB
+python3 -B scripts/container-observation.py speed --work /var/tmp --rounds 3 \
+  --case sealed --case oblivious:batch_pages=16
+```
+
+- `copies` is what observers A1 and A2 get: the files, extents and bytes of an
+  empty and of a full volume, and which pages differ between copies from
+  before and after writes to one place, writes to many, reads and discards.
+- `trace` is what observer A4 gets of a paced container: every system call on
+  its file while the volume is idle, written and read. `one_shape` says whether
+  all beats had the same calls of the same sizes in the same order; `missed`
+  counts beats that did not come. Their places are not compared: the tests of
+  `maki-container` do that. A trace with a call that the tool does not know, or
+  that does not cover its time, is an error.
+- `speed` measures requests a second, latency, the disk's own count of bytes
+  for each byte read or written, space, and the time to attach.
+
+It creates its volumes below `--work`, which needs room for 1.6 GiB, and
+removes them. It needs nbdkit and python3-libnbd, and `trace` also strace. No
+block device is attached. Compare results only from one machine, and with
+nothing else running on it. `strace -p` is no substitute for `trace`: it stops
+every call of the daemon, also those that nobody traces, and the daemon then
+misses beats that it keeps by itself.
+
+The last two tables of [the costs](access-pattern-protection.md#costs) come from
+the [report of 2026-12-23](qualification/container-observation-2026-12-23.md).
+CI does not run the tool. It runs its unit tests, and the tests of `maki-container` make the
+same comparisons on the calls below the container, for more workloads.
 
 ## External qualification checklist
 

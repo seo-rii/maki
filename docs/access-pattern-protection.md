@@ -262,7 +262,9 @@ swapped page of the map shows which part of the volume is used.
 ### What still shows
 
 - When the volume is attached and detached, the interval, the batches at each
-  tick and the size class.
+  tick and the size class. A detach takes more ticks when there are writes to
+  checkpoint, and the next attach when their journal is to be read, so who
+  knows when each was asked for learns that something was written.
 - **A crash.** In `write-oblivious`, the next attach writes again from the first
   place of the commit that was interrupted. How many places are repeated tells
   how far that commit had come, and so that something was being written. In
@@ -279,11 +281,11 @@ swapped page of the map shows which part of the volume is used.
   on how busy the machine is. The daemon gets each commit ready before its
   tick to keep them apart from the size of the commit. The paths that
   `oblivious` reads follow one another at once, so what the volume does with
-  the processor meanwhile shows a little. With batches of 16 every 200 ms, a
-  tick took 28.6 ms on average while the volume was idle and 32.0 ms while it
-  was used (`strace` of a real nbdkit, 446 ticks, all of them the same 169
-  calls in the same order and sizes). Who measures that well over many ticks
-  can tell the two apart.
+  the processor meanwhile shows a little. With batches of 16 every 200 ms, the
+  calls of a tick took 38 to 44 ms on average in each of nine runs of 30 seconds.
+  Within a round, an idle, a written and a read volume differed by at most
+  0.9 ms, and in all three the idle one took longer than the written one ([report](qualification/container-observation-2026-12-23.md#every-read-and-write-a4)).
+  Who measures that well over many ticks may tell them apart.
 - **Errors and damage.** A failed write is repeated at the next tick, and a
   damaged page is looked for on the disk again.
 - Anything that others write to the same disk because of what the volume does,
@@ -306,8 +308,9 @@ swapped page of the map shows which part of the volume is used.
 a 256 MiB volume, 4 KiB units, local GCM-SIV, 256 MiB journal limit. The
 bytes written are the disk's own count, divided by the bytes the benchmark
 wrote. The FUA rows are the middle of three runs, which differed by up to a
-third. Take the ratios, not the numbers. The last three columns are
-`write-oblivious`.
+third. The ext4 below is mounted `nobarrier`: a sync does not make the disk
+empty its cache, and where it must, synchronous writes are slower. Take the
+ratios, not the numbers. The last three columns are `write-oblivious`.
 
 | Workload | Sealed directory | `fixed` | Batches of 8 | Batches of 16 | Batches of 64 |
 |---|---|---|---|---|---|
@@ -338,40 +341,49 @@ Reads of 4 KiB from memory, 16 at a time, reach 40,000/s whatever the pace.
 FUA writes take their turns, a tick each, so more of them at once only wait
 longer.
 
-The next two tables come from the same machine and the same volume, but with
-a real nbdkit and libnbd as its client. The volume was filled and the daemon
-restarted, and the disk's pages were dropped from memory, so that what is
-read comes from the disk. The last three columns are `oblivious`:
+The next two tables come from a machine of the same kind, with a real nbdkit and
+libnbd as its client ([tool](testing.md#container-observation),
+[report](qualification/container-observation-2026-12-23.md)). The volume was
+filled first. Before each load the daemon was restarted and the container
+dropped from memory, and no load reads or writes a place twice. So what is read
+comes from the disk, except for what the daemon itself read or wrote since. In
+`oblivious` that is most of a path, as long as the container fits into the page
+cache; one that does not is slower. The numbers are the middle of three rounds.
+Requests a second were mostly within a tenth of it, at most within half of it;
+the slowest hundredth varies more. What is written for a load includes the
+checkpoint of the detach after it. The last three columns are `oblivious`:
 
 | Workload | Sealed directory | `fixed` | `write-oblivious`, 16 | Batches of 8 | Batches of 16 | Batches of 64 |
 |---|---|---|---|---|---|---|
-| 4 KiB random read, 1 at a time | 6426/s, p99 0.3 ms | 4941/s, p99 0.4 ms | 5373/s, p99 0.4 ms | 391/s, p99 9 ms | 467/s, p99 13 ms | 511/s, p99 34 ms |
-| 4 KiB random read, 16 at a time | 23231/s | 22066/s | 23488/s | 379/s | 491/s | 549/s |
-| 128 KiB sequential read, 4 at a time | 254 MiB/s | 224 MiB/s | 230 MiB/s | 1.6 MiB/s | 1.8 MiB/s | 2.2 MiB/s |
-| Read from and written to the disk for each byte read | 1 and 0 | 1.3 and 0 | 2.2 and 0 | 84 and 87 | 72 and 66 | 75 and 52 |
-| 4 KiB random write, FUA, 1 at a time | 972/s, p99 2.4 ms | 1284/s, p99 1.5 ms | 911/s, p99 2.5 ms | 99/s, p99 14 ms | 73/s, p99 18 ms | 27/s, p99 49 ms |
-| 4 KiB random write, FUA, 16 at a time | 1484/s, p99 16 ms | 2211/s, p99 12 ms | 1200/s, p99 24 ms | 106/s, p99 176 ms | 80/s, p99 226 ms | 27/s, p99 713 ms |
-| Written to the disk for each byte written with FUA | 8.9 | 17 | 35 | 460 | 710 | 2200 |
-| Fill the 256 MiB sequentially | 3 s | 4 s | 3.9 s | 186 s | 150 s | 104 s |
-| Attach after a clean stop | 0.03 s | 0.05 s | 0.08 s | 3.6 s | 3.3 s | 2.9 s |
+| 4 KiB random read, 1 at a time | 5472/s, p99 0.4 ms | 5427/s, p99 0.4 ms | 4784/s, p99 0.5 ms | 445/s, p99 8.6 ms | 502/s, p99 11 ms | 581/s, p99 31 ms |
+| 4 KiB random read, 16 at a time | 21082/s | 25734/s | 24713/s | 436/s | 534/s | 620/s |
+| 128 KiB sequential read, 4 at a time | 243 MiB/s | 248 MiB/s | 227 MiB/s | 1.8 MiB/s | 2.2 MiB/s | 2.5 MiB/s |
+| Read from and written to the disk for each byte read at random | 1.1 and 0 | 1.2 and 0 | 2.6 and 0 | 26 and 87 | 30 and 66 | 27 and 52 |
+| 4 KiB random write, FUA, 1 at a time | 1033/s, p99 1.9 ms | 1404/s, p99 2.9 ms | 1168/s, p99 1.8 ms | 112/s, p99 13 ms | 88/s, p99 16 ms | 29/s, p99 44 ms |
+| 4 KiB random write, FUA, 16 at a time | 1383/s, p99 19 ms | 2418/s, p99 22 ms | 1579/s, p99 17 ms | 126/s, p99 174 ms | 90/s, p99 207 ms | 32/s, p99 546 ms |
+| Written to the disk for each byte written with FUA | 11 | 21 | 39 | 640 | 840 | 2300 |
+| Fill the 256 MiB sequentially | 3 s | 4 s | 4 s | 185 s | 152 s | 119 s |
+| Written to the disk for each byte filled | 2.2 | 4.4 | 4.5 | 190 | 140 | 110 |
+| Attach after a clean stop | 0.03 s | 0.05 s | 0.07 s | 3.7 s | 3.2 s | 2.7 s |
+| Most memory of the daemon (RSS) | 80 MiB | 89 MiB | 90 MiB | 29 MiB | 30 MiB | 57 MiB |
 | Disk space | 293 MiB | 640 MiB | 1280 MiB | 1280 MiB | 1536 MiB | 1536 MiB |
 
 With `maki-benchmark`, as in the first table, 4 KiB random writes with a FLUSH
 every 64 reach 700 to 860/s in `oblivious`, and 128 KiB sequential ones 3 to
 5 MiB/s. Most of the time goes to the processor: a path is read for every page
 that is read or changed, every page of it is decrypted, and one path follows
-the other. At a [steady
-pace](#write-at-a-steady-pace):
+the other. At a [steady pace](#write-at-a-steady-pace), measured once like the
+table before:
 
 | Workload | Batches of 16 every 100 ms | 64 every 200 ms | 64 every 1000 ms |
 |---|---|---|---|
 | Written and read while idle | 27 and 60 MiB/s | 43 and 102 MiB/s | 8.6 and 20 MiB/s |
-| 4 KiB random read, 1 at a time | 28/s, p99 99 ms | 56/s, p99 186 ms | 11/s, p99 1 s |
-| 4 KiB random read, 16 at a time | 54/s, p50 0.3 s | 107/s, p50 0.2 s | 21/s, p50 1 s |
+| 4 KiB random read, 1 at a time | 27/s, p99 99 ms | 53/s, p99 188 ms | 10/s, p99 987 ms |
+| 4 KiB random read, 16 at a time | 53/s, p50 300 ms | 106/s, p50 193 ms | 21/s, p50 994 ms |
 | 128 KiB sequential read, 4 at a time | 0.2 MiB/s | 0.4 MiB/s | 0.1 MiB/s |
-| 4 KiB random write, FUA, 1 at a time | 9.3/s, p50 100 ms | 5/s, p50 200 ms | 1/s, p50 1 s |
-| 4 KiB random write, FUA, 16 at a time | 10/s, p50 1.6 s | 5/s, p50 3.2 s | 1/s, p50 15 s |
-| Attach after a clean stop | 28 s | 15 s | 74 s |
+| 4 KiB random write, FUA, 1 at a time | 9.2/s, p50 100 ms | 4.9/s, p50 200 ms | 0.9/s, p50 1 s |
+| 4 KiB random write, FUA, 16 at a time | 9.4/s, p50 1.7 s | 4.9/s, p50 3.2 s | 1/s, p50 15 s |
+| Attach after a clean stop | 28 s | 15 s | 75 s |
 
 ## Create a volume in a container
 

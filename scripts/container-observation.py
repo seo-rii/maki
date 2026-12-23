@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""What a container shows and costs, measured on volumes that a real nbdkit
+serves to libnbd. It creates its own volumes below --work and removes them; it
+attaches no block device and needs no root, except where strace does.
+
+    copies  What someone sees who gets one or several copies of the backing
+            directory: files, extents, bytes, and the pages that changed. At a
+            steady pace, each attach lasts equally long, whatever is done.
+    trace   Every system call on the container's file while a client does
+            nothing, writes, and reads (needs strace and a write_interval_ms).
+            It compares their kinds, sizes and order, and shows their times. It
+            does not look at the places.
+    speed   Requests a second, latency, disk traffic for each byte, space,
+            and the time to attach. Each load has an attach of its own and
+            uses no place twice, so that reads come from the disk as far as
+            the daemon's own accesses leave them there. What is written for a
+            load includes the detach. Volumes are filled without a pace.
+
+A case is a layout and its settings, as in `fixed`,
+`oblivious:batch_pages=16,write_interval_ms=100`, or `sealed` for a volume
+with sealed metadata and no container. Each result is one line of JSON.
+The host needs nbdkit and libnbd's Python binding (python3-libnbd).
+"""
+import argparse
+import collections
+import contextlib
+import itertools
+import json
+import math
+import os
+import pathlib
+import random
+import re
+import secrets
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import time
+
+PAGE = 4096
+PACE = ("write_interval_ms", "batches_per_interval")
+# For how long a paced volume is attached for each of the `copies`: longer
+# than any of the works takes.
+BEATS_ATTACHED = 500
+Size = collections.namedtuple("Size", "volume shard segment journal")
+SMALL = Size("64MiB", "16MiB", "4MiB", "32MiB")
+LARGE = Size("256MiB", "1GiB", "64MiB", "256MiB")
+Load = collections.namedtuple("Load", "name size depth")
+LOADS = (Load("random read", 4096, 1), Load("random read", 4096, 16),
+         Load("sequential read", 131072, 4),
+         Load("random FUA write", 4096, 1), Load("random FUA write", 4096, 16))
+
+
+# ------------------------------------------------------------- the volumes
+
+def parts(case):
+    layout, _, settings = case.partition(":")
+    return layout, [s.split("=", 1) for s in settings.split(",") if s]
+
+
+def settings(case):
+    """The [backing.container] table of a case."""
+    layout, pairs = parts(case)
+    if layout == "sealed":
+        return ""
+    lines = ["[backing.container]", f'layout = "{layout}"']
+    lines += [f"{k} = {v if v.isdigit() else json.dumps(v)}" for k, v in pairs]
+    return "\n".join(lines) + "\n"
+
+
+def unpaced(case):
+    layout, pairs = parts(case)
+    kept = ",".join(f"{k}={v}" for k, v in pairs if k not in PACE)
+    return f"{layout}:{kept}" if kept else layout
+
+
+def interval_ms(case):
+    """How far apart its beats are."""
+    layout, pairs = parts(case)
+    pace = dict(pairs)
+    if "write_interval_ms" not in pace:
+        raise ValueError(f"{case} has no steady pace")
+    # Each of its steps is written, synced and read for as a beat is.
+    if layout == "oblivious" and pace.get("batches_per_interval", "1") != "1":
+        raise ValueError(f"{case}: the steps of one beat are not told apart")
+    return int(pace["write_interval_ms"])
+
+
+def configuration(directory, size, case):
+    return f'''config_schema_version = 1
+[volume]
+name = "observed"
+max_virtual_size = "{size.volume}"
+device_block_size = 4096
+crypto_unit_size = 4096
+shard_logical_size = "{size.shard}"
+[crypto]
+provider = "local-aes-gcm-siv"
+crypto_compatibility_id = "local-aes-gcm-siv-v1"
+key = {{ source = "file", name = "{directory}/key" }}
+[crypto.capabilities]
+supported_plaintext_sizes = [4096]
+max_ciphertext_size = 4384
+[backing]
+root = "{directory}/volume"
+metadata_key = {{ source = "file", name = "{directory}/key" }}
+journal_segment_size = "{size.segment}"
+journal_max_bytes = "{size.journal}"
+checkpoint_reserve_bytes = "0B"
+journal_emergency_reserve_bytes = "0B"
+{settings(case)}[control]
+socket = "{directory}/control.sock"
+'''
+
+
+class Client:
+    """One libnbd connection, with some requests at a time."""
+
+    def __init__(self, socket, alive):
+        # Not at the top: the tests of the other parts need no libnbd.
+        import nbd
+        self.nbd = nbd
+        while True:
+            alive()
+            self.handle = nbd.NBD()
+            try:
+                self.handle.connect_unix(str(socket))
+                break
+            except nbd.Error:
+                time.sleep(0.02)
+        self.bytes = self.handle.get_size()
+
+    def buffer(self, size):
+        return self.nbd.Buffer.from_bytearray(bytearray(os.urandom(size)))
+
+    def submit(self, kind, buffer, offset):
+        if "read" in kind:
+            return self.handle.aio_pread(buffer, offset)
+        flags = self.nbd.CMD_FLAG_FUA if "FUA" in kind else 0
+        return self.handle.aio_pwrite(buffer, offset, flags=flags)
+
+    def finished(self, requests):
+        self.handle.poll(-1)
+        return [r for r in requests if self.handle.aio_command_completed(r)]
+
+
+class Volume:
+    def __init__(self, binaries, work, size, case):
+        self.binaries, self.size, self.case = binaries, size, case
+        self.directory = work / f"observed-{os.getpid()}"
+        self.root = self.directory / "volume"
+
+    def __enter__(self):
+        self.directory.mkdir(mode=0o700)
+        try:
+            (self.directory / "key").write_bytes(secrets.token_bytes(32))
+            (self.directory / "key").chmod(0o600)
+            self.configure(self.case)
+            subprocess.run(
+                [self.binaries / "maki", "volume", "create", self.config, "--discard"],
+                check=True, stdout=subprocess.DEVNULL)
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        shutil.rmtree(self.directory)
+
+    def configure(self, case):
+        self.config = self.directory / "config.toml"
+        self.config.write_text(configuration(self.directory, self.size, case))
+        self.config.chmod(0o600)
+
+    @contextlib.contextmanager
+    def attached(self, times=None, trace=None):
+        """A daemon and its client. A clean stop is part of it. `trace` is the
+        file for its system calls."""
+        socket, log = self.directory / "nbd.sock", self.directory / "log"
+        socket.unlink(missing_ok=True)
+        began = time.monotonic()
+        command = ["nbdkit", "-f", "-U", socket, "--threads", "16",
+                   self.binaries / "libmaki_nbdkit.so", f"config={self.config}"]
+        if trace:
+            # Only a program that strace starts can have --seccomp-bpf.
+            # Without it, every call of the daemon stops for strace, and those
+            # that lock each page of plaintext in memory make it miss beats.
+            command = ["strace", "-f", "--seccomp-bpf", "-q", "-ttt", "-T", "-y", "-s", "0",
+                       "-o", trace, "-e", "trace=" + ",".join(CALLS), *command]
+        with open(log, "ab") as output:
+            daemon = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+
+        def traced():
+            """strace's one child."""
+            children = pathlib.Path(f"/proc/{daemon.pid}/task/{daemon.pid}/children")
+            return int(children.read_text())
+
+        try:
+            def alive():
+                if daemon.poll() is not None:
+                    raise RuntimeError(log.read_text()[-2000:])
+            client = Client(socket, alive)
+            if times is not None:
+                times["attach_s"] = round(time.monotonic() - began, 2)
+            client.pid = traced() if trace else daemon.pid
+            yield client
+            began = time.monotonic()
+            client.handle.shutdown()
+            os.kill(client.pid, signal.SIGTERM)
+            if daemon.wait() != 0:
+                raise RuntimeError(log.read_text()[-2000:])
+            if times is not None:
+                times["detach_s"] = round(time.monotonic() - began, 2)
+        finally:
+            if daemon.poll() is None:
+                # What strace started would outlive it.
+                if trace:
+                    with contextlib.suppress(OSError, ValueError):
+                        os.kill(traced(), signal.SIGKILL)
+                daemon.kill()
+                daemon.wait()
+
+    def fill(self):
+        """Write all of it once, without a pace."""
+        self.configure(unpaced(self.case))
+        with self.attached() as client:
+            for offset in range(0, client.bytes, 1 << 20):
+                client.handle.pwrite(os.urandom(1 << 20), offset)
+            client.handle.flush()
+        self.configure(self.case)
+
+    def forget(self):
+        """Take its pages out of memory, so that reads come from the disk."""
+        os.sync()
+        for path in files(self.root):
+            with open(path, "rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def disk_bytes(diskstats, major, minor):
+    """What one disk read and wrote so far."""
+    for fields in map(str.split, diskstats.splitlines()):
+        if fields[:2] == [str(major), str(minor)]:
+            return int(fields[5]) * 512, int(fields[9]) * 512
+    raise ValueError(f"/proc/diskstats has no disk {major}:{minor}")
+
+
+def disk_traffic(path):
+    """That of the disk below a path."""
+    device = os.stat(path).st_dev
+    return disk_bytes(pathlib.Path("/proc/diskstats").read_text(),
+                      os.major(device), os.minor(device))
+
+
+# ------------------------------------------------------------------ copies
+
+def files(root):
+    return sorted(p for p in root.rglob("*") if p.is_file())
+
+
+def bytes_in_holes(path):
+    total, at, end = 0, 0, path.stat().st_size
+    with open(path, "rb") as file:
+        while at < end:
+            hole = os.lseek(file.fileno(), at, os.SEEK_HOLE)
+            if hole >= end:
+                break
+            try:
+                at = os.lseek(file.fileno(), hole, os.SEEK_DATA)
+            except OSError:
+                at = end
+            total += at - hole
+    return total
+
+
+def look(root):
+    """One copy."""
+    paths, counts, zero = files(root), collections.Counter(), 0
+    for path in paths:
+        content = path.read_bytes()
+        counts.update(content)
+        zero += sum(not any(content[at:at + PAGE])
+                    for at in range(0, len(content), PAGE))
+    total = sum(counts.values())
+    entropy = -sum(n / total * math.log2(n / total) for n in counts.values())
+    return {"files": len(paths), "bytes": total,
+            "allocated": sum(p.stat().st_blocks * 512 for p in paths),
+            "bytes_in_holes": sum(map(bytes_in_holes, paths)),
+            "zero_pages": zero, "bits_per_byte": round(entropy, 6)}
+
+
+def copy(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in files(root)}
+
+
+def changed_pages(before, after):
+    """Of two copies."""
+    changed = []
+    for name in sorted(before.keys() | after.keys()):
+        old, new = before.get(name, b""), after.get(name, b"")
+        changed += [(name, at // PAGE) for at in range(0, max(len(old), len(new)), PAGE)
+                    if old[at:at + PAGE] != new[at:at + PAGE]]
+    return changed
+
+
+def runs(changed):
+    """How many unbroken stretches the changed pages form."""
+    return sum(i == 0 or changed[i - 1] != (name, page - 1)
+               for i, (name, page) in enumerate(changed))
+
+
+def one_place(handle):
+    for _ in range(200):
+        handle.pwrite(os.urandom(PAGE), 10 * PAGE)
+        handle.flush()
+
+
+def spread(handle):
+    return [k * 7919 % (handle.get_size() // PAGE) * PAGE for k in range(200)]
+
+
+def many_places(handle):
+    for offset in spread(handle):
+        handle.pwrite(os.urandom(PAGE), offset)
+        handle.flush()
+
+
+def discards(handle):
+    for offset in spread(handle):
+        handle.trim(PAGE, offset)
+        handle.flush()
+
+
+def reads(handle):
+    for offset in spread(handle):
+        handle.pread(PAGE, offset)
+
+
+def observe_copies(args, case):
+    result = {"case": case}
+    paced = "write_interval_ms" in dict(parts(case)[1])
+    least = BEATS_ATTACHED * interval_ms(case) / 1000 if paced else 0
+    with Volume(args.binaries, args.work, SMALL, case) as volume:
+        result["empty"] = look(volume.root)
+        volume.fill()
+        result["full"] = look(volume.root)
+        before, earlier, result["changed_by"] = copy(volume.root), {}, []
+        # The reads come before the discards: they are of the same blocks, and
+        # a discarded one is not read.
+        for work in (one_place, many_places, one_place, many_places, reads, discards):
+            began = time.monotonic()
+            with volume.attached() as client:
+                attached = time.monotonic()
+                work(client.handle)
+                worked = time.monotonic() - attached
+                time.sleep(max(0, least - worked))
+            took = time.monotonic() - began
+            after = copy(volume.root)
+            changed = changed_pages(before, after)
+            seen = {"work": work.__name__, "pages": len(changed), "runs": runs(changed),
+                    "worked_s": round(worked, 1), "attached_s": round(took, 1)}
+            if work in earlier:
+                again = earlier[work] & set(changed)
+                seen["changed_the_last_time_too"] = round(len(again) / len(changed), 3)
+            earlier[work], before = set(changed), after
+            result["changed_by"].append(seen)
+    return result
+
+
+# ------------------------------------------------------------------- trace
+
+CALLS = ("read", "write", "readv", "writev", "pread64", "pwrite64", "preadv", "pwritev",
+         "preadv2", "pwritev2", "fsync", "fdatasync", "sync_file_range", "syncfs", "fallocate",
+         "ftruncate", "fadvise64", "readahead", "mmap", "copy_file_range", "sendfile", "splice",
+         "io_uring_setup")
+_UNFINISHED = re.compile(r"(\d+)\s+[\d.]+ .*?(?=\s*<unfinished \.\.\.>)")
+_RESUMED = re.compile(r"(\d+)\s+[\d.]+ <\.\.\. \w+ resumed>(.*)")
+_CALL = re.compile(r"\d+\s+([\d.]+) (\w+)\((.*)")
+_KINDS = {
+    ("pwrite64", "W"): r'\d+<PATH>,\s*""(?:\.\.\.)?, (?P<size>\d+), (?P<at>\d+)\)\s+= (?P=size)',
+    ("pread64", "R"): r'\d+<PATH>,\s*""(?:\.\.\.)?, (?P<size>\d+), (?P<at>\d+)\)\s+= (?P=size)',
+    ("fadvise64", "H"): r"\d+<PATH>, (?P<at>\d+), (?P<size>\d+), POSIX_FADV_WILLNEED\)\s+= 0",
+    ("fdatasync", "S"): r"\d+<PATH>\)\s+= 0",
+}
+
+
+def calls(lines, path, began, end):
+    """(time, kind, bytes, offset, seconds) of every call on one file that
+    began in that time: Writes, Reads, Syncs and Hints of reads to come.
+    Anything else on it is refused, and so is one that did not return."""
+    whole, open_calls = [], {}
+    for line in lines:
+        line = line.rstrip("\n")
+        if begun := _UNFINISHED.match(line):
+            open_calls[begun[1]] = len(whole)
+            whole.append(begun[0])
+        elif (ended := _RESUMED.match(line)) and ended[1] in open_calls:
+            whole[open_calls.pop(ended[1])] += ended[2]
+        else:
+            whole.append(line)
+    forms = {name: (kind, re.compile(form.replace("PATH", re.escape(path))
+                                     + r" <(?P<took>[\d.]+)>"))
+             for (name, kind), form in _KINDS.items()}
+    found = []
+    for line in whole:
+        call = _CALL.match(line)
+        if call and call[2].startswith("io_uring"):
+            raise ValueError(f"reads and writes that strace does not see: {line}")
+        if f"<{path}>" not in line or call and not began <= float(call[1]) <= end:
+            continue
+        kind, form = forms.get(call[2], (None, None)) if call else (None, None)
+        if not form or not (seen := form.fullmatch(call[3])):
+            raise ValueError(f"an unexpected call on the container: {line}")
+        size, at = (int(seen.groupdict().get(name, 0)) for name in ("size", "at"))
+        found.append((float(call[1]), kind, size, at, float(seen["took"])))
+    return found
+
+
+def beats(trace):
+    """Each beat writes its batches, syncs, writes two roots, syncs, and may
+    read then. The incomplete ones at both ends are left out."""
+    root = ("W", PAGE)
+    ending, words, found = [("S", 0), root, root, ("S", 0)], [], []
+    ended = False
+    for call in trace:
+        if call[1] == "W" and ended:
+            found.append([])
+            ended = False
+        if found:
+            found[-1].append(call)
+        if call[1] in "WS":
+            words = [*words[-3:], call[1:3]]
+            ended = words == ending
+    return found[:-1]
+
+
+def shape(beat):
+    """The kinds and pages of its calls, in order."""
+    words = [kind + (str(size // PAGE) if kind != "S" else "") for _, kind, size, *_ in beat]
+    counted = [(word, len(list(same))) for word, same in itertools.groupby(words)]
+    return " ".join(f"{n}x{word}" if n > 2 else " ".join([word] * n) for word, n in counted)
+
+
+def describe(trace, interval, began, end):
+    """The beats that began in that time. The trace has more on both sides."""
+    found = beats(trace)
+    earlier = [beat for beat in found if beat[0][0] < began]
+    later = [beat for beat in found if beat[0][0] >= end]
+    inside = found[len(earlier):len(found) - len(later)]
+    if not earlier or not later or not inside:
+        raise ValueError("the trace does not have beats all of the time")
+    starts = [beat[0][0] for beat in (earlier[-1], *inside, later[0])]
+    gaps = [(b - a) * 1e3 for a, b in itertools.pairwise(starts)]
+    lengths = [(beat[-1][0] + beat[-1][4] - beat[0][0]) * 1e3 for beat in inside]
+
+    def spread_of(values):
+        return {"min": round(min(values), 2), "median": round(statistics.median(values), 2),
+                "mean": round(statistics.fmean(values), 2), "max": round(max(values), 2)}
+
+    return {"beats": len(inside),
+            "shapes": dict(collections.Counter(map(shape, inside))),
+            "missed": sum(round(gap / interval) - 1 for gap in gaps),
+            "ms_between_beats": spread_of(gaps), "ms_of_a_beat": spread_of(lengths),
+            "bytes_a_beat": {
+                name: round(sum(c[2] for b in inside for c in b if c[1] == kind) / len(inside))
+                for name, kind in (("written", "W"), ("read", "R"))}}
+
+
+def observe_trace(args, case):
+    interval, kinds = interval_ms(case), ("idle", "random write", "random read")
+    margin, result = 3 * interval / 1000, {"case": case}
+    with Volume(args.binaries, args.work, SMALL, case) as volume:
+        volume.fill()
+        path = str(volume.root / "container")
+        for kind in kinds:
+            log = args.traces / f"container-{os.getpid()}-{next(args.count)}.strace"
+            try:
+                with volume.attached(trace=log) as client:
+                    os.sync()
+                    time.sleep(max(1, 2 * margin))
+                    number, before, began = 0, disk_traffic(args.work), time.time()
+                    if kind == "idle":
+                        time.sleep(args.seconds)
+                    while kind != "idle" and time.time() < began + args.seconds:
+                        offset = random.randrange(client.bytes // PAGE) * PAGE
+                        if kind == "random read":
+                            client.handle.pread(PAGE, offset)
+                        else:
+                            client.handle.pwrite(os.urandom(PAGE), offset)
+                            if number % 16 == 0:
+                                client.handle.flush()
+                        number += 1
+                    end, after = time.time(), disk_traffic(args.work)
+                    time.sleep(2 * margin)
+                with open(log) as lines:
+                    trace = calls(lines, path, began - margin, end + margin)
+            finally:
+                if not args.keep_traces:
+                    log.unlink(missing_ok=True)
+            read, written = ((b - a) / (end - began) / 2**20
+                             for a, b in zip(before, after, strict=True))
+            result[kind] = {
+                "client_requests": number, "seconds": round(end - began, 1),
+                **describe(trace, interval, began, end),
+                "disk_mib_per_second": {"written": round(written, 1), "read": round(read, 1)}}
+    result["one_shape"] = len(set().union(*(result[kind]["shapes"] for kind in kinds))) == 1
+    return result
+
+
+# ------------------------------------------------------------------- speed
+
+def places(load, volume_bytes, seed=1):
+    """Every place of the volume once."""
+    blocks = range(volume_bytes // load.size)
+    if "random" in load.name:
+        blocks = random.Random(seed).sample(blocks, len(blocks))
+    return (block * load.size for block in blocks)
+
+
+def load(client, load, volume_bytes, buffers, seconds, clock=time.monotonic):
+    """Keep `load.depth` requests waiting until the time or the volume is at
+    its end. Each buffer is
+    used again: libnbd's Python binding never frees one that it was given, and
+    memory lost to that is missing in the page cache of what is measured."""
+    where, waiting, latencies = places(load, volume_bytes), {}, []
+    free, end = list(buffers), clock() + seconds
+    while True:
+        while free and (now := clock()) < end and (place := next(where, None)) is not None:
+            buffer = free.pop()
+            waiting[client.submit(load.name, buffer, place)] = now, buffer
+        if not waiting:
+            return latencies
+        done = client.finished(list(waiting))
+        now = clock()
+        for request in done:
+            began, buffer = waiting.pop(request)
+            latencies.append(now - began)
+            free.append(buffer)
+
+
+def percentile_ms(latencies, percent):
+    ordered = sorted(latencies)
+    at = min(len(ordered) * percent // 100, len(ordered) - 1)
+    return round(ordered[at] * 1e3, 2)
+
+
+def middle(rounds):
+    """The median of every number of several rounds of the same."""
+    first = rounds[0]
+    if isinstance(first, dict):
+        return {key: middle([r[key] for r in rounds]) for key in first}
+    return statistics.median(rounds) if isinstance(first, (int, float)) else first
+
+
+def measure_speed(args, case):
+    result = {"case": case}
+    began = time.monotonic()
+    with Volume(args.binaries, args.work, LARGE, case) as volume:
+        result["create_s"] = round(time.monotonic() - began, 1)
+        os.sync()
+        before, began = disk_traffic(args.work), time.monotonic()
+        volume.fill()
+        result["fill_s"] = round(time.monotonic() - began, 1)
+        os.sync()
+        written = disk_traffic(args.work)[1] - before[1]
+        result["fill_written_per_byte"] = round(written / (256 << 20), 1)
+        result["disk_mib"] = sum(p.stat().st_blocks for p in files(volume.root)) // 2048
+        peaks = []
+        for one in LOADS:
+            volume.forget()
+            times, before = {}, disk_traffic(args.work)
+            with volume.attached(times) as client:
+                attached = disk_traffic(args.work)
+                if not peaks:
+                    # The first one after all of the volume was written.
+                    result["attach_s"] = times["attach_s"]
+                    result["attach_read_mib"] = round((attached[0] - before[0]) / 2**20)
+                buffers = [client.buffer(one.size) for _ in range(one.depth)]
+                began = time.monotonic()
+                latencies = load(client, one, client.bytes, buffers, args.seconds)
+                took = time.monotonic() - began
+                read = disk_traffic(args.work)[0] - attached[0]
+                status = pathlib.Path(f"/proc/{client.pid}/status").read_text()
+                peaks.append(int(re.search(r"VmHWM:\s+(\d+)", status)[1]))
+            os.sync()
+            written = disk_traffic(args.work)[1] - attached[1]
+            moved = len(latencies) * one.size
+            result[f"{one.size // 1024} KiB {one.name}, {one.depth} at a time"] = {
+                "seconds": round(took, 1),
+                "per_second": round(len(latencies) / took, 1),
+                "mib_per_second": round(moved / took / 2**20, 2),
+                "p50_ms": percentile_ms(latencies, 50),
+                "p99_ms": percentile_ms(latencies, 99),
+                "read_per_byte": round(read / moved, 1),
+                "written_per_byte": round(written / moved, 1),
+                "detach_s": times["detach_s"]}
+        result["peak_rss_mib"] = max(peaks) // 1024
+    return result
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", choices=("copies", "trace", "speed"))
+    parser.add_argument("--binaries", type=pathlib.Path, default=pathlib.Path("target/release"),
+                        help="where maki and libmaki_nbdkit.so are")
+    parser.add_argument("--work", type=pathlib.Path, required=True,
+                        help="a directory on the disk to measure, with room for the volumes")
+    parser.add_argument("--case", action="append", required=True)
+    parser.add_argument("--seconds", type=float, default=12, help="for each load")
+    parser.add_argument("--rounds", type=int, default=1,
+                        help="speed: measure every case so often, in turns, and add the medians")
+    shm = pathlib.Path("/dev/shm")
+    parser.add_argument("--traces", type=pathlib.Path, default=shm if shm.is_dir() else None,
+                        help="where strace writes; not on the disk to measure, if possible")
+    parser.add_argument("--keep-traces", action="store_true")
+    args = parser.parse_args(argv)
+    if args.rounds > 1 and args.what != "speed":
+        parser.error("a median of what an observer sees would hide what they saw once")
+    args.binaries, args.work = args.binaries.resolve(), args.work.resolve()
+    args.traces, args.count = args.traces or args.work, itertools.count(1)
+    return args
+
+
+def main():
+    args = arguments()
+    measure = {"copies": observe_copies, "trace": observe_trace, "speed": measure_speed}[args.what]
+    seen = collections.defaultdict(list)
+    for _ in range(args.rounds):
+        for case in args.case:
+            result = measure(args, case)
+            seen[case].append(result)
+            print(json.dumps(result), flush=True)
+    if args.rounds > 1:
+        for case, results in seen.items():
+            print(json.dumps({"median_of": args.rounds, **middle(results)}), flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -35,6 +35,7 @@ do. Reports never claim current state. For the current state read
 | 2026-10-05 | [Debian 13: PostgreSQL 17 over per-item HTTP, R5-039 throughput](debian13-postgresql-http-validation-2026-10-05.md) | `bd64553` | PostgreSQL crash and lifecycle with the packaged `maki-attach` LVM graph on Debian 13; per-item HTTP throughput with and without netem delay and loss |
 | 2026-10-05 | [Cross-host remote transports under the sandbox](cross-host-sandbox-validation-2026-10-05.md) | `1a25e88` | Client and provider on separate VMs, provider reached by internal DNS name, HTTP/WebSocket/gRPC under the shipped sandbox with a syscall audit pass, failover, outage, trim, restart |
 | 2026-10-05 | [Provider host reset under a writing client](provider-host-reset-validation-2026-10-05.md) | `1a25e88` | Three hard resets of the provider VM, one per transport, during fsync'd writes: stall, reconnect, resume, every acknowledged write read back after restart |
+| 2026-12-23 | [What a container shows and costs](container-observation-2026-12-23.md) | `7221e1e` | Copies, system-call traces and costs of the three container layouts beside an ordinary directory, with nbdkit and libnbd on one cloud VM; no kernel device, no power cut |
 
 Unattended repetition of the storage test suites on a local host is described
 in [background storage regression runs](../background-storage-validation.md).

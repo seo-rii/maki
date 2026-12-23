@@ -1184,10 +1184,14 @@ fn a_container_that_was_only_read_survives_a_damaged_table() {
         // Until each place that held anything then was replaced.
         read(16 * u64::from(seen.forest.leaves()) + 16);
         file.sync_data().unwrap();
-        if released {
+        let left = released.then(|| {
             container.release_writer().unwrap();
-        }
+            disk.image()
+        });
         drop((file, container));
+        if let Some(left) = left {
+            assert!(disk.image() == left, "it is changed after its release");
+        }
         let container = ContainerBacking::open(&whole, &keys).unwrap();
         let file = container.open("file", false).unwrap();
         file.read_at(0, &mut page).unwrap();
