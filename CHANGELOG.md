@@ -684,6 +684,24 @@ comparisons.
 
 ### Added
 
+- **Send an HTTP crypto endpoint the fixed fields it asks for.** A JSON
+  request field can carry a value from the configuration:
+  `"/key_id" = { source = "constant", value = "volume-key-7" }`. A string, an
+  integer or a boolean is sent as written in every request, in a batch beside
+  or inside its items. The configuration is no place for secrets, so a field
+  named like a credential takes no constant.
+  [Constant fields](docs/configuration.md#remote-http-mapping)
+- **Use an HTTP crypto endpoint that speaks bare text.** `type = "text"` in
+  `[crypto.http.<operation>.body]` or `.response` sends or reads the payload
+  in its `encoding` and nothing else, so an endpoint that takes and returns
+  plain base64 or hex needs no JSON around it. The body and the response are
+  set apart, and either can stay JSON or raw. Such a request carries no
+  context, so `context_binding` cannot be declared with it. Two encodings are
+  new everywhere a payload takes one: `base64url-padded`, as Python's
+  `urlsafe_b64encode` writes it, and `base64-unpadded`. Existing
+  configurations are read as before. [Which mapping fits an
+  endpoint](docs/configuration.md#remote-http-mapping)
+
 - **Hide what is read, without holding the volume in memory.**
   `maki volume setup <name> --size <size> --container oblivious`, or
   `layout = "oblivious"` in `[backing.container]`, keeps a new volume in an

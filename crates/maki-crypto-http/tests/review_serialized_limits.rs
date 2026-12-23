@@ -76,7 +76,15 @@ fn context() -> CryptoContext {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validated_full_batches_roundtrip_at_serialized_http_boundary() {
-    for encoding in ["base64", "base64url", "hex", "hex-lower", "hex-upper"] {
+    for encoding in [
+        "base64",
+        "base64-unpadded",
+        "base64url",
+        "base64url-padded",
+        "hex",
+        "hex-lower",
+        "hex-upper",
+    ] {
         for cipher_len in [4383, 4384, 4385] {
             let codec = PayloadEncoding::parse(encoding).unwrap();
             let handler = Arc::new(move |request: &common::RecordedRequest| {

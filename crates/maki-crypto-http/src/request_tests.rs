@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use maki_crypto::{CryptoContext, CryptoError, SecretBuffer};
-use maki_format::config::decode_pointer_token;
+use maki_format::config::{decode_pointer_token, ConstantValue};
 use serde_json::{json, Value};
 
 use super::{request, FieldSource, PayloadEncoding};
@@ -16,7 +16,7 @@ use super::{request, FieldSource, PayloadEncoding};
 /// Test data only: nothing here holds a secret, so nothing is wiped.
 mod oracle {
     use maki_crypto::{CryptoContext, CryptoError};
-    use maki_format::config::decode_pointer_token;
+    use maki_format::config::{decode_pointer_token, ConstantValue};
     use serde_json::{Map, Value};
 
     use super::FieldSource;
@@ -60,6 +60,9 @@ mod oracle {
             FieldSource::CompatibilityId => Value::String(context.crypto_compatibility_id.clone()),
             FieldSource::FormatVersion => Value::from(u64::from(context.format_version)),
             FieldSource::BatchIndex => Value::from(batch_index as u64),
+            FieldSource::Constant(ConstantValue::Boolean(value)) => Value::Bool(*value),
+            FieldSource::Constant(ConstantValue::Integer(value)) => Value::from(*value),
+            FieldSource::Constant(ConstantValue::Text(text)) => Value::String(text.clone()),
         }
     }
 }
@@ -183,7 +186,9 @@ fn borrowed_request_preserves_wire_bytes_for_all_payload_encodings() {
         let context = context(profile);
         for encoding in [
             PayloadEncoding::Base64,
+            PayloadEncoding::Base64Unpadded,
             PayloadEncoding::Base64Url,
+            PayloadEncoding::Base64UrlPadded,
             PayloadEncoding::HexLower,
             PayloadEncoding::HexUpper,
         ] {
@@ -210,6 +215,47 @@ fn borrowed_request_preserves_wire_bytes_for_all_payload_encodings() {
             }
         }
     }
+}
+
+/// The length pass counts a constant as the bytes the second pass writes,
+/// escapes included.
+#[test]
+fn constants_keep_their_json_type_and_exact_length() {
+    let context = context("profile");
+    let constants = [
+        ConstantValue::Boolean(true),
+        ConstantValue::Boolean(false),
+        ConstantValue::Integer(0),
+        ConstantValue::Integer(i64::MIN),
+        ConstantValue::Integer(i64::MAX),
+        ConstantValue::Text(String::new()),
+        ConstantValue::Text("quotes\" slash\\ line\n nul\0 한글".into()),
+    ];
+    let fields: Vec<_> = constants
+        .into_iter()
+        .enumerate()
+        .map(|(at, value)| (format!("/constant/{at}"), FieldSource::Constant(value)))
+        .chain([(
+            "/data".into(),
+            FieldSource::Payload(PayloadEncoding::Base64),
+        )])
+        .collect();
+    let expected = golden_single(&fields, &context, 1, 0, b"payload").unwrap();
+    let encoded = request::encode_single(&fields, &context, 1, 0, b"payload").unwrap();
+    assert_eq!(encoded.expose(), expected.as_slice());
+
+    let items = [(1, &b"a"[..]), (2, &b"bc"[..])];
+    let expected = golden_batch(&fields[..7], "/items", &fields, &context, &items).unwrap();
+    let encoded = request::encode_batch(&fields[..7], "/items", &fields, &context, &items).unwrap();
+    assert_eq!(encoded.expose(), expected.as_slice());
+
+    // As for a literal header or query value: the name check cannot know
+    // every secret, so the value is in no debug output.
+    let debug = format!("{fields:?}");
+    assert!(
+        !debug.contains("quotes") && !debug.contains("9223372036854775807"),
+        "{debug}"
+    );
 }
 
 #[test]
@@ -363,7 +409,9 @@ fn only_surviving_payload_mappings_are_encoded_once() {
     let items = [(0, &bytes[..63]), (1, &bytes[..64]), (2, &bytes[..])];
     for encoding in [
         PayloadEncoding::Base64,
+        PayloadEncoding::Base64Unpadded,
         PayloadEncoding::Base64Url,
+        PayloadEncoding::Base64UrlPadded,
         PayloadEncoding::HexLower,
         PayloadEncoding::HexUpper,
     ] {

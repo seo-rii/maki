@@ -350,7 +350,7 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
 - HTTP batch layouts (`body.items_path`) whose response mapping lacks
   `items_path` or `item_index_path`: every batch element must echo its unit
   index so reordered, dropped, or duplicated results are detected. Only a
-  `type = "json"` body with `items_path` is a batch; a raw body is sent one
+  `type = "json"` body with `items_path` is a batch; a raw or text body is sent one
   item per request;
 - HTTP JSON body mappings the provider cannot build or send as written
   (validation and the provider use one parser): an unknown field `source` or
@@ -362,6 +362,11 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   and no top-level field may sit at, under or above the batch `items_path`;
   each batch element's `item_fields` are checked as their own object.
   `/vol` and `/volume`, or `/a~1b` (the key `a/b`) and `/a/b`, are distinct;
+- `type = "text"` on an HTTP body or response with a key of a JSON mapping
+  (`fields`, `items_path` or `item_fields`; `data_path`, `items_path` or
+  `item_index_path`), as the response to a batch, or with an unknown
+  `encoding`; and `body.encoding` with another type, since a JSON body sets
+  the encoding in its payload field and a raw body has none;
 - HTTP JSON body fields that no request carries: a `payload`, `unit_index`
   or `batch_index` source among the top-level `fields` of a batch (they are
   evaluated once per request, with no item, and would be sent as an empty
@@ -386,7 +391,7 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
 - a declared `capabilities.context_binding` whose context does not reach
   the provider: each of `volume_id`, `compatibility_id` and `format_version`
   must be a source in the JSON `fields`, or in `item_fields` of a batch
-  layout (a raw body sends no fields), and the attach self-test's
+  layout (a raw or text body sends no fields), and the attach self-test's
   unit-index probe needs a per-item `unit_index`: in `fields` of a per-item
   body, in `item_fields` of a batch;
 - a transport limit that cannot carry one full crypto batch, including the
@@ -400,8 +405,8 @@ Beyond schema, geometry, and secret-literal checks validation rejects:
   `max_frame_bytes` (default 8 MiB) includes each item's base64 padding, JSON
   structure, escaped profile, and maximum-width numeric fields. HTTP
   `max_response_bytes` (default 8 MiB) covers each operation's response mapping,
-  base64/base64url/hex encoding, JSON pointer wrappers and echoed indices; raw
-  and single-item responses are checked too. JSON bounds cover compact documents
+  base64/base64url/hex encoding, JSON pointer wrappers and echoed indices; raw,
+  text and single-item responses are checked too. JSON bounds cover compact documents
   containing the declared fields, including the required null-filled
   array prefixes selected by numeric JSON-pointer tokens. Response pointers
   accept only the RFC 6901 `~0` and `~1` escapes (a request pointer keeps any
@@ -498,7 +503,8 @@ recognizes only these shapes: keep a credential under any other name or value
 out of the file too. Any other header may still use a credential reference,
 and every reference is validated.
 Query parameters (`[crypto.http.*.query]`) accept only literals, so never put a
-secret there. Production
+secret there. A [constant](#remote-http-mapping) in a JSON body is checked by
+a stricter rule, but a body takes no credential reference. Production
 deployments should use systemd credentials; environment-backed credentials are
 intended for development.
 
@@ -580,26 +586,85 @@ the existing 64 KiB control line limit. The server returns an explicit error
 if a backend's runtime data produces a larger response.
 
 The HTTP provider maps logical fields into a vendor request without interpreting
-the vendor cipher. Supported mappings include raw single-item payloads and JSON
-objects whose fields (JSON pointer = `{ source, encoding }`) carry one of these
-sources:
+the vendor cipher. The body and the response of each operation are described
+apart, so an endpoint may take one shape and return another:
+
+| The endpoint takes, or returns | `body` | `response` |
+|---|---|---|
+| The payload's own bytes | `type = "raw"` | `type = "raw"` |
+| The payload as bare text, nothing around it | `type = "text"`, `encoding = "base64"` | `type = "text"`, `encoding = "base64"` |
+| A JSON object, such as `{"input": {"blob": "…"}}` | `fields = { "/input/blob" = { source = "payload", encoding = "base64" } }` | `data_path = "/input/blob"`, `encoding = "base64"` |
+| A JSON string, `"…"` | not supported | `data_path = ""`, `encoding = "base64"` |
+| Several units in one JSON array | `items_path` and `item_fields` | `items_path`, `item_index_path` and `data_path` |
+
+Field names and nesting are the endpoint's own. The payload takes one of these
+encodings, in JSON and as text:
+
+| `encoding` | Payload text |
+|---|---|
+| `base64` (default) | RFC 4648 §4, padded: Python's `b64encode`, Go's `StdEncoding`, Java's `getEncoder` |
+| `base64-unpadded` | The same alphabet without padding: Go's `RawStdEncoding` |
+| `base64url` | RFC 4648 §5, unpadded: Node.js's `base64url`, Go's `RawURLEncoding` |
+| `base64url-padded` | The same alphabet with padding: Python's `urlsafe_b64encode`, Go's `URLEncoding`, Java's `getUrlEncoder` |
+| `hex-lower` (alias `hex`), `hex-upper` | Two digits for each byte; a response may use either case |
+
+A response is read strictly: another alphabet, missing or surplus padding, or
+line breaks inside the payload are contract errors. A `text` response is the
+payload to its last byte, so a line end or quotes around it are refused as
+well. The attach self-test shows such a mismatch before the volume opens.
+
+The fields of a JSON request (JSON pointer = `{ source, encoding }`, or
+`{ source = "constant", value }`) carry one of these sources:
 
 | `source` | Sent as |
 |---|---|
-| `payload` | the item's plaintext or ciphertext, as a string in its `encoding`: `base64` (default, padded), `base64url` (unpadded), `hex-lower` (alias `hex`) or `hex-upper` |
+| `payload` | the item's plaintext or ciphertext, as a string in its `encoding` |
 | `unit_index` | the item's unit index, an unsigned JSON integer |
 | `volume_id` | the volume UUID, a lowercase hyphenated string |
 | `compatibility_id` | the crypto compatibility ID, a string |
 | `format_version` | the on-disk format version, an unsigned JSON integer |
 | `batch_index` | the item's position in its request, an unsigned JSON integer (always 0 in a per-item request, which carries one item) |
+| `constant` | its `value`, a string, an integer or a boolean, as written |
+
+A constant is for what the endpoint wants in every request and Maki does not
+know, such as the key to use or the algorithm:
+
+```toml
+[crypto.http.encrypt]
+path = "/encrypt"
+
+[crypto.http.encrypt.body.fields]
+"/plaintext" = { source = "payload", encoding = "base64" }
+"/key_id" = { source = "constant", value = "volume-key-7" }
+"/options/auth_tag_length" = { source = "constant", value = 128 }
+
+[crypto.http.encrypt.response]
+data_path = "/ciphertext"
+```
+
+This request is `{"plaintext": "…", "key_id": "volume-key-7", "options":
+{"auth_tag_length": 128}}`. `decrypt` has a mapping of its own: write there the
+constants that it needs too. Everyone who can read the configuration can read them, so they must not be
+secrets. A string or an integer is refused in a field whose name, or that of an
+object around it, looks like a credential's: by the [header
+rule](#credentials-and-secrets), or with one of the words `key`, `keys`, `otp`,
+`pass`, `passphrase`, `pin`, `pwd`, `cred` or `creds` in it, in any spelling
+(`key_material`, `keyMaterial`). Names whose last word only describes a
+credential (`auth_tag_length`, `key_algorithm`, `keyVersion`) or identifies a
+key (`key_id`, `key_name`, `keyArn`) are accepted. The check knows names, not
+values: keep a secret under any other name out of the file too. An endpoint
+that calls its key identifier plainly `key` cannot be given one as a constant.
+A credential goes in a header, from a credential reference; a JSON body cannot
+carry one. A constant that selects another key is found by the [key
+canary](operations.md#key-binding-at-first-attach), which refuses the attach.
 
 Every JSON request maps a per-item `payload`. Batch requests also map the volume
 `unit_index` so the server can echo it, including when context binding is disabled.
 Only `payload` takes an `encoding`. A per-item body sends `fields` once per
 item and takes no `item_fields`. A batch body sends `fields` once per request,
-so they may carry only `volume_id`, `compatibility_id` and `format_version`
-(validation refuses a `payload`, `unit_index` or `batch_index` there, which
-would describe no item), and the array of `item_fields` objects at
+so they may carry only `volume_id`, `compatibility_id`, `format_version` and
+constants (validation refuses a `payload`, `unit_index` or `batch_index`
+there, which would describe no item), and the array of `item_fields` objects at
 `items_path`.
 
 Every token of a request pointer names an object member, numeric ones
@@ -620,7 +685,8 @@ when the call carries a single unit.
 JSON requests default to `Content-Type: application/json`. An explicitly
 configured `Content-Type` overrides that default, including vendor media types;
 header-name matching is case-insensitive. This applies to single-item and batch
-operations. Raw requests retain their configured headers without a JSON default.
+operations. Text requests default to `Content-Type: text/plain` in the same way.
+Raw requests retain their configured headers without a default.
 
 The endpoint URL's path is a prefix for each operation path. For example,
 `https://crypto.example/gateway?tenant=demo` with `/encrypt` requests
@@ -643,6 +709,10 @@ on a `type = "raw"` body, which sends the payload alone; `data_path`,
 whose whole body is the payload (no unit echo is checked); and a response
 `items_path` when the body has none, since each request then carries one
 unit.
+`type = "text"` refuses such keys instead: a body takes `encoding` alone, and
+so does a response. A text body, like a raw one, sends no context and no unit
+index, so it cannot be used with a declared `context_binding`: the endpoint
+cannot tell that a ciphertext was moved to another unit.
 The response-size limit includes the configured echo and JSON wrappers. Missing,
 duplicate, reordered, oversized, or partial batch responses are provider contract
 errors. Response bodies are read under a hard size limit.
@@ -651,7 +721,8 @@ transfer coding. A body that only the connection close ends is a provider
 contract error, because it cannot be told apart from an endpoint that died
 mid-response. A raw encrypt response shorter than its plaintext is a contract
 error too: the whole body becomes the unit's ciphertext, and nothing else in it
-distinguishes ciphertext from, for example, a proxy's error page. Contract
+distinguishes ciphertext from, for example, a proxy's error page. So is a text
+encrypt response whose decoded payload is shorter. Contract
 errors charge the endpoint that answered, and a retry-safe request fails over.
 JSON responses are parsed against the response mapping: values that no
 configured pointer reaches are validated but not kept, so the size limit also
@@ -1950,7 +2021,8 @@ described at the top of this guide.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `type` | string | `"json"` | `json` or `raw` |
+| `type` | string | `"json"` | `json`, `raw` or `text` ([remote HTTP mapping](#remote-http-mapping)) |
+| `encoding` | string | unset: base64 | Encoding of the payload; only with `type = "text"` |
 | `fields` | table | `{}` | JSON pointer = field mapping, sent once per request (per item without `items_path`) |
 | `items_path` | string | unset | JSON pointer of the batch array; unset sends one item per request |
 | `item_fields` | table | `{}` | JSON pointer = field mapping, inside each batch element |
@@ -1964,14 +2036,15 @@ The values of `body.fields` and `body.item_fields`, such as
 |---|---|---|---|
 | `source` | string | required | One of the sources in the [remote HTTP mapping](#remote-http-mapping) |
 | `encoding` | string | unset: base64 | Only with `source = "payload"` |
+| `value` | string, integer or boolean | unset | Required with `source = "constant"`, and only there |
 
 ### `[crypto.http.<operation>.response]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `type` | string | `"json"` | `json` or `raw` |
+| `type` | string | `"json"` | `json`, `raw` or `text` ([remote HTTP mapping](#remote-http-mapping)) |
 | `data_path` | string | unset | JSON pointer of the payload, in the response or in each batch element. A per-item JSON response needs it (without it every response is refused); unset in a batch, each element is the payload string itself |
-| `encoding` | string | unset: base64 | Encoding of the payload |
+| `encoding` | string | unset: base64 | Encoding of the payload; not used with `type = "raw"` |
 | `items_path` | string | unset | JSON pointer of the batch array; required with a batch body |
 | `item_index_path` | string | unset | JSON pointer of the unit-index echo; required with a batch body |
 

@@ -168,7 +168,15 @@ fn an_encoding_on_a_non_payload_source_is_refused() {
 
 #[test]
 fn every_supported_source_and_payload_encoding_validates() {
-    for encoding in ["base64", "base64url", "hex", "hex-lower", "hex-upper"] {
+    for encoding in [
+        "base64",
+        "base64-unpadded",
+        "base64url",
+        "base64url-padded",
+        "hex",
+        "hex-lower",
+        "hex-upper",
+    ] {
         let payload = format!("\"/data\" = {{ source = \"payload\", encoding = {encoding:?} }}\n");
         validate(&single("none", &payload)).unwrap();
         validate(&batch("none", "", &format!("{payload}{UNIT}"))).unwrap();

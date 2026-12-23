@@ -5,10 +5,11 @@
 //!
 //! An input is one response. Its first byte selects how it is read (modulo
 //! [`READERS`]): a JSON mapping of a single item or of a batch, a raw body,
-//! or the status line and headers. The second byte is the reader's
-//! parameter: the unit a single item answers, the number of items a batch
-//! asked for (1 to 4, units 40 upwards), or a raw body's direction and
-//! plaintext length. For a status, the next two bytes are the code and the
+//! a text body, or the status line and headers. The second byte is the
+//! reader's parameter: the unit a single item answers, the number of items a
+//! batch asked for (1 to 4, units 40 upwards), or a raw or text body's
+//! direction and plaintext length, and a text body's encoding (see
+//! `ENCODINGS`). For a status, the next two bytes are the code and the
 //! rest are header lines (`name:value`). Otherwise the rest is the body,
 //! delivered in three chunks through the provider's bounded accumulation
 //! (the second one shared, as a chunk reqwest still holds is) and then read
@@ -35,10 +36,23 @@ pub const MAX_RESPONSE_BYTES: usize = 2048;
 pub const FIRST_UNIT: u64 = 40;
 
 /// How each selector reads a response: JSON mappings of one item and of a
-/// batch, a raw body, and the status.
-pub const READERS: u8 = 8;
+/// batch, a raw body, the status, and a text body.
+pub const READERS: u8 = 9;
 pub const RAW: u8 = 6;
 pub const STATUS: u8 = 7;
+pub const TEXT: u8 = 8;
+
+/// A text body's encoding, by bits 1 to 3 of its parameter (modulo the
+/// number of encodings). Bit 0 is the direction (0 encrypts), and the four
+/// high bits are the plaintext's length in units of 8 bytes.
+const ENCODINGS: [PayloadEncoding; 6] = [
+    PayloadEncoding::Base64,
+    PayloadEncoding::Base64Unpadded,
+    PayloadEncoding::Base64Url,
+    PayloadEncoding::Base64UrlPadded,
+    PayloadEncoding::HexLower,
+    PayloadEncoding::HexUpper,
+];
 
 /// The JSON mapping a selector below [`RAW`] reads with, and whether it is
 /// a batch.
@@ -124,6 +138,9 @@ pub fn response(data: &[u8], reads_raw_value: fn(&[u8]) -> bool) -> bool {
     };
     if selector == RAW {
         return raw(*parameter, body);
+    }
+    if selector == TEXT {
+        return text(*parameter, body);
     }
     let (spec, batch) = mapping(selector);
     // A body serde_json's `Value` reads otherwise has no reference.
@@ -236,6 +253,39 @@ fn raw(parameter: u8, body: SecretBuffer) -> bool {
         Err(error) => {
             assert!(matches!(error, CryptoError::Contract(_)), "{error:?}");
             assert!(direction == Direction::Encrypt && copy.len() < plaintext);
+            false
+        }
+    }
+}
+
+/// A text body is accepted only as the encoding of its payload, to the last
+/// byte, and refused only as a contract error; a ciphertext that decodes to
+/// less than its plaintext is not accepted.
+fn text(parameter: u8, body: SecretBuffer) -> bool {
+    let direction = if parameter & 1 == 0 {
+        Direction::Encrypt
+    } else {
+        Direction::Decrypt
+    };
+    let encoding = ENCODINGS[usize::from(parameter >> 1 & 7) % ENCODINGS.len()];
+    let plaintext = usize::from(parameter >> 4) * 8;
+    let op = operation(RespSpec {
+        kind: RespKind::Text,
+        data_path: None,
+        encoding,
+        items_path: None,
+        item_index_path: None,
+    });
+    let copy = body.expose().to_vec();
+    match HttpCryptoProvider::parse_item(&op, direction, body, 9, plaintext) {
+        Ok(payload) => {
+            let text = std::str::from_utf8(&copy).expect("an accepted text body is text");
+            encodes_to(encoding, &payload, text);
+            assert!(direction == Direction::Decrypt || payload.len() >= plaintext);
+            true
+        }
+        Err(error) => {
+            assert!(matches!(error, CryptoError::Contract(_)), "{error:?}");
             false
         }
     }
@@ -619,6 +669,41 @@ pub fn seeds() -> Vec<(String, Vec<u8>)> {
     add(
         "refused-raw-beyond-limit",
         input(RAW, 1, &vec![0x5a; MAX_RESPONSE_BYTES + 1]),
+    );
+
+    // Bits 1 to 3 of the parameter are the encoding, bit 0 decrypts.
+    for (name, encoding) in [
+        ("base64", 0),
+        ("base64-unpadded", 1),
+        ("base64url", 2),
+        ("base64url-padded", 3),
+        ("hex-lower", 4),
+        ("hex-upper", 5),
+    ] {
+        let body = ENCODINGS[encoding].encode(&payload(9)[..47]);
+        let decrypt = (encoding as u8) << 1 | 1;
+        add(
+            &format!("valid-text-{name}"),
+            input(TEXT, decrypt, body.as_bytes()),
+        );
+    }
+    let bare = b64(&payload(9));
+    add("valid-text-encrypt", input(TEXT, 6 << 4, bare.as_bytes()));
+    add(
+        "refused-text-encrypt-shorter-than-plaintext",
+        input(TEXT, 7 << 4, bare.as_bytes()),
+    );
+    add(
+        "refused-text-line-end",
+        input(TEXT, 1, format!("{bare}\n").as_bytes()),
+    );
+    add(
+        "refused-text-json-string",
+        input(TEXT, 1, format!("\"{bare}\"").as_bytes()),
+    );
+    add(
+        "refused-text-not-utf8",
+        input(TEXT, 1, b"YWJj\xff\xfe\xfd\xfc"),
     );
 
     let status = |code: u16, headers: &str| -> Vec<u8> {

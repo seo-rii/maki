@@ -721,6 +721,26 @@ fn config_parse() -> Vec<(String, Vec<u8>)> {
             .into(),
         ),
         (
+            "valid-remote-http-constant-fields".into(),
+            http.replace(
+                r#""/format" = { source = "format_version" }"#,
+                "\"/format\" = { source = \"format_version\" }\n\
+                 \"/key/id\" = { source = \"constant\", value = \"volume-key-7\" }\n\
+                 \"/tag_bits\" = { source = \"constant\", value = 128 }\n\
+                 \"/wrap\" = { source = \"constant\", value = false }",
+            )
+            .into(),
+        ),
+        (
+            "refused-remote-http-constant-secret".into(),
+            http.replacen(
+                r#""/format" = { source = "format_version" }"#,
+                r#""/api_key" = { source = "constant", value = "not-a-real-key" }"#,
+                1,
+            )
+            .into(),
+        ),
+        (
             "refused-remote-http-relative-ca-file".into(),
             remote_http(&tls("http", "ca_file = \"crypto-ca.pem\"\n")).into(),
         ),

@@ -1036,7 +1036,9 @@ async fn http_request_borrows_compatibility_id_without_an_owned_copy() {
 async fn http_request_streams_payload_encoding_without_an_owned_string() {
     for encoding in [
         PayloadEncoding::Base64,
+        PayloadEncoding::Base64Unpadded,
         PayloadEncoding::Base64Url,
+        PayloadEncoding::Base64UrlPadded,
         PayloadEncoding::HexLower,
         PayloadEncoding::HexUpper,
     ] {
@@ -1059,6 +1061,65 @@ async fn http_request_streams_payload_encoding_without_an_owned_string() {
         assert_eq!(
             inspection.allocations, 0,
             "request allocated a reversible encoded payload: {encoding:?} {inspection:?}"
+        );
+    }
+}
+
+/// A text body exists once, in the guarded buffer that becomes the request.
+#[test]
+fn http_text_request_has_one_encoded_copy_and_erases_it() {
+    for encoding in [
+        PayloadEncoding::Base64,
+        PayloadEncoding::Base64Unpadded,
+        PayloadEncoding::Base64Url,
+        PayloadEncoding::Base64UrlPadded,
+        PayloadEncoding::HexLower,
+        PayloadEncoding::HexUpper,
+    ] {
+        let payload = [FILL; PAYLOAD_LEN - 1];
+        let expected = encoding.encode(&payload);
+        begin_inspection_for_size(expected.len());
+        let body = super::request::encode_text(encoding, &payload).unwrap();
+        let same = body.expose() == expected.as_bytes();
+        drop(body);
+        let inspection = finish_inspection();
+        assert!(same, "{encoding:?}");
+        assert_eq!(
+            (inspection.allocations, inspection.zeroized),
+            (1, 1),
+            "{encoding:?} {inspection:?}"
+        );
+    }
+}
+
+#[test]
+fn http_text_response_erases_its_body_and_a_partial_payload() {
+    let mut op = test_op(BodySpec::Raw);
+    op.response.kind = RespKind::Text;
+    let valid = PayloadEncoding::Base64.encode(&[FILL; PAYLOAD_LEN]);
+    let mut invalid = valid.clone().into_bytes();
+    invalid[PAYLOAD_LEN] = b'!';
+
+    let body = SecretBuffer::from_slice(&invalid);
+    begin_inspection();
+    let result = HttpCryptoProvider::parse_single(&op, body, 0);
+    let refused = result.is_err();
+    drop(result);
+    let inspection = finish_inspection();
+    assert!(refused, "a malformed text response was accepted");
+    assert_partial_output_wiped(inspection);
+
+    for (wire, accepted) in [(valid.as_bytes(), true), (&invalid, false)] {
+        begin_inspection_for_size(wire.len());
+        let body = SecretBuffer::from_slice(wire);
+        let result = HttpCryptoProvider::parse_single(&op, body, 0);
+        let parsed = result.is_ok();
+        let inspection = finish_inspection();
+        assert_eq!(parsed, accepted);
+        assert_eq!(
+            (inspection.allocations, inspection.zeroized),
+            (1, 1),
+            "the encoded wire body outlived its decoding or was not wiped: {inspection:?}"
         );
     }
 }
@@ -1316,7 +1377,12 @@ async fn http_request_copies_input_only_for_owned_raw_bodies() {
             FieldSource::Payload(PayloadEncoding::Base64),
         )],
     };
-    for (body, expected) in [(BodySpec::Raw, 1), (json(false), 0), (json(true), 0)] {
+    for (body, expected) in [
+        (BodySpec::Raw, 1),
+        (BodySpec::Text(PayloadEncoding::Base64), 0),
+        (json(false), 0),
+        (json(true), 0),
+    ] {
         let provider = test_provider(&test_op(body));
         for encrypt in [true, false] {
             begin_inspection_for_size(LENGTH);

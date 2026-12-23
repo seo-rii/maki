@@ -651,8 +651,14 @@ pub struct CredentialRef {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyConfig {
+    /// "json", "raw" (the payload's own bytes) or "text" (the payload in
+    /// `encoding` and nothing else).
     #[serde(rename = "type", default = "d_json")]
     pub body_type: String,
+    /// Payload encoding of a text body (see [`HttpPayloadEncoding`]); a
+    /// JSON body sets it in its payload field.
+    #[serde(default)]
+    pub encoding: Option<String>,
     /// Top-level fields (JSON pointers → sources).
     #[serde(default)]
     pub fields: BTreeMap<String, FieldMapping>,
@@ -667,8 +673,8 @@ pub struct BodyConfig {
 
 impl BodyConfig {
     /// One request carries several items: a JSON body with `items_path`.
-    /// A raw body, or a JSON body without `items_path`, sends one request
-    /// per item (and never sends `item_fields`).
+    /// A raw or text body, or a JSON body without `items_path`, sends one
+    /// request per item (and never sends `item_fields`).
     pub fn is_batch(&self) -> bool {
         self.body_type == "json" && self.items_path.is_some()
     }
@@ -682,17 +688,43 @@ fn d_json() -> String {
 #[serde(deny_unknown_fields)]
 pub struct FieldMapping {
     /// "payload", "unit_index", "volume_id", "compatibility_id",
-    /// "format_version", "batch_index" (see [`HttpFieldSource`]).
+    /// "format_version", "batch_index", "constant" (see
+    /// [`HttpFieldSource`]).
     pub source: String,
     /// Payload encoding (see [`HttpPayloadEncoding`]); only
     /// `source = "payload"` takes one.
     #[serde(default)]
     pub encoding: Option<String>,
+    /// What `source = "constant"` sends, and no other source takes.
+    #[serde(default)]
+    pub value: Option<ConstantValue>,
+}
+
+/// A JSON scalar written in the configuration. A TOML float or date has no
+/// single JSON spelling and is refused.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ConstantValue {
+    Boolean(bool),
+    Integer(i64),
+    Text(String),
+}
+
+/// Names the type alone: the value may be a secret that belongs elsewhere.
+impl std::fmt::Debug for ConstantValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Boolean(_) => "Boolean(<redacted>)",
+            Self::Integer(_) => "Integer(<redacted>)",
+            Self::Text(_) => "Text(<redacted>)",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseConfig {
+    /// "json", "raw" or "text", as for [`BodyConfig`].
     #[serde(rename = "type", default = "d_json")]
     pub response_type: String,
     /// Pointer to the payload (single-item), or within each batch element.
@@ -1181,8 +1213,8 @@ const SENSITIVE_HEADERS: &[&str] = &[
 
 /// Name fragments that mark a vendor credential header (`X-Vault-Token`,
 /// `X-Goog-Api-Key`, `Ocp-Apim-Subscription-Key`, `X-Amz-Security-Token`,
-/// ...). An exact list missed most of them (R5-007); a false positive only
-/// asks for a credential reference, which always works.
+/// ...), with [`KEY_FRAGMENTS`]. An exact list missed most of them (R5-007);
+/// a false positive only asks for a credential reference, which always works.
 const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "auth",
     "token",
@@ -1192,14 +1224,13 @@ const SENSITIVE_HEADER_FRAGMENTS: &[&str] = &[
     "session",
     "signature",
     "credential",
-    "apikey",
-    "api_key",
-    "-key",
-    "_key",
     "jwt",
     "bearer",
     "passcode",
 ];
+
+/// The fragments that name a key.
+const KEY_FRAGMENTS: &[&str] = &["apikey", "api_key", "-key", "_key"];
 
 /// Words that mark a credential header only as a whole `-` or `_`
 /// separated part of its name: `X-Otp`, not `X-Footprint`.
@@ -1212,9 +1243,15 @@ pub fn is_sensitive_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SENSITIVE_HEADERS.contains(&name.as_str())
         || name.ends_with("key")
-        || SENSITIVE_HEADER_FRAGMENTS
-            .iter()
-            .any(|fragment| name.contains(fragment))
+        || KEY_FRAGMENTS.iter().any(|fragment| name.contains(fragment))
+        || names_non_key_credential(&name)
+}
+
+/// Whether a lowercase name marks a credential other than a key.
+fn names_non_key_credential(name: &str) -> bool {
+    SENSITIVE_HEADER_FRAGMENTS
+        .iter()
+        .any(|fragment| name.contains(fragment))
         || name
             .split(['-', '_'])
             .any(|word| SENSITIVE_HEADER_WORDS.contains(&word))
@@ -2941,22 +2978,44 @@ fn validate_http_op(name: &str, op: &HttpOpConfig) -> Result<(), ConfigError> {
         }
     }
     let body_is_batch = op.body.as_ref().is_some_and(BodyConfig::is_batch);
-    let mapping = match &op.body {
-        Some(body) if body.body_type == "json" => Some(body.request_mapping(name)?),
-        Some(body) if body.body_type != "raw" => {
-            return Err(invalid(format!(
-                "[crypto.http.{name}.body] type {:?} must be json or raw",
-                body.body_type
-            )));
+    let mut mapping = None;
+    if let Some(body) = &op.body {
+        match body.body_type.as_str() {
+            "json" => mapping = Some(body.request_mapping(name)?),
+            "text" => {
+                body.text_encoding(name)?;
+            }
+            "raw" if body.encoding.is_some() => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.body] type = \"raw\" sends the payload's own bytes and \
+                     takes no encoding; use type = \"text\" to send it encoded"
+                )));
+            }
+            "raw" => body.refuse_literal_secrets(name)?,
+            other => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.body] type {other:?} must be json, raw or text"
+                )));
+            }
         }
-        _ => None,
-    };
+    }
     if let Some(response) = &op.response {
-        if !["json", "raw"].contains(&response.response_type.as_str()) {
-            return Err(invalid(format!(
-                "[crypto.http.{name}.response] type {:?} must be json or raw",
-                response.response_type
-            )));
+        match response.response_type.as_str() {
+            "json" | "raw" => {}
+            "text" if body_is_batch => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.response] a batch requires type = \"json\": a text \
+                     response carries one unit"
+                )));
+            }
+            "text" => {
+                response.text_encoding(name)?;
+            }
+            other => {
+                return Err(invalid(format!(
+                    "[crypto.http.{name}.response] type {other:?} must be json, raw or text"
+                )));
+            }
         }
         if !body_is_batch
             && response.response_type == "json"
@@ -3606,25 +3665,25 @@ impl VolumeConfig {
         // the unit index of every item.
         if crypto.capabilities.context_binding != "none" {
             for (name, op) in [("encrypt", encrypt), ("decrypt", decrypt)] {
-                // Only mappings that reach the wire count: a raw body
-                // sends the payload alone, item_fields are sent only
+                // Only mappings that reach the wire count: a raw or text
+                // body sends the payload alone, item_fields are sent only
                 // inside a batch (BUG-093), and pointers that would
                 // replace a counted field were refused above.
                 let mapping = match op.body.as_ref().filter(|b| b.body_type == "json") {
                     Some(body) => Some(body.request_mapping(name)?),
                     None => None,
                 };
-                let sent: Vec<HttpFieldSource> = mapping
+                let sent: Vec<&HttpFieldSource> = mapping
                     .iter()
                     .flat_map(HttpRequestMapping::sent_fields)
-                    .map(|(_, source)| *source)
+                    .map(|(_, source)| source)
                     .collect();
                 for (required, label) in [
                     (HttpFieldSource::VolumeId, "volume_id"),
                     (HttpFieldSource::CompatibilityId, "compatibility_id"),
                     (HttpFieldSource::FormatVersion, "format_version"),
                 ] {
-                    if !sent.contains(&required) {
+                    if !sent.contains(&&required) {
                         return Err(invalid(format!(
                             "[crypto.http.{name}.body]: capabilities.context_binding = \
                              {:?} but no field has source = {label:?}; a provider \
