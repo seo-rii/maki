@@ -190,6 +190,23 @@ fn a_constant_in_a_field_named_like_a_credential_is_refused() {
         "/auth/value",
         "/credentials/user",
         "/key/material",
+        // JSON names: a word is told by its case as well.
+        "/key_material",
+        "/keyMaterial",
+        "/keyBytes",
+        "/privateKeyPem",
+        "/dataKeyPlaintext",
+        "/wrappingKEYValue",
+        "/api_key_string",
+        "/key1",
+        "/keys/0",
+        "/userOtp",
+        "/passphrase",
+        "/keystorePassphrase",
+        "/pwd",
+        "/dbPass",
+        "/hsm/pin",
+        "/creds",
         // An identifier of something other than a key may be the secret.
         "/secret_id",
         "/session_id",
@@ -228,6 +245,17 @@ fn a_constant_that_identifies_or_describes_a_key_is_accepted() {
         "/auth/type",
         "/signature_alg",
         "/token_format",
+        "/auth/method",
+        "/KMSKeyID",
+        "/keyRing",
+        "/key_label",
+        "/keyArn",
+        "/key_uri",
+        "/key_slot",
+        "/key_version_2",
+        "/keyspace",
+        "/compass",
+        "/pinned",
         "/tenant",
         "/footprint",
     ] {
@@ -247,4 +275,31 @@ fn a_constant_that_starts_with_an_authorization_scheme_is_refused() {
         assert!(!error.contains("canary-value"), "{error}");
     }
     check("/caller", &constant("\"bearer\"")).unwrap();
+}
+
+/// A raw body sends no field, and its fields are ignored with a warning. A
+/// secret among them stands in the configuration all the same.
+#[test]
+fn a_raw_body_keeps_no_secret_in_the_fields_it_ignores() {
+    for table in ["fields", "item_fields"] {
+        let body = |pointer: &str, value: &str| {
+            check_with(
+                "",
+                &format!(
+                    "type = \"raw\"\n{table} = {{ {pointer:?} = {} }}",
+                    constant(value)
+                ),
+                "type = \"raw\"",
+            )
+        };
+        for (pointer, value) in [
+            ("/api_key", "\"canary-value\""),
+            ("api_key", "\"canary-value\""),
+            ("/caller", "\"Bearer canary-value\""),
+        ] {
+            let error = refused(body(pointer, value), &["§9", table]);
+            assert!(!error.contains("canary-value"), "{error}");
+        }
+        body("/algorithm", "\"gcm\"").unwrap();
+    }
 }
