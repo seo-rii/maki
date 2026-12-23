@@ -2,9 +2,13 @@
 the tool: its settings, its look at files and copies, its reading of strace
 and its load generator."""
 import argparse
+import contextlib
+import json
 import os
 import pathlib
 import signal
+import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -71,6 +75,27 @@ class CopyTests(unittest.TestCase):
         self.assertGreater(seen["bits_per_byte"], 7.9999)
         self.assertEqual((seen["bytes_in_holes"], seen["zero_pages"]), (0, 0))
 
+    def test_a_single_page_that_is_not_random_stands_out(self):
+        """In 160 MiB, one page of anything does not change the mean."""
+        content = bytearray(os.urandom(4 << 20))
+        text = (b"a word and another " * PAGE)[:PAGE]
+        half = os.urandom(PAGE // 2) + bytes(PAGE // 2)
+        for page, bad in ((3, b"\x01" * PAGE), (9, text), (20, half)):
+            content[page * PAGE:(page + 1) * PAGE] = bad
+        content[30 * PAGE:30 * PAGE + 8] = b"MAKICTR1"
+        (self.root / "container").write_bytes(content)
+        seen = observation.look(self.root)
+        self.assertEqual(seen["uneven_pages"], 3)
+        self.assertEqual(seen["marked_pages"], 1)
+        (self.root / "container").write_bytes(os.urandom(4 << 20))
+        seen = observation.look(self.root)
+        self.assertEqual((seen["uneven_pages"], seen["marked_pages"]), (0, 0))
+
+    def test_short_files_are_not_uneven_for_their_length(self):
+        for size in (1, 16, 100, 700, PAGE + 40):
+            (self.root / "short").write_bytes(os.urandom(size))
+            self.assertEqual(observation.look(self.root)["uneven_pages"], 0, size)
+
     def test_two_copies_show_the_pages_that_differ(self):
         before = {"a": bytes(8 * PAGE), "b": bytes(PAGE)}
         after = dict(before, a=bytearray(before["a"]), c=b"\x01" * (2 * PAGE))
@@ -123,6 +148,11 @@ class TraceTests(unittest.TestCase):
                 "7 1.0 io_uring_setup(8, {flags=0}) = 5<anon_inode:[io_uring]> <0.1>"):
             with self.subTest(line), self.assertRaises(ValueError):
                 observation.calls([line], self.FILE, 0, 99)
+        # At any time: what a mapping reads later is no call.
+        for call in (f"mmap(NULL, 4096, PROT_READ, MAP_SHARED, 12<{self.FILE}>, 0) = 0x7f",
+                     "io_setup(128, [0x7f]) = 0", "io_uring_setup(8, {flags=0}) = 5"):
+            with self.subTest(call), self.assertRaises(ValueError):
+                observation.calls([f"7 1.0 {call} <0.1>"], self.FILE, 1.5, 99)
         # An attach may do what a beat must not.
         line = f"7 1.0 fallocate(12<{self.FILE}>, 0, 0, 4096) = 0 <0.1>"
         self.assertEqual(observation.calls([line], self.FILE, 1.5, 99), [])
@@ -247,12 +277,26 @@ class LoadTests(unittest.TestCase):
 
     def test_only_speed_has_medians(self):
         """The median of what an observer saw hides what they saw once."""
-        for what in ("copies", "trace"):
-            with self.subTest(what), self.assertRaises(SystemExit), \
-                    mock.patch("sys.stderr"):
-                observation.arguments([what, "--work", "/w", "--case", "fixed", "--rounds", "3"])
-        self.assertEqual(observation.arguments(
-            ["speed", "--work", "/w", "--case", "fixed", "--rounds", "3"]).rounds, 3)
+        for what in ("copies", "trace", "speed"):
+            def measure(args, case, turn):
+                return {"case": case, "turn": turn}
+            printed = []
+            names = dict.fromkeys(("observe_copies", "observe_trace", "measure_speed"), measure)
+            argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", "sealed",
+                    "--rounds", "3"]
+            with self.subTest(what), mock.patch.multiple(observation, **names), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch("builtins.print", lambda text, **_: printed.append(json.loads(text))):
+                observation.main()
+            each = [{"case": c, "turn": t} for t in range(3) for c in ("fixed", "sealed")]
+            medians = [{"median_of": 3, "case": c, "turn": 1} for c in ("fixed", "sealed")]
+            self.assertEqual(printed, each + medians * (what == "speed"))
+
+    def test_no_round_is_no_measurement(self):
+        for rounds in ("0", "-1"):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                observation.arguments(
+                    ["speed", "--work", "/w", "--case", "fixed", "--rounds", rounds])
 
     def test_disk_traffic_is_read_from_its_own_line(self):
         text = ("   7       0 loop0 1 2 3 4 5 6 7 8 9 10 11\n"
@@ -276,7 +320,8 @@ class VolumeTests(unittest.TestCase):
         self.program("maki", "exit 0")
         self.program("nbdkit", f'echo $$ > "{self.root}/pid"; exec sleep 600')
         # Like strace, it stays the parent of what it starts.
-        self.program("strace", 'while [ "$1" != nbdkit ]; do shift; done; "$@" & wait')
+        self.program("strace", f'echo "$@" > "{self.root}/strace-arguments"\n'
+                     'while [ "$1" != nbdkit ]; do shift; done; "$@" & wait')
         path = mock.patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}")
         path.start()
         self.addCleanup(path.stop)
@@ -342,6 +387,316 @@ class VolumeTests(unittest.TestCase):
                         self.fail("it was attached")
                 self.assertTrue(self.gone(self.daemon()))
             (self.root / "pid").unlink()
+
+    def test_a_tool_that_is_ended_leaves_nothing(self):
+        """Not a daemon that writes at its pace, nor the key, nor the trace."""
+        traces = self.root / "traces"
+        traces.mkdir()
+        tool = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import os, sys, time, types\n"
+             "sys.modules['nbd'] = types.SimpleNamespace(\n"
+             "    Error=OSError, NBD=lambda: types.SimpleNamespace(\n"
+             f"        connect_unix=lambda _: os.stat({str(self.root / 'pid')!r}),\n"
+             "        get_size=lambda: 1 << 26,\n"
+             "        pwrite=lambda *_: None, flush=lambda: time.sleep(600)))\n"
+             f"sys.path.insert(0, {str(SCRIPT.parent.parent)!r})\n"
+             "from scripts import fixtures\n"
+             "import pathlib\n"
+             f"tool = fixtures.load_script(pathlib.Path({str(SCRIPT)!r}), 'tool')\n"
+             "tool.Volume.fill = lambda self: None\n"
+             "tool.main()", "trace", "--work", self.work, "--binaries", self.root,
+             "--traces", traces, "--case", "write-oblivious:write_interval_ms=100"],
+            stderr=subprocess.PIPE)
+        self.addCleanup(tool.stderr.close)
+        try:
+            daemon = self.daemon()
+        finally:
+            tool.send_signal(signal.SIGTERM)
+            said = tool.communicate(timeout=60)[1].decode()
+        self.assertEqual(tool.returncode, 143, said)
+        self.assertTrue(self.gone(daemon))
+        self.assertEqual([*self.work.iterdir(), *traces.iterdir()], [])
+
+    def test_strace_sees_every_thread_and_stops_only_the_traced_calls(self):
+        """A paced daemon that stops at every call misses beats."""
+        def client(socket, alive):
+            self.daemon()
+            raise RuntimeError("no connection")
+        with mock.patch.object(observation, "Client", client), \
+                self.assertRaises(RuntimeError), self.volume() as volume, \
+                volume.attached(trace=self.root / "trace"):
+            self.fail("it was attached")
+        given = (self.root / "strace-arguments").read_text().split()
+        given = given[:given.index("nbdkit")]
+        self.assertLessEqual({"-f", "--seccomp-bpf", "-T", "-y", "-ttt"}, set(given))
+        self.assertNotIn("-p", given)
+        calls = given[given.index("-e") + 1].removeprefix("trace=").split(",")
+        for name in ("pread64", "preadv", "preadv2", "pwrite64", "pwritev", "pwritev2", "read",
+                     "readv", "write", "writev", "fsync", "fdatasync", "syncfs",
+                     "sync_file_range", "fallocate", "ftruncate", "fadvise64", "readahead",
+                     "mmap", "copy_file_range", "sendfile", "splice", "io_uring_setup",
+                     "io_setup"):
+            self.assertIn(name, calls)
+
+    def test_a_daemon_that_fails_at_its_end_is_an_error(self):
+        self.program("nbdkit", f'echo $$ > "{self.root}/pid"; trap "exit 1" TERM; '
+                     "while :; do sleep 0.01; done")
+
+        def client(socket, alive):
+            self.daemon()
+            return argparse.Namespace(handle=argparse.Namespace(shutdown=lambda: None))
+        with mock.patch.object(observation, "Client", client), \
+                self.assertRaises(RuntimeError), self.volume() as volume, volume.attached():
+            time.sleep(0.2)
+
+    def test_all_of_a_volume_is_filled_without_its_pace(self):
+        self.program("nbdkit", f'echo $$ > "{self.root}/pid"; cat "{self.work}"/*/config.toml '
+                     f'> "{self.root}/configured"; trap "exit 0" TERM; '
+                     "while :; do sleep 0.01; done")
+        written = []
+
+        def client(socket, alive):
+            deadline = time.monotonic() + 30
+            while not (self.root / "configured").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.2)
+            return argparse.Namespace(bytes=4 << 20, handle=argparse.Namespace(
+                shutdown=lambda: None, flush=lambda: None,
+                pwrite=lambda data, at: written.append((len(data), at))))
+        case = "write-oblivious:batch_pages=8,write_interval_ms=100"
+        with mock.patch.object(observation, "Client", client), \
+                observation.Volume(self.root, self.work, observation.SMALL, case) as volume:
+            volume.fill()
+            after = tomllib.loads(volume.config.read_text())
+        filled = tomllib.loads((self.root / "configured").read_text())
+        self.assertEqual(filled["backing"]["container"],
+                         {"layout": "write-oblivious", "batch_pages": 8})
+        self.assertEqual(after["backing"]["container"]["write_interval_ms"], 100)
+        self.assertEqual(written, [(1 << 20, at << 20) for at in range(4)])
+
+    def test_the_memory_of_a_daemon_includes_its_end(self):
+        """A checkpoint in the detach may need the most of it."""
+        self.program("nbdkit", f'echo $$ > "{self.root}/pid"; exec "{sys.executable}" -c "\n'
+                     "import signal, sys, time\n"
+                     "def end(*_):\n"
+                     "    held = b'x' * (100 << 20); time.sleep(0.5); sys.exit()\n"
+                     'signal.signal(signal.SIGTERM, end)\nopen(\'ready\', \'w\')\n'
+                     'while True: time.sleep(1)"')
+
+        def client(socket, alive):
+            deadline = time.monotonic() + 30
+            while not (self.work / "ready").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return argparse.Namespace(handle=argparse.Namespace(shutdown=lambda: None))
+        there = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, there)
+        times = {}
+        with mock.patch.object(observation, "Client", client), \
+                self.volume() as volume, volume.attached(times):
+            pass
+        self.assertGreater(times["peak_rss_mib"], 100)
+        self.assertLess(times["peak_rss_mib"], 200)
+
+
+class Disk:
+    """What the disk was asked for so far, in bytes."""
+
+    def __init__(self):
+        self.read = self.written = 0
+
+
+class FakeVolume:
+    """It notes in which order it is used and what the disk does for it."""
+    log, disk, beat = [], Disk(), staticmethod(lambda kind: ())
+
+    def __init__(self, binaries, work, size, case):
+        self.case, self.root, self.loads = case, work, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.log.append("removed")
+
+    def fill(self, times=None):
+        self.log.append("fill")
+        self.disk.written += 1 << 30
+        if times is not None:
+            times["peak_rss_mib"] = 77
+
+    def forget(self):
+        self.log.append("forget")
+
+    @contextlib.contextmanager
+    def attached(self, times=None, trace=None):
+        self.log.append("attach")
+        self.disk.read += 1000 << 20
+        times = {} if times is None else times
+        times["attach_s"] = len(self.log)
+        yield argparse.Namespace(
+            bytes=1 << 28, buffer=bytearray, handle=argparse.Namespace(
+                get_size=lambda: 1 << 28, pwrite=lambda *_: self.log.append("write"),
+                pread=lambda *_: self.log.append("read"), trim=lambda *_: self.log.append("trim"),
+                flush=lambda: None))
+        self.log.append("detach")
+        self.disk.written += 3 << 20
+        times.update(detach_s=1.5, peak_rss_mib=50)
+
+
+class MeasureTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        FakeVolume.log, FakeVolume.disk = [], Disk()
+        self.volume = FakeVolume
+        for name, fake in (("Volume", FakeVolume),
+                           ("disk_traffic", lambda _: (FakeVolume.disk.read, FakeVolume.disk.written))):
+            patch = mock.patch.object(observation, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def arguments(self, what, *more):
+        return observation.arguments([what, "--work", str(self.root), "--traces", str(self.root),
+                                      "--case", "fixed", *more])
+
+    def test_each_load_is_counted_from_its_attach_to_its_detach(self):
+        def load(client, one, volume_bytes, buffers, seconds):
+            self.assertEqual(len(buffers), one.depth)
+            FakeVolume.log.append(one.name)
+            FakeVolume.disk.read += 200 * one.size
+            FakeVolume.disk.written += 500 * one.size
+            return [0.001] * 100
+        with mock.patch.object(observation, "load", load):
+            seen = observation.measure_speed(self.arguments("speed"), "fixed", 0)
+        # Pages are dropped after the attach, too: it reads some of them.
+        self.assertEqual(self.volume.log, ["fill"] + [
+            step for one in observation.LOADS
+            for step in ("forget", "attach", "forget", one.name, "detach")] + ["removed"])
+        one = seen["4 KiB random FUA write, 1 at a time"]
+        self.assertEqual(one["read_per_byte"], 2)
+        self.assertEqual(one["written_per_byte"], round((500 * 4096 + (3 << 20)) / 409600, 1))
+        self.assertEqual((one["attach_s"], one["detach_s"], one["peak_rss_mib"]), (18, 1.5, 50))
+        self.assertEqual(seen["fill_peak_rss_mib"], 77)
+        self.assertEqual(seen["fill_written_per_byte"], 4)
+
+    def trace_of(self, beat_of, disk_bytes_a_second=None, turn=0):
+        """A trace whose beats depend on what the client does."""
+        clock = [100.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def calls(lines, path, began, end):
+            kind = next((w for w in reversed(FakeVolume.log) if w in ("write", "read", "attach")))
+            beat = beat_of({"attach": "idle"}.get(kind, kind))
+            return [(at / 10 + i / 1000, name, size, i, 0.0005)
+                    for at in range(int(began * 10) - 3, int(end * 10) + 4)
+                    for i, (name, size) in enumerate(beat)]
+
+        def tick(*_):
+            clock[0] += 0.01
+            FakeVolume.disk.written += round(0.01 * (disk_bytes_a_second or 0))
+            return clock[0]
+        with mock.patch.object(observation, "calls", calls), \
+                mock.patch.object(observation.time, "sleep", sleep), \
+                mock.patch.object(observation.time, "time", tick), \
+                mock.patch("builtins.open", mock.mock_open()):
+            return observation.observe_trace(
+                self.arguments("trace", "--seconds", "2"),
+                "write-oblivious:write_interval_ms=100", turn)
+
+    def test_a_beat_that_tells_what_the_client_does_is_not_one_shape(self):
+        for told, one_shape in (("nothing", True), ("read", False), ("write", False)):
+            def beat(kind, told=told):
+                return (*TraceTests.BEAT, *[("R", 4096)] * (kind == told))
+            with self.subTest(told):
+                seen = self.trace_of(beat)
+                self.assertEqual(seen["one_shape"], one_shape)
+                self.assertGreater(seen["random write"]["client_requests"], 10)
+                self.assertGreater(seen["random read"]["client_requests"], 10)
+                self.assertEqual(seen["idle"]["client_requests"], 0)
+
+    def test_each_round_has_another_order(self):
+        """What the first one leaves behind must not look like idleness."""
+        orders = {tuple(k for k in self.trace_of(lambda _: TraceTests.BEAT, turn=turn)
+                        if k in ("idle", "random write", "random read")) for turn in range(6)}
+        self.assertEqual(len(orders), 6)
+
+    def test_a_disk_that_others_write_to_is_refused(self):
+        self.trace_of(lambda _: TraceTests.BEAT, 1_500_000)
+        with self.assertRaisesRegex(ValueError, "other"):
+            self.trace_of(lambda _: TraceTests.BEAT, 20_000_000)
+
+    def test_copies_are_compared_with_the_one_before(self):
+        contents = iter(range(100))
+
+        def copy(_):
+            number = next(contents)
+            # Each copy differs from the one before in its own page.
+            return {"container": b"".join(
+                bytes([page < number]) * PAGE for page in range(10))}
+        slept = []
+        nothing = dict.fromkeys(("files", "bytes"), 0)
+        with mock.patch.object(observation, "copy", copy), \
+                mock.patch.object(observation, "look", lambda _: nothing), \
+                mock.patch.object(observation.time, "sleep", slept.append):
+            args = self.arguments("copies", "--requests", "20")
+            seen = observation.observe_copies(args, "write-oblivious:write_interval_ms=100", 0)
+        self.assertEqual([c["pages"] for c in seen["changed_by"]], [1] * 6)
+        self.assertEqual([c["work"] for c in seen["changed_by"]],
+                         ["one_place", "many_places", "one_place", "many_places",
+                          "reads", "discards"])
+        self.assertEqual([FakeVolume.log.count(w) for w in ("write", "read", "trim")],
+                         [80, 20, 20])
+        # A steady pace is watched equally long whatever is done.
+        self.assertEqual([round(s) for s in slept], [50] * 6)
+        self.assertEqual(seen["changed_by"][0]["detach_s"], 1.5)
+
+
+class ClientTests(unittest.TestCase):
+    def client(self, **handle):
+        client = observation.Client.__new__(observation.Client)
+        client.nbd = argparse.Namespace(CMD_FLAG_FUA=1)
+        client.handle = argparse.Namespace(**handle)
+        return client
+
+    def test_only_a_fua_write_has_the_flag(self):
+        sent = []
+        client = self.client(
+            aio_pread=lambda buffer, at: sent.append(("read", at)) or 7,
+            aio_pwrite=lambda buffer, at, flags: sent.append(("write", at, flags)) or 8)
+        self.assertEqual([client.submit(kind, None, 4096) for kind in (
+            "random read", "sequential read", "random FUA write", "random write")], [7, 7, 8, 8])
+        self.assertEqual(sent, [("read", 4096), ("read", 4096), ("write", 4096, 1),
+                                ("write", 4096, 0)])
+
+    def test_only_what_is_complete_is_finished(self):
+        client = self.client(poll=lambda _: None, aio_command_completed=lambda r: r == 2)
+        self.assertEqual(client.finished([1, 2, 3]), [2])
+
+        def failed(_):
+            raise OSError("EIO")
+        client = self.client(poll=lambda _: None, aio_command_completed=failed)
+        with self.assertRaises(OSError):
+            client.finished([1])
+
+    def test_a_daemon_that_never_listens_is_given_up(self):
+        class Refused(Exception):
+            pass
+
+        def refuse(_):
+            raise Refused
+        nbd = argparse.Namespace(
+            Error=Refused, NBD=lambda: argparse.Namespace(connect_unix=refuse))
+        now = iter(range(0, 10**6, 60))
+        with mock.patch.dict(sys.modules, nbd=nbd), \
+                mock.patch.object(observation.time, "sleep"), \
+                mock.patch.object(observation.time, "monotonic", lambda: next(now)), \
+                self.assertRaisesRegex(RuntimeError, "socket"):
+            observation.Client("/s", lambda: None)
 
 
 if __name__ == "__main__":

@@ -1340,7 +1340,7 @@ its own beside the earlier ones.
 | Subsystem | Evidence |
 |---|---|
 | Format and parsing | Overflow checks, malformed input, A/B fallback, CRC, torn-tail and middle-corruption classification |
-| Containers | `maki-container`: one and several copies (`snapshots.rs`), the calls below the container compared between workloads (`write_oblivious.rs`, `oblivious.rs`, `paced.rs`), memory (`memory.rs`), damage (`damage.rs`, `volume_damage.rs`), power loss at every write and sync (`container_crash.rs`, `container_volume_power_loss.rs`), one commit for each barrier (`barrier.rs`); `maki-crypto-local`: golden vectors of the format (`container.rs`); `maki-nbdkit`: settings (`container.rs`) and repeated `SIGKILL` of a native nbdkit (`review_r3_native_crash.rs`); `scripts/test_container_observation_validation.py` for the [observation tool](#container-observation) |
+| Containers | `maki-container`: one and several copies (`snapshots.rs`), the calls below the container compared between workloads (`write_oblivious.rs`, `oblivious.rs`, `paced.rs`), memory (`memory.rs`), damage (`damage.rs`, `volume_damage.rs`), power loss at the writes and syncs, of a volume at each and of `oblivious` alone at about 200 a run in the release gate (`container_crash.rs`, `container_volume_power_loss.rs`), one commit for each barrier (`barrier.rs`); `maki-crypto-local`: golden vectors of the format (`container.rs`); `maki-nbdkit`: settings (`container.rs`) and repeated `SIGKILL` of a native nbdkit (`review_r3_native_crash.rs`); `scripts/test_container_observation_validation.py` for the [observation tool](#container-observation) |
 | Provider contract | Round trips, size/order/index validation, tamper checks, compatibility, and cross-endpoint decrypt |
 | Journal and recovery | Persistence-boundary failpoints, sequence continuity, checkpoint ordering, ENOSPC, and double attach |
 | Storage scheduling | `review_blocking_io.rs`: deliberately stalled reads, writes, FLUSH, checkpoint writes, recovery opens and free-space queries leave a single Tokio worker responsive; cancelling a dispatched write preserves admission and subsequent write order |
@@ -1829,17 +1829,23 @@ python3 -B scripts/container-observation.py speed --work /var/tmp --rounds 3 \
   --case sealed --case oblivious:batch_pages=16
 ```
 
-- `copies` is what observers A1 and A2 get: the files, extents and bytes of an
-  empty and of a full volume, and which pages differ between copies from
+- `copies` is what observers A1 and A2 get: the files, sizes, allocated space
+  and holes of an empty and of a full volume, how many of their pages stand out
+  by their bytes or carry a marker, and which pages differ between copies from
   before and after writes to one place, writes to many, reads and discards.
+  `--requests` says how many of each: 200 fill a small `oblivious` container
+  whatever they are.
 - `trace` is what observer A4 gets of a paced container: every system call on
   its file while the volume is idle, written and read. `one_shape` says whether
   all beats had the same calls of the same sizes in the same order; `missed`
-  counts beats that did not come. Their places are not compared: the tests of
+  counts beats that did not come, and `ms_of_a_beat` is how long one took, which
+  can differ. Use `--rounds 6`: the rounds go through the orders of the three. Their places are not compared: the tests of
   `maki-container` do that. A trace with a call that the tool does not know, or
-  that does not cover its time, is an error.
+  that does not cover its time, is an error, and so is a disk to which other
+  programs write.
 - `speed` measures requests a second, latency, the disk's own count of bytes
-  for each byte read or written, space, and the time to attach.
+  for each byte read or written, space, the daemon's memory, and the time to
+  attach and to detach.
 
 It creates its volumes below `--work`, which needs room for 1.6 GiB, and
 removes them. It needs nbdkit and python3-libnbd, and `trace` also strace. No
@@ -1848,8 +1854,9 @@ nothing else running on it. `strace -p` is no substitute for `trace`: it stops
 every call of the daemon, also those that nobody traces, and the daemon then
 misses beats that it keeps by itself.
 
-The last two tables of [the costs](access-pattern-protection.md#costs) come from
-the [report of 2026-12-23](qualification/container-observation-2026-12-23.md).
+The last two tables of [the costs](access-pattern-protection.md#costs), except
+for what is written and read while idle, come from the
+[report of 2026-12-23](qualification/container-observation-2026-12-23.md).
 CI does not run the tool. It runs its unit tests, and the tests of `maki-container` make the
 same comparisons on the calls below the container, for more workloads.
 

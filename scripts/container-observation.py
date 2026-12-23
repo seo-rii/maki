@@ -4,17 +4,19 @@ serves to libnbd. It creates its own volumes below --work and removes them; it
 attaches no block device and needs no root, except where strace does.
 
     copies  What someone sees who gets one or several copies of the backing
-            directory: files, extents, bytes, and the pages that changed. At a
-            steady pace, each attach lasts equally long, whatever is done.
+            directory: files, space, holes, bytes, pages that stand out, and
+            the pages that changed. At a steady pace, the daemon stays
+            attached equally long after each kind of work.
     trace   Every system call on the container's file while a client does
             nothing, writes, and reads (needs strace and a write_interval_ms).
             It compares their kinds, sizes and order, and shows their times. It
-            does not look at the places.
+            does not look at the places. Each round has another order.
     speed   Requests a second, latency, disk traffic for each byte, space,
-            and the time to attach. Each load has an attach of its own and
-            uses no place twice, so that reads come from the disk as far as
-            the daemon's own accesses leave them there. What is written for a
-            load includes the detach. Volumes are filled without a pace.
+            memory, and the time to attach. Each load has an attach of its own,
+            after which the page cache is emptied, and uses no place twice, so
+            that reads come from the disk unless the daemon itself was there
+            before. What is written for a load includes the detach. Volumes
+            are filled without a pace.
 
 A case is a layout and its settings, as in `fixed`,
 `oblivious:batch_pages=16,write_interval_ms=100`, or `sealed` for a volume
@@ -122,8 +124,11 @@ class Client:
         # Not at the top: the tests of the other parts need no libnbd.
         import nbd
         self.nbd = nbd
+        end = time.monotonic() + 600
         while True:
             alive()
+            if time.monotonic() > end:
+                raise RuntimeError(f"nothing answers at the socket {socket}")
             self.handle = nbd.NBD()
             try:
                 self.handle.connect_unix(str(socket))
@@ -144,6 +149,15 @@ class Client:
     def finished(self, requests):
         self.handle.poll(-1)
         return [r for r in requests if self.handle.aio_command_completed(r)]
+
+
+def peak_kib(pid):
+    """The most memory a process had so far, or 0 if it is gone."""
+    with contextlib.suppress(OSError):
+        status = pathlib.Path(f"/proc/{pid}/status").read_text()
+        if found := re.search(r"VmHWM:\s+(\d+)", status):
+            return int(found[1])
+    return 0
 
 
 class Volume:
@@ -208,11 +222,16 @@ class Volume:
             yield client
             began = time.monotonic()
             client.handle.shutdown()
+            peak = peak_kib(client.pid)
             os.kill(client.pid, signal.SIGTERM)
-            if daemon.wait() != 0:
+            while daemon.poll() is None:
+                peak = max(peak, peak_kib(client.pid))
+                time.sleep(0.005)
+            if daemon.returncode != 0:
                 raise RuntimeError(log.read_text()[-2000:])
             if times is not None:
                 times["detach_s"] = round(time.monotonic() - began, 2)
+                times["peak_rss_mib"] = peak // 1024
         finally:
             if daemon.poll() is None:
                 # What strace started would outlive it.
@@ -222,10 +241,10 @@ class Volume:
                 daemon.kill()
                 daemon.wait()
 
-    def fill(self):
+    def fill(self, times=None):
         """Write all of it once, without a pace."""
         self.configure(unpaced(self.case))
-        with self.attached() as client:
+        with self.attached(times) as client:
             for offset in range(0, client.bytes, 1 << 20):
                 client.handle.pwrite(os.urandom(1 << 20), offset)
             client.handle.flush()
@@ -275,20 +294,35 @@ def bytes_in_holes(path):
     return total
 
 
+MARK = re.compile(rb"MAKI[A-Z0-9]{4}")
+
+
+def uneven(page):
+    """Whether its bytes are spread as those of no random page are: the chi
+    square of 256 values is 255 on average, and above 500 once in 10^17."""
+    counts = collections.Counter(page)
+    return (len(page) >= 64
+            and sum(n * n for n in counts.values()) * 256 / len(page) - len(page) > 500)
+
+
 def look(root):
     """One copy."""
-    paths, counts, zero = files(root), collections.Counter(), 0
+    paths, counts, zero, strange, marked = files(root), collections.Counter(), 0, 0, 0
     for path in paths:
         content = path.read_bytes()
         counts.update(content)
-        zero += sum(not any(content[at:at + PAGE])
-                    for at in range(0, len(content), PAGE))
+        for at in range(0, len(content), PAGE):
+            page = content[at:at + PAGE]
+            zero += not any(page)
+            strange += uneven(page)
+            marked += bool(MARK.search(page))
     total = sum(counts.values())
     entropy = -sum(n / total * math.log2(n / total) for n in counts.values())
     return {"files": len(paths), "bytes": total,
             "allocated": sum(p.stat().st_blocks * 512 for p in paths),
             "bytes_in_holes": sum(map(bytes_in_holes, paths)),
-            "zero_pages": zero, "bits_per_byte": round(entropy, 6)}
+            "zero_pages": zero, "uneven_pages": strange, "marked_pages": marked,
+            "bits_per_byte": round(entropy, 6)}
 
 
 def copy(root):
@@ -311,35 +345,35 @@ def runs(changed):
                for i, (name, page) in enumerate(changed))
 
 
-def one_place(handle):
-    for _ in range(200):
+def one_place(handle, requests):
+    for _ in range(requests):
         handle.pwrite(os.urandom(PAGE), 10 * PAGE)
         handle.flush()
 
 
-def spread(handle):
-    return [k * 7919 % (handle.get_size() // PAGE) * PAGE for k in range(200)]
+def spread(handle, requests):
+    return [k * 7919 % (handle.get_size() // PAGE) * PAGE for k in range(requests)]
 
 
-def many_places(handle):
-    for offset in spread(handle):
+def many_places(handle, requests):
+    for offset in spread(handle, requests):
         handle.pwrite(os.urandom(PAGE), offset)
         handle.flush()
 
 
-def discards(handle):
-    for offset in spread(handle):
+def discards(handle, requests):
+    for offset in spread(handle, requests):
         handle.trim(PAGE, offset)
         handle.flush()
 
 
-def reads(handle):
-    for offset in spread(handle):
+def reads(handle, requests):
+    for offset in spread(handle, requests):
         handle.pread(PAGE, offset)
 
 
-def observe_copies(args, case):
-    result = {"case": case}
+def observe_copies(args, case, _turn):
+    result = {"case": case, "requests": args.requests}
     paced = "write_interval_ms" in dict(parts(case)[1])
     least = BEATS_ATTACHED * interval_ms(case) / 1000 if paced else 0
     with Volume(args.binaries, args.work, SMALL, case) as volume:
@@ -350,17 +384,17 @@ def observe_copies(args, case):
         # The reads come before the discards: they are of the same blocks, and
         # a discarded one is not read.
         for work in (one_place, many_places, one_place, many_places, reads, discards):
-            began = time.monotonic()
-            with volume.attached() as client:
-                attached = time.monotonic()
-                work(client.handle)
-                worked = time.monotonic() - attached
+            times = {}
+            with volume.attached(times) as client:
+                began = time.monotonic()
+                work(client.handle, args.requests)
+                worked = time.monotonic() - began
                 time.sleep(max(0, least - worked))
-            took = time.monotonic() - began
             after = copy(volume.root)
             changed = changed_pages(before, after)
             seen = {"work": work.__name__, "pages": len(changed), "runs": runs(changed),
-                    "worked_s": round(worked, 1), "attached_s": round(took, 1)}
+                    "attach_s": times["attach_s"], "worked_s": round(worked, 1),
+                    "detach_s": times["detach_s"]}
             if work in earlier:
                 again = earlier[work] & set(changed)
                 seen["changed_the_last_time_too"] = round(len(again) / len(changed), 3)
@@ -374,7 +408,7 @@ def observe_copies(args, case):
 CALLS = ("read", "write", "readv", "writev", "pread64", "pwrite64", "preadv", "pwritev",
          "preadv2", "pwritev2", "fsync", "fdatasync", "sync_file_range", "syncfs", "fallocate",
          "ftruncate", "fadvise64", "readahead", "mmap", "copy_file_range", "sendfile", "splice",
-         "io_uring_setup")
+         "io_uring_setup", "io_setup")
 _UNFINISHED = re.compile(r"(\d+)\s+[\d.]+ .*?(?=\s*<unfinished \.\.\.>)")
 _RESUMED = re.compile(r"(\d+)\s+[\d.]+ <\.\.\. \w+ resumed>(.*)")
 _CALL = re.compile(r"\d+\s+([\d.]+) (\w+)\((.*)")
@@ -389,7 +423,8 @@ _KINDS = {
 def calls(lines, path, began, end):
     """(time, kind, bytes, offset, seconds) of every call on one file that
     began in that time: Writes, Reads, Syncs and Hints of reads to come.
-    Anything else on it is refused, and so is one that did not return."""
+    Anything else on it is refused, and so is one that did not return. What
+    would hide later reads and writes is refused at any time."""
     whole, open_calls = [], {}
     for line in lines:
         line = line.rstrip("\n")
@@ -406,9 +441,10 @@ def calls(lines, path, began, end):
     found = []
     for line in whole:
         call = _CALL.match(line)
-        if call and call[2].startswith("io_uring"):
+        here = f"<{path}>" in line
+        if call and (call[2] in ("io_uring_setup", "io_setup") or here and call[2] == "mmap"):
             raise ValueError(f"reads and writes that strace does not see: {line}")
-        if f"<{path}>" not in line or call and not began <= float(call[1]) <= end:
+        if not here or call and not began <= float(call[1]) <= end:
             continue
         kind, form = forms.get(call[2], (None, None)) if call else (None, None)
         if not form or not (seen := form.fullmatch(call[3])):
@@ -468,13 +504,14 @@ def describe(trace, interval, began, end):
                 for name, kind in (("written", "W"), ("read", "R"))}}
 
 
-def observe_trace(args, case):
+def observe_trace(args, case, turn):
     interval, kinds = interval_ms(case), ("idle", "random write", "random read")
+    orders = list(itertools.permutations(kinds))
     margin, result = 3 * interval / 1000, {"case": case}
     with Volume(args.binaries, args.work, SMALL, case) as volume:
         volume.fill()
         path = str(volume.root / "container")
-        for kind in kinds:
+        for kind in orders[turn % len(orders)]:
             log = args.traces / f"container-{os.getpid()}-{next(args.count)}.strace"
             try:
                 with volume.attached(trace=log) as client:
@@ -501,9 +538,13 @@ def observe_trace(args, case):
                     log.unlink(missing_ok=True)
             read, written = ((b - a) / (end - began) / 2**20
                              for a, b in zip(before, after, strict=True))
+            seen = describe(trace, interval, began, end)
+            traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
+            if written > 1.5 * traced + 1:
+                raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
+                                 f"{traced:.1f} of the container")
             result[kind] = {
-                "client_requests": number, "seconds": round(end - began, 1),
-                **describe(trace, interval, began, end),
+                "client_requests": number, "seconds": round(end - began, 1), **seen,
                 "disk_mib_per_second": {"written": round(written, 1), "read": round(read, 1)}}
     result["one_shape"] = len(set().union(*(result[kind]["shapes"] for kind in kinds))) == 1
     return result
@@ -521,9 +562,9 @@ def places(load, volume_bytes, seed=1):
 
 def load(client, load, volume_bytes, buffers, seconds, clock=time.monotonic):
     """Keep `load.depth` requests waiting until the time or the volume is at
-    its end. Each buffer is
-    used again: libnbd's Python binding never frees one that it was given, and
-    memory lost to that is missing in the page cache of what is measured."""
+    its end. Each buffer is used again: libnbd's Python binding never frees one
+    that it was given, and memory lost to that is missing in the page cache of
+    what is measured."""
     where, waiting, latencies = places(load, volume_bytes), {}, []
     free, end = list(buffers), clock() + seconds
     while True:
@@ -554,36 +595,33 @@ def middle(rounds):
     return statistics.median(rounds) if isinstance(first, (int, float)) else first
 
 
-def measure_speed(args, case):
+def measure_speed(args, case, _turn):
     result = {"case": case}
     began = time.monotonic()
     with Volume(args.binaries, args.work, LARGE, case) as volume:
         result["create_s"] = round(time.monotonic() - began, 1)
         os.sync()
-        before, began = disk_traffic(args.work), time.monotonic()
-        volume.fill()
+        times, before, began = {}, disk_traffic(args.work), time.monotonic()
+        volume.fill(times)
         result["fill_s"] = round(time.monotonic() - began, 1)
+        result["fill_peak_rss_mib"] = times["peak_rss_mib"]
         os.sync()
         written = disk_traffic(args.work)[1] - before[1]
         result["fill_written_per_byte"] = round(written / (256 << 20), 1)
         result["disk_mib"] = sum(p.stat().st_blocks for p in files(volume.root)) // 2048
-        peaks = []
         for one in LOADS:
+            # Before the attach for its own time, and after it for the reads
+            # of the load: an attach may read half of the container.
             volume.forget()
-            times, before = {}, disk_traffic(args.work)
+            times = {}
             with volume.attached(times) as client:
+                volume.forget()
                 attached = disk_traffic(args.work)
-                if not peaks:
-                    # The first one after all of the volume was written.
-                    result["attach_s"] = times["attach_s"]
-                    result["attach_read_mib"] = round((attached[0] - before[0]) / 2**20)
                 buffers = [client.buffer(one.size) for _ in range(one.depth)]
                 began = time.monotonic()
                 latencies = load(client, one, client.bytes, buffers, args.seconds)
                 took = time.monotonic() - began
                 read = disk_traffic(args.work)[0] - attached[0]
-                status = pathlib.Path(f"/proc/{client.pid}/status").read_text()
-                peaks.append(int(re.search(r"VmHWM:\s+(\d+)", status)[1]))
             os.sync()
             written = disk_traffic(args.work)[1] - attached[1]
             moved = len(latencies) * one.size
@@ -595,8 +633,7 @@ def measure_speed(args, case):
                 "p99_ms": percentile_ms(latencies, 99),
                 "read_per_byte": round(read / moved, 1),
                 "written_per_byte": round(written / moved, 1),
-                "detach_s": times["detach_s"]}
-        result["peak_rss_mib"] = max(peaks) // 1024
+                **times}
     return result
 
 
@@ -609,16 +646,18 @@ def arguments(argv=None):
     parser.add_argument("--work", type=pathlib.Path, required=True,
                         help="a directory on the disk to measure, with room for the volumes")
     parser.add_argument("--case", action="append", required=True)
-    parser.add_argument("--seconds", type=float, default=12, help="for each load")
+    parser.add_argument("--seconds", type=float, default=12, help="trace, speed: for each load")
+    parser.add_argument("--requests", type=int, default=200, help="copies: of each kind of work")
+    # The median of what an observer sees would hide what they saw once.
     parser.add_argument("--rounds", type=int, default=1,
-                        help="speed: measure every case so often, in turns, and add the medians")
+                        help="measure every case so often, in turns; speed adds the medians")
     shm = pathlib.Path("/dev/shm")
     parser.add_argument("--traces", type=pathlib.Path, default=shm if shm.is_dir() else None,
                         help="where strace writes; not on the disk to measure, if possible")
     parser.add_argument("--keep-traces", action="store_true")
     args = parser.parse_args(argv)
-    if args.rounds > 1 and args.what != "speed":
-        parser.error("a median of what an observer sees would hide what they saw once")
+    if args.rounds < 1 or args.requests < 1:
+        parser.error("at least one")
     args.binaries, args.work = args.binaries.resolve(), args.work.resolve()
     args.traces, args.count = args.traces or args.work, itertools.count(1)
     return args
@@ -626,14 +665,17 @@ def arguments(argv=None):
 
 def main():
     args = arguments()
+    # As with Ctrl-C: the daemon, the volume, its key and the trace are removed.
+    for ending in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(ending, lambda number, _: sys.exit(128 + number))
     measure = {"copies": observe_copies, "trace": observe_trace, "speed": measure_speed}[args.what]
     seen = collections.defaultdict(list)
-    for _ in range(args.rounds):
+    for turn in range(args.rounds):
         for case in args.case:
-            result = measure(args, case)
+            result = measure(args, case, turn)
             seen[case].append(result)
             print(json.dumps(result), flush=True)
-    if args.rounds > 1:
+    if args.rounds > 1 and args.what == "speed":
         for case, results in seen.items():
             print(json.dumps({"median_of": args.rounds, **middle(results)}), flush=True)
 
