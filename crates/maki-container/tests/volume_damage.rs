@@ -226,6 +226,14 @@ fn damage(disk: &Arc<dyn Backing>, settled: &[u8], page: usize) -> Damage {
 
 fn a_damaged_page_costs_no_more_than_in_a_plain_directory(layout: Layout) {
     let (settled, written) = settled(layout);
+    if let Layout::Oblivious { .. } = layout {
+        // They are all written, and any of them may hold anything: every
+        // sixteenth has to do.
+        let some: Vec<usize> = written.into_iter().step_by(16).collect();
+        let pages = classify(&settled, &some);
+        assert!(pages.tables.len() <= 2, "{:?}", pages.tables);
+        return;
+    }
     let pages = classify(&settled, &written);
     assert_eq!(pages.slots.len(), 12, "{:?}", pages.slots);
     // Its segment holds every record so far, as the next test needs too.
@@ -238,7 +246,7 @@ fn a_damaged_page_costs_no_more_than_in_a_plain_directory(layout: Layout) {
             slots_and_maps(&settled, &pages);
         }
         // Whatever else a batch consists of is made up for.
-        Layout::WriteOblivious { .. } => assert_eq!(tables.len(), 2, "{tables:?}"),
+        _ => assert_eq!(tables.len(), 2, "{tables:?}"),
     }
 }
 

@@ -87,8 +87,10 @@ reclaimed space can still reveal which regions are in use. A
 use from someone who gets one copy of the disk, for the price of its full
 size. Its `write-oblivious` layout also hides which data was written from
 someone who compares several copies or watches every write, for twice the
-space. The times and amounts of writes remain observable, and so do the places
-that are read, unless an attach pays for more: a constant rate of writes,
-used or not, and the whole container in memory. [Which observer learns what, and what
+space, and its `oblivious` layout which data is read from someone who watches
+reads too, for about a hundred times the I/O. Times and amounts remain
+observable, and in `write-oblivious` the places that are read, unless an attach
+pays for more: a constant rate of I/O, used or not, and the whole
+`write-oblivious` container in memory. [Which observer learns what, and what
 it costs](access-pattern-protection.md#what-each-observer-learns). Increasing
 the plaintext prefix affects none of these external observations.

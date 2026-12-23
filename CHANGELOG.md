@@ -684,6 +684,21 @@ comparisons.
 
 ### Added
 
+- **Hide what is read, without holding the volume in memory.**
+  `maki volume setup <name> --size <size> --container oblivious`, or
+  `layout = "oblivious"` in `[backing.container]`, keeps a new volume in an
+  ORAM: every read takes a random path through the container, whatever is read,
+  and what was read moves elsewhere before it is read again. Someone who
+  watches every read and write sees how many there are and when, not which
+  data they are for, and with `write_interval_ms` not even that. Each access
+  costs about a hundred times its size in I/O, the container 2 to 2.7 times
+  the disk space of `fixed`, and its map 2 MiB of memory for each GiB. For
+  small volumes with little traffic; experimental and off by default. [What it
+  still tells, and the
+  costs](docs/access-pattern-protection.md#how-oblivious-hides-reads-and-what-it-still-tells) ·
+  [한국어](docs/ko/access-pattern-protection.md#oblivious는-어떻게-읽기를-숨기고-무엇이-드러나는가) ·
+  [#952](https://github.com/seo-rii/maki/pull/952)
+
 - **Hide when, how much and what a volume writes and reads.** For a volume in a
   `write-oblivious` container, `write_interval_ms` in `[backing.container]`
   writes the same amount at every tick, whether the volume is in use or not,

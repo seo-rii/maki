@@ -51,6 +51,12 @@ pub enum FileOp<'a> {
         offset: u64,
         len: u64,
     },
+    /// A hint, dropped if the hook fails it.
+    WillRead {
+        path: &'a str,
+        offset: u64,
+        len: u64,
+    },
     /// `len` and `is_empty`.
     Len {
         path: &'a str,
@@ -165,6 +171,13 @@ impl BackingFile for InterceptFile {
         let path = &self.path;
         if run(&self.hook, &FileOp::DropCached { path, offset, len }).is_ok() {
             self.inner.drop_cached(offset, len);
+        }
+    }
+
+    fn will_read(&self, offset: u64, len: u64) {
+        let path = &self.path;
+        if run(&self.hook, &FileOp::WillRead { path, offset, len }).is_ok() {
+            self.inner.will_read(offset, len);
         }
     }
 
@@ -340,6 +353,9 @@ mod tests {
         fn drop_cached(&self, _: u64, _: u64) {
             self.0.lock().push("drop_cached");
         }
+        fn will_read(&self, _: u64, _: u64) {
+            self.0.lock().push("will_read");
+        }
         fn len(&self) -> io::Result<u64> {
             self.0.lock().push("len");
             Ok(7)
@@ -495,6 +511,7 @@ mod tests {
         assert!(file.allocate_range(0, 2).is_err());
         file.punch_hole(0, 2).unwrap();
         file.drop_cached(0, 1);
+        file.will_read(0, 1);
         assert_eq!(file.len().unwrap(), 7);
         assert!(file.is_empty().unwrap());
         file.sync_data().unwrap();
@@ -531,6 +548,7 @@ mod tests {
                 "allocate_range",
                 "punch_hole",
                 "drop_cached",
+                "will_read",
                 "len",
                 "is_empty",
                 "sync_data",

@@ -54,8 +54,9 @@ A volume created with `[backing.container]` uses the same engine over another
 `Backing`: `maki-container` keeps the namespace of files that the format
 needs in one fixed-size file of `FileBacking`. Writes wait in a bounded
 buffer; a sync of any file commits all of them as one snapshot, through a redo
-log (`store/fixed.rs`) or a run of batches that follow a public schedule
-(`store/rolling/`). A container with a steady pace has one thread that commits
+log (`store/fixed.rs`), a run of batches that follow a public schedule
+(`store/rolling/`) or steps of an ORAM, which hides reads as well
+(`store/oblivious/`). A container with a steady pace has one thread that commits
 at every tick (`pace.rs`), and whoever syncs waits for it. The engine sees a
 backing stronger than POSIX: what it synced is there, and nothing it wrote is
 there without what it wrote before. It makes use of that

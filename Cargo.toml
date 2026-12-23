@@ -113,6 +113,24 @@ debug-assertions = false
 [profile.dev]
 debug = "line-tables-only"
 
+# The page ciphers of the container tests, a fake and the real one, go over
+# every byte that they read and write, which took most of their time without
+# optimization.
+[profile.dev.package.maki-test-support]
+opt-level = 2
+
+[profile.dev.package.aes]
+opt-level = 2
+
+[profile.dev.package.aes-gcm-siv]
+opt-level = 2
+
+[profile.dev.package.polyval]
+opt-level = 2
+
+[profile.dev.package.maki-crypto-local]
+opt-level = 2
+
 [patch.crates-io]
 bytes = { path = "vendor/bytes" }
 hyper = { path = "vendor/hyper" }

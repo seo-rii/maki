@@ -27,6 +27,22 @@ type Snapshot = Vec<(String, Vec<u8>)>;
 const FILES: [&str; 4] = ["a", "b", "dir/c", "dir/d"];
 
 fn snapshot(container: &dyn Backing) -> Result<Snapshot, String> {
+    snapshot_trying(container, 1)
+}
+
+/// The snapshot of a container whose reads may fail, and succeed when they
+/// are tried again: an oblivious one writes to go on reading.
+fn snapshot_despite_failures(container: &dyn Backing) -> Result<Snapshot, String> {
+    let found = snapshot_trying(container, 1000);
+    assert!(
+        found.is_ok(),
+        "a running container reads its files: {found:?}"
+    );
+    found
+}
+
+/// A snapshot with up to `tries` attempts to read each part of a file.
+fn snapshot_trying(container: &dyn Backing, tries: usize) -> Result<Snapshot, String> {
     let mut out = Vec::new();
     for name in FILES {
         if !container.exists(name).map_err(|error| error.to_string())? {
@@ -35,7 +51,17 @@ fn snapshot(container: &dyn Backing) -> Result<Snapshot, String> {
         let read = || -> io::Result<Vec<u8>> {
             let file = container.open(name, false)?;
             let mut bytes = vec![0; file.len()? as usize];
-            file.read_at(0, &mut bytes)?;
+            for (part, bytes) in (0..).zip(bytes.chunks_mut(8 * DATA)) {
+                let mut read = || file.read_at(part * 8 * DATA as u64, bytes);
+                let mut result = read();
+                for _ in 1..tries {
+                    if result.is_ok() {
+                        break;
+                    }
+                    result = read();
+                }
+                result?;
+            }
             Ok(bytes)
         };
         out.push((
@@ -79,43 +105,82 @@ fn step(container: &dyn Backing, rng: &mut StdRng) -> io::Result<bool> {
 /// The states a crash may leave: each since the last successful sync.
 struct History {
     allowed: Vec<Snapshot>,
+    /// What the running container holds. To read all of it after every step
+    /// would take most of the time.
+    mirror: MemBacking,
 }
 
 impl History {
     fn new(container: &dyn Backing) -> Self {
+        let now = snapshot(container).unwrap();
         Self {
-            allowed: vec![snapshot(container).unwrap()],
+            mirror: mirror(&now),
+            allowed: vec![now],
         }
     }
 
     /// Run one step and take note of its outcome. A failed operation may
-    /// have changed a part of its range, which `after` shows.
-    fn run(&mut self, container: &dyn Backing, rng: &mut StdRng) {
-        let synced = matches!(step(container, rng), Ok(true));
-        let now = snapshot(container).expect("a running container reads its files");
-        if synced {
-            self.allowed.clear();
+    /// have changed a part of its range, which `look` shows. `false`: it
+    /// shows nothing any more.
+    fn run(
+        &mut self,
+        container: &dyn Backing,
+        rng: &mut StdRng,
+        look: impl FnOnce(&dyn Backing) -> Result<Snapshot, String>,
+    ) -> bool {
+        let mut same = rng.clone();
+        match step(container, rng) {
+            Ok(synced) => {
+                step(&self.mirror, &mut same).unwrap();
+                if synced {
+                    self.allowed.clear();
+                }
+                self.allowed.push(snapshot(&self.mirror).unwrap());
+            }
+            Err(_) => {
+                let Ok(now) = look(container) else {
+                    return false;
+                };
+                self.mirror = mirror(&now);
+                self.allowed.push(now);
+            }
         }
-        self.allowed.push(now);
+        true
     }
 }
 
-/// A container with one directory, as a file image. A write-oblivious one
+/// Files with the content of `snapshot`.
+fn mirror(snapshot: &Snapshot) -> MemBacking {
+    let mirror = MemBacking::new();
+    mirror.create_dir_all("dir").unwrap();
+    for (name, bytes) in snapshot {
+        let file = mirror.open(name, true).unwrap();
+        file.write_at(0, bytes).unwrap();
+    }
+    mirror
+}
+
+/// A container with one directory, as a file image. One that moves its pages
 /// has gone through its places before: what follows is written over older
-/// batches, whose pages authenticate, and around the end of the file.
+/// batches or steps, whose pages authenticate, and around the end of the
+/// file.
 fn base(layout: Layout, chunks: u64) -> Vec<u8> {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
     create(layout, &disk, chunks);
     let container = open(&disk).unwrap();
     container.create_dir_all("dir").unwrap();
     container.sync_dir("").unwrap();
-    if let Layout::WriteOblivious { batch_pages } = layout {
-        let extents = container.shape().total_pages / (1 + 2 * u64::from(batch_pages));
-        let file = container.open("a", true).unwrap();
-        for value in 0..2 * extents - 30 {
-            file.write_at(0, &[value as u8; 10]).unwrap();
-            file.sync_data().unwrap();
+    let commits = match layout {
+        Layout::Fixed => 0,
+        Layout::WriteOblivious { batch_pages } => {
+            2 * (container.shape().total_pages / (1 + 2 * u64::from(batch_pages))) - 30
         }
+        Layout::Oblivious { .. } => 150,
+    };
+    for value in 0..commits {
+        let file = container.open("a", true).unwrap();
+        file.write_at(0, &[value as u8; 10]).unwrap();
+        file.sync_data().unwrap();
     }
     drop(container);
     image(&*disk)
@@ -183,8 +248,9 @@ const STEPS: usize = 30;
 fn workload(container: &dyn Backing, history: &mut History, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     for _ in 0..STEPS {
-        history.run(container, &mut rng);
+        history.run(container, &mut rng, snapshot_despite_failures);
     }
+    assert!(snapshot(container).as_ref() == Ok(history.allowed.last().unwrap()));
 }
 
 fn operations(base: &[u8], seed: u64) -> usize {
@@ -204,12 +270,9 @@ fn cut_at(base: &[u8], seed: u64, cut: usize, how: Option<u64>) {
     // Reads fail too once the process is dead, and end the workload.
     let mut rng = StdRng::seed_from_u64(seed);
     for _ in 0..STEPS {
-        let synced = matches!(step(&container, &mut rng), Ok(true));
-        let Ok(now) = snapshot(&container) else { break };
-        if synced {
-            history.allowed.clear();
+        if !history.run(&container, &mut rng, snapshot) {
+            break;
         }
-        history.allowed.push(now);
     }
     drop(container);
     sweep::heal(&[&machine]);
@@ -217,13 +280,17 @@ fn cut_at(base: &[u8], seed: u64, cut: usize, how: Option<u64>) {
     let context = format!("seed {seed}, cut {cut}, {how:?}");
     let container = check(&machine, &history, &context);
     // What the attach found is durable from here on.
-    history.allowed = vec![snapshot(&container).unwrap()];
+    history = History::new(&container);
     drop(container);
     end(&machine, Some(0));
     check(&machine, &history, &format!("{context}, second loss"));
 }
 
-fn sweep_cuts(layout: Layout, every: usize) {
+/// Cut at every fifth operation in one way, or at `every` one in each way.
+/// An oblivious container needs some thousand writes and syncs for the same
+/// work, since reads make steps as well, so there it is about as many cuts as
+/// elsewhere.
+fn sweep_cuts(layout: Layout, all: bool) {
     let base = base(layout, 16);
     std::thread::scope(|scope| {
         for seed in 0..4 {
@@ -231,12 +298,14 @@ fn sweep_cuts(layout: Layout, every: usize) {
             scope.spawn(move || {
                 let count = operations(base, seed);
                 assert!(count > 15, "seed {seed} reaches {count} disk operations");
-                for cut in (0..=count).step_by(every) {
-                    let turns = if every == 1 {
-                        0..4
-                    } else {
-                        cut / every % 4..cut / every % 4 + 1
-                    };
+                let every = match (layout, all) {
+                    (Layout::Oblivious { .. }, true) => count / 200,
+                    (Layout::Oblivious { .. }, false) => count / 20,
+                    (_, true) => 1,
+                    (_, false) => 5,
+                };
+                for (at, cut) in (0..=count).step_by(every).enumerate() {
+                    let turns = if all { 0..4 } else { at % 4..at % 4 + 1 };
                     for turn in turns {
                         let how = [None, Some(0), Some(cut as u64 + 1), Some(cut as u64 + 7777)];
                         cut_at(base, seed, cut, how[turn]);
@@ -248,17 +317,21 @@ fn sweep_cuts(layout: Layout, every: usize) {
 }
 
 fn a_process_cut_before_its_disk_operations_leaves_a_snapshot(layout: Layout) {
-    sweep_cuts(layout, 5);
+    sweep_cuts(layout, false);
 }
 
 fn container_power_loss_gate_full(layout: Layout) {
-    sweep_cuts(layout, 1);
+    sweep_cuts(layout, true);
 }
 
 /// The same with single operations failing while the process goes on, and
 /// several crashes in a row on one machine.
 fn failed_operations_and_repeated_crashes_leave_a_snapshot(layout: Layout) {
     let base = base(layout, 16);
+    let many = match layout {
+        Layout::Oblivious { .. } => 4,
+        _ => 1,
+    };
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let base = &base;
@@ -269,7 +342,8 @@ fn failed_operations_and_repeated_crashes_leave_a_snapshot(layout: Layout) {
                     let mut container = open(&process(&machine)).unwrap();
                     let mut history = History::new(&container);
                     for cycle in 0..4 {
-                        let rate = rng.random_range(5..60);
+                        // In as many commits, not in as many operations.
+                        let rate = rng.random_range(5..60) * many;
                         let salt: u64 = rng.random();
                         // Only writes and syncs fail: a read that fails is
                         // the disk's own error, and says so.
@@ -285,8 +359,10 @@ fn failed_operations_and_repeated_crashes_leave_a_snapshot(layout: Layout) {
                             _ => None,
                         })));
                         for _ in 0..STEPS {
-                            history.run(&container, &mut rng);
+                            history.run(&container, &mut rng, snapshot_despite_failures);
                         }
+                        let now = snapshot_despite_failures(&container).unwrap();
+                        assert!(now == *history.allowed.last().unwrap());
                         drop(container);
                         machine.set_fault_hook(None);
                         let how = [None, Some(0), Some(rng.random_range(1..u64::MAX))]
@@ -297,7 +373,7 @@ fn failed_operations_and_repeated_crashes_leave_a_snapshot(layout: Layout) {
                             &history,
                             &format!("seed {seed} cycle {cycle} {how:?}"),
                         );
-                        history.allowed = vec![snapshot(&container).unwrap()];
+                        history = History::new(&container);
                     }
                 }
             });
@@ -357,7 +433,8 @@ fn a_place_lost_in_a_failed_sync_is_not_read_as_current() {
 /// A sync fails and the process is killed. What it wrote is in the page
 /// cache, where the next attach finds a new commit, and nowhere else: the
 /// attach must write it again before it goes by it, and before the commit
-/// that follows writes over what else there is.
+/// that follows writes over what else there is. The oblivious layout finds it
+/// by its root alone.
 fn a_commit_found_in_the_page_cache_is_made_durable(layout: Layout) {
     let base = base(layout, 16);
     let read = |machine: &CrashableBacking, context: &str| {
@@ -372,6 +449,8 @@ fn a_commit_found_in_the_page_cache_is_made_durable(layout: Layout) {
     };
     // The sync of the commit's pages fails, or that of its root.
     for failing in 0..2 {
+        let oblivious = matches!(layout, Layout::Oblivious { .. });
+        let there = if oblivious && failing == 0 { 1 } else { 2 };
         let found = || {
             let machine = machine(&base);
             let container = open(&process(&machine)).unwrap();
@@ -389,12 +468,12 @@ fn a_commit_found_in_the_page_cache_is_made_durable(layout: Layout) {
             machine.set_fault_hook(None);
             drop((file, container));
             let context = format!("sync {failing}");
-            assert_eq!(read(&machine, &context), 2, "{context}");
+            assert_eq!(read(&machine, &context), there, "{context}");
             machine
         };
         let machine = found();
         machine.crash_all_lost();
-        assert_eq!(read(&machine, "power loss"), 2, "sync {failing}");
+        assert_eq!(read(&machine, "power loss"), there, "sync {failing}");
         for (cut, seed) in (0..10).flat_map(|cut| [0, 1, 2, 3].map(|seed| (cut, seed))) {
             let context = format!("sync {failing}, cut {cut}, seed {seed}");
             let machine = found();
@@ -406,8 +485,9 @@ fn a_commit_found_in_the_page_cache_is_made_durable(layout: Layout) {
             drop((file, container));
             sweep::heal(&[&machine]);
             sweep::power_loss(&[&machine], seed);
-            let least = if last.is_ok() { 3 } else { 2 };
-            assert!((least..=3).contains(&read(&machine, &context)), "{context}");
+            let found = read(&machine, &context);
+            let allowed = found == 3 || last.is_err() && found == there;
+            assert!(allowed, "{context}: {found}");
         }
     }
 }
@@ -417,7 +497,11 @@ fn a_commit_found_in_the_page_cache_is_made_durable(layout: Layout) {
 /// after that.
 fn a_root_of_a_failed_sync_never_outlives_its_commit(layout: Layout) {
     let base = base(layout, 16);
-    for cut in 0..12 {
+    let most = match layout {
+        Layout::Oblivious { .. } => 40,
+        _ => 12,
+    };
+    for cut in 0..most {
         for how in [None, Some(0), Some(cut as u64 + 1), Some(cut as u64 + 99)] {
             let machine = machine(&base);
             let container = open(&process(&machine)).unwrap();
@@ -449,7 +533,10 @@ fn a_root_of_a_failed_sync_never_outlives_its_commit(layout: Layout) {
             assert!(bytes.iter().all(|byte| *byte == bytes[0]), "{context}");
             let least = if last.is_ok() { 3 } else { 1 };
             assert!((least..=3).contains(&bytes[0]), "{context}: {}", bytes[0]);
-            assert!(cut < 11 || last.is_ok(), "the commit takes more operations");
+            assert!(
+                cut + 1 < most || last.is_ok(),
+                "the commit takes more operations"
+            );
         }
     }
 }

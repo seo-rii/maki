@@ -8,6 +8,7 @@
 //! because the table says so; what its place on disk holds says nothing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 
 use maki_backing::path;
@@ -20,6 +21,9 @@ const NAME: usize = 112;
 const CHUNK_RECORD: usize = 16;
 pub(crate) const INODES_PER_PAGE: u64 = (DATA / INODE_RECORD) as u64;
 pub(crate) const CHUNKS_PER_PAGE: u64 = (DATA / CHUNK_RECORD) as u64;
+
+/// How many versions there are for all pages: see [`Fs::page_versions`].
+pub(crate) const PAGE_VERSIONS: usize = 4096;
 
 const FREE: u8 = 0;
 const FILE: u8 = 1;
@@ -55,8 +59,6 @@ struct Chunk {
     owner: u32,
     index: u32,
     present: u64,
-    /// Changes with every change of the chunk; not stored.
-    version: u64,
 }
 
 /// Where a page of a file is.
@@ -65,8 +67,9 @@ pub(crate) struct Place {
     pub(crate) page: u64,
     /// Whether the page was written; one that was not reads as zeros.
     pub(crate) present: bool,
-    /// The chunk's version when it was looked up.
-    pub(crate) version: u64,
+    /// The page's version when it was looked up. Every write changes it, and
+    /// a page that was discarded is present again only after a write.
+    version: u64,
 }
 
 pub(crate) struct Fs {
@@ -79,9 +82,16 @@ pub(crate) struct Fs {
     free_chunks: u32,
     /// Where the search for a free chunk starts.
     hint: u32,
-    versions: u64,
+    /// The version of each page is the one at its number's hash. A page
+    /// shares it with others, but chance decides with which: a reader that
+    /// starts again tells nobody which pages are close to each other.
+    page_versions: Vec<u64>,
+    hasher: RandomState,
     /// Metadata pages that differ from the last snapshot taken.
     changed: BTreeSet<u64>,
+    /// Pages of files that were changed since then without a content, so
+    /// that nothing of them is in the next commit: see [`Self::count`].
+    counted: BTreeSet<(u32, u64)>,
 }
 
 fn not_found(name: &str) -> io::Error {
@@ -116,10 +126,12 @@ impl Fs {
             chunks: vec![Chunk::default(); shape.chunks as usize],
             free_chunks: shape.chunks,
             hint: 0,
-            versions: 0,
+            page_versions: vec![0; PAGE_VERSIONS],
+            hasher: RandomState::new(),
             // The first commit writes every table page: places that were
             // never written hold random bytes.
             changed: (0..shape.metadata_pages()).collect(),
+            counted: BTreeSet::new(),
         }
     }
 
@@ -157,9 +169,19 @@ impl Fs {
         self.changed.insert(u64::from(id) / INODES_PER_PAGE);
     }
 
+    fn version_of(&self, page: u64) -> usize {
+        self.hasher.hash_one(page) as usize % PAGE_VERSIONS
+    }
+
+    /// Whether each of these pages has a version of its own.
+    #[cfg(test)]
+    pub(crate) fn are_apart(&self, id: u32, pages: &[u64]) -> bool {
+        let places = pages.iter().filter_map(|page| self.place(id, *page));
+        let versions: BTreeSet<usize> = places.map(|place| self.version_of(place.page)).collect();
+        versions.len() == pages.len()
+    }
+
     fn chunk_changed(&mut self, chunk: u32) {
-        self.versions += 1;
-        self.chunks[chunk as usize].version = self.versions;
         self.changed
             .insert(u64::from(self.shape.inode_pages) + u64::from(chunk) / CHUNKS_PER_PAGE);
     }
@@ -367,10 +389,11 @@ impl Fs {
         let index = u32::try_from(page / CHUNK_PAGES).ok()?;
         let chunk = *self.inode(id).chunks.get(&index)?;
         let record = &self.chunks[chunk as usize];
+        let logical = self.logical(chunk, page % CHUNK_PAGES);
         Some(Place {
-            page: self.logical(chunk, page % CHUNK_PAGES),
+            page: logical,
             present: record.present & (1 << (page % CHUNK_PAGES)) != 0,
-            version: record.version,
+            version: self.page_versions[self.version_of(logical)],
         })
     }
 
@@ -408,10 +431,9 @@ impl Fs {
         if record.present & bit == 0 {
             record.present |= bit;
             self.chunk_changed(chunk);
-        } else {
-            self.versions += 1;
-            record.version = self.versions;
         }
+        let at = self.version_of(self.logical(chunk, page % CHUNK_PAGES));
+        self.page_versions[at] += 1;
         if self.inode(id).len < end {
             self.set_len(id, end);
         }
@@ -440,6 +462,9 @@ impl Fs {
     pub(crate) fn discard(&mut self, id: u32, from: u64, to: u64, freed: Freed) {
         if from >= to {
             return;
+        }
+        while let Some(page) = self.counted.range((id, from)..(id, to)).next().copied() {
+            self.counted.remove(&page);
         }
         let clamp = |index: u64| u32::try_from(index).unwrap_or(u32::MAX);
         let range = clamp(from / CHUNK_PAGES)..=clamp((to - 1) / CHUNK_PAGES);
@@ -478,8 +503,25 @@ impl Fs {
 
     // ---- stored form --------------------------------------------------
 
+    /// The disk was used for a change of page `page` of file `id`, which does
+    /// not exist, as if it did. Until the next commit or until the page is
+    /// discarded, that is not needed once more, or the second change would
+    /// show that there was nothing to change.
+    pub(crate) fn count(&mut self, id: u32, page: u64) {
+        // As many pages that exist would have been committed by now.
+        if self.counted.len() >= self.shape.write_buffer_pages as usize {
+            self.counted.clear();
+        }
+        self.counted.insert((id, page));
+    }
+
+    pub(crate) fn is_counted(&self, id: u32, page: u64) -> bool {
+        self.counted.contains(&(id, page))
+    }
+
     /// The metadata pages that changed since the last call.
     pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
+        self.counted.clear();
         std::mem::take(&mut self.changed)
     }
 
@@ -600,7 +642,6 @@ impl Fs {
                         owner,
                         index,
                         present,
-                        version: 0,
                     };
                     fs.free_chunks -= 1;
                 }

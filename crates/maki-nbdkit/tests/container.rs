@@ -16,7 +16,18 @@ const WRITE_OBLIVIOUS: &str = "[backing.container]\nlayout = \"write-oblivious\"
 const PACED: &str = "[backing.container]\nlayout = \"write-oblivious\"\nbatch_pages = 8\n\
                      write_interval_ms = 10\nbatches_per_interval = 4\nreads = \"resident\"\n\
                      write_buffer_bytes = \"1MiB\"";
-const LAYOUTS: [&str; 3] = [CONTAINER, WRITE_OBLIVIOUS, PACED];
+const OBLIVIOUS: &str = "[backing.container]\nlayout = \"oblivious\"\nbatch_pages = 8\n\
+                         write_buffer_bytes = \"1MiB\"";
+const OBLIVIOUS_PACED: &str = "[backing.container]\nlayout = \"oblivious\"\nbatch_pages = 8\n\
+                               write_interval_ms = 10\nbatches_per_interval = 4\n\
+                               write_buffer_bytes = \"1MiB\"";
+const LAYOUTS: [&str; 5] = [
+    CONTAINER,
+    WRITE_OBLIVIOUS,
+    PACED,
+    OBLIVIOUS,
+    OBLIVIOUS_PACED,
+];
 
 fn configuration(dir: &Path, container: &str) -> String {
     let key = dir.join("data.key");
@@ -93,9 +104,12 @@ fn refusal<T, E: std::fmt::Display>(result: Result<T, E>) -> String {
 
 #[tokio::test]
 async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
-    for (discard, container) in (0..6).map(|case| (case % 2 == 1, case / 2)) {
+    for (discard, container) in LAYOUTS
+        .map(|layout| [(false, layout), (true, layout)])
+        .concat()
+    {
         let dir = tempfile::tempdir().unwrap();
-        let raw = configuration(dir.path(), LAYOUTS[container]);
+        let raw = configuration(dir.path(), container);
         create(&raw, discard);
         let config = parse_and_validate(&raw).unwrap();
         let root = Path::new(&config.backing.root);
@@ -133,12 +147,18 @@ async fn a_contained_volume_survives_checkpoint_replay_and_discard() {
 /// one that is not used is written all the same.
 #[tokio::test]
 async fn a_pace_begins_and_ends_with_an_attach() {
+    for layouts in [[WRITE_OBLIVIOUS, PACED], [OBLIVIOUS, OBLIVIOUS_PACED]] {
+        begins_and_ends_with_an_attach(layouts).await;
+    }
+}
+
+async fn begins_and_ends_with_an_attach(layouts: [&str; 2]) {
     let dir = tempfile::tempdir().unwrap();
-    let [plain, paced] = [WRITE_OBLIVIOUS, PACED].map(|container| {
+    let [plain, paced] = layouts.map(|container| {
         let raw = configuration(dir.path(), container);
         parse_and_validate(&raw).unwrap()
     });
-    create(&configuration(dir.path(), WRITE_OBLIVIOUS), false);
+    create(&configuration(dir.path(), layouts[0]), false);
     let file = Path::new(&plain.backing.root).join("container");
     let mut expected = 0;
     for (attach, config) in [&plain, &paced, &plain, &paced].into_iter().enumerate() {
@@ -159,6 +179,8 @@ async fn a_pace_begins_and_ends_with_an_attach() {
         detach(engine).await;
         let after = fs::read(&file).unwrap();
         assert!(after == fs::read(&file).unwrap());
+        // Nothing was read since the checkpoint, so there is nothing that
+        // the oblivious layout moves at the end.
         assert_eq!(after == before, attach % 2 == 0, "attach {attach}");
     }
 }
@@ -168,7 +190,7 @@ async fn a_pace_begins_and_ends_with_an_attach() {
 #[tokio::test]
 async fn a_full_volume_and_its_journal_fit() {
     // The pace changes nothing here, and there are many syncs.
-    for container in &LAYOUTS[..2] {
+    for container in [CONTAINER, WRITE_OBLIVIOUS, OBLIVIOUS] {
         let dir = tempfile::tempdir().unwrap();
         let raw = configuration(dir.path(), container);
         create(&raw, true);
@@ -344,35 +366,31 @@ async fn a_configuration_that_does_not_match_the_container_is_refused() {
             len
         );
     }
-    // What only the other layout has.
-    let dir_oblivious = tempfile::tempdir().unwrap();
-    let oblivious = configuration(dir_oblivious.path(), WRITE_OBLIVIOUS);
-    create(&oblivious, false);
-    for (raw, to, words) in [
+    // Another layout, and what not every layout has.
+    let batches = |container: &str| container.replace("batch_pages = 8", "batch_pages = 16");
+    let is = |layout: &str| format!("backing.container.layout is {layout:?}");
+    let sixteen = "backing.container.batch_pages is 16, but the volume's container was created \
+                   with 8";
+    for (from, to, words) in [
+        (WRITE_OBLIVIOUS, CONTAINER.to_owned(), is("fixed")),
+        (OBLIVIOUS, CONTAINER.to_owned(), is("fixed")),
+        (CONTAINER, WRITE_OBLIVIOUS.to_owned(), is("write-oblivious")),
+        (OBLIVIOUS, WRITE_OBLIVIOUS.to_owned(), is("write-oblivious")),
+        (CONTAINER, OBLIVIOUS.to_owned(), is("oblivious")),
+        (WRITE_OBLIVIOUS, OBLIVIOUS.to_owned(), is("oblivious")),
         (
-            &oblivious,
-            CONTAINER,
-            "backing.container.layout is \"fixed\"",
-        ),
-        (
-            &raw,
             WRITE_OBLIVIOUS,
-            "backing.container.layout is \"write-oblivious\"",
+            batches(WRITE_OBLIVIOUS),
+            sixteen.to_owned(),
         ),
-        (
-            &oblivious,
-            &WRITE_OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 16"),
-            "backing.container.batch_pages is 16, but the volume's container was created with 8",
-        ),
+        (OBLIVIOUS, batches(OBLIVIOUS), sixteen.to_owned()),
     ] {
-        let from = if raw.contains(CONTAINER) {
-            CONTAINER
-        } else {
-            WRITE_OBLIVIOUS
-        };
-        let config = parse_and_validate(&raw.replace(from, to)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let created = configuration(dir.path(), from);
+        create(&created, false);
+        let config = parse_and_validate(&created.replace(from, &to)).unwrap();
         let error = refusal(attach_from_config(&config).await);
-        assert!(error.contains(words), "{to}: {error}");
+        assert!(error.contains(&words), "{to}: {error}");
     }
     // Another key.
     fs::remove_file(dir.path().join("data.key")).unwrap();
@@ -467,6 +485,16 @@ fn container_settings_are_checked_before_anything_is_created() {
             "batch_pages 9 must be one of [8, 16, 32, 64]",
         ),
         (
+            CONTAINER,
+            &OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 128"),
+            "batch_pages 128 must be one of [8, 16, 32, 64]",
+        ),
+        (
+            CONTAINER,
+            &format!("{OBLIVIOUS}\nreads = \"resident\""),
+            "layout \"oblivious\" hides reads without it",
+        ),
+        (
             "layout",
             "write_interval_ms = 100\nlayout",
             "write_interval_ms belongs to layout",
@@ -494,6 +522,13 @@ fn container_settings_are_checked_before_anything_is_created() {
         (
             CONTAINER,
             &PACED
+                .replace("_ms = 10", "_ms = 1000")
+                .replace("interval = 4", "interval = 1"),
+            "a full write buffer takes",
+        ),
+        (
+            CONTAINER,
+            &OBLIVIOUS_PACED
                 .replace("_ms = 10", "_ms = 1000")
                 .replace("interval = 4", "interval = 1"),
             "a full write buffer takes",

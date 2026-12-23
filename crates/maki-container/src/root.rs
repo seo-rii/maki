@@ -30,10 +30,12 @@ pub(crate) struct Root {
     /// The number of the last commit; 0 before the first.
     pub(crate) commit: u64,
     /// The random identity of that commit's group and its size: in pages, or
-    /// in batches in the write-oblivious layout.
+    /// in batches in the write-oblivious layout. In the oblivious one every
+    /// step has a root, so the number is the step's and its size 1.
     pub(crate) group: [u8; 16],
     pub(crate) group_size: u32,
-    /// The last batch of the write-oblivious layout; 0 in the fixed one.
+    /// The last batch of the write-oblivious layout, or the last step of the
+    /// oblivious one; 0 in the fixed one.
     pub(crate) written: u64,
 }
 
@@ -135,6 +137,9 @@ impl Root {
                 size <= Cycle::largest_commit(shape, u64::from(batch_pages))
                     && size <= self.written
                     && (size == 0) == (self.written == 0)
+            }
+            Layout::Oblivious { .. } => {
+                self.commit == self.written && size == u64::from(self.written != 0)
             }
         };
         let steps = shape.layout != Layout::Fixed;
@@ -411,6 +416,56 @@ mod tests {
         // Steps of a commit that has not ended count as commits.
         bytes[80..88].copy_from_slice(&9u64.to_le_bytes());
         assert!(Root::decode(&bytes).is_ok());
+    }
+
+    /// The same for the oblivious layout.
+    #[test]
+    fn the_stored_root_of_steps_is_frozen() {
+        let layout = Layout::Oblivious { batch_pages: 16 };
+        let root = Root {
+            shape: Shape::divide(layout, 20480, 64, 40).unwrap(),
+            written: root().commit,
+            group: *b"ABCDEFGH\0\0\0\0\0\0\0\0",
+            group_size: 1,
+            ..root()
+        };
+        let mut expected = Vec::new();
+        for (field, len) in [(1u64, 4), (3, 4)] {
+            expected.extend_from_slice(&field.to_le_bytes()[..len]);
+        }
+        expected.extend_from_slice(b"0123456789abcdef");
+        // 8323 logical pages and 67 of a commit belong to the 704 leaves of
+        // 11 trees, twelve to each: one more chunk needs another level.
+        for (field, len) in [(20480u64, 8), (64, 4), (2, 4), (1, 4), (130, 4)] {
+            expected.extend_from_slice(&field.to_le_bytes()[..len]);
+        }
+        expected.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+        expected.extend_from_slice(b"ABCDEFGH\0\0\0\0\0\0\0\0");
+        expected.extend_from_slice(&[1, 0, 0, 0, 16, 0, 0, 0]);
+        // Every step is a commit.
+        expected.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+        let encoded = root.encode();
+        assert_eq!(encoded[..expected.len()], expected);
+        assert!(encoded[expected.len()..].iter().all(|byte| *byte == 0));
+        assert_eq!(Root::decode(&encoded).unwrap(), root);
+        for (at, what) in [
+            (72, "steps of the commit"),
+            (76, "batch size"),
+            (80, "steps"),
+            (88, "unknown field"),
+        ] {
+            let mut bytes = encoded;
+            bytes[at] ^= 0x40;
+            assert!(Root::decode(&bytes).is_err(), "{what}");
+        }
+        let first = Root {
+            commit: 0,
+            written: 0,
+            group: [0; 16],
+            group_size: 0,
+            ..root
+        };
+        assert_eq!(Root::decode(&first.encode()).unwrap(), first);
     }
 
     #[test]

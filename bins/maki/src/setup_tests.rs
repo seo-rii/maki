@@ -320,6 +320,7 @@ fn a_container_is_set_up_on_request() {
     for (name, layout) in [
         ("fixed", ContainerLayout::Fixed),
         ("write-oblivious", ContainerLayout::WriteOblivious),
+        ("oblivious", ContainerLayout::Oblivious),
     ] {
         let text = volume_configuration("demo", "8GiB", "/srv/demo", Some(name)).unwrap();
         let config = maki_format::config::parse_config(&text).unwrap();
@@ -330,7 +331,8 @@ fn a_container_is_set_up_on_request() {
     let error = volume_configuration("demo", "8GiB", "/srv/demo", Some("scattered")).unwrap_err();
     assert_eq!(
         error,
-        "--container \"scattered\" is not a container layout; choose one of: fixed, write-oblivious"
+        "--container \"scattered\" is not a container layout; choose one of: fixed, \
+         write-oblivious, oblivious"
     );
 }
 

@@ -33,20 +33,30 @@ const CIPHERTEXT: usize = UNIT as usize + 8;
 /// how it is attached.
 struct Base {
     image: Vec<u8>,
-    paced: bool,
+    cover: Covered,
+}
+
+/// What the container does about observers.
+#[derive(Clone, Copy, PartialEq)]
+enum Covered {
+    Nothing,
+    /// A steady pace, which makes reads wait in the oblivious layout.
+    Paced,
+    /// A steady pace, and everything held in memory.
+    Resident,
 }
 
 /// A machine with a container on its disk.
 struct Machine {
     disk: CrashableBacking,
-    paced: bool,
+    cover: Covered,
 }
 
 impl Base {
     fn machine(&self) -> Machine {
         Machine {
             disk: common::machine(&self.image),
-            paced: self.paced,
+            cover: self.cover,
         }
     }
 }
@@ -77,7 +87,7 @@ impl Beat for Always {
     }
 }
 
-fn base(layout: Layout, paced: bool) -> Base {
+fn base(layout: Layout, cover: Covered) -> Base {
     let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
     let superblock = Superblock {
         generation: 0,
@@ -99,14 +109,14 @@ fn base(layout: Layout, paced: bool) -> Base {
     .unwrap();
     Base {
         image: image(&*disk),
-        paced,
+        cover,
     }
 }
 
 fn attach(machine: &Machine) -> Result<Volume, String> {
     let cover = Cover {
-        resident: machine.paced,
-        pace: machine.paced.then(|| Pace {
+        resident: machine.cover == Covered::Resident,
+        pace: (machine.cover != Covered::Nothing).then(|| Pace {
             batches: 2,
             beat: Arc::<Always>::default(),
             wrote: Arc::new(|| {}),
@@ -262,7 +272,7 @@ fn cut_workload(base: &Base, cut: usize, how: Option<u64>) {
 /// space of a slot and a new shard's files, needs none: a container keeps
 /// that order by itself.
 fn every_barrier_is_one_commit(layout: Layout) {
-    let machine = base(layout, false).machine();
+    let machine = base(layout, Covered::Nothing).machine();
     let syncs = Arc::new(AtomicUsize::new(0));
     let seen = syncs.clone();
     machine.set_fault_hook(Some(Arc::new(move |op| {
@@ -278,10 +288,18 @@ fn every_barrier_is_one_commit(layout: Layout) {
         syncs / 2
     };
     let mut volume = attach(&machine).unwrap();
+    // A commit of more than eight pages takes two steps, which are commits
+    // of their own to the disk. Another one comes before it if more than
+    // eight pages were read or changed since the last, and one comes after
+    // every sixteenth.
+    let more = |commits: usize| match layout {
+        Layout::Oblivious { .. } => commits + 1,
+        _ => 0,
+    };
     // What the last writer left is made whole, and the recovery is one
     // commit.
     let attached = syncs.swap(0, Ordering::Relaxed);
-    assert!(attached <= 4, "{attached} syncs to attach");
+    assert!(attached <= 4 + 4 * more(0), "{attached} syncs to attach");
     let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
     for (step, expected) in [
         (Step::Flush, 0),
@@ -301,7 +319,9 @@ fn every_barrier_is_one_commit(layout: Layout) {
     ] {
         let result = run(&mut volume, &mut model, step);
         assert!(result.ends_with("Ok(())"), "{result}");
-        assert_eq!(commits(), expected, "{step:?}");
+        let commits = commits();
+        let expected = expected..=expected + more(expected);
+        assert!(expected.contains(&commits), "{step:?}: {commits}");
     }
     drop(volume);
     end(&machine, Some(0));
@@ -313,7 +333,7 @@ fn every_barrier_is_one_commit(layout: Layout) {
 /// until it is done.
 fn a_checkpoint_commits_its_slots_while_the_volume_is_used(layout: Layout) {
     let _serial = failpoints::test_lock();
-    let machine = base(layout, false).machine();
+    let machine = base(layout, Covered::Nothing).machine();
     let mut volume = attach(&machine).unwrap();
     for unit in 0..UNITS {
         volume.write_ct(unit, &ciphertext(unit, 1), true).unwrap();
@@ -342,13 +362,19 @@ fn a_checkpoint_commits_its_slots_while_the_volume_is_used(layout: Layout) {
     );
     volume.checkpoint().unwrap();
     assert_eq!(before.load(Ordering::Relaxed), 2, "the slots' commit");
-    assert_eq!(written.load(Ordering::Relaxed), 4);
+    // The pages that the second one changes have a step of their own.
+    let second = match layout {
+        Layout::Oblivious { .. } => 2..=4,
+        _ => 2..=2,
+    };
+    let after = written.load(Ordering::Relaxed) - 2;
+    assert!(second.contains(&after), "{after} syncs");
 }
 
 /// An attach and a checkpoint are reported only once their last commit
 /// succeeded.
 fn an_attach_or_a_checkpoint_whose_commit_fails_says_so(layout: Layout) {
-    let machine = base(layout, false).machine();
+    let machine = base(layout, Covered::Nothing).machine();
     let container = ContainerBacking::open(&process(&machine), &KEYS).unwrap();
     let options = VolumeOptions {
         journal_segment_size: 4096,
@@ -385,9 +411,14 @@ fn an_attach_or_a_checkpoint_whose_commit_fails_says_so(layout: Layout) {
 /// acknowledges then holds, although no sync but a barrier's last one says
 /// whether a commit succeeded.
 fn a_volume_used_on_after_a_failed_disk_operation_keeps_what_it_acknowledged(layout: Layout) {
-    let base = base(layout, false);
+    let base = base(layout, Covered::Nothing);
     let failures = AtomicUsize::new(0);
-    for failed in 0..operations(&base) {
+    let every = match layout {
+        // Each of them again and again.
+        Layout::Oblivious { .. } => 5,
+        _ => 1,
+    };
+    for failed in (0..operations(&base)).step_by(every) {
         let machine = base.machine();
         let mut volume = attach(&machine).unwrap();
         let mut model = ReferenceBlockModel::new(CIPHERTEXT, UNITS);
@@ -407,18 +438,25 @@ fn a_volume_used_on_after_a_failed_disk_operation_keeps_what_it_acknowledged(lay
     assert!(failures.into_inner() > 0, "nothing noticed any failure");
 }
 
-fn sweep_cuts(base: Base, turns: usize) {
+/// Every operation in each of three ways, or some of them in one.
+fn sweep_cuts(base: Base, all: bool) {
     let count = operations(&base);
-    // Measured: 127 operations, and 57 in the write-oblivious layout. With
-    // a pace come those of the beats that nobody waited for.
+    // Measured: 127 writes and syncs, 57 in the write-oblivious layout and
+    // 234 in the oblivious one, whose steps write to every depth of its
+    // trees. With a pace come those of the beats that nobody waited for.
     assert!(count > 40, "{count} operations");
+    let (turns, every) = match all {
+        true => (3, 1),
+        // The more operations, the longer takes each run of them.
+        false => (1, count.div_ceil(if count < 500 { 150 } else { 40 })),
+    };
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let base = &base;
             scope.spawn(move || {
-                for cut in (thread..=count).step_by(4) {
+                for cut in (thread * every..=count).step_by(4 * every) {
                     for turn in 0..turns {
-                        let turn = turn + cut;
+                        let turn = turn + cut / every;
                         let how = [None, Some(0), Some(cut as u64 + 1)][turn % 3];
                         cut_workload(base, cut, how);
                     }
@@ -429,35 +467,42 @@ fn sweep_cuts(base: Base, turns: usize) {
 }
 
 fn a_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged(layout: Layout) {
-    sweep_cuts(base(layout, false), 1);
+    sweep_cuts(base(layout, Covered::Nothing), false);
 }
 
 fn container_volume_power_loss_gate_full(layout: Layout) {
-    sweep_cuts(base(layout, false), 3);
+    sweep_cuts(base(layout, Covered::Nothing), true);
 }
 
 fn power_loss_and_restart_cycles_in_one_container_keep_what_was_acknowledged(layout: Layout) {
-    all_cycles(base(layout, false));
+    all_cycles(base(layout, Covered::Nothing));
 }
 
-const PACED: Layout = Layout::WriteOblivious { batch_pages: 8 };
-
 /// The same where one thread commits at every beat and everything is held in
-/// memory. Which operation a cut meets differs from run to run.
+/// memory, or reads wait for the beat. Which operation a cut meets differs
+/// from run to run.
+fn paced() -> [Base; 2] {
+    let batch_pages = 8;
+    [
+        base(Layout::WriteOblivious { batch_pages }, Covered::Resident),
+        base(Layout::Oblivious { batch_pages }, Covered::Paced),
+    ]
+}
+
 #[test]
 fn a_paced_volume_cut_before_its_disk_operations_keeps_what_it_acknowledged() {
-    sweep_cuts(base(PACED, true), 1);
+    paced().into_iter().for_each(|base| sweep_cuts(base, false));
 }
 
 #[test]
 #[ignore = "release gate: every cut of a volume workload in a paced container, in every way"]
 fn paced_container_volume_power_loss_gate_full() {
-    sweep_cuts(base(PACED, true), 3);
+    paced().into_iter().for_each(|base| sweep_cuts(base, true));
 }
 
 #[test]
 fn power_loss_and_restart_cycles_of_a_paced_volume_keep_what_was_acknowledged() {
-    all_cycles(base(PACED, true));
+    paced().into_iter().for_each(all_cycles);
 }
 
 fn all_cycles(base: Base) {

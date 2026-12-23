@@ -487,6 +487,7 @@ fn acknowledged_fua_survives_repeated_sigkill_restart() {
 #[test]
 fn a_container_keeps_acknowledged_writes_across_repeated_sigkill_restart() {
     let paced = "write_interval_ms = 10\nbatches_per_interval = 2\nreads = \"resident\"\n";
+    let steps = "write_interval_ms = 20\n";
     for (barrier, layout, more) in [
         ("flush", "fixed", ""),
         ("fua", "fixed", ""),
@@ -494,6 +495,10 @@ fn a_container_keeps_acknowledged_writes_across_repeated_sigkill_restart() {
         ("fua", "write-oblivious", ""),
         ("flush", "write-oblivious", paced),
         ("fua", "write-oblivious", paced),
+        ("flush", "oblivious", ""),
+        ("fua", "oblivious", ""),
+        ("flush", "oblivious", steps),
+        ("fua", "oblivious", steps),
     ] {
         let size = std::cell::Cell::new(None);
         let fixture = || Fixture::contained(layout, more);

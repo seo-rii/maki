@@ -254,7 +254,8 @@ key accessible. Direct directory checks cannot open sealed metadata or a
 [container](access-pattern-protection.md). A container is checked and
 inspected [only while it is detached](access-pattern-protection.md#create-a-volume-in-a-container).
 One written [at a steady pace](access-pattern-protection.md#write-at-a-steady-pace)
-writes without anybody using it, answers each FLUSH after a few intervals, and
+writes without anybody using it (one with `layout = "oblivious"` reads, too),
+answers each FLUSH after a few intervals, and
 logs `the container's writes missed their beat` when the interval is too short
 for the machine.
 

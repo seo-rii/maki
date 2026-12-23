@@ -62,11 +62,11 @@ fn need(config: &VolumeConfig) -> Result<Need, ConfigError> {
 }
 
 fn layout(section: &ContainerSection) -> Layout {
+    let batch_pages = section.batch_pages();
     match section.layout {
         ContainerLayout::Fixed => Layout::Fixed,
-        ContainerLayout::WriteOblivious => Layout::WriteOblivious {
-            batch_pages: section.batch_pages(),
-        },
+        ContainerLayout::WriteOblivious => Layout::WriteOblivious { batch_pages },
+        ContainerLayout::Oblivious => Layout::Oblivious { batch_pages },
     }
 }
 
@@ -157,24 +157,15 @@ fn check_configured(
              with {stored}; it is fixed at creation"
         )))
     };
-    if let (
-        Layout::WriteOblivious {
-            batch_pages: configured,
-        },
-        Layout::WriteOblivious {
-            batch_pages: stored,
-        },
-    ) = (layout(section), shape.layout)
-    {
-        if configured != stored {
-            return refuse("batch_pages", configured.to_string(), stored.to_string());
+    let (configured, stored) = (section.layout.as_str(), layout_name(shape.layout));
+    if configured != stored {
+        return refuse("layout", format!("{configured:?}"), format!("{stored:?}"));
+    }
+    if let Some(stored) = shape.layout.batch_pages() {
+        if section.batch_pages() != stored {
+            let configured = section.batch_pages().to_string();
+            return refuse("batch_pages", configured, stored.to_string());
         }
-    } else if layout(section) != shape.layout {
-        return refuse(
-            "layout",
-            format!("{:?}", section.layout.as_str()),
-            format!("{:?}", layout_name(shape.layout)),
-        );
     }
     if let Some(size) = section.size.filter(|size| size.0 != shape.total_bytes()) {
         return refuse("size", size.0.to_string(), shape.total_bytes().to_string());
@@ -211,6 +202,7 @@ pub(crate) fn layout_name(layout: Layout) -> &'static str {
     match layout {
         Layout::Fixed => ContainerLayout::Fixed.as_str(),
         Layout::WriteOblivious { .. } => ContainerLayout::WriteOblivious.as_str(),
+        Layout::Oblivious { .. } => ContainerLayout::Oblivious.as_str(),
     }
 }
 
@@ -271,6 +263,7 @@ pub(crate) fn open(
         tracing::info!(
             interval_ms = interval,
             bytes_a_second = shape.beat_bytes(batches) * 1000 / interval,
+            bytes_read_a_second = shape.beat_read_bytes(batches) * 1000 / interval,
             "the container is written at a steady pace, used or not"
         );
     }
