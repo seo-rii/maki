@@ -198,6 +198,54 @@ fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space(layout: La
 }
 
 #[test]
+fn a_failed_reservation_leaves_the_space_available_after_reopen() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let before = container.free_bytes().unwrap().unwrap();
+    let file = container.open("empty", true).unwrap();
+    let error = file.allocate_range(0, before + CHUNK_BYTES).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(file.len().unwrap(), 0);
+    file.sync_data().unwrap();
+    drop((file, container));
+
+    let container = open(&disk).unwrap();
+    assert_eq!(container.open("empty", false).unwrap().len().unwrap(), 0);
+    assert_eq!(container.free_bytes().unwrap(), Some(before));
+    container
+        .open("another", true)
+        .unwrap()
+        .write_at(0, &[9])
+        .unwrap();
+}
+
+#[test]
+fn a_reservation_checks_both_ends_and_counts_existing_chunks() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("sparse", true).unwrap();
+    let capacity = container.free_bytes().unwrap().unwrap();
+    file.write_at(CHUNK_BYTES, &[7]).unwrap();
+    let remaining = Some(capacity - CHUNK_BYTES);
+    let last = u64::from(u32::MAX) * CHUNK_BYTES;
+    let error = file.allocate_range(last, CHUNK_BYTES + 1).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(container.free_bytes().unwrap(), remaining);
+    assert_eq!(file.len().unwrap(), CHUNK_BYTES + 1);
+    file.allocate_range(last, 0).unwrap();
+    let error = file.allocate_range(1, capacity).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(container.free_bytes().unwrap(), remaining);
+    file.allocate_range(1, capacity - 1).unwrap();
+    assert_eq!(container.free_bytes().unwrap(), Some(0));
+    let mut byte = [0];
+    file.read_at(CHUNK_BYTES, &mut byte).unwrap();
+    assert_eq!(byte, [7]);
+}
+
+#[test]
 fn a_synced_parent_survives_a_failed_create_dir_all() {
     let disk = memory();
     create(Layout::Fixed, &disk, 8);
