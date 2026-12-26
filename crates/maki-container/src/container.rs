@@ -633,20 +633,10 @@ impl Shared {
         if len == 0 {
             return Ok(());
         }
-        let chunk = crate::plan::CHUNK_PAGES;
         let mut state = self.state.lock();
-        state.change(|fs, _| {
-            let last = page_of(end - 1).0;
-            let mut page = page_of(offset).0 / chunk * chunk;
-            while page <= last {
-                fs.reserve(id, page)?;
-                page += chunk;
-            }
-            if fs.len(id) < end {
-                fs.set_len(id, end);
-            }
-            Ok(())
-        })
+        state.fs.reserve_range(id, offset, end)?;
+        state.changes += 1;
+        Ok(())
     }
 
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
