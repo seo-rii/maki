@@ -3,6 +3,7 @@ the tool: its settings, its look at files and copies, its reading of strace
 and its load generator."""
 import argparse
 import contextlib
+import errno
 import itertools
 import json
 import os
@@ -84,6 +85,18 @@ class CopyTests(unittest.TestCase):
         seen = observation.look(self.root)
         self.assertGreater(seen["bits_per_byte"], 7.9999)
         self.assertEqual((seen["bytes_in_holes"], seen["zero_pages"]), (0, 0))
+
+    def test_review_seek_data_propagates_io_failures(self):
+        path = self.root / "container"
+        path.write_bytes(bytes(2 * PAGE))
+        replies = [PAGE, OSError(errno.EIO, "failed to find the next data")]
+        with mock.patch.object(observation.os, "lseek", side_effect=replies):
+            with self.assertRaises(OSError) as error:
+                observation.bytes_in_holes(path)
+        self.assertEqual(error.exception.errno, errno.EIO)
+        replies = [PAGE, OSError(errno.ENXIO, "no more data")]
+        with mock.patch.object(observation.os, "lseek", side_effect=replies):
+            self.assertEqual(observation.bytes_in_holes(path), PAGE)
 
     def test_a_single_page_that_is_not_random_stands_out(self):
         """In 160 MiB, one page of anything does not change the mean."""
@@ -234,6 +247,37 @@ class TraceTests(unittest.TestCase):
                 seen = observation.describe(trace, 100, 0.15, 0.65)
                 self.assertEqual(seen["missed"], missed)
 
+    def test_review_delayed_beats_at_the_measurement_boundaries(self):
+        cases = [
+            ([0, 100, 200, 300, 400, 500, 660, 700, 800, 900], 0.15, 0.59, 0),
+            ([0, 100, 260, 300, 400, 600, 700, 800, 900], 0.27, 0.65, 1),
+        ]
+        for starts, begin, end, missed in cases:
+            with self.subTest(starts=starts):
+                trace = self.trace(t / 1000 for t in starts)
+                self.assertEqual(observation.describe(trace, 100, begin, end)["missed"], missed)
+
+    def test_only_gaps_inside_the_brackets_contribute_to_misses(self):
+        # Two successive late starts after the window, then a gap outside.
+        # Neither the delay nor the gap is a missed beat in the window.
+        starts = [0, 100, 200, 300, 400, 500, 660, 740, 800, 1000, 1100]
+        epoch = 1700000000.0123
+        for skip, missed in ((None, 0), (300, 1)):
+            with self.subTest(skip=skip):
+                trace = self.trace(epoch + t / 1000 for t in starts if t != skip)
+                seen = observation.describe(trace, 100, epoch + 0.15, epoch + 0.59)
+                self.assertEqual(seen["missed"], missed)
+                self.assertEqual(seen["ms_between_beats"]["min"], 100)
+                self.assertEqual(seen["ms_between_beats"]["max"], 200 if skip else 160)
+
+    def test_review_a_beat_ends_when_the_last_parallel_read_finishes(self):
+        trace = self.trace(k / 10 for k in range(8))
+        # One read runs from 5 to 25 ms and another from 6 to 6.5 ms.
+        trace = [(at, kind, size, i, 0.020 if i == 5 else took)
+                 for at, kind, size, i, took in trace]
+        seen = observation.describe(trace, 100, 0.25, 0.55)
+        self.assertEqual(seen["ms_of_a_beat"]["median"], 25.0)
+
     def test_review_different_transfer_sizes_are_distinct(self):
         observed = {}
         for kind, size in zip(observation.KINDS, (4096, 4097, 8191), strict=True):
@@ -302,8 +346,9 @@ class LoadTests(unittest.TestCase):
         for depth in (1, 16):
             for seconds, all_of_it in ((200, False), (10**6, True)):
                 client, now = Client(), iter(range(10**7))
+                one = observation.Load("random read", 4096, depth)
                 latencies = observation.load(
-                    client, observation.Load("random read", 4096, depth), 1 << 20,
+                    client, one, observation.places(one, 1 << 20),
                     [bytearray(4096) for _ in range(depth)], seconds,
                     clock=lambda now=now: next(now))
                 self.assertEqual(len(client.buffers), depth)
@@ -715,6 +760,20 @@ class MeasureTests(unittest.TestCase):
         return observation.arguments([what, "--work", str(self.root), "--traces", str(self.root),
                                       "--case", "fixed", *more])
 
+    def test_review_a_nonempty_trace_requires_client_requests(self):
+        # Time elapses between the start of each workload and its first request.
+        clock = itertools.count(100.0, 0.3)
+        trace = TraceTests().trace(k / 10 for k in range(980, 1050))
+        args = self.arguments("trace", "--seconds", "0.25")
+        with mock.patch.object(observation, "calls", return_value=trace), \
+                mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation.time, "sleep"), \
+                mock.patch.object(observation.time, "time", side_effect=clock), \
+                mock.patch("builtins.open", mock.mock_open()):
+            for turn, kind in ((2, "random write"), (4, "random read")):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f"no requests for {kind}"):
+                    observation.observe_trace(args, "write-oblivious:write_interval_ms=100", turn)
+
     def test_a_duration_shorter_than_a_clock_tick_yields_no_measurement(self):
         with mock.patch.object(observation.os, "sync"), \
                 mock.patch.object(observation.time, "sleep"), \
@@ -725,10 +784,41 @@ class MeasureTests(unittest.TestCase):
                 observation.observe_trace(self.arguments("trace", "--seconds", "1e-50"),
                                           "write-oblivious:write_interval_ms=100", 0)
 
+    def test_review_preparing_a_random_order_does_not_slow_the_measured_io(self):
+        clock = [0.0]
+        load, sample = observation.load, observation.random.Random.sample
+
+        def prepare(*args, **kwargs):
+            clock[0] += 0.5
+            return sample(*args, **kwargs)
+
+        def finish(requests):
+            clock[0] += 0.25
+            return requests
+
+        def workload(client, one, where, buffers, seconds):
+            client.submit = lambda *_: 1
+            client.finished = finish
+            return load(client, one, where, buffers, seconds, lambda: clock[0])
+
+        loads = (observation.Load("random read", PAGE, 1),
+                 observation.Load("sequential read", PAGE, 1))
+        with mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation, "LOADS", loads), \
+                mock.patch.object(observation.random.Random, "sample", prepare), \
+                mock.patch.object(observation.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(observation, "load", workload):
+            report = observation.measure_speed(self.arguments("speed", "--seconds", "1"),
+                                               "fixed", 0)
+        for kind in ("sequential", "random"):
+            seen = report[f"4 KiB {kind} read, 1 at a time"]
+            self.assertEqual(seen["p50_ms"], 250.0)
+            self.assertEqual(seen["per_second"], 4.0)
+
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
         clock = [0.0]
 
-        def load(client, one, volume_bytes, buffers, seconds):
+        def load(client, one, where, buffers, seconds):
             clock[0] += 20
             self.assertEqual(len(buffers), one.depth)
             FakeVolume.log.append(one.name)
@@ -818,6 +908,15 @@ class MeasureTests(unittest.TestCase):
                 mock.patch.object(observation.time, "sleep", slept.append):
             seen = observation.observe_copies(self.arguments("copies", *more), case, 0)
         return seen, slept
+
+    def test_review_copies_can_use_two_steps_per_beat(self):
+        case = ("oblivious:batch_pages=16,write_interval_ms=100,"
+                "batches_per_interval=2,write_buffer_bytes=1MiB")
+        contents = itertools.count()
+        seen, slept = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                                  "--requests", "1", case=case)
+        self.assertEqual(len(seen["changed_by"]), 6)
+        self.assertEqual([round(s) for s in slept], [50] * 6)
 
     def test_copies_are_compared_with_the_one_before(self):
         contents = iter(range(100))

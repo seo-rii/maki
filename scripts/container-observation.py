@@ -28,6 +28,7 @@ The host needs nbdkit and libnbd's Python binding (python3-libnbd).
 import argparse
 import collections
 import contextlib
+import errno
 import itertools
 import json
 import math
@@ -84,7 +85,7 @@ def unpaced(case):
 
 
 def interval_ms(case):
-    """How far apart its beats are."""
+    """How far apart the beats distinguished in a trace are."""
     layout, pairs = parts(case)
     pace = dict(pairs)
     if "write_interval_ms" not in pace:
@@ -300,7 +301,9 @@ def bytes_in_holes(path):
                 break
             try:
                 at = os.lseek(file.fileno(), hole, os.SEEK_DATA)
-            except OSError:
+            except OSError as error:
+                if error.errno != errno.ENXIO:
+                    raise
                 at = end
             total += at - hole
     return total
@@ -391,8 +394,8 @@ def reads(handle, requests):
 
 def observe_copies(args, case, _turn):
     result = {"case": case, "requests": args.requests}
-    paced = "write_interval_ms" in dict(parts(case)[1])
-    least = BEATS_ATTACHED * interval_ms(case) / 1000 if paced else 0
+    interval = dict(parts(case)[1]).get("write_interval_ms")
+    least = BEATS_ATTACHED * int(interval) / 1000 if interval is not None else 0
     with Volume(args.binaries, args.work, SMALL, case) as volume:
         result["empty"] = look(volume.root)
         volume.fill()
@@ -406,7 +409,7 @@ def observe_copies(args, case, _turn):
                 began = time.monotonic()
                 work(client.handle, args.requests)
                 worked = time.monotonic() - began
-                if paced and worked > least:
+                if interval is not None and worked > least:
                     raise ValueError(f"{work.__name__} took longer than {BEATS_ATTACHED} beats: "
                                      "ask for fewer --requests")
                 time.sleep(max(0, least - worked))
@@ -519,10 +522,20 @@ def describe(trace, interval, began, end):
         raise ValueError("the trace does not have beats all of the time")
     starts = [beat[0][0] for beat in (earlier[-1], *inside, later[0])]
     gaps = [(b - a) * 1e3 for a, b in itertools.pairwise(starts)]
-    # A late beat lengthens one gap and shortens the next. Round once
-    # over the span between the two beats bracketing the measurement.
-    expected = round((starts[-1] - starts[0]) * 1e3 / interval)
-    lengths = [(beat[-1][0] + beat[-1][4] - beat[0][0]) * 1e3 for beat in inside]
+
+    def due(beats):
+        # The first beat was due at least i intervals before the ith
+        # one started. Take the tightest bound as the pace catches up.
+        # A skipped beat can only make later bounds looser.
+        return min(beat[0][0] - i * interval / 1000 for i, beat in enumerate(beats))
+
+    # A late start can lengthen one gap and shorten the next, including
+    # just outside the window. Round once across the two bounding beats.
+    before, after = due(found[len(earlier) - 1:]), due(later)
+    expected = round((after - before) * 1e3 / interval)
+    # Parallel reads can finish in a different order from their starts.
+    lengths = [(max(call[0] + call[4] for call in beat) - beat[0][0]) * 1e3
+               for beat in inside]
 
     def spread_of(values):
         return {"min": round(min(values), 2), "median": round(statistics.median(values), 2),
@@ -562,6 +575,8 @@ def observe_trace(args, case, turn):
                                 client.handle.flush()
                         number += 1
                     end, after = time.time(), disk_traffic(args.work)
+                    if kind != "idle" and not number:
+                        raise ValueError(f"no requests for {kind}, increase --seconds")
                     time.sleep(2 * margin)
                 with open(log) as lines:
                     trace = calls(lines, path, began - margin, end + margin)
@@ -597,12 +612,12 @@ def places(load, volume_bytes, seed=1):
     return (block * load.size for block in blocks)
 
 
-def load(client, load, volume_bytes, buffers, seconds, clock=time.monotonic):
+def load(client, load, where, buffers, seconds, clock=time.monotonic):
     """Keep `load.depth` requests waiting until the time or the volume is at
     its end. Each buffer is used again: libnbd's Python binding never frees one
     that it was given, and memory lost to that is missing in the page cache of
     what is measured."""
-    where, waiting, latencies = places(load, volume_bytes), {}, []
+    waiting, latencies = {}, []
     free, end = list(buffers), clock() + seconds
     while True:
         while free and (now := clock()) < end and (place := next(where, None)) is not None:
@@ -653,10 +668,11 @@ def measure_speed(args, case, _turn):
             times = {}
             with volume.attached(times) as client:
                 volume.forget()
-                attached = disk_traffic(args.work)
+                where = places(one, client.bytes)
                 buffers = [client.buffer(one.size) for _ in range(one.depth)]
+                attached = disk_traffic(args.work)
                 began = time.monotonic()
-                latencies = load(client, one, client.bytes, buffers, args.seconds)
+                latencies = load(client, one, where, buffers, args.seconds)
                 took = time.monotonic() - began
                 read = disk_traffic(args.work)[0] - attached[0]
             if not latencies or took <= 0:
