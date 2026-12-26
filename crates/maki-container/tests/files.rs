@@ -304,6 +304,39 @@ fn review_a_whole_chunk_punch_reclaims_a_short_last_chunk() {
 }
 
 #[test]
+fn review_a_partial_page_repair_keeps_new_file_bytes_zero() {
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
+
+    let watched = Arc::new(InterceptBacking::new(MemBacking::new()));
+    let disk: Arc<dyn Backing> = watched.clone();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("short", true).unwrap();
+    file.write_at(0, &[1; 8]).unwrap();
+    file.sync_data().unwrap();
+    // A second commit settles the page, so the update must read it.
+    container.open("another", true).unwrap();
+    container.sync_dir("").unwrap();
+    watched.set_file_hook(Some(Arc::new(|op| match op {
+        FileOp::ReadAt { .. } => Err(io::ErrorKind::InvalidData.into()),
+        _ => Ok(()),
+    })));
+    file.write_at(12, &[42]).unwrap();
+    watched.set_file_hook(None);
+    file.set_len(16).unwrap();
+    file.sync_data().unwrap();
+    drop((file, container));
+
+    let container = open(&disk).unwrap();
+    let file = container.open("short", false).unwrap();
+    let mut bytes = [0; 16];
+    file.read_at(0, &mut bytes).unwrap();
+    // Keep the damage marker in the old content only.
+    assert_ne!(&bytes[..8], &[0; 8]);
+    assert_eq!(&bytes[8..], &[0, 0, 0, 0, 42, 0, 0, 0]);
+}
+
+#[test]
 fn a_sparse_tail_past_the_last_chunk_does_not_discard_that_chunk() {
     let disk = memory();
     create(Layout::Fixed, &disk, 8);
