@@ -40,10 +40,10 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(observation.unpaced("sealed"), "sealed")
 
     def test_review_seconds_are_positive_and_finite(self):
-        for seconds in ("0", "-1", "nan", "inf"):
-            with self.subTest(seconds), self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+        for what, seconds in itertools.product(("speed", "trace"), ("0", "-1", "nan", "inf")):
+            with self.subTest((what, seconds)), self.assertRaises(SystemExit), mock.patch("sys.stderr"):
                 observation.arguments(
-                    ["speed", "--work", "/w", "--case", "fixed", "--seconds", seconds])
+                    [what, "--work", "/w", "--case", "fixed", "--seconds", seconds])
 
     def test_the_whole_configuration_is_valid_toml(self):
         text = observation.configuration(
@@ -700,6 +700,16 @@ class MeasureTests(unittest.TestCase):
     def arguments(self, what, *more):
         return observation.arguments([what, "--work", str(self.root), "--traces", str(self.root),
                                       "--case", "fixed", *more])
+
+    def test_a_duration_shorter_than_a_clock_tick_yields_no_measurement(self):
+        with mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation.time, "sleep"), \
+                mock.patch.object(observation.time, "time", return_value=100.0):
+            with self.assertRaises(ValueError):
+                observation.measure_speed(self.arguments("speed", "--seconds", "1e-50"), "fixed", 0)
+            with mock.patch("builtins.open", mock.mock_open()), self.assertRaises(ValueError):
+                observation.observe_trace(self.arguments("trace", "--seconds", "1e-50"),
+                                          "write-oblivious:write_interval_ms=100", 0)
 
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
         clock = [0.0]

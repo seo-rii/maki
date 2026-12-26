@@ -554,9 +554,9 @@ def observe_trace(args, case, turn):
             finally:
                 if not args.keep_traces:
                     log.unlink(missing_ok=True)
+            seen = describe(trace, interval, began, end)
             read, written = ((b - a) / (end - began) / 2**20
                              for a, b in zip(before, after, strict=True))
-            seen = describe(trace, interval, began, end)
             traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
             if written > 1.2 * traced + 0.5:
                 raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
@@ -645,6 +645,8 @@ def measure_speed(args, case, _turn):
                 latencies = load(client, one, client.bytes, buffers, args.seconds)
                 took = time.monotonic() - began
                 read = disk_traffic(args.work)[0] - attached[0]
+            if not latencies or took <= 0:
+                raise ValueError(f"no timing samples for {one.name}, increase --seconds")
             os.sync()
             written = disk_traffic(args.work)[1] - attached[1]
             moved = len(latencies) * one.size
@@ -680,6 +682,8 @@ def arguments(argv=None):
                         help="where strace writes; not on the disk to measure, if possible")
     parser.add_argument("--keep-traces", action="store_true")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.seconds) or args.seconds <= 0:
+        parser.error("--seconds must be finite and positive")
     if args.rounds < 1 or args.requests < 1:
         parser.error("at least one")
     args.binaries, args.work = args.binaries.resolve(), args.work.resolve()
