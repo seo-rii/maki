@@ -624,3 +624,47 @@ fn a_directory_claimed_while_the_container_gets_its_keys_is_refused() {
         drop(disk.try_lock(LOCK).unwrap());
     }
 }
+
+#[test]
+fn review_reject_an_off_class_size_before_creating_a_container() {
+    let disk = memory();
+    let mut shape = common::shape(Layout::Fixed, 8);
+    shape.total_pages += 1;
+    let bytes = shape.total_bytes();
+    assert_ne!(maki_container::size_class(bytes), bytes);
+    let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
+    if result.is_ok() {
+        let reopened = open(&disk).unwrap();
+        assert_eq!(reopened.shape().total_bytes(), bytes);
+    }
+    assert!(
+        matches!(result, Err(maki_container::CreateError::Container(error))
+        if error.kind() == io::ErrorKind::InvalidInput),
+        "created and reopened {bytes} bytes"
+    );
+    assert!(disk.list("").unwrap().is_empty());
+}
+
+#[test]
+fn review_creating_with_a_smaller_buffer_obeys_the_planners_minimum() {
+    use maki_container::{Need, Shape};
+    let disk = memory();
+    let mut shape = common::shape(Layout::Fixed, 8);
+    let short = common::BUFFER - DATA as u64;
+    let need = Need {
+        files: 30,
+        chunks: 8,
+    };
+    let error = Shape::for_need(Layout::Fixed, need, short, None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    shape.write_buffer_pages -= 1;
+    let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
+    if result.is_ok() {
+        assert_eq!(open(&disk).unwrap().shape().write_buffer_pages, 63);
+    }
+    assert!(
+        matches!(result, Err(maki_container::CreateError::Container(error))
+        if error.kind() == io::ErrorKind::InvalidInput),
+        "created and reopened a 63-page buffer"
+    );
+}
