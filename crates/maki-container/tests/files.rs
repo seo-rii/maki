@@ -283,6 +283,27 @@ fn review_an_unaddressable_write_does_not_replace_its_prefix() {
 }
 
 #[test]
+fn review_a_whole_chunk_punch_reclaims_a_short_last_chunk() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("short", true).unwrap();
+    file.write_at(CHUNK_BYTES - 1, &[42, 7]).unwrap();
+    let before = container.free_bytes().unwrap().unwrap();
+    file.punch_hole(CHUNK_BYTES, CHUNK_BYTES).unwrap();
+    file.sync_data().unwrap();
+    drop((file, container));
+
+    let container = open(&disk).unwrap();
+    let file = container.open("short", false).unwrap();
+    assert_eq!(file.len().unwrap(), CHUNK_BYTES + 1);
+    let mut bytes = [0; 2];
+    file.read_at(CHUNK_BYTES - 1, &mut bytes).unwrap();
+    assert_eq!(bytes, [42, 0]);
+    assert_eq!(container.free_bytes().unwrap(), Some(before + CHUNK_BYTES));
+}
+
+#[test]
 fn a_sparse_tail_past_the_last_chunk_does_not_discard_that_chunk() {
     let disk = memory();
     create(Layout::Fixed, &disk, 8);
