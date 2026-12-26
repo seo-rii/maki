@@ -889,14 +889,7 @@ impl ContainerBacking {
         id: [u8; 16],
         content: impl FnOnce(Arc<dyn Backing>) -> Result<T, E>,
     ) -> Result<T, CreateError<E>> {
-        shape.layout.check_batch_size()?;
-        if !shape.matches_layout() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the container layout does not match the planned shape",
-            )
-            .into());
-        }
+        shape.check_for_creation()?;
         if id == [0; 16] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
