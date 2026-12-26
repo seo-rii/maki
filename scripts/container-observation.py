@@ -604,12 +604,12 @@ def places(load, volume_bytes, seed=1):
     return (block * load.size for block in blocks)
 
 
-def load(client, load, volume_bytes, buffers, seconds, clock=time.monotonic):
+def load(client, load, where, buffers, seconds, clock=time.monotonic):
     """Keep `load.depth` requests waiting until the time or the volume is at
     its end. Each buffer is used again: libnbd's Python binding never frees one
     that it was given, and memory lost to that is missing in the page cache of
     what is measured."""
-    where, waiting, latencies = places(load, volume_bytes), {}, []
+    waiting, latencies = {}, []
     free, end = list(buffers), clock() + seconds
     while True:
         while free and (now := clock()) < end and (place := next(where, None)) is not None:
@@ -660,10 +660,11 @@ def measure_speed(args, case, _turn):
             times = {}
             with volume.attached(times) as client:
                 volume.forget()
-                attached = disk_traffic(args.work)
+                where = places(one, client.bytes)
                 buffers = [client.buffer(one.size) for _ in range(one.depth)]
+                attached = disk_traffic(args.work)
                 began = time.monotonic()
-                latencies = load(client, one, client.bytes, buffers, args.seconds)
+                latencies = load(client, one, where, buffers, args.seconds)
                 took = time.monotonic() - began
                 read = disk_traffic(args.work)[0] - attached[0]
             if not latencies or took <= 0:

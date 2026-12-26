@@ -333,8 +333,9 @@ class LoadTests(unittest.TestCase):
         for depth in (1, 16):
             for seconds, all_of_it in ((200, False), (10**6, True)):
                 client, now = Client(), iter(range(10**7))
+                one = observation.Load("random read", 4096, depth)
                 latencies = observation.load(
-                    client, observation.Load("random read", 4096, depth), 1 << 20,
+                    client, one, observation.places(one, 1 << 20),
                     [bytearray(4096) for _ in range(depth)], seconds,
                     clock=lambda now=now: next(now))
                 self.assertEqual(len(client.buffers), depth)
@@ -782,10 +783,10 @@ class MeasureTests(unittest.TestCase):
             clock[0] += 0.25
             return requests
 
-        def workload(client, one, volume_bytes, buffers, seconds):
+        def workload(client, one, where, buffers, seconds):
             client.submit = lambda *_: 1
             client.finished = finish
-            return load(client, one, volume_bytes, buffers, seconds, lambda: clock[0])
+            return load(client, one, where, buffers, seconds, lambda: clock[0])
 
         loads = (observation.Load("random read", PAGE, 1),
                  observation.Load("sequential read", PAGE, 1))
@@ -804,7 +805,7 @@ class MeasureTests(unittest.TestCase):
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
         clock = [0.0]
 
-        def load(client, one, volume_bytes, buffers, seconds):
+        def load(client, one, where, buffers, seconds):
             clock[0] += 20
             self.assertEqual(len(buffers), one.depth)
             FakeVolume.log.append(one.name)
