@@ -242,6 +242,8 @@ class TraceTests(unittest.TestCase):
             observed[kind] = observation.describe(trace, 100, 0.25, 0.55)
         self.assertEqual(len({v["bytes_a_beat"]["read"] for v in observed.values()}), 3)
         self.assertFalse(observation.one_shape([observed]))
+        self.assertEqual([next(iter(v["shapes"])).split()[-1] for v in observed.values()],
+                         ["R1", "R4097B", "R8191B"])
 
     def test_a_trace_that_does_not_cover_its_time_is_refused(self):
         """A daemon that stopped writing after some seconds is not one that

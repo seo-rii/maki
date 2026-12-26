@@ -489,8 +489,15 @@ def beats(trace):
 
 
 def shape(beat):
-    """The kinds and pages of its calls, in order."""
-    words = [kind + (str(size // PAGE) if kind != "S" else "") for _, kind, size, *_ in beat]
+    """Kinds and sizes in order. Use bytes for a non-integral number of pages."""
+    words = []
+    for _, kind, size, *_ in beat:
+        if kind == "S":
+            words.append(kind)
+        elif size % PAGE:
+            words.append(f"{kind}{size}B")
+        else:
+            words.append(f"{kind}{size // PAGE}")
     counted = [(word, len(list(same))) for word, same in itertools.groupby(words)]
     return " ".join(f"{n}x{word}" if n > 2 else " ".join([word] * n) for word, n in counted)
 
