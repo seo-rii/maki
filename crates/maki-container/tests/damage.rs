@@ -419,3 +419,47 @@ for_each_layout! {
     #[cfg(unix)]
     fn a_bad_sector_costs_no_more_than_damage;
 }
+
+#[test]
+fn review_mixed_read_uses_the_durable_copy_of_the_first_page() {
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
+    let h = history(Layout::Fixed);
+    let homes: Vec<_> = h
+        .changed()
+        .into_iter()
+        .filter(|i| !h.roots().contains(i))
+        .collect();
+    let bad = (homes[homes.len() - 3] * PAGE) as u64;
+    let backing = Arc::new(InterceptBacking::new(MemBacking::new()));
+    let disk: Arc<dyn Backing> = backing.clone();
+    disk.open(CONTAINER, true)
+        .unwrap()
+        .write_at(0, &h.second)
+        .unwrap();
+    let container = open(&disk).unwrap();
+    let file = container.open("f", false).unwrap();
+    backing.set_file_hook(Some(Arc::new(move |op| {
+        let (offset, len) = match op {
+            FileOp::WriteAt { path, offset, data } if *path == CONTAINER => (*offset, data.len()),
+            FileOp::ReadAt { path, offset, len } if *path == CONTAINER => (*offset, *len),
+            _ => return Ok(()),
+        };
+        if (offset..offset + len as u64).contains(&bad) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    })));
+    file.write_at(0, &[3; DATA]).unwrap();
+    file.sync_data().unwrap();
+    let mut first = [0; DATA];
+    let mut second = [0; DATA];
+    file.read_at(0, &mut first).unwrap();
+    file.read_at(DATA as u64, &mut second).unwrap();
+    assert_eq!(first, [3; DATA]);
+    assert_eq!(second, [2; DATA]);
+    let mut both = [0; 2 * DATA];
+    file.read_at(0, &mut both)
+        .expect("both pages are individually readable");
+    assert_eq!(&both[..DATA], &first);
+    assert_eq!(&both[DATA..], &second);
+}
