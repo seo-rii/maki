@@ -891,6 +891,15 @@ class MeasureTests(unittest.TestCase):
             seen = observation.observe_copies(self.arguments("copies", *more), case, 0)
         return seen, slept
 
+    def test_review_copies_can_use_two_steps_per_beat(self):
+        case = ("oblivious:batch_pages=16,write_interval_ms=100,"
+                "batches_per_interval=2,write_buffer_bytes=1MiB")
+        contents = itertools.count()
+        seen, slept = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                                  "--requests", "1", case=case)
+        self.assertEqual(len(seen["changed_by"]), 6)
+        self.assertEqual(len(slept), 6)
+
     def test_copies_are_compared_with_the_one_before(self):
         contents = iter(range(100))
 
