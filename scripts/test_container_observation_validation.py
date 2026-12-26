@@ -3,6 +3,7 @@ the tool: its settings, its look at files and copies, its reading of strace
 and its load generator."""
 import argparse
 import contextlib
+import errno
 import itertools
 import json
 import os
@@ -84,6 +85,15 @@ class CopyTests(unittest.TestCase):
         seen = observation.look(self.root)
         self.assertGreater(seen["bits_per_byte"], 7.9999)
         self.assertEqual((seen["bytes_in_holes"], seen["zero_pages"]), (0, 0))
+
+    def test_review_seek_data_propagates_io_failures(self):
+        path = self.root / "container"
+        path.write_bytes(bytes(2 * PAGE))
+        replies = [PAGE, OSError(errno.EIO, "failed to find the next data")]
+        with mock.patch.object(observation.os, "lseek", side_effect=replies):
+            with self.assertRaises(OSError) as error:
+                observation.bytes_in_holes(path)
+        self.assertEqual(error.exception.errno, errno.EIO)
 
     def test_a_single_page_that_is_not_random_stands_out(self):
         """In 160 MiB, one page of anything does not change the mean."""
