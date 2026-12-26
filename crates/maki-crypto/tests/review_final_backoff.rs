@@ -88,7 +88,7 @@ async fn poll_once<F: Future + ?Sized>(mut future: Pin<&mut F>) -> Poll<F::Outpu
 }
 
 async fn drive<F: Future>(future: F, clock: &CountingClock) -> F::Output {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     for _ in 0..4 {
         if let Poll::Ready(result) = poll_once(future.as_mut()).await {
             return result;
@@ -110,7 +110,7 @@ async fn last_encrypt_attempt_returns_error_without_sleeping() {
     );
     let context = context();
     let input = plaintext();
-    let mut request = Box::pin(endpoints.encrypt_batch(&context, &input));
+    let mut request = std::pin::pin!(endpoints.encrypt_batch(&context, &input));
     let result = poll_once(request.as_mut()).await;
     assert_eq!(provider.encrypt_calls(), 1);
     assert_eq!(clock.sleeps.load(Ordering::SeqCst), 0);
@@ -134,7 +134,7 @@ async fn last_decrypt_attempt_returns_error_without_sleeping() {
         config(Some(1)),
         clock.clone(),
     );
-    let mut request = Box::pin(endpoints.decrypt_batch(&context, &ciphertext));
+    let mut request = std::pin::pin!(endpoints.decrypt_batch(&context, &ciphertext));
     let result = poll_once(request.as_mut()).await;
     assert_eq!(provider.decrypt_calls(), 1);
     assert_eq!(clock.sleeps.load(Ordering::SeqCst), 0);
@@ -274,7 +274,7 @@ async fn operation_deadline_does_not_delay_an_already_exhausted_result() {
     );
     let context = context();
     let input = plaintext();
-    let mut request = Box::pin(endpoints.encrypt_batch(&context, &input));
+    let mut request = std::pin::pin!(endpoints.encrypt_batch(&context, &input));
     let result = poll_once(request.as_mut()).await;
     assert!(
         matches!(result, Poll::Ready(Err(CryptoError::Retryable(message))) if message == "ordinary provider failure")
@@ -298,7 +298,7 @@ async fn final_inflight_attempt_still_obeys_the_operation_deadline() {
     );
     let context = context();
     let input = plaintext();
-    let mut request = Box::pin(endpoints.encrypt_batch(&context, &input));
+    let mut request = std::pin::pin!(endpoints.encrypt_batch(&context, &input));
     assert!(poll_once(request.as_mut()).await.is_pending());
     clock.manual.advance(Duration::from_millis(100));
     let result = poll_once(request.as_mut()).await;
