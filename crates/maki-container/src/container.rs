@@ -999,6 +999,11 @@ impl ContainerBacking {
             return Err(io::Error::new(io::ErrorKind::NotFound, message));
         }
         let lock = try_lock_volume(&**disk, LOCK)?;
+        // A restore may initially have only the container file. Exclude
+        // readers that locked it before LOCK existed. Once LOCK is held,
+        // no new reader can pass its recheck below, so release this probe
+        // before opening the file for I/O (locks are mandatory on Windows).
+        drop(try_lock_volume(&**disk, CONTAINER)?);
         // Its name may have reached the page cache only.
         disk.sync_dir("")?;
         let lock = Arc::from(lock);
@@ -1009,11 +1014,26 @@ impl ContainerBacking {
     /// what a crash left to finish is finished in memory. An attached
     /// container is refused.
     pub fn open_read_only(disk: &Arc<dyn Backing>, keys: &dyn ContainerKeys) -> io::Result<Self> {
-        let lock = disk.try_lock_shared_existing(LOCK).map_err(|error| {
-            maki_backing::reword_held_lock(error, || {
-                maki_backing::VOLUME_ALREADY_ATTACHED.to_string()
+        let shared = |path: &str| {
+            disk.try_lock_shared_existing(path).map_err(|error| {
+                maki_backing::reword_held_lock(error, || {
+                    maki_backing::VOLUME_ALREADY_ATTACHED.to_string()
+                })
             })
-        })?;
+        };
+        let lock = match shared(LOCK) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let file_lock = shared(CONTAINER)?;
+                // A writer may have created LOCK and finished its probe
+                // between our failed open and acquisition of file_lock.
+                if disk.exists(LOCK)? {
+                    shared(LOCK)?
+                } else {
+                    file_lock
+                }
+            }
+            other => other?,
+        };
         let (lock, cover) = (Arc::from(lock), Cover::default());
         attach(disk, keys, CONTAINER, false, lock, &cover, &|| {})
     }

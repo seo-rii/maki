@@ -221,7 +221,17 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
     assert!(output.status.success(), "{errors}");
     let container = root.join("container");
     let before = std::fs::read(&container).unwrap();
+    // An offline backup contains just the container. Inspect must work
+    // before any writable open can recreate the lock file.
+    let lock = root.join("container.lock");
+    std::fs::remove_file(&lock).unwrap();
     let inspect = maki(&["volume", "inspect", name]);
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    assert!(!lock.exists());
     let printed = String::from_utf8(inspect.stdout).unwrap();
     assert_eq!(field(&printed, "metadata envelope"), "3");
     assert_eq!(
@@ -285,6 +295,7 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{command:?}: {errors}");
     }
+    assert!(lock.exists(), "the writable check must recreate the lock");
     volume_config::write(&config_path, &sealed).unwrap();
     for command in commands {
         let output = maki(command);

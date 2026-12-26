@@ -26,7 +26,10 @@ section, the metadata key and a binary that understands the format, check a
 restored copy with `maki check <config> --deep`, and move data between
 formats only through a new volume. Copy the file `container` whole and with
 the daemon stopped: a copy taken while it is written mixes pages of several
-commits. `container.lock` is empty and is created again.
+commits. `container.lock` is empty. A read-only inspection or check of a
+restored copy locks `container` itself if the lock file is missing. The
+first writable open recreates `container.lock` and checks for those readers
+before writing.
 
 ## Before replacing an existing installation
 

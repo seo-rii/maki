@@ -538,21 +538,22 @@ fn what_cannot_succeed_is_refused_before_anything_is_created() {
 /// finish. Only root can read the offline key that setup published.
 #[test]
 fn a_failed_creation_keeps_the_key_and_says_how_to_finish() {
-    let message = unfinished(
-        Path::new("/etc/maki/secrets/demo.token"),
-        Path::new("/etc/maki/volumes/demo.toml"),
-        "creating the volume failed: no space left on device",
-    );
-    assert!(message.starts_with("creating the volume failed: no space left on device. "));
-    assert!(
-        message.contains("/etc/maki/secrets/demo.token") && message.contains("are not removed"),
-        "{message}"
-    );
-    assert!(
-        message.contains("`maki volume create /etc/maki/volumes/demo.toml` as root"),
-        "{message}"
-    );
-    assert!(message.contains("Never replace the key"), "{message}");
+    for (discard, flags) in [(false, ""), (true, " --discard")] {
+        let message = unfinished(
+            Path::new("/etc/maki/secrets/demo.token"),
+            Path::new("/etc/maki/volumes/demo.toml"),
+            discard,
+            "creating the volume failed: no space left on device",
+        );
+        assert!(message.starts_with("creating the volume failed: no space left on device. "));
+        assert!(
+            message.contains("/etc/maki/secrets/demo.token") && message.contains("are not removed"),
+            "{message}"
+        );
+        let retry = format!("`maki volume create /etc/maki/volumes/demo.toml{flags}` as root");
+        assert!(message.contains(&retry), "{message}");
+        assert!(message.contains("Never replace the key"), "{message}");
+    }
 }
 
 #[test]

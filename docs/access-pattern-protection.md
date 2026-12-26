@@ -444,8 +444,10 @@ whoever can read the copies.
 
 `maki volume inspect <config>` and `maki check <config> [--deep]` read a
 detached container with the key; `maki-check <directory>` cannot. They hold
-`container.lock` while they run, so they are refused while the volume is
-attached, and a daemon that starts during one is refused. Inspect writes
+`container.lock` while they run. On a restored copy without that file,
+a read-only command takes a shared lock on `container` itself. An attached
+volume refuses both commands, and a daemon that starts during either
+command is refused. Inspect writes
 nothing. Check first finishes what the last run left, as attach does; it
 writes nothing where the directory is read-only for the user.
 
