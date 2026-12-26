@@ -303,3 +303,41 @@ fn a_page_of_the_commit_under_way_is_read_for_once() {
         .enumerate()
         .all(|(at, byte)| *byte == expected(at)));
 }
+
+#[test]
+fn review_waiter_observes_failure_even_if_the_retry_finishes_first() {
+    let (container, _) = between();
+    let f = container.open("file", false).unwrap();
+    f.write_at(0, &[1]).unwrap();
+    let shared = &container.shared;
+    std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let waiter = scope.spawn(move || {
+            shared.wait(|state, changes| {
+                let done = state.durable >= changes;
+                if !done {
+                    send.send(()).unwrap();
+                }
+                done
+            })
+        });
+        recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        {
+            // The observed state of a waiter that was scheduled only after the retry.
+            let mut state = shared.state.lock();
+            let changes = state.changes;
+            assert!(state.durable < changes);
+            state.failure = Some(Failure {
+                number: state.failures() + 1,
+                changes,
+                error: io::Error::from_raw_os_error(5),
+                lasts: true,
+            });
+            shared.attempted.notify_all();
+            state.durable = changes;
+            state.failure.as_mut().unwrap().lasts = false;
+        }
+        shared.attempted.notify_all();
+        assert_eq!(waiter.join().unwrap().unwrap_err().raw_os_error(), Some(5));
+    });
+}
