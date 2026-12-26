@@ -1578,6 +1578,7 @@ fn while_reading<T: Send>(
         let done = commit();
         // Whoever is not answered never will be.
         store.end_pace();
+        assert!(store.desk.queue.lock().wanted.is_empty());
         let answers = readers.into_iter().map(|reader| reader.join().unwrap());
         let answers = answers.collect();
         *store.desk.queue.lock() = Queue {
