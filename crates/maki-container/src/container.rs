@@ -870,7 +870,8 @@ impl ContainerBacking {
     }
 
     /// Create a container of `shape` in the empty directory `disk` and put
-    /// `content` into it. The container appears under its name only once it
+    /// `content` into it. Its identity must be nonzero.
+    /// The container appears under its name only once it
     /// is complete, content included; until then every attempt starts over.
     ///
     /// Every byte of the container is written, so this takes as long as
@@ -882,6 +883,13 @@ impl ContainerBacking {
         id: [u8; 16],
         content: impl FnOnce(Arc<dyn Backing>) -> Result<T, E>,
     ) -> Result<T, CreateError<E>> {
+        if id == [0; 16] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a container identity must be nonzero",
+            )
+            .into());
+        }
         let refuse_others = || {
             for name in disk.list("")? {
                 if ![LOCK, STAGED, "lost+found"].contains(&name.as_str()) {
