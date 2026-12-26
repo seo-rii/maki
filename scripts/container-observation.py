@@ -208,7 +208,8 @@ class Volume:
             # that lock each page of plaintext in memory make it miss beats.
             command = ["strace", "-f", "--seccomp-bpf", "-q", "-ttt", "-T", "-y", "-s", "0",
                        "-o", trace, "-e", "trace=" + ",".join(CALLS), *command]
-        with open(log, "ab") as output:
+        # Each attachment is checked against its own shutdown log.
+        with open(log, "wb") as output:
             daemon = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
 
         def traced():
@@ -237,6 +238,12 @@ class Volume:
             if times is not None:
                 times["detach_s"] = round(time.monotonic() - began, 2)
                 times["peak_rss_mib"] = peak // 1024
+            # nbdkit's unload callback can report a failed final flush only
+            # in the log, even if the process exits successfully.
+            with log.open(errors="replace") as lines:
+                for line in lines:
+                    if "maki-nbdkit: shutdown during unload failed" in line:
+                        raise RuntimeError(line.strip()[:2000])
         finally:
             if daemon.poll() is None:
                 # What strace started would outlive it.

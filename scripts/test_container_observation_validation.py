@@ -573,16 +573,28 @@ class VolumeTests(unittest.TestCase):
             time.sleep(0.2)
 
     def test_review_unload_failure_is_an_error_even_with_clean_exit(self):
-        self.program("nbdkit", f'echo $$ > "{self.root}/pid"; '
-                     'trap "echo maki-nbdkit: shutdown during unload failed: flush >&2; exit 0" TERM; '
-                     "while :; do sleep 0.01; done")
-
         def client(socket, alive):
             self.daemon()
+            (self.root / "pid").unlink()
             return argparse.Namespace(handle=argparse.Namespace(shutdown=lambda: None))
-        with mock.patch.object(observation, "Client", client), \
-                self.assertRaises(RuntimeError), self.volume() as volume, volume.attached():
-            time.sleep(0.2)
+
+        def daemon(on_stop):
+            self.program("nbdkit", f'trap "{on_stop}exit 0" TERM; echo $$ > "{self.root}/pid"; '
+                         "while :; do sleep 0.01; done")
+
+        with mock.patch.object(observation, "Client", client), self.volume() as volume:
+            for trace in (None, self.root / "trace"):
+                with self.subTest(trace):
+                    # Later log messages can push the failure out of the last 2000 bytes.
+                    daemon("echo maki-nbdkit: shutdown during unload failed: flush >&2; "
+                           "echo " + "x" * 2100 + "; ")
+                    with self.assertRaisesRegex(RuntimeError, "shutdown during unload failed"), \
+                            volume.attached(trace=trace):
+                        pass
+                    # The next attachment must see only its own log.
+                    daemon("")
+                    with volume.attached(trace=trace):
+                        pass
 
     def test_all_of_a_volume_is_filled_without_its_pace(self):
         self.program("nbdkit", f'echo $$ > "{self.root}/pid"; cat "{self.work}"/*/config.toml '
