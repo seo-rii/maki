@@ -39,6 +39,12 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(observation.unpaced("fixed"), "fixed")
         self.assertEqual(observation.unpaced("sealed"), "sealed")
 
+    def test_review_seconds_are_positive_and_finite(self):
+        for seconds in ("0", "-1", "nan", "inf"):
+            with self.subTest(seconds), self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                observation.arguments(
+                    ["speed", "--work", "/w", "--case", "fixed", "--seconds", seconds])
+
     def test_the_whole_configuration_is_valid_toml(self):
         text = observation.configuration(
             pathlib.Path("/v"), observation.SMALL, "write-oblivious:batch_pages=8")
