@@ -236,6 +236,8 @@ pub(crate) fn open(
     key: &SecretBuffer,
     attach: Option<&AttachProgress>,
 ) -> Result<ContainerBacking, DaemonError> {
+    // The pace and journal sizing both use these fields as divisors.
+    config.validate_container_open()?;
     let keys = LocalContainerKeys::new(key)?;
     let check = |shape: &Shape| check_configured(config, section, shape);
     let container = if disk.is_read_only() {
