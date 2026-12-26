@@ -16,7 +16,7 @@ use maki_format::config::{
 };
 use maki_format::superblock::{MetadataEnvelope, Superblock};
 
-use crate::daemon::{DaemonError, WorkProgress};
+use crate::daemon::{AttachProgress, DaemonError, WorkProgress};
 
 /// Metadata files outside the shards and the journal's segments, the
 /// directories and the lock file, with room to spare.
@@ -236,7 +236,7 @@ pub(crate) fn open(
     section: &ContainerSection,
     disk: Arc<dyn Backing>,
     key: &SecretBuffer,
-    attach: Option<&Arc<WorkProgress>>,
+    attach: Option<&AttachProgress>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let keys = LocalContainerKeys::new(key)?;
     let container = if disk.is_read_only() {
@@ -251,7 +251,11 @@ pub(crate) fn open(
                         check_room(section, &shape, room)?;
                     }
                 }
-                ContainerBacking::open_with(&disk, &keys, &cover(section, progress), &**progress)?
+                let cover = cover(section, &progress.wrote);
+                let container =
+                    ContainerBacking::open_with(&disk, &keys, &cover, &*progress.recovering)?;
+                container.report_paced_reads(&progress.recovering);
+                container
             }
             None => ContainerBacking::open(&disk, &keys)?,
         }

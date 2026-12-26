@@ -170,12 +170,12 @@ pub fn build_backing(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonEr
 /// valid superblock", which reads like a destroyed volume.
 ///
 /// Opening a container restores a map whose size follows from the volume's,
-/// and reports each completed part of it to `progress`. One that is written
-/// at a steady pace reports each commit there, too, for as long as it is
-/// open.
+/// and reports each completed part of it to `progress`. A paced container
+/// reports batches of reads during recovery and commits for as long as it
+/// is open.
 fn build_backing_to_attach(
     config: &VolumeConfig,
-    progress: &Arc<WorkProgress>,
+    progress: &AttachProgress,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     open_backing(config, Some(progress))
 }
@@ -184,11 +184,18 @@ fn build_backing_to_attach(
 /// wrote.
 pub(crate) type WorkProgress = maki_core::recovery::RecoveryProgress<'static>;
 
+/// Reads extend startup only during recovery. Commits still report work
+/// when the daemon stops and has to finish writing the volume.
+pub(crate) struct AttachProgress {
+    pub(crate) recovering: Arc<WorkProgress>,
+    pub(crate) wrote: Arc<WorkProgress>,
+}
+
 /// `attach`: the open of an existing volume by a writer
 /// ([`build_backing_to_attach`]), otherwise [`build_backing`]'s.
 fn open_backing(
     config: &VolumeConfig,
-    attach: Option<&Arc<WorkProgress>>,
+    attach: Option<&AttachProgress>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let to_attach = attach.is_some();
     if let Some(rollback) = &config.backing.rollback_protection {
@@ -256,7 +263,7 @@ fn load_metadata_key(
 fn unlock_directory(
     config: &VolumeConfig,
     backing: Arc<dyn Backing>,
-    attach: Option<&Arc<WorkProgress>>,
+    attach: Option<&AttachProgress>,
 ) -> Result<Arc<dyn Backing>, DaemonError> {
     let offline = attach.is_none();
     if let Some(section) = &config.backing.container {
@@ -2350,10 +2357,16 @@ async fn recover_volume(
     options: VolumeOptions,
     progress: Option<Arc<WorkProgress>>,
 ) -> Result<Arc<Volume>, DaemonError> {
-    let progress = progress.unwrap_or_else(|| Arc::new(|| {}));
+    let wrote = progress.unwrap_or_else(|| Arc::new(|| {}));
+    // A separate Arc gives the read observer a lifetime that ends when
+    // the recovery worker returns, even while the pacer keeps `wrote`.
+    let progress = AttachProgress {
+        wrote: wrote.clone(),
+        recovering: Arc::new(move || wrote()),
+    };
     let backing = build_backing_to_attach(config, &progress)?;
     let volume = tokio::task::spawn_blocking(move || {
-        Volume::recover_with_progress(backing, options, progress.as_ref())
+        Volume::recover_with_progress(backing, options, progress.recovering.as_ref())
     })
     .await
     .map_err(|e| DaemonError::Internal(format!("recovery worker failed: {e}")))?
