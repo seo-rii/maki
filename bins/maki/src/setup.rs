@@ -391,10 +391,11 @@ fn become_account(account: Account) -> io::Result<()> {
 
 /// The failure of a setup that stopped after it wrote the key: what is in
 /// place, that it stays, and the command that finishes the volume.
-fn unfinished(key: &Path, config: &Path, error: &str) -> String {
+fn unfinished(key: &Path, config: &Path, discard: bool, error: &str) -> String {
+    let flags = if discard { " --discard" } else { "" };
     format!(
         "{error}. The key {} and the configuration {} are in place and are not removed. Fix \
-         the cause and run `maki volume create {}` as root so it can read the metadata key. \
+         the cause and run `maki volume create {}{flags}` as root so it can read the metadata key. \
          Never replace the key to get past an error",
         key.display(),
         config.display(),
@@ -581,7 +582,7 @@ pub(crate) fn setup(layout: &Layout, request: &Request<'_>) -> Result<Created, S
             config.display()
         )
     })?;
-    let finish_by_hand = |error: String| unfinished(&key, &config, &error);
+    let finish_by_hand = |error: String| unfinished(&key, &config, request.discard, &error);
     if let Some(daemon) = layout.daemon {
         become_account(daemon).map_err(|error| {
             finish_by_hand(format!("becoming the user {DAEMON_USER:?} failed: {error}"))
