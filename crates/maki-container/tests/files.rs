@@ -403,6 +403,36 @@ fn a_read_only_container_answers_reads_and_refuses_every_change(layout: Layout) 
 }
 
 #[test]
+fn unsupported_batches_are_refused_before_planning_or_creation() {
+    use maki_container::{Need, Shape};
+    let need = Need {
+        files: 30,
+        chunks: 8,
+    };
+    for batch_pages in [4, 65, u32::MAX, 0] {
+        for layout in [
+            Layout::WriteOblivious { batch_pages },
+            Layout::Oblivious { batch_pages },
+        ] {
+            let error = Shape::for_need(layout, need, common::BUFFER, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}
+
+#[test]
+fn a_changed_batch_size_cannot_publish_an_unreadable_container() {
+    let disk = memory();
+    let mut shape = common::shape(Layout::WriteOblivious { batch_pages: 8 }, 8);
+    shape.layout = Layout::WriteOblivious { batch_pages: 4 };
+    let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
+    assert!(
+        matches!(result, Err(maki_container::CreateError::Container(error)) if error.kind() == io::ErrorKind::InvalidInput)
+    );
+    assert!(disk.list("").unwrap().is_empty());
+}
+
+#[test]
 fn a_zero_identity_is_rejected_before_creation() {
     let disk = memory();
     let shape = common::shape(Layout::Fixed, 8);
