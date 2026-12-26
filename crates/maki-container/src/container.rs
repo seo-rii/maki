@@ -15,7 +15,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use rand::rngs::{OsRng, StdRng};
 use rand::{RngCore, SeedableRng};
 
-use crate::fs::{page_of, Fs, Place};
+use crate::fs::{last_chunk, page_of, Fs, Place};
 use crate::pace::{Cover, Pace, Pacer, MOST_BATCHES};
 use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
@@ -208,11 +208,11 @@ fn too_large() -> io::Error {
 
 /// What the rest of a damaged page holds once a part of it was written
 /// again: bytes that no checksum of the volume format accepts. They are not
-/// zeros, which would read as never written.
-fn damaged() -> Data {
+/// zeros, which would read as never written. Bytes past the old end of
+/// the file must stay zero in case it grows.
+fn damaged(in_file: usize) -> Data {
     let mut data = Data::zeroed();
-    for (byte, filler) in data
-        .0
+    for (byte, filler) in data.0[..in_file]
         .iter_mut()
         .zip(b"damaged container page ".iter().cycle())
     {
@@ -517,6 +517,7 @@ impl Shared {
                 }
                 _ => {}
             }
+            let len = state.fs.len(id);
             drop(state);
             counted = true;
             let Some(place) = stored else {
@@ -531,7 +532,8 @@ impl Shared {
             let content = match result {
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     tracing::error!(%error, "a part of a damaged container page is replaced");
-                    Ok(damaged())
+                    let in_file = (len - page * DATA as u64).min(DATA as u64);
+                    Ok(damaged(in_file as usize))
                 }
                 result => result.map(|()| data),
             };
@@ -549,9 +551,14 @@ impl Shared {
 
     fn write(&self, id: u32, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.writable()?;
-        offset
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(too_large)?;
+        // Reject a range beyond the chunk map before changing its first page.
+        last_chunk(end)?;
         for (page, range, start) in pieces(offset, bytes.len()) {
             let piece = &bytes[start..start + range.len()];
             let whole = range.len() == DATA;
@@ -635,10 +642,17 @@ impl Shared {
     fn punch(&self, id: u32, offset: u64, len: u64) -> io::Result<()> {
         self.writable()?;
         let end = offset.checked_add(len).ok_or_else(too_large)?;
-        let end = end.min(self.state.lock().fs.len(id));
-        if offset >= end {
+        let held = self.state.lock().fs.len(id);
+        if len == 0 || offset >= held {
             return Ok(());
         }
+        // Keep every whole page in the punch, so a short final chunk
+        // can be freed. Skip a trailing partial page past the file.
+        let end = if end > held {
+            held.max(end - end % DATA as u64)
+        } else {
+            end
+        };
         self.clear(id, offset, end, false)
     }
 

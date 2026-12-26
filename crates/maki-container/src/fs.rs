@@ -106,6 +106,11 @@ fn chunk_index(index: u64) -> io::Result<u32> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset too large"))
 }
 
+/// The last chunk of a nonempty byte range with exclusive end `end`.
+pub(crate) fn last_chunk(end: u64) -> io::Result<u32> {
+    chunk_index((end - 1) / CHUNK_BYTES)
+}
+
 fn no_space() -> io::Error {
     io::Error::new(
         io::ErrorKind::StorageFull,
@@ -408,7 +413,7 @@ impl Fs {
     /// Check the entire nonempty byte range while holding the state lock.
     /// A failed reservation must leave existing data and free space intact.
     pub(crate) fn reserve_range(&mut self, id: u32, offset: u64, end: u64) -> io::Result<()> {
-        let last = chunk_index((end - 1) / CHUNK_BYTES)?;
+        let last = last_chunk(end)?;
         let first = chunk_index(offset / CHUNK_BYTES)?;
         let count = u64::from(last) - u64::from(first) + 1;
         let free = u64::from(self.free_chunks);

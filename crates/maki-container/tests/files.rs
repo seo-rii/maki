@@ -260,6 +260,83 @@ fn a_synced_parent_survives_a_failed_create_dir_all() {
 }
 
 #[test]
+fn review_an_unaddressable_write_does_not_replace_its_prefix() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("sparse", true).unwrap();
+    let end = (u64::from(u32::MAX) + 1) * CHUNK_BYTES;
+    file.write_at(end - 1, &[42]).unwrap();
+    file.sync_data().unwrap();
+    let error = file.write_at(end - 1, &[1, 2]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    file.write_at(u64::MAX, &[]).unwrap();
+    file.sync_data().unwrap();
+    drop((file, container));
+
+    let container = open(&disk).unwrap();
+    let file = container.open("sparse", false).unwrap();
+    assert_eq!(file.len().unwrap(), end);
+    let mut byte = [0];
+    file.read_at(end - 1, &mut byte).unwrap();
+    assert_eq!(byte, [42]);
+}
+
+#[test]
+fn review_a_whole_chunk_punch_reclaims_a_short_last_chunk() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("short", true).unwrap();
+    file.write_at(CHUNK_BYTES - 1, &[42, 7]).unwrap();
+    let before = container.free_bytes().unwrap().unwrap();
+    file.punch_hole(CHUNK_BYTES, CHUNK_BYTES).unwrap();
+    file.sync_data().unwrap();
+    drop((file, container));
+
+    let container = open(&disk).unwrap();
+    let file = container.open("short", false).unwrap();
+    assert_eq!(file.len().unwrap(), CHUNK_BYTES + 1);
+    let mut bytes = [0; 2];
+    file.read_at(CHUNK_BYTES - 1, &mut bytes).unwrap();
+    assert_eq!(bytes, [42, 0]);
+    assert_eq!(container.free_bytes().unwrap(), Some(before + CHUNK_BYTES));
+}
+
+#[test]
+fn review_a_partial_page_repair_keeps_new_file_bytes_zero() {
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
+
+    let watched = Arc::new(InterceptBacking::new(MemBacking::new()));
+    let disk: Arc<dyn Backing> = watched.clone();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("short", true).unwrap();
+    file.write_at(0, &[1; 8]).unwrap();
+    file.sync_data().unwrap();
+    // A second commit settles the page, so the update must read it.
+    container.open("another", true).unwrap();
+    container.sync_dir("").unwrap();
+    watched.set_file_hook(Some(Arc::new(|op| match op {
+        FileOp::ReadAt { .. } => Err(io::ErrorKind::InvalidData.into()),
+        _ => Ok(()),
+    })));
+    file.write_at(12, &[42]).unwrap();
+    watched.set_file_hook(None);
+    file.set_len(16).unwrap();
+    file.sync_data().unwrap();
+    drop((file, container));
+
+    let container = open(&disk).unwrap();
+    let file = container.open("short", false).unwrap();
+    let mut bytes = [0; 16];
+    file.read_at(0, &mut bytes).unwrap();
+    // Keep the damage marker in the old content only.
+    assert_ne!(&bytes[..8], &[0; 8]);
+    assert_eq!(&bytes[8..], &[0, 0, 0, 0, 42, 0, 0, 0]);
+}
+
+#[test]
 fn a_sparse_tail_past_the_last_chunk_does_not_discard_that_chunk() {
     let disk = memory();
     create(Layout::Fixed, &disk, 8);
