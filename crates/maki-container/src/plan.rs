@@ -193,6 +193,18 @@ impl Shape {
         self.total_pages * PAGE as u64
     }
 
+    /// Batches or steps of the largest commit before rounding up to the
+    /// configured number at each beat.
+    pub fn batches_before_padding(&self) -> u32 {
+        let Some(batch) = self.layout.batch_pages() else {
+            return 1;
+        };
+        let filled = self.group_pages().div_ceil(u64::from(batch)) as u32;
+        // In the oblivious layout, earlier reads can leave the first
+        // step without room for a batch of new pages.
+        filled + u32::from(matches!(self.layout, Layout::Oblivious { .. }))
+    }
+
     /// The batches that the largest commit takes in the write-oblivious
     /// layout, or its steps in the oblivious one, padded to any number of
     /// them at each beat.

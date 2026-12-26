@@ -97,15 +97,15 @@ fn check_pace(section: &ContainerSection, shape: &Shape) -> Result<(), ConfigErr
         return Ok(());
     };
     let batches = section.batches_per_interval();
-    let beats = u64::from(shape.most_batches().div_ceil(batches));
-    let takes = Duration::from_millis(interval) * beats as u32;
+    let beats = shape.batches_before_padding().div_ceil(batches);
+    let takes = Duration::from_millis(interval) * beats;
     if takes > LONGEST_COMMIT {
         return Err(invalid(format!(
             "[backing.container] with write_interval_ms = {interval} and batches_per_interval = \
              {batches}, a full write buffer takes {beats} intervals, {} s, to write, and at most \
              {} s are allowed; use a shorter interval, more batches or batch_pages, or a smaller \
              write_buffer_bytes",
-            takes.as_secs(),
+            takes.as_secs_f64(),
             LONGEST_COMMIT.as_secs(),
         )));
     }
@@ -181,15 +181,13 @@ fn check_configured(
     }
     check_pace(section, shape)?;
     let need = need(config)?;
-    if need.chunks * maki_container::CHUNK_BYTES > shape.capacity_bytes()
-        || need.files > shape.file_capacity()
-    {
+    let bytes = u128::from(need.chunks) * u128::from(maki_container::CHUNK_BYTES);
+    if bytes > u128::from(shape.capacity_bytes()) || need.files > shape.file_capacity() {
         return Err(DaemonError::Refused(format!(
-            "the volume and its journal can need {} bytes in {} files with this configuration, \
+            "the volume and its journal can need {bytes} bytes in {} files with this configuration, \
              and the volume's container holds {} bytes in {} files; set \
              backing.journal_max_bytes and backing.journal_segment_size back to what the \
              container was created with",
-            need.chunks * maki_container::CHUNK_BYTES,
             need.files,
             shape.capacity_bytes(),
             shape.file_capacity(),

@@ -558,3 +558,53 @@ fn container_settings_are_checked_before_anything_is_created() {
     }
     assert!(!dir.path().join("volume").exists());
 }
+
+#[test]
+fn review_full_buffer_at_one_batch_per_beat_fits_the_documented_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let section = WRITE_OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 16");
+    let raw = configuration(
+        dir.path(),
+        &format!("{section}\nwrite_interval_ms = 1000\nbatches_per_interval = 1"),
+    );
+    parse_and_validate(&raw)
+        .expect("264 pages in groups of 16 at one per second should take 17 seconds");
+}
+
+#[test]
+fn the_pace_counts_pending_reads_and_groups_steps_by_beat() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |layout: &str, interval: u32, batches: u32| {
+        let section =
+            format!("{layout}\nwrite_interval_ms = {interval}\nbatches_per_interval = {batches}");
+        parse_and_validate(&configuration(dir.path(), &section))
+    };
+    // The 264 pages fill 33 batches. An oblivious container can need
+    // one step for earlier reads before the first batch of new pages.
+    check(WRITE_OBLIVIOUS, 600, 1).unwrap();
+    let error = refusal(check(OBLIVIOUS, 600, 1));
+    assert!(error.contains("34 intervals, 20.4 s"), "{error}");
+    check(OBLIVIOUS, 1000, 2).unwrap();
+}
+
+#[test]
+fn review_offline_inspection_reports_the_capacity_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let cfg = raw.replace(
+        "journal_max_bytes = \"1MiB\"",
+        "journal_max_bytes = \"9223372036854775807B\"",
+    );
+    let config = maki_format::config::parse_config(&cfg).unwrap();
+    config.validate().unwrap();
+    let error = refusal(build_backing_to_inspect(&config));
+    let need = error
+        .strip_prefix("the volume and its journal can need ")
+        .unwrap();
+    let (bytes, _) = need.split_once(" bytes in ").unwrap();
+    assert!(
+        bytes.parse::<u128>().unwrap() > u128::from(u64::MAX),
+        "{error}"
+    );
+}
