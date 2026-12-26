@@ -570,3 +570,17 @@ fn review_full_buffer_at_one_batch_per_beat_fits_the_documented_limit() {
     parse_and_validate(&raw)
         .expect("264 pages in groups of 16 at one per second should take 17 seconds");
 }
+
+#[test]
+fn review_offline_inspection_reports_the_capacity_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let cfg = raw.replace(
+        "journal_max_bytes = \"1MiB\"",
+        "journal_max_bytes = \"9223372036854775807B\"",
+    );
+    let config = maki_format::config::parse_config(&cfg).unwrap();
+    config.validate().unwrap();
+    assert!(build_backing_to_inspect(&config).is_err());
+}
