@@ -105,7 +105,8 @@ impl Interval {
     ) -> Option<parking_lot::MutexGuard<'_, Schedule>> {
         let mut schedule = self.schedule.lock();
         let mut now = clock();
-        let mut next = self.schedule_after(&mut schedule, now);
+        let mut next = self.schedule_after(&mut schedule, now, false);
+        let mut rescheduled = false;
         while !schedule.stopped {
             let Some(until) = next.checked_sub(lead).filter(|until| *until > now) else {
                 return Some(schedule);
@@ -116,15 +117,24 @@ impl Interval {
             // beat has elapsed, wait for the next scheduled one instead of
             // issuing a catch-up write between beats.
             if !schedule.stopped && now.saturating_duration_since(next) >= self.interval {
-                next = self.schedule_after(&mut schedule, now);
+                // If the timer is consistently coarser than the interval,
+                // a second retry could keep every sync waiting forever.
+                // Count the latest elapsed beat as this wakeup in that case.
+                next = self.schedule_after(&mut schedule, now, rescheduled);
+                rescheduled = true;
             }
         }
         None
     }
 
-    fn schedule_after(&self, schedule: &mut Schedule, now: Instant) -> Instant {
+    fn schedule_after(&self, schedule: &mut Schedule, now: Instant, take_latest: bool) -> Instant {
         let next = schedule.next.unwrap_or_else(|| now + self.interval);
         let (next, missed) = skip_elapsed(next, now, self.interval);
+        let (next, missed) = if take_latest && missed != 0 {
+            (next - self.interval, missed - 1)
+        } else {
+            (next, missed)
+        };
         schedule.next = Some(next);
         if missed != 0 {
             let before = schedule.missed;
