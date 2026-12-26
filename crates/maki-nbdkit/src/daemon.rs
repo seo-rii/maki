@@ -268,7 +268,9 @@ fn unlock_directory(
     let offline = attach.is_none();
     if let Some(section) = &config.backing.container {
         let key = load_metadata_key(config, offline)?;
-        return crate::container::open(config, section, backing, &key, attach);
+        return Ok(Arc::new(crate::container::open(
+            config, section, backing, &key, attach,
+        )?));
     }
     let sealed = has_sealed_superblock(backing.as_ref())?;
     match (sealed, config.backing.metadata_key.is_some()) {
@@ -323,8 +325,8 @@ fn directory_backing(
     Ok(Arc::new(backing))
 }
 
-/// How the container of an existing volume is divided, for `maki volume
-/// inspect`; `None` for a volume that is not in one.
+/// Read the container shape on its own. To report it with volume metadata
+/// from the same open file, use [`open_for_inspection`].
 pub fn container_shape(
     config: &VolumeConfig,
 ) -> Result<Option<maki_container::Shape>, DaemonError> {
@@ -495,11 +497,33 @@ pub fn build_backing_to_read(config: &VolumeConfig) -> Result<Arc<dyn Backing>, 
 /// without the writes that finish its last commit: opening it to write
 /// changes pages on every run, which whoever compares copies would see.
 pub fn build_backing_to_inspect(config: &VolumeConfig) -> Result<Arc<dyn Backing>, DaemonError> {
-    if config.backing.container.is_none() {
-        return build_backing_to_read(config);
-    }
+    Ok(open_for_inspection(config)?.backing)
+}
+
+/// An open volume and the layout read from the same container, if any.
+pub struct Inspection {
+    /// The view to read the volume superblock through.
+    pub backing: Arc<dyn Backing>,
+    /// The shape used to open this view.
+    pub container: Option<maki_container::Shape>,
+}
+
+/// Open as for [`build_backing_to_inspect`] and keep the shape with the
+/// view. A later lookup by name could open a different volume.
+pub fn open_for_inspection(config: &VolumeConfig) -> Result<Inspection, DaemonError> {
+    let Some(section) = &config.backing.container else {
+        return Ok(Inspection {
+            backing: build_backing_to_read(config)?,
+            container: None,
+        });
+    };
     let view = FileBacking::read_only(Path::new(&config.backing.root))?;
-    unlock_directory(config, Arc::new(view), None)
+    let key = load_metadata_key(config, true)?;
+    let container = crate::container::open(config, section, Arc::new(view), &key, None)?;
+    Ok(Inspection {
+        container: Some(*container.shape()),
+        backing: Arc::new(container),
+    })
 }
 
 /// Open only a witness-authenticated backing, always read-only. The caller

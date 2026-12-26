@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
 use maki_backing::{
-    lock_held, try_lock_volume, Backing, BackingFile, Barrier, ContainerKeys, VolumeLock,
-    WitnessAnswer,
+    lock_held, try_lock_volume, Backing, BackingFile, Barrier, ContainerKeys, PageCipher,
+    VolumeLock, WitnessAnswer,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rand::rngs::{OsRng, StdRng};
@@ -742,22 +742,44 @@ impl Shared {
 /// The division the container on `disk` was created with. Reads its root and
 /// takes no lock: the division never changes.
 pub fn stored_shape(disk: &dyn Backing, keys: &dyn ContainerKeys) -> io::Result<Shape> {
-    let file = disk.open(CONTAINER, false)?;
-    Ok(root::load(&*file, &*keys.root()?)?.current.shape)
+    Ok(OpenRoot::read(disk, keys)?.roots.current.shape)
+}
+
+/// Keep the file and its roots together across configuration checks and
+/// recovery. Opening the path a second time could select a different file.
+struct OpenRoot {
+    file: Arc<dyn BackingFile>,
+    root_cipher: Arc<dyn PageCipher>,
+    roots: root::Roots,
+}
+
+impl OpenRoot {
+    fn read(disk: &dyn Backing, keys: &dyn ContainerKeys) -> io::Result<Self> {
+        let file = disk.open(CONTAINER, false)?;
+        let root_cipher = keys.root()?;
+        let roots = root::load(&*file, &*root_cipher)?;
+        Ok(Self {
+            file,
+            root_cipher,
+            roots,
+        })
+    }
 }
 
 fn attach(
     disk: &Arc<dyn Backing>,
     keys: &dyn ContainerKeys,
-    name: &str,
+    opened: OpenRoot,
     writable: bool,
     lock: Arc<dyn VolumeLock>,
     cover: &Cover,
     progress: &AttachProgress<'_>,
 ) -> io::Result<ContainerBacking> {
-    let file = disk.open(name, false)?;
-    let root_cipher = keys.root()?;
-    let roots = root::load(&*file, &*root_cipher)?;
+    let OpenRoot {
+        file,
+        root_cipher,
+        roots,
+    } = opened;
     let root = roots.current;
     let asks = cover.resident || cover.pace.is_some();
     if asks && root.shape.layout == Layout::Fixed {
@@ -997,13 +1019,29 @@ impl ContainerBacking {
         cover: &Cover,
         progress: &AttachProgress<'_>,
     ) -> io::Result<Self> {
+        Self::open_checked(disk, keys, cover, progress, |_| Ok(()))
+    }
+
+    /// Like [`Self::open_with`], checking the stored shape while holding the
+    /// writer lock, before reserving space, recovering pages or starting a pace.
+    ///
+    /// # Panics
+    ///
+    /// If the pace is not one to [`MOST_BATCHES`] batches.
+    pub fn open_checked<E: From<io::Error>>(
+        disk: &Arc<dyn Backing>,
+        keys: &dyn ContainerKeys,
+        cover: &Cover,
+        progress: &AttachProgress<'_>,
+        check: impl FnOnce(&Shape) -> Result<(), E>,
+    ) -> Result<Self, E> {
         if !disk.exists(CONTAINER)? {
             let message = if disk.exists(STAGED)? {
                 "the container's creation did not finish; create the volume again"
             } else {
                 "the backing directory holds no container"
             };
-            return Err(io::Error::new(io::ErrorKind::NotFound, message));
+            return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
         }
         let lock = try_lock_volume(&**disk, LOCK)?;
         // A restore may initially have only the container file. Exclude
@@ -1011,10 +1049,12 @@ impl ContainerBacking {
         // no new reader can pass its recheck below, so release this probe
         // before opening the file for I/O (locks are mandatory on Windows).
         drop(try_lock_volume(&**disk, CONTAINER)?);
+        let opened = OpenRoot::read(&**disk, keys)?;
+        check(&opened.roots.current.shape)?;
         // Its name may have reached the page cache only.
         disk.sync_dir("")?;
         let lock = Arc::from(lock);
-        attach(disk, keys, CONTAINER, true, lock, cover, progress)
+        attach(disk, keys, opened, true, lock, cover, progress).map_err(E::from)
     }
 
     /// Open the container for reading only: nothing on disk changes, and
@@ -1042,7 +1082,8 @@ impl ContainerBacking {
             other => other?,
         };
         let (lock, cover) = (Arc::from(lock), Cover::default());
-        attach(disk, keys, CONTAINER, false, lock, &cover, &|| {})
+        let opened = OpenRoot::read(&**disk, keys)?;
+        attach(disk, keys, opened, false, lock, &cover, &|| {})
     }
 
     /// Report each batch of requested pages read at a steady pace during

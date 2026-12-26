@@ -235,31 +235,35 @@ pub(crate) fn open(
     disk: Arc<dyn Backing>,
     key: &SecretBuffer,
     attach: Option<&AttachProgress>,
-) -> Result<Arc<dyn Backing>, DaemonError> {
+) -> Result<ContainerBacking, DaemonError> {
     let keys = LocalContainerKeys::new(key)?;
+    let check = |shape: &Shape| check_configured(config, section, shape);
     let container = if disk.is_read_only() {
-        ContainerBacking::open_read_only(&disk, &keys)?
-    } else {
-        match attach {
-            Some(progress) => {
-                let all = config.security.lock_mode()? == MemoryLockMode::All;
+        let container = ContainerBacking::open_read_only(&disk, &keys)?;
+        check(container.shape())?;
+        container
+    } else if let Some(progress) = attach {
+        let all = config.security.lock_mode()? == MemoryLockMode::All;
+        let cover = cover(section, &progress.wrote);
+        let container = ContainerBacking::open_checked(
+            &disk,
+            &keys,
+            &cover,
+            &*progress.recovering,
+            |shape| -> Result<(), DaemonError> {
+                check(shape)?;
                 if let Some(room) = crate::security::room_to_lock().filter(|_| all) {
-                    if maki_container::is_container(&*disk)? {
-                        let shape = maki_container::stored_shape(&*disk, &keys)?;
-                        check_room(section, &shape, room)?;
-                    }
+                    check_room(section, shape, room)?;
                 }
-                let cover = cover(section, &progress.wrote);
-                let container =
-                    ContainerBacking::open_with(&disk, &keys, &cover, &*progress.recovering)?;
-                container.report_paced_reads(&progress.recovering);
-                container
-            }
-            None => ContainerBacking::open(&disk, &keys)?,
-        }
+                Ok(())
+            },
+        )?;
+        container.report_paced_reads(&progress.recovering);
+        container
+    } else {
+        ContainerBacking::open_checked(&disk, &keys, &Cover::default(), &|| {}, check)?
     };
     let shape = container.shape();
-    check_configured(config, section, shape)?;
     if let (Some(interval), Some(_)) = (section.write_interval_ms, attach) {
         let batches = section.batches_per_interval();
         tracing::info!(
@@ -269,7 +273,7 @@ pub(crate) fn open(
             "the container is written at a steady pace, used or not"
         );
     }
-    Ok(Arc::new(container))
+    Ok(container)
 }
 
 #[cfg(test)]

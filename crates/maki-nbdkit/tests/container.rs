@@ -608,3 +608,57 @@ fn review_offline_inspection_reports_the_capacity_mismatch() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn review_a_rejected_buffer_setting_does_not_rewrite_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let path = dir.path().join("volume/container");
+    let before = fs::read(&path).unwrap();
+    let bad = raw.replace(
+        "write_buffer_bytes = \"1MiB\"",
+        "write_buffer_bytes = \"2MiB\"",
+    );
+    let config = parse_and_validate(&bad).unwrap();
+    let error = refusal(attach_from_config(&config).await);
+    assert!(
+        error.contains("backing.container.write_buffer_bytes is 2097152"),
+        "{error}"
+    );
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "attach changed the file"
+    );
+
+    // A writable offline check can finish a commit, too.
+    let error = refusal(build_backing_to_read(&config));
+    assert!(
+        error.contains("backing.container.write_buffer_bytes is 2097152"),
+        "{error}"
+    );
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "offline check changed the file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn review_inspection_keeps_the_layout_of_the_open_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let cfg = parse_and_validate(&raw).unwrap();
+    let inspection = maki_nbdkit::daemon::open_for_inspection(&cfg).unwrap();
+    let view = inspection.backing;
+    let old = maki_nbdkit::daemon::container_shape(&cfg).unwrap().unwrap();
+    let before = maki_format::superblock::load_volume_superblock(view.as_ref()).unwrap();
+    fs::rename(dir.path().join("volume"), dir.path().join("archived")).unwrap();
+    create(&raw.replace(CONTAINER, WRITE_OBLIVIOUS), false);
+    let now = maki_nbdkit::daemon::container_shape(&cfg).unwrap().unwrap();
+    let still = maki_format::superblock::load_volume_superblock(view.as_ref()).unwrap();
+    assert_eq!(before.superblock.volume_uuid, still.superblock.volume_uuid);
+    assert_ne!(now.layout, old.layout);
+    assert_eq!(inspection.container, Some(old));
+}
