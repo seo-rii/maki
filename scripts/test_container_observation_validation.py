@@ -820,6 +820,21 @@ class MeasureTests(unittest.TestCase):
             self.assertEqual(seen["p50_ms"], 250.0)
             self.assertEqual(seen["per_second"], 4.0)
 
+    def test_review_speed_rejects_a_disk_counter_reset(self):
+        # Sample before and after the fill, before and after a load, and
+        # after its detach. The last counter can fall but still exceed the
+        # one before the load.
+        for at, reset in ((1, (0, 0)), (3, (2, 20)), (4, (9, 17))):
+            samples = [(0, 1), (2, 15), (4, 16), (8, 20), (9, 25)]
+            samples[at] = reset
+            with self.subTest(at), mock.patch.object(observation.os, "sync"), \
+                    mock.patch.object(observation, "disk_traffic", side_effect=samples), \
+                    mock.patch.object(observation, "LOADS", observation.LOADS[:1]), \
+                    mock.patch.object(observation, "load", return_value=[0.001]), \
+                    mock.patch.object(observation.time, "monotonic", side_effect=itertools.count()), \
+                    self.assertRaisesRegex(ValueError, "disk"):
+                observation.measure_speed(self.arguments("speed"), "fixed", 0)
+
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
         clock = [0.0]
 
@@ -906,6 +921,13 @@ class MeasureTests(unittest.TestCase):
         orders = {tuple(k for k in self.trace_of(lambda _: TraceTests.BEAT, turn=turn)
                         if k in ("idle", "random write", "random read")) for turn in range(6)}
         self.assertEqual(len(orders), 6)
+
+    def test_review_trace_rejects_a_disk_counter_reset(self):
+        samples = itertools.chain([(1000, 1000)], itertools.repeat((1000, 0)))
+        with mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation, "disk_traffic", side_effect=samples), \
+                self.assertRaisesRegex(ValueError, "disk"):
+            self.trace_of(lambda _: TraceTests.BEAT)
 
     def test_a_disk_that_others_write_to_is_refused(self):
         """Its beats write 1.4 MiB/s; another 1.4 is no noise."""
