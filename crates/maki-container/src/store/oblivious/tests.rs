@@ -1901,8 +1901,14 @@ fn review_ended_reads_do_not_accumulate_requests() {
     let (_disk, store) = Disk::with_container();
     store.begin_pace();
     store.end_pace();
+    store.read(&[None], &mut |_, _| unreachable!()).unwrap();
     for _ in 0..3 {
-        assert!(store.read(&[Some(5)], &mut |_, _| {}).is_err());
+        let error = store
+            .read(&[None, Some(5)], &mut |_, _| unreachable!())
+            .unwrap_err();
+        assert!(error.to_string().contains("read no more"));
     }
-    assert_eq!(store.desk.queue.lock().wanted.len(), 0);
+    let queue = store.desk.queue.lock();
+    assert!(queue.wanted.is_empty());
+    assert_eq!(queue.tickets, 0);
 }
