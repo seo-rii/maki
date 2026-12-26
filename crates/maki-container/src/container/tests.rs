@@ -303,3 +303,69 @@ fn a_page_of_the_commit_under_way_is_read_for_once() {
         .enumerate()
         .all(|(at, byte)| *byte == expected(at)));
 }
+
+#[test]
+fn review_waiter_observes_failure_even_if_the_retry_finishes_first() {
+    let (container, _) = between();
+    let f = container.open("file", false).unwrap();
+    f.write_at(0, &[1]).unwrap();
+    let shared = &container.shared;
+    std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::channel();
+        let waiter = scope.spawn(move || {
+            shared.wait(|state, changes| {
+                let done = state.durable >= changes;
+                if !done {
+                    send.send(()).unwrap();
+                }
+                done
+            })
+        });
+        recv.recv_timeout(Duration::from_secs(10)).unwrap();
+        {
+            // The observed state of a waiter that was scheduled only after the retry.
+            let mut state = shared.state.lock();
+            let changes = state.changes;
+            assert!(state.durable < changes);
+            state.finish_attempt(changes, Some(&io::Error::from_raw_os_error(5)));
+            shared.attempted.notify_all();
+            state.finish_attempt(changes, None);
+        }
+        shared.attempted.notify_all();
+        assert_eq!(waiter.join().unwrap().unwrap_err().raw_os_error(), Some(5));
+    });
+}
+
+#[test]
+fn a_commit_only_reports_to_waiters_for_the_changes_it_had() {
+    let (container, _) = between();
+    let f = container.open("file", false).unwrap();
+    f.write_at(0, &[1]).unwrap();
+    let mut state = container.shared.state.lock();
+    let first = state.watch();
+    let also_first = state.watch();
+    assert!(Arc::ptr_eq(&first, &also_first));
+    drop(state);
+    f.write_at(1, &[2]).unwrap();
+    let mut state = container.shared.state.lock();
+    let next = state.watch();
+    let error = io::Error::from_raw_os_error(5);
+    state.finish_attempt(first.changes, Some(&error));
+    assert_eq!(also_first.failure.get().unwrap().raw_os_error(), Some(5));
+    assert!(next.failure.get().is_none());
+
+    // The retry and a new caller see the later success. A subsequent
+    // failure cannot change their result or that of the first caller.
+    let retry = state.watch();
+    state.finish_attempt(next.changes, None);
+    drop(state);
+    f.write_at(2, &[3]).unwrap();
+    let mut state = container.shared.state.lock();
+    let later = state.watch();
+    state.finish_attempt(later.changes, Some(&error));
+    assert!(next.failure.get().is_none());
+    assert!(retry.failure.get().is_none());
+    assert!(first.failure.get().is_some());
+    assert!(later.failure.get().is_some());
+    assert!(state.attempts.is_empty());
+}
