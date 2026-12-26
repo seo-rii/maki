@@ -321,6 +321,19 @@ impl Shape {
         Some(shape(low))
     }
 
+    /// A caller can change the public fields after planning. Creation and
+    /// reopening must agree on the division of the container.
+    pub(crate) fn matches_layout(&self) -> bool {
+        Self::divide(
+            self.layout,
+            self.total_pages,
+            self.write_buffer_pages,
+            self.file_capacity(),
+        )
+        .as_ref()
+            == Some(self)
+    }
+
     /// The shape of a container for `need`: of `size` bytes, or of the
     /// smallest class that fits when no size is given.
     pub fn for_need(

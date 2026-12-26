@@ -122,12 +122,6 @@ impl Root {
 
     fn check(&self) -> io::Result<()> {
         let shape = &self.shape;
-        let expected = Shape::divide(
-            shape.layout,
-            shape.total_pages,
-            shape.write_buffer_pages,
-            shape.file_capacity(),
-        );
         let size = u64::from(self.group_size);
         let possible = match shape.layout {
             Layout::Fixed => size <= shape.group_pages() && self.written == 0,
@@ -144,7 +138,7 @@ impl Root {
         };
         let steps = shape.layout != Layout::Fixed;
         if self.id == [0; 16]
-            || expected.as_ref() != Some(shape)
+            || !shape.matches_layout()
             || !possible
             || (self.commit == 0 && size != 0)
             || (self.commit != 0 && size == 0 && !steps)
