@@ -635,3 +635,21 @@ async fn review_a_rejected_buffer_setting_does_not_rewrite_the_container() {
         .count();
     assert_eq!(changed, 0, "changed pages after refusal");
 }
+
+#[cfg(unix)]
+#[test]
+fn review_inspection_keeps_the_layout_of_the_open_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let cfg = parse_and_validate(&raw).unwrap();
+    let view = build_backing_to_inspect(&cfg).unwrap();
+    let old = maki_nbdkit::daemon::container_shape(&cfg).unwrap().unwrap();
+    let before = maki_format::superblock::load_volume_superblock(view.as_ref()).unwrap();
+    fs::rename(dir.path().join("volume"), dir.path().join("archived")).unwrap();
+    create(&raw.replace(CONTAINER, WRITE_OBLIVIOUS), false);
+    let now = maki_nbdkit::daemon::container_shape(&cfg).unwrap().unwrap();
+    let still = maki_format::superblock::load_volume_superblock(view.as_ref()).unwrap();
+    assert_eq!(before.superblock.volume_uuid, still.superblock.volume_uuid);
+    assert_eq!(now.layout, old.layout);
+}
