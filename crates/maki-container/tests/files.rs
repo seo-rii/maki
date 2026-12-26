@@ -197,6 +197,40 @@ fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space(layout: La
     container.sync_dir("").unwrap();
 }
 
+#[test]
+fn a_synced_parent_survives_a_failed_create_dir_all() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let child = format!("parent/{}", "x".repeat(112));
+    let error = container.create_dir_all(&child).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    container.create_dir_all("parent").unwrap();
+    container.sync_dir("").unwrap();
+    drop(container);
+    assert!(open(&disk).unwrap().exists("parent").unwrap());
+}
+
+#[test]
+fn a_sparse_tail_past_the_last_chunk_does_not_discard_that_chunk() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let file = container.open("sparse", true).unwrap();
+    let end = (u64::from(u32::MAX) + 1) * CHUNK_BYTES;
+    file.write_at(end - 1, &[42]).unwrap();
+    file.set_len(end + 1).unwrap();
+    file.set_len(end).unwrap();
+    file.set_len(end + CHUNK_BYTES * 2).unwrap();
+    file.punch_hole(end + CHUNK_BYTES, CHUNK_BYTES).unwrap();
+    let mut bytes = [0; 2];
+    file.read_at(end - 1, &mut bytes).unwrap();
+    assert_eq!(bytes, [42, 0]);
+    file.punch_hole(end - CHUNK_BYTES, 2 * CHUNK_BYTES).unwrap();
+    file.read_at(end - 1, &mut bytes).unwrap();
+    assert_eq!(bytes, [0, 0]);
+}
+
 fn locks_exclude_like_flock_and_one_attach_excludes_another(layout: Layout) {
     let disk = memory();
     create(layout, &disk, 8);
