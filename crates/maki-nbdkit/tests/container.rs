@@ -626,14 +626,21 @@ async fn review_a_rejected_buffer_setting_does_not_rewrite_the_container() {
         error.contains("backing.container.write_buffer_bytes is 2097152"),
         "{error}"
     );
-    let after = fs::read(&path).unwrap();
-    assert_eq!(after.len(), before.len());
-    let changed = before
-        .chunks(4096)
-        .zip(after.chunks(4096))
-        .filter(|(a, b)| a != b)
-        .count();
-    assert_eq!(changed, 0, "changed pages after refusal");
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "attach changed the file"
+    );
+
+    // A writable offline check can finish a commit, too.
+    let error = refusal(build_backing_to_read(&config));
+    assert!(
+        error.contains("backing.container.write_buffer_bytes is 2097152"),
+        "{error}"
+    );
+    assert!(
+        fs::read(&path).unwrap() == before,
+        "offline check changed the file"
+    );
 }
 
 #[cfg(unix)]
