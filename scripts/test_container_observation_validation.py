@@ -570,6 +570,18 @@ class VolumeTests(unittest.TestCase):
                 self.assertRaises(RuntimeError), self.volume() as volume, volume.attached():
             time.sleep(0.2)
 
+    def test_review_unload_failure_is_an_error_even_with_clean_exit(self):
+        self.program("nbdkit", f'echo $$ > "{self.root}/pid"; '
+                     'trap "echo maki-nbdkit: shutdown during unload failed: flush >&2; exit 0" TERM; '
+                     "while :; do sleep 0.01; done")
+
+        def client(socket, alive):
+            self.daemon()
+            return argparse.Namespace(handle=argparse.Namespace(shutdown=lambda: None))
+        with mock.patch.object(observation, "Client", client), \
+                self.assertRaises(RuntimeError), self.volume() as volume, volume.attached():
+            time.sleep(0.2)
+
     def test_all_of_a_volume_is_filled_without_its_pace(self):
         self.program("nbdkit", f'echo $$ > "{self.root}/pid"; cat "{self.work}"/*/config.toml '
                      f'> "{self.root}/configured"; trap "exit 0" TERM; '
