@@ -83,6 +83,28 @@ impl History {
     }
 }
 
+/// A damaged version byte must not hide the other copies, wherever the
+/// damaged one lies. A file with only unknown markers is still refused.
+fn a_damaged_root_marker_does_not_hide_the_others(layout: Layout) {
+    let history = history(layout);
+    let mut damaged = history.second.clone();
+    for page in history.roots() {
+        let start = page * PAGE;
+        let version = start + maki_container::MAGIC.len() - 1;
+        let mut one = history.second.clone();
+        one[version] ^= 1;
+        damaged[version] ^= 1;
+        history.put(&one);
+        let container = open(&history.disk).unwrap();
+        assert_eq!(history.value(&container).unwrap(), 2);
+        drop(container);
+        assert!(image(&*history.disk)[start..].starts_with(maki_container::MAGIC));
+    }
+    history.put(&damaged);
+    let error = open(&history.disk).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+}
+
 fn any_one_damaged_root_page_is_repaired_from_the_others(layout: Layout) {
     let history = history(layout);
     for page in history.roots() {
@@ -104,6 +126,56 @@ fn any_one_damaged_root_page_is_repaired_from_the_others(layout: Layout) {
             let container = open(&history.disk).unwrap();
             assert_eq!(history.value(&container).unwrap(), 2, "then {lost}");
         }
+    }
+}
+
+/// Lose the older roots, then cut the repair or the first commit after it.
+/// Even a torn descriptor must leave the acknowledged value recoverable.
+#[test]
+fn fixed_rebuilds_a_missing_generation_before_the_next_commit() {
+    use maki_test_support::crash_backing::sweep;
+
+    let history = history(Layout::Fixed);
+    let changed = history.changed();
+    let older: Vec<_> = history
+        .roots()
+        .into_iter()
+        .filter(|page| !changed.contains(page))
+        .collect();
+    assert_eq!(older.len(), 2);
+    history.damage(&older);
+    let damaged = image(&*history.disk);
+    let view = open_read_only_unlocked(&history.disk);
+    assert_eq!(history.value(&view).unwrap(), 2);
+    drop(view);
+    let run = |disk| -> io::Result<()> {
+        let container = open(&disk)?;
+        let file = container.open("f", false)?;
+        file.write_at(0, &[3; 3 * DATA])?;
+        file.sync_data()
+    };
+    let whole = common::machine(&damaged);
+    let count = sweep::count_operations(&[&whole], || run(common::process(&whole)).unwrap());
+    for cut in 0..=count {
+        let machine = common::machine(&damaged);
+        // A cut before a sync means it never ran. Keep the writes pending
+        // so the model can tear the last one even at a sync boundary.
+        machine.set_lenient_sync_failures(true);
+        sweep::die_at(&[&machine], cut);
+        let synced = run(common::process(&machine)).is_ok();
+        sweep::heal(&[&machine]);
+        // The last write before each sync reaches only its first sector.
+        machine.crash_keep_torn_prefix(CONTAINER, 512);
+        let disk = common::process(&machine);
+        let container = open(&disk).unwrap_or_else(|error| panic!("cut {cut}: {error}"));
+        let found = history.value(&container).unwrap();
+        assert!(found == 3 || (!synced && found == 2), "cut {cut}: {found}");
+    }
+    // Without a cut, the repair and the next commit each published a root.
+    let after = image(&whole);
+    for page in history.roots() {
+        let range = page * PAGE..(page + 1) * PAGE;
+        assert!(after[range.clone()] != history.second[range], "root {page}");
     }
 }
 
@@ -319,6 +391,7 @@ fn moved_page_is_refused(batch_pages: Option<u32>) {
 }
 
 for_each_layout! {
+    fn a_damaged_root_marker_does_not_hide_the_others;
     fn any_one_damaged_root_page_is_repaired_from_the_others;
     fn a_commit_without_its_root_is_found;
     fn a_damaged_place_fails_its_own_file_alone;

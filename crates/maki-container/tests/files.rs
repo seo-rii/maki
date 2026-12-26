@@ -282,6 +282,18 @@ fn a_read_only_container_answers_reads_and_refuses_every_change(layout: Layout) 
     assert!(common::image(&*disk) == before, "a read changed the disk");
 }
 
+#[test]
+fn a_zero_identity_is_rejected_before_creation() {
+    let disk = memory();
+    let shape = common::shape(Layout::Fixed, 8);
+    let result = ContainerBacking::create(&disk, &KEYS, shape, [0; 16], |_| Ok::<_, ()>(()));
+    assert!(matches!(
+        result,
+        Err(maki_container::CreateError::Container(error)) if error.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(disk.list("").unwrap().is_empty());
+}
+
 fn only_an_empty_directory_becomes_a_container(layout: Layout) {
     let disk = memory();
     disk.open("superblock.a", true).unwrap();
