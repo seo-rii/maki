@@ -558,3 +558,15 @@ fn container_settings_are_checked_before_anything_is_created() {
     }
     assert!(!dir.path().join("volume").exists());
 }
+
+#[test]
+fn review_full_buffer_at_one_batch_per_beat_fits_the_documented_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let section = WRITE_OBLIVIOUS.replace("batch_pages = 8", "batch_pages = 16");
+    let raw = configuration(
+        dir.path(),
+        &format!("{section}\nwrite_interval_ms = 1000\nbatches_per_interval = 1"),
+    );
+    parse_and_validate(&raw)
+        .expect("264 pages in groups of 16 at one per second should take 17 seconds");
+}
