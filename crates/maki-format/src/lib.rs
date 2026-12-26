@@ -71,16 +71,24 @@ pub mod layout {
     ];
 
     /// Runtime files may coexist with a plain volume only outside its
-    /// reserved names. The rollback marker is special: even a directory
-    /// with this name would change how the backing is opened. It does
-    /// not belong in ROOT_METADATA, which describes actual volume files.
+    /// reserved names. Even a directory with a container or rollback
+    /// marker's name would change how the backing is opened.
     pub(crate) fn reserves_plain_path(relative: &std::path::Path) -> bool {
+        use maki_backing::container;
+
         let mut entries = relative.iter();
         let Some(entry) = entries.next().and_then(|s| s.to_str()) else {
             return false;
         };
         if ROOT_METADATA.contains(&entry)
-            || matches!(entry, VOLUME_LOCK | maki_backing::ROLLBACK_MARKER)
+            || matches!(
+                entry,
+                VOLUME_LOCK
+                    | maki_backing::ROLLBACK_MARKER
+                    | container::CONTAINER
+                    | container::STAGED
+                    | container::LOCK
+            )
         {
             return true;
         }
