@@ -463,7 +463,7 @@ fn review_mixed_reads_after_a_failed_home_write() {
         file.write_at((index * DATA) as u64, &[3; DATA]).unwrap();
         file.sync_data().unwrap();
         let mut separately = [0; 3 * DATA];
-        for (i, page) in separately.chunks_exact_mut(DATA).enumerate() {
+        for (i, page) in separately.as_chunks_mut::<DATA>().0.iter_mut().enumerate() {
             file.read_at((i * DATA) as u64, page).unwrap();
             let expected = if i == index { 3 } else { 2 };
             assert!(page.iter().all(|&byte| byte == expected));
