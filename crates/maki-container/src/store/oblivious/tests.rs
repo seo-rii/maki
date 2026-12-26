@@ -1894,3 +1894,14 @@ fn review_a_stale_copy_does_not_replace_the_previous_root() {
     let repaired = root::load(&*disk.file, &*disk.root_cipher).unwrap();
     assert_eq!(repaired.before, Some(previous));
 }
+
+#[test]
+fn review_ended_reads_do_not_accumulate_requests() {
+    let (_disk, store) = Disk::with_container();
+    store.begin_pace();
+    store.end_pace();
+    for _ in 0..3 {
+        assert!(store.read(&[Some(5)], &mut |_, _| {}).is_err());
+    }
+    assert_eq!(store.desk.queue.lock().wanted.len(), 0);
+}
