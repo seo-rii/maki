@@ -291,6 +291,10 @@ impl Shared {
             Err(read_only())
         } else if self.released.load(Ordering::Acquire) {
             Err(io::Error::other("the container was released"))
+        } else if self.paced && self.state.lock().ended {
+            // The beat can stop before release_writer. Nothing can
+            // commit any new changes once the writer has exited.
+            Err(io::Error::other("the container is written no more"))
         } else {
             Ok(())
         }
@@ -360,9 +364,8 @@ impl Shared {
     /// made before it, so the order that the steps of a barrier need is
     /// there without one.
     fn sync(&self) -> io::Result<()> {
-        self.writable()?;
         if self.in_barrier.lock().contains(&thread::current().id()) {
-            return Ok(());
+            return self.writable();
         }
         self.make_durable()
     }
@@ -1219,12 +1222,16 @@ impl Backing for ContainerBacking {
                 if self.shared.released.load(Ordering::Acquire) {
                     break;
                 }
-                self.shared.make_durable()?;
                 let state = self.shared.state.lock();
-                // A file that was let go meanwhile may have been a change.
+                // An already drained writer can be released even if its
+                // beat ended first. Check again after each commit in case
+                // the last handle of an unlinked file was dropped meanwhile.
                 if state.durable == state.fs.revision() {
                     self.shared.released.store(true, Ordering::Release);
+                    break;
                 }
+                drop(state);
+                self.shared.make_durable()?;
             }
             pacer.stop();
         }

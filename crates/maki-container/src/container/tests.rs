@@ -389,7 +389,7 @@ fn review_a_stopped_pacer_cannot_accept_more_writes() {
     })
     .unwrap();
 
-    let cover = Cover {
+    let cover = || Cover {
         resident: false,
         pace: Some(Pace {
             batches: 1,
@@ -397,7 +397,7 @@ fn review_a_stopped_pacer_cannot_accept_more_writes() {
             wrote: Arc::new(|| {}),
         }),
     };
-    let container = ContainerBacking::open_with(&disk, &keys, &cover, &|| {}).unwrap();
+    let container = ContainerBacking::open_with(&disk, &keys, &cover(), &|| {}).unwrap();
     let file = container.open("file", false).unwrap();
     // The beat can end independently of release_writer. Join the thread
     // before attempting any new changes.
@@ -411,4 +411,17 @@ fn review_a_stopped_pacer_cannot_accept_more_writes() {
     file.read_at(0, &mut data).unwrap();
     assert_eq!(data, [1]);
     assert_eq!(file.len().unwrap(), 1);
+    container.release_writer().unwrap();
+    container.release_writer().unwrap();
+    drop((file, container));
+
+    // A writer stopped with work outstanding cannot report a clean release.
+    let container = ContainerBacking::open_with(&disk, &keys, &cover(), &|| {}).unwrap();
+    container
+        .open("file", false)
+        .unwrap()
+        .write_at(0, &[3])
+        .unwrap();
+    container.shared.pacer.as_ref().unwrap().stop();
+    assert!(container.release_writer().is_err());
 }
