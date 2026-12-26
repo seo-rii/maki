@@ -92,8 +92,19 @@ impl Interval {
 
     /// Wait until `lead` before the next beat that is not over.
     fn wait(&self, lead: Duration) -> Option<parking_lot::MutexGuard<'_, Schedule>> {
+        self.wait_with(lead, Instant::now, |schedule, until| {
+            self.stopped.wait_until(schedule, until);
+        })
+    }
+
+    fn wait_with(
+        &self,
+        lead: Duration,
+        clock: impl Fn() -> Instant,
+        park: impl Fn(&mut parking_lot::MutexGuard<'_, Schedule>, Instant),
+    ) -> Option<parking_lot::MutexGuard<'_, Schedule>> {
         let mut schedule = self.schedule.lock();
-        let now = Instant::now();
+        let now = clock();
         let mut next = schedule.next.unwrap_or(now + self.interval);
         let missed = beats_over(next, now, self.interval);
         next += self.interval * missed;
@@ -113,11 +124,10 @@ impl Interval {
         }
         while !schedule.stopped {
             let until = next.checked_sub(lead);
-            if until.is_none_or(|until| until <= Instant::now()) {
+            if until.is_none_or(|until| until <= clock()) {
                 return Some(schedule);
             }
-            self.stopped
-                .wait_until(&mut schedule, until.expect("checked"));
+            park(&mut schedule, until.expect("checked"));
         }
         None
     }
@@ -220,6 +230,48 @@ mod tests {
             beats_over(next, next + Duration::from_secs(5_000_000), MS),
             u32::MAX
         );
+    }
+
+    #[test]
+    fn review_waking_after_another_beat_waits_for_the_next_deadline() {
+        use maki_crypto::clock::Clock;
+        use maki_test_support::ManualClock;
+
+        let clock = ManualClock::new();
+        let start = Instant::now();
+        let beat = Interval::new(100 * MS);
+        let schedule = beat
+            .wait_with(
+                Duration::ZERO,
+                || start + clock.now(),
+                |_, until| {
+                    // The first wakeup arrives between the second and third beats.
+                    clock.set((until - start).max(250 * MS));
+                },
+            )
+            .unwrap();
+        assert_eq!(clock.now(), 300 * MS);
+        assert_eq!(schedule.missed, 2);
+        assert_eq!(schedule.next, Some(start + 300 * MS));
+    }
+
+    #[test]
+    fn review_a_long_pause_does_not_leave_a_deadline_in_the_past() {
+        let start = Instant::now();
+        let beat = Interval::new(Duration::from_nanos(1));
+        beat.schedule.lock().next = Some(start + beat.interval);
+        let resumed = start + Duration::from_secs(5);
+        let schedule = beat.wait_with(
+            Duration::ZERO,
+            || resumed,
+            |schedule, _| {
+                schedule.stopped = true;
+            },
+        );
+        assert!(schedule.is_none(), "a stale beat was issued");
+        let schedule = beat.schedule.lock();
+        assert_eq!(schedule.next, Some(resumed + beat.interval));
+        assert_eq!(schedule.missed, 5_000_000_000);
     }
 
     /// What is late waits for the next beat of the same schedule.
