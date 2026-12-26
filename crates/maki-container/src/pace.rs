@@ -276,6 +276,33 @@ mod tests {
     }
 
     #[test]
+    fn review_repeated_late_wakeups_still_allow_progress() {
+        use maki_crypto::clock::Clock;
+        use maki_test_support::ManualClock;
+
+        let clock = ManualClock::new();
+        let start = Instant::now();
+        let beat = Interval::new(100 * MS);
+        let schedule = beat
+            .wait_with(
+                Duration::ZERO,
+                || start + clock.now(),
+                |schedule, until| {
+                    // Every wait takes a full interval longer than requested.
+                    // Bound this test even if the writer keeps rescheduling.
+                    if clock.now() > 400 * MS {
+                        schedule.stopped = true;
+                    }
+                    clock.set(until - start + 101 * MS);
+                },
+            )
+            .expect("the writer never made progress");
+        assert_eq!(clock.now(), 401 * MS);
+        assert_eq!(schedule.next, Some(start + 400 * MS));
+        assert_eq!(schedule.missed, 3);
+    }
+
+    #[test]
     fn review_a_long_pause_does_not_leave_a_deadline_in_the_past() {
         let start = Instant::now();
         let beat = Interval::new(Duration::from_nanos(1));
