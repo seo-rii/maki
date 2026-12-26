@@ -11,6 +11,7 @@
 //! the log half that repeats them is used again two commits later.
 
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -193,23 +194,16 @@ impl Fixed {
 }
 
 impl Fixed {
-    fn read_run(&self, first: u64, count: usize, sink: &mut Sink<'_>) -> io::Result<()> {
-        let unsettled = self.unsettled.read().clone();
-        let wanted = first..first + count as u64;
-        if unsettled.range(wanted.clone()).count() == count {
-            for (at, id) in wanted.enumerate() {
-                sink(at, &unsettled[&id].0);
-            }
+    fn read_homes(&self, first: u64, range: Range<usize>, sink: &mut Sink<'_>) -> io::Result<()> {
+        if range.is_empty() {
             return Ok(());
         }
-        let mut buffer = vec![0; count * PAGE];
         let home = self.shape.homes() + first;
-        self.file.read_at(home * PAGE as u64, &mut buffer)?;
-        for ((at, id), frame) in wanted.enumerate().zip(buffer.as_chunks_mut::<PAGE>().0) {
-            if let Some(data) = unsettled.get(&id) {
-                sink(at, &data.0);
-                continue;
-            }
+        let mut buffer = vec![0; range.len() * PAGE];
+        self.file
+            .read_at((home + range.start as u64) * PAGE as u64, &mut buffer)?;
+        for (at, frame) in range.zip(buffer.as_chunks_mut::<PAGE>().0) {
+            let id = first + at as u64;
             let (label, data) = page::open(&*self.cipher, home + at as u64, frame)?;
             if (label.kind, label.id) != (Kind::Data, id) {
                 return Err(corrupt("another page in a container page's place"));
@@ -225,8 +219,18 @@ impl Fixed {
 
 impl Store for Fixed {
     fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()> {
+        let unsettled = self.unsettled.read().clone();
         by_runs(wanted, sink, |first, count, sink| {
-            self.read_run(first, count, sink)
+            // The home of an unsettled page may be unreadable. Read only
+            // the stretches between those pages from disk.
+            let mut start = 0;
+            for (&id, data) in unsettled.range(first..first + count as u64) {
+                let at = (id - first) as usize;
+                self.read_homes(first, start..at, sink)?;
+                sink(at, &data.0);
+                start = at + 1;
+            }
+            self.read_homes(first, start..count, sink)
         })
     }
 
