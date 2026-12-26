@@ -572,6 +572,22 @@ fn review_full_buffer_at_one_batch_per_beat_fits_the_documented_limit() {
 }
 
 #[test]
+fn the_pace_counts_pending_reads_and_groups_steps_by_beat() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |layout: &str, interval: u32, batches: u32| {
+        let section =
+            format!("{layout}\nwrite_interval_ms = {interval}\nbatches_per_interval = {batches}");
+        parse_and_validate(&configuration(dir.path(), &section))
+    };
+    // The 264 pages fill 33 batches. An oblivious container can need
+    // one step for earlier reads before the first batch of new pages.
+    check(WRITE_OBLIVIOUS, 600, 1).unwrap();
+    let error = refusal(check(OBLIVIOUS, 600, 1));
+    assert!(error.contains("34 intervals, 20.4 s"), "{error}");
+    check(OBLIVIOUS, 1000, 2).unwrap();
+}
+
+#[test]
 fn review_offline_inspection_reports_the_capacity_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     let raw = configuration(dir.path(), CONTAINER);

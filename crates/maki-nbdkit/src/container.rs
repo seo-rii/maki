@@ -97,15 +97,15 @@ fn check_pace(section: &ContainerSection, shape: &Shape) -> Result<(), ConfigErr
         return Ok(());
     };
     let batches = section.batches_per_interval();
-    let beats = u64::from(shape.most_batches().div_ceil(batches));
-    let takes = Duration::from_millis(interval) * beats as u32;
+    let beats = shape.batches_before_padding().div_ceil(batches);
+    let takes = Duration::from_millis(interval) * beats;
     if takes > LONGEST_COMMIT {
         return Err(invalid(format!(
             "[backing.container] with write_interval_ms = {interval} and batches_per_interval = \
              {batches}, a full write buffer takes {beats} intervals, {} s, to write, and at most \
              {} s are allowed; use a shorter interval, more batches or batch_pages, or a smaller \
              write_buffer_bytes",
-            takes.as_secs(),
+            takes.as_secs_f64(),
             LONGEST_COMMIT.as_secs(),
         )));
     }
