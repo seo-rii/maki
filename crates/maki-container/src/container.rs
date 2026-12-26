@@ -3,7 +3,6 @@
 
 use std::io;
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
@@ -98,8 +97,6 @@ struct Shared {
     attempted: Condvar,
     /// The threads that have begun a barrier, once for each.
     in_barrier: Mutex<Vec<ThreadId>>,
-    /// [`Backing::release_writer`] succeeded.
-    released: AtomicBool,
     /// Released last, once no handle can use the container any more.
     _lock: Arc<dyn VolumeLock>,
 }
@@ -118,6 +115,8 @@ struct State {
     attempts: Vec<Arc<Attempt>>,
     /// A paced container commits nothing any more.
     ended: bool,
+    /// The paced writer has drained and is releasing the session.
+    released: bool,
 }
 
 /// Waiters for the same changes share one result. Success is recorded in
@@ -137,6 +136,7 @@ impl State {
             durable: 0,
             attempts: Vec::new(),
             ended: false,
+            released: false,
         }
     }
 
@@ -286,14 +286,24 @@ impl Drop for End<'_> {
 }
 
 impl Shared {
-    fn writable(&self) -> io::Result<()> {
+    /// Check the writer under the same lock that protects the change.
+    /// A partial write must check again after reading the previous page.
+    fn for_update(&self) -> io::Result<MutexGuard<'_, State>> {
         if self.read_only {
-            Err(read_only())
-        } else if self.released.load(Ordering::Acquire) {
-            Err(io::Error::other("the container was released"))
-        } else {
-            Ok(())
+            return Err(read_only());
         }
+        let state = self.state.lock();
+        if state.released {
+            Err(io::Error::other("the container was released"))
+        } else if state.ended {
+            Err(io::Error::other("the container is written no more"))
+        } else {
+            Ok(state)
+        }
+    }
+
+    fn writable(&self) -> io::Result<()> {
+        self.for_update().map(drop)
     }
 
     /// Commit at every beat until there is none.
@@ -333,7 +343,7 @@ impl Shared {
     /// Wait for the commits of [`Self::keep_pace`] until `done`, or until
     /// one fails that had every change made before the call.
     fn wait(&self, done: impl Fn(&State, u64) -> bool) -> io::Result<()> {
-        let mut state = self.state.lock();
+        let mut state = self.for_update()?;
         let changes = state.fs.revision();
         let mut pending = None;
         loop {
@@ -360,20 +370,18 @@ impl Shared {
     /// made before it, so the order that the steps of a barrier need is
     /// there without one.
     fn sync(&self) -> io::Result<()> {
-        self.writable()?;
         if self.in_barrier.lock().contains(&thread::current().id()) {
-            return Ok(());
+            return self.writable();
         }
         self.make_durable()
     }
 
     /// Commit every change made before the call, if any is not durable.
     fn make_durable(&self) -> io::Result<()> {
-        self.writable()?;
         if self.paced {
             return self.wait(|state, changes| state.durable >= changes);
         }
-        let wanted = self.state.lock().fs.revision();
+        let wanted = self.for_update()?.fs.revision();
         let _turn = self.turn.lock();
         // Another caller's commit may have carried them while this one
         // waited for its turn.
@@ -493,7 +501,7 @@ impl Shared {
         let mut read: Option<(Place, io::Result<Data>)> = None;
         let mut counted = false;
         loop {
-            let mut state = self.state.lock();
+            let mut state = self.for_update()?;
             let place = state.fs.place(id, page).filter(|place| place.present);
             let joined = place.is_some_and(|place| state.dirty.contains_key(&place.page));
             if !joined && !self.has_room(&state) {
@@ -592,7 +600,8 @@ impl Shared {
             });
         };
         if head == 0 {
-            finish(&mut self.state.lock());
+            let mut state = self.for_update()?;
+            finish(&mut state);
             return Ok(());
         }
         self.clear_in_page(id, first, head..DATA, finish)
@@ -619,8 +628,7 @@ impl Shared {
     }
 
     fn set_len(&self, id: u32, len: u64) -> io::Result<()> {
-        self.writable()?;
-        let mut state = self.state.lock();
+        let mut state = self.for_update()?;
         let held = state.fs.len(id);
         if len < held {
             drop(state);
@@ -643,12 +651,12 @@ impl Shared {
     }
 
     fn allocate(&self, id: u32, offset: u64, len: u64) -> io::Result<()> {
-        self.writable()?;
+        let mut state = self.for_update()?;
         let end = offset.checked_add(len).ok_or_else(too_large)?;
         if len == 0 {
             return Ok(());
         }
-        self.state.lock().fs.reserve_range(id, offset, end)
+        state.fs.reserve_range(id, offset, end)
     }
 
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -872,7 +880,6 @@ impl ContainerBacking {
             paced: pace.is_some(),
             attempted: Condvar::new(),
             in_barrier: Mutex::default(),
-            released: AtomicBool::new(false),
             _lock: lock,
         });
         let pacer = pace.map(|pace| {
@@ -1176,10 +1183,11 @@ impl ContainerBacking {
     }
 
     fn open_file(&self, path: &str, create: bool) -> io::Result<ContainerFile> {
-        if create {
-            self.shared.writable()?;
-        }
-        let mut state = self.shared.state.lock();
+        let mut state = if create {
+            self.shared.for_update()?
+        } else {
+            self.shared.state.lock()
+        };
         let id = state.fs.open(path, create)?;
         Ok(self.hold(&mut state, id))
     }
@@ -1216,15 +1224,19 @@ impl Backing for ContainerBacking {
     fn release_writer(&self) -> io::Result<()> {
         if let Some(pacer) = &self.shared.pacer {
             loop {
-                if self.shared.released.load(Ordering::Acquire) {
+                let mut state = self.shared.state.lock();
+                if state.released {
                     break;
                 }
-                self.shared.make_durable()?;
-                let state = self.shared.state.lock();
-                // A file that was let go meanwhile may have been a change.
+                // An already drained writer can be released even if its
+                // beat ended first. Check again after each commit in case
+                // the last handle of an unlinked file was dropped meanwhile.
                 if state.durable == state.fs.revision() {
-                    self.shared.released.store(true, Ordering::Release);
+                    state.released = true;
+                    break;
                 }
+                drop(state);
+                self.shared.make_durable()?;
             }
             pacer.stop();
         }
@@ -1252,24 +1264,19 @@ impl Backing for ContainerBacking {
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
-        self.shared.writable()?;
         self.shared
-            .state
-            .lock()
+            .for_update()?
             .change(|fs, freed| fs.remove(path, freed))
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.shared.writable()?;
         self.shared
-            .state
-            .lock()
+            .for_update()?
             .change(|fs, freed| fs.rename(from, to, freed))
     }
 
     fn create_dir_all(&self, path: &str) -> io::Result<()> {
-        self.shared.writable()?;
-        self.shared.state.lock().fs.create_dir_all(path)
+        self.shared.for_update()?.fs.create_dir_all(path)
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {
@@ -1283,7 +1290,6 @@ impl Backing for ContainerBacking {
     }
 
     fn try_lock(&self, path: &str) -> io::Result<Box<dyn VolumeLock>> {
-        self.shared.writable()?;
         self.lock_file(path, true, false)
     }
 
