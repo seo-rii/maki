@@ -75,6 +75,18 @@ impl Layout {
         }
     }
 
+    pub(crate) fn check_batch_size(self) -> io::Result<()> {
+        if let Some(pages) = self
+            .batch_pages()
+            .filter(|n| !Self::BATCH_SIZES.contains(n))
+        {
+            return Err(input(format!(
+                "unsupported container batch size of {pages} pages"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_code(code: u32, batch_pages: u32) -> Option<Self> {
         let batches = Self::BATCH_SIZES.contains(&batch_pages);
         match code {
@@ -317,6 +329,7 @@ impl Shape {
         write_buffer_bytes: u64,
         size: Option<u64>,
     ) -> io::Result<Self> {
+        layout.check_batch_size()?;
         let buffer = u32::try_from(write_buffer_bytes / DATA as u64)
             .ok()
             .filter(|pages| *pages >= CHUNK_PAGES as u32)
