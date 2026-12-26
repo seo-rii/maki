@@ -1578,6 +1578,7 @@ fn while_reading<T: Send>(
         let done = commit();
         // Whoever is not answered never will be.
         store.end_pace();
+        assert!(store.desk.queue.lock().wanted.is_empty());
         let answers = readers.into_iter().map(|reader| reader.join().unwrap());
         let answers = answers.collect();
         *store.desk.queue.lock() = Queue {
@@ -1893,4 +1894,21 @@ fn review_a_stale_copy_does_not_replace_the_previous_root() {
     drop(reopened);
     let repaired = root::load(&*disk.file, &*disk.root_cipher).unwrap();
     assert_eq!(repaired.before, Some(previous));
+}
+
+#[test]
+fn review_ended_reads_do_not_accumulate_requests() {
+    let (_disk, store) = Disk::with_container();
+    store.begin_pace();
+    store.end_pace();
+    store.read(&[None], &mut |_, _| unreachable!()).unwrap();
+    for _ in 0..3 {
+        let error = store
+            .read(&[None, Some(5)], &mut |_, _| unreachable!())
+            .unwrap_err();
+        assert!(error.to_string().contains("read no more"));
+    }
+    let queue = store.desk.queue.lock();
+    assert!(queue.wanted.is_empty());
+    assert_eq!(queue.tickets, 0);
 }

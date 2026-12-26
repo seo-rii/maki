@@ -1017,6 +1017,10 @@ impl Oblivious {
         wanted: &[Option<u64>],
         sink: &mut Sink<'_>,
     ) -> io::Result<()> {
+        let ended = || io::Error::other("the container is read no more");
+        if queue.ended && wanted.iter().any(Option::is_some) {
+            return Err(ended());
+        }
         let first = queue.tickets;
         for ((_, id), ticket) in named(wanted).zip(first..) {
             queue.wanted.push_back((ticket, id));
@@ -1030,7 +1034,7 @@ impl Oblivious {
                     break answer;
                 }
                 if queue.ended {
-                    break Err(io::Error::other("the container is read no more"));
+                    break Err(ended());
                 }
                 self.desk.answered.wait(&mut queue);
             };
@@ -1330,7 +1334,11 @@ impl Store for Oblivious {
     }
 
     fn end_pace(&self) {
-        self.desk.queue.lock().ended = true;
+        let mut queue = self.desk.queue.lock();
+        queue.ended = true;
+        // Keep answers already prepared. Nobody will serve the rest.
+        queue.wanted.clear();
+        drop(queue);
         self.desk.answered.notify_all();
     }
 

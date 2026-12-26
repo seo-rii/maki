@@ -300,17 +300,22 @@ fn an_unused_container_reads_when_a_used_one_does() {
     assert_eq!(unused.len(), used.len());
 }
 
+fn count_writes(cover: &mut Cover) -> Arc<AtomicU64> {
+    let wrote = Arc::new(AtomicU64::new(0));
+    let count = wrote.clone();
+    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    wrote
+}
+
 /// Work is reported, time is not.
 #[test]
 fn a_commit_with_something_to_write_is_reported() {
     let disk: Arc<dyn Backing> = filled();
     let hand = Arc::new(Hand::default());
-    let wrote = Arc::new(AtomicU64::new(0));
     let mut cover = paced(&hand, 1, true);
-    let count = wrote.clone();
-    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
+    let wrote = count_writes(&mut cover);
     let container = attach(&disk, &cover).unwrap();
     hand.beat(5);
     assert_eq!(wrote.load(Ordering::SeqCst), 0);
@@ -536,4 +541,80 @@ fn the_fixed_layout_takes_no_cover() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
     common::open(&disk).unwrap();
+}
+
+#[test]
+fn review_a_read_handle_does_not_report_a_write() {
+    let disk: Arc<dyn Backing> = filled();
+    let hand = Arc::new(Hand::default());
+    let mut cover = paced(&hand, 1, false);
+    let wrote = count_writes(&mut cover);
+    let container = attach(&disk, &cover).unwrap();
+    hand.beat(2);
+    assert_eq!(wrote.load(Ordering::SeqCst), 0);
+    drop(container.open("a", false).unwrap());
+    hand.beat(2);
+    assert_eq!(wrote.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn review_closing_a_named_file_does_not_make_sync_depend_on_an_empty_commit() {
+    let watched = filled();
+    let disk: Arc<dyn Backing> = watched.clone();
+    let hand = Arc::new(Hand::default());
+    let container = attach(&disk, &paced(&hand, 1, false)).unwrap();
+    hand.beat(1);
+    watched.set_file_hook(Some(Arc::new(|op| match op {
+        FileOp::SyncData { .. } => Err(io::Error::from_raw_os_error(28)),
+        _ => Ok(()),
+    })));
+    hand.during(|| container.sync_dir("")).unwrap();
+    drop(container.open("a", false).unwrap());
+    hand.during(|| container.sync_dir("")).unwrap();
+}
+
+#[test]
+fn only_persisted_changes_count_as_work() {
+    let disk: Arc<dyn Backing> = filled();
+    let hand = Arc::new(Hand::default());
+    let mut cover = paced(&hand, 1, false);
+    let wrote = count_writes(&mut cover);
+    let container = attach(&disk, &cover).unwrap();
+    let expect = |n| {
+        hand.beat(3);
+        assert_eq!(wrote.load(Ordering::SeqCst), n);
+    };
+    let file = container.open("a", false).unwrap();
+    let other = container.open("a", false).unwrap();
+    let free = container.free_bytes().unwrap().unwrap();
+    expect(0);
+
+    assert!(container.remove("missing").is_err());
+    assert!(container.rename("missing", "a").is_err());
+    assert!(container.create_dir_all("a/child").is_err());
+    container.rename("a", "a").unwrap();
+    file.allocate_range(0, CHUNK_BYTES).unwrap();
+    expect(0);
+
+    let too_long = format!("parent/{}", "x".repeat(112));
+    assert!(container.create_dir_all(&too_long).is_err());
+    assert!(container.exists("parent").unwrap());
+    expect(1);
+    container.create_dir_all("parent").unwrap();
+    expect(1);
+
+    // An overwrite can change only the data. An unlink leaves the
+    // reservation intact until the last handle goes away.
+    file.write_at(0, &[2; DATA]).unwrap();
+    expect(2);
+    container.remove("a").unwrap();
+    expect(3);
+    drop(file);
+    expect(3);
+    assert_eq!(container.free_bytes().unwrap(), Some(free));
+    drop(other);
+    expect(4);
+    assert_eq!(container.free_bytes().unwrap(), Some(free + CHUNK_BYTES));
+    drop(container);
+    assert!(common::open(&disk).unwrap().exists("parent").unwrap());
 }
