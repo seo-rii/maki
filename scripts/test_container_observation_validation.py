@@ -257,6 +257,19 @@ class TraceTests(unittest.TestCase):
                 trace = self.trace(t / 1000 for t in starts)
                 self.assertEqual(observation.describe(trace, 100, begin, end)["missed"], missed)
 
+    def test_only_gaps_inside_the_brackets_contribute_to_misses(self):
+        # Two successive late starts after the window, then a gap outside.
+        # Neither the delay nor the gap is a missed beat in the window.
+        starts = [0, 100, 200, 300, 400, 500, 660, 740, 800, 1000, 1100]
+        epoch = 1700000000.0123
+        for skip, missed in ((None, 0), (300, 1)):
+            with self.subTest(skip=skip):
+                trace = self.trace(epoch + t / 1000 for t in starts if t != skip)
+                seen = observation.describe(trace, 100, epoch + 0.15, epoch + 0.59)
+                self.assertEqual(seen["missed"], missed)
+                self.assertEqual(seen["ms_between_beats"]["min"], 100)
+                self.assertEqual(seen["ms_between_beats"]["max"], 200 if skip else 160)
+
     def test_review_a_beat_ends_when_the_last_parallel_read_finishes(self):
         trace = self.trace(k / 10 for k in range(8))
         # One read runs from 5 to 25 ms and another from 6 to 6.5 ms.
