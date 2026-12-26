@@ -1033,6 +1033,13 @@ impl ContainerBacking {
         attach(disk, keys, CONTAINER, false, lock, &cover, &|| {})
     }
 
+    /// Report each batch of requested pages read at a steady pace during
+    /// recovery. Only the oblivious layout paces reads. The caller holds
+    /// `progress` for the duration of recovery and drops it to stop reporting.
+    pub fn report_paced_reads(&self, progress: &Arc<AttachProgress<'static>>) {
+        self.shared.store.report_paced_reads(progress);
+    }
+
     /// The sizes this container was created with.
     pub fn shape(&self) -> &Shape {
         &self.shared.root.shape

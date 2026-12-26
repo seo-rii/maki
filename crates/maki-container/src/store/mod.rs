@@ -51,6 +51,9 @@ pub(crate) trait Store: Send + Sync {
         false
     }
 
+    /// Observe completed work while a read waits for the pacer.
+    fn report_paced_reads(&self, _progress: &Arc<AttachProgress<'static>>) {}
+
     /// From now on, all commits are [`Steps::Paced`], from one thread.
     fn begin_pace(&self) {}
 

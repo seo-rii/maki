@@ -44,7 +44,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::{Bound, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use maki_backing::{is_unreadable, BackingFile, PageCipher};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -160,6 +160,8 @@ struct Queue {
     /// Pages to be read, each with its ticket.
     wanted: VecDeque<(u64, u64)>,
     answers: HashMap<u64, io::Result<Arc<Data>>>,
+    /// The recovery worker owns this callback until the volume is ready.
+    progress: Option<Weak<AttachProgress<'static>>>,
 }
 
 impl State {
@@ -1020,8 +1022,9 @@ impl Oblivious {
             queue.wanted.push_back((ticket, id));
             queue.tickets += 1;
         }
+        let end = queue.tickets;
         let mut result = Ok(());
-        for ((at, _), ticket) in named(wanted).zip(first..) {
+        for ((at, _), ticket) in named(wanted).zip(first..end) {
             let answer = loop {
                 if let Some(answer) = queue.answers.remove(&ticket) {
                     break answer;
@@ -1035,6 +1038,15 @@ impl Oblivious {
                 Ok(data) if result.is_ok() => sink(at, &data.0),
                 Ok(_) => {}
                 Err(error) => result = result.and(Err(error)),
+            }
+            // Even a single read can outlast the startup timeout. Report
+            // each batch and the last part of one from the reader's thread,
+            // leaving the pacer free to keep serving reads at its own pace.
+            let batch = (ticket + 1 - first).is_multiple_of(self.batch as u64);
+            if result.is_ok() && (batch || ticket + 1 == end) {
+                if let Some(progress) = queue.progress.as_ref().and_then(Weak::upgrade) {
+                    MutexGuard::unlocked(&mut queue, || progress());
+                }
             }
         }
         result
@@ -1307,6 +1319,10 @@ impl Store for Oblivious {
 
     fn reads_in_turn(&self) -> bool {
         self.desk.queue.lock().paced
+    }
+
+    fn report_paced_reads(&self, progress: &Arc<AttachProgress<'static>>) {
+        self.desk.queue.lock().progress = Some(Arc::downgrade(progress));
     }
 
     fn begin_pace(&self) {

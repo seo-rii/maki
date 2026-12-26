@@ -677,6 +677,64 @@ fn a_container_holds_what_was_written() {
     }
 }
 
+/// Reading one allocation map can take longer than the whole startup
+/// timeout. There may be no other work and the file stays open throughout.
+#[test]
+fn a_long_paced_read_reports_progress_before_the_file_is_closed() {
+    let watched = Arc::new(InterceptBacking::new(MemBacking::new()));
+    let disk: Arc<dyn Backing> = watched.clone();
+    common::create(Layout::Oblivious { batch_pages: 16 }, &disk, 8);
+    let bytes = vec![9; 128 * DATA];
+    {
+        let container = common::open(&disk).unwrap();
+        let map = container.open("map", true).unwrap();
+        map.write_at(0, &bytes).unwrap();
+        map.set_len((bytes.len() + DATA) as u64).unwrap();
+        map.sync_data().unwrap();
+    }
+    let hand = Arc::new(Hand::default());
+    let reports = Arc::new(AtomicU64::new(0));
+    let count = reports.clone();
+    let report: Arc<maki_container::AttachProgress<'static>> = Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let mut cover = paced(&hand, 1, false);
+    cover.pace.as_mut().unwrap().wrote = report.clone();
+    let container = attach(&disk, &cover).unwrap();
+    let reading: Arc<maki_container::AttachProgress<'static>> = Arc::new(move || report());
+    container.report_paced_reads(&reading);
+    let map = container.open("map", false).unwrap();
+    let mut read = vec![0; bytes.len()];
+    // Neither idle beats, a hole, nor a failed read count.
+    hand.beat(2);
+    hand.during(|| map.read_at(bytes.len() as u64, &mut read[..DATA]))
+        .unwrap();
+    watched.set_file_hook(Some(Arc::new(|op| match op {
+        FileOp::WriteAt { .. } => Err(io::Error::from_raw_os_error(28)),
+        _ => Ok(()),
+    })));
+    let error = hand.during(|| map.read_at(0, &mut read)).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(28));
+    watched.set_file_hook(None);
+    assert_eq!(reports.load(Ordering::Relaxed), 0);
+
+    hand.during(|| map.read_at(0, &mut read)).unwrap();
+    assert!(read == bytes);
+    assert_eq!(reports.load(Ordering::Relaxed), 8);
+    // A last partial batch counts as well.
+    hand.during(|| map.read_at(0, &mut read[..DATA])).unwrap();
+    assert_eq!(reports.load(Ordering::Relaxed), 9);
+
+    // When recovery ends, only the commit observer remains.
+    drop(reading);
+    hand.during(|| map.read_at(0, &mut read[..DATA])).unwrap();
+    hand.beat(2);
+    assert_eq!(reports.load(Ordering::Relaxed), 9);
+    map.write_at(0, &bytes[..DATA]).unwrap();
+    hand.during(|| map.sync_data()).unwrap();
+    assert_eq!(reports.load(Ordering::Relaxed), 10);
+}
+
 /// A disk that takes no more writes fails the reads of a paced container
 /// with its error, instead of having them wait for a beat that succeeds, and
 /// once it works again, they do.
