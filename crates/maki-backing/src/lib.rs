@@ -39,6 +39,17 @@ pub use rollback::{ReadOnlyRollbackBacking, RollbackBacking, MARKER as ROLLBACK_
 pub use file::FileBacking;
 pub use mem::MemBacking;
 
+/// Root names shared by directory and container initializers. A volume
+/// created in the directory must neither occupy nor hide a container.
+pub mod container {
+    /// The published container.
+    pub const CONTAINER: &str = "container";
+    /// A container whose creation has not finished. Never read.
+    pub const STAGED: &str = "container.next";
+    /// Held exclusively while a container is created or attached.
+    pub const LOCK: &str = "container.lock";
+}
+
 /// Ceiling for [`raise_open_file_limit`]: Linux's default `fs.nr_open`.
 #[cfg(unix)]
 const OPEN_FILE_LIMIT_CAP: u64 = 1 << 20;

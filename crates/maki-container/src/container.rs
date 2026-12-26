@@ -25,12 +25,7 @@ use crate::store::oblivious::Oblivious;
 use crate::store::rolling::Rolling;
 use crate::store::{AttachProgress, Failed, Pages, Steps, Store};
 
-/// The container file.
-pub const CONTAINER: &str = "container";
-/// A container whose creation has not finished. Never read.
-pub const STAGED: &str = "container.next";
-/// Held exclusively while a container is attached.
-pub const LOCK: &str = "container.lock";
+pub use maki_backing::container::{CONTAINER, LOCK, STAGED};
 
 /// How often a read that meets concurrent writes starts over before it
 /// keeps writers out.

@@ -88,10 +88,16 @@ fn a_container_that_claimed_the_directory_excludes_volume_creation() {
 
 #[test]
 fn a_container_that_left_only_its_unlocked_lock_allows_a_retry() {
-    let backing = MemBacking::new();
-    drop(backing.try_lock("container.lock").unwrap());
-    create(&backing, false).unwrap();
-    assert!(backing.exists(layout::SUPERBLOCK_A).unwrap());
+    for claimed in [false, true] {
+        let backing = MemBacking::new();
+        drop(backing.try_lock("container.lock").unwrap());
+        if claimed {
+            drop(backing.try_lock(layout::VOLUME_LOCK).unwrap());
+        }
+        create(&backing, false).unwrap();
+        assert!(backing.exists(layout::SUPERBLOCK_A).unwrap());
+        assert!(backing.exists("container.lock").unwrap());
+    }
 }
 
 #[test]
