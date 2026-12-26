@@ -1202,10 +1202,13 @@ impl Backing for ContainerBacking {
     fn create_dir_all(&self, path: &str) -> io::Result<()> {
         self.shared.writable()?;
         let mut state = self.shared.state.lock();
-        if state.fs.create_dir_all(path)? {
+        let result = state.fs.create_dir_all(path);
+        // An error can leave new parents behind. Only a successful no-op
+        // is known to have nothing for the next sync to commit.
+        if !matches!(result, Ok(false)) {
             state.changes += 1;
         }
-        Ok(())
+        result.map(|_| ())
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {

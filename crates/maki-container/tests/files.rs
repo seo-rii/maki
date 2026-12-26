@@ -197,6 +197,20 @@ fn space_runs_out_with_storage_full_and_a_reservation_keeps_its_space(layout: La
     container.sync_dir("").unwrap();
 }
 
+#[test]
+fn a_synced_parent_survives_a_failed_create_dir_all() {
+    let disk = memory();
+    create(Layout::Fixed, &disk, 8);
+    let container = open(&disk).unwrap();
+    let child = format!("parent/{}", "x".repeat(112));
+    let error = container.create_dir_all(&child).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    container.create_dir_all("parent").unwrap();
+    container.sync_dir("").unwrap();
+    drop(container);
+    assert!(open(&disk).unwrap().exists("parent").unwrap());
+}
+
 fn locks_exclude_like_flock_and_one_attach_excludes_another(layout: Layout) {
     let disk = memory();
     create(layout, &disk, 8);
