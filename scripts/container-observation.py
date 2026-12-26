@@ -65,7 +65,10 @@ LOADS = (Load("random read", 4096, 1), Load("random read", 4096, 16),
 
 def parts(case):
     layout, _, settings = case.partition(":")
-    return layout, [s.split("=", 1) for s in settings.split(",") if s]
+    pairs = [s.split("=", 1) for s in settings.split(",") if s]
+    if layout == "sealed" and pairs:
+        raise ValueError(f"{case}: a sealed directory has no container settings")
+    return layout, pairs
 
 
 def settings(case):
@@ -284,6 +287,14 @@ def disk_traffic(path):
     device = os.stat(path).st_dev
     return disk_bytes(pathlib.Path("/proc/diskstats").read_text(),
                       os.major(device), os.minor(device))
+
+
+def disk_delta(before, after):
+    """Bytes read and written between two consecutive samples."""
+    read, written = after[0] - before[0], after[1] - before[1]
+    if read < 0 or written < 0:
+        raise ValueError("a disk counter decreased during the measurement")
+    return read, written
 
 
 # ------------------------------------------------------------------ copies
@@ -571,7 +582,7 @@ def observe_trace(args, case, turn):
                             client.handle.pread(PAGE, offset)
                         else:
                             client.handle.pwrite(os.urandom(PAGE), offset)
-                            if number % 16 == 0:
+                            if (number + 1) % 16 == 0:
                                 client.handle.flush()
                         number += 1
                     end, after = time.time(), disk_traffic(args.work)
@@ -584,8 +595,7 @@ def observe_trace(args, case, turn):
                 if not args.keep_traces:
                     log.unlink(missing_ok=True)
             seen = describe(trace, interval, began, end)
-            read, written = ((b - a) / (end - began) / 2**20
-                             for a, b in zip(before, after, strict=True))
+            read, written = (n / (end - began) / 2**20 for n in disk_delta(before, after))
             traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
             if written > 1.2 * traced + 0.5:
                 raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
@@ -658,7 +668,7 @@ def measure_speed(args, case, _turn):
         result["fill_s"] = round(time.monotonic() - began, 1)
         result["fill_peak_rss_mib"] = times["peak_rss_mib"]
         os.sync()
-        written = disk_traffic(args.work)[1] - before[1]
+        _, written = disk_delta(before, disk_traffic(args.work))
         result["fill_written_per_byte"] = round(written / (256 << 20), 1)
         result["disk_mib"] = sum(p.stat().st_blocks for p in files(volume.root)) // 2048
         for one in LOADS:
@@ -674,11 +684,12 @@ def measure_speed(args, case, _turn):
                 began = time.monotonic()
                 latencies = load(client, one, where, buffers, args.seconds)
                 took = time.monotonic() - began
-                read = disk_traffic(args.work)[0] - attached[0]
+                loaded = disk_traffic(args.work)
             if not latencies or took <= 0:
                 raise ValueError(f"no timing samples for {one.name}, increase --seconds")
             os.sync()
-            written = disk_traffic(args.work)[1] - attached[1]
+            read, written = disk_delta(attached, loaded)
+            _, written_at_detach = disk_delta(loaded, disk_traffic(args.work))
             moved = len(latencies) * one.size
             result[f"{one.size // 1024} KiB {one.name}, {one.depth} at a time"] = {
                 "seconds": round(took, 1),
@@ -687,7 +698,7 @@ def measure_speed(args, case, _turn):
                 "p50_ms": percentile_ms(latencies, 50),
                 "p99_ms": percentile_ms(latencies, 99),
                 "read_per_byte": round(read / moved, 1),
-                "written_per_byte": round(written / moved, 1),
+                "written_per_byte": round((written + written_at_detach) / moved, 1),
                 **times}
     return result
 
