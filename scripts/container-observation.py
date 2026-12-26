@@ -565,6 +565,8 @@ def observe_trace(args, case, turn):
                                 client.handle.flush()
                         number += 1
                     end, after = time.time(), disk_traffic(args.work)
+                    if kind != "idle" and not number:
+                        raise ValueError(f"no requests for {kind}, increase --seconds")
                     time.sleep(2 * margin)
                 with open(log) as lines:
                     trace = calls(lines, path, began - margin, end + margin)

@@ -756,8 +756,9 @@ class MeasureTests(unittest.TestCase):
                 mock.patch.object(observation.time, "sleep"), \
                 mock.patch.object(observation.time, "time", side_effect=clock), \
                 mock.patch("builtins.open", mock.mock_open()):
-            with self.assertRaises(ValueError):
-                observation.observe_trace(args, "write-oblivious:write_interval_ms=100", 0)
+            for turn, kind in ((2, "random write"), (4, "random read")):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, f"no requests for {kind}"):
+                    observation.observe_trace(args, "write-oblivious:write_interval_ms=100", turn)
 
     def test_a_duration_shorter_than_a_clock_tick_yields_no_measurement(self):
         with mock.patch.object(observation.os, "sync"), \
