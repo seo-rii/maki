@@ -888,6 +888,19 @@ class MeasureTests(unittest.TestCase):
                 self.assertEqual(seen["idle"]["client_requests"], 0)
                 self.assertGreater(len(set(FakeVolume.places)), len(FakeVolume.places) * 0.9)
 
+    def test_review_trace_flushes_after_each_sixteen_writes(self):
+        with mock.patch.object(observation.os, "sync"):
+            seen = self.trace_of(lambda _: TraceTests.BEAT)
+        writes, flushed = 0, []
+        for action in FakeVolume.log:
+            if action == "write":
+                writes += 1
+            if action == "flush":
+                flushed.append(writes)
+        self.assertGreater(writes, 32)
+        self.assertEqual(seen["random write"]["client_requests"], writes)
+        self.assertEqual(flushed, list(range(16, writes + 1, 16)))
+
     def test_each_round_has_another_order(self):
         """What the first one leaves behind must not look like idleness."""
         orders = {tuple(k for k in self.trace_of(lambda _: TraceTests.BEAT, turn=turn)

@@ -574,7 +574,7 @@ def observe_trace(args, case, turn):
                             client.handle.pread(PAGE, offset)
                         else:
                             client.handle.pwrite(os.urandom(PAGE), offset)
-                            if number % 16 == 0:
+                            if (number + 1) % 16 == 0:
                                 client.handle.flush()
                         number += 1
                     end, after = time.time(), disk_traffic(args.work)
