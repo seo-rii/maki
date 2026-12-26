@@ -640,10 +640,17 @@ impl Shared {
     fn punch(&self, id: u32, offset: u64, len: u64) -> io::Result<()> {
         self.writable()?;
         let end = offset.checked_add(len).ok_or_else(too_large)?;
-        let end = end.min(self.state.lock().fs.len(id));
-        if offset >= end {
+        let held = self.state.lock().fs.len(id);
+        if len == 0 || offset >= held {
             return Ok(());
         }
+        // Keep every whole page in the punch, so a short final chunk
+        // can be freed. Skip a trailing partial page past the file.
+        let end = if end > held {
+            held.max(end - end % DATA as u64)
+        } else {
+            end
+        };
         self.clear(id, offset, end, false)
     }
 
