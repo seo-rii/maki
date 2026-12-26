@@ -894,7 +894,7 @@ fn cut_everywhere(cut: &Cut, paced: bool, part: usize) {
             }
             let disk = Disk::on(&machine);
             let roots = root::load(&*disk.file, &*disk.root_cipher).unwrap();
-            if !roots.other_missing {
+            if roots.before.is_some() {
                 disk.flip_roots(roots.current.commit, total);
                 let older = disk
                     .open(false)
@@ -1333,7 +1333,7 @@ fn a_missing_root_is_told_from_a_missing_step() {
     assert_eq!(store.root(), last);
     drop(store);
     let roots = root::load(&*disk.file, &*disk.root_cipher).unwrap();
-    assert!(!roots.other_missing);
+    assert!(roots.before.is_some());
     // It is the one it was: without the last one, the container is there as
     // it was before, or the last step is found again.
     lose(last.commit);

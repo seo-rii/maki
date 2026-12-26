@@ -213,12 +213,10 @@ pub(crate) fn repeat(
 /// What the four root pages of a container say.
 pub(crate) struct Roots {
     pub(crate) current: Root,
-    /// The generation before it, if a copy is left.
+    /// Only the generation immediately before it counts. A publication
+    /// that reached one slot can leave a root two generations old in the
+    /// other, which repeating the publication will overwrite.
     pub(crate) before: Option<Root>,
-    /// Neither copy of the other generation is a root. That is how a
-    /// publication the power loss interrupted looks, and how a container
-    /// looks before its first commit.
-    pub(crate) other_missing: bool,
 }
 
 /// Whether `file` starts like a container: its marker is public, so a
@@ -318,7 +316,6 @@ pub(crate) fn load(file: &dyn BackingFile, cipher: &dyn PageCipher) -> io::Resul
     Ok(Roots {
         current,
         before: before.copied(),
-        other_missing: found.iter().all(|root| root.commit == current.commit),
     })
 }
 

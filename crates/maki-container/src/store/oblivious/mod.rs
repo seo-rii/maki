@@ -266,7 +266,7 @@ impl Oblivious {
         let mut store = Self::new(file, root_cipher, cipher, roots.current, writable)?;
         let mut root = roots.current;
         let mut adopted = None;
-        if roots.other_missing {
+        if roots.before.is_none() {
             // Its generation is written over only after the step that the
             // new root names is on disk.
             adopted = store.next_step(&root)?;
@@ -284,7 +284,7 @@ impl Oblivious {
                 store.file.sync_data()?;
                 store.publish(&root)?;
             }
-        } else if writable && roots.other_missing {
+        } else if writable && roots.before.is_none() {
             // The state before the last step is as whole as it was. With its
             // root there are two generations again: as long as there is one,
             // a torn step passes for a lost one.

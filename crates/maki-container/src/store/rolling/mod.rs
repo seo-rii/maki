@@ -208,7 +208,7 @@ impl Rolling {
         }
         store.view.write().map = store.restore(root.written, progress)?;
         let next = store.find_next(&root)?;
-        if matches!(next, Next::Partial) && roots.other_missing {
+        if matches!(next, Next::Partial) && roots.before.is_none() {
             return Err(corrupt(format!(
                 "a commit after {} was made and is damaged",
                 root.commit
@@ -216,7 +216,7 @@ impl Rolling {
         }
         if writable {
             root::repeat(&*store.file, &*store.root_cipher, &roots)?;
-            if matches!(next, Next::Nothing) && roots.other_missing {
+            if matches!(next, Next::Nothing) && roots.before.is_none() {
                 // The root of a step that had more to come was interrupted.
                 // Publish it now: as long as there is only one generation, a
                 // torn batch passes for a lost commit.

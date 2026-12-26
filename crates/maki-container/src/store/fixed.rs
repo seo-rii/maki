@@ -111,7 +111,7 @@ impl Fixed {
             }
         };
         let mut next = find(root.commit + 1)?;
-        if matches!(next, Found::Partial) && roots.other_missing {
+        if matches!(next, Found::Partial) && roots.before.is_none() {
             return Err(corrupt(format!(
                 "a commit after {} was made and is damaged",
                 root.commit
