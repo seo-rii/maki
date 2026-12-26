@@ -150,7 +150,7 @@ async fn failover_to_recovered_peer_is_counted() {
     let b_before = b.calls.load(Ordering::SeqCst);
     a.inner
         .fail_next([CryptoError::Retryable("ordinary transient".into())]);
-    let mut request = Box::pin(set.encrypt_batch(&c, &data));
+    let mut request = std::pin::pin!(set.encrypt_batch(&c, &data));
     assert!(poll(request.as_mut()).await.is_pending());
     clock.advance(Duration::from_secs(5));
     let result = poll(request.as_mut()).await;
@@ -190,7 +190,7 @@ async fn retrying_the_same_peer_does_not_count_as_failover() {
     let set = EndpointSet::new(vec![("a".into(), a.clone())], cfg(), clock.clone());
     let context = ctx();
     let data = input();
-    let mut request = Box::pin(set.encrypt_batch(&context, &data));
+    let mut request = std::pin::pin!(set.encrypt_batch(&context, &data));
     assert!(poll(request.as_mut()).await.is_pending());
     clock.advance(Duration::from_secs(1));
     assert!(matches!(poll(request.as_mut()).await, Poll::Ready(Ok(_))));
