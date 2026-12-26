@@ -242,6 +242,44 @@ fn locks_exclude_like_flock_and_one_attach_excludes_another(layout: Layout) {
     open(&directory(&dir)).unwrap();
 }
 
+#[test]
+fn a_file_only_restore_admits_readers_and_excludes_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = directory(&dir);
+    create(Layout::Fixed, &disk, 8);
+    disk.remove(LOCK).unwrap();
+    let before = common::image(&*disk);
+    let read = || {
+        let view: Arc<dyn Backing> = Arc::new(FileBacking::read_only(dir.path()).unwrap());
+        ContainerBacking::open_read_only(&view, &KEYS)
+    };
+    let first = read().unwrap();
+    let second = read().unwrap();
+    assert!(!disk.exists(LOCK).unwrap());
+    assert!(common::image(&*disk) == before);
+
+    // A first writer can recreate the lock file, but no writer may
+    // proceed until even the readers that arrived before it have left.
+    let busy = || {
+        let error = open(&directory(&dir)).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(error.to_string(), VOLUME_ALREADY_ATTACHED);
+    };
+    busy();
+    drop(first);
+    busy();
+    let third = read().unwrap();
+    drop(second);
+    busy();
+    drop(third);
+    assert!(common::image(&*disk) == before);
+    let writer = open(&disk).unwrap();
+    assert!(disk.exists(LOCK).unwrap());
+    assert_eq!(read().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    drop(writer);
+    read().unwrap();
+}
+
 fn a_read_only_container_answers_reads_and_refuses_every_change(layout: Layout) {
     let dir = tempfile::tempdir().unwrap();
     let disk = directory(&dir);
