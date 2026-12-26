@@ -28,6 +28,7 @@ The host needs nbdkit and libnbd's Python binding (python3-libnbd).
 import argparse
 import collections
 import contextlib
+import errno
 import itertools
 import json
 import math
@@ -300,7 +301,9 @@ def bytes_in_holes(path):
                 break
             try:
                 at = os.lseek(file.fileno(), hole, os.SEEK_DATA)
-            except OSError:
+            except OSError as error:
+                if error.errno != errno.ENXIO:
+                    raise
                 at = end
             total += at - hole
     return total

@@ -94,6 +94,9 @@ class CopyTests(unittest.TestCase):
             with self.assertRaises(OSError) as error:
                 observation.bytes_in_holes(path)
         self.assertEqual(error.exception.errno, errno.EIO)
+        replies = [PAGE, OSError(errno.ENXIO, "no more data")]
+        with mock.patch.object(observation.os, "lseek", side_effect=replies):
+            self.assertEqual(observation.bytes_in_holes(path), PAGE)
 
     def test_a_single_page_that_is_not_random_stands_out(self):
         """In 160 MiB, one page of anything does not change the mean."""
