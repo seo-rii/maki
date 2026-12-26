@@ -571,3 +571,53 @@ fn review_closing_a_named_file_does_not_make_sync_depend_on_an_empty_commit() {
     drop(container.open("a", false).unwrap());
     hand.during(|| container.sync_dir("")).unwrap();
 }
+
+#[test]
+fn only_persisted_changes_count_as_work() {
+    let disk: Arc<dyn Backing> = filled();
+    let hand = Arc::new(Hand::default());
+    let wrote = Arc::new(AtomicU64::new(0));
+    let mut cover = paced(&hand, 1, false);
+    let count = wrote.clone();
+    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let container = attach(&disk, &cover).unwrap();
+    let expect = |n| {
+        hand.beat(3);
+        assert_eq!(wrote.load(Ordering::SeqCst), n);
+    };
+    let file = container.open("a", false).unwrap();
+    let other = container.open("a", false).unwrap();
+    let free = container.free_bytes().unwrap().unwrap();
+    expect(0);
+
+    assert!(container.remove("missing").is_err());
+    assert!(container.rename("missing", "a").is_err());
+    assert!(container.create_dir_all("a/child").is_err());
+    container.rename("a", "a").unwrap();
+    file.allocate_range(0, CHUNK_BYTES).unwrap();
+    expect(0);
+
+    let too_long = format!("parent/{}", "x".repeat(112));
+    assert!(container.create_dir_all(&too_long).is_err());
+    assert!(container.exists("parent").unwrap());
+    expect(1);
+    container.create_dir_all("parent").unwrap();
+    expect(1);
+
+    // An overwrite can change only the data. An unlink leaves the
+    // reservation intact until the last handle goes away.
+    file.write_at(0, &[2; DATA]).unwrap();
+    expect(2);
+    container.remove("a").unwrap();
+    expect(3);
+    drop(file);
+    expect(3);
+    assert_eq!(container.free_bytes().unwrap(), Some(free));
+    drop(other);
+    expect(4);
+    assert_eq!(container.free_bytes().unwrap(), Some(free + CHUNK_BYTES));
+    drop(container);
+    assert!(common::open(&disk).unwrap().exists("parent").unwrap());
+}
