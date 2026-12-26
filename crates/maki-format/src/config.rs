@@ -2412,13 +2412,18 @@ impl VolumeConfig {
         self.validate_journal_bounds(maximal_units)
     }
 
-    /// Cross-field checks for the journal bound settings the engine enforces
-    /// (review M-004/M-013): every bound must be positive, and the hard
-    /// journal limit must leave room for at least one sealed segment plus
-    /// the active one, or the limit could never be honoured. Under rollback
-    /// protection the bound must also fit the capacity left after the
-    /// reserves.
-    fn validate_journal_bounds(&self, units_per_request: u64) -> Result<(), ConfigError> {
+    /// Recheck the settings used to size an existing container and set
+    /// its pace. The caller may have edited them after [`Self::validate`].
+    /// This does not consult the host or replace full validation.
+    pub fn validate_container_open(&self) -> Result<(), ConfigError> {
+        if self.backing.container.is_some() {
+            self.validate_backing(HostView::Lexical)?;
+            self.validate_journal_sizes()?;
+        }
+        Ok(())
+    }
+
+    fn validate_journal_sizes(&self) -> Result<(), ConfigError> {
         let seg = self.backing.journal_segment_size.0;
         let max = self.backing.journal_max_bytes.0;
         if seg < 4096 {
@@ -2437,6 +2442,19 @@ impl VolumeConfig {
                 "backing.journal_max_bytes {max} must be at least twice journal_segment_size {seg}"
             )));
         }
+        Ok(())
+    }
+
+    /// Cross-field checks for the journal bound settings the engine enforces
+    /// (review M-004/M-013): every bound must be positive, and the hard
+    /// journal limit must leave room for at least one sealed segment plus
+    /// the active one, or the limit could never be honoured. Under rollback
+    /// protection the bound must also fit the capacity left after the
+    /// reserves.
+    fn validate_journal_bounds(&self, units_per_request: u64) -> Result<(), ConfigError> {
+        self.validate_journal_sizes()?;
+        let seg = self.backing.journal_segment_size.0;
+        let max = self.backing.journal_max_bytes.0;
         // Progress guarantee: after an inline reclaim only the active segment
         // remains, and the largest single request must still fit under the
         // hard limit, or the journal could refuse writes forever.
