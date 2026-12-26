@@ -87,6 +87,9 @@ pub(crate) struct Fs {
     /// starts again tells nobody which pages are close to each other.
     page_versions: Vec<u64>,
     hasher: RandomState,
+    /// Advances with each change to a table or a data page, even if
+    /// the page was already waiting for the next commit.
+    revision: u64,
     /// Metadata pages that differ from the last snapshot taken.
     changed: BTreeSet<u64>,
     /// Pages of files that were changed since then without a content, so
@@ -135,6 +138,7 @@ impl Fs {
             hasher: RandomState::new(),
             // The first commit writes every table page: places that were
             // never written hold random bytes.
+            revision: 1,
             changed: (0..shape.metadata_pages()).collect(),
             counted: BTreeSet::new(),
         }
@@ -171,6 +175,7 @@ impl Fs {
     }
 
     fn inode_changed(&mut self, id: u32) {
+        self.revision += 1;
         self.changed.insert(u64::from(id) / INODES_PER_PAGE);
     }
 
@@ -187,6 +192,7 @@ impl Fs {
     }
 
     fn chunk_changed(&mut self, chunk: u32) {
+        self.revision += 1;
         self.changed
             .insert(u64::from(self.shape.inode_pages) + u64::from(chunk) / CHUNKS_PER_PAGE);
     }
@@ -219,13 +225,12 @@ impl Fs {
         Ok(id)
     }
 
-    /// The file `name` and whether it was created.
-    pub(crate) fn open(&mut self, name: &str, create: bool) -> io::Result<(u32, bool)> {
+    pub(crate) fn open(&mut self, name: &str, create: bool) -> io::Result<u32> {
         path::validate(name, false)?;
         self.require_file_name(name)?;
         match self.names.get(name) {
-            Some(id) => Ok((*id, false)),
-            None if create => Ok((self.add(name, false)?, true)),
+            Some(id) => Ok(*id),
+            None if create => self.add(name, false),
             None => Err(not_found(name)),
         }
     }
@@ -256,10 +261,9 @@ impl Fs {
             .collect())
     }
 
-    /// Create `dir` and its missing parents; whether anything was created.
-    pub(crate) fn create_dir_all(&mut self, dir: &str) -> io::Result<bool> {
+    /// Create `dir` and its missing parents.
+    pub(crate) fn create_dir_all(&mut self, dir: &str) -> io::Result<()> {
         path::validate(dir, true)?;
-        let mut created = false;
         let mut prefix = String::new();
         for part in dir.split('/').filter(|part| !part.is_empty()) {
             if !prefix.is_empty() {
@@ -270,11 +274,10 @@ impl Fs {
                 return Err(io::Error::new(io::ErrorKind::NotADirectory, prefix));
             }
             if !self.is_dir(&prefix) {
-                self.add(&prefix.clone(), true)?;
-                created = true;
+                self.add(&prefix, true)?;
             }
         }
-        Ok(created)
+        Ok(())
     }
 
     /// Drop the name of `id`, and the file with it unless a handle or a
@@ -463,6 +466,7 @@ impl Fs {
         }
         let at = self.version_of(self.logical(chunk, page % CHUNK_PAGES));
         self.page_versions[at] += 1;
+        self.revision += 1;
         if self.inode(id).len < end {
             self.set_len(id, end);
         }
@@ -551,6 +555,11 @@ impl Fs {
         self.counted.contains(&(id, page))
     }
 
+    /// A sync waits until a commit has included this revision.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The metadata pages that changed since the last call.
     pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
         self.counted.clear();
@@ -604,6 +613,7 @@ impl Fs {
     ) -> io::Result<Self> {
         let mut fs = Self::new(shape);
         fs.changed.clear();
+        fs.revision = 0;
         let mut unlinked = Vec::new();
         for page in 0..u64::from(shape.inode_pages) {
             let data = read(page)?;
@@ -717,12 +727,12 @@ mod tests {
     fn example() -> Fs {
         let mut fs = Fs::new(shape());
         fs.create_dir_all("data/shards").unwrap();
-        let (file, _) = fs.open("data/shards/one", true).unwrap();
+        let file = fs.open("data/shards/one", true).unwrap();
         for page in [0, 3, 63, 5 * CHUNK_PAGES + 1] {
             fs.reserve(file, page).unwrap();
             fs.written(file, page, page * DATA as u64 + 9);
         }
-        let (gone, _) = fs.open("gone", true).unwrap();
+        let gone = fs.open("gone", true).unwrap();
         fs.hold(gone);
         fs.reserve(gone, 0).unwrap();
         fs.written(gone, 0, 1);
@@ -772,8 +782,9 @@ mod tests {
         let mut decoded = decode(&pages(&fs)).unwrap();
         assert_eq!(decoded.list("data/shards").unwrap(), ["one"]);
         assert_eq!(decoded.list("").unwrap(), ["data"]);
-        let (file, created) = decoded.open("data/shards/one", false).unwrap();
-        assert!(!created);
+        let revision = decoded.revision();
+        let file = decoded.open("data/shards/one", false).unwrap();
+        assert_eq!(decoded.revision(), revision);
         assert_eq!(decoded.len(file), 321 * DATA as u64 + 9);
         let present = |page| decoded.place(file, page).map(|place| place.present);
         assert_eq!(present(3), Some(true));

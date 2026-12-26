@@ -112,8 +112,7 @@ struct State {
     committing: Arc<Pages>,
     /// How many of `committing` count against the write buffer.
     committing_data: usize,
-    /// Changes made, and how many of them are durable.
-    changes: u64,
+    /// The last filesystem revision committed successfully.
     durable: u64,
     /// Callers waiting for the first commit to include their changes.
     attempts: Vec<Arc<Attempt>>,
@@ -135,7 +134,6 @@ impl State {
             dirty: Pages::new(),
             committing: Arc::default(),
             committing_data: 0,
-            changes: 0,
             durable: 0,
             attempts: Vec::new(),
             ended: false,
@@ -143,15 +141,12 @@ impl State {
     }
 
     fn watch(&mut self) -> Arc<Attempt> {
-        if let Some(last) = self
-            .attempts
-            .last()
-            .filter(|last| last.changes == self.changes)
-        {
+        let changes = self.fs.revision();
+        if let Some(last) = self.attempts.last().filter(|last| last.changes == changes) {
             return last.clone();
         }
         let attempt = Arc::new(Attempt {
-            changes: self.changes,
+            changes,
             failure: OnceLock::new(),
         });
         self.attempts.push(attempt.clone());
@@ -187,7 +182,6 @@ impl State {
     /// change discards.
     fn change<T>(&mut self, change: impl FnOnce(&mut Fs, &mut dyn FnMut(u64, u64)) -> T) -> T {
         let Self { fs, dirty, .. } = self;
-        self.changes += 1;
         change(fs, &mut |base, mask| {
             let gone: Vec<u64> = dirty
                 .range(base..base + u64::from(u64::BITS))
@@ -340,7 +334,7 @@ impl Shared {
     /// one fails that had every change made before the call.
     fn wait(&self, done: impl Fn(&State, u64) -> bool) -> io::Result<()> {
         let mut state = self.state.lock();
-        let changes = state.changes;
+        let changes = state.fs.revision();
         let mut pending = None;
         loop {
             if done(&state, changes) {
@@ -379,7 +373,7 @@ impl Shared {
         if self.paced {
             return self.wait(|state, changes| state.durable >= changes);
         }
-        let wanted = self.state.lock().changes;
+        let wanted = self.state.lock().fs.revision();
         let _turn = self.turn.lock();
         // Another caller's commit may have carried them while this one
         // waited for its turn.
@@ -452,7 +446,7 @@ impl Shared {
                 pages.insert(*table, Arc::new(state.fs.encode(*table)));
             }
             state.committing = Arc::new(pages);
-            (state.committing.clone(), tables, state.changes)
+            (state.committing.clone(), tables, state.fs.revision())
         };
         let result = if pages.is_empty() && matches!(steps, Steps::One) {
             Ok(())
@@ -562,7 +556,7 @@ impl Shared {
             let piece = &bytes[start..start + range.len()];
             let whole = range.len() == DATA;
             let (mut state, content) = self.page_for_update(id, page, whole)?;
-            state.change(|fs, _| fs.reserve(id, page))?;
+            state.fs.reserve(id, page)?;
             let place = state.fs.place(id, page).expect("a reserved page");
             let mut data = content.unwrap_or(Data::zeroed());
             data.0[range.clone()].copy_from_slice(piece);
@@ -618,7 +612,7 @@ impl Shared {
             data.0[range].fill(0);
             let place = state.fs.place(id, page).expect("a present page");
             state.dirty.insert(place.page, Arc::new(data));
-            state.change(|fs, _| fs.written(id, page, 0));
+            state.fs.written(id, page, 0);
         }
         finish(&mut state);
         Ok(())
@@ -633,7 +627,7 @@ impl Shared {
             return self.clear(id, len, held, true);
         }
         if len > held {
-            state.change(|fs, _| fs.set_len(id, len));
+            state.fs.set_len(id, len);
         }
         Ok(())
     }
@@ -654,10 +648,7 @@ impl Shared {
         if len == 0 {
             return Ok(());
         }
-        let mut state = self.state.lock();
-        state.fs.reserve_range(id, offset, end)?;
-        state.changes += 1;
-        Ok(())
+        self.state.lock().fs.reserve_range(id, offset, end)
     }
 
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -966,15 +957,12 @@ impl ContainerBacking {
                 Box::new(Oblivious::create(file, root_cipher, cipher, root)?)
             }
         };
-        // The first commit writes every table.
-        let mut state = State::new(Fs::new(shape));
-        state.changes = 1;
         let container = Arc::new(Self::new(
             disk.clone(),
             store,
             root,
             false,
-            state,
+            State::new(Fs::new(shape)),
             lock.clone(),
             None,
         )?);
@@ -1158,10 +1146,7 @@ impl ContainerBacking {
             self.shared.writable()?;
         }
         let mut state = self.shared.state.lock();
-        let (id, created) = state.fs.open(path, create)?;
-        if created {
-            state.changes += 1;
-        }
+        let id = state.fs.open(path, create)?;
         Ok(self.hold(&mut state, id))
     }
 
@@ -1203,7 +1188,7 @@ impl Backing for ContainerBacking {
                 self.shared.make_durable()?;
                 let state = self.shared.state.lock();
                 // A file that was let go meanwhile may have been a change.
-                if state.durable == state.changes {
+                if state.durable == state.fs.revision() {
                     self.shared.released.store(true, Ordering::Release);
                 }
             }
@@ -1250,14 +1235,7 @@ impl Backing for ContainerBacking {
 
     fn create_dir_all(&self, path: &str) -> io::Result<()> {
         self.shared.writable()?;
-        let mut state = self.shared.state.lock();
-        let result = state.fs.create_dir_all(path);
-        // An error can leave new parents behind. Only a successful no-op
-        // is known to have nothing for the next sync to commit.
-        if !matches!(result, Ok(false)) {
-            state.changes += 1;
-        }
-        result.map(|_| ())
+        self.shared.state.lock().fs.create_dir_all(path)
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {

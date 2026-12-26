@@ -300,17 +300,22 @@ fn an_unused_container_reads_when_a_used_one_does() {
     assert_eq!(unused.len(), used.len());
 }
 
+fn count_writes(cover: &mut Cover) -> Arc<AtomicU64> {
+    let wrote = Arc::new(AtomicU64::new(0));
+    let count = wrote.clone();
+    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    wrote
+}
+
 /// Work is reported, time is not.
 #[test]
 fn a_commit_with_something_to_write_is_reported() {
     let disk: Arc<dyn Backing> = filled();
     let hand = Arc::new(Hand::default());
-    let wrote = Arc::new(AtomicU64::new(0));
     let mut cover = paced(&hand, 1, true);
-    let count = wrote.clone();
-    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
+    let wrote = count_writes(&mut cover);
     let container = attach(&disk, &cover).unwrap();
     hand.beat(5);
     assert_eq!(wrote.load(Ordering::SeqCst), 0);
@@ -542,12 +547,8 @@ fn the_fixed_layout_takes_no_cover() {
 fn review_a_read_handle_does_not_report_a_write() {
     let disk: Arc<dyn Backing> = filled();
     let hand = Arc::new(Hand::default());
-    let wrote = Arc::new(AtomicU64::new(0));
     let mut cover = paced(&hand, 1, false);
-    let count = wrote.clone();
-    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
+    let wrote = count_writes(&mut cover);
     let container = attach(&disk, &cover).unwrap();
     hand.beat(2);
     assert_eq!(wrote.load(Ordering::SeqCst), 0);
@@ -576,12 +577,8 @@ fn review_closing_a_named_file_does_not_make_sync_depend_on_an_empty_commit() {
 fn only_persisted_changes_count_as_work() {
     let disk: Arc<dyn Backing> = filled();
     let hand = Arc::new(Hand::default());
-    let wrote = Arc::new(AtomicU64::new(0));
     let mut cover = paced(&hand, 1, false);
-    let count = wrote.clone();
-    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
+    let wrote = count_writes(&mut cover);
     let container = attach(&disk, &cover).unwrap();
     let expect = |n| {
         hand.beat(3);

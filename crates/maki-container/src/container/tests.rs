@@ -143,7 +143,7 @@ fn a_read_starts_again_only_for_its_own_pages() {
         // Not one of those in which chance has two of the pages share one.
         let is_fit = {
             let mut state = container.shared.shared.state.lock();
-            let (id, _) = state.fs.open("file", false).unwrap();
+            let id = state.fs.open("file", false).unwrap();
             state.fs.are_apart(id, &[3, 4, 5, 60, 70])
         };
         if is_fit {
@@ -325,7 +325,7 @@ fn review_waiter_observes_failure_even_if_the_retry_finishes_first() {
         {
             // The observed state of a waiter that was scheduled only after the retry.
             let mut state = shared.state.lock();
-            let changes = state.changes;
+            let changes = state.fs.revision();
             assert!(state.durable < changes);
             state.finish_attempt(changes, Some(&io::Error::from_raw_os_error(5)));
             shared.attempted.notify_all();
