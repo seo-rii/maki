@@ -4,7 +4,7 @@
 use std::io;
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 
 use maki_backing::{
@@ -115,20 +115,17 @@ struct State {
     /// Changes made, and how many of them are durable.
     changes: u64,
     durable: u64,
-    /// The last failed commit of a paced container.
-    failure: Option<Failure>,
+    /// Callers waiting for the first commit to include their changes.
+    attempts: Vec<Arc<Attempt>>,
     /// A paced container commits nothing any more.
     ended: bool,
 }
 
-struct Failure {
-    /// Which one it was, counted from 1.
-    number: u64,
-    /// The changes that the commit had, and all before them.
+/// Waiters for the same changes share one result. Success is recorded in
+/// `durable`; an error must survive even a successful retry before wakeup.
+struct Attempt {
     changes: u64,
-    error: io::Error,
-    /// No commit succeeded since.
-    lasts: bool,
+    failure: OnceLock<io::Error>,
 }
 
 impl State {
@@ -140,13 +137,45 @@ impl State {
             committing_data: 0,
             changes: 0,
             durable: 0,
-            failure: None,
+            attempts: Vec::new(),
             ended: false,
         }
     }
 
-    fn failures(&self) -> u64 {
-        self.failure.as_ref().map_or(0, |failure| failure.number)
+    fn watch(&mut self) -> Arc<Attempt> {
+        if let Some(last) = self
+            .attempts
+            .last()
+            .filter(|last| last.changes == self.changes)
+        {
+            return last.clone();
+        }
+        let attempt = Arc::new(Attempt {
+            changes: self.changes,
+            failure: OnceLock::new(),
+        });
+        self.attempts.push(attempt.clone());
+        attempt
+    }
+
+    /// Use the snapshot the store actually received. Changes made while
+    /// it was writing belong to a later attempt.
+    fn finish_attempt(&mut self, changes: u64, failure: Option<&io::Error>) {
+        if failure.is_none() {
+            self.durable = changes;
+        }
+        self.attempts.retain(|attempt| {
+            if attempt.changes > changes {
+                return true;
+            }
+            if let Some(error) = failure {
+                attempt
+                    .failure
+                    .set(copy_of(error))
+                    .expect("one outcome per attempt");
+            }
+            false
+        });
     }
 
     /// The content of a present page that is not on disk yet.
@@ -277,6 +306,7 @@ impl Shared {
     fn keep_pace(&self, pace: &Pace) {
         let _end = End(self);
         let (batches, beat) = (pace.batches, &*pace.beat);
+        let mut failed = false;
         loop {
             // The disk takes as long as it takes, whether or not there will
             // be something to write. If this fails, the commit reads again.
@@ -286,36 +316,19 @@ impl Shared {
             if !beat.prepare() {
                 break;
             }
-            let (changes, durable) = {
-                let state = self.state.lock();
-                (state.changes, state.durable)
-            };
-            let result = self.commit(&Steps::Paced { batches, beat });
-            let mut state = self.state.lock();
-            let failed = state.failure.as_ref().is_some_and(|last| last.lasts);
-            match result {
-                Ok(_) => {
-                    if let Some(last) = &mut state.failure {
-                        last.lasts = false;
-                    }
-                    if failed {
-                        tracing::info!("the container is written again");
-                    }
+            let durable = self.state.lock().durable;
+            match self.commit(&Steps::Paced { batches, beat }) {
+                Err(error) if !failed => {
+                    failed = true;
+                    tracing::error!(%error, "a paced container commit failed");
                 }
-                Err(error) => {
-                    if !failed {
-                        tracing::error!(%error, "a paced container commit failed");
-                    }
-                    state.failure = Some(Failure {
-                        number: state.failures() + 1,
-                        changes,
-                        error,
-                        lasts: true,
-                    });
+                Ok(true) if failed => {
+                    failed = false;
+                    tracing::info!("the container is written again");
                 }
+                _ => {}
             }
-            let wrote_something = state.durable != durable;
-            drop(state);
+            let wrote_something = self.state.lock().durable != durable;
             self.attempted.notify_all();
             if wrote_something {
                 (pace.wrote)();
@@ -327,20 +340,25 @@ impl Shared {
     /// one fails that had every change made before the call.
     fn wait(&self, done: impl Fn(&State, u64) -> bool) -> io::Result<()> {
         let mut state = self.state.lock();
-        let (changes, failures) = (state.changes, state.failures());
+        let changes = state.changes;
+        let mut pending = None;
         loop {
             if done(&state, changes) {
                 return Ok(());
             }
-            let failure = state.failure.as_ref();
-            let failure = failure.filter(|last| last.number > failures && last.changes >= changes);
-            if let Some(last) = failure {
-                return Err(copy_of(&last.error));
-            }
             if state.ended {
                 return Err(io::Error::other("the container is written no more"));
             }
+            let attempt = pending.get_or_insert_with(|| state.watch());
             self.attempted.wait(&mut state);
+            if let Some(error) = attempt.failure.get() {
+                return Err(copy_of(error));
+            }
+            // A writer waiting for room may find the buffer full again.
+            // In that case it waits for the next commit.
+            if state.durable >= attempt.changes {
+                pending = None;
+            }
         }
     }
 
@@ -444,9 +462,12 @@ impl Shared {
         let mut state = self.state.lock();
         state.committing = Arc::default();
         state.committing_data = 0;
-        match result {
-            Ok(()) => state.durable = changes,
-            Err(_) => {
+        match &result {
+            Ok(()) => state.finish_attempt(changes, None),
+            Err(error) => {
+                if let Failed::Io(error) = error {
+                    state.finish_attempt(changes, Some(error));
+                }
                 // Whether or not the commit will be found after a crash, the
                 // next one carries its pages again, unless they were
                 // replaced meanwhile. One that was discarded is written
