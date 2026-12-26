@@ -505,6 +505,9 @@ def describe(trace, interval, began, end):
         raise ValueError("the trace does not have beats all of the time")
     starts = [beat[0][0] for beat in (earlier[-1], *inside, later[0])]
     gaps = [(b - a) * 1e3 for a, b in itertools.pairwise(starts)]
+    # A late beat lengthens one gap and shortens the next. Round once
+    # over the span between the two beats bracketing the measurement.
+    expected = round((starts[-1] - starts[0]) * 1e3 / interval)
     lengths = [(beat[-1][0] + beat[-1][4] - beat[0][0]) * 1e3 for beat in inside]
 
     def spread_of(values):
@@ -513,9 +516,7 @@ def describe(trace, interval, began, end):
 
     return {"beats": len(inside),
             "shapes": dict(collections.Counter(map(shape, inside))),
-            # Estimate skips per gap. A late write may leave less than half
-            # an interval before the next one, but never makes up a skip.
-            "missed": sum(max(0, round(gap / interval) - 1) for gap in gaps),
+            "missed": max(0, expected - len(gaps)),
             "ms_between_beats": spread_of(gaps), "ms_of_a_beat": spread_of(lengths),
             "bytes_a_beat": {
                 name: round(sum(c[2] for b in inside for c in b if c[1] == kind) / len(inside))

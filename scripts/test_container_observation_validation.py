@@ -218,6 +218,16 @@ class TraceTests(unittest.TestCase):
                 self.assertEqual(seen["ms_between_beats"]["min"], 40)
                 self.assertEqual(seen["missed"], missed)
 
+    def test_a_late_beat_does_not_count_as_a_missed_beat(self):
+        # The beat due at 300 ms ran 60 ms late. Both the long gap
+        # before it and the short gap after it belong to that delay.
+        starts = [0, 100, 200, 360, 400, 500, 600, 700, 800, 900]
+        for skip, missed in ((None, 0), (500, 1)):
+            with self.subTest(skip=skip):
+                trace = self.trace(t / 1000 for t in starts if t != skip)
+                seen = observation.describe(trace, 100, 0.15, 0.65)
+                self.assertEqual(seen["missed"], missed)
+
     def test_a_trace_that_does_not_cover_its_time_is_refused(self):
         """A daemon that stopped writing after some seconds is not one that
         missed nothing."""
