@@ -208,6 +208,16 @@ class TraceTests(unittest.TestCase):
                 seen = observation.describe(trace, 100, 0.25, 0.75)
                 self.assertEqual(seen["missed"], missed)
 
+    def test_a_short_gap_cannot_cancel_a_missed_beat(self):
+        # Two writes began late, then the next was back on schedule.
+        starts = [0, 100, 235, 360, 400, 500, 600, 700, 800, 900]
+        for skip, missed in ((None, 0), (500, 1), (600, 1)):
+            with self.subTest(skip=skip):
+                trace = self.trace(t / 1000 for t in starts if t != skip)
+                seen = observation.describe(trace, 100, 0.15, 0.65)
+                self.assertEqual(seen["ms_between_beats"]["min"], 40)
+                self.assertEqual(seen["missed"], missed)
+
     def test_a_trace_that_does_not_cover_its_time_is_refused(self):
         """A daemon that stopped writing after some seconds is not one that
         missed nothing."""

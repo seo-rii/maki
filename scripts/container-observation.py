@@ -513,7 +513,9 @@ def describe(trace, interval, began, end):
 
     return {"beats": len(inside),
             "shapes": dict(collections.Counter(map(shape, inside))),
-            "missed": sum(round(gap / interval) - 1 for gap in gaps),
+            # Estimate skips per gap. A late write may leave less than half
+            # an interval before the next one, but never makes up a skip.
+            "missed": sum(max(0, round(gap / interval) - 1) for gap in gaps),
             "ms_between_beats": spread_of(gaps), "ms_of_a_beat": spread_of(lengths),
             "bytes_a_beat": {
                 name: round(sum(c[2] for b in inside for c in b if c[1] == kind) / len(inside))
