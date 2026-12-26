@@ -422,14 +422,22 @@ fn unsupported_batches_are_refused_before_planning_or_creation() {
 
 #[test]
 fn a_changed_batch_size_cannot_publish_an_unreadable_container() {
-    let disk = memory();
-    let mut shape = common::shape(Layout::WriteOblivious { batch_pages: 8 }, 8);
-    shape.layout = Layout::WriteOblivious { batch_pages: 4 };
-    let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
-    assert!(
-        matches!(result, Err(maki_container::CreateError::Container(error)) if error.kind() == io::ErrorKind::InvalidInput)
-    );
-    assert!(disk.list("").unwrap().is_empty());
+    // Even a supported batch size can need a different number of chunks
+    // from the one calculated when the shape was planned.
+    for batch_pages in [4, 64] {
+        let disk = memory();
+        let mut shape = common::shape(Layout::WriteOblivious { batch_pages: 8 }, 8);
+        shape.layout = Layout::WriteOblivious { batch_pages };
+        let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
+        assert!(
+            matches!(
+                result,
+                Err(maki_container::CreateError::Container(error)) if error.kind() == io::ErrorKind::InvalidInput
+            ),
+            "batch size {batch_pages}"
+        );
+        assert!(disk.list("").unwrap().is_empty());
+    }
 }
 
 #[test]
