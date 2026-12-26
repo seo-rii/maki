@@ -85,7 +85,7 @@ def unpaced(case):
 
 
 def interval_ms(case):
-    """How far apart its beats are."""
+    """How far apart the beats distinguished in a trace are."""
     layout, pairs = parts(case)
     pace = dict(pairs)
     if "write_interval_ms" not in pace:
@@ -394,8 +394,8 @@ def reads(handle, requests):
 
 def observe_copies(args, case, _turn):
     result = {"case": case, "requests": args.requests}
-    paced = "write_interval_ms" in dict(parts(case)[1])
-    least = BEATS_ATTACHED * interval_ms(case) / 1000 if paced else 0
+    interval = dict(parts(case)[1]).get("write_interval_ms")
+    least = BEATS_ATTACHED * int(interval) / 1000 if interval is not None else 0
     with Volume(args.binaries, args.work, SMALL, case) as volume:
         result["empty"] = look(volume.root)
         volume.fill()
@@ -409,7 +409,7 @@ def observe_copies(args, case, _turn):
                 began = time.monotonic()
                 work(client.handle, args.requests)
                 worked = time.monotonic() - began
-                if paced and worked > least:
+                if interval is not None and worked > least:
                     raise ValueError(f"{work.__name__} took longer than {BEATS_ATTACHED} beats: "
                                      "ask for fewer --requests")
                 time.sleep(max(0, least - worked))

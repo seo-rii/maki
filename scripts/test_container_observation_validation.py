@@ -901,7 +901,7 @@ class MeasureTests(unittest.TestCase):
         seen, slept = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
                                   "--requests", "1", case=case)
         self.assertEqual(len(seen["changed_by"]), 6)
-        self.assertEqual(len(slept), 6)
+        self.assertEqual([round(s) for s in slept], [50] * 6)
 
     def test_copies_are_compared_with_the_one_before(self):
         contents = iter(range(100))
