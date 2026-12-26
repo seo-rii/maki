@@ -39,6 +39,12 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(observation.unpaced("fixed"), "fixed")
         self.assertEqual(observation.unpaced("sealed"), "sealed")
 
+    def test_review_seconds_are_positive_and_finite(self):
+        for what, seconds in itertools.product(("speed", "trace"), ("0", "-1", "nan", "inf")):
+            with self.subTest((what, seconds)), self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                observation.arguments(
+                    [what, "--work", "/w", "--case", "fixed", "--seconds", seconds])
+
     def test_the_whole_configuration_is_valid_toml(self):
         text = observation.configuration(
             pathlib.Path("/v"), observation.SMALL, "write-oblivious:batch_pages=8")
@@ -227,6 +233,17 @@ class TraceTests(unittest.TestCase):
                 trace = self.trace(t / 1000 for t in starts if t != skip)
                 seen = observation.describe(trace, 100, 0.15, 0.65)
                 self.assertEqual(seen["missed"], missed)
+
+    def test_review_different_transfer_sizes_are_distinct(self):
+        observed = {}
+        for kind, size in zip(observation.KINDS, (4096, 4097, 8191), strict=True):
+            beat = (*self.BEAT[:-1], ("R", size))
+            trace = self.trace((k / 10 for k in range(8)), beat)
+            observed[kind] = observation.describe(trace, 100, 0.25, 0.55)
+        self.assertEqual(len({v["bytes_a_beat"]["read"] for v in observed.values()}), 3)
+        self.assertFalse(observation.one_shape([observed]))
+        self.assertEqual([next(iter(v["shapes"])).split()[-1] for v in observed.values()],
+                         ["R1", "R4097B", "R8191B"])
 
     def test_a_trace_that_does_not_cover_its_time_is_refused(self):
         """A daemon that stopped writing after some seconds is not one that
@@ -555,6 +572,30 @@ class VolumeTests(unittest.TestCase):
                 self.assertRaises(RuntimeError), self.volume() as volume, volume.attached():
             time.sleep(0.2)
 
+    def test_review_unload_failure_is_an_error_even_with_clean_exit(self):
+        def client(socket, alive):
+            self.daemon()
+            (self.root / "pid").unlink()
+            return argparse.Namespace(handle=argparse.Namespace(shutdown=lambda: None))
+
+        def daemon(on_stop):
+            self.program("nbdkit", f'trap "{on_stop}exit 0" TERM; echo $$ > "{self.root}/pid"; '
+                         "while :; do sleep 0.01; done")
+
+        with mock.patch.object(observation, "Client", client), self.volume() as volume:
+            for trace in (None, self.root / "trace"):
+                with self.subTest(trace):
+                    # Later log messages can push the failure out of the last 2000 bytes.
+                    daemon("echo maki-nbdkit: shutdown during unload failed: flush >&2; "
+                           "echo " + "x" * 2100 + "; ")
+                    with self.assertRaisesRegex(RuntimeError, "shutdown during unload failed"), \
+                            volume.attached(trace=trace):
+                        pass
+                    # The next attachment must see only its own log.
+                    daemon("")
+                    with volume.attached(trace=trace):
+                        pass
+
     def test_all_of_a_volume_is_filled_without_its_pace(self):
         self.program("nbdkit", f'echo $$ > "{self.root}/pid"; cat "{self.work}"/*/config.toml '
                      f'> "{self.root}/configured"; trap "exit 0" TERM; '
@@ -673,6 +714,16 @@ class MeasureTests(unittest.TestCase):
     def arguments(self, what, *more):
         return observation.arguments([what, "--work", str(self.root), "--traces", str(self.root),
                                       "--case", "fixed", *more])
+
+    def test_a_duration_shorter_than_a_clock_tick_yields_no_measurement(self):
+        with mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation.time, "sleep"), \
+                mock.patch.object(observation.time, "time", return_value=100.0):
+            with self.assertRaises(ValueError):
+                observation.measure_speed(self.arguments("speed", "--seconds", "1e-50"), "fixed", 0)
+            with mock.patch("builtins.open", mock.mock_open()), self.assertRaises(ValueError):
+                observation.observe_trace(self.arguments("trace", "--seconds", "1e-50"),
+                                          "write-oblivious:write_interval_ms=100", 0)
 
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
         clock = [0.0]

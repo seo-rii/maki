@@ -208,7 +208,8 @@ class Volume:
             # that lock each page of plaintext in memory make it miss beats.
             command = ["strace", "-f", "--seccomp-bpf", "-q", "-ttt", "-T", "-y", "-s", "0",
                        "-o", trace, "-e", "trace=" + ",".join(CALLS), *command]
-        with open(log, "ab") as output:
+        # Each attachment is checked against its own shutdown log.
+        with open(log, "wb") as output:
             daemon = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
 
         def traced():
@@ -237,6 +238,12 @@ class Volume:
             if times is not None:
                 times["detach_s"] = round(time.monotonic() - began, 2)
                 times["peak_rss_mib"] = peak // 1024
+            # nbdkit's unload callback can report a failed final flush only
+            # in the log, even if the process exits successfully.
+            with log.open(errors="replace") as lines:
+                for line in lines:
+                    if "maki-nbdkit: shutdown during unload failed" in line:
+                        raise RuntimeError(line.strip()[:2000])
         finally:
             if daemon.poll() is None:
                 # What strace started would outlive it.
@@ -489,8 +496,15 @@ def beats(trace):
 
 
 def shape(beat):
-    """The kinds and pages of its calls, in order."""
-    words = [kind + (str(size // PAGE) if kind != "S" else "") for _, kind, size, *_ in beat]
+    """Kinds and sizes in order. Use bytes for a non-integral number of pages."""
+    words = []
+    for _, kind, size, *_ in beat:
+        if kind == "S":
+            words.append(kind)
+        elif size % PAGE:
+            words.append(f"{kind}{size}B")
+        else:
+            words.append(f"{kind}{size // PAGE}")
     counted = [(word, len(list(same))) for word, same in itertools.groupby(words)]
     return " ".join(f"{n}x{word}" if n > 2 else " ".join([word] * n) for word, n in counted)
 
@@ -554,9 +568,9 @@ def observe_trace(args, case, turn):
             finally:
                 if not args.keep_traces:
                     log.unlink(missing_ok=True)
+            seen = describe(trace, interval, began, end)
             read, written = ((b - a) / (end - began) / 2**20
                              for a, b in zip(before, after, strict=True))
-            seen = describe(trace, interval, began, end)
             traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
             if written > 1.2 * traced + 0.5:
                 raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
@@ -645,6 +659,8 @@ def measure_speed(args, case, _turn):
                 latencies = load(client, one, client.bytes, buffers, args.seconds)
                 took = time.monotonic() - began
                 read = disk_traffic(args.work)[0] - attached[0]
+            if not latencies or took <= 0:
+                raise ValueError(f"no timing samples for {one.name}, increase --seconds")
             os.sync()
             written = disk_traffic(args.work)[1] - attached[1]
             moved = len(latencies) * one.size
@@ -680,6 +696,8 @@ def arguments(argv=None):
                         help="where strace writes; not on the disk to measure, if possible")
     parser.add_argument("--keep-traces", action="store_true")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.seconds) or args.seconds <= 0:
+        parser.error("--seconds must be finite and positive")
     if args.rounds < 1 or args.requests < 1:
         parser.error("at least one")
     args.binaries, args.work = args.binaries.resolve(), args.work.resolve()
