@@ -234,6 +234,15 @@ class TraceTests(unittest.TestCase):
                 seen = observation.describe(trace, 100, 0.15, 0.65)
                 self.assertEqual(seen["missed"], missed)
 
+    def test_review_different_transfer_sizes_are_distinct(self):
+        observed = {}
+        for kind, size in zip(observation.KINDS, (4096, 4097, 8191), strict=True):
+            beat = (*self.BEAT[:-1], ("R", size))
+            trace = self.trace((k / 10 for k in range(8)), beat)
+            observed[kind] = observation.describe(trace, 100, 0.25, 0.55)
+        self.assertEqual(len({v["bytes_a_beat"]["read"] for v in observed.values()}), 3)
+        self.assertFalse(observation.one_shape([observed]))
+
     def test_a_trace_that_does_not_cover_its_time_is_refused(self):
         """A daemon that stopped writing after some seconds is not one that
         missed nothing."""
