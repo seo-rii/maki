@@ -598,5 +598,13 @@ fn review_offline_inspection_reports_the_capacity_mismatch() {
     );
     let config = maki_format::config::parse_config(&cfg).unwrap();
     config.validate().unwrap();
-    assert!(build_backing_to_inspect(&config).is_err());
+    let error = refusal(build_backing_to_inspect(&config));
+    let need = error
+        .strip_prefix("the volume and its journal can need ")
+        .unwrap();
+    let (bytes, _) = need.split_once(" bytes in ").unwrap();
+    assert!(
+        bytes.parse::<u128>().unwrap() > u128::from(u64::MAX),
+        "{error}"
+    );
 }

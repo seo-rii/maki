@@ -181,15 +181,13 @@ fn check_configured(
     }
     check_pace(section, shape)?;
     let need = need(config)?;
-    if need.chunks * maki_container::CHUNK_BYTES > shape.capacity_bytes()
-        || need.files > shape.file_capacity()
-    {
+    let bytes = u128::from(need.chunks) * u128::from(maki_container::CHUNK_BYTES);
+    if bytes > u128::from(shape.capacity_bytes()) || need.files > shape.file_capacity() {
         return Err(DaemonError::Refused(format!(
-            "the volume and its journal can need {} bytes in {} files with this configuration, \
+            "the volume and its journal can need {bytes} bytes in {} files with this configuration, \
              and the volume's container holds {} bytes in {} files; set \
              backing.journal_max_bytes and backing.journal_segment_size back to what the \
              container was created with",
-            need.chunks * maki_container::CHUNK_BYTES,
             need.files,
             shape.capacity_bytes(),
             shape.file_capacity(),
