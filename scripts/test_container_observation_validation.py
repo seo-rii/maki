@@ -766,6 +766,37 @@ class MeasureTests(unittest.TestCase):
                 observation.observe_trace(self.arguments("trace", "--seconds", "1e-50"),
                                           "write-oblivious:write_interval_ms=100", 0)
 
+    def test_review_preparing_a_random_order_does_not_slow_the_measured_io(self):
+        clock = [0.0]
+        load, sample = observation.load, observation.random.Random.sample
+
+        def prepare(*args, **kwargs):
+            clock[0] += 0.5
+            return sample(*args, **kwargs)
+
+        def finish(requests):
+            clock[0] += 0.25
+            return requests
+
+        def workload(client, one, volume_bytes, buffers, seconds):
+            client.submit = lambda *_: 1
+            client.finished = finish
+            return load(client, one, volume_bytes, buffers, seconds, lambda: clock[0])
+
+        loads = (observation.Load("random read", PAGE, 1),
+                 observation.Load("sequential read", PAGE, 1))
+        with mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation, "LOADS", loads), \
+                mock.patch.object(observation.random.Random, "sample", prepare), \
+                mock.patch.object(observation.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(observation, "load", workload):
+            report = observation.measure_speed(self.arguments("speed", "--seconds", "1"),
+                                               "fixed", 0)
+        for kind in ("sequential", "random"):
+            seen = report[f"4 KiB {kind} read, 1 at a time"]
+            self.assertEqual(seen["p50_ms"], 250.0)
+            self.assertEqual(seen["per_second"], 4.0)
+
     def test_each_load_is_counted_from_its_attach_to_its_detach(self):
         clock = [0.0]
 
