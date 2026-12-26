@@ -132,7 +132,7 @@ async fn first_rpc_waits_for_open_cooldown_without_consuming_a_retry_pass() {
     let (clock, peer, set) = open_breaker().await;
     let context = context();
     let items = plaintext(2);
-    let mut waiting = Box::pin(set.encrypt_batch(&context, &items));
+    let mut waiting = std::pin::pin!(set.encrypt_batch(&context, &items));
     assert!(poll(waiting.as_mut()).await.is_pending());
     assert_eq!(set.global_inflight(), (0, 0));
     assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
@@ -155,7 +155,7 @@ async fn half_open_return(cancel: bool) {
     let mut probe = Some(Box::pin(set.encrypt_batch(&context, &probe_items)));
     assert!(poll(probe.as_mut().unwrap().as_mut()).await.is_pending());
     assert_eq!(set.endpoint_states()[0].1, CircuitState::HalfOpen);
-    let mut waiting = Box::pin(set.encrypt_batch(&context, &next_items));
+    let mut waiting = std::pin::pin!(set.encrypt_batch(&context, &next_items));
     assert!(poll(waiting.as_mut()).await.is_pending());
     assert_eq!(set.global_inflight(), (1, u64::from(UNIT)));
     if cancel {
@@ -194,7 +194,7 @@ async fn cancelled_readiness_waiter_releases_its_fifo_position() {
     let first_items = plaintext(2);
     let next_items = plaintext(3);
     let mut first = Box::pin(set.encrypt_batch(&context, &first_items));
-    let mut next = Box::pin(set.encrypt_batch(&context, &next_items));
+    let mut next = std::pin::pin!(set.encrypt_batch(&context, &next_items));
     assert!(poll(first.as_mut()).await.is_pending());
     assert!(poll(next.as_mut()).await.is_pending());
     drop(first);
@@ -214,7 +214,7 @@ async fn readiness_deadline_sends_no_rpc_and_returns_admission() {
     let waiting_items = plaintext(2);
     let mut probe = Box::pin(set.encrypt_batch(&context, &probe_items));
     assert!(poll(probe.as_mut()).await.is_pending());
-    let mut waiting = Box::pin(set.encrypt_batch(&context, &waiting_items));
+    let mut waiting = std::pin::pin!(set.encrypt_batch(&context, &waiting_items));
     assert!(poll(waiting.as_mut()).await.is_pending());
     clock.advance(Duration::from_secs(10));
     assert!(matches!(poll(waiting.as_mut()).await, Poll::Ready(Err(_))));
@@ -237,7 +237,7 @@ async fn actual_failed_rpc_still_exhausts_its_configured_pass() {
         .fail_next([CryptoError::Retryable("one-shot outage".into())]);
     let context = context();
     let items = plaintext(2);
-    let mut call = Box::pin(set.encrypt_batch(&context, &items));
+    let mut call = std::pin::pin!(set.encrypt_batch(&context, &items));
     let first_poll = poll(call.as_mut()).await;
     let result = match first_poll {
         Poll::Ready(result) => result,
