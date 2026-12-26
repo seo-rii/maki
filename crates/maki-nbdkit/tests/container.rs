@@ -662,3 +662,52 @@ fn review_inspection_keeps_the_layout_of_the_open_volume() {
     assert_ne!(now.layout, old.layout);
     assert_eq!(inspection.container, Some(old));
 }
+
+/// A library caller can change the configuration after parsing it.
+#[tokio::test]
+async fn review_container_attach_rechecks_the_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), PACED);
+    create(&raw, false);
+    let mut config = parse_and_validate(&raw).unwrap();
+    for interval in [0, 9, 1001, u64::MAX] {
+        config.backing.container.as_mut().unwrap().write_interval_ms = Some(interval);
+        let expected = refusal(config.validate());
+        assert!(expected.contains("backing.container.write_interval_ms"));
+        assert_eq!(refusal(attach_from_config(&config).await), expected);
+    }
+}
+
+#[test]
+fn review_container_inspection_rechecks_the_batch_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), PACED);
+    create(&raw, false);
+    let mut config = parse_and_validate(&raw).unwrap();
+    for batches in [0, 9, u32::MAX] {
+        config
+            .backing
+            .container
+            .as_mut()
+            .unwrap()
+            .batches_per_interval = Some(batches);
+        let expected = refusal(config.validate());
+        assert!(expected.contains("backing.container.batches_per_interval"));
+        assert_eq!(refusal(build_backing_to_inspect(&config)), expected);
+    }
+}
+
+#[test]
+fn review_container_open_rechecks_the_journal_segment_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let mut config = parse_and_validate(&raw).unwrap();
+    for segment in [0, 4095, (1 << 30) + 1, u64::MAX] {
+        config.backing.journal_segment_size.0 = segment;
+        let expected = refusal(config.validate());
+        assert!(expected.contains("backing.journal_segment_size"));
+        assert_eq!(refusal(build_backing_to_read(&config)), expected);
+        assert_eq!(refusal(build_backing_to_inspect(&config)), expected);
+    }
+}
