@@ -1872,3 +1872,27 @@ fn paced_commits_go_on_after_any_failed_operation() {
     }
     assert!(failures > 40, "{failures}");
 }
+
+#[test]
+fn review_a_stale_copy_does_not_replace_the_previous_root() {
+    let (disk, old) = Disk::used();
+    let store = disk.open(true).unwrap();
+    store.commit_now(&pages([])).unwrap();
+    let root = store.root();
+    let total = root.shape.total_pages;
+    let page = root::places(root.commit, total)[1];
+    disk.put(page, &old[page as usize * PAGE..][..PAGE]);
+    disk.flip_roots(root.commit - 1, total);
+    drop(store);
+    let roots = root::load(&*disk.file, &*disk.root_cipher).unwrap();
+    assert_eq!(roots.current, root);
+    assert!(roots.before.is_none());
+    let reopened = disk.open(true).unwrap();
+    assert_eq!(reopened.root(), root);
+    drop(reopened);
+    let repaired = root::load(&*disk.file, &*disk.root_cipher).unwrap();
+    assert!(
+        repaired.before.is_some(),
+        "writable reopen did not republish the preceding root"
+    );
+}

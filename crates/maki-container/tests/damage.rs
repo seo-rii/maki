@@ -463,3 +463,56 @@ fn review_mixed_read_uses_the_durable_copy_of_the_first_page() {
     assert_eq!(&both[..DATA], &first);
     assert_eq!(&both[DATA..], &second);
 }
+
+#[test]
+fn review_rolling_reopen_is_repeatable_with_one_stale_copy() {
+    let h = history(Layout::WriteOblivious { batch_pages: 8 });
+    check_stale_reopen(h, 2, &[]);
+}
+
+#[test]
+fn review_fixed_reopen_with_one_stale_copy_and_a_missing_descriptor() {
+    let h = history(Layout::Fixed);
+    // The descriptor comes before the frames and home pages of the commit.
+    let descriptor = h
+        .changed()
+        .into_iter()
+        .find(|page| !h.roots().contains(page))
+        .unwrap();
+    {
+        let volume = open(&h.disk).unwrap();
+        let file = volume.open("f", false).unwrap();
+        file.write_at(0, &[3; 3 * DATA]).unwrap();
+        file.sync_data().unwrap();
+    }
+    let next = History {
+        first: h.second,
+        second: image(&*h.disk),
+        disk: h.disk,
+    };
+    check_stale_reopen(next, 3, &[descriptor]);
+}
+
+fn check_stale_reopen(h: History, expected: u8, extra_damage: &[usize]) {
+    let new = h.changed();
+    let older: Vec<_> = h.roots().into_iter().filter(|p| !new.contains(p)).collect();
+    assert_eq!(older.len(), 2);
+    h.damage(&[&older[..], extra_damage].concat());
+    let mut damaged = image(&*h.disk);
+    let i = h.roots().into_iter().rfind(|p| new.contains(p)).unwrap();
+    let range = i * PAGE..(i + 1) * PAGE;
+    damaged[range.clone()].copy_from_slice(&h.first[range]);
+    h.put(&damaged);
+    match open(&h.disk) {
+        Ok(container) => {
+            assert_eq!(h.value(&container).unwrap(), expected);
+            drop(container);
+            let again = open(&h.disk).expect("the first open succeeded and there were no writes");
+            assert_eq!(h.value(&again).unwrap(), expected);
+        }
+        Err(err) => {
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(image(&*h.disk) == damaged);
+        }
+    }
+}
