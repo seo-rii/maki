@@ -74,6 +74,31 @@ impl History {
         self.put(&image);
     }
 
+    /// Damage both copies of the preceding root. If only one copy of the
+    /// current root was published, the other slot still holds n - 2.
+    fn lose_previous(&self, stale_copy: bool, extra_damage: &[usize]) -> Vec<u8> {
+        let changed = self.changed();
+        let older: Vec<_> = self
+            .roots()
+            .into_iter()
+            .filter(|page| !changed.contains(page))
+            .collect();
+        assert_eq!(older.len(), 2);
+        self.damage(&[&older[..], extra_damage].concat());
+        let mut damaged = image(&*self.disk);
+        if stale_copy {
+            let page = self
+                .roots()
+                .into_iter()
+                .rfind(|page| changed.contains(page))
+                .unwrap();
+            let range = page * PAGE..(page + 1) * PAGE;
+            damaged[range.clone()].copy_from_slice(&self.first[range]);
+            self.put(&damaged);
+        }
+        damaged
+    }
+
     /// The value `f` holds throughout.
     fn value(&self, container: &ContainerBacking) -> io::Result<u8> {
         let mut bytes = [0; 3 * DATA];
@@ -147,26 +172,8 @@ fn check_fixed_rebuild(stale_copy: bool) {
     use maki_test_support::crash_backing::sweep;
 
     let history = history(Layout::Fixed);
-    let changed = history.changed();
-    let older: Vec<_> = history
-        .roots()
-        .into_iter()
-        .filter(|page| !changed.contains(page))
-        .collect();
-    assert_eq!(older.len(), 2);
-    history.damage(&older);
-    let mut damaged = image(&*history.disk);
-    if stale_copy {
-        let page = history
-            .roots()
-            .into_iter()
-            .rfind(|page| changed.contains(page))
-            .unwrap();
-        let range = page * PAGE..(page + 1) * PAGE;
-        damaged[range.clone()].copy_from_slice(&history.first[range]);
-        history.put(&damaged);
-    }
-    let view = open_read_only_unlocked(&history.disk);
+    let damaged = history.lose_previous(stale_copy, &[]);
+    let view = open_read_only_unlocked(&history.disk).unwrap();
     assert_eq!(history.value(&view).unwrap(), 2);
     drop(view);
     let run = |disk| -> io::Result<()> {
@@ -214,7 +221,7 @@ fn a_commit_without_its_root_is_found(layout: Layout) {
     let view = {
         // Read-only, it is finished in memory.
         let before = image(&*history.disk);
-        let container = open_read_only_unlocked(&history.disk);
+        let container = open_read_only_unlocked(&history.disk).unwrap();
         assert_eq!(history.value(&container).unwrap(), 2);
         drop(container);
         assert!(image(&*history.disk) == before);
@@ -255,13 +262,13 @@ fn a_commit_without_its_root_is_found(layout: Layout) {
 }
 
 /// `MemBacking` has no shared locks; a view of it that has one.
-fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> ContainerBacking {
+fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> io::Result<ContainerBacking> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(CONTAINER), image(&**disk)).unwrap();
     std::fs::write(dir.path().join(maki_container::LOCK), b"").unwrap();
     let view: Arc<dyn Backing> =
         Arc::new(maki_backing::FileBacking::read_only(dir.path()).unwrap());
-    ContainerBacking::open_read_only(&view, &KEYS).unwrap()
+    ContainerBacking::open_read_only(&view, &KEYS)
 }
 
 /// A sector that the disk cannot read costs no more than damaged bytes in
@@ -468,9 +475,9 @@ fn review_mixed_reads_after_a_failed_home_write() {
 }
 
 #[test]
-fn review_rolling_reopen_is_repeatable_with_one_stale_copy() {
+fn review_rolling_refuses_an_incomplete_group_with_one_stale_copy() {
     let h = history(Layout::WriteOblivious { batch_pages: 8 });
-    check_stale_reopen(h, 2, &[]);
+    check_incomplete_group(h, &[]);
 }
 
 #[test]
@@ -493,29 +500,20 @@ fn review_fixed_reopen_with_one_stale_copy_and_a_missing_descriptor() {
         second: image(&*h.disk),
         disk: h.disk,
     };
-    check_stale_reopen(next, 3, &[descriptor]);
+    check_incomplete_group(next, &[descriptor]);
 }
 
-fn check_stale_reopen(h: History, expected: u8, extra_damage: &[usize]) {
-    let new = h.changed();
-    let older: Vec<_> = h.roots().into_iter().filter(|p| !new.contains(p)).collect();
-    assert_eq!(older.len(), 2);
-    h.damage(&[&older[..], extra_damage].concat());
-    let mut damaged = image(&*h.disk);
-    let i = h.roots().into_iter().rfind(|p| new.contains(p)).unwrap();
-    let range = i * PAGE..(i + 1) * PAGE;
-    damaged[range.clone()].copy_from_slice(&h.first[range]);
-    h.put(&damaged);
-    match open(&h.disk) {
-        Ok(container) => {
-            assert_eq!(h.value(&container).unwrap(), expected);
-            drop(container);
-            let again = open(&h.disk).expect("the first open succeeded and there were no writes");
-            assert_eq!(h.value(&again).unwrap(), expected);
-        }
-        Err(err) => {
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert!(image(&*h.disk) == damaged);
-        }
+fn check_incomplete_group(history: History, extra_damage: &[usize]) {
+    let damaged = history.lose_previous(true, extra_damage);
+    // With no preceding root and an incomplete next group a commit may
+    // have been lost. Refuse the first open, before it rewrites any root.
+    for attempt in [open_read_only_unlocked(&history.disk), open(&history.disk)] {
+        let error = attempt.err().expect("an incomplete group must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("was made and is damaged"),
+            "{error}"
+        );
     }
+    assert!(image(&*history.disk) == damaged);
 }

@@ -877,6 +877,28 @@ fn a_paced_commit_that_stops_is_not_there() {
     }
 }
 
+/// After the first turn the next place holds an old batch. An interrupted
+/// publication still requires a second generation before the next commit.
+#[test]
+fn review_rolling_repairs_a_missing_generation_after_a_turn() {
+    let (disk, _) = used_disk();
+    let store = disk.open(true).unwrap();
+    let old = disk.image();
+    store.commit_now(&pages([(5, 7)])).unwrap();
+    let root = store.progress.lock().root;
+    let total = root.shape.total_pages;
+    let page = root::places(root.commit, total)[1];
+    disk.put(page, &old[page as usize * PAGE..][..PAGE]);
+    for page in root::places(root.commit - 1, total) {
+        disk.flip(page);
+    }
+    drop(store);
+    assert_eq!(read(&disk.open(true).unwrap(), 5).unwrap(), 7);
+    let repaired = root::load(&*disk.file, &*disk.root_cipher).unwrap();
+    assert_eq!(repaired.before, Some(root));
+    assert_eq!(repaired.current.commit, root.commit + 1);
+}
+
 /// A disk that commits have been written all over, and its pages.
 fn used_disk() -> (Disk, BTreeMap<u64, u8>) {
     let disk = Disk::new();
