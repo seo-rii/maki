@@ -74,6 +74,31 @@ impl History {
         self.put(&image);
     }
 
+    /// Damage both copies of the preceding root. If only one copy of the
+    /// current root was published, the other slot still holds n - 2.
+    fn lose_previous(&self, stale_copy: bool, extra_damage: &[usize]) -> Vec<u8> {
+        let changed = self.changed();
+        let older: Vec<_> = self
+            .roots()
+            .into_iter()
+            .filter(|page| !changed.contains(page))
+            .collect();
+        assert_eq!(older.len(), 2);
+        self.damage(&[&older[..], extra_damage].concat());
+        let mut damaged = image(&*self.disk);
+        if stale_copy {
+            let page = self
+                .roots()
+                .into_iter()
+                .rfind(|page| changed.contains(page))
+                .unwrap();
+            let range = page * PAGE..(page + 1) * PAGE;
+            damaged[range.clone()].copy_from_slice(&self.first[range]);
+            self.put(&damaged);
+        }
+        damaged
+    }
+
     /// The value `f` holds throughout.
     fn value(&self, container: &ContainerBacking) -> io::Result<u8> {
         let mut bytes = [0; 3 * DATA];
@@ -147,26 +172,8 @@ fn check_fixed_rebuild(stale_copy: bool) {
     use maki_test_support::crash_backing::sweep;
 
     let history = history(Layout::Fixed);
-    let changed = history.changed();
-    let older: Vec<_> = history
-        .roots()
-        .into_iter()
-        .filter(|page| !changed.contains(page))
-        .collect();
-    assert_eq!(older.len(), 2);
-    history.damage(&older);
-    let mut damaged = image(&*history.disk);
-    if stale_copy {
-        let page = history
-            .roots()
-            .into_iter()
-            .rfind(|page| changed.contains(page))
-            .unwrap();
-        let range = page * PAGE..(page + 1) * PAGE;
-        damaged[range.clone()].copy_from_slice(&history.first[range]);
-        history.put(&damaged);
-    }
-    let view = open_read_only_unlocked(&history.disk);
+    let damaged = history.lose_previous(stale_copy, &[]);
+    let view = open_read_only_unlocked(&history.disk).unwrap();
     assert_eq!(history.value(&view).unwrap(), 2);
     drop(view);
     let run = |disk| -> io::Result<()> {
@@ -214,7 +221,7 @@ fn a_commit_without_its_root_is_found(layout: Layout) {
     let view = {
         // Read-only, it is finished in memory.
         let before = image(&*history.disk);
-        let container = open_read_only_unlocked(&history.disk);
+        let container = open_read_only_unlocked(&history.disk).unwrap();
         assert_eq!(history.value(&container).unwrap(), 2);
         drop(container);
         assert!(image(&*history.disk) == before);
@@ -255,13 +262,13 @@ fn a_commit_without_its_root_is_found(layout: Layout) {
 }
 
 /// `MemBacking` has no shared locks; a view of it that has one.
-fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> ContainerBacking {
+fn open_read_only_unlocked(disk: &Arc<dyn Backing>) -> io::Result<ContainerBacking> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(CONTAINER), image(&**disk)).unwrap();
     std::fs::write(dir.path().join(maki_container::LOCK), b"").unwrap();
     let view: Arc<dyn Backing> =
         Arc::new(maki_backing::FileBacking::read_only(dir.path()).unwrap());
-    ContainerBacking::open_read_only(&view, &KEYS).unwrap()
+    ContainerBacking::open_read_only(&view, &KEYS)
 }
 
 /// A sector that the disk cannot read costs no more than damaged bytes in
@@ -418,4 +425,95 @@ for_each_layout! {
     fn a_damaged_place_fails_its_own_file_alone;
     #[cfg(unix)]
     fn a_bad_sector_costs_no_more_than_damage;
+}
+
+/// A page committed to the log can still have an unreadable home. Its
+/// neighbors must read just as well together with it as separately.
+#[test]
+fn review_mixed_reads_after_a_failed_home_write() {
+    use maki_test_support::intercept::{FileOp, InterceptBacking};
+    let history = history(Layout::Fixed);
+    let changed: Vec<_> = history
+        .changed()
+        .into_iter()
+        .filter(|page| !history.roots().contains(page))
+        .collect();
+    // The last three changed pages are the homes of f, in order.
+    for (index, &home) in changed[changed.len() - 3..].iter().enumerate() {
+        let bad = (home * PAGE) as u64;
+        let disk = Arc::new(InterceptBacking::new(MemBacking::new()));
+        disk.open(CONTAINER, true)
+            .unwrap()
+            .write_at(0, &history.second)
+            .unwrap();
+        let backing: Arc<dyn Backing> = disk.clone();
+        let container = open(&backing).unwrap();
+        let file = container.open("f", false).unwrap();
+        disk.set_file_hook(Some(Arc::new(move |op| {
+            let (offset, len) = match op {
+                FileOp::WriteAt { offset, data, .. } => (*offset, data.len()),
+                FileOp::ReadAt { offset, len, .. } => (*offset, *len),
+                _ => return Ok(()),
+            };
+            if (offset..offset + len as u64).contains(&bad) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            Ok(())
+        })));
+        file.write_at((index * DATA) as u64, &[3; DATA]).unwrap();
+        file.sync_data().unwrap();
+        let mut separately = [0; 3 * DATA];
+        for (i, page) in separately.as_chunks_mut::<DATA>().0.iter_mut().enumerate() {
+            file.read_at((i * DATA) as u64, page).unwrap();
+            let expected = if i == index { 3 } else { 2 };
+            assert!(page.iter().all(|&byte| byte == expected));
+        }
+        let mut together = [0; 3 * DATA];
+        file.read_at(0, &mut together).unwrap();
+        assert!(together == separately, "unsettled page {index}");
+    }
+}
+
+#[test]
+fn review_rolling_refuses_an_incomplete_group_with_one_stale_copy() {
+    let h = history(Layout::WriteOblivious { batch_pages: 8 });
+    check_incomplete_group(h, &[]);
+}
+
+#[test]
+fn review_fixed_reopen_with_one_stale_copy_and_a_missing_descriptor() {
+    let h = history(Layout::Fixed);
+    // The descriptor comes before the frames and home pages of the commit.
+    let descriptor = h
+        .changed()
+        .into_iter()
+        .find(|page| !h.roots().contains(page))
+        .unwrap();
+    {
+        let volume = open(&h.disk).unwrap();
+        let file = volume.open("f", false).unwrap();
+        file.write_at(0, &[3; 3 * DATA]).unwrap();
+        file.sync_data().unwrap();
+    }
+    let next = History {
+        first: h.second,
+        second: image(&*h.disk),
+        disk: h.disk,
+    };
+    check_incomplete_group(next, &[descriptor]);
+}
+
+fn check_incomplete_group(history: History, extra_damage: &[usize]) {
+    let damaged = history.lose_previous(true, extra_damage);
+    // With no preceding root and an incomplete next group a commit may
+    // have been lost. Refuse the first open, before it rewrites any root.
+    for attempt in [open_read_only_unlocked(&history.disk), open(&history.disk)] {
+        let error = attempt.err().expect("an incomplete group must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("was made and is damaged"),
+            "{error}"
+        );
+    }
+    assert!(image(&*history.disk) == damaged);
 }

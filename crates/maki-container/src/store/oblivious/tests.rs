@@ -894,7 +894,7 @@ fn cut_everywhere(cut: &Cut, paced: bool, part: usize) {
             }
             let disk = Disk::on(&machine);
             let roots = root::load(&*disk.file, &*disk.root_cipher).unwrap();
-            if !roots.other_missing {
+            if roots.before.is_some() {
                 disk.flip_roots(roots.current.commit, total);
                 let older = disk
                     .open(false)
@@ -1333,7 +1333,7 @@ fn a_missing_root_is_told_from_a_missing_step() {
     assert_eq!(store.root(), last);
     drop(store);
     let roots = root::load(&*disk.file, &*disk.root_cipher).unwrap();
-    assert!(!roots.other_missing);
+    assert!(roots.before.is_some());
     // It is the one it was: without the last one, the container is there as
     // it was before, or the last step is found again.
     lose(last.commit);
@@ -1871,4 +1871,26 @@ fn paced_commits_go_on_after_any_failed_operation() {
         }
     }
     assert!(failures > 40, "{failures}");
+}
+
+#[test]
+fn review_a_stale_copy_does_not_replace_the_previous_root() {
+    let (disk, old) = Disk::used();
+    let store = disk.open(true).unwrap();
+    let previous = store.root();
+    store.commit_now(&pages([])).unwrap();
+    let root = store.root();
+    let total = root.shape.total_pages;
+    let page = root::places(root.commit, total)[1];
+    disk.put(page, &old[page as usize * PAGE..][..PAGE]);
+    disk.flip_roots(root.commit - 1, total);
+    drop(store);
+    let roots = root::load(&*disk.file, &*disk.root_cipher).unwrap();
+    assert_eq!(roots.current, root);
+    assert!(roots.before.is_none());
+    let reopened = disk.open(true).unwrap();
+    assert_eq!(reopened.root(), root);
+    drop(reopened);
+    let repaired = root::load(&*disk.file, &*disk.root_cipher).unwrap();
+    assert_eq!(repaired.before, Some(previous));
 }
