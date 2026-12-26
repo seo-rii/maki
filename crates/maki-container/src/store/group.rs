@@ -35,9 +35,9 @@ pub(super) struct Group {
 pub(super) enum Found {
     /// The whole group of commit `n`.
     Complete(Group, Pages),
-    /// The descriptors of commit `n - 2`: commit `n` never got to write
-    /// its own.
-    Earlier,
+    /// The first descriptor of commit `n - 2`. Its frames may have been
+    /// overwritten already, but its root can still be reconstructed.
+    Earlier(Group),
     /// Neither: an interrupted or damaged group.
     Partial,
 }
@@ -126,25 +126,25 @@ pub(super) fn find(
         if label.kind != Kind::Descriptor || label.id != at || label.sequence > commit {
             return Err(corrupt("a container commit has a page of another kind"));
         }
-        if label.sequence != commit {
-            let earlier = at == 0 && label.sequence + 2 == commit;
-            return Ok(if earlier {
-                Found::Earlier
-            } else {
-                Found::Partial
-            });
-        }
         let this = Group {
             id: data[..16].try_into().expect("sixteen bytes"),
             pages: u32::from_le_bytes(data[16..20].try_into().expect("four bytes")),
         };
+        if this.pages == 0 || u64::from(this.pages) > shape.group_pages() {
+            return Err(corrupt("contradictory container commit descriptor"));
+        }
+        if label.sequence != commit {
+            let earlier = at == 0 && label.sequence + 2 == commit;
+            return Ok(if earlier {
+                Found::Earlier(this)
+            } else {
+                Found::Partial
+            });
+        }
         if *group.get_or_insert(this) != this {
             return Ok(Found::Partial);
         }
         let left = u64::from(this.pages) - entries.len() as u64;
-        if u64::from(this.pages) > shape.group_pages() || left == 0 {
-            return Err(corrupt("contradictory container commit descriptor"));
-        }
         for entry in data[PREFIX..]
             .as_chunks::<ENTRY>()
             .0
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(found, group);
         assert!(content.keys().eq(written.keys()));
         assert!(content.values().all(|data| data.0 == [3; DATA]));
-        assert!(matches!(log.find(7), Ok(Found::Earlier)));
+        assert!(matches!(log.find(7), Ok(Found::Earlier(earlier)) if earlier == group));
         assert!(matches!(log.find(9), Ok(Found::Partial)));
         assert!(matches!(log.find(6), Ok(Found::Partial)));
         // An older commit than the log shows cannot be the current one.
