@@ -244,6 +244,16 @@ class TraceTests(unittest.TestCase):
                 seen = observation.describe(trace, 100, 0.15, 0.65)
                 self.assertEqual(seen["missed"], missed)
 
+    def test_review_delayed_beats_at_the_measurement_boundaries(self):
+        cases = [
+            ([0, 100, 200, 300, 400, 500, 660, 700, 800, 900], 0.15, 0.59, 0),
+            ([0, 100, 260, 300, 400, 600, 700, 800, 900], 0.27, 0.65, 1),
+        ]
+        for starts, begin, end, missed in cases:
+            with self.subTest(starts=starts):
+                trace = self.trace(t / 1000 for t in starts)
+                self.assertEqual(observation.describe(trace, 100, begin, end)["missed"], missed)
+
     def test_review_different_transfer_sizes_are_distinct(self):
         observed = {}
         for kind, size in zip(observation.KINDS, (4096, 4097, 8191), strict=True):
