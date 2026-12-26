@@ -369,3 +369,80 @@ fn a_commit_only_reports_to_waiters_for_the_changes_it_had() {
     assert!(later.failure.get().is_some());
     assert!(state.attempts.is_empty());
 }
+
+#[test]
+fn review_a_stopped_pacer_cannot_accept_more_writes() {
+    let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
+    let keys = FakeContainerKeys(5);
+    let shape = Shape::for_need(
+        Layout::WriteOblivious { batch_pages: 8 },
+        Need {
+            files: 30,
+            chunks: 4,
+        },
+        64 * DATA as u64,
+        None,
+    )
+    .unwrap();
+    ContainerBacking::create(&disk, &keys, shape, [3; 16], |container| {
+        container.open("file", true)?.write_at(0, &[1])
+    })
+    .unwrap();
+
+    let cover = || Cover {
+        resident: false,
+        pace: Some(Pace {
+            batches: 1,
+            beat: Arc::new(crate::Interval::new(Duration::from_secs(3600))),
+            wrote: Arc::new(|| {}),
+        }),
+    };
+    let container = ContainerBacking::open_with(&disk, &keys, &cover(), &|| {}).unwrap();
+    let file = container.open("file", false).unwrap();
+    // The beat can end independently of release_writer. Join the thread
+    // before attempting any new changes.
+    container.shared.pacer.as_ref().unwrap().stop();
+    assert!(file.write_at(0, &[2]).is_err());
+    assert!(file.set_len(12).is_err());
+    assert!(container.open("new", true).is_err());
+    assert!(container.remove("file").is_err());
+    assert!(!container.exists("new").unwrap());
+    let mut data = [0];
+    file.read_at(0, &mut data).unwrap();
+    assert_eq!(data, [1]);
+    assert_eq!(file.len().unwrap(), 1);
+    container.release_writer().unwrap();
+    container.release_writer().unwrap();
+    drop((file, container));
+
+    // A writer stopped with work outstanding cannot report a clean release.
+    let container = ContainerBacking::open_with(&disk, &keys, &cover(), &|| {}).unwrap();
+    container
+        .open("file", false)
+        .unwrap()
+        .write_at(0, &[3])
+        .unwrap();
+    container.shared.pacer.as_ref().unwrap().stop();
+    assert!(container.release_writer().is_err());
+}
+
+#[test]
+fn review_a_partial_write_rechecks_the_writer_after_reading() {
+    let (mut container, between) = between();
+    let file = container.open("file", false).unwrap();
+    file.write_at(0, &[1; DATA]).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    // Stop the writer while a partial write is reading the old page.
+    let attached = Arc::get_mut(&mut container.shared).unwrap();
+    Arc::get_mut(&mut attached.shared).unwrap().paced = true;
+    let shared = attached.shared.clone();
+    *between.call.lock() = Some(Box::new(move || drop(End(&shared))));
+    let file = container.open("file", false).unwrap();
+    assert!(file.write_at(0, &[2]).is_err());
+    let state = container.shared.state.lock();
+    assert!(state.ended);
+    assert!(state.dirty.is_empty());
+    assert_eq!(state.fs.revision(), state.durable);
+}
