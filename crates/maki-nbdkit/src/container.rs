@@ -235,7 +235,7 @@ pub(crate) fn open(
     disk: Arc<dyn Backing>,
     key: &SecretBuffer,
     attach: Option<&AttachProgress>,
-) -> Result<Arc<dyn Backing>, DaemonError> {
+) -> Result<ContainerBacking, DaemonError> {
     let keys = LocalContainerKeys::new(key)?;
     let check = |shape: &Shape| check_configured(config, section, shape);
     let container = if disk.is_read_only() {
@@ -273,7 +273,7 @@ pub(crate) fn open(
             "the container is written at a steady pace, used or not"
         );
     }
-    Ok(Arc::new(container))
+    Ok(container)
 }
 
 #[cfg(test)]

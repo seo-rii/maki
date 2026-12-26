@@ -1211,15 +1211,10 @@ fn remote_volume(config: &Path, command: RemoteVolume<'_>) -> Result<Reported, S
     Ok(reported)
 }
 
-type BackingOpener =
-    fn(
-        &maki_format::config::VolumeConfig,
-    ) -> Result<std::sync::Arc<dyn maki_backing::Backing>, maki_nbdkit::daemon::DaemonError>;
-
-fn existing_backing(
+fn existing_backing<T>(
     cfg: &maki_format::config::VolumeConfig,
-    open: BackingOpener,
-) -> Result<std::sync::Arc<dyn maki_backing::Backing>, String> {
+    open: fn(&maki_format::config::VolumeConfig) -> Result<T, maki_nbdkit::daemon::DaemonError>,
+) -> Result<T, String> {
     // An existing directory only: opening it read-only creates nothing.
     maki_backing::configured::BACKING_ROOT
         .reachable(std::path::Path::new(&cfg.backing.root))
@@ -1314,7 +1309,8 @@ impl Reading {
 
 fn inspect(config: &std::path::Path) -> Result<(), String> {
     let cfg = read_config(config)?;
-    let backing = existing_backing(&cfg, maki_nbdkit::daemon::build_backing_to_inspect)?;
+    let maki_nbdkit::daemon::Inspection { backing, container } =
+        existing_backing(&cfg, maki_nbdkit::daemon::open_for_inspection)?;
     let mut reading = Reading::start(&cfg);
     let envelope = maki_format::superblock::load_volume_superblock(backing.as_ref())
         .map_err(|e| reading.read_failure(backing.as_ref(), e))?;
@@ -1348,7 +1344,6 @@ fn inspect(config: &std::path::Path) -> Result<(), String> {
         sb.generation,
         envelope.metadata_envelope,
     );
-    let container = maki_nbdkit::daemon::container_shape(&cfg).map_err(|e| e.to_string())?;
     if let (Some(shape), Some(section)) = (&container, &cfg.backing.container) {
         text += &format!(
             "metadata encryption: AES-256-GCM-SIV (container)\n\
@@ -1455,7 +1450,7 @@ fn creation_time(unix_seconds: u64) -> String {
 
 fn check(config: &Path, deep: bool, require_witness: bool) -> Result<bool, String> {
     let cfg = read_config(config)?;
-    let open: BackingOpener = if require_witness {
+    let open = if require_witness {
         maki_nbdkit::daemon::build_witnessed_backing_to_read
     } else {
         maki_nbdkit::daemon::build_backing_to_read

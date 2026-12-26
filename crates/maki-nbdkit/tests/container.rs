@@ -650,7 +650,8 @@ fn review_inspection_keeps_the_layout_of_the_open_volume() {
     let raw = configuration(dir.path(), CONTAINER);
     create(&raw, false);
     let cfg = parse_and_validate(&raw).unwrap();
-    let view = build_backing_to_inspect(&cfg).unwrap();
+    let inspection = maki_nbdkit::daemon::open_for_inspection(&cfg).unwrap();
+    let view = inspection.backing;
     let old = maki_nbdkit::daemon::container_shape(&cfg).unwrap().unwrap();
     let before = maki_format::superblock::load_volume_superblock(view.as_ref()).unwrap();
     fs::rename(dir.path().join("volume"), dir.path().join("archived")).unwrap();
@@ -658,5 +659,6 @@ fn review_inspection_keeps_the_layout_of_the_open_volume() {
     let now = maki_nbdkit::daemon::container_shape(&cfg).unwrap().unwrap();
     let still = maki_format::superblock::load_volume_superblock(view.as_ref()).unwrap();
     assert_eq!(before.superblock.volume_uuid, still.superblock.volume_uuid);
-    assert_eq!(now.layout, old.layout);
+    assert_ne!(now.layout, old.layout);
+    assert_eq!(inspection.container, Some(old));
 }
