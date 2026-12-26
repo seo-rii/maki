@@ -34,6 +34,11 @@ class SettingsTests(unittest.TestCase):
                 "write_interval_ms": 100, "write_buffer_bytes": "1MiB"}}})
         self.assertEqual(observation.settings("sealed"), "")
 
+    def test_review_sealed_cannot_claim_container_settings(self):
+        for option in ("batch_pages=16", "write_interval_ms=100"):
+            with self.subTest(option), self.assertRaisesRegex(ValueError, "sealed"):
+                observation.configuration(pathlib.Path("/v"), observation.SMALL, f"sealed:{option}")
+
     def test_a_volume_is_filled_without_its_pace(self):
         case = "oblivious:batch_pages=16,write_interval_ms=100,batches_per_interval=2"
         self.assertEqual(observation.unpaced(case), "oblivious:batch_pages=16")
