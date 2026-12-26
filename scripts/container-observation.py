@@ -522,9 +522,17 @@ def describe(trace, interval, began, end):
         raise ValueError("the trace does not have beats all of the time")
     starts = [beat[0][0] for beat in (earlier[-1], *inside, later[0])]
     gaps = [(b - a) * 1e3 for a, b in itertools.pairwise(starts)]
-    # A late beat lengthens one gap and shortens the next. Round once
-    # over the span between the two beats bracketing the measurement.
-    expected = round((starts[-1] - starts[0]) * 1e3 / interval)
+
+    def due(beats):
+        # The first beat was due at least i intervals before the ith
+        # one started. Take the tightest bound as the pace catches up.
+        # A skipped beat can only make later bounds looser.
+        return min(beat[0][0] - i * interval / 1000 for i, beat in enumerate(beats))
+
+    # A late start can lengthen one gap and shorten the next, including
+    # just outside the window. Round once across the two bounding beats.
+    before, after = due(found[len(earlier) - 1:]), due(later)
+    expected = round((after - before) * 1e3 / interval)
     # Parallel reads can finish in a different order from their starts.
     lengths = [(max(call[0] + call[4] for call in beat) - beat[0][0]) * 1e3
                for beat in inside]
