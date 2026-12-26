@@ -608,3 +608,30 @@ fn review_offline_inspection_reports_the_capacity_mismatch() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn review_a_rejected_buffer_setting_does_not_rewrite_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let path = dir.path().join("volume/container");
+    let before = fs::read(&path).unwrap();
+    let bad = raw.replace(
+        "write_buffer_bytes = \"1MiB\"",
+        "write_buffer_bytes = \"2MiB\"",
+    );
+    let config = parse_and_validate(&bad).unwrap();
+    let error = refusal(attach_from_config(&config).await);
+    assert!(
+        error.contains("backing.container.write_buffer_bytes is 2097152"),
+        "{error}"
+    );
+    let after = fs::read(&path).unwrap();
+    assert_eq!(after.len(), before.len());
+    let changed = before
+        .chunks(4096)
+        .zip(after.chunks(4096))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(changed, 0, "changed pages after refusal");
+}
