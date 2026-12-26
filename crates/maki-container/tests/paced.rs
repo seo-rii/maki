@@ -537,3 +537,37 @@ fn the_fixed_layout_takes_no_cover() {
     }
     common::open(&disk).unwrap();
 }
+
+#[test]
+fn review_a_read_handle_does_not_report_a_write() {
+    let disk: Arc<dyn Backing> = filled();
+    let hand = Arc::new(Hand::default());
+    let wrote = Arc::new(AtomicU64::new(0));
+    let mut cover = paced(&hand, 1, false);
+    let count = wrote.clone();
+    cover.pace.as_mut().unwrap().wrote = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let container = attach(&disk, &cover).unwrap();
+    hand.beat(2);
+    assert_eq!(wrote.load(Ordering::SeqCst), 0);
+    drop(container.open("a", false).unwrap());
+    hand.beat(2);
+    assert_eq!(wrote.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn review_closing_a_named_file_does_not_make_sync_depend_on_an_empty_commit() {
+    let watched = filled();
+    let disk: Arc<dyn Backing> = watched.clone();
+    let hand = Arc::new(Hand::default());
+    let container = attach(&disk, &paced(&hand, 1, false)).unwrap();
+    hand.beat(1);
+    watched.set_file_hook(Some(Arc::new(|op| match op {
+        FileOp::SyncData { .. } => Err(io::Error::from_raw_os_error(28)),
+        _ => Ok(()),
+    })));
+    hand.during(|| container.sync_dir("")).unwrap();
+    drop(container.open("a", false).unwrap());
+    hand.during(|| container.sync_dir("")).unwrap();
+}
