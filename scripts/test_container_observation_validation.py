@@ -743,6 +743,19 @@ class MeasureTests(unittest.TestCase):
         return observation.arguments([what, "--work", str(self.root), "--traces", str(self.root),
                                       "--case", "fixed", *more])
 
+    def test_review_a_nonempty_trace_requires_client_requests(self):
+        # Time elapses between the start of each workload and its first request.
+        clock = itertools.count(100.0, 0.3)
+        trace = TraceTests().trace(k / 10 for k in range(980, 1050))
+        args = self.arguments("trace", "--seconds", "0.25")
+        with mock.patch.object(observation, "calls", return_value=trace), \
+                mock.patch.object(observation.os, "sync"), \
+                mock.patch.object(observation.time, "sleep"), \
+                mock.patch.object(observation.time, "time", side_effect=clock), \
+                mock.patch("builtins.open", mock.mock_open()):
+            with self.assertRaises(ValueError):
+                observation.observe_trace(args, "write-oblivious:write_interval_ms=100", 0)
+
     def test_a_duration_shorter_than_a_clock_tick_yields_no_measurement(self):
         with mock.patch.object(observation.os, "sync"), \
                 mock.patch.object(observation.time, "sleep"), \
