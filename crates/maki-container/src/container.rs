@@ -15,7 +15,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use rand::rngs::{OsRng, StdRng};
 use rand::{RngCore, SeedableRng};
 
-use crate::fs::{page_of, Fs, Place};
+use crate::fs::{last_chunk, page_of, Fs, Place};
 use crate::pace::{Cover, Pace, Pacer, MOST_BATCHES};
 use crate::page::{Data, DATA, PAGE};
 use crate::plan::{Layout, Shape, BATCH_PAGES};
@@ -549,9 +549,14 @@ impl Shared {
 
     fn write(&self, id: u32, offset: u64, bytes: &[u8]) -> io::Result<()> {
         self.writable()?;
-        offset
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(too_large)?;
+        // Reject a range beyond the chunk map before changing its first page.
+        last_chunk(end)?;
         for (page, range, start) in pieces(offset, bytes.len()) {
             let piece = &bytes[start..start + range.len()];
             let whole = range.len() == DATA;
