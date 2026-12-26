@@ -133,6 +133,17 @@ fn any_one_damaged_root_page_is_repaired_from_the_others(layout: Layout) {
 /// Even a torn descriptor must leave the acknowledged value recoverable.
 #[test]
 fn fixed_rebuilds_a_missing_generation_before_the_next_commit() {
+    check_fixed_rebuild(false);
+}
+
+/// Only one copy of commit n reached disk. The copy of n - 2 in the
+/// other slot must not stand in for the two lost copies of n - 1.
+#[test]
+fn fixed_rebuilds_a_missing_generation_with_one_stale_root() {
+    check_fixed_rebuild(true);
+}
+
+fn check_fixed_rebuild(stale_copy: bool) {
     use maki_test_support::crash_backing::sweep;
 
     let history = history(Layout::Fixed);
@@ -144,7 +155,17 @@ fn fixed_rebuilds_a_missing_generation_before_the_next_commit() {
         .collect();
     assert_eq!(older.len(), 2);
     history.damage(&older);
-    let damaged = image(&*history.disk);
+    let mut damaged = image(&*history.disk);
+    if stale_copy {
+        let page = history
+            .roots()
+            .into_iter()
+            .rfind(|page| changed.contains(page))
+            .unwrap();
+        let range = page * PAGE..(page + 1) * PAGE;
+        damaged[range.clone()].copy_from_slice(&history.first[range]);
+        history.put(&damaged);
+    }
     let view = open_read_only_unlocked(&history.disk);
     assert_eq!(history.value(&view).unwrap(), 2);
     drop(view);

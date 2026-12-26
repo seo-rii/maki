@@ -124,9 +124,10 @@ impl Fixed {
                 Found::Complete(group, _) => {
                     group::rewrite(&*store.file, &shape, root.commit + 1, group)?;
                 }
-                Found::Earlier(earlier) if roots.other_missing => {
-                    // First restore the older root from its descriptor. A
-                    // tear while replacing that descriptor would otherwise
+                Found::Earlier(earlier) if roots.before.is_none() => {
+                    // repeat overwrites any copy two commits old in the
+                    // current root's slots. Restore the preceding root from
+                    // its descriptor before replacing it, or a tear would
                     // look like the loss of an acknowledged commit.
                     store.publish(&Root {
                         commit: root.commit - 1,
