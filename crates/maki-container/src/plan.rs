@@ -340,10 +340,16 @@ impl Shape {
         // steps of the first class that could hold the data alone.
         let mut smallest = size_class((need.chunks + 1) * CHUNK_PAGES * PAGE as u64);
         while holds(smallest).is_none() {
+            if smallest == LARGEST_CLASS {
+                return Err(input("no container size class can hold the volume".into()));
+            }
             smallest = size_class(smallest + 1);
         }
         match size {
             None => Ok(holds(smallest).expect("the class found above")),
+            Some(size) if size > LARGEST_CLASS => Err(input(format!(
+                "container size {size} exceeds the largest size class {LARGEST_CLASS}"
+            ))),
             Some(size) if size != size_class(size) => Err(input(format!(
                 "container size {size} is not a size class; the next one is {}",
                 size_class(size)
@@ -357,10 +363,15 @@ impl Shape {
     }
 }
 
+/// The last representable class before the next doubling would reach 2^64.
+const LARGEST_CLASS: u64 = 7 << 61;
+
 /// The smallest size a container may have that is at least `bytes`: four
 /// classes for every doubling (4, 5, 6 and 7 times a power of two), from
 /// 1 MiB up. The class is what the file's size reveals.
+/// Saturates at the largest class. [`Shape::for_need`] rejects larger sizes.
 pub fn size_class(bytes: u64) -> u64 {
+    let bytes = bytes.min(LARGEST_CLASS);
     let mut step = 1u64 << 18;
     while step <= bytes / 8 {
         step *= 2;
@@ -413,6 +424,21 @@ mod tests {
         };
         assert_eq!(doubling(MIB), 4);
         assert_eq!(doubling(1 << 40), 4);
+    }
+
+    #[test]
+    fn a_size_above_the_largest_class_is_refused() {
+        let need = Need {
+            files: 40,
+            chunks: 100,
+        };
+        let largest = 7u64 << 61;
+        assert_eq!(size_class(largest), largest);
+        for size in [largest + 1, u64::MAX] {
+            let error = Shape::for_need(Layout::Fixed, need, MIB, Some(size)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(size_class(size), largest);
+        }
     }
 
     #[test]
