@@ -425,3 +425,24 @@ fn review_a_stopped_pacer_cannot_accept_more_writes() {
     container.shared.pacer.as_ref().unwrap().stop();
     assert!(container.release_writer().is_err());
 }
+
+#[test]
+fn review_a_partial_write_rechecks_the_writer_after_reading() {
+    let (mut container, between) = between();
+    let file = container.open("file", false).unwrap();
+    file.write_at(0, &[1; DATA]).unwrap();
+    file.sync_data().unwrap();
+    drop(file);
+
+    // Stop the writer while a partial write is reading the old page.
+    let attached = Arc::get_mut(&mut container.shared).unwrap();
+    Arc::get_mut(&mut attached.shared).unwrap().paced = true;
+    let shared = attached.shared.clone();
+    *between.call.lock() = Some(Box::new(move || drop(End(&shared))));
+    let file = container.open("file", false).unwrap();
+    assert!(file.write_at(0, &[2]).is_err());
+    let state = container.shared.state.lock();
+    assert!(state.ended);
+    assert!(state.dirty.is_empty());
+    assert_eq!(state.fs.revision(), state.durable);
+}
