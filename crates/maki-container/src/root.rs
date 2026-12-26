@@ -229,18 +229,21 @@ pub(crate) fn has_magic(file: &dyn BackingFile) -> io::Result<bool> {
         return Ok(false);
     }
     let mut page = vec![0; PAGE];
+    let mut unknown = false;
     for place in [0, 1, pages - 2, pages - 1] {
         read_spare(file, place, &mut page)?;
         let magic = &page[..MAGIC.len()];
         if magic == MAGIC {
             return Ok(true);
         }
-        if magic.starts_with(b"MAKICTR") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unknown container version",
-            ));
-        }
+        // The version byte of one copy may be damaged.
+        unknown |= magic.starts_with(b"MAKICTR");
+    }
+    if unknown {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unknown container version",
+        ));
     }
     Ok(false)
 }
