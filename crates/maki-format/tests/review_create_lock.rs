@@ -51,6 +51,55 @@ fn held_volume_lock_refuses_initialization_without_publishing_metadata() {
     }
 }
 
+/// A creator that already opened this directory may resume after a
+/// container took it, either before or after publication.
+#[test]
+fn a_container_that_claimed_the_directory_excludes_volume_creation() {
+    for discard in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = maki_backing::FileBacking::new(dir.path()).unwrap();
+        let other = maki_backing::FileBacking::new(dir.path()).unwrap();
+        let lock = other.try_lock("container.lock").unwrap();
+        assert!(
+            matches!(create(&earlier, discard), Err(FormatError::Io(error))
+            if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(other.list("").unwrap(), ["container.lock"]);
+
+        other.open("container.next", true).unwrap();
+        drop(lock);
+        assert!(matches!(
+            create(&earlier, discard),
+            Err(FormatError::AlreadyExists(_))
+        ));
+        assert_eq!(
+            other.list("").unwrap(),
+            ["container.lock", "container.next"]
+        );
+
+        other.rename("container.next", "container").unwrap();
+        assert!(matches!(
+            create(&earlier, discard),
+            Err(FormatError::AlreadyExists(_))
+        ));
+        assert_eq!(other.list("").unwrap(), ["container", "container.lock"]);
+    }
+}
+
+#[test]
+fn a_container_that_left_only_its_unlocked_lock_allows_a_retry() {
+    for claimed in [false, true] {
+        let backing = MemBacking::new();
+        drop(backing.try_lock("container.lock").unwrap());
+        if claimed {
+            drop(backing.try_lock(layout::VOLUME_LOCK).unwrap());
+        }
+        create(&backing, false).unwrap();
+        assert!(backing.exists(layout::SUPERBLOCK_A).unwrap());
+        assert!(backing.exists("container.lock").unwrap());
+    }
+}
+
 #[test]
 fn initializer_releases_lock_on_lockfile_metadata_and_final_sync_errors() {
     for discard in [false, true] {

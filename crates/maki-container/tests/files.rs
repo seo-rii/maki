@@ -495,3 +495,46 @@ for_each_layout! {
     fn another_key_and_a_foreign_file_are_told_apart;
     fn concurrent_readers_never_see_a_mixed_or_failed_page;
 }
+
+/// The other initializer wins after the first empty-directory check but
+/// before the container has taken its lock.
+#[test]
+fn a_directory_claimed_while_the_container_gets_its_keys_is_refused() {
+    use maki_backing::{ContainerKeys, PageCipher};
+    use maki_format::layout::VOLUME_LOCK;
+
+    struct Claim<'a>(&'a dyn Backing);
+
+    impl ContainerKeys for Claim<'_> {
+        fn root(&self) -> io::Result<Arc<dyn PageCipher>> {
+            drop(self.0.try_lock(VOLUME_LOCK)?);
+            KEYS.root()
+        }
+
+        fn pages(&self, id: &[u8; 16]) -> io::Result<Arc<dyn PageCipher>> {
+            KEYS.pages(id)
+        }
+    }
+
+    let disk = memory();
+    let result = ContainerBacking::create(
+        &disk,
+        &Claim(&*disk),
+        common::shape(Layout::Fixed, 8),
+        common::ID,
+        |_| Ok::<_, io::Error>(()),
+    );
+    assert!(matches!(
+        result,
+        Err(maki_container::CreateError::Container(error))
+            if error.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert!(!maki_container::is_container(&*disk).unwrap());
+    assert!(disk.exists(VOLUME_LOCK).unwrap());
+    // A failed creator can leave its empty lock. Unlinking by name here
+    // could remove another creator's lock after a handoff.
+    if disk.exists(LOCK).unwrap() {
+        assert!(disk.open(LOCK, false).unwrap().is_empty().unwrap());
+        drop(disk.try_lock(LOCK).unwrap());
+    }
+}

@@ -1,6 +1,6 @@
 //! Volume initialization (mkfs): create the durable on-disk layout (SPEC §21).
 
-use maki_backing::{Backing, RollbackBacking};
+use maki_backing::{container, try_lock_volume, Backing, RollbackBacking, VolumeLock};
 
 use crate::ab::AbStore;
 use crate::catalog::ShardCatalog;
@@ -234,6 +234,42 @@ pub fn create_volume_with_discard(
     create_volume_with_envelope(backing, superblock, MetadataEnvelope::V3)
 }
 
+/// Both creators take `container.lock` before claiming an empty directory.
+/// The directory creator then takes `volume.lock`. Its name alone excludes
+/// a container at the empty-directory check under `container.lock`.
+fn lock_for_creation(backing: &dyn Backing) -> Result<Box<dyn VolumeLock>, FormatError> {
+    let refuse_container = || {
+        for name in [container::STAGED, container::CONTAINER] {
+            if backing.exists(name)? {
+                return Err(FormatError::AlreadyExists(format!(
+                    "backing root holds {name}, use an empty root"
+                )));
+            }
+        }
+        Ok(())
+    };
+    if backing.exists(layout::VOLUME_LOCK)? {
+        let lock = try_lock_volume(backing, layout::VOLUME_LOCK)?;
+        refuse_container()?;
+        return Ok(lock);
+    }
+    // A restored container need not have its lock yet. Leave it as it is.
+    refuse_container()?;
+    let existed = backing.exists(container::LOCK)?;
+    let _choice = try_lock_volume(backing, container::LOCK)?;
+    // A creator that has just let go may have published its container.
+    refuse_container()?;
+    // If another directory creator has already made the handoff, the
+    // descriptor we locked may refer to its now unlinked lock file.
+    // In that case the name is no longer ours to remove.
+    let temporary = !existed && !backing.exists(layout::VOLUME_LOCK)?;
+    let lock = try_lock_volume(backing, layout::VOLUME_LOCK)?;
+    if temporary {
+        backing.remove(container::LOCK)?;
+    }
+    Ok(lock)
+}
+
 fn create_volume_with_envelope(
     backing: &dyn Backing,
     mut superblock: Superblock,
@@ -251,7 +287,7 @@ fn create_volume_with_envelope(
     // guard remains live through the final directory sync: a lock file's
     // presence alone does not prevent another creator from publishing a
     // different UUID over this volume's metadata (BUG-039).
-    let _volume_lock = maki_backing::try_lock_volume(backing, layout::VOLUME_LOCK)?;
+    let _volume_lock = lock_for_creation(backing)?;
     if backing.exists(layout::SUPERBLOCK_A)? || backing.exists(layout::SUPERBLOCK_B)? {
         // A superblock file that holds no superblock is not a volume to
         // report as present, and never one to initialize again: a release
