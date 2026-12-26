@@ -346,6 +346,27 @@ impl Shape {
             == Some(self)
     }
 
+    /// Recheck the public fields before creation. A changed file size or
+    /// buffer can leave the division intact but fall outside the planner's
+    /// bounds. Existing roots only need to agree with their division.
+    pub(crate) fn check_for_creation(&self) -> io::Result<()> {
+        let bytes = self
+            .total_pages
+            .checked_mul(PAGE as u64)
+            .ok_or_else(|| input("the container size in bytes is too large".into()))?;
+        let need = Need {
+            files: self.file_capacity(),
+            chunks: u64::from(self.chunks),
+        };
+        let buffer = u64::from(self.write_buffer_pages) * DATA as u64;
+        if Self::for_need(self.layout, need, buffer, Some(bytes))? != *self {
+            return Err(input(
+                "the container layout does not match the planned shape".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The shape of a container for `need`: of `size` bytes, or of the
     /// smallest class that fits when no size is given.
     pub fn for_need(
@@ -476,6 +497,23 @@ mod tests {
             let error = Shape::for_need(Layout::Fixed, need, MIB, Some(size)).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(size_class(size), largest);
+        }
+    }
+
+    #[test]
+    fn creation_checks_page_counts_before_converting_to_bytes() {
+        let need = Need {
+            files: 40,
+            chunks: 100,
+        };
+        for layout in LAYOUTS {
+            let mut shape = Shape::for_need(layout, need, MIB, Some(LARGEST_CLASS)).unwrap();
+            shape.check_for_creation().unwrap();
+            for pages in [shape.total_pages + 1, u64::MAX / PAGE as u64 + 1, u64::MAX] {
+                shape.total_pages = pages;
+                let error = shape.check_for_creation().unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
         }
     }
 

@@ -420,24 +420,52 @@ fn unsupported_batches_are_refused_before_planning_or_creation() {
     }
 }
 
+fn assert_shape_refused(shape: maki_container::Shape) {
+    let disk = memory();
+    let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
+    assert!(
+        matches!(
+            result,
+            Err(maki_container::CreateError::Container(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ),
+        "{shape:?}"
+    );
+    assert!(disk.list("").unwrap().is_empty());
+}
+
 #[test]
 fn a_changed_batch_size_cannot_publish_an_unreadable_container() {
     // Even a supported batch size can need a different number of chunks
     // from the one calculated when the shape was planned.
     for batch_pages in [4, 64] {
-        let disk = memory();
         let mut shape = common::shape(Layout::WriteOblivious { batch_pages: 8 }, 8);
         shape.layout = Layout::WriteOblivious { batch_pages };
-        let result = ContainerBacking::create(&disk, &KEYS, shape, common::ID, |_| Ok::<_, ()>(()));
-        assert!(
-            matches!(
-                result,
-                Err(maki_container::CreateError::Container(error)) if error.kind() == io::ErrorKind::InvalidInput
-            ),
-            "batch size {batch_pages}"
-        );
-        assert!(disk.list("").unwrap().is_empty());
+        assert_shape_refused(shape);
     }
+}
+
+#[test]
+fn review_reject_an_off_class_size_before_creating_a_container() {
+    let mut shape = common::shape(Layout::Fixed, 8);
+    shape.total_pages += 1;
+    let bytes = shape.total_bytes();
+    assert_ne!(maki_container::size_class(bytes), bytes);
+    assert_shape_refused(shape);
+}
+
+#[test]
+fn review_creating_with_a_smaller_buffer_obeys_the_planners_minimum() {
+    use maki_container::{Need, Shape};
+    let mut shape = common::shape(Layout::Fixed, 8);
+    let short = common::BUFFER - DATA as u64;
+    let need = Need {
+        files: 30,
+        chunks: 8,
+    };
+    let error = Shape::for_need(Layout::Fixed, need, short, None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    shape.write_buffer_pages -= 1;
+    assert_shape_refused(shape);
 }
 
 #[test]

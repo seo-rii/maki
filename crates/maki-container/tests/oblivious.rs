@@ -834,3 +834,18 @@ fn a_resident_container_is_refused() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     common::open(&watched.disk).unwrap();
 }
+
+#[test]
+fn review_resident_refusal_precedes_allocation() {
+    let watched = Watched::new(&filled());
+    watched.backing.set_file_hook(Some(Arc::new(|op| match op {
+        FileOp::AllocateRange { .. } => Err(io::Error::from_raw_os_error(28)),
+        _ => Ok(()),
+    })));
+    let cover = Cover {
+        resident: true,
+        pace: None,
+    };
+    let error = attach(&watched.disk, &cover).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+}

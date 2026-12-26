@@ -766,6 +766,12 @@ fn attach(
             "the fixed layout shows what is written whatever the pace",
         ));
     }
+    if cover.resident && matches!(root.shape.layout, Layout::Oblivious { .. }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the oblivious layout hides reads without holding all in memory",
+        ));
+    }
     let pace = cover.pace.clone().filter(|_| writable);
     if let Some(Pace { batches, .. }) = &pace {
         assert!((1..=MOST_BATCHES).contains(batches), "{batches} batches");
@@ -778,12 +784,6 @@ fn attach(
     }
     let store: Box<dyn Store> = match root.shape.layout {
         Layout::Fixed => Box::new(Fixed::open(file, root_cipher, cipher, roots, writable)?),
-        Layout::Oblivious { .. } if cover.resident => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the oblivious layout hides reads without holding all in memory",
-            ));
-        }
         Layout::Oblivious { .. } => Box::new(Oblivious::open(
             file,
             root_cipher,
@@ -889,14 +889,7 @@ impl ContainerBacking {
         id: [u8; 16],
         content: impl FnOnce(Arc<dyn Backing>) -> Result<T, E>,
     ) -> Result<T, CreateError<E>> {
-        shape.layout.check_batch_size()?;
-        if !shape.matches_layout() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the container layout does not match the planned shape",
-            )
-            .into());
-        }
+        shape.check_for_creation()?;
         if id == [0; 16] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
