@@ -420,48 +420,51 @@ for_each_layout! {
     fn a_bad_sector_costs_no_more_than_damage;
 }
 
+/// A page committed to the log can still have an unreadable home. Its
+/// neighbors must read just as well together with it as separately.
 #[test]
-fn review_mixed_read_uses_the_durable_copy_of_the_first_page() {
+fn review_mixed_reads_after_a_failed_home_write() {
     use maki_test_support::intercept::{FileOp, InterceptBacking};
-    let h = history(Layout::Fixed);
-    let homes: Vec<_> = h
+    let history = history(Layout::Fixed);
+    let changed: Vec<_> = history
         .changed()
         .into_iter()
-        .filter(|i| !h.roots().contains(i))
+        .filter(|page| !history.roots().contains(page))
         .collect();
-    let bad = (homes[homes.len() - 3] * PAGE) as u64;
-    let backing = Arc::new(InterceptBacking::new(MemBacking::new()));
-    let disk: Arc<dyn Backing> = backing.clone();
-    disk.open(CONTAINER, true)
-        .unwrap()
-        .write_at(0, &h.second)
-        .unwrap();
-    let container = open(&disk).unwrap();
-    let file = container.open("f", false).unwrap();
-    backing.set_file_hook(Some(Arc::new(move |op| {
-        let (offset, len) = match op {
-            FileOp::WriteAt { path, offset, data } if *path == CONTAINER => (*offset, data.len()),
-            FileOp::ReadAt { path, offset, len } if *path == CONTAINER => (*offset, *len),
-            _ => return Ok(()),
-        };
-        if (offset..offset + len as u64).contains(&bad) {
-            return Err(io::Error::from_raw_os_error(5));
+    // The last three changed pages are the homes of f, in order.
+    for (index, &home) in changed[changed.len() - 3..].iter().enumerate() {
+        let bad = (home * PAGE) as u64;
+        let disk = Arc::new(InterceptBacking::new(MemBacking::new()));
+        disk.open(CONTAINER, true)
+            .unwrap()
+            .write_at(0, &history.second)
+            .unwrap();
+        let backing: Arc<dyn Backing> = disk.clone();
+        let container = open(&backing).unwrap();
+        let file = container.open("f", false).unwrap();
+        disk.set_file_hook(Some(Arc::new(move |op| {
+            let (offset, len) = match op {
+                FileOp::WriteAt { offset, data, .. } => (*offset, data.len()),
+                FileOp::ReadAt { offset, len, .. } => (*offset, *len),
+                _ => return Ok(()),
+            };
+            if (offset..offset + len as u64).contains(&bad) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            Ok(())
+        })));
+        file.write_at((index * DATA) as u64, &[3; DATA]).unwrap();
+        file.sync_data().unwrap();
+        let mut separately = [0; 3 * DATA];
+        for (i, page) in separately.chunks_exact_mut(DATA).enumerate() {
+            file.read_at((i * DATA) as u64, page).unwrap();
+            let expected = if i == index { 3 } else { 2 };
+            assert!(page.iter().all(|&byte| byte == expected));
         }
-        Ok(())
-    })));
-    file.write_at(0, &[3; DATA]).unwrap();
-    file.sync_data().unwrap();
-    let mut first = [0; DATA];
-    let mut second = [0; DATA];
-    file.read_at(0, &mut first).unwrap();
-    file.read_at(DATA as u64, &mut second).unwrap();
-    assert_eq!(first, [3; DATA]);
-    assert_eq!(second, [2; DATA]);
-    let mut both = [0; 2 * DATA];
-    file.read_at(0, &mut both)
-        .expect("both pages are individually readable");
-    assert_eq!(&both[..DATA], &first);
-    assert_eq!(&both[DATA..], &second);
+        let mut together = [0; 3 * DATA];
+        file.read_at(0, &mut together).unwrap();
+        assert!(together == separately, "unsettled page {index}");
+    }
 }
 
 #[test]
