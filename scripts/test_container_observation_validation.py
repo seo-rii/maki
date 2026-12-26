@@ -254,6 +254,14 @@ class TraceTests(unittest.TestCase):
                 trace = self.trace(t / 1000 for t in starts)
                 self.assertEqual(observation.describe(trace, 100, begin, end)["missed"], missed)
 
+    def test_review_a_beat_ends_when_the_last_parallel_read_finishes(self):
+        trace = self.trace(k / 10 for k in range(8))
+        # One read runs from 5 to 25 ms and another from 6 to 6.5 ms.
+        trace = [(at, kind, size, i, 0.020 if i == 5 else took)
+                 for at, kind, size, i, took in trace]
+        seen = observation.describe(trace, 100, 0.25, 0.55)
+        self.assertEqual(seen["ms_of_a_beat"]["median"], 25.0)
+
     def test_review_different_transfer_sizes_are_distinct(self):
         observed = {}
         for kind, size in zip(observation.KINDS, (4096, 4097, 8191), strict=True):
