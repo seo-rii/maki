@@ -525,7 +525,9 @@ def describe(trace, interval, began, end):
     # A late beat lengthens one gap and shortens the next. Round once
     # over the span between the two beats bracketing the measurement.
     expected = round((starts[-1] - starts[0]) * 1e3 / interval)
-    lengths = [(beat[-1][0] + beat[-1][4] - beat[0][0]) * 1e3 for beat in inside]
+    # Parallel reads can finish in a different order from their starts.
+    lengths = [(max(call[0] + call[4] for call in beat) - beat[0][0]) * 1e3
+               for beat in inside]
 
     def spread_of(values):
         return {"min": round(min(values), 2), "median": round(statistics.median(values), 2),
