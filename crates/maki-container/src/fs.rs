@@ -98,6 +98,11 @@ fn not_found(name: &str) -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, format!("no such file: {name}"))
 }
 
+fn chunk_index(index: u64) -> io::Result<u32> {
+    u32::try_from(index)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset too large"))
+}
+
 fn no_space() -> io::Error {
     io::Error::new(
         io::ErrorKind::StorageFull,
@@ -397,10 +402,34 @@ impl Fs {
         })
     }
 
+    /// Check the entire nonempty byte range while holding the state lock.
+    /// A failed reservation must leave existing data and free space intact.
+    pub(crate) fn reserve_range(&mut self, id: u32, offset: u64, end: u64) -> io::Result<()> {
+        let last = chunk_index((end - 1) / CHUNK_BYTES)?;
+        let first = chunk_index(offset / CHUNK_BYTES)?;
+        let count = u64::from(last) - u64::from(first) + 1;
+        let free = u64::from(self.free_chunks);
+        if count > free {
+            let held = self.inode(id).chunks.range(first..=last).count() as u64;
+            if count - held > free {
+                return Err(no_space());
+            }
+        }
+        for index in first..=last {
+            self.reserve_chunk(id, index)?;
+        }
+        if self.len(id) < end {
+            self.set_len(id, end);
+        }
+        Ok(())
+    }
+
     /// Take the chunk that page `page` of the file lies in.
     pub(crate) fn reserve(&mut self, id: u32, page: u64) -> io::Result<()> {
-        let index = u32::try_from(page / CHUNK_PAGES)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file offset too large"))?;
+        self.reserve_chunk(id, chunk_index(page / CHUNK_PAGES)?)
+    }
+
+    fn reserve_chunk(&mut self, id: u32, index: u32) -> io::Result<()> {
         if self.inode(id).chunks.contains_key(&index) {
             return Ok(());
         }
