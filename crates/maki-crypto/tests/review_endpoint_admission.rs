@@ -145,9 +145,9 @@ async fn queued_request_reselects_an_idle_peer() {
     let ib = [pt(11)];
     let ic = [pt(12)];
     let id = [pt(13)];
-    let mut a = Box::pin(set.encrypt_batch(&ctx, &ia));
+    let mut a = std::pin::pin!(set.encrypt_batch(&ctx, &ia));
     assert!(once(a.as_mut()).await.is_pending());
-    let mut b = Box::pin(set.encrypt_batch(&ctx, &ib));
+    let mut b = std::pin::pin!(set.encrypt_batch(&ctx, &ib));
     assert!(once(b.as_mut()).await.is_pending());
     assert_eq!(
         set.endpoint_status()
@@ -156,7 +156,7 @@ async fn queued_request_reselects_an_idle_peer() {
             .collect::<Vec<_>>(),
         [1, 1]
     );
-    let mut c = Box::pin(set.encrypt_batch(&ctx, &ic));
+    let mut c = std::pin::pin!(set.encrypt_batch(&ctx, &ic));
     assert!(once(c.as_mut()).await.is_pending());
     // c selected left at [1,1], but cannot yet obtain its global permit.
     right.release.notify_one();
@@ -174,7 +174,7 @@ async fn queued_request_reselects_an_idle_peer() {
         [1, 0]
     );
     assert_eq!(set.global_inflight(), (1, UNIT as u64));
-    let mut d = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut d = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(matches!(once(d.as_mut()).await, Poll::Ready(Ok(_))));
     assert_eq!(right.calls.load(Ordering::SeqCst), 3);
     left.release.notify_one();
@@ -236,15 +236,15 @@ async fn capacity_waiter_reselects_a_recovered_open_peer_without_an_rpc_release(
     let ib = [pt(11)];
     let ic = [pt(12)];
     let id = [pt(13)];
-    let mut active = Box::pin(set.encrypt_batch(&ctx, &ia));
+    let mut active = std::pin::pin!(set.encrypt_batch(&ctx, &ia));
     assert!(once(active.as_mut()).await.is_pending());
     right
         .inner
         .fail_next([CryptoError::Retryable("outage".into())]);
     assert!(set.encrypt_batch(&ctx, &ib).await.is_err());
     assert_eq!(set.endpoint_states()[1].1, CircuitState::Open);
-    let mut queued = Box::pin(set.encrypt_batch(&ctx, &ic));
-    let mut later = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut queued = std::pin::pin!(set.encrypt_batch(&ctx, &ic));
+    let mut later = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(once(queued.as_mut()).await.is_pending());
     assert!(once(later.as_mut()).await.is_pending());
     assert_eq!(set.global_inflight(), (1, UNIT as u64));
@@ -292,9 +292,9 @@ async fn quarantine_promotion_wakes_capacity_waiters_without_an_rpc_release() {
     let ia = [pt(10)];
     let ic = [pt(12)];
     let id = [pt(13)];
-    let mut active = Box::pin(set.encrypt_batch(&ctx, &ia));
-    let mut queued = Box::pin(set.encrypt_batch(&ctx, &ic));
-    let mut later = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut active = std::pin::pin!(set.encrypt_batch(&ctx, &ia));
+    let mut queued = std::pin::pin!(set.encrypt_batch(&ctx, &ic));
+    let mut later = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(once(active.as_mut()).await.is_pending());
     assert!(once(queued.as_mut()).await.is_pending());
     assert!(once(later.as_mut()).await.is_pending());
@@ -348,7 +348,7 @@ async fn cancelled_head_returns_its_probe_timer_and_fifo_turn_to_the_next_waiter
         .fail_next([CryptoError::Retryable("outage".into())]);
     assert!(set.encrypt_batch(&ctx, &ib).await.is_err());
     let mut first = Box::pin(set.encrypt_batch(&ctx, &ic));
-    let mut second = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut second = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(once(first.as_mut()).await.is_pending());
     assert!(once(second.as_mut()).await.is_pending());
     assert_eq!(
@@ -410,8 +410,8 @@ async fn fifo_and_full_half_open_window_do_not_spin_on_an_expired_probe_timer() 
     // independent half-open limit.
     let mut second_active = Box::pin(set.encrypt_batch(&ctx, &ia));
     assert!(once(second_active.as_mut()).await.is_pending());
-    let mut head = Box::pin(set.encrypt_batch(&ctx, &ic));
-    let mut later = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut head = std::pin::pin!(set.encrypt_batch(&ctx, &ic));
+    let mut later = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(once(head.as_mut()).await.is_pending());
     assert!(once(later.as_mut()).await.is_pending());
     clock.advance(Duration::from_secs(1));
@@ -474,10 +474,10 @@ async fn admission_and_fifo_waiters_keep_their_deadlines_without_charging_a_prob
     assert!(set.encrypt_batch(&ctx, &ib).await.is_err());
     let tokens = set.endpoint_budget_tokens();
     clock.advance(Duration::from_millis(50));
-    let mut head = Box::pin(set.encrypt_batch(&ctx, &ic));
+    let mut head = std::pin::pin!(set.encrypt_batch(&ctx, &ic));
     assert!(once(head.as_mut()).await.is_pending());
     clock.advance(Duration::from_millis(30));
-    let mut later = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut later = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(once(later.as_mut()).await.is_pending());
     // Keep the manually polled active future parked so no capacity-release
     // notification can make this a test of RPC expiry instead of admission.
@@ -530,9 +530,9 @@ async fn byte_capacity_wait_returns_partial_permits_and_preserves_fifo() {
     let ic = [pt(12)];
     let id = [pt(13)];
     let mut a = Box::pin(set.encrypt_batch(&ctx, &ia));
-    let mut b = Box::pin(set.encrypt_batch(&ctx, &ib));
-    let mut head = Box::pin(set.encrypt_batch(&ctx, &ic));
-    let mut later = Box::pin(set.encrypt_batch(&ctx, &id));
+    let mut b = std::pin::pin!(set.encrypt_batch(&ctx, &ib));
+    let mut head = std::pin::pin!(set.encrypt_batch(&ctx, &ic));
+    let mut later = std::pin::pin!(set.encrypt_batch(&ctx, &id));
     assert!(once(a.as_mut()).await.is_pending());
     assert!(once(b.as_mut()).await.is_pending());
     assert!(once(head.as_mut()).await.is_pending());
@@ -574,8 +574,8 @@ async fn global_byte_shortage_returns_a_tentative_idle_peers_local_permit() {
     let ib = [pt(11)];
     left.inner
         .fail_next([CryptoError::Retryable("left outage".into())]);
-    let mut active = Box::pin(set.encrypt_batch(&ctx, &ia));
-    let mut queued = Box::pin(set.encrypt_batch(&ctx, &ib));
+    let mut active = std::pin::pin!(set.encrypt_batch(&ctx, &ia));
+    let mut queued = std::pin::pin!(set.encrypt_batch(&ctx, &ib));
     assert!(once(active.as_mut()).await.is_pending());
     assert!(once(queued.as_mut()).await.is_pending());
     assert_eq!(
@@ -620,7 +620,7 @@ async fn all_open_peers_keep_backoff_and_do_not_consume_capacity_before_recovery
     assert!(set.encrypt_batch(&ctx, &[pt(10)]).await.is_err());
     assert!(set.encrypt_batch(&ctx, &[pt(11)]).await.is_err());
     let items = [pt(12)];
-    let mut request = Box::pin(set.encrypt_batch(&ctx, &items));
+    let mut request = std::pin::pin!(set.encrypt_batch(&ctx, &items));
     assert!(once(request.as_mut()).await.is_pending());
     assert_eq!(set.global_inflight(), (0, 0));
     assert_eq!(left.calls.load(Ordering::SeqCst), 1);

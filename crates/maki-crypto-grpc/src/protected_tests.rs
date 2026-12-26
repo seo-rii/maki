@@ -454,7 +454,7 @@ fn tonic_encoding_releases_the_original_owned_item_with_zeroization() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut codec = tonic::codec::ProstCodec::<WireRequest, WireResponse>::default();
     let source = tonic::codegen::tokio_stream::iter([Ok(request(watched_item()))]);
-    let mut body = Box::pin(tonic::codec::EncodeBody::new_client(
+    let mut body = std::pin::pin!(tonic::codec::EncodeBody::new_client(
         codec.encoder(),
         source,
         None,
