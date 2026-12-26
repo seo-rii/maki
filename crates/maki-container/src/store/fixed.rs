@@ -109,25 +109,43 @@ impl Fixed {
                 )))
             }
         };
-        // A complete newer group is a commit whose root the crash, or later
-        // damage, took away.
-        let next = match find(root.commit + 1)? {
-            Found::Complete(group, pages) => Some((group, pages)),
-            Found::Partial if roots.other_missing => {
-                return Err(corrupt(format!(
-                    "a commit after {} was made and is damaged",
-                    root.commit
-                )))
-            }
-            Found::Earlier | Found::Partial => None,
-        };
+        let mut next = find(root.commit + 1)?;
+        if matches!(next, Found::Partial) && roots.other_missing {
+            return Err(corrupt(format!(
+                "a commit after {} was made and is damaged",
+                root.commit
+            )));
+        }
         let store = Self::new(file, root_cipher, cipher, root);
         if writable {
             root::repeat(&*store.file, &*store.root_cipher, &roots)?;
             store.place(&last)?;
+            match next {
+                Found::Complete(group, _) => {
+                    group::rewrite(&*store.file, &shape, root.commit + 1, group)?;
+                }
+                Found::Earlier(earlier) if roots.other_missing => {
+                    // First restore the older root from its descriptor. A
+                    // tear while replacing that descriptor would otherwise
+                    // look like the loss of an acknowledged commit.
+                    store.publish(&Root {
+                        commit: root.commit - 1,
+                        group: earlier.id,
+                        group_size: earlier.pages,
+                        ..root
+                    })?;
+                    // Publish the present state under the next number. Only
+                    // the current group's pages are used.
+                    let group =
+                        group::write(&*store.file, &*store.cipher, &shape, root.commit + 1, &last)?;
+                    next = Found::Complete(group, last);
+                }
+                _ => {}
+            }
+        } else {
+            *store.unsettled.write() = Arc::new(last);
         }
-        *store.unsettled.write() = Arc::new(last);
-        if let Some((group, pages)) = next {
+        if let Found::Complete(group, pages) = next {
             let root = Root {
                 commit: root.commit + 1,
                 group: group.id,
@@ -135,7 +153,6 @@ impl Fixed {
                 ..root
             };
             if writable {
-                group::rewrite(&*store.file, &shape, root.commit, group)?;
                 store.file.sync_data()?;
                 store.publish(&root)?;
                 store.commit.store(root.commit, Ordering::Release);
@@ -148,7 +165,6 @@ impl Fixed {
         }
         if writable {
             store.file.sync_data()?;
-            *store.unsettled.write() = Arc::default();
         }
         Ok(store)
     }
