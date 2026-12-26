@@ -466,13 +466,16 @@ impl Fs {
         while let Some(page) = self.counted.range((id, from)..(id, to)).next().copied() {
             self.counted.remove(&page);
         }
-        let clamp = |index: u64| u32::try_from(index).unwrap_or(u32::MAX);
-        let range = clamp(from / CHUNK_PAGES)..=clamp((to - 1) / CHUNK_PAGES);
-        let mut next = *range.start();
+        // A sparse file can extend beyond the last addressable chunk.
+        // Only the upper bound may be clipped to that chunk.
+        let Ok(mut next) = u32::try_from(from / CHUNK_PAGES) else {
+            return;
+        };
+        let end = u32::try_from((to - 1) / CHUNK_PAGES).unwrap_or(u32::MAX);
         while let Some((index, chunk)) = self
             .inode(id)
             .chunks
-            .range(next..=*range.end())
+            .range(next..=end)
             .next()
             .map(|(index, chunk)| (*index, *chunk))
         {
@@ -490,7 +493,7 @@ impl Fs {
                 self.chunks[chunk as usize].present = present & !mask;
                 self.chunk_changed(chunk);
             }
-            if index == *range.end() {
+            if index == end {
                 break;
             }
             next = index + 1;
