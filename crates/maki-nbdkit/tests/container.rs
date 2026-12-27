@@ -711,3 +711,23 @@ fn review_container_open_rechecks_the_journal_segment_size() {
         assert_eq!(refusal(build_backing_to_inspect(&config)), expected);
     }
 }
+
+#[tokio::test]
+async fn review_attach_rechecks_the_journal_progress_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let mut config = parse_and_validate(&raw).unwrap();
+    config.backing.journal_segment_size.0 = 4096;
+    config.backing.journal_max_bytes.0 = 8192;
+    let expected = refusal(config.validate());
+    assert!(expected.contains("backing.journal_max_bytes"), "{expected}");
+    match attach_from_config(&config).await {
+        Err(error) => assert_eq!(error.to_string(), expected),
+        Ok(engine) => {
+            let result = engine.write(0, &[1; 8192], true).await;
+            detach(engine).await;
+            panic!("attach succeeded despite {expected}. First 8 KiB write: {result:?}");
+        }
+    }
+}
