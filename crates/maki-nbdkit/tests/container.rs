@@ -726,3 +726,33 @@ async fn review_attach_rechecks_the_journal_progress_bound() {
     assert_eq!(refusal(build_backing_to_read(&config)), expected);
     assert_eq!(refusal(build_backing_to_inspect(&config)), expected);
 }
+
+#[tokio::test]
+async fn an_oversized_configuration_is_diagnosed_without_rewriting_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = configuration(dir.path(), CONTAINER);
+    create(&raw, false);
+    let path = dir.path().join("volume/container");
+    let before = fs::read(&path).unwrap();
+    for (field, expected) in [
+        ("max_virtual_size", "volume.max_virtual_size is 67108864"),
+        ("journal_max_bytes", "set backing.journal_max_bytes"),
+    ] {
+        let changed = raw.replace(
+            &format!("{field} = \"1MiB\""),
+            &format!("{field} = \"64MiB\""),
+        );
+        let config = parse_and_validate(&changed).unwrap();
+        for error in [
+            refusal(attach_from_config(&config).await),
+            refusal(build_backing_to_read(&config)),
+            refusal(build_backing_to_inspect(&config)),
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(
+            fs::read(&path).unwrap() == before,
+            "{field} changed the file"
+        );
+    }
+}

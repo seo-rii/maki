@@ -1044,6 +1044,26 @@ impl ContainerBacking {
         progress: &AttachProgress<'_>,
         check: impl FnOnce(&Shape) -> Result<(), E>,
     ) -> Result<Self, E> {
+        Self::open_checked_or_read_only(disk, keys, cover, progress, |shape| {
+            check(shape).map(|()| true)
+        })
+    }
+
+    /// Like [`Self::open_checked`]. If `writable` returns `Ok(false)`,
+    /// inspect the same file under the same lock without allocating space,
+    /// writing recovery data or starting the pace. An error refuses the open
+    /// before reading any tables.
+    ///
+    /// # Panics
+    ///
+    /// If the pace is not one to [`MOST_BATCHES`] batches on a writable open.
+    pub fn open_checked_or_read_only<E: From<io::Error>>(
+        disk: &Arc<dyn Backing>,
+        keys: &dyn ContainerKeys,
+        cover: &Cover,
+        progress: &AttachProgress<'_>,
+        writable: impl FnOnce(&Shape) -> Result<bool, E>,
+    ) -> Result<Self, E> {
         if !disk.exists(CONTAINER)? {
             let message = if disk.exists(STAGED)? {
                 "the container's creation did not finish; create the volume again"
@@ -1059,10 +1079,13 @@ impl ContainerBacking {
         // before opening the file for I/O (locks are mandatory on Windows).
         drop(try_lock_volume(&**disk, CONTAINER)?);
         let opened = OpenRoot::read(&**disk, keys)?;
-        check(&opened.roots.current.shape)?;
+        let lock = Arc::from(lock);
+        if !writable(&opened.roots.current.shape)? {
+            return attach(disk, keys, opened, false, lock, &Cover::default(), progress)
+                .map_err(E::from);
+        }
         // Its name may have reached the page cache only.
         disk.sync_dir("")?;
-        let lock = Arc::from(lock);
         attach(disk, keys, opened, true, lock, cover, progress).map_err(E::from)
     }
 
