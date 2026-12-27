@@ -144,6 +144,23 @@ impl BackingFile for InterceptFile {
         self.inner.write_at(offset, data)
     }
 
+    fn replace_contents(&self, data: &[u8]) -> io::Result<()> {
+        // Keep both existing fault hooks, but let the wrapped file perform
+        // the replacement. A framed file may refuse a separate resize.
+        let path = &self.path;
+        let len = data.len() as u64;
+        run(&self.hook, &FileOp::SetLen { path, len })?;
+        run(
+            &self.hook,
+            &FileOp::WriteAt {
+                path,
+                offset: 0,
+                data,
+            },
+        )?;
+        self.inner.replace_contents(data)
+    }
+
     fn set_len(&self, len: u64) -> io::Result<()> {
         run(
             &self.hook,
@@ -342,6 +359,10 @@ mod tests {
             self.0.lock().push("set_len");
             Ok(())
         }
+        fn replace_contents(&self, _: &[u8]) -> io::Result<()> {
+            self.0.lock().push("replace_contents");
+            Ok(())
+        }
         fn allocate_range(&self, _: u64, _: u64) -> io::Result<()> {
             self.0.lock().push("allocate_range");
             Err(odd())
@@ -508,6 +529,7 @@ mod tests {
         file.read_at(0, &mut [0; 2]).unwrap();
         file.write_at(0, &[1; 2]).unwrap();
         file.set_len(2).unwrap();
+        file.replace_contents(&[2, 4]).unwrap();
         assert!(file.allocate_range(0, 2).is_err());
         file.punch_hole(0, 2).unwrap();
         file.drop_cached(0, 1);
@@ -545,6 +567,7 @@ mod tests {
                 "read_at",
                 "write_at",
                 "set_len",
+                "replace_contents",
                 "allocate_range",
                 "punch_hole",
                 "drop_cached",
@@ -578,6 +601,7 @@ mod tests {
             }
         })));
         file.write_at(4, &[1, 2]).unwrap();
+        file.replace_contents(&[3]).unwrap();
         assert_eq!(file.sync_data().unwrap_err().to_string(), "hooked");
         backing.set_file_hook(None);
         file.sync_data().unwrap();
@@ -585,9 +609,14 @@ mod tests {
             *seen.lock(),
             [
                 r#"WriteAt { path: "f", offset: 4, data: [1, 2] }"#,
+                r#"SetLen { path: "f", len: 1 }"#,
+                r#"WriteAt { path: "f", offset: 0, data: [3] }"#,
                 r#"SyncData { path: "f" }"#,
             ]
         );
-        assert_eq!(*calls.lock(), ["open", "write_at", "sync_data"]);
+        assert_eq!(
+            *calls.lock(),
+            ["open", "write_at", "replace_contents", "sync_data"]
+        );
     }
 }
