@@ -325,7 +325,10 @@ impl Fs {
         path::validate(from, false)?;
         path::validate(to, false)?;
         self.require_dir(path::parent(from))?;
-        let id = *self.names.get(from).ok_or_else(|| not_found(from))?;
+        let Some(&id) = self.names.get(from) else {
+            self.require_dir(path::parent(to))?;
+            return Err(not_found(from));
+        };
         if self.inode(id).directory {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

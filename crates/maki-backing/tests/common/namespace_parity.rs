@@ -76,6 +76,16 @@ fn cases() -> Vec<Case> {
         ("remove in a missing directory", Err(NotFound), |b| {
             done(b.remove("missing/f"))
         }),
+        (
+            "rename a missing file over a directory",
+            Err(NotFound),
+            |b| done(b.rename("missing", "dir")),
+        ),
+        (
+            "rename a missing file below a file",
+            Err(NotADirectory),
+            |b| done(b.rename("missing", "file/child")),
+        ),
         ("rename into a missing directory", Err(NotFound), |b| {
             done(b.rename("file", "missing/f"))
         }),

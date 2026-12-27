@@ -1108,10 +1108,11 @@ impl Backing for CrashableBacking {
                 "directory rename is unsupported",
             ));
         }
+        let Some(inode) = inner.volatile(from) else {
+            inner.require_dir(parent(to))?;
+            return Err(io::Error::new(io::ErrorKind::NotFound, from.to_string()));
+        };
         inner.require_file_name(to)?;
-        let inode = inner
-            .volatile(from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, from.to_string()))?;
         if from == to {
             return Ok(());
         }
