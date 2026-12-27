@@ -29,8 +29,14 @@ volume exports and is fixed at creation.
 | Option | Meaning |
 |---|---|
 | `--size <size>` | Required. The export size, such as `8GiB` or `500GiB`. `maki-attach provision` needs at least 301 MiB ([what a run does](#what-a-run-does), step 4). |
-| `--backing-root <dir>` | Where the volume's files go; `/var/lib/maki/<name>` by default, the only tree the packaged `maki@<name>.service` may write to. For another directory the command prints the drop-in that unit needs before `maki-attach provision` ([unit layout](../operations.md#volume-lifecycle)). |
+| `--backing-root <dir>` | Absolute directory for the volume's files. The packaged `maki@<name>.service` can write to `/var/lib/maki/<name>` (the default) and its subdirectories. For a directory outside this tree, install the drop-in printed by setup before starting the service ([unit layout](../operations.md#volume-lifecycle)). |
 | `--discard` | Create the volume with discard support, as `maki volume create --discard` does. |
+
+For an external directory, the drop-in clears the packaged `ReadWritePaths`
+list so the default directory can be absent. It restores both runtime paths
+and adds the backing directory. Keep the quotes and doubled percent signs
+as printed, and include any extra write paths your other drop-ins require.
+Run `systemctl daemon-reload` after installing it.
 
 Everything is checked before the first change: the name, the size, that the
 command runs as root, that the user `maki` exists, and that none of the

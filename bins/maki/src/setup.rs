@@ -432,19 +432,42 @@ impl Created {
     /// `ProtectSystem=strict` with `ReadWritePaths=/var/lib/maki/%i`, so it
     /// could not open any other backing root for writing.
     pub(crate) fn warning(&self) -> Option<String> {
-        (self.backing_root != self.unit_root).then(|| {
-            format!(
-                "maki@{volume}.service may write only below {}: before `maki-attach provision`, \
-                 give it this backing root with a drop-in in \
-                 /etc/systemd/system/maki@{volume}.service.d/ that holds `[Service]` and \
-                 `ReadWritePaths={}`, then run `systemctl daemon-reload`. To keep a volume on \
-                 storage of its own without a drop-in, mount that storage at the default \
-                 backing root before setup instead",
-                self.unit_root.display(),
-                self.backing_root.display(),
-                volume = self.volume,
-            )
-        })
+        // The volume now exists. Resolve any symlinks and ".." before
+        // deciding whether the packaged path already covers it.
+        let backing = self.backing_root.canonicalize().ok();
+        if self.backing_root == self.unit_root
+            || backing.as_ref().is_some_and(|root| {
+                self.unit_root
+                    .canonicalize()
+                    .is_ok_and(|unit| root.starts_with(unit))
+            })
+        {
+            return None;
+        }
+        // A single systemd word, with literal '%' instead of specifiers.
+        // Fall back to the validated spelling if an ancestor resolved to
+        // a path we cannot print as a single UTF-8 line.
+        let path = backing
+            .as_deref()
+            .and_then(Path::to_str)
+            .filter(|s| !s.chars().any(char::is_control))
+            .unwrap_or_else(|| self.backing_root.to_str().expect("validated backing path"))
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
+        // ReadWritePaths entries accumulate. The packaged backing directory
+        // may be absent here, so replace the list and keep both socket trees.
+        Some(format!(
+            "maki@{volume}.service expects {}. Before starting it, put the following in \
+             /etc/systemd/system/maki@{volume}.service.d/backing.conf and run \
+             `systemctl daemon-reload`. Retain any additional local write paths.\n\
+             [Service]\n\
+             ReadWritePaths=\n\
+             ReadWritePaths=/run/maki/%i /run/maki-control/%i\n\
+             ReadWritePaths=\"{path}\"",
+            self.unit_root.display(),
+            volume = self.volume,
+        ))
     }
 }
 
