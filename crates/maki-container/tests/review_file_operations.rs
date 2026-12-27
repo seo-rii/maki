@@ -128,3 +128,50 @@ fn review_shard_storage_still_supports_byte_ranges() {
     file.read_at(0, &mut bytes).unwrap();
     assert_eq!(bytes, [0, 0, 1, 0, 0, 1]);
 }
+
+#[test]
+fn review_a_metadata_reservation_covers_the_whole_record() {
+    use maki_container::CHUNK_BYTES;
+    use maki_format::layout;
+
+    let disk = populated();
+    let view = open_records(&disk);
+    let file = view.open(B, true).unwrap();
+    file.allocate_range(u64::MAX, 0).unwrap();
+    assert_eq!(file.len().unwrap(), 0);
+    file.allocate_range(0, CHUNK_BYTES).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(file.len().unwrap(), CHUNK_BYTES);
+    // Another file takes all remaining space. The complete record must fit.
+    view.create_dir_all(layout::DATA_DIR).unwrap();
+    let spare = view.open(&layout::shard_data(1), true).unwrap();
+    spare
+        .allocate_range(0, view.free_bytes().unwrap().unwrap())
+        .unwrap();
+    assert_eq!(view.free_bytes().unwrap(), Some(0));
+    let record = vec![9; CHUNK_BYTES as usize];
+    file.write_at(0, &record).unwrap();
+    file.sync_all().unwrap();
+    drop((spare, file, view));
+    expect_record(&open_records(&disk), B, &record);
+}
+
+#[test]
+fn review_reservations_cannot_resize_an_existing_record() {
+    let disk = populated();
+    let view = open_records(&disk);
+    let file = view.open(A, false).unwrap();
+    file.allocate_range(0, 2).unwrap();
+    assert!(file.allocate_range(0, u64::MAX).is_err());
+    assert_eq!(
+        file.allocate_range(1, 4).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        file.allocate_range(0, 4096).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    file.sync_all().unwrap();
+    drop((file, view));
+    expect_record(&open_records(&disk), A, RECORD);
+}

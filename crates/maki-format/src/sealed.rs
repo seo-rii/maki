@@ -370,7 +370,26 @@ impl BackingFile for File {
         self.inner.set_len(physical)
     }
     fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.inner.allocate_range(offset, len)
+        if matches!(self.kind, Kind::Slots) || len == 0 {
+            return self.inner.allocate_range(offset, len);
+        }
+        // A record is always written from its first byte, including any
+        // superblock prefix. Extending a live frame would make it unreadable.
+        if offset != 0 {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "reserve a whole metadata record from offset zero",
+            ));
+        }
+        let physical = self.physical_len(len)?;
+        let stored = self.inner.len()?;
+        if stored != 0 && physical > stored {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "cannot extend a live metadata record by reservation",
+            ));
+        }
+        self.inner.allocate_range(0, physical)
     }
     fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
         if matches!(self.kind, Kind::Slots) || len == 0 {
