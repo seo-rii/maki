@@ -56,6 +56,16 @@ fn cases() -> Vec<Case> {
             done(b.rename("dir/inner", "dir/renamed"))
         }),
         ("remove a file", Ok("ok".into()), |b| done(b.remove("file"))),
+        // The empty path designates the root for listing and syncing.
+        ("list the root", Ok(r#"["dir", "file"]"#.into()), |b| {
+            value(b.list(""))
+        }),
+        ("sync the root", Ok("ok".into()), |b| done(b.sync_dir(""))),
+        (
+            "create an empty directory name",
+            Err(io::ErrorKind::InvalidInput),
+            |b| done(b.create_dir_all("")),
+        ),
         // A parent that does not exist (ENOENT).
         ("create a file in a missing directory", Err(NotFound), |b| {
             done(b.open("missing/f", true))
@@ -66,6 +76,16 @@ fn cases() -> Vec<Case> {
         ("remove in a missing directory", Err(NotFound), |b| {
             done(b.remove("missing/f"))
         }),
+        (
+            "rename a missing file over a directory",
+            Err(NotFound),
+            |b| done(b.rename("missing", "dir")),
+        ),
+        (
+            "rename a missing file below a file",
+            Err(NotADirectory),
+            |b| done(b.rename("missing", "file/child")),
+        ),
         ("rename into a missing directory", Err(NotFound), |b| {
             done(b.rename("file", "missing/f"))
         }),

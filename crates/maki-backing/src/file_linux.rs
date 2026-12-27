@@ -623,6 +623,10 @@ impl Directory {
                 }
             });
             let metadata = file.metadata()?;
+            // O_RDONLY can open a directory. Match the EISDIR of O_RDWR.
+            if metadata.is_dir() {
+                return Err(io::Error::from_raw_os_error(libc::EISDIR));
+            }
             if !metadata.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

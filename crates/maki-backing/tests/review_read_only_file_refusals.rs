@@ -55,3 +55,17 @@ fn every_change_through_a_read_only_file_is_refused_as_read_only() {
     written.allocate_range(0, 16).unwrap();
     written.sync_all().unwrap();
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn review_read_only_open_reports_a_directory_like_a_writable_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let writable = FileBacking::new(directory.path()).unwrap();
+    writable.create_dir_all("dir").unwrap();
+    let read = FileBacking::read_only(directory.path()).unwrap();
+    let kind = io::ErrorKind::IsADirectory;
+    assert_eq!(writable.open("dir", false).err().unwrap().kind(), kind);
+    let open = read.open("dir", false).err().unwrap().kind();
+    let lock = read.try_lock_shared_existing("dir").err().unwrap().kind();
+    assert_eq!((open, lock), (kind, kind));
+}

@@ -729,3 +729,31 @@ fn a_directory_claimed_while_the_container_gets_its_keys_is_refused() {
         drop(disk.try_lock(LOCK).unwrap());
     }
 }
+
+#[test]
+fn review_read_only_open_reports_an_unfinished_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = directory(&dir);
+    disk.open(STAGED, true)
+        .unwrap()
+        .write_at(0, &[1; 99])
+        .unwrap();
+    let ro: Arc<dyn Backing> = Arc::new(FileBacking::read_only(dir.path()).unwrap());
+    let inspect = || ContainerBacking::open_read_only(&ro, &KEYS).err().unwrap();
+
+    assert!(maki_container::is_container(&*ro).unwrap());
+    let expected = open(&disk).err().unwrap();
+    assert!(expected.to_string().contains("did not finish"));
+    let unfinished = || {
+        let before = disk.list("").unwrap();
+        let observed = inspect();
+        assert_eq!(observed.kind(), expected.kind());
+        assert_eq!(observed.to_string(), expected.to_string());
+        assert_eq!(disk.list("").unwrap(), before);
+    };
+    unfinished();
+    let creator = disk.try_lock(LOCK).unwrap();
+    assert_eq!(inspect().kind(), io::ErrorKind::WouldBlock);
+    drop(creator);
+    unfinished();
+}

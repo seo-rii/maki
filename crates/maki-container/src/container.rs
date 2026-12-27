@@ -52,6 +52,42 @@ pub fn is_container(disk: &dyn Backing) -> io::Result<bool> {
     Ok(disk.exists(CONTAINER)? || disk.exists(STAGED)?)
 }
 
+fn require_container(disk: &dyn Backing) -> io::Result<()> {
+    if disk.exists(CONTAINER)? {
+        return Ok(());
+    }
+    let message = if disk.exists(STAGED)? {
+        "the container's creation did not finish; create the volume again"
+    } else {
+        "the backing directory holds no container"
+    };
+    Err(io::Error::new(io::ErrorKind::NotFound, message))
+}
+
+fn shared_lock(disk: &dyn Backing, path: &str) -> io::Result<Box<dyn VolumeLock>> {
+    disk.try_lock_shared_existing(path).map_err(|error| {
+        maki_backing::reword_held_lock(error, || maki_backing::VOLUME_ALREADY_ATTACHED.to_string())
+    })
+}
+
+/// A restored copy may have only the container file. A creator or writer
+/// can also have acquired LOCK since the reader first missed it.
+fn read_after_lock_miss(disk: &dyn Backing) -> io::Result<Box<dyn VolumeLock>> {
+    let file_lock = require_container(disk).and_then(|()| shared_lock(disk, CONTAINER));
+    // Recheck LOCK after both a successful file probe and a missing file.
+    // Only the latter can mean that a new creator is still staging it.
+    if file_lock
+        .as_ref()
+        .is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+        || !disk.exists(LOCK)?
+    {
+        return file_lock;
+    }
+    let lock = shared_lock(disk, LOCK)?;
+    require_container(disk)?;
+    Ok(lock)
+}
+
 /// A volume namespace inside one container file.
 pub struct ContainerBacking {
     shared: Arc<Attached>,
@@ -117,7 +153,7 @@ struct State {
     attempts: Vec<Arc<Attempt>>,
     /// A paced container commits nothing any more.
     ended: bool,
-    /// The paced writer has drained and is releasing the session.
+    /// The writer has drained and is releasing the session.
     released: bool,
 }
 
@@ -1098,14 +1134,7 @@ impl ContainerBacking {
         progress: &AttachProgress<'_>,
         writable: impl FnOnce(&Shape) -> Result<bool, E>,
     ) -> Result<Self, E> {
-        if !disk.exists(CONTAINER)? {
-            let message = if disk.exists(STAGED)? {
-                "the container's creation did not finish; create the volume again"
-            } else {
-                "the backing directory holds no container"
-            };
-            return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
-        }
+        require_container(&**disk)?;
         let lock = try_lock_volume(&**disk, LOCK)?;
         // A restore may initially have only the container file. Exclude
         // readers that locked it before LOCK existed. Once LOCK is held,
@@ -1127,25 +1156,13 @@ impl ContainerBacking {
     /// what a crash left to finish is finished in memory. An attached
     /// container is refused.
     pub fn open_read_only(disk: &Arc<dyn Backing>, keys: &dyn ContainerKeys) -> io::Result<Self> {
-        let shared = |path: &str| {
-            disk.try_lock_shared_existing(path).map_err(|error| {
-                maki_backing::reword_held_lock(error, || {
-                    maki_backing::VOLUME_ALREADY_ATTACHED.to_string()
-                })
-            })
-        };
-        let lock = match shared(LOCK) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let file_lock = shared(CONTAINER)?;
-                // A writer may have created LOCK and finished its probe
-                // between our failed open and acquisition of file_lock.
-                if disk.exists(LOCK)? {
-                    shared(LOCK)?
-                } else {
-                    file_lock
-                }
+        let lock = match shared_lock(&**disk, LOCK) {
+            Ok(lock) => {
+                require_container(&**disk)?;
+                lock
             }
-            other => other?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => read_after_lock_miss(&**disk)?,
+            Err(error) => return Err(error),
         };
         let (lock, cover) = (Arc::from(lock), Cover::default());
         let opened = OpenRoot::read(&**disk, keys)?;
@@ -1290,10 +1307,10 @@ impl Backing for ContainerBacking {
         self.shared.disk.has_freshness_authority()
     }
 
-    /// The last beat of a paced container. The next attach begins where it
-    /// ended.
+    /// Drain and close the writer before settling the store. Even without a
+    /// pacer, an oblivious store can no longer commit once settled.
     fn release_writer(&self) -> io::Result<()> {
-        if let Some(pacer) = &self.shared.pacer {
+        if !self.shared.read_only {
             loop {
                 let mut state = self.shared.state.lock();
                 if state.released {
@@ -1309,9 +1326,9 @@ impl Backing for ContainerBacking {
                 drop(state);
                 self.shared.make_durable()?;
             }
-            pacer.stop();
-        }
-        if !self.shared.read_only {
+            if let Some(pacer) = &self.shared.pacer {
+                pacer.stop();
+            }
             let _turn = self.shared.turn.lock();
             self.shared.settle()?;
         }

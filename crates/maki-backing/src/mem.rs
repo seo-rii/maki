@@ -239,11 +239,20 @@ impl Backing for MemBacking {
                 "directory rename is unsupported",
             ));
         }
+        // Linux resolves both parents, then looks up the source before
+        // deciding whether the destination can be replaced.
+        if !ns.files.contains_key(from) {
+            ns.require_dir(parent(to))?;
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("rename: {from}"),
+            ));
+        }
         ns.require_file_name(to)?;
         let data = ns
             .files
             .remove(from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("rename: {from}")))?;
+            .expect("source present under the namespace lock");
         ns.files.insert(to.to_string(), data);
         Ok(())
     }
