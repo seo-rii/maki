@@ -958,6 +958,22 @@ class MeasureTests(unittest.TestCase):
             seen = observation.observe_copies(self.arguments("copies", *more), case, 0)
         return seen, slept
 
+    def test_review_spaces_in_a_case_preserve_the_configured_pace(self):
+        case = "oblivious:batch_pages=16, write_interval_ms=100"
+        container = tomllib.loads(observation.settings(case))["backing"]["container"]
+        self.assertEqual(container["write_interval_ms"], 100)
+        with self.subTest("fill"):
+            self.assertEqual(observation.unpaced(case), "oblivious:batch_pages=16")
+        with self.subTest("copies"):
+            contents = itertools.count()
+            _, slept = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                                   "--requests", "1", case=case)
+            self.assertEqual([round(s) for s in slept], [50] * 6)
+        with self.subTest("one step"):
+            self.assertEqual(observation.interval_ms(case), 100)
+        with self.subTest("two steps"), self.assertRaises(ValueError):
+            observation.interval_ms("oblivious:write_interval_ms=100, batches_per_interval=2")
+
     def test_review_copies_can_use_two_steps_per_beat(self):
         case = ("oblivious:batch_pages=16,write_interval_ms=100,"
                 "batches_per_interval=2,write_buffer_bytes=1MiB")
