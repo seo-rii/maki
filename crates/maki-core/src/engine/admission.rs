@@ -357,6 +357,26 @@ mod reclaim_gate_tests {
         }
     }
 
+    #[tokio::test]
+    async fn review_half_of_an_odd_overlay_limit_is_rounded_up() {
+        let engine = engine(3).await;
+        // The helper stops the worker so we can inspect its decision directly.
+        engine.write(0, &[1; UNIT as usize], false).await.unwrap();
+        let below = {
+            let volume = engine.inner.volume.read().await;
+            assert_eq!(volume.overlay_len(), 1);
+            engine.inner.overlay_above_watermark(&volume)
+        };
+        engine
+            .write(UNIT, &[2; UNIT as usize], false)
+            .await
+            .unwrap();
+        let volume = engine.inner.volume.read().await;
+        assert_eq!(volume.overlay_len(), 2);
+        let above = engine.inner.overlay_above_watermark(&volume);
+        assert_eq!((below, above), (false, true));
+    }
+
     async fn engine(max_overlay_entries: u64) -> Engine {
         engine_with_reserve(max_overlay_entries, 0).await
     }
