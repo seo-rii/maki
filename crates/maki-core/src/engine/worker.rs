@@ -265,9 +265,9 @@ impl EngineInner {
             && volume
                 .overlay_bytes()
                 .max(volume.overlay_latest_bytes().saturating_mul(2))
-                >= self.max_overlay_bytes / 2;
+                >= self.max_overlay_bytes.div_ceil(2);
         let by_entries = self.max_overlay_entries > 0
-            && volume.overlay_len() as u64 >= self.max_overlay_entries / 2;
+            && volume.overlay_len() as u64 >= self.max_overlay_entries.div_ceil(2);
         by_bytes || by_entries
     }
 
