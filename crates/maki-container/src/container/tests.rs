@@ -469,4 +469,26 @@ fn review_a_long_read_restarts_after_an_earlier_page_changes() {
     let mut bytes = vec![0; boundary + 1];
     file.read_at(0, &mut bytes).unwrap();
     assert_eq!((bytes[0], bytes[boundary]), (7, 7));
+    // Counting from the interrupted batch, both parts are read again.
+    assert_eq!(*between.reads.lock(), [1, BATCH_PAGES - 1, 1]);
+}
+
+#[test]
+fn a_long_read_counts_only_changes_in_its_range() {
+    let (container, between) = between();
+    let file = container.open("file", false).unwrap();
+    let at = |page| (page * DATA) as u64;
+    let mut bytes = vec![0; (BATCH_PAGES - 1) * DATA + 1];
+    file.set_len(at(BATCH_PAGES + 2)).unwrap();
+    file.write_at(0, &[1; 2 * DATA]).unwrap();
+    file.sync_data().unwrap();
+    for (page, retries) in [(0, false), (1, true), (1, false)] {
+        let writer = file.clone();
+        *between.call.lock() = Some(Box::new(move || {
+            writer.punch_hole(at(page), DATA as u64).unwrap();
+        }));
+        file.read_at(at(1), &mut bytes).unwrap();
+        assert_eq!(between.reads.lock().len(), if retries { 4 } else { 2 });
+        assert_eq!(bytes[0], u8::from(page == 0));
+    }
 }
