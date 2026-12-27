@@ -105,6 +105,11 @@ def interval_ms(case):
 
 
 def configuration(directory, size, case):
+    def path(name):
+        # TOML basic strings accept JSON's escapes, except surrogate pairs.
+        # DEL must also be escaped.
+        return json.dumps(str(directory / name), ensure_ascii=False).replace("\x7f", r"\u007f")
+
     return f'''config_schema_version = 1
 [volume]
 name = "observed"
@@ -115,19 +120,19 @@ shard_logical_size = "{size.shard}"
 [crypto]
 provider = "local-aes-gcm-siv"
 crypto_compatibility_id = "local-aes-gcm-siv-v1"
-key = {{ source = "file", name = "{directory}/key" }}
+key = {{ source = "file", name = {path("key")} }}
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
 [backing]
-root = "{directory}/volume"
-metadata_key = {{ source = "file", name = "{directory}/key" }}
+root = {path("volume")}
+metadata_key = {{ source = "file", name = {path("key")} }}
 journal_segment_size = "{size.segment}"
 journal_max_bytes = "{size.journal}"
 checkpoint_reserve_bytes = "0B"
 journal_emergency_reserve_bytes = "0B"
 {settings(case)}[control]
-socket = "{directory}/control.sock"
+socket = {path("control.sock")}
 '''
 
 
@@ -199,7 +204,7 @@ class Volume:
 
     def configure(self, case):
         self.config = self.directory / "config.toml"
-        self.config.write_text(configuration(self.directory, self.size, case))
+        self.config.write_text(configuration(self.directory, self.size, case), encoding="utf-8")
         self.config.chmod(0o600)
 
     @contextlib.contextmanager

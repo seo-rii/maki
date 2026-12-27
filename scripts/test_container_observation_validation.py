@@ -58,6 +58,16 @@ class SettingsTests(unittest.TestCase):
                 observation.arguments(
                     [what, "--work", "/w", "--case", "fixed", "--seconds", seconds])
 
+    def test_review_observation_paths_survive_toml_roundtrip(self):
+        for work in ('/mnt/test"one', r"/mnt/test\new", "/mnt/\U0001f4be\x7fline\nbreak"):
+            with self.subTest(work):
+                path = pathlib.Path(work)
+                parsed = tomllib.loads(observation.configuration(path, observation.SMALL, "fixed"))
+                self.assertEqual(parsed["backing"]["root"], str(path / "volume"))
+                self.assertEqual(parsed["crypto"]["key"]["name"], str(path / "key"))
+                self.assertEqual(parsed["backing"]["metadata_key"]["name"], str(path / "key"))
+                self.assertEqual(parsed["control"]["socket"], str(path / "control.sock"))
+
     def test_the_whole_configuration_is_valid_toml(self):
         text = observation.configuration(
             pathlib.Path("/v"), observation.SMALL, "write-oblivious:batch_pages=8")
