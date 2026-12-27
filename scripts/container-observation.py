@@ -105,6 +105,11 @@ def interval_ms(case):
 
 
 def configuration(directory, size, case):
+    def path(name):
+        # TOML basic strings accept JSON's escapes, except surrogate pairs.
+        # DEL must also be escaped.
+        return json.dumps(str(directory / name), ensure_ascii=False).replace("\x7f", r"\u007f")
+
     return f'''config_schema_version = 1
 [volume]
 name = "observed"
@@ -115,19 +120,19 @@ shard_logical_size = "{size.shard}"
 [crypto]
 provider = "local-aes-gcm-siv"
 crypto_compatibility_id = "local-aes-gcm-siv-v1"
-key = {{ source = "file", name = "{directory}/key" }}
+key = {{ source = "file", name = {path("key")} }}
 [crypto.capabilities]
 supported_plaintext_sizes = [4096]
 max_ciphertext_size = 4384
 [backing]
-root = "{directory}/volume"
-metadata_key = {{ source = "file", name = "{directory}/key" }}
+root = {path("volume")}
+metadata_key = {{ source = "file", name = {path("key")} }}
 journal_segment_size = "{size.segment}"
 journal_max_bytes = "{size.journal}"
 checkpoint_reserve_bytes = "0B"
 journal_emergency_reserve_bytes = "0B"
 {settings(case)}[control]
-socket = "{directory}/control.sock"
+socket = {path("control.sock")}
 '''
 
 
@@ -199,7 +204,7 @@ class Volume:
 
     def configure(self, case):
         self.config = self.directory / "config.toml"
-        self.config.write_text(configuration(self.directory, self.size, case))
+        self.config.write_text(configuration(self.directory, self.size, case), encoding="utf-8")
         self.config.chmod(0o600)
 
     @contextlib.contextmanager
@@ -437,10 +442,12 @@ def observe_copies(args, case, _turn):
                     "stretches": sorted(longest),
                     "attach_s": times["attach_s"], "worked_s": round(worked, 1),
                     "detach_s": times["detach_s"]}
-            if work in earlier:
-                again = earlier[work] & set(changed)
+            # The overlap fraction needs at least one changed page in this copy.
+            pages = set(changed)
+            if pages and work in earlier:
+                again = earlier[work] & pages
                 seen["changed_the_last_time_too"] = round(len(again) / len(changed), 3)
-            earlier[work], before = set(changed), after
+            earlier[work], before = pages, after
             result["changed_by"].append(seen)
     return result
 
@@ -608,7 +615,11 @@ def observe_trace(args, case, turn):
                     log.unlink(missing_ok=True)
             seen = describe(trace, interval, began, end)
             read, written = (n / (end - began) / 2**20 for n in disk_delta(before, after))
-            traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
+            # A beat can straddle either sample. Count individual writes
+            # that started in the window, keeping whole beats for describe.
+            window_bytes = sum(size for at, op, size, *_ in trace
+                               if op == "W" and began <= at < end)
+            traced = window_bytes / (end - began) / 2**20
             if written > 1.2 * traced + 0.5:
                 raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
                                  f"{traced:.1f} of the container")
@@ -760,9 +771,9 @@ def main():
             print(json.dumps(result), flush=True)
     for case, results in seen.items() if args.rounds > 1 else ():
         if args.what == "speed":
-            print(json.dumps({"median_of": args.rounds, **middle(results)}), flush=True)
+            print(json.dumps({"median_of": len(results), **middle(results)}), flush=True)
         elif args.what == "trace":
-            print(json.dumps({"case": case, "all_of": args.rounds,
+            print(json.dumps({"case": case, "all_of": len(results),
                               "one_shape": one_shape(results)}), flush=True)
 
 

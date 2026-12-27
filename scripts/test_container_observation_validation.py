@@ -58,6 +58,16 @@ class SettingsTests(unittest.TestCase):
                 observation.arguments(
                     [what, "--work", "/w", "--case", "fixed", "--seconds", seconds])
 
+    def test_review_observation_paths_survive_toml_roundtrip(self):
+        for work in ('/mnt/test"one', r"/mnt/test\new", "/mnt/\U0001f4be\x7fline\nbreak"):
+            with self.subTest(work):
+                path = pathlib.Path(work)
+                parsed = tomllib.loads(observation.configuration(path, observation.SMALL, "fixed"))
+                self.assertEqual(parsed["backing"]["root"], str(path / "volume"))
+                self.assertEqual(parsed["crypto"]["key"]["name"], str(path / "key"))
+                self.assertEqual(parsed["backing"]["metadata_key"]["name"], str(path / "key"))
+                self.assertEqual(parsed["control"]["socket"], str(path / "control.sock"))
+
     def test_the_whole_configuration_is_valid_toml(self):
         text = observation.configuration(
             pathlib.Path("/v"), observation.SMALL, "write-oblivious:batch_pages=8")
@@ -426,18 +436,32 @@ class LoadTests(unittest.TestCase):
             observation.middle(rounds),
             {"case": "fixed", "attach_s": 2, "random read": {"per_second": 20}})
 
-    def printed(self, what, measure):
-        """By three rounds of two cases."""
+    def printed(self, what, measure, second="sealed", rounds=3):
+        """Results and summaries for two cases."""
         printed = []
         names = dict.fromkeys(("observe_copies", "observe_trace", "measure_speed"), measure)
-        argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", "sealed",
-                "--rounds", "3"]
+        argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", second,
+                "--rounds", str(rounds)]
         with mock.patch.multiple(observation, **names), \
                 mock.patch.object(sys, "argv", argv), \
                 mock.patch.object(observation.signal, "signal"), \
                 mock.patch("builtins.print", lambda text, **_: printed.append(json.loads(text))):
             observation.main()
         return printed
+
+    def test_review_round_summary_counts_repeated_cases(self):
+        samples = iter([1, 2, 100, 101])
+
+        def speed(_, case, turn):
+            return {"case": case, "seconds": next(samples)}
+
+        def trace(_, case, turn):
+            return {kind: {"shapes": {str(turn): 1}} for kind in observation.KINDS}
+
+        self.assertEqual(self.printed("speed", speed, second="fixed", rounds=2)[-1],
+                         {"case": "fixed", "seconds": 51, "median_of": 4})
+        self.assertEqual(self.printed("trace", trace, second="fixed", rounds=2)[-1],
+                         {"case": "fixed", "one_shape": False, "all_of": 4})
 
     def test_only_speed_has_medians(self):
         """The median of what an observer saw hides what they saw once."""
@@ -965,6 +989,34 @@ class MeasureTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "disk"):
             self.trace_of(lambda _: TraceTests.BEAT)
 
+    def test_review_disk_traffic_compares_writes_in_the_same_window(self):
+        beat = (("W", 33 * PAGE),) * 4 + (("S", 0), ("W", PAGE), ("W", PAGE), ("S", 0))
+        case = "write-oblivious:batch_pages=16,write_interval_ms=100,batches_per_interval=4,write_buffer_bytes=1MiB"
+        trace = TraceTests().trace((k / 10 for k in range(11)), beat)
+
+        def measure(begin, end, pages, other=0):
+            traffic = [(0, 0), (0, (pages + other) * PAGE)] * 3
+            clock = [begin, end] + [begin, begin + 0.0001, end, end] * 2
+            with mock.patch.object(observation, "calls", return_value=trace), \
+                    mock.patch.object(observation, "disk_traffic", side_effect=traffic), \
+                    mock.patch.object(observation.os, "sync"), \
+                    mock.patch.object(observation.time, "sleep"), \
+                    mock.patch.object(observation.time, "time", side_effect=clock), \
+                    mock.patch("builtins.open", mock.mock_open()):
+                args = self.arguments("trace", "--seconds", str(end - begin))
+                return observation.observe_trace(args, case, 0)
+
+        self.assertTrue(measure(0.35, 0.45, 134)["one_shape"])
+        with self.subTest("the first beat started earlier"):
+            seen = measure(0.3008, 0.45, 101 + 134)
+            self.assertEqual(seen["idle"]["beats"], 1)
+            self.assertEqual(seen["idle"]["bytes_a_beat"]["written"], 134 * PAGE)
+        with self.subTest("the last beat finishes later"), self.assertRaisesRegex(ValueError, "other programs"):
+            measure(0.35, 0.4008, 33, other=80)
+        with self.subTest("the write at the end belongs to the next window"), \
+                self.assertRaisesRegex(ValueError, "other programs"):
+            measure(0.35, 0.401, 33, other=25)
+
     def test_a_disk_that_others_write_to_is_refused(self):
         """Its beats write 1.4 MiB/s; another 1.4 is no noise."""
         seen = self.trace_of(lambda _: TraceTests.BEAT, 1_600_000)
@@ -1009,6 +1061,18 @@ class MeasureTests(unittest.TestCase):
                                   "--requests", "1", case=case)
         self.assertEqual(len(seen["changed_by"]), 6)
         self.assertEqual([round(s) for s in slept], [50] * 6)
+
+    def test_review_unchanged_copies_are_reported_without_dividing_by_zero(self):
+        seen, _ = self.copies(lambda _: {"container": bytes(PAGE)}, "--requests", "1", case="fixed")
+        self.assertEqual([c["pages"] for c in seen["changed_by"]], [0] * 6)
+        for change in seen["changed_by"]:
+            self.assertNotIn("changed_the_last_time_too", change)
+
+        contents = iter([0, 0, 1, 2, 2, 2, 2])
+        seen, _ = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                              "--requests", "1", case="fixed")
+        self.assertEqual(seen["changed_by"][2]["changed_the_last_time_too"], 0)
+        self.assertNotIn("changed_the_last_time_too", seen["changed_by"][3])
 
     def test_copies_are_compared_with_the_one_before(self):
         contents = iter(range(100))
