@@ -34,6 +34,13 @@ class SettingsTests(unittest.TestCase):
                 "write_interval_ms": 100, "write_buffer_bytes": "1MiB"}}})
         self.assertEqual(observation.settings("sealed"), "")
 
+    def test_spaces_around_each_separator_do_not_change_the_case(self):
+        spaced = " oblivious : batch_pages = 16 , write_interval_ms = 100 , batches_per_interval = 1 "
+        compact = "oblivious:batch_pages=16,write_interval_ms=100,batches_per_interval=1"
+        self.assertEqual(observation.settings(spaced), observation.settings(compact))
+        self.assertEqual(observation.unpaced(spaced), "oblivious:batch_pages=16")
+        self.assertEqual(observation.interval_ms(spaced), 100)
+
     def test_review_sealed_cannot_claim_container_settings(self):
         for option in ("batch_pages=16", "write_interval_ms=100"):
             with self.subTest(option), self.assertRaisesRegex(ValueError, "sealed"):

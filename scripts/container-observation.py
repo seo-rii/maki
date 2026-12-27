@@ -65,7 +65,12 @@ LOADS = (Load("random read", 4096, 1), Load("random read", 4096, 16),
 
 def parts(case):
     layout, _, settings = case.partition(":")
-    pairs = [s.split("=", 1) for s in settings.split(",") if s]
+    layout = layout.strip()
+    pairs = []
+    for setting in settings.split(","):
+        if setting.strip():
+            name, value = setting.split("=", 1)
+            pairs.append((name.strip(), value.strip()))
     if layout == "sealed" and pairs:
         raise ValueError(f"{case}: a sealed directory has no container settings")
     return layout, pairs
