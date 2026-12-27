@@ -275,7 +275,7 @@ impl Fs {
 
     /// Create `dir` and its missing parents.
     pub(crate) fn create_dir_all(&mut self, dir: &str) -> io::Result<()> {
-        path::validate(dir, true)?;
+        path::validate(dir, false)?;
         let mut prefix = String::new();
         for part in dir.split('/').filter(|part| !part.is_empty()) {
             if !prefix.is_empty() {
