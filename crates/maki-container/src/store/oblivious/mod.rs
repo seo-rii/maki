@@ -59,7 +59,9 @@ use crate::root::{self, Root};
 
 pub(crate) use self::forest::Forest;
 use self::step::{version, Descriptor, Entry, Origin, Taken};
-use super::{read_spare, undamaged, AttachProgress, Failed, Pages, Sink, Steps, Store};
+use super::{
+    read_spare, undamaged, AttachProgress, Failed, Pages, ReadFailure, Sink, Steps, Store,
+};
 
 static NOTHING: Data = Data::zeroed();
 
@@ -159,7 +161,7 @@ struct Queue {
     tickets: u64,
     /// Pages to be read, each with its ticket.
     wanted: VecDeque<(u64, u64)>,
-    answers: HashMap<u64, io::Result<Arc<Data>>>,
+    answers: HashMap<u64, Result<Arc<Data>, ReadFailure>>,
     /// The recovery worker owns this callback until the volume is ready.
     progress: Option<Weak<AttachProgress<'static>>>,
 }
@@ -1016,8 +1018,8 @@ impl Oblivious {
         mut queue: MutexGuard<'_, Queue>,
         wanted: &[Option<u64>],
         sink: &mut Sink<'_>,
-    ) -> io::Result<()> {
-        let ended = || io::Error::other("the container is read no more");
+    ) -> Result<(), ReadFailure> {
+        let ended = || ReadFailure::Step(io::Error::other("the container is read no more"));
         if queue.ended && wanted.iter().any(Option::is_some) {
             return Err(ended());
         }
@@ -1041,6 +1043,9 @@ impl Oblivious {
             match answer {
                 Ok(data) if result.is_ok() => sink(at, &data.0),
                 Ok(_) => {}
+                // Drain every ticket. Even if an earlier page failed,
+                // a missed step must reach the caller on its own terms.
+                Err(error @ ReadFailure::Step(_)) => result = Err(error),
                 Err(error) => result = result.and(Err(error)),
             }
             // Even a single read can outlast the startup timeout. Report
@@ -1071,7 +1076,11 @@ impl Oblivious {
                 Ok(()) => answer.expect("one page was wanted"),
                 Err(error) => Err(error),
             };
-            self.desk.queue.lock().answers.insert(ticket, answer);
+            self.desk
+                .queue
+                .lock()
+                .answers
+                .insert(ticket, answer.map_err(ReadFailure::Page));
             self.desk.answered.notify_all();
         }
     }
@@ -1081,7 +1090,9 @@ impl Oblivious {
     fn refuse(&self, error: &io::Error) {
         let mut queue = self.desk.queue.lock();
         while let Some((ticket, _)) = queue.wanted.pop_front() {
-            queue.answers.insert(ticket, Err(copy_of(error)));
+            queue
+                .answers
+                .insert(ticket, Err(ReadFailure::Step(copy_of(error))));
         }
         drop(queue);
         self.desk.answered.notify_all();
@@ -1279,8 +1290,19 @@ enum Found {
 
 impl Store for Oblivious {
     fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()> {
+        self.read_for_file(wanted, sink)
+            .map_err(|failure| match failure {
+                ReadFailure::Page(error) | ReadFailure::Step(error) => error,
+            })
+    }
+
+    fn read_for_file(
+        &self,
+        wanted: &[Option<u64>],
+        sink: &mut Sink<'_>,
+    ) -> Result<(), ReadFailure> {
         if !self.writable {
-            return self.look(wanted, sink);
+            return self.look(wanted, sink).map_err(ReadFailure::Page);
         }
         let queue = self.desk.queue.lock();
         if queue.paced {
@@ -1290,7 +1312,10 @@ impl Store for Oblivious {
         let mut state = self.state.lock();
         let mut done = 0;
         while done < wanted.len() {
-            let some = self.room(&mut state)?.min(wanted.len() - done);
+            let some = self
+                .room(&mut state)
+                .map_err(ReadFailure::Page)?
+                .min(wanted.len() - done);
             let mut result = Ok(());
             self.read_paths(
                 &mut state,
@@ -1303,8 +1328,9 @@ impl Store for Oblivious {
                         result = first.and(Err(error));
                     }
                 },
-            )?;
-            result?;
+            )
+            .map_err(ReadFailure::Page)?;
+            result.map_err(ReadFailure::Page)?;
             done += some;
         }
         Ok(())

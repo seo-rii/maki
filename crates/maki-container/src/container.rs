@@ -22,7 +22,7 @@ use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
 use crate::store::oblivious::Oblivious;
 use crate::store::rolling::Rolling;
-use crate::store::{AttachProgress, Failed, Pages, Steps, Store};
+use crate::store::{AttachProgress, Failed, Pages, ReadFailure, Steps, Store};
 
 pub use maki_backing::container::{CONTAINER, LOCK, STAGED};
 
@@ -559,14 +559,15 @@ impl Shared {
             };
             let mut data = Data::zeroed();
             let take = &mut |_, bytes: &[u8; DATA]| data.0.copy_from_slice(bytes);
-            let result = self.store.read(&[Some(place.page)], take);
-            let content = match result {
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let content = match self.store.read_for_file(&[Some(place.page)], take) {
+                Err(ReadFailure::Step(error)) => return Err(error),
+                Err(ReadFailure::Page(error)) if error.kind() == io::ErrorKind::InvalidData => {
                     tracing::error!(%error, "a part of a damaged container page is replaced");
                     let in_file = (len - page * DATA as u64).min(DATA as u64);
                     Ok(damaged(in_file as usize))
                 }
-                result => result.map(|()| data),
+                Err(ReadFailure::Page(error)) => Err(error),
+                Ok(()) => Ok(data),
             };
             read = Some((place, content));
         }
@@ -744,22 +745,27 @@ impl Shared {
             if let Some(ticket) = watch {
                 unchanged = state.fs.finish_read(ticket);
             }
-            if unchanged {
-                return result.map_err(|error| content_error(state.fs.name(id), error));
+            match result {
+                Err(ReadFailure::Step(error)) => return Err(error),
+                _ if !unchanged => continue,
+                Err(ReadFailure::Page(error)) => {
+                    return Err(content_error(state.fs.name(id), error))
+                }
+                Ok(()) => return Ok(()),
             }
         }
     }
 
     /// Fill in what `parts` have stored. All of them at once, those from
     /// memory included: how they are divided among calls would show.
-    fn read_stored(&self, parts: &[Part], buf: &mut [u8]) -> io::Result<()> {
+    fn read_stored(&self, parts: &[Part], buf: &mut [u8]) -> Result<(), ReadFailure> {
         if !parts.iter().any(|part| part.is_stored) {
             self.cover(parts.len());
             return Ok(());
         }
         let page = |part: &Part| Some(part.place.filter(|_| part.is_stored)?.page);
         let wanted: Vec<Option<u64>> = parts.iter().map(page).collect();
-        self.store.read(&wanted, &mut |at, bytes| {
+        self.store.read_for_file(&wanted, &mut |at, bytes| {
             let Part { range, start, .. } = &parts[at];
             buf[*start..*start + range.len()].copy_from_slice(&bytes[range.clone()]);
         })
