@@ -722,12 +722,7 @@ async fn review_attach_rechecks_the_journal_progress_bound() {
     config.backing.journal_max_bytes.0 = 8192;
     let expected = refusal(config.validate());
     assert!(expected.contains("backing.journal_max_bytes"), "{expected}");
-    match attach_from_config(&config).await {
-        Err(error) => assert_eq!(error.to_string(), expected),
-        Ok(engine) => {
-            let result = engine.write(0, &[1; 8192], true).await;
-            detach(engine).await;
-            panic!("attach succeeded despite {expected}. First 8 KiB write: {result:?}");
-        }
-    }
+    assert_eq!(refusal(attach_from_config(&config).await), expected);
+    assert_eq!(refusal(build_backing_to_read(&config)), expected);
+    assert_eq!(refusal(build_backing_to_inspect(&config)), expected);
 }
