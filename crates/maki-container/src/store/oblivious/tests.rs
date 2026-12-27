@@ -1743,6 +1743,34 @@ fn one_beat_serves_reads_that_follow_each_other() {
     assert_eq!(*received.lock(), PAGES);
 }
 
+#[test]
+fn a_failed_step_outweighs_an_earlier_page_error() {
+    let (disk, _) = Disk::used();
+    let store = disk.open(true).unwrap();
+    store.begin_pace();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| store.read(&[Some(5), Some(300)], &mut |_, _| unreachable!()));
+        loop {
+            let mut queue = store.desk.queue.lock();
+            if queue.wanted.len() == 2 {
+                let (ticket, _) = queue.wanted.pop_front().unwrap();
+                queue
+                    .answers
+                    .insert(ticket, Err(ReadFailure::Page(corrupt("old page"))));
+                break;
+            }
+            drop(queue);
+            std::thread::yield_now();
+        }
+        store.refuse(&io::Error::from_raw_os_error(28));
+        let error = reader.join().unwrap().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(28));
+    });
+    let queue = store.desk.queue.lock();
+    assert!(queue.answers.is_empty());
+    assert!(queue.wanted.is_empty());
+}
+
 /// A disk that takes no more steps answers reads with its error, and a
 /// container that ends its beats answers all of them.
 #[test]

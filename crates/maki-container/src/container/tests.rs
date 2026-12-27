@@ -73,12 +73,17 @@ impl Store for Nowhere {
 /// A store that calls back in the middle of a read.
 struct Between {
     store: Box<dyn Store>,
+    in_turn: bool,
     /// How many pages each read had, from the interrupted one on.
     reads: Mutex<Vec<usize>>,
     call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Store for Arc<Between> {
+    fn reads_in_turn(&self) -> bool {
+        self.in_turn
+    }
+
     fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()> {
         self.store.read(wanted, sink)?;
         let call = self.call.lock().take();
@@ -118,10 +123,15 @@ fn container<S: Store + 'static>(wrap: impl FnOnce(Box<dyn Store>) -> S) -> Cont
 }
 
 fn between() -> (ContainerBacking, Arc<Between>) {
+    between_with_pace(false)
+}
+
+fn between_with_pace(in_turn: bool) -> (ContainerBacking, Arc<Between>) {
     let mut between = None;
     let container = container(|store| {
         let store = Arc::new(Between {
             store,
+            in_turn,
             reads: Mutex::default(),
             call: Mutex::default(),
         });
@@ -445,4 +455,73 @@ fn review_a_partial_write_rechecks_the_writer_after_reading() {
     assert!(state.ended);
     assert!(state.dirty.is_empty());
     assert_eq!(state.fs.revision(), state.durable);
+}
+
+#[test]
+fn review_a_long_read_restarts_after_an_earlier_page_changes() {
+    let (container, between) = between();
+    let file = container.open("file", false).unwrap();
+    let writer = container.open("file", false).unwrap();
+    let boundary = (BATCH_PAGES - 1) * DATA;
+    file.write_at(0, &[1; DATA]).unwrap();
+    file.write_at(boundary as u64, &[1; DATA]).unwrap();
+    file.sync_data().unwrap();
+
+    // Start both writes after the first part has been accepted, while
+    // reading the second part. The file never holds (1, 7).
+    let next = between.clone();
+    *between.call.lock() = Some(Box::new(move || {
+        *next.call.lock() = Some(Box::new(move || {
+            writer.write_at(0, &[7; DATA]).unwrap();
+            writer.write_at(boundary as u64, &[7; DATA]).unwrap();
+        }));
+    }));
+    let mut bytes = vec![0; boundary + 1];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!((bytes[0], bytes[boundary]), (7, 7));
+    // Counting from the interrupted batch, both parts are read again.
+    assert_eq!(*between.reads.lock(), [1, BATCH_PAGES - 1, 1]);
+}
+
+#[test]
+fn a_paced_read_can_finish_while_earlier_batches_keep_changing() {
+    let (container, between) = between_with_pace(true);
+    let file = container.open("file", false).unwrap();
+    let writer = file.clone();
+    let boundary = (BATCH_PAGES - 1) * DATA;
+    file.write_at(boundary as u64, &[1; DATA]).unwrap();
+    file.sync_data().unwrap();
+
+    // Change the first page while the last batch is waiting. Restarting
+    // from the beginning would let a busy writer postpone the read forever.
+    let next = between.clone();
+    *between.call.lock() = Some(Box::new(move || {
+        *next.call.lock() = Some(Box::new(move || {
+            writer.write_at(0, &[7; DATA]).unwrap();
+        }));
+    }));
+    let mut bytes = vec![0; boundary + 1];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes[boundary], 1);
+    assert_eq!(*between.reads.lock(), [1]);
+}
+
+#[test]
+fn a_long_read_counts_only_changes_in_its_range() {
+    let (container, between) = between();
+    let file = container.open("file", false).unwrap();
+    let at = |page| (page * DATA) as u64;
+    let mut bytes = vec![0; (BATCH_PAGES - 1) * DATA + 1];
+    file.set_len(at(BATCH_PAGES + 2)).unwrap();
+    file.write_at(0, &[1; 2 * DATA]).unwrap();
+    file.sync_data().unwrap();
+    for (page, retries) in [(0, false), (1, true), (1, false)] {
+        let writer = file.clone();
+        *between.call.lock() = Some(Box::new(move || {
+            writer.punch_hole(at(page), DATA as u64).unwrap();
+        }));
+        file.read_at(at(1), &mut bytes).unwrap();
+        assert_eq!(between.reads.lock().len(), if retries { 4 } else { 2 });
+        assert_eq!(bytes[0], u8::from(page == 0));
+    }
 }

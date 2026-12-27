@@ -26,12 +26,29 @@ pub(crate) type Pages = BTreeMap<u64, Arc<Data>>;
 /// that were wanted.
 pub(crate) type Sink<'a> = dyn FnMut(usize, &[u8; DATA]) + 'a;
 
+/// A concurrent write can make a page obsolete. It cannot undo a
+/// failed step that a caller was waiting for.
+#[derive(Debug)]
+pub(crate) enum ReadFailure {
+    Page(io::Error),
+    Step(io::Error),
+}
+
 pub(crate) trait Store: Send + Sync {
     /// The committed content of `wanted` logical pages. `None` stands for a
     /// page whose content the caller has: a layout that hides reads uses the
     /// disk as for any other. A page that a commit replaces meanwhile may
     /// fail; the caller holds the content of such a page.
     fn read(&self, wanted: &[Option<u64>], sink: &mut Sink<'_>) -> io::Result<()>;
+
+    /// Keep the cause of a failure when a file read may be retried.
+    fn read_for_file(
+        &self,
+        wanted: &[Option<u64>],
+        sink: &mut Sink<'_>,
+    ) -> Result<(), ReadFailure> {
+        self.read(wanted, sink).map_err(ReadFailure::Page)
+    }
 
     /// Replace `pages` atomically and durably. After an error the container
     /// holds either its old state or the new one, and the caller must

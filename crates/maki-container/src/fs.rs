@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
+use std::ops::Range;
 
 use maki_backing::path;
 
@@ -87,6 +88,10 @@ pub(crate) struct Fs {
     /// starts again tells nobody which pages are close to each other.
     page_versions: Vec<u64>,
     hasher: RandomState,
+    /// Multi-batch reads whose pages have not changed. One entry per
+    /// outstanding request, irrespective of the length of the file.
+    long_reads: BTreeMap<u64, (u32, Range<u64>)>,
+    next_read: u64,
     /// Advances with each change to a table or a data page, even if
     /// the page was already waiting for the next commit.
     revision: u64,
@@ -141,6 +146,8 @@ impl Fs {
             hint: 0,
             page_versions: vec![0; PAGE_VERSIONS],
             hasher: RandomState::new(),
+            long_reads: BTreeMap::new(),
+            next_read: 0,
             // The first commit writes every table page: places that were
             // never written hold random bytes.
             revision: 1,
@@ -458,9 +465,34 @@ impl Fs {
         Ok(())
     }
 
+    /// A long read cannot keep every page's place until its last batch.
+    pub(crate) fn begin_read(&mut self, id: u32, pages: Range<u64>) -> u64 {
+        let ticket = self.next_read;
+        self.next_read += 1;
+        self.long_reads.insert(ticket, (id, pages));
+        ticket
+    }
+
+    /// Whether the whole range was unchanged through the last batch.
+    pub(crate) fn finish_read(&mut self, ticket: u64) -> bool {
+        self.long_reads.remove(&ticket).is_some()
+    }
+
+    /// A write counts even in a hole. For a discard, only the pages
+    /// that held data count, including those in a partly freed chunk.
+    fn invalidate_reads(&mut self, id: u32, base: u64, mut mask: u64) {
+        while mask != 0 && !self.long_reads.is_empty() {
+            let page = base + u64::from(mask.trailing_zeros());
+            self.long_reads
+                .retain(|_, (file, pages)| *file != id || !pages.contains(&page));
+            mask &= mask - 1;
+        }
+    }
+
     /// Record that page `page` of the file, whose chunk is reserved, now
     /// holds data, and that the file reaches at least `end`.
     pub(crate) fn written(&mut self, id: u32, page: u64, end: u64) {
+        self.invalidate_reads(id, page, 1);
         let index = (page / CHUNK_PAGES) as u32;
         let chunk = self.inode(id).chunks[&index];
         let bit = 1 << (page % CHUNK_PAGES);
@@ -523,6 +555,7 @@ impl Fs {
             let mask = (u64::MAX >> (CHUNK_PAGES - (last - first))) << first;
             let present = self.chunks[chunk as usize].present;
             if present & mask != 0 {
+                self.invalidate_reads(id, base, present & mask);
                 freed(self.logical(chunk, 0), present & mask);
             }
             if mask == u64::MAX {

@@ -22,13 +22,15 @@ use crate::root::{self, Root};
 use crate::store::fixed::Fixed;
 use crate::store::oblivious::Oblivious;
 use crate::store::rolling::Rolling;
-use crate::store::{AttachProgress, Failed, Pages, Steps, Store};
+use crate::store::{AttachProgress, Failed, Pages, ReadFailure, Steps, Store};
 
 pub use maki_backing::container::{CONTAINER, LOCK, STAGED};
 
 /// How often a read that meets concurrent writes starts over before it
 /// keeps writers out.
 const READ_ATTEMPTS: usize = 3;
+/// Leave room for the extra page of an unaligned read.
+const READ_BATCH_BYTES: usize = (BATCH_PAGES - 1) * DATA;
 
 /// Why a container was not created.
 #[derive(Debug)]
@@ -176,6 +178,29 @@ impl State {
     /// The content of a present page that is not on disk yet.
     fn waiting(&self, page: u64) -> Option<&Arc<Data>> {
         self.dirty.get(&page).or_else(|| self.committing.get(&page))
+    }
+
+    fn read_parts(&self, id: u32, offset: u64, buf: &mut [u8]) -> Vec<Part> {
+        // Everything that is not on disk is copied under the lock.
+        let mut parts: Vec<Part> = Vec::new();
+        for (page, range, start) in pieces(offset, buf.len()) {
+            let part = &mut buf[start..start + range.len()];
+            let place = self.fs.place(id, page).filter(|place| place.present);
+            let mut is_stored = false;
+            match place.map(|place| self.waiting(place.page)) {
+                Some(Some(data)) => part.copy_from_slice(&data.0[range.clone()]),
+                Some(None) => is_stored = true,
+                None => part.fill(0),
+            }
+            parts.push(Part {
+                page,
+                range,
+                start,
+                place,
+                is_stored,
+            });
+        }
+        parts
     }
 
     /// Change the namespace, dropping the waiting content of every page the
@@ -536,14 +561,15 @@ impl Shared {
             };
             let mut data = Data::zeroed();
             let take = &mut |_, bytes: &[u8; DATA]| data.0.copy_from_slice(bytes);
-            let result = self.store.read(&[Some(place.page)], take);
-            let content = match result {
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let content = match self.store.read_for_file(&[Some(place.page)], take) {
+                Err(ReadFailure::Step(error)) => return Err(error),
+                Err(ReadFailure::Page(error)) if error.kind() == io::ErrorKind::InvalidData => {
                     tracing::error!(%error, "a part of a damaged container page is replaced");
                     let in_file = (len - page * DATA as u64).min(DATA as u64);
                     Ok(damaged(in_file as usize))
                 }
-                result => result.map(|()| data),
+                Err(ReadFailure::Page(error)) => Err(error),
+                Ok(()) => Ok(data),
             };
             read = Some((place, content));
         }
@@ -673,79 +699,87 @@ impl Shared {
         state.fs.reserve_range(id, offset, end)
     }
 
-    fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read(&self, id: u32, mut offset: u64, buf: &mut [u8]) -> io::Result<()> {
         offset.checked_add(buf.len() as u64).ok_or_else(too_large)?;
-        let mut offset = offset;
-        // A batch bounds the memory of one read.
-        for part in buf.chunks_mut((BATCH_PAGES - 1) * DATA) {
-            self.read_part(id, offset, part)?;
-            offset += part.len() as u64;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let in_turn = self.store.reads_in_turn();
+        // Only unpaced reads retry the entire request. A paced read can
+        // wait many beats for later batches, and cannot hold off writers
+        // that keep changing a batch it has already received.
+        let limit = if in_turn { READ_BATCH_BYTES } else { buf.len() };
+        for range in buf.chunks_mut(limit) {
+            self.read_range(id, offset, range, in_turn)?;
+            offset += range.len() as u64;
         }
         Ok(())
     }
 
-    fn read_part(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let in_turn = self.store.reads_in_turn();
+    fn read_range(&self, id: u32, offset: u64, buf: &mut [u8], in_turn: bool) -> io::Result<()> {
+        let end = offset + buf.len() as u64;
+        let mut state = self.state.lock();
         let mut attempt = 0;
         loop {
-            attempt += 1;
-            let state = self.state.lock();
-            if offset + buf.len() as u64 > state.fs.len(id) {
+            if end > state.fs.len(id) {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "read past the end of a container file",
                 ));
             }
-            // Everything that is not on disk is copied under the lock.
-            let mut parts: Vec<Part> = Vec::new();
-            for (page, range, start) in pieces(offset, buf.len()) {
-                let part = &mut buf[start..start + range.len()];
-                let place = state.fs.place(id, page).filter(|place| place.present);
-                let mut is_stored = false;
-                match place.map(|place| state.waiting(place.page)) {
-                    Some(Some(data)) => part.copy_from_slice(&data.0[range.clone()]),
-                    Some(None) => is_stored = true,
-                    None => part.fill(0),
+            // After repeated changes, keep writers out for one whole read.
+            // A reader waiting on the pacer must always release the lock.
+            let locked = attempt >= READ_ATTEMPTS && !in_turn;
+            attempt += 1;
+            let watch = (!locked && buf.len() > READ_BATCH_BYTES).then(|| {
+                state
+                    .fs
+                    .begin_read(id, page_of(offset).0..page_of(end - 1).0 + 1)
+            });
+            let mut unchanged = true;
+            let mut at = offset;
+            let result = buf.chunks_mut(READ_BATCH_BYTES).try_for_each(|batch| {
+                let parts = state.read_parts(id, at, batch);
+                at += batch.len() as u64;
+                let mut read = || self.read_stored(&parts, batch);
+                if locked {
+                    return read();
                 }
-                parts.push(Part {
-                    page,
-                    range,
-                    start,
-                    place,
-                    is_stored,
-                });
+                let result = MutexGuard::unlocked(&mut state, read);
+                if watch.is_none() {
+                    // A single batch still has every place, including those
+                    // of pages read from memory and those that were holes.
+                    unchanged = parts.iter().all(|part| {
+                        let place = state.fs.place(id, part.page);
+                        place.filter(|place| place.present) == part.place
+                    });
+                }
+                result
+            });
+            if let Some(ticket) = watch {
+                unchanged = state.fs.finish_read(ticket);
             }
-            if attempt > READ_ATTEMPTS && !in_turn {
-                // Writers that keep changing these pages wait for this one.
-                return self
-                    .read_stored(&parts, buf)
-                    .map_err(|error| content_error(state.fs.name(id), error));
-            }
-            drop(state);
-            let result = self.read_stored(&parts, buf);
-            let state = self.state.lock();
-            // Those from memory count as well. That only they changed, or how
-            // many others there are, is not to show by what is read again.
-            let as_before = |part: &Part| {
-                let place = state.fs.place(id, part.page);
-                place.filter(|place| place.present) == part.place
-            };
-            if parts.iter().all(as_before) {
-                return result.map_err(|error| content_error(state.fs.name(id), error));
+            match result {
+                Err(ReadFailure::Step(error)) => return Err(error),
+                _ if !unchanged => continue,
+                Err(ReadFailure::Page(error)) => {
+                    return Err(content_error(state.fs.name(id), error))
+                }
+                Ok(()) => return Ok(()),
             }
         }
     }
 
     /// Fill in what `parts` have stored. All of them at once, those from
     /// memory included: how they are divided among calls would show.
-    fn read_stored(&self, parts: &[Part], buf: &mut [u8]) -> io::Result<()> {
+    fn read_stored(&self, parts: &[Part], buf: &mut [u8]) -> Result<(), ReadFailure> {
         if !parts.iter().any(|part| part.is_stored) {
             self.cover(parts.len());
             return Ok(());
         }
         let page = |part: &Part| Some(part.place.filter(|_| part.is_stored)?.page);
         let wanted: Vec<Option<u64>> = parts.iter().map(page).collect();
-        self.store.read(&wanted, &mut |at, bytes| {
+        self.store.read_for_file(&wanted, &mut |at, bytes| {
             let Part { range, start, .. } = &parts[at];
             buf[*start..*start + range.len()].copy_from_slice(&bytes[range.clone()]);
         })

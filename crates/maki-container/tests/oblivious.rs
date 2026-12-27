@@ -849,3 +849,42 @@ fn review_resident_refusal_precedes_allocation() {
     let error = attach(&watched.disk, &cover).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
 }
+
+#[test]
+fn review_a_paced_read_keeps_the_step_error_when_its_pages_are_discarded() {
+    let watched = Watched::new(&filled());
+    let hand = Arc::new(Hand::default());
+    let container = attach(&watched.disk, &paced(&hand, 1, false)).unwrap();
+    let writer = container.open("a", false).unwrap();
+    let reports = Arc::new(AtomicU64::new(0));
+    let failures = Arc::new(AtomicU64::new(0));
+    let progress = reports.clone();
+    let count = failures.clone();
+    watched.watch(move |op| {
+        if matches!(op, Op::Write(..)) && progress.load(Ordering::SeqCst) > 0 {
+            count.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::from_raw_os_error(28));
+        }
+        Ok(())
+    });
+    // The reader has submitted the entire request. Discard its pages
+    // after one batch, and fail the steps needed for the rest.
+    let progress = reports.clone();
+    let reading: Arc<maki_container::AttachProgress<'static>> = Arc::new(move || {
+        if progress.fetch_add(1, Ordering::SeqCst) == 0 {
+            writer.punch_hole(0, CHUNK_BYTES).unwrap();
+        }
+    });
+    container.report_paced_reads(&reading);
+    let result = hand.during(|| read(&container, "a", 0, PAGES as usize));
+    watched.watch(|_| Ok(()));
+    let completed = reports.load(Ordering::SeqCst);
+    assert!((1..PAGES / BATCH).contains(&completed));
+    assert!(failures.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        result.as_ref().err().and_then(io::Error::raw_os_error),
+        Some(28),
+        "read after {completed} batches: {:?}",
+        result.map(|bytes| (bytes.len(), bytes.iter().all(|&byte| byte == 0)))
+    );
+}
