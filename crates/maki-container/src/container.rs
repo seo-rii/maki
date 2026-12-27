@@ -29,6 +29,8 @@ pub use maki_backing::container::{CONTAINER, LOCK, STAGED};
 /// How often a read that meets concurrent writes starts over before it
 /// keeps writers out.
 const READ_ATTEMPTS: usize = 3;
+/// Leave room for the extra page of an unaligned read.
+const READ_BATCH_BYTES: usize = (BATCH_PAGES - 1) * DATA;
 
 /// Why a container was not created.
 #[derive(Debug)]
@@ -697,13 +699,25 @@ impl Shared {
         state.fs.reserve_range(id, offset, end)
     }
 
-    fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        const BATCH: usize = (BATCH_PAGES - 1) * DATA;
-        let end = offset.checked_add(buf.len() as u64).ok_or_else(too_large)?;
+    fn read(&self, id: u32, mut offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        offset.checked_add(buf.len() as u64).ok_or_else(too_large)?;
         if buf.is_empty() {
             return Ok(());
         }
         let in_turn = self.store.reads_in_turn();
+        // Only unpaced reads retry the entire request. A paced read can
+        // wait many beats for later batches, and cannot hold off writers
+        // that keep changing a batch it has already received.
+        let limit = if in_turn { READ_BATCH_BYTES } else { buf.len() };
+        for range in buf.chunks_mut(limit) {
+            self.read_range(id, offset, range, in_turn)?;
+            offset += range.len() as u64;
+        }
+        Ok(())
+    }
+
+    fn read_range(&self, id: u32, offset: u64, buf: &mut [u8], in_turn: bool) -> io::Result<()> {
+        let end = offset + buf.len() as u64;
         let mut state = self.state.lock();
         let mut attempt = 0;
         loop {
@@ -717,14 +731,14 @@ impl Shared {
             // A reader waiting on the pacer must always release the lock.
             let locked = attempt >= READ_ATTEMPTS && !in_turn;
             attempt += 1;
-            let watch = (!locked && buf.len() > BATCH).then(|| {
+            let watch = (!locked && buf.len() > READ_BATCH_BYTES).then(|| {
                 state
                     .fs
                     .begin_read(id, page_of(offset).0..page_of(end - 1).0 + 1)
             });
             let mut unchanged = true;
             let mut at = offset;
-            let result = buf.chunks_mut(BATCH).try_for_each(|batch| {
+            let result = buf.chunks_mut(READ_BATCH_BYTES).try_for_each(|batch| {
                 let parts = state.read_parts(id, at, batch);
                 at += batch.len() as u64;
                 let mut read = || self.read_stored(&parts, batch);
