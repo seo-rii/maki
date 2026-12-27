@@ -262,6 +262,15 @@ class TraceTests(unittest.TestCase):
                 trace = self.trace(t / 1000 for t in starts)
                 self.assertEqual(observation.describe(trace, 100, begin, end)["missed"], missed)
 
+    def test_review_a_delayed_start_does_not_hide_the_next_missed_beat(self):
+        # The first three beats are on time. The 300 ms beat starts 60 ms
+        # late, the 400 ms beat is missing, and 500 ms is on schedule.
+        for late in (0, 60):
+            starts = [0, 100, 200, 300 + late, 500, 600, 700, 800, 900, 1000]
+            trace = self.trace(t / 1000 for t in starts)
+            with self.subTest(late=late):
+                self.assertEqual(observation.describe(trace, 100, 0.37, 0.75)["missed"], 1)
+
     def test_only_gaps_inside_the_brackets_contribute_to_misses(self):
         # Two successive late starts after the window, then a gap outside.
         # Neither the delay nor the gap is a missed beat in the window.
