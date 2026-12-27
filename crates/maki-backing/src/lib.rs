@@ -155,6 +155,15 @@ pub trait BackingFile: Send + Sync {
 
     fn set_len(&self, len: u64) -> io::Result<()>;
 
+    /// Replace the complete file, reasserting its length even on a retry.
+    /// A backing that stores one framed record can prepare its replacement
+    /// before changing the old file. The caller still orders and syncs the
+    /// copies, since a failed replacement may have written only a prefix.
+    fn replace_contents(&self, data: &[u8]) -> io::Result<()> {
+        self.set_len(data.len() as u64)?;
+        self.write_at(0, data)
+    }
+
     /// Reserve physical storage for a byte range before the caller publishes
     /// work that will later depend on writing it. Real Linux files override
     /// this with `posix_fallocate`. A successful return allocates every hole

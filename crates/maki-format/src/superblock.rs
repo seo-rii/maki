@@ -510,8 +510,7 @@ pub fn persist_volume_superblock(
     for side in [selected, 1 - selected] {
         if let Ok((_, bytes)) = &copies[side] {
             let file = backing.open(SUPERBLOCK_PATHS[side], false)?;
-            file.set_len(bytes.len() as u64)?;
-            file.write_at(0, bytes)?;
+            file.replace_contents(bytes)?;
             file.sync_data()?;
             backing.sync_dir(maki_backing::path::parent(SUPERBLOCK_PATHS[side]))?;
         }

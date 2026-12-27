@@ -49,64 +49,82 @@ fn expect_record(view: &dyn Backing, name: &str, want: &[u8]) {
 }
 
 #[test]
-fn review_a_successful_metadata_rename_preserves_the_record() {
+fn review_a_metadata_rename_must_keep_its_record_path() {
     let disk = populated();
     let view = open_records(&disk);
     expect_record(&view, A, RECORD);
-    let name = match view.rename(A, B) {
-        Ok(()) => B,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) =>
-        {
-            A
-        }
-        Err(e) => panic!("rename failed: {e}"),
-    };
+    view.rename(A, A).unwrap();
+    assert_eq!(
+        view.rename(A, B).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
     view.sync_dir(CHECKPOINT_DIR).unwrap();
     drop(view);
 
     let reopened = open_records(&disk);
-    assert_eq!(reopened.exists(A).unwrap(), name == A);
-    assert_eq!(reopened.exists(B).unwrap(), name == B);
-    expect_record(&reopened, name, RECORD);
+    assert!(!reopened.exists(B).unwrap());
+    expect_record(&reopened, A, RECORD);
 }
 
 #[test]
 fn review_a_hole_beyond_eof_leaves_a_record_intact() {
     let disk = populated();
     let view = open_records(&disk);
-    expect_record(&view, A, RECORD);
     let file = view.open(A, false).unwrap();
-    if let Err(e) = file.punch_hole(file.len().unwrap(), 4096) {
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-    }
+    file.punch_hole(file.len().unwrap(), 4096).unwrap();
+    file.punch_hole(1, 0).unwrap();
+    assert_eq!(
+        file.punch_hole(1, 1).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
     file.sync_all().unwrap();
     drop((file, view));
     expect_record(&open_records(&disk), A, RECORD);
 }
 
 #[test]
-fn review_a_shorter_record_must_still_read_after_sync() {
+fn review_only_a_whole_replacement_can_resize_a_live_record() {
     let disk = populated();
     let view = open_records(&disk);
-    expect_record(&view, A, RECORD);
     let file = view.open(A, false).unwrap();
-    let want = match file.set_len(8) {
-        Ok(()) => &RECORD[..8],
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) =>
-        {
-            RECORD
-        }
-        Err(e) => panic!("set_len failed: {e}"),
-    };
+    for n in [8, 4096] {
+        assert_eq!(
+            file.set_len(n).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
     file.sync_all().unwrap();
     drop((file, view));
-    expect_record(&open_records(&disk), A, want);
+    expect_record(&open_records(&disk), A, RECORD);
+
+    // Catalogs can change length in both directions. Reassert each length
+    // even when retrying the same contents.
+    for bytes in [&RECORD[..8], RECORD] {
+        let view = open_records(&disk);
+        let file = view.open(A, false).unwrap();
+        file.replace_contents(bytes).unwrap();
+        file.replace_contents(bytes).unwrap();
+        file.sync_data().unwrap();
+        drop((file, view));
+        expect_record(&open_records(&disk), A, bytes);
+    }
+}
+
+#[test]
+fn review_shard_storage_still_supports_byte_ranges() {
+    use maki_format::layout;
+
+    let disk = populated();
+    let view = open_records(&disk);
+    view.create_dir_all(layout::DATA_DIR).unwrap();
+    let file = view.open(&layout::shard_data(1), true).unwrap();
+    file.allocate_range(4, 4).unwrap();
+    assert_eq!(file.len().unwrap(), 8);
+    file.write_at(2, &[1; 6]).unwrap();
+    file.set_len(6).unwrap();
+    file.punch_hole(3, 2).unwrap();
+    file.sync_all().unwrap();
+    let mut bytes = [0; 6];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0, 0, 1, 0, 0, 1]);
 }

@@ -484,8 +484,7 @@ impl AbStore {
             // Preserve the validated bytes without re-encoding them.
             // Its dirent may also be new if the caller's dirsync failed.
             let file = backing.open(preserved, false)?;
-            file.set_len(bytes.len() as u64)?;
-            file.write_at(0, bytes)?;
+            file.replace_contents(bytes)?;
             file.sync_data()?;
             backing.sync_dir(maki_backing::path::parent(preserved))?;
         }
@@ -519,8 +518,7 @@ impl AbStore {
                 Err(e) => return Err(FormatError::Io(e)),
             }
         };
-        file.set_len(bytes.len() as u64)?;
-        file.write_at(0, &bytes)?;
+        file.replace_contents(&bytes)?;
         // A failed sync here leaves the new record visible in the page cache
         // but unpersisted (F01). It is not emptied: the preserve step above
         // already made the copy this write is *not* replacing durable, so a

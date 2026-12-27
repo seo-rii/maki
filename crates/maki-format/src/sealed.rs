@@ -175,6 +175,14 @@ impl Backing for SealedBacking {
         self.inner.remove(path)
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        // A change of name cannot change the path stored with a record.
+        // The staged superblock already uses its final name in open().
+        if from != to && (from, to) != (layout::SUPERBLOCK_NEXT, layout::SUPERBLOCK_A) {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "sealed files cannot change their record path",
+            ));
+        }
         self.inner.rename(from, to)
     }
     fn create_dir_all(&self, path: &str) -> io::Result<()> {
@@ -241,9 +249,9 @@ impl File {
 
     // Only allocate for the size the bounded inner decoder asks for. An
     // invalid frame is a torn copy. Underlying I/O errors stay hard errors.
-    fn image(&self, logical: usize) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    fn image(&self, logical: usize, stored: u64) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
         let size = self.physical_len(logical as u64)?;
-        if self.inner.len()? != size || logical == 0 {
+        if stored != size || logical == 0 {
             return Ok(None);
         }
         let mut frame =
@@ -260,6 +268,26 @@ impl File {
         };
         self.check_identity(&clear)?;
         Ok(Some((frame, clear)))
+    }
+
+    fn frame(&self, data: &[u8], stored: u64) -> io::Result<Vec<u8>> {
+        self.check_identity(data)?;
+        // A/B preservation and recovery redirty a validated copy before
+        // syncing it. Re-randomizing that exact copy would let a torn
+        // rewrite destroy the only durable generation.
+        if let Some((frame, current)) = self.image(data.len(), stored)? {
+            if current == data {
+                return Ok(frame);
+            }
+        }
+        let mut frame = self.cipher.seal(&self.path, 0, data)?;
+        if frame.len() != data.len() + METADATA_OVERHEAD {
+            return Err(invalid("wrong metadata frame length"));
+        }
+        if !self.prefix().is_empty() {
+            frame.splice(..0, self.prefix().iter().copied());
+        }
+        Ok(frame)
     }
 
     fn check_identity(&self, data: &[u8]) -> io::Result<()> {
@@ -289,7 +317,7 @@ impl BackingFile for File {
         if offset != 0 {
             return Err(invalid("partial metadata read"));
         }
-        let (_, clear) = self.image(buf.len())?.ok_or_else(|| {
+        let (_, clear) = self.image(buf.len(), self.inner.len()?)?.ok_or_else(|| {
             io::Error::new(
                 ErrorKind::UnexpectedEof,
                 "incomplete or unauthenticated metadata copy",
@@ -306,23 +334,19 @@ impl BackingFile for File {
         if offset != 0 || data.is_empty() {
             return Err(invalid("partial metadata write"));
         }
-        self.check_identity(data)?;
-        // A/B preservation and recovery redirty a validated copy before
-        // syncing it. Re-randomizing that exact copy would let a torn
-        // rewrite destroy the only durable generation.
-        if let Some((frame, current)) = self.image(data.len())? {
-            if current == data {
-                return self.inner.write_at(0, &frame);
-            }
+        let stored = self.inner.len()?;
+        if self.physical_len(data.len() as u64)? < stored {
+            return Err(invalid("partial metadata write"));
         }
-        let mut frame = self.cipher.seal(&self.path, 0, data)?;
-        if frame.len() != data.len() + METADATA_OVERHEAD {
-            return Err(invalid("wrong metadata frame length"));
+        self.inner.write_at(0, &self.frame(data, stored)?)
+    }
+
+    fn replace_contents(&self, data: &[u8]) -> io::Result<()> {
+        if matches!(self.kind, Kind::Slots) || data.is_empty() {
+            return self.inner.replace_contents(data);
         }
-        if !self.prefix().is_empty() {
-            frame.splice(..0, self.prefix().iter().copied());
-        }
-        self.inner.write_at(0, &frame)
+        let frame = self.frame(data, self.inner.len()?)?;
+        self.inner.replace_contents(&frame)
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -333,13 +357,35 @@ impl BackingFile for File {
         Ok(len.saturating_sub((self.prefix().len() + METADATA_OVERHEAD) as u64))
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.inner.set_len(self.physical_len(len)?)
+        let physical = self.physical_len(len)?;
+        if !matches!(self.kind, Kind::Slots) && len != 0 {
+            let stored = self.inner.len()?;
+            if stored != 0 && stored != physical {
+                return Err(io::Error::new(
+                    ErrorKind::Unsupported,
+                    "replace the complete metadata record to change its length",
+                ));
+            }
+        }
+        self.inner.set_len(physical)
     }
     fn allocate_range(&self, offset: u64, len: u64) -> io::Result<()> {
         self.inner.allocate_range(offset, len)
     }
     fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.inner.punch_hole(offset, len)
+        if matches!(self.kind, Kind::Slots) || len == 0 {
+            return self.inner.punch_hole(offset, len);
+        }
+        offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "hole-punch overflow"))?;
+        if offset >= self.len()? {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot punch a hole in a sealed metadata record",
+        ))
     }
     fn sync_data(&self) -> io::Result<()> {
         self.inner.sync_data()

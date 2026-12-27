@@ -440,8 +440,7 @@ fn create_volume_with_envelope(
         envelope.set_generation(1);
         let first = AbRecord::encode(&envelope);
         let staged = backing.open(layout::SUPERBLOCK_NEXT, true)?;
-        staged.set_len(first.len() as u64)?;
-        staged.write_at(0, &first)?;
+        staged.replace_contents(&first)?;
         staged.sync_data()?;
         // Closed before it is renamed, as the other staged records are.
         drop(staged);
