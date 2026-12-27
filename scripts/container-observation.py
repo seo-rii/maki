@@ -765,9 +765,9 @@ def main():
             print(json.dumps(result), flush=True)
     for case, results in seen.items() if args.rounds > 1 else ():
         if args.what == "speed":
-            print(json.dumps({"median_of": args.rounds, **middle(results)}), flush=True)
+            print(json.dumps({"median_of": len(results), **middle(results)}), flush=True)
         elif args.what == "trace":
-            print(json.dumps({"case": case, "all_of": args.rounds,
+            print(json.dumps({"case": case, "all_of": len(results),
                               "one_shape": one_shape(results)}), flush=True)
 
 

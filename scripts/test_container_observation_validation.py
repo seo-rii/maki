@@ -436,18 +436,32 @@ class LoadTests(unittest.TestCase):
             observation.middle(rounds),
             {"case": "fixed", "attach_s": 2, "random read": {"per_second": 20}})
 
-    def printed(self, what, measure):
-        """By three rounds of two cases."""
+    def printed(self, what, measure, second="sealed", rounds=3):
+        """Results and summaries for two cases."""
         printed = []
         names = dict.fromkeys(("observe_copies", "observe_trace", "measure_speed"), measure)
-        argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", "sealed",
-                "--rounds", "3"]
+        argv = ["tool", what, "--work", "/w", "--case", "fixed", "--case", second,
+                "--rounds", str(rounds)]
         with mock.patch.multiple(observation, **names), \
                 mock.patch.object(sys, "argv", argv), \
                 mock.patch.object(observation.signal, "signal"), \
                 mock.patch("builtins.print", lambda text, **_: printed.append(json.loads(text))):
             observation.main()
         return printed
+
+    def test_review_round_summary_counts_repeated_cases(self):
+        samples = iter([1, 2, 100, 101])
+
+        def speed(_, case, turn):
+            return {"case": case, "seconds": next(samples)}
+
+        def trace(_, case, turn):
+            return {kind: {"shapes": {str(turn): 1}} for kind in observation.KINDS}
+
+        self.assertEqual(self.printed("speed", speed, second="fixed", rounds=2)[-1],
+                         {"case": "fixed", "seconds": 51, "median_of": 4})
+        self.assertEqual(self.printed("trace", trace, second="fixed", rounds=2)[-1],
+                         {"case": "fixed", "one_shape": False, "all_of": 4})
 
     def test_only_speed_has_medians(self):
         """The median of what an observer saw hides what they saw once."""
