@@ -278,6 +278,26 @@ class TraceTests(unittest.TestCase):
             with self.subTest(late=late):
                 self.assertEqual(observation.describe(trace, 100, 0.37, 0.75)["missed"], 1)
 
+    def test_skips_outside_late_bounding_beats_are_excluded(self):
+        # 200 and 900 ms are missing outside the brackets. Both bounding
+        # beats (300 and 800 ms) are delayed with no immediate catch-up.
+        epoch = 1700000000.0123
+        for before, after in ((60, 0), (0, 60), (60, 80)):
+            starts = [0, 100, 300 + before, 500, 600, 700, 800 + after, 1000, 1100]
+            trace = self.trace(epoch + t / 1000 for t in starts)
+            with self.subTest(before=before, after=after):
+                seen = observation.describe(trace, 100, epoch + 0.37, epoch + 0.75)
+                self.assertEqual(seen["missed"], 1)
+
+    def test_timing_jitter_across_a_skip_does_not_move_the_brackets(self):
+        for skipped, missed in ((200, 0), (400, 1)):
+            # The calls before the skip are half a millisecond later.
+            starts = [t + (0.5 if t < skipped else 0)
+                      for t in range(0, 1100, 100) if t != skipped]
+            trace = self.trace(t / 1000 for t in starts)
+            with self.subTest(skipped=skipped):
+                self.assertEqual(observation.describe(trace, 100, 0.37, 0.75)["missed"], missed)
+
     def test_only_gaps_inside_the_brackets_contribute_to_misses(self):
         # Two successive late starts after the window, then a gap outside.
         # Neither the delay nor the gap is a missed beat in the window.
