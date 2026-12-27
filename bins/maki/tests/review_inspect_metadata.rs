@@ -1,6 +1,5 @@
-//! `maki volume inspect` prints what the superblock stores, and labels the
-//! one value it takes from the configuration as configured: the superblock
-//! has no name, and inspect does not compare the configuration with it.
+//! `maki volume inspect` reports the stored identity and labels the name
+//! supplied by the configuration. Container capacity checks still apply.
 
 #[path = "support/volume_config.rs"]
 mod volume_config;
@@ -344,4 +343,47 @@ fn review_checks_report_a_larger_virtual_size_inside_a_container() {
         );
         assert!(!error.contains("journal_max_bytes"), "{error}");
     }
+}
+
+#[test]
+fn review_inspect_reports_a_size_that_exceeds_container_capacity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("volume.toml");
+    let name = path.to_str().unwrap();
+    let (_, raw) = container_config(directory.path(), "fixed", None);
+    volume_config::write(&path, &raw).unwrap();
+    let created = run(&["volume", "create", name]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    // A smaller configured size still fits. Inspect shows the stored size.
+    let resized = |size: &str| {
+        let changed = raw.replace(
+            "max_virtual_size = \"1MiB\"",
+            &format!("max_virtual_size = \"{size}\""),
+        );
+        volume_config::write(&path, changed).unwrap();
+        run(&["volume", "inspect", name])
+    };
+    let inspect = resized("512KiB");
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let printed = String::from_utf8(inspect.stdout).unwrap();
+    assert_eq!(field(&printed, "virtual size"), "1048576");
+
+    // Opening the container enforces its capacity even for inspection.
+    let inspect = resized("64MiB");
+    let error = String::from_utf8_lossy(&inspect.stderr);
+    assert_eq!(inspect.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains(
+            "volume.max_virtual_size is 67108864 in the configuration, the volume has 1048576"
+        ),
+        "{error}"
+    );
 }

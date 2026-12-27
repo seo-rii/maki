@@ -181,10 +181,9 @@ remain supported by `volume create`. On Linux, a root the user running them may 
 as one on a read-only mount, is opened read-only, and what the check then
 reports means less ([checking a backing that cannot be written](#checking-a-backing-that-cannot-be-written)).
 
-The first line of the inspect output, `configured name`, is the
-configuration's volume name: the volume stores none, and inspect does not
-compare the configuration with the volume. The other lines come from the
-volume: `uuid`, `provider`, `compatibility`, `key identity` (the key name the
+The first line of the inspect output, `configured name`, comes from the
+configuration because the volume stores no name. The volume supplies
+`uuid`, `provider`, `compatibility`, `key identity` (the key name the
 volume was created with, quoted, or `none` for a volume a remote provider
 created), `crypto format`, `created` (UTC, then the stored Unix seconds), the
 geometry, `generation` and `metadata envelope`.
@@ -315,9 +314,17 @@ which can leave an unanswered call no time to fail over
 It also reports HTTP mapping keys that an operation never reads, such as an
 `item_index_path` on a raw response whose unit echo is then not checked.
 `maki-check <root>` reads no configuration and compares none. `maki volume
-inspect` reports what the volume stores and does not compare the geometry or crypto identity with the
-configuration; like the check, it stops on a protected backing whose
-`backing.rollback_protection.capacity` differs.
+inspect` reports the stored geometry and crypto identity without running
+the full configuration comparison. Opening the backing still checks its
+capacity. A protected backing requires the configured
+`backing.rollback_protection.capacity` to match.
+
+For a container, the configured volume and journal must fit in the stored
+space and file slots, even for inspection. If they fit, a different
+`volume.max_virtual_size` still leaves inspect showing the stored size.
+If they exceed capacity, inspect stops. When it can read the superblock
+and the geometry differs, it reports the configuration mismatch, including
+the configured and stored values.
 
 `--deep` takes the volume lock and refuses to run while a daemon is attached.
 On a backing root it can write it recreates a missing `volume.lock` (a restore
