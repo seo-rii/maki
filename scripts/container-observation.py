@@ -442,10 +442,12 @@ def observe_copies(args, case, _turn):
                     "stretches": sorted(longest),
                     "attach_s": times["attach_s"], "worked_s": round(worked, 1),
                     "detach_s": times["detach_s"]}
-            if work in earlier:
-                again = earlier[work] & set(changed)
+            # The overlap fraction needs at least one changed page in this copy.
+            pages = set(changed)
+            if pages and work in earlier:
+                again = earlier[work] & pages
                 seen["changed_the_last_time_too"] = round(len(again) / len(changed), 3)
-            earlier[work], before = set(changed), after
+            earlier[work], before = pages, after
             result["changed_by"].append(seen)
     return result
 

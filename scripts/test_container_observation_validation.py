@@ -1062,6 +1062,18 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(len(seen["changed_by"]), 6)
         self.assertEqual([round(s) for s in slept], [50] * 6)
 
+    def test_review_unchanged_copies_are_reported_without_dividing_by_zero(self):
+        seen, _ = self.copies(lambda _: {"container": bytes(PAGE)}, "--requests", "1", case="fixed")
+        self.assertEqual([c["pages"] for c in seen["changed_by"]], [0] * 6)
+        for change in seen["changed_by"]:
+            self.assertNotIn("changed_the_last_time_too", change)
+
+        contents = iter([0, 0, 1, 2, 2, 2, 2])
+        seen, _ = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                              "--requests", "1", case="fixed")
+        self.assertEqual(seen["changed_by"][2]["changed_the_last_time_too"], 0)
+        self.assertNotIn("changed_the_last_time_too", seen["changed_by"][3])
+
     def test_copies_are_compared_with_the_one_before(self):
         contents = iter(range(100))
 
