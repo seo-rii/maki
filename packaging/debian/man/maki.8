@@ -66,7 +66,14 @@ before this command. For a
 .B \-\-backing-root
 outside that tree the command prints a drop-in replacing the unit's write
 paths with both socket directories and the specified backing directory.
-Retain any other local write paths when installing the drop-in. A run that fails
+Retain any other local write paths when installing the drop-in. Choose a
+directory outside /tmp, /var/tmp, /home, /root and /run/user.
+.B ReadWritePaths
+alone cannot expose host files hidden by
+.B PrivateTmp
+or
+.BR ProtectHome .
+A run that fails
 after its first change removes nothing: it says what now exists and how to
 go on. For exports of at least 301 MiB, the next step is
 .B maki-attach provision

@@ -491,6 +491,8 @@ fn a_backing_root_the_packaged_unit_cannot_write_is_pointed_out() {
     assert!(!default.exists());
     for part in [
         "maki@demo.service",
+        "ReadWritePaths alone cannot expose",
+        "/tmp, /var/tmp, /home, /root or /run/user",
         default.to_str().unwrap(),
         "/etc/systemd/system/maki@demo.service.d/backing.conf",
         "systemctl daemon-reload",

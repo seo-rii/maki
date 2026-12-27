@@ -202,6 +202,10 @@ fn the_usage_lists_the_new_commands() {
         usage.contains("maki volume setup <name> --size <size>"),
         "{usage}"
     );
+    assert!(
+        usage.contains("--backing-root outside /tmp, /var/tmp, /home, /root and /run/user"),
+        "{usage}"
+    );
     assert!(usage.contains("maki key generate <key-file>"), "{usage}");
     assert!(
         usage.contains("maki-attach provision --volume <name>"),

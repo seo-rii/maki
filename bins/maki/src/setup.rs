@@ -476,7 +476,9 @@ impl Created {
         // ReadWritePaths entries accumulate. The packaged backing directory
         // may be absent here, so replace the list and keep both socket trees.
         Some(format!(
-            "maki@{volume}.service expects {}. Before starting it, put the following in \
+            "maki@{volume}.service expects {}. ReadWritePaths alone cannot expose the host's \
+             /tmp, /var/tmp, /home, /root or /run/user to this unit. For a visible backing \
+             directory, put the following in \
              /etc/systemd/system/maki@{volume}.service.d/backing.conf and run \
              `systemctl daemon-reload`. Retain any additional local write paths.\n\
              [Service]\n\

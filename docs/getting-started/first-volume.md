@@ -32,6 +32,10 @@ volume exports and is fixed at creation.
 | `--backing-root <dir>` | Absolute directory for the volume's files. The packaged `maki@<name>.service` can write to `/var/lib/maki/<name>` (the default) and its subdirectories. For a directory outside this tree, install the drop-in printed by setup before starting the service ([unit layout](../operations.md#volume-lifecycle)). |
 | `--discard` | Create the volume with discard support, as `maki volume create --discard` does. |
 
+Choose a directory the service can see. With `PrivateTmp=yes` it has its own
+`/tmp` and `/var/tmp`, and `ProtectHome=yes` hides `/home`, `/root`
+and `/run/user`. `ReadWritePaths` alone cannot expose host files there.
+
 For an external directory, the drop-in clears the packaged `ReadWritePaths`
 list so the default directory can be absent. It restores both runtime paths
 and adds the backing directory. Keep the quotes and doubled percent signs

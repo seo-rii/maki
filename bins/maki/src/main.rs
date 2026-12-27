@@ -30,6 +30,8 @@ const USAGE: &str = "usage:
     as root: a new local-key volume in one step (key, configuration, backing
     directory, create). For exports large enough for XFS and LVM, run
     `maki-attach provision --volume <name>`
+    keep --backing-root outside /tmp, /var/tmp, /home, /root and /run/user
+    so the packaged service can see it
   maki key generate <key-file> [--bytes 32|64]  create a local-provider key file; never replaces one
   maki volume create <config.toml> [--discard]  initialize a volume (opt-in v3 discard)
   maki volume inspect <config.toml>    print volume metadata
