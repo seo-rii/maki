@@ -525,3 +525,25 @@ fn a_long_read_counts_only_changes_in_its_range() {
         assert_eq!(bytes[0], u8::from(page == 0));
     }
 }
+
+#[test]
+fn review_a_creator_can_take_the_lock_after_inspection_misses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let reader = maki_backing::FileBacking::read_only(dir.path()).unwrap();
+    let writer = maki_backing::FileBacking::new(dir.path()).unwrap();
+    assert_eq!(
+        shared_lock(&reader, LOCK).err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let creator = writer.try_lock(LOCK).unwrap();
+    drop(writer.open(STAGED, true).unwrap());
+    let busy = read_after_lock_miss(&reader).err().unwrap();
+    assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(busy.to_string(), maki_backing::VOLUME_ALREADY_ATTACHED);
+
+    drop(creator);
+    let unfinished = read_after_lock_miss(&reader).err().unwrap();
+    assert_eq!(unfinished.kind(), io::ErrorKind::NotFound);
+    assert!(unfinished.to_string().contains("did not finish"));
+}
