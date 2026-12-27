@@ -65,7 +65,12 @@ LOADS = (Load("random read", 4096, 1), Load("random read", 4096, 16),
 
 def parts(case):
     layout, _, settings = case.partition(":")
-    pairs = [s.split("=", 1) for s in settings.split(",") if s]
+    layout = layout.strip()
+    pairs = []
+    for setting in settings.split(","):
+        if setting.strip():
+            name, value = setting.split("=", 1)
+            pairs.append((name.strip(), value.strip()))
     if layout == "sealed" and pairs:
         raise ValueError(f"{case}: a sealed directory has no container settings")
     return layout, pairs
@@ -540,10 +545,17 @@ def describe(trace, interval, began, end):
         # A skipped beat can only make later bounds looser.
         return min(beat[0][0] - i * interval / 1000 for i, beat in enumerate(beats))
 
-    # A late start can lengthen one gap and shorten the next, including
-    # just outside the window. Round once across the two bounding beats.
-    before, after = due(found[len(earlier) - 1:]), due(later)
-    expected = round((after - before) * 1e3 / interval)
+    # A delayed bounding beat may be followed by a skipped one, so the
+    # starts after it need never catch up. Use the same schedule for both
+    # bounds. Subtracting their positions excludes earlier skips.
+    first = due(found)
+
+    def position(beats):
+        # Starts can be a little earlier than the estimated schedule
+        # after a skip. Allow 1% of an interval for timing jitter.
+        return math.floor((due(beats) - first) * 1e3 / interval + 0.01)
+
+    expected = position(later) - position(found[len(earlier) - 1:])
     # Parallel reads can finish in a different order from their starts.
     lengths = [(max(call[0] + call[4] for call in beat) - beat[0][0]) * 1e3
                for beat in inside]

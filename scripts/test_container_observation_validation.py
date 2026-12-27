@@ -34,6 +34,13 @@ class SettingsTests(unittest.TestCase):
                 "write_interval_ms": 100, "write_buffer_bytes": "1MiB"}}})
         self.assertEqual(observation.settings("sealed"), "")
 
+    def test_spaces_around_each_separator_do_not_change_the_case(self):
+        spaced = " oblivious : batch_pages = 16 , write_interval_ms = 100 , batches_per_interval = 1 "
+        compact = "oblivious:batch_pages=16,write_interval_ms=100,batches_per_interval=1"
+        self.assertEqual(observation.settings(spaced), observation.settings(compact))
+        self.assertEqual(observation.unpaced(spaced), "oblivious:batch_pages=16")
+        self.assertEqual(observation.interval_ms(spaced), 100)
+
     def test_review_sealed_cannot_claim_container_settings(self):
         for option in ("batch_pages=16", "write_interval_ms=100"):
             with self.subTest(option), self.assertRaisesRegex(ValueError, "sealed"):
@@ -261,6 +268,35 @@ class TraceTests(unittest.TestCase):
             with self.subTest(starts=starts):
                 trace = self.trace(t / 1000 for t in starts)
                 self.assertEqual(observation.describe(trace, 100, begin, end)["missed"], missed)
+
+    def test_review_a_delayed_start_does_not_hide_the_next_missed_beat(self):
+        # The first three beats are on time. The 300 ms beat starts 60 ms
+        # late, the 400 ms beat is missing, and 500 ms is on schedule.
+        for late in (0, 60):
+            starts = [0, 100, 200, 300 + late, 500, 600, 700, 800, 900, 1000]
+            trace = self.trace(t / 1000 for t in starts)
+            with self.subTest(late=late):
+                self.assertEqual(observation.describe(trace, 100, 0.37, 0.75)["missed"], 1)
+
+    def test_skips_outside_late_bounding_beats_are_excluded(self):
+        # 200 and 900 ms are missing outside the brackets. Both bounding
+        # beats (300 and 800 ms) are delayed with no immediate catch-up.
+        epoch = 1700000000.0123
+        for before, after in ((60, 0), (0, 60), (60, 80)):
+            starts = [0, 100, 300 + before, 500, 600, 700, 800 + after, 1000, 1100]
+            trace = self.trace(epoch + t / 1000 for t in starts)
+            with self.subTest(before=before, after=after):
+                seen = observation.describe(trace, 100, epoch + 0.37, epoch + 0.75)
+                self.assertEqual(seen["missed"], 1)
+
+    def test_timing_jitter_across_a_skip_does_not_move_the_brackets(self):
+        for skipped, missed in ((200, 0), (400, 1)):
+            # The calls before the skip are half a millisecond later.
+            starts = [t + (0.5 if t < skipped else 0)
+                      for t in range(0, 1100, 100) if t != skipped]
+            trace = self.trace(t / 1000 for t in starts)
+            with self.subTest(skipped=skipped):
+                self.assertEqual(observation.describe(trace, 100, 0.37, 0.75)["missed"], missed)
 
     def test_only_gaps_inside_the_brackets_contribute_to_misses(self):
         # Two successive late starts after the window, then a gap outside.
@@ -948,6 +984,22 @@ class MeasureTests(unittest.TestCase):
                 mock.patch.object(observation.time, "sleep", slept.append):
             seen = observation.observe_copies(self.arguments("copies", *more), case, 0)
         return seen, slept
+
+    def test_review_spaces_in_a_case_preserve_the_configured_pace(self):
+        case = "oblivious:batch_pages=16, write_interval_ms=100"
+        container = tomllib.loads(observation.settings(case))["backing"]["container"]
+        self.assertEqual(container["write_interval_ms"], 100)
+        with self.subTest("fill"):
+            self.assertEqual(observation.unpaced(case), "oblivious:batch_pages=16")
+        with self.subTest("copies"):
+            contents = itertools.count()
+            _, slept = self.copies(lambda _: {"container": bytes([next(contents)]) * PAGE},
+                                   "--requests", "1", case=case)
+            self.assertEqual([round(s) for s in slept], [50] * 6)
+        with self.subTest("one step"):
+            self.assertEqual(observation.interval_ms(case), 100)
+        with self.subTest("two steps"), self.assertRaises(ValueError):
+            observation.interval_ms("oblivious:write_interval_ms=100, batches_per_interval=2")
 
     def test_review_copies_can_use_two_steps_per_beat(self):
         case = ("oblivious:batch_pages=16,write_interval_ms=100,"
