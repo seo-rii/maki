@@ -22,8 +22,13 @@ use std::path::{Path, PathBuf};
 
 use maki_format::config::ContainerLayout;
 
+// The CLI needs only the size limit from the privileged helper.
+#[path = "../../../crates/maki-privileged/src/provision_limits.rs"]
+mod provision_limits;
+
 /// The daemon's account, which the package's sysusers entry creates.
 const DAEMON_USER: &str = "maki";
+pub(crate) const STATE: &str = "/var/lib/maki";
 
 /// The key lengths the local providers read: AES-256-GCM-SIV and
 /// AES-256-XTS.
@@ -73,7 +78,7 @@ impl Layout {
         Ok(Self {
             secrets: "/etc/maki/secrets".into(),
             volumes: "/etc/maki/volumes".into(),
-            state: "/var/lib/maki".into(),
+            state: STATE.into(),
             daemon: Some(daemon),
         })
     }
@@ -253,7 +258,16 @@ pub(crate) fn volume_configuration(
     container: Option<&str>,
 ) -> Result<String, String> {
     let key = Path::new("/etc/maki/secrets").join(format!("{volume}.token"));
-    configuration_with_key(volume, size, backing_root, &key, container)
+    let text = configuration_with_key(volume, size, backing_root, &key, container)?;
+    // Check the options without consulting the caller's filesystem. Setup
+    // still validates the live paths and the build's providers as root.
+    let config = maki_format::config::parse_config(&text).map_err(|e| e.to_string())?;
+    config.validate_document().map_err(|e| e.to_string())?;
+    config
+        .geometry()
+        .and_then(|geometry| geometry.check_creatable())
+        .map_err(|e| e.to_string())?;
+    Ok(text)
 }
 
 fn configuration_with_key(
@@ -417,24 +431,63 @@ pub(crate) struct Created {
 }
 
 impl Created {
+    pub(crate) fn next_step(&self) -> String {
+        let minimum = provision_limits::SMALLEST_EXPORT_BYTES;
+        if self.superblock.geometry.max_virtual_size < minimum {
+            return format!(
+                "This export is too small for maki-attach provision, which requires at least {} MiB.",
+                minimum >> 20
+            );
+        }
+        format!(
+            "As root, create the filesystem with maki-attach provision --volume {}",
+            self.volume
+        )
+    }
+
     /// What a volume outside the packaged unit's tree needs before the unit
     /// can serve it: `maki@<volume>.service` runs under
     /// `ProtectSystem=strict` with `ReadWritePaths=/var/lib/maki/%i`, so it
     /// could not open any other backing root for writing.
     pub(crate) fn warning(&self) -> Option<String> {
-        (self.backing_root != self.unit_root).then(|| {
-            format!(
-                "maki@{volume}.service may write only below {}: before `maki-attach provision`, \
-                 give it this backing root with a drop-in in \
-                 /etc/systemd/system/maki@{volume}.service.d/ that holds `[Service]` and \
-                 `ReadWritePaths={}`, then run `systemctl daemon-reload`. To keep a volume on \
-                 storage of its own without a drop-in, mount that storage at the default \
-                 backing root before setup instead",
-                self.unit_root.display(),
-                self.backing_root.display(),
-                volume = self.volume,
-            )
-        })
+        // The volume now exists. Resolve any symlinks and ".." before
+        // deciding whether the packaged path already covers it.
+        let backing = self.backing_root.canonicalize().ok();
+        if self.backing_root == self.unit_root
+            || backing.as_ref().is_some_and(|root| {
+                self.unit_root
+                    .canonicalize()
+                    .is_ok_and(|unit| root.starts_with(unit))
+            })
+        {
+            return None;
+        }
+        // A single systemd word, with literal '%' instead of specifiers.
+        // Fall back to the validated spelling if an ancestor resolved to
+        // a path we cannot print as a single UTF-8 line.
+        let path = backing
+            .as_deref()
+            .and_then(Path::to_str)
+            .filter(|s| !s.chars().any(char::is_control))
+            .unwrap_or_else(|| self.backing_root.to_str().expect("validated backing path"))
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
+        // ReadWritePaths entries accumulate. The packaged backing directory
+        // may be absent here, so replace the list and keep both socket trees.
+        Some(format!(
+            "maki@{volume}.service expects {}. ReadWritePaths alone cannot expose the host's \
+             /tmp, /var/tmp, /home, /root or /run/user to this unit. For a visible backing \
+             directory, put the following in \
+             /etc/systemd/system/maki@{volume}.service.d/backing.conf and run \
+             `systemctl daemon-reload`. Retain any additional local write paths.\n\
+             [Service]\n\
+             ReadWritePaths=\n\
+             ReadWritePaths=/run/maki/%i /run/maki-control/%i\n\
+             ReadWritePaths=\"{path}\"",
+            self.unit_root.display(),
+            volume = self.volume,
+        ))
     }
 }
 

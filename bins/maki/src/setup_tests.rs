@@ -488,16 +488,29 @@ fn a_backing_root_the_packaged_unit_cannot_write_is_pointed_out() {
     .unwrap();
     let warning = created.warning().expect("no warning");
     let default = host.layout.state.join("demo");
+    assert!(!default.exists());
     for part in [
         "maki@demo.service",
+        "ReadWritePaths alone cannot expose",
+        "/tmp, /var/tmp, /home, /root or /run/user",
         default.to_str().unwrap(),
-        &format!("ReadWritePaths={}", elsewhere.display()),
-        "/etc/systemd/system/maki@demo.service.d/",
-        "before `maki-attach provision`",
+        "/etc/systemd/system/maki@demo.service.d/backing.conf",
+        "systemctl daemon-reload",
     ] {
         assert!(warning.contains(part), "{part}: {warning}");
     }
-    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert_eq!(
+        warning.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "[Service]",
+            "ReadWritePaths=",
+            "ReadWritePaths=/run/maki/%i /run/maki-control/%i",
+            &format!(
+                "ReadWritePaths=\"{}\"",
+                elsewhere.canonicalize().unwrap().display()
+            ),
+        ],
+    );
 
     // Naming the default root is not another root.
     let host = self::host();
@@ -592,5 +605,67 @@ fn setup_encrypts_metadata_for_both_inner_formats() {
             stored.metadata_envelope.to_string(),
             if discard { "3" } else { "2" }
         );
+    }
+}
+
+#[test]
+fn review_setup_under_the_packaged_tree_does_not_need_a_second_write_path() {
+    let host = host();
+    let default = host.layout.state.join("demo");
+    std::fs::create_dir(&default).unwrap();
+    let nested = default.join("data");
+    let created = setup(
+        &host.layout,
+        &Request {
+            backing_root: Some(nested.to_str().unwrap()),
+            ..request("demo", "512MiB")
+        },
+    )
+    .unwrap();
+    assert!(created.backing_root.starts_with(&default));
+    assert_eq!(created.warning(), None);
+}
+
+#[test]
+fn review_the_setup_example_preserves_a_backing_path_with_spaces() {
+    let host = host();
+    let elsewhere = host.directory.path().join(r#"disk one "%i" \ data"#);
+    let created = setup(
+        &host.layout,
+        &Request {
+            backing_root: Some(elsewhere.to_str().unwrap()),
+            ..request("demo", "512MiB")
+        },
+    )
+    .unwrap();
+    assert_eq!(created.backing_root, elsewhere);
+    let warning = created.warning().expect("no external root guidance");
+    let setting = warning.lines().last().unwrap();
+    assert!(setting.starts_with("ReadWritePaths=\"/"), "{setting}");
+    assert!(
+        setting.ends_with(r#"/disk one \"%%i\" \\ data""#),
+        "{setting}"
+    );
+}
+
+#[test]
+fn review_only_suggest_provisioning_when_the_volume_can_hold_the_filesystem() {
+    for (size, fits) in [
+        ("64MiB", false),
+        ("300MiB", false),
+        ("301MiB", true),
+        ("8GiB", true),
+    ] {
+        let host = host();
+        let created = setup(&host.layout, &request("demo", size)).unwrap();
+        let next = created.next_step();
+        assert_eq!(
+            next.contains("maki-attach provision --volume demo"),
+            fits,
+            "{size}: {next}"
+        );
+        if !fits {
+            assert!(next.contains("at least 301 MiB"), "{size}: {next}");
+        }
     }
 }

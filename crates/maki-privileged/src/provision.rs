@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use crate::config::{self, ConfigError};
 use crate::plan::{AttachRequest, MOUNT_OPTIONS, SENTINEL_FILE};
 
+#[path = "provision_limits.rs"]
+mod provision_limits;
+use provision_limits::LVM_METADATA_BYTES;
+pub use provision_limits::{SMALLEST_EXPORT_BYTES, XFS_MIN_BYTES};
+
 /// The version of [`Record`] this helper writes and continues from.
 pub const RECORD_VERSION: u32 = 1;
 
@@ -536,17 +541,8 @@ pub mod commands {
     }
 }
 
-/// The smallest filesystem `mkfs.xfs` makes (xfsprogs 5.19 and later refuse
-/// a smaller one: "Filesystem must be larger than 300MB").
-pub const XFS_MIN_BYTES: u64 = 300 << 20;
-
-/// LVM's default extent size, and the room its metadata takes at the start
-/// of a physical volume (the default data alignment).
+/// LVM's default extent size.
 const LVM_EXTENT_BYTES: u64 = 4 << 20;
-const LVM_METADATA_BYTES: u64 = 1 << 20;
-
-/// The smallest export whose volume group holds an XFS filesystem.
-pub const SMALLEST_EXPORT_BYTES: u64 = XFS_MIN_BYTES + LVM_METADATA_BYTES;
 
 /// The largest logical volume a new volume group on one physical volume of
 /// `export_bytes` holds with LVM's defaults: whole extents after the
