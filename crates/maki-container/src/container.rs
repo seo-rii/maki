@@ -52,6 +52,18 @@ pub fn is_container(disk: &dyn Backing) -> io::Result<bool> {
     Ok(disk.exists(CONTAINER)? || disk.exists(STAGED)?)
 }
 
+fn require_container(disk: &dyn Backing) -> io::Result<()> {
+    if disk.exists(CONTAINER)? {
+        return Ok(());
+    }
+    let message = if disk.exists(STAGED)? {
+        "the container's creation did not finish; create the volume again"
+    } else {
+        "the backing directory holds no container"
+    };
+    Err(io::Error::new(io::ErrorKind::NotFound, message))
+}
+
 /// A volume namespace inside one container file.
 pub struct ContainerBacking {
     shared: Arc<Attached>,
@@ -1098,14 +1110,7 @@ impl ContainerBacking {
         progress: &AttachProgress<'_>,
         writable: impl FnOnce(&Shape) -> Result<bool, E>,
     ) -> Result<Self, E> {
-        if !disk.exists(CONTAINER)? {
-            let message = if disk.exists(STAGED)? {
-                "the container's creation did not finish; create the volume again"
-            } else {
-                "the backing directory holds no container"
-            };
-            return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
-        }
+        require_container(&**disk)?;
         let lock = try_lock_volume(&**disk, LOCK)?;
         // A restore may initially have only the container file. Exclude
         // readers that locked it before LOCK existed. Once LOCK is held,
@@ -1134,18 +1139,25 @@ impl ContainerBacking {
                 })
             })
         };
+        // A creator holding LOCK is still working. Only diagnose an
+        // unfinished creation once a busy lock has been ruled out.
         let lock = match shared(LOCK) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let file_lock = shared(CONTAINER)?;
-                // A writer may have created LOCK and finished its probe
-                // between our failed open and acquisition of file_lock.
-                if disk.exists(LOCK)? {
-                    shared(LOCK)?
-                } else {
-                    file_lock
-                }
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        require_container(&**disk)?;
+        let lock = if let Some(lock) = lock {
+            lock
+        } else {
+            let file_lock = shared(CONTAINER)?;
+            // A writer may have created LOCK and finished its probe
+            // between our failed open and acquisition of file_lock.
+            if disk.exists(LOCK)? {
+                shared(LOCK)?
+            } else {
+                file_lock
             }
-            other => other?,
         };
         let (lock, cover) = (Arc::from(lock), Cover::default());
         let opened = OpenRoot::read(&**disk, keys)?;
