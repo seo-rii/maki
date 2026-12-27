@@ -446,3 +446,27 @@ fn review_a_partial_write_rechecks_the_writer_after_reading() {
     assert!(state.dirty.is_empty());
     assert_eq!(state.fs.revision(), state.durable);
 }
+
+#[test]
+fn review_a_long_read_restarts_after_an_earlier_page_changes() {
+    let (container, between) = between();
+    let file = container.open("file", false).unwrap();
+    let writer = container.open("file", false).unwrap();
+    let boundary = (BATCH_PAGES - 1) * DATA;
+    file.write_at(0, &[1; DATA]).unwrap();
+    file.write_at(boundary as u64, &[1; DATA]).unwrap();
+    file.sync_data().unwrap();
+
+    // Start both writes after the first part has been accepted, while
+    // reading the second part. The file never holds (1, 7).
+    let next = between.clone();
+    *between.call.lock() = Some(Box::new(move || {
+        *next.call.lock() = Some(Box::new(move || {
+            writer.write_at(0, &[7; DATA]).unwrap();
+            writer.write_at(boundary as u64, &[7; DATA]).unwrap();
+        }));
+    }));
+    let mut bytes = vec![0; boundary + 1];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!((bytes[0], bytes[boundary]), (7, 7));
+}
