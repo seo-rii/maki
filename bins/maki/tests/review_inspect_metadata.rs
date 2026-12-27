@@ -304,3 +304,51 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
         assert!(errors.contains("requires [backing.container]"), "{errors}");
     }
 }
+
+#[test]
+fn review_checks_report_a_larger_virtual_size_inside_a_container() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("volume");
+    let path = directory.path().join("volume.toml");
+    let name = path.to_str().unwrap();
+    let key = directory.path().join("demo.token");
+    std::fs::write(&key, [0x54; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let raw = format!(
+        "{}journal_segment_size = \"256KiB\"\njournal_max_bytes = \"2MiB\"\n\
+         metadata_key = {{ source = \"file\", name = {} }}\n\
+         [backing.container]\nlayout = \"fixed\"\nwrite_buffer_bytes = \"1MiB\"\n\
+         [limits]\nmax_plaintext_bytes = \"4MiB\"\n[nbd]\nmaximum_io = \"128KiB\"\n",
+        config("contained", &root),
+        serde_json::to_string(&key).unwrap()
+    );
+    volume_config::write(&path, &raw).unwrap();
+    let created = run(&["volume", "create", name]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let changed = raw.replace(
+        "max_virtual_size = \"1MiB\"",
+        "max_virtual_size = \"64MiB\"",
+    );
+    volume_config::write(&path, changed).unwrap();
+    let reports = [run(&["check", name]), run(&["check", name, "--deep"])].map(|output| {
+        format!(
+            "status {:?}, {}{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    for report in &reports {
+        for expected in ["volume.max_virtual_size", "67108864", "1048576"] {
+            assert!(report.contains(expected), "{reports:?}");
+        }
+    }
+}
