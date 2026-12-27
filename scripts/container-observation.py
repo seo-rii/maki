@@ -613,7 +613,11 @@ def observe_trace(args, case, turn):
                     log.unlink(missing_ok=True)
             seen = describe(trace, interval, began, end)
             read, written = (n / (end - began) / 2**20 for n in disk_delta(before, after))
-            traced = seen["bytes_a_beat"]["written"] * seen["beats"] / (end - began) / 2**20
+            # A beat can straddle either sample. Count individual writes
+            # that started in the window, keeping whole beats for describe.
+            window_bytes = sum(size for at, op, size, *_ in trace
+                               if op == "W" and began <= at < end)
+            traced = window_bytes / (end - began) / 2**20
             if written > 1.2 * traced + 0.5:
                 raise ValueError(f"other programs write to the disk: {written:.1f} MiB/s of it, "
                                  f"{traced:.1f} of the container")

@@ -989,6 +989,34 @@ class MeasureTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "disk"):
             self.trace_of(lambda _: TraceTests.BEAT)
 
+    def test_review_disk_traffic_compares_writes_in_the_same_window(self):
+        beat = (("W", 33 * PAGE),) * 4 + (("S", 0), ("W", PAGE), ("W", PAGE), ("S", 0))
+        case = "write-oblivious:batch_pages=16,write_interval_ms=100,batches_per_interval=4,write_buffer_bytes=1MiB"
+        trace = TraceTests().trace((k / 10 for k in range(11)), beat)
+
+        def measure(begin, end, pages, other=0):
+            traffic = [(0, 0), (0, (pages + other) * PAGE)] * 3
+            clock = [begin, end] + [begin, begin + 0.0001, end, end] * 2
+            with mock.patch.object(observation, "calls", return_value=trace), \
+                    mock.patch.object(observation, "disk_traffic", side_effect=traffic), \
+                    mock.patch.object(observation.os, "sync"), \
+                    mock.patch.object(observation.time, "sleep"), \
+                    mock.patch.object(observation.time, "time", side_effect=clock), \
+                    mock.patch("builtins.open", mock.mock_open()):
+                args = self.arguments("trace", "--seconds", str(end - begin))
+                return observation.observe_trace(args, case, 0)
+
+        self.assertTrue(measure(0.35, 0.45, 134)["one_shape"])
+        with self.subTest("the first beat started earlier"):
+            seen = measure(0.3008, 0.45, 101 + 134)
+            self.assertEqual(seen["idle"]["beats"], 1)
+            self.assertEqual(seen["idle"]["bytes_a_beat"]["written"], 134 * PAGE)
+        with self.subTest("the last beat finishes later"), self.assertRaisesRegex(ValueError, "other programs"):
+            measure(0.35, 0.4008, 33, other=80)
+        with self.subTest("the write at the end belongs to the next window"), \
+                self.assertRaisesRegex(ValueError, "other programs"):
+            measure(0.35, 0.401, 33, other=25)
+
     def test_a_disk_that_others_write_to_is_refused(self):
         """Its beats write 1.4 MiB/s; another 1.4 is no noise."""
         seen = self.trace_of(lambda _: TraceTests.BEAT, 1_600_000)
