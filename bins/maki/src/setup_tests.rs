@@ -645,3 +645,25 @@ fn review_the_setup_example_preserves_a_backing_path_with_spaces() {
         "{setting}"
     );
 }
+
+#[test]
+fn review_only_suggest_provisioning_when_the_volume_can_hold_the_filesystem() {
+    for (size, fits) in [
+        ("64MiB", false),
+        ("300MiB", false),
+        ("301MiB", true),
+        ("8GiB", true),
+    ] {
+        let host = host();
+        let created = setup(&host.layout, &request("demo", size)).unwrap();
+        let next = created.next_step();
+        assert_eq!(
+            next.contains("maki-attach provision --volume demo"),
+            fits,
+            "{size}: {next}"
+        );
+        if !fits {
+            assert!(next.contains("at least 301 MiB"), "{size}: {next}");
+        }
+    }
+}

@@ -28,7 +28,8 @@ use std::time::Duration;
 const USAGE: &str = "usage:
   maki volume setup <name> --size <size> [--backing-root <dir>] [--discard] [--container <layout>]
     as root: a new local-key volume in one step (key, configuration, backing
-    directory, create); then `maki-attach provision --volume <name>`
+    directory, create). For exports large enough for XFS and LVM, run
+    `maki-attach provision --volume <name>`
   maki key generate <key-file> [--bytes 32|64]  create a local-provider key file; never replaces one
   maki volume create <config.toml> [--discard]  initialize a volume (opt-in v3 discard)
   maki volume inspect <config.toml>    print volume metadata
@@ -653,13 +654,14 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
             "created volume {name} (provider {}, uuid {}, {} bytes virtual) in {}\n\
              configuration: {}\n\
              key: {} (back it up separately from the backing directory: without it the volume is unreadable)\n\
-             next, as root, create its filesystem: maki-attach provision --volume {name}\n",
+             {}\n",
             sb.provider_type,
             sb.volume_uuid,
             sb.geometry.max_virtual_size,
             created.backing_root.display(),
             created.config.display(),
             created.key.display(),
+            created.next_step(),
         );
         if let Err(error) = print_stdout(&summary) {
             diagnostic!(

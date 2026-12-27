@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 
 use maki_format::config::ContainerLayout;
 
+// The CLI needs only the size limit from the privileged helper.
+#[path = "../../../crates/maki-privileged/src/provision_limits.rs"]
+mod provision_limits;
+
 /// The daemon's account, which the package's sysusers entry creates.
 const DAEMON_USER: &str = "maki";
 pub(crate) const STATE: &str = "/var/lib/maki";
@@ -427,6 +431,20 @@ pub(crate) struct Created {
 }
 
 impl Created {
+    pub(crate) fn next_step(&self) -> String {
+        let minimum = provision_limits::SMALLEST_EXPORT_BYTES;
+        if self.superblock.geometry.max_virtual_size < minimum {
+            return format!(
+                "This export is too small for maki-attach provision, which requires at least {} MiB.",
+                minimum >> 20
+            );
+        }
+        format!(
+            "As root, create the filesystem with maki-attach provision --volume {}",
+            self.volume
+        )
+    }
+
     /// What a volume outside the packaged unit's tree needs before the unit
     /// can serve it: `maki@<volume>.service` runs under
     /// `ProtectSystem=strict` with `ReadWritePaths=/var/lib/maki/%i`, so it

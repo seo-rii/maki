@@ -28,7 +28,7 @@ volume exports and is fixed at creation.
 
 | Option | Meaning |
 |---|---|
-| `--size <size>` | Required. The export size, such as `8GiB` or `500GiB`. `maki-attach provision` needs at least 301 MiB ([what a run does](#what-a-run-does), step 4). |
+| `--size <size>` | Required. The export size must be a positive multiple of 4 KiB, such as `8GiB` or `500GiB`. Setup can create smaller volumes, but recommends `maki-attach provision` only for exports of at least 301 MiB ([what a run does](#what-a-run-does), step 4). |
 | `--backing-root <dir>` | Absolute directory for the volume's files. The packaged `maki@<name>.service` can write to `/var/lib/maki/<name>` (the default) and its subdirectories. For a directory outside this tree, install the drop-in printed by setup before starting the service ([unit layout](../operations.md#volume-lifecycle)). |
 | `--discard` | Create the volume with discard support, as `maki volume create --discard` does. |
 
