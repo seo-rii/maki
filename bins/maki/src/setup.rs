@@ -24,6 +24,7 @@ use maki_format::config::ContainerLayout;
 
 /// The daemon's account, which the package's sysusers entry creates.
 const DAEMON_USER: &str = "maki";
+pub(crate) const STATE: &str = "/var/lib/maki";
 
 /// The key lengths the local providers read: AES-256-GCM-SIV and
 /// AES-256-XTS.
@@ -73,7 +74,7 @@ impl Layout {
         Ok(Self {
             secrets: "/etc/maki/secrets".into(),
             volumes: "/etc/maki/volumes".into(),
-            state: "/var/lib/maki".into(),
+            state: STATE.into(),
             daemon: Some(daemon),
         })
     }
@@ -253,7 +254,16 @@ pub(crate) fn volume_configuration(
     container: Option<&str>,
 ) -> Result<String, String> {
     let key = Path::new("/etc/maki/secrets").join(format!("{volume}.token"));
-    configuration_with_key(volume, size, backing_root, &key, container)
+    let text = configuration_with_key(volume, size, backing_root, &key, container)?;
+    // Check the options without consulting the caller's filesystem. Setup
+    // still validates the live paths and the build's providers as root.
+    let config = maki_format::config::parse_config(&text).map_err(|e| e.to_string())?;
+    config.validate_document().map_err(|e| e.to_string())?;
+    config
+        .geometry()
+        .and_then(|geometry| geometry.check_creatable())
+        .map_err(|e| e.to_string())?;
+    Ok(text)
 }
 
 fn configuration_with_key(

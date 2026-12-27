@@ -632,9 +632,13 @@ fn volume_setup(name: &Path, options: &[&str]) -> ExitCode {
             container,
         };
         // What cannot be a volume is misuse, whoever runs the command.
-        if let Err(error) =
-            setup::volume_configuration(name, size, backing_root.unwrap_or("/"), container)
-        {
+        let default_root = format!("{}/{name}", setup::STATE);
+        if let Err(error) = setup::volume_configuration(
+            name,
+            size,
+            backing_root.unwrap_or(&default_root),
+            container,
+        ) {
             return misuse(error);
         }
         let created =

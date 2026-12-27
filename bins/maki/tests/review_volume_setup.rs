@@ -208,3 +208,30 @@ fn the_usage_lists_the_new_commands() {
         "{usage}"
     );
 }
+
+#[test]
+fn review_invalid_volume_setup_geometry_is_usage_even_without_root() {
+    // Deliberately use a missing parent even when running this test as root.
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing").join("data");
+    let absolute = missing.to_str().unwrap();
+    for (size, root) in [
+        ("0", absolute),
+        ("1000001", absolute),
+        ("64MiB", "relative"),
+    ] {
+        let output = maki(&[
+            "volume",
+            "setup",
+            "demo",
+            "--size",
+            size,
+            "--backing-root",
+            root,
+        ]);
+        let error = stderr(&output);
+        assert_eq!(status(&output), 2, "{size}, {root}: {error}");
+        assert!(!error.contains("run it as root"), "{error}");
+        assert!(stdout(&output).is_empty());
+    }
+}
