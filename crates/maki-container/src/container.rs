@@ -117,7 +117,7 @@ struct State {
     attempts: Vec<Arc<Attempt>>,
     /// A paced container commits nothing any more.
     ended: bool,
-    /// The paced writer has drained and is releasing the session.
+    /// The writer has drained and is releasing the session.
     released: bool,
 }
 
@@ -1290,10 +1290,10 @@ impl Backing for ContainerBacking {
         self.shared.disk.has_freshness_authority()
     }
 
-    /// The last beat of a paced container. The next attach begins where it
-    /// ended.
+    /// Drain and close the writer before settling the store. Even without a
+    /// pacer, an oblivious store can no longer commit once settled.
     fn release_writer(&self) -> io::Result<()> {
-        if let Some(pacer) = &self.shared.pacer {
+        if !self.shared.read_only {
             loop {
                 let mut state = self.shared.state.lock();
                 if state.released {
@@ -1309,9 +1309,9 @@ impl Backing for ContainerBacking {
                 drop(state);
                 self.shared.make_durable()?;
             }
-            pacer.stop();
-        }
-        if !self.shared.read_only {
+            if let Some(pacer) = &self.shared.pacer {
+                pacer.stop();
+            }
             let _turn = self.shared.turn.lock();
             self.shared.settle()?;
         }

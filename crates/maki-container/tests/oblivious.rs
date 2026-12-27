@@ -805,7 +805,7 @@ fn a_release_is_the_last_step() {
                 let trace = watched.take();
                 assert_eq!(trace.last(), Some(&Op::Sync));
                 container.release_writer().unwrap();
-                let _ = container.open("new", true);
+                assert!(container.open("new", true).is_err());
                 assert!(container.sync_dir("").is_err());
                 assert!(read(&container, "a", 0, 1).is_err());
                 assert_eq!(watched.take(), []);
@@ -887,4 +887,24 @@ fn review_a_paced_read_keeps_the_step_error_when_its_pages_are_discarded() {
         "read after {completed} batches: {:?}",
         result.map(|bytes| (bytes.len(), bytes.iter().all(|&byte| byte == 0)))
     );
+}
+
+#[test]
+fn review_unpaced_release_cannot_accept_uncommittable_changes() {
+    let disk: Arc<dyn Backing> = Arc::new(MemBacking::new());
+    common::create(LAYOUT, &disk, 8);
+    let container = common::open(&disk).unwrap();
+    let file = container.open("a", true).unwrap();
+    file.write_at(0, &[1; DATA]).unwrap();
+    // The release itself must make the pending write durable.
+    container.release_writer().unwrap();
+    container.release_writer().unwrap();
+    assert!(file.write_at(0, &[7; DATA]).is_err());
+    assert!(container.open("new", true).is_err());
+    assert!(file.sync_data().is_err());
+    drop((file, container));
+
+    let reopened = common::open(&disk).unwrap();
+    assert_eq!(read(&reopened, "a", 0, 1).unwrap(), [1; DATA]);
+    assert!(!reopened.exists("new").unwrap());
 }
