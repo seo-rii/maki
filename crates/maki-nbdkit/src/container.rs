@@ -14,7 +14,7 @@ use maki_crypto_local::container::LocalContainerKeys;
 use maki_format::config::{
     ConfigError, ContainerLayout, ContainerReads, ContainerSection, MemoryLockMode, VolumeConfig,
 };
-use maki_format::superblock::{MetadataEnvelope, Superblock};
+use maki_format::superblock::{load_volume_superblock, MetadataEnvelope, Superblock};
 
 use crate::daemon::{AttachProgress, DaemonError, WorkProgress};
 
@@ -146,11 +146,7 @@ fn check_room(section: &ContainerSection, shape: &Shape, room: u64) -> Result<()
 }
 
 /// Refuse a configuration that does not describe the container it opened.
-fn check_configured(
-    config: &VolumeConfig,
-    section: &ContainerSection,
-    shape: &Shape,
-) -> Result<(), DaemonError> {
+fn check_configured(section: &ContainerSection, shape: &Shape) -> Result<(), DaemonError> {
     let refuse = |field: &str, configured: String, stored: String| {
         Err(DaemonError::Refused(format!(
             "backing.container.{field} is {configured}, but the volume's container was created \
@@ -180,10 +176,13 @@ fn check_configured(
         );
     }
     check_pace(section, shape)?;
-    let need = need(config)?;
+    Ok(())
+}
+
+fn capacity_refusal(need: Need, shape: &Shape) -> Option<DaemonError> {
     let bytes = u128::from(need.chunks) * u128::from(maki_container::CHUNK_BYTES);
     if bytes > u128::from(shape.capacity_bytes()) || need.files > shape.file_capacity() {
-        return Err(DaemonError::Refused(format!(
+        return Some(DaemonError::Refused(format!(
             "the volume and its journal can need {bytes} bytes in {} files with this configuration, \
              and the volume's container holds {} bytes in {} files; set \
              backing.journal_max_bytes and backing.journal_segment_size back to what the \
@@ -193,7 +192,7 @@ fn check_configured(
             shape.file_capacity(),
         )));
     }
-    Ok(())
+    None
 }
 
 pub(crate) fn layout_name(layout: Layout) -> &'static str {
@@ -239,32 +238,59 @@ pub(crate) fn open(
     // The pace and journal sizing both use these fields as divisors.
     config.validate_container_open()?;
     let keys = LocalContainerKeys::new(key)?;
-    let check = |shape: &Shape| check_configured(config, section, shape);
-    let container = if disk.is_read_only() {
+    let required = need(config)?;
+    let all = attach.is_some() && config.security.lock_mode()? == MemoryLockMode::All;
+    let mut refusal = None;
+    let mut check = |shape: &Shape| -> Result<bool, DaemonError> {
+        check_configured(section, shape)?;
+        if let Some(room) = all.then(crate::security::room_to_lock).flatten() {
+            check_room(section, shape, room)?;
+        }
+        refusal = capacity_refusal(required, shape);
+        Ok(refusal.is_none())
+    };
+    let opened = if disk.is_read_only() {
         let container = ContainerBacking::open_read_only(&disk, &keys)?;
         check(container.shape())?;
-        container
+        Ok(container)
     } else if let Some(progress) = attach {
-        let all = config.security.lock_mode()? == MemoryLockMode::All;
-        let cover = cover(section, &progress.wrote);
-        let container = ContainerBacking::open_checked(
+        ContainerBacking::open_checked_or_read_only(
             &disk,
             &keys,
-            &cover,
+            &cover(section, &progress.wrote),
             &*progress.recovering,
-            |shape| -> Result<(), DaemonError> {
-                check(shape)?;
-                if let Some(room) = crate::security::room_to_lock().filter(|_| all) {
-                    check_room(section, shape, room)?;
-                }
-                Ok(())
-            },
-        )?;
-        container.report_paced_reads(&progress.recovering);
-        container
+            check,
+        )
     } else {
-        ContainerBacking::open_checked(&disk, &keys, &Cover::default(), &|| {}, check)?
+        ContainerBacking::open_checked_or_read_only(&disk, &keys, &Cover::default(), &|| {}, check)
     };
+    if let Some(error) = refusal {
+        // A larger configured geometry can look like an oversized journal.
+        // Diagnose it from the volume before recommending journal changes.
+        // The capacity refusal stands even if the volume is unreadable.
+        let Some(stored) = opened
+            .ok()
+            .and_then(|view| load_volume_superblock(&view).ok())
+        else {
+            return Err(error);
+        };
+        if stored.superblock.geometry == config.geometry()? {
+            return Err(error);
+        }
+        let mismatches = crate::daemon::configuration_mismatches(config, &stored.superblock)?;
+        let details = mismatches
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        return Err(DaemonError::Refused(format!(
+            "configuration mismatch: {}",
+            details.join(", ")
+        )));
+    }
+    let container = opened?;
+    if let Some(progress) = attach {
+        container.report_paced_reads(&progress.recovering);
+    }
     let shape = container.shape();
     if let (Some(interval), Some(_)) = (section.write_interval_ms, attach) {
         let batches = section.batches_per_interval();

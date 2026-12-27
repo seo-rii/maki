@@ -2418,7 +2418,11 @@ impl VolumeConfig {
     pub fn validate_container_open(&self) -> Result<(), ConfigError> {
         if self.backing.container.is_some() {
             self.validate_backing(HostView::Lexical)?;
-            self.validate_journal_sizes()?;
+            // The journal must fit the largest request after reclaim.
+            // Its unit count requires valid geometry and NBD alignment.
+            self.geometry()
+                .map_err(|error| invalid(error.to_string()))?;
+            self.validate_nbd_io()?;
         }
         Ok(())
     }

@@ -186,12 +186,13 @@ fn a_volume_in_a_container_is_inspected_and_checked_offline() {
     contained_volume_is_read_offline("oblivious", Some(8));
 }
 
-fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("volume");
-    let config_path = directory.path().join("volume.toml");
-    let name = config_path.to_str().unwrap();
-    let key = directory.path().join("demo.token");
+fn container_config(
+    directory: &std::path::Path,
+    layout: &str,
+    batch_pages: Option<u32>,
+) -> (String, String) {
+    let root = directory.join("volume");
+    let key = directory.join("demo.token");
     std::fs::write(&key, [0x54; 32]).unwrap();
     #[cfg(unix)]
     {
@@ -209,6 +210,15 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
         "{sealed}[backing.container]\nlayout = {layout:?}\nwrite_buffer_bytes = \"1MiB\"\n\
          {batches}[limits]\nmax_plaintext_bytes = \"4MiB\"\n[nbd]\nmaximum_io = \"128KiB\"\n"
     );
+    (sealed, contained)
+}
+
+fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("volume");
+    let config_path = directory.path().join("volume.toml");
+    let name = config_path.to_str().unwrap();
+    let (sealed, contained) = container_config(directory.path(), layout, batch_pages);
     volume_config::write(&config_path, &contained).unwrap();
     let maki = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_maki"))
@@ -262,8 +272,8 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
             "reads = \"resident\"\n"
         };
         let paced = contained.replace(
-            &batches,
-            &format!("{batches}write_interval_ms = 50\nbatches_per_interval = 2\n{reads}"),
+            "[limits]",
+            &format!("write_interval_ms = 50\nbatches_per_interval = 2\n{reads}[limits]"),
         );
         volume_config::write(&config_path, &paced).unwrap();
         let printed = maki(&["volume", "inspect", name]);
@@ -302,5 +312,36 @@ fn contained_volume_is_read_offline(layout: &str, batch_pages: Option<u32>) {
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{command:?}");
         assert!(errors.contains("requires [backing.container]"), "{errors}");
+    }
+}
+
+#[test]
+fn review_checks_report_a_larger_virtual_size_inside_a_container() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("volume.toml");
+    let name = path.to_str().unwrap();
+    let (_, raw) = container_config(directory.path(), "fixed", None);
+    volume_config::write(&path, &raw).unwrap();
+    let created = run(&["volume", "create", name]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let changed = raw.replace(
+        "max_virtual_size = \"1MiB\"",
+        "max_virtual_size = \"64MiB\"",
+    );
+    volume_config::write(&path, changed).unwrap();
+    for output in [run(&["check", name]), run(&["check", name, "--deep"])] {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(
+            error.contains(
+                "volume.max_virtual_size is 67108864 in the configuration, the volume has 1048576"
+            ),
+            "{error}"
+        );
+        assert!(!error.contains("journal_max_bytes"), "{error}");
     }
 }
